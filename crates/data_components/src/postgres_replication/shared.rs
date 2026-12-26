@@ -2696,13 +2696,18 @@ async fn attach_member(
     let ack_slot = source.ack.slot(&member_key);
 
     // Emptiness licenses skipping the rebuild only when something *else* is going
-    // to load the table, hence the `snapshotting` gate. When no snapshot runs — a
-    // pre-existing slot whose publication already carries this table, or snapshots
-    // disabled outright — the rebuild is the only thing that would populate the
-    // acceleration, and skipping it would resume from the slot's position and
-    // leave every row that predates it missing for good.
+    // to load the table, hence the `snapshotting` gate. When no snapshot runs for
+    // a pre-existing slot whose publication already carries this table, the
+    // rebuild is the only thing that would populate the acceleration, and
+    // skipping it would resume from the slot's position and leave every row that
+    // predates it missing for good.
+    //
+    // Snapshots disabled by the operator are the exception: they asked for
+    // changes only, so an empty acceleration with no recorded position is the
+    // intended starting point and a rebuild would load the rows they opted out of.
     let acceleration_is_empty = params.acceleration.is_provably_empty();
-    let load_runs_without_rebuild = acceleration_is_empty && snapshotting;
+    let load_runs_without_rebuild =
+        acceleration_is_empty && (snapshotting || !params.initial_snapshot);
     // The same observation against a watermark that is *present*, which says the
     // opposite — see `super::rebuild_cause`, which owns the reasoning. The gate is
     // the one above inverted for the same reason it is there: a snapshot going to

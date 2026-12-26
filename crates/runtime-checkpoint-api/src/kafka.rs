@@ -96,4 +96,12 @@ pub trait KafkaCheckpointStore: Send + Sync {
     /// hot path: it runs on every refresh commit, whereas [`Self::upsert`] runs once
     /// at bootstrap.
     async fn upsert_offsets(&self, offsets: &[KafkaOffset]) -> Result<(), CheckpointError>;
+
+    /// Remove every stored offset, keeping the metadata row (consumer group and
+    /// schema). The dataset then starts each partition at the beginning of its topic.
+    ///
+    /// This is the one way an offset moves down: [`Self::upsert_offsets`] never
+    /// does. It is for a checkpoint that no longer describes the topic, such as the
+    /// offsets of a topic that was deleted and created again.
+    async fn reset_offsets(&self) -> Result<(), CheckpointError>;
 }

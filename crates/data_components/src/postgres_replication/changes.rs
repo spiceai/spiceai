@@ -57,6 +57,7 @@ const PG_EPOCH_DAYS: i32 = 10_957;
 
 const PG_BOOL_OID: u32 = 16;
 const PG_CHAR_OID: u32 = 18;
+const PG_BPCHAR_OID: u32 = 1042;
 const PG_INT8_OID: u32 = 20;
 const PG_INT2_OID: u32 = 21;
 const PG_INT4_OID: u32 = 23;
@@ -1198,8 +1199,8 @@ impl FieldBuilder {
             }
         };
         match self {
-            Self::Utf8(b) => b.append_value(s),
-            Self::LargeUtf8(b) => b.append_value(s),
+            Self::Utf8(b) => b.append_value(strip_bpchar_padding(s, type_oid)),
+            Self::LargeUtf8(b) => b.append_value(strip_bpchar_padding(s, type_oid)),
             Self::Binary(b) => {
                 // Postgres text format for bytea uses `\x` hex escape (default
                 // bytea_output=hex). Accept `\x<hex>`; legacy escape format
@@ -2068,6 +2069,19 @@ fn decode_binary_array(raw: &[u8]) -> Result<(u32, Vec<Option<&[u8]>>)> {
     Ok((elem_oid, out))
 }
 
+/// Remove the blank padding of a `char(n)` (`bpchar`) value.
+///
+/// The snapshot reads the column through a `::text` cast, which drops the
+/// padding. Change values keep it, so without this a key would differ between
+/// the snapshot and the change stream.
+fn strip_bpchar_padding(s: &str, type_oid: u32) -> &str {
+    if type_oid == PG_BPCHAR_OID {
+        s.trim_end_matches(' ')
+    } else {
+        s
+    }
+}
+
 /// Decode a binary value destined for an Arrow `Utf8`/`LargeUtf8` column into
 /// its canonical Postgres text, dispatched by the source type OID.
 ///
@@ -2090,9 +2104,10 @@ fn decode_binary_text(raw: &[u8], type_oid: u32) -> Result<Cow<'_, str>> {
 
     match type_oid {
         // text, varchar, bpchar, name, json, xml — binary send is UTF-8 text.
-        25 | 1043 | 1042 | 19 | 114 | 142 => {
-            Ok(Cow::Borrowed(pg::text_from_sql(raw).map_err(decode_err)?))
-        }
+        25 | 1043 | PG_BPCHAR_OID | 19 | 114 | 142 => Ok(Cow::Borrowed(strip_bpchar_padding(
+            pg::text_from_sql(raw).map_err(decode_err)?,
+            type_oid,
+        ))),
         // jsonb_send prefixes its UTF-8 JSON text with the wire-format version.
         3802 => {
             let Some((&version, json)) = raw.split_first() else {
@@ -2393,6 +2408,13 @@ fn parse_pg_timestamp_micros(s: &str) -> Result<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn strip_bpchar_padding_only_for_bpchar() {
+        assert_eq!(super::strip_bpchar_padding("ab      ", 1042), "ab");
+        assert_eq!(super::strip_bpchar_padding("ab      ", 25), "ab      ");
+        assert_eq!(super::strip_bpchar_padding("        ", 1042), "");
+    }
+
     use super::*;
     use crate::postgres_replication::pgoutput::{Column as PgColumn, Value as PgValue};
     use arrow::array::{Array, AsArray};

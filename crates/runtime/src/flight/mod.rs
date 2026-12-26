@@ -381,7 +381,10 @@ impl Service {
         };
 
         // Pre-compute schema flight data once
-        let mut dict_tracker = DictionaryTracker::new(true); // Set to true to handle dictionaries
+        // A Flight stream may replace a dictionary between batches (each batch can carry
+        // its own dictionary values), so do not error on replacement: that is only
+        // required for the IPC file format.
+        let mut dict_tracker = DictionaryTracker::new(false);
         let compression_context = IpcWriteContext::default();
         let encoder = IpcDataGenerator::default();
         let data = IpcMessage(

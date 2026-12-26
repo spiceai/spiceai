@@ -1,0 +1,265 @@
+name: cdc-mixed-case-primary-key
+duration: 90s
+description: >
+  MySQL and PostgreSQL CDC keep accelerated tables equal to the source, in
+  Cayenne file mode (with the default and file CDC durability) and
+  object-native mode, for primary keys and columns whose values in the change
+  stream can differ from the initial snapshot: keys with uppercase letters
+  (`Id` as int and bigint, composite `Sid` + `Id`, and a date + timestamp
+  composite), with maintained aggregates over them; a MySQL `binary(4)` key
+  that ends in a zero byte; a PostgreSQL `char(8)` key, `enum` column and
+  stored generated column; and `pg_replication_initial_snapshot: disabled`.
+
+# Why each table is here:
+# - Mixed-case keys: key filters must keep the exact column names, or deletes
+#   and key changes fail with "No field named id".
+# - `binary(n)` key: the binlog strips trailing zero bytes; the key must keep
+#   its full width, or an update adds a row.
+# - `char(n)` key: PostgreSQL pads it in the change stream and the snapshot
+#   reads it without padding; both must give the same key.
+# - `enum`: result batches can hold different dictionaries; the Flight stream
+#   must send each batch's dictionary ("Dictionary replacement detected").
+# - Stored generated column: the publication must send it (PostgreSQL 18
+#   `publish_generated_columns = stored`), or changed rows hold NULL.
+# - `disabled` initial snapshot: the dataset streams changes only.
+
+sources:
+  src: { kind: mysql }
+  pg: { kind: postgres }
+
+variants:
+  file: {}
+  file-durability:
+    datasets: { '*': { acceleration: { params: { cayenne_cdc_durability: file } } } }
+  object-native: { spicepod: { runtime: { params: { cayenne_vnext: enabled } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cdc-mixed-case-primary-key
+  datasets:
+    - from: mysql:lower_pk
+      name: lower_pk
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: mysql:upper_pk
+      name: upper_pk
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: Id }
+    - from: mysql:bigint_pk
+      name: bigint_pk
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: Id }
+    - from: mysql:composite_pk
+      name: composite_pk
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: "(Sid, Id)" }
+    - from: mysql:b
+      name: b
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: postgres:public."Orders"
+      name: orders_mc
+      params: ${sources.pg.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: Id
+        maintained_aggregates:
+          - group_by: [Region]
+            aggregates:
+              - { function: sum, column: Amount }
+              - { function: count }
+    - from: postgres:public."Shipments"
+      name: shipments_mc
+      params: ${sources.pg.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: '(ShipDay, ShipAt)' }
+    - from: postgres:public.c
+      name: c
+      params: ${sources.pg.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: k }
+    - from: postgres:public.e
+      name: e
+      params: ${sources.pg.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: postgres:public.g
+      name: g
+      params: ${sources.pg.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: postgres:public.t
+      name: snapshot_off
+      params:
+        $merge: ${sources.pg.params}
+        pg_replication_initial_snapshot: disabled
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE lower_pk (id int PRIMARY KEY, v int);
+        CREATE TABLE upper_pk (`Id` int PRIMARY KEY, v int);
+        CREATE TABLE bigint_pk (`Id` bigint PRIMARY KEY, v int);
+        CREATE TABLE composite_pk (`Sid` int, `Id` int, v int, PRIMARY KEY (`Sid`, `Id`));
+        INSERT INTO lower_pk VALUES (1, 1), (2, 2), (3, 3);
+        INSERT INTO upper_pk VALUES (1, 1), (2, 2), (3, 3);
+        INSERT INTO bigint_pk VALUES (1, 1), (2, 2), (3, 3);
+        INSERT INTO composite_pk VALUES (1, 1, 1), (1, 2, 2), (2, 1, 3);
+        CREATE TABLE b (k BINARY(4) NOT NULL, i INT NOT NULL, v VARCHAR(20), PRIMARY KEY (k));
+        INSERT INTO b VALUES (UNHEX('00000101'), 1, 'one'), (UNHEX('00000100'), 2, 'ends in zero'), (UNHEX('01000000'), 3, 'three zero bytes'), (UNHEX('00000201'), 4, 'four');
+  - source-exec:
+      pg: |
+        CREATE TABLE "Orders" ("Id" bigint PRIMARY KEY, "Region" text NOT NULL, "Amount" bigint NOT NULL);
+        INSERT INTO "Orders" SELECT g, 'r' || (g % 3), g FROM generate_series(1, 100) g;
+        CREATE TABLE "Shipments" ("ShipDay" date, "ShipAt" timestamp, "Note" text, PRIMARY KEY ("ShipDay", "ShipAt"));
+        INSERT INTO "Shipments" SELECT DATE '2024-01-01' + (g % 5), TIMESTAMP '2024-01-01 00:00:00' + g * INTERVAL '1 minute', 'n' || g FROM generate_series(1, 50) g;
+        CREATE TABLE c (k char(8) PRIMARY KEY, i int NOT NULL, v text);
+        INSERT INTO c VALUES ('a', 0, 'v0'), ('ab', 1, 'v1'), ('abc', 2, 'v2'), ('12345678', 3, 'v3'), ('A', 4, 'v4'), ('é', 5, 'v5');
+        CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+        CREATE TABLE e (id bigint PRIMARY KEY, m mood NOT NULL);
+        INSERT INTO e SELECT n, (ARRAY['sad', 'ok', 'happy'])[n % 3 + 1]::mood FROM generate_series(1, 30) n;
+        CREATE TABLE g (id bigint PRIMARY KEY, a int NOT NULL, b int NOT NULL, total int GENERATED ALWAYS AS (a + b) STORED);
+        INSERT INTO g (id, a, b) SELECT n, n, n * 2 FROM generate_series(1, 10) n;
+        CREATE TABLE t (id bigint PRIMARY KEY, v text NOT NULL);
+        INSERT INTO t SELECT g, 'initial ' || g FROM generate_series(1, 100) g;
+  - start: {}
+
+  # MySQL: mixed-case keys and the binary(4) key.
+  - query: SELECT id, v FROM lower_pk ORDER BY id
+    eventually: 60s
+  - query: SELECT * FROM upper_pk ORDER BY 1
+    eventually: 60s
+  - query: SELECT * FROM bigint_pk ORDER BY 1
+    eventually: 60s
+  - query: SELECT * FROM composite_pk ORDER BY 1, 2
+    eventually: 60s
+  - &b
+    query: SELECT i, v FROM b
+    eventually: 30s
+  - source-exec:
+      src: |
+        UPDATE lower_pk SET v = 20 WHERE id = 2;
+        DELETE FROM lower_pk WHERE id = 3;
+        UPDATE upper_pk SET v = 20 WHERE `Id` = 2;
+        DELETE FROM upper_pk WHERE `Id` = 3;
+        UPDATE bigint_pk SET v = 20 WHERE `Id` = 2;
+        DELETE FROM bigint_pk WHERE `Id` = 3;
+        UPDATE composite_pk SET v = 20 WHERE `Sid` = 1 AND `Id` = 2;
+        DELETE FROM composite_pk WHERE `Sid` = 2 AND `Id` = 1;
+        UPDATE b SET v = 'updated';
+  - query: SELECT id, v FROM lower_pk ORDER BY id
+    eventually: 30s
+  - query: SELECT * FROM upper_pk ORDER BY 1
+    eventually: 30s
+  - query: SELECT * FROM bigint_pk ORDER BY 1
+    eventually: 30s
+  - query: 'SELECT * FROM bigint_pk WHERE "Id" >= 2 ORDER BY 1'
+    oracle-sql: SELECT * FROM bigint_pk WHERE `Id` >= 2 ORDER BY 1
+    eventually: 30s
+  - query: SELECT * FROM composite_pk ORDER BY 1, 2
+    eventually: 30s
+  - *b
+  - source-exec:
+      src: DELETE FROM b WHERE i = 2
+  - *b
+
+  # PostgreSQL: what each table holds after the snapshot.
+  - &orders
+    query: SELECT "Id", "Region", "Amount" FROM orders_mc
+    oracle-sql: SELECT "Id", "Region", "Amount" FROM "Orders"
+    expect: { oracle: pg }
+    eventually: 30s
+  - &orders_agg
+    query: SELECT "Region", SUM("Amount") AS s, COUNT(*) AS n FROM orders_mc GROUP BY "Region"
+    oracle-sql: SELECT "Region", SUM("Amount") AS s, COUNT(*) AS n FROM "Orders" GROUP BY "Region"
+    expect: { oracle: pg }
+    eventually: 30s
+  - &shipments
+    query: SELECT "ShipDay", "ShipAt", "Note" FROM shipments_mc
+    oracle-sql: SELECT "ShipDay", "ShipAt", "Note" FROM "Shipments"
+    expect: { oracle: pg }
+    eventually: 30s
+  - &c
+    query: SELECT rtrim(k) AS k, i, v FROM c
+    oracle-sql: SELECT rtrim(k) AS k, i, v FROM c
+    expect: { oracle: pg }
+    eventually: 30s
+  - &e
+    query: SELECT id, m FROM e
+    oracle-sql: SELECT id, m::text AS m FROM e
+    expect: { oracle: pg }
+    eventually: 30s
+  - &g
+    query: SELECT id, a, b, total FROM g
+    expect: { oracle: pg }
+    eventually: 30s
+  # `disabled`: none of the rows already in the table.
+  - query: SELECT count(*) AS n FROM snapshot_off
+    expect: { rows: [['0']] }
+    eventually: 30s
+
+  # Inserts and updates of non-key columns.
+  - source-exec:
+      pg: |
+        INSERT INTO "Orders" VALUES (1000, 'new', 1000);
+        INSERT INTO "Orders" SELECT 100000 + g, 'r' || (g % 4), g FROM generate_series(1, 30) g;
+        UPDATE "Orders" SET "Region" = 'changed' WHERE "Id" = 2;
+        UPDATE "Orders" SET "Amount" = "Amount" + 5, "Region" = 'r9' WHERE "Id" % 11 = 0;
+        INSERT INTO "Shipments" VALUES (DATE '2025-01-01', TIMESTAMP '2025-01-01 00:00:00', 'new');
+        INSERT INTO e VALUES (100, 'happy');
+        UPDATE e SET m = 'sad' WHERE id = 2;
+        DELETE FROM e WHERE id = 3;
+        INSERT INTO g (id, a, b) VALUES (11, 11, 22);
+        UPDATE g SET a = a + 100 WHERE id = 2;
+        INSERT INTO t VALUES (1000, 'inserted after the start');
+  - *orders
+  - *orders_agg
+  - *shipments
+  - *e
+  - *g
+  - query: SELECT id, v FROM snapshot_off
+    expect: { rows: [['1000', 'inserted after the start']] }
+    eventually: 30s
+
+  # Deletes by key.
+  - source-exec:
+      pg: |
+        DELETE FROM "Orders" WHERE "Id" = 3 OR "Id" % 17 = 0;
+        DELETE FROM "Shipments" WHERE "ShipDay" = DATE '2024-01-02';
+  - *orders
+  - *orders_agg
+  - *shipments
+
+  # A change of the key.
+  - source-exec:
+      pg: |
+        UPDATE "Orders" SET "Id" = 2000 WHERE "Id" = 4;
+  - *orders
+  - *orders_agg
+
+  # The char key gets one kind of change at a time.
+  - source-exec:
+      pg: UPDATE c SET v = 'updated' WHERE i % 2 = 0
+  - *c
+  - source-exec:
+      pg: DELETE FROM c WHERE i = 0
+  - *c
+  - source-exec:
+      pg: UPDATE c SET k = 'moved', v = 'key moved' WHERE i = 1
+  - *c
+  - source-exec:
+      pg: INSERT INTO c VALUES ('a', 0, 'reinserted')
+  - *c
+  - source-exec:
+      pg: DELETE FROM c WHERE i = 4
+  - *c
+  - query: SELECT count(*) AS n, count(DISTINCT rtrim(k)) AS keys FROM c
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT rtrim(k)) AS keys FROM c
+    expect: { oracle: pg }
+  - assert-log:
+      lacks: ['No field named']

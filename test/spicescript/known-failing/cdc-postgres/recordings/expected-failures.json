@@ -55,6 +55,216 @@
       "group": "cdc-postgres"
     }
   ],
+  "postgres-cdc-out-of-range-values": [
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "object-native",
+      "key": "query: SELECT id, x FROM n19",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for n19: Acceleration not ready; loading initial data for n19",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "object-native",
+      "key": "query: SELECT id, x FROM n20",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for n20: Acceleration not ready; loading initial data for n20",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "object-native",
+      "key": "query: SELECT id, x FROM n28",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for n28: Acceleration not ready; loading initial data for n28",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "object-native",
+      "key": "assert-status: {\"dataset\":\"n19\",\"ready\":true}",
+      "kind": "error",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: bootstrap numeric parse '9223372036854775807': pgoutput decode error: numeric <19-byte value not shown> parse to i128: number t…",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "object-native",
+      "key": "assert-status: {\"dataset\":\"n20\",\"ready\":true}",
+      "kind": "error",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: bootstrap numeric parse '12345678901234567890': pgoutput decode error: numeric <20-byte value not shown> parse to i128: number …",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "object-native",
+      "key": "assert-status: {\"dataset\":\"n28\",\"ready\":true}",
+      "kind": "error",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: bootstrap numeric parse '1234567890123456789012345678': pgoutput decode error: numeric <28-byte value not shown> parse to i128:…",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "object-native",
+      "key": "query: SELECT id, extract(year FROM ts) AS y, v FROM s_changes",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for s_changes: Acceleration not ready; loading initial data for s_changes",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "object-native",
+      "key": "query: SELECT id, extract(year FROM ts) AS y, v FROM s_full",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for s_full: Acceleration not ready; loading initial data for s_full",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "object-native",
+      "key": "assert-status: {\"dataset\":\"s_changes\",\"ready\":true}",
+      "kind": "error",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: timestamp '9999-12-31 23:59:59' out of nanosecond range",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "object-native",
+      "key": "assert-status: {\"dataset\":\"s_full\",\"ready\":true}",
+      "kind": "error",
+      "signature": "expected ready=true, saw status=Error ready=false message=Failed to fetch data from the data connector: External error: Execution error: Failed to execute query. Failed to convert query result to Arrow. Integer overflo…",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "object-native",
+      "key": "query: SELECT id, extract(year FROM ts) AS y, v FROM e #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 2, actual: 1 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "object-native",
+      "key": "query: SELECT id, v FROM e",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 3, actual: 1 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "object-native",
+      "key": "assert-status: {\"dataset\":\"e\",\"ready\":true}",
+      "kind": "error",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Failed to build deferred change batch: pgoutput decode error: column 'ts': postgres_replication: binary timestamp value out of range (type oid 1…",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "sqlite",
+      "key": "query: SELECT id, x FROM n19",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for n19: Acceleration not ready; loading initial data for n19",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "sqlite",
+      "key": "query: SELECT id, x FROM n20",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for n20: Acceleration not ready; loading initial data for n20",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "sqlite",
+      "key": "query: SELECT id, x FROM n28",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for n28: Acceleration not ready; loading initial data for n28",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "sqlite",
+      "key": "assert-status: {\"dataset\":\"n19\",\"ready\":true}",
+      "kind": "error",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: bootstrap numeric parse '9223372036854775807': pgoutput decode error: numeric <19-byte value not shown> parse to i128: number t…",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "sqlite",
+      "key": "assert-status: {\"dataset\":\"n20\",\"ready\":true}",
+      "kind": "error",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: bootstrap numeric parse '12345678901234567890': pgoutput decode error: numeric <20-byte value not shown> parse to i128: number …",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "sqlite",
+      "key": "assert-status: {\"dataset\":\"n28\",\"ready\":true}",
+      "kind": "error",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: bootstrap numeric parse '1234567890123456789012345678': pgoutput decode error: numeric <28-byte value not shown> parse to i128:…",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "sqlite",
+      "key": "query: SELECT id, extract(year FROM ts) AS y, v FROM s_changes",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for s_changes: Acceleration not ready; loading initial data for s_changes",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "sqlite",
+      "key": "query: SELECT id, extract(year FROM ts) AS y, v FROM s_full",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for s_full: Acceleration not ready; loading initial data for s_full",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "sqlite",
+      "key": "assert-status: {\"dataset\":\"s_changes\",\"ready\":true}",
+      "kind": "error",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Schema mismatch: timestamp '9999-12-31 23:59:59' out of nanosecond range",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "sqlite",
+      "key": "assert-status: {\"dataset\":\"s_full\",\"ready\":true}",
+      "kind": "error",
+      "signature": "expected ready=true, saw status=Error ready=false message=Failed to fetch data from the data connector: External error: Execution error: Failed to execute query. Failed to convert query result to Arrow. Integer overflo…",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "sqlite",
+      "key": "query: SELECT id, extract(year FROM ts) AS y, v FROM e #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 2, actual: 1 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "sqlite",
+      "key": "query: SELECT id, v FROM e",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 3, actual: 1 }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "postgres-cdc-out-of-range-values",
+      "who": "sqlite",
+      "key": "assert-status: {\"dataset\":\"e\",\"ready\":true}",
+      "kind": "error",
+      "signature": "expected ready=true, saw status=Error ready=false message=External error: Failed to build deferred change batch: pgoutput decode error: column 'ts': postgres_replication: binary timestamp value out of range (type oid 1…",
+      "group": "cdc-postgres"
+    }
+  ],
   "postgres-cdc-partial-row-images": [
     {
       "run": "postgres-cdc-partial-row-images[replica_identity=default]",

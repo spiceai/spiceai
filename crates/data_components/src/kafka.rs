@@ -1110,6 +1110,57 @@ impl KafkaConsumer {
         Ok(false)
     }
 
+    /// The high watermark of every partition of `topic`, empty partitions included, so a
+    /// caller can tell a partition that is empty from one that no longer exists. For a
+    /// consumer made by [`KafkaConsumer::create_for_sampling`]; it joins no group.
+    ///
+    /// # Errors
+    /// Returns an error if the topic is unknown to the broker, or its metadata or
+    /// watermarks cannot be fetched within `timeout`.
+    pub async fn fetch_high_watermarks(
+        consumer: &Arc<Self>,
+        topic: &str,
+        timeout: Duration,
+    ) -> Result<HashMap<i32, i64>> {
+        // Both calls are synchronous librdkafka calls that block for up to `timeout`.
+        let consumer = Arc::clone(consumer);
+        let topic = topic.to_string();
+        tokio::task::spawn_blocking(move || -> Result<HashMap<i32, i64>> {
+            let metadata = consumer
+                .consumer
+                .fetch_metadata(Some(&topic), timeout)
+                .context(UnableToReadEndOffsetsSnafu {
+                    topic: topic.clone(),
+                })?;
+            let topic_metadata = metadata
+                .topics()
+                .iter()
+                .find(|t| t.name() == topic)
+                .context(MetadataTopicNotFoundSnafu {
+                    topic: topic.clone(),
+                })?;
+            if let Some(error) = topic_metadata.error() {
+                return Err(Error::UnableToReadEndOffsets {
+                    topic: topic.clone(),
+                    source: KafkaError::MetadataFetch(error.into()),
+                });
+            }
+            let mut high_watermarks = HashMap::new();
+            for partition in topic_metadata.partitions() {
+                let (_, high) = consumer
+                    .consumer
+                    .fetch_watermarks(&topic, partition.id(), timeout)
+                    .context(UnableToReadEndOffsetsSnafu {
+                        topic: topic.clone(),
+                    })?;
+                high_watermarks.insert(partition.id(), high);
+            }
+            Ok(high_watermarks)
+        })
+        .await
+        .context(TaskJoinSnafu)?
+    }
+
     /// The high watermark of each partition of `topic` that holds a message. A topic
     /// the broker does not know has none.
     fn fetch_end_offsets(&self, topic: &str, timeout: Duration) -> Result<HashMap<i32, i64>> {

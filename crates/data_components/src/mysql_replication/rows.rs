@@ -225,13 +225,38 @@ pub fn normalize_binlog_value(
         return Ok(Value::Bytes(members.join(",").into_bytes()));
     }
 
-    Value::try_from(value).map_err(|e| Error::Decode {
+    let value = Value::try_from(value).map_err(|e| Error::Decode {
         message: format!(
             "column `{}`: {e}. Partial JSON row images cannot be applied — set \
              `binlog_row_value_options = ''` on the source server.",
             column.name
         ),
-    })
+    })?;
+    Ok(pad_fixed_binary(column, value))
+}
+
+/// The width `n` of a `BINARY(n)` column, or `None` for any other type.
+fn fixed_binary_width(column_type: &str) -> Option<usize> {
+    let (name, rest) = column_type.trim().split_once('(')?;
+    if !name.trim().eq_ignore_ascii_case("binary") {
+        return None;
+    }
+    rest.split(')').next()?.trim().parse().ok()
+}
+
+/// Restore the trailing `0x00` padding of a `BINARY(n)` value.
+///
+/// The binlog row image drops trailing zero bytes of a `BINARY(n)` value, but
+/// the snapshot and the server hold the full `n` bytes. Without the padding, a
+/// key that ends in zero bytes differs between the two paths.
+fn pad_fixed_binary(column: &SourceColumn, value: Value) -> Value {
+    match (fixed_binary_width(&column.column_type), value) {
+        (Some(width), Value::Bytes(mut bytes)) if bytes.len() < width => {
+            bytes.resize(width, 0);
+            Value::Bytes(bytes)
+        }
+        (_, value) => value,
+    }
 }
 
 /// Whether a table map marks its numeric columns signed or unsigned.
@@ -1392,6 +1417,28 @@ mod tests {
         )
         .expect_err("out of range index must error");
         assert!(err.to_string().contains("out of range"), "got: {err}");
+    }
+
+    #[test]
+    fn pads_fixed_binary_to_its_declared_width() {
+        let normalize = |column_type: &str, bytes: &[u8]| {
+            let mut col = source_column("k");
+            col.column_type = column_type.to_string();
+            normalize_binlog_value(
+                &col,
+                BinlogValue::Value(Value::Bytes(bytes.to_vec())),
+                TableMapSignedness::Present,
+            )
+            .expect("normalize")
+        };
+        assert_eq!(
+            normalize("binary(4)", &[0, 0, 1]),
+            Value::Bytes(vec![0, 0, 1, 0])
+        );
+        assert_eq!(normalize("BINARY(4)", &[1]), Value::Bytes(vec![1, 0, 0, 0]));
+        assert_eq!(normalize("binary(2)", &[1, 2]), Value::Bytes(vec![1, 2]));
+        // A variable-width column keeps its own length.
+        assert_eq!(normalize("varbinary(4)", &[1]), Value::Bytes(vec![1]));
     }
 
     #[test]
