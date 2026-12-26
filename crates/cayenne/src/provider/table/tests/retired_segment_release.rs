@@ -1801,8 +1801,11 @@ async fn a_snapshot_whose_files_are_forgotten_before_it_is_no_longer_kept() {
 /// A retired-file forget the sweep defers, because a change to the table is
 /// buffered when it would commit, is retried once that change commits: with no
 /// further write and no sweep asked for, the files leave the retirement record.
-/// The change commits before the sweep's pass over replaced snapshots, which
-/// then forgets them all and leaves nothing timed that would bring a pass back.
+/// The pass is the follow-up the first, not-due pass armed for when the files
+/// come due, so it is spent, and it is the only pass left: the replaced
+/// snapshots are forgotten before the files come due, so no follow-up for them
+/// waits, and the change retires nothing, so no retirement of its own queues a
+/// pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forget_deferred_by_a_buffered_change_is_retried_after_it_commits() {
     const NAME: &str = "forget_deferred";
@@ -1825,21 +1828,45 @@ async fn a_forget_deferred_by_a_buffered_change_is_retried_after_it_commits() {
     // The first pass starts the files' timers and is not due: it would run the
     // hooks with nothing deleted, so they are installed after it.
     provider.sweep_retired_files_now().await;
+    // The follow-up waiting for the replaced snapshots forgets them while the
+    // files are not due, and arms no other.
+    provider.elapse_replaced_snapshot_retention();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let replaced = provider
+            .catalog
+            .replaced_snapshots(&table_id)
+            .await
+            .expect("read the replaced snapshots");
+        if replaced.as_ref().is_some_and(Vec::is_empty)
+            && provider.replaced_snapshot_follow_up.lock().is_none()
+            && provider.claim_file_deletions().is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "precondition: within 30s the replaced snapshots are forgotten, no follow-up for them waits, and no pass holds the deletion claim: {replaced:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        retired().await,
+        before,
+        "precondition: forgetting the replaced snapshots leaves every retired file retired"
+    );
     // Set once the change is buffered, so the second hook records only a pass
     // that ran the first.
     let buffered = Arc::new(AtomicBool::new(false));
     {
         let catalog = Arc::clone(&provider.catalog);
         let table_id = table_id.clone();
-        let schema = Arc::clone(&provider.table_metadata.schema);
         let buffered = Arc::clone(&buffered);
         *provider.test_before_forget_retired_hook.lock() = Some(Box::new(move || {
             Box::pin(async move {
-                crate::catalog::with_deferred_commits(
-                    catalog.update_table_schema(&table_id, &schema),
-                )
-                .await
-                .expect("buffer a change to the table");
+                crate::catalog::with_deferred_commits(catalog.increment_sequence_number(&table_id))
+                    .await
+                    .expect("buffer a change to the table");
                 buffered.store(true, Ordering::Release);
             })
         }));
@@ -1867,8 +1894,18 @@ async fn a_forget_deferred_by_a_buffered_change_is_retried_after_it_commits() {
         }));
     }
 
+    // Ending the retention hastens that follow-up, which runs the pass.
     provider.elapse_data_file_retention();
-    provider.sweep_retired_files_now().await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while provider.test_before_forget_retired_hook.lock().is_some()
+        || provider.test_after_retired_deletes_hook.lock().is_some()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "precondition: the follow-up sweep deleted retired files and reached its forget within 30s"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     drop(settled);
     assert!(
         provider.test_before_forget_retired_hook.lock().is_none()

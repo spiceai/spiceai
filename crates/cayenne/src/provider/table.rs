@@ -16399,6 +16399,22 @@ impl CayenneTableProvider {
         self.retention_elapsed.notify_waiters();
     }
 
+    /// Test-only: end the retention of every replaced snapshot this process has
+    /// observed, leaving retired files' timers as they are, and wake the
+    /// follow-up waiting for it.
+    #[cfg(test)]
+    pub(crate) fn elapse_replaced_snapshot_retention(&self) {
+        let Some(past) =
+            Instant::now().checked_sub(crate::metastore_layout::data_file_reclaim_after() * 2)
+        else {
+            return;
+        };
+        for observed in self.replaced_snapshot_timers.lock().values_mut() {
+            *observed = past;
+        }
+        self.retention_elapsed.notify_waiters();
+    }
+
     /// Group retired snapshots' deletions into batches of at most
     /// [`crate::dataset_storage::DELETE_BATCH`] objects, in order; a snapshot
     /// with more objects than that is a batch of its own. Pure; extracted for
