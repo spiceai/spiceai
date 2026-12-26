@@ -47,6 +47,7 @@ use super::inlined_cache::{
     self, DecodedInlinedEntry, InlinedCache, InlinedDurableCommit, InlinedViewEntry,
     VisibleInlineRows, inline_entry_bytes,
 };
+use super::left_keys::{Began, LeftKeys};
 use super::maintenance::{
     OutstandingLiveRowsDelta, PROTECTED_SNAPSHOT_AGE_WARNING_KEY_LIMIT, PostWriteMaintenance,
     PostWriteMaintenanceHold, PostWriteMaintenanceState, PublishedLiveRowsDelta, QueuedStatistics,
@@ -1043,6 +1044,9 @@ impl CayenneCdcWrite {
         prepared_append.set_ivm_feed_batches(None);
         let published_live_rows_delta =
             reserved_live_rows_delta.published(prepared_append.apply_under_barrier().await?);
+        // Taken while the append is in flight, so a transaction that begins meets
+        // the one or the other.
+        let turn = Arc::new(PublishTurn::take(&table.visible_later_order));
         let rows = prepared_append.finish().await?;
         record_cayenne_write_phase(table.table_name(), "publish", publish_start);
         let retention_requested = table.has_retention_delete_filters();
@@ -1054,8 +1058,10 @@ impl CayenneCdcWrite {
         let stats = self.stats.take();
         let run = {
             let table = table.clone_for_write_operations();
+            let turn = Arc::clone(&turn);
             Box::pin(async move {
                 table.expire_listing_after_commit();
+                drop(turn);
                 table.schedule_post_write_maintenance(
                     stats,
                     false,
@@ -1071,6 +1077,7 @@ impl CayenneCdcWrite {
             // catalog.
             table.mark_publication_outcome_unknown();
             table.clear_cached_pk_keyset();
+            drop(turn);
         });
         if let Some(run) = crate::catalog::publish_after_commit(run, abandon) {
             run.await;
@@ -3169,6 +3176,8 @@ pub struct PartlyVisibleBatch {
     table: String,
     shown_at: Instant,
     _whole: tokio::sync::OwnedRwLockWriteGuard<()>,
+    /// Ends after `drop` has shown the batch: a transaction that begins waits.
+    _turn: PublishTurn,
 }
 
 tokio::task_local! {
@@ -4484,6 +4493,8 @@ pub struct CayenneTableProvider {
     /// key to the current high-water (or returns a Bloom, which also takes the
     /// per-table fallback) — so a cleared flag can never uncover a stale keyset.
     pk_keyset_occ_degraded: Arc<AtomicBool>,
+    /// What left the table while transactions are open; see [`Self::left_keys`].
+    left_keys: Arc<ParkingMutex<LeftKeys>>,
     /// Table-global cold-tier (datalake) PK existence view: one bloom per live
     /// cold file, from the manifest's per-file `pk_bloom` blobs. Lets the
     /// CDC-upsert keyset rebuild fold cold-resident keys WITHOUT the O(cold-rows)
@@ -4794,6 +4805,11 @@ pub struct CayenneTableProvider {
     /// before an earlier one would show the earlier write's new rows beside
     /// the rows they replace. Shared across writer clones.
     publish_order: Arc<PublishOrder>,
+    /// What becomes visible after its sequence is drawn, besides the writes of
+    /// `publish_order`: an append into the current snapshot whose files wait for
+    /// their record's commit, and a change batch of several parts
+    /// ([`Self::show_batch_whole`]). Only a transaction that begins waits for them.
+    visible_later_order: Arc<PublishOrder>,
     /// Keys that writes whose publish waits for their scope's commit tombstone,
     /// by hold: the deletion index takes them only at the publish, while a later
     /// upsert must treat them as tombstoned already (a re-insert over a
@@ -18568,6 +18584,7 @@ impl CayenneTableProvider {
             pk_keyset_bytes_sharded: Arc::new(AtomicUsize::new(0)),
             pk_keyset_publish_lock: Arc::new(ParkingMutex::new(())),
             pk_keyset_occ_degraded: Arc::new(AtomicBool::new(false)),
+            left_keys: Arc::new(ParkingMutex::new(LeftKeys::default())),
             cold_pk_existence: Arc::new(ParkingMutex::new(None)),
             table_memory,
             inline_cache_memory,
@@ -18608,6 +18625,7 @@ impl CayenneTableProvider {
             inlined_entries_awaiting_publish: Arc::new(ParkingMutex::new(HashMap::new())),
             held_publishes: Arc::new(tokio::sync::watch::Sender::new(UnpublishedScopes::default())),
             publish_order: Arc::new(PublishOrder::default()),
+            visible_later_order: Arc::new(PublishOrder::default()),
             unpublished_key_deletes: Arc::new(ParkingMutex::new(Vec::new())),
             pending_durable_tombstone_flips: Arc::new(ParkingMutex::new(Vec::new())),
             pending_tombstone_deltas: Arc::new(
@@ -18751,7 +18769,7 @@ impl CayenneTableProvider {
 
         // Fail construction if a staging WAL exists — the table may contain
         // partial data from an interrupted append and must be resolved first.
-        provider.ensure_no_incomplete_write().await?;
+        provider.recover_incomplete_writes().await?;
 
         // Recovery (above) completes any interrupted staged append by moving its
         // replacement files into their snapshot. Any inline tombstone still
@@ -21698,6 +21716,7 @@ impl CayenneTableProvider {
             pk_keyset_bytes_sharded: Arc::clone(&self.pk_keyset_bytes_sharded),
             pk_keyset_publish_lock: Arc::clone(&self.pk_keyset_publish_lock),
             pk_keyset_occ_degraded: Arc::clone(&self.pk_keyset_occ_degraded),
+            left_keys: Arc::clone(&self.left_keys),
             cold_pk_existence: Arc::clone(&self.cold_pk_existence),
             table_memory: Arc::clone(&self.table_memory),
             inline_cache_memory: Arc::clone(&self.inline_cache_memory),
@@ -21734,6 +21753,7 @@ impl CayenneTableProvider {
             inlined_entries_awaiting_publish: Arc::clone(&self.inlined_entries_awaiting_publish),
             held_publishes: Arc::clone(&self.held_publishes),
             publish_order: Arc::clone(&self.publish_order),
+            visible_later_order: Arc::clone(&self.visible_later_order),
             unpublished_key_deletes: Arc::clone(&self.unpublished_key_deletes),
             pending_durable_tombstone_flips: Arc::clone(&self.pending_durable_tombstone_flips),
             pending_tombstone_deltas: Arc::clone(&self.pending_tombstone_deltas),
@@ -22665,6 +22685,63 @@ impl CayenneTableProvider {
         self.pk_keyset_occ_degraded.store(true, Ordering::Release);
     }
 
+    /// What left this table while transactions are open. What may take a key out
+    /// notes it here: a delete, a retention pass, an overwrite, a reload of what
+    /// another instance committed.
+    ///
+    /// Only under `write_lock`, which a transaction holds when it begins and when
+    /// it commits, so neither sees a delete half done, and a delete that took no
+    /// key can be taken back.
+    pub(crate) fn left_keys(&self) -> parking_lot::MutexGuard<'_, LeftKeys> {
+        debug_assert!(self.write_lock.try_lock().is_err(), "without write_lock");
+        self.left_keys.lock()
+    }
+
+    /// Note the keys that a delete's vectors name.
+    pub(crate) fn note_tombstoned_keys(
+        &self,
+        prepared: &super::delete::PreparedDeletionPublish,
+    ) -> Result<()> {
+        if !self.left_keys().has_open_transaction() {
+            return Ok(());
+        }
+        let keys = prepared.tombstoned_keys();
+        if !keys.pk_i64.is_empty() {
+            let column = Int64Array::from_iter_values(keys.pk_i64);
+            return self.note_left_rows(&[Arc::new(column)]);
+        }
+        let mut left = self.left_keys();
+        if keys.row_keys.is_empty() {
+            // Its vectors name positions.
+            left.note_unknown();
+        } else {
+            left.note(keys.row_keys.iter().map(|key| pk_digest_bytes(key)));
+        }
+        Ok(())
+    }
+
+    /// Note the keys of the rows that a delete takes.
+    fn note_deleted_rows(&self, rows: &RecordBatch) -> Result<()> {
+        if self.left_keys().has_open_transaction() {
+            if let Some(key) = self.resolve_pk_columns_by_name(rows)? {
+                self.note_left_rows(&key)?;
+            } else {
+                self.left_keys().note_unknown();
+            }
+        }
+        Ok(())
+    }
+
+    /// Note the rows with these primary keys, one array for each key column.
+    fn note_left_rows(&self, key: &[ArrayRef]) -> Result<()> {
+        let rows = self
+            .build_pk_converter(&self.pk_column_indices)?
+            .convert_columns(key)?;
+        self.left_keys()
+            .note(rows.iter().map(|row| pk_digest_bytes(row.as_ref())));
+        Ok(())
+    }
+
     /// Write-path probe: when no PK cache is live and the table is provably
     /// empty (no mem-tier, inlined, durable, or cold rows), install empty
     /// exact caches. Every later write maintains them
@@ -23288,22 +23365,26 @@ impl CayenneTableProvider {
     /// Per-key optimistic-concurrency re-check for a transaction commit, run
     /// under `write_lock`. Returns `true` (→ abort with a write conflict) iff a
     /// key in the read footprint or the write-set was committed after the
-    /// transaction's begin high-water `stage_seq`.
+    /// transaction's begin high-water `stage_seq`, or may have left the table since
+    /// it `began`.
     ///
     /// When per-key state is unavailable — an incomplete footprint (a read
     /// without a bounded PK predicate) or a bloomed / cleared keyset — it falls
-    /// back to the conservative per-table check (`current_high_water !=
-    /// stage_seq`), which aborts on any concurrent commit to the table.
+    /// back to the conservative per-table check, which aborts on any concurrent
+    /// commit to the table (`current_high_water != stage_seq`) and on any delete.
     pub(crate) fn transaction_has_conflict(
         &self,
         stage_seq: i64,
+        began: &Began,
         footprint: &std::collections::HashSet<u128>,
         footprint_complete: bool,
         write_set: &PkDigestSet,
         current_high_water: i64,
     ) -> bool {
+        let left = self.left_keys();
         let guard = self.pk_keyset_cache.lock();
         match guard.as_ref() {
+            _ if left.any_key_since(began) => true,
             // Trust the per-key stamps ONLY when the keyset is Exact, the
             // footprint is fully bounded, AND the keyset is not degraded — a
             // dropped / stale / unstamped entry (see `pk_keyset_occ_degraded`)
@@ -23317,14 +23398,15 @@ impl CayenneTableProvider {
                     .copied()
                     .chain(write_digests)
                     .any(|digest| {
-                        keyset
-                            .sequence_by_digest(digest)
-                            .is_some_and(|seq| seq > stage_seq)
+                        left.key_since(began, digest)
+                            || keyset
+                                .sequence_by_digest(digest)
+                                .is_some_and(|seq| seq > stage_seq)
                     })
             }
             // Bloom / cleared / degraded keyset, or an incomplete footprint:
             // conservative per-table fallback.
-            _ => current_high_water != stage_seq,
+            _ => left.some_key_since(began) || current_high_water != stage_seq,
         }
     }
 
@@ -32970,6 +33052,7 @@ impl CayenneTableProvider {
                     // dropped during it, leaves the table refusing work until it is
                     // reloaded.
                     let fence = RefuseWorkUnlessReloaded(Some(self));
+                    self.left_keys().note_unknown();
                     self.refresh_deletion_cache()
                         .await
                         .map_err(|source| Error::Catalog { source })?;
@@ -46013,10 +46096,14 @@ impl CayenneTableProvider {
         // before the durable delete for the reason documented on it.
         let sink = self.taint_row_count_exactness(Arc::new(sink));
 
+        let unknown = self.left_keys().note_unknown();
         let file_deleted = sink
             .delete_from(Arc::new(util::session_state::task_context()))
             .await
             .map_err(retention_failed)?;
+        if file_deleted == 0 {
+            self.left_keys().take_back(unknown);
+        }
 
         // The sink above addresses durable Vortex files and catalog-inlined rows, so a
         // row resident in the RAM mem-tier is in neither — and under `mode: memory`
@@ -48692,6 +48779,7 @@ impl CayenneTableProvider {
             message: format!("Failed to reload deletion vectors during refresh: {e}"),
         })?;
 
+        self.left_keys().note_unknown();
         self.pk_deletion_strategy
             .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
         self.record_reloaded_tombstones(&fresh_strategy);
@@ -49130,6 +49218,7 @@ impl CayenneTableProvider {
         };
 
         let _fence = self.listing_fence.write().await;
+        self.left_keys().note_unknown();
         self.pk_deletion_strategy
             .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
         self.record_reloaded_tombstones(&fresh_strategy);
@@ -51019,6 +51108,28 @@ impl CayenneTableProvider {
             .iter()
             .map(|(_, keys)| Arc::clone(keys))
             .collect()
+    }
+
+    /// Waits until every write that has taken its turn to publish by now has
+    /// published or been abandoned; `false` after [`STAGED_WRITE_DRAIN_TIMEOUT`].
+    /// Call it under the write lock, once no staging append is in flight: a write
+    /// takes its turn before it, under it, or while its append is in flight. Wait
+    /// without the lock: a write may need it again before its record commits.
+    pub(crate) fn writes_so_far_published(
+        &self,
+    ) -> impl std::future::Future<Output = bool> + Send + 'static {
+        let orders = [&self.publish_order, &self.visible_later_order]
+            .map(|order| (Arc::clone(order), order.next.load(Ordering::Acquire)));
+        async move {
+            let published = async {
+                for (order, next) in orders {
+                    order.wait_for_turns_before(next).await;
+                }
+            };
+            tokio::time::timeout(STAGED_WRITE_DRAIN_TIMEOUT, published)
+                .await
+                .is_ok()
+        }
     }
 
     fn has_unpublished_key_deletes(&self) -> bool {
@@ -54192,6 +54303,7 @@ impl CayenneTableProvider {
     pub async fn show_batch_whole(&self, before: Option<BeforeBatch>) -> PartlyVisibleBatch {
         let batches = &self.scan_view_cache.batches;
         let whole = Arc::clone(&batches.whole).write_owned().await;
+        let turn = PublishTurn::take(&self.visible_later_order);
         let write_turnover = self.write_admission.turnover();
         let shown_at = Instant::now();
         {
@@ -54208,6 +54320,7 @@ impl CayenneTableProvider {
             table: self.table_metadata.table_name.clone(),
             shown_at,
             _whole: whole,
+            _turn: turn,
         }
     }
 
@@ -55089,6 +55202,7 @@ impl CayenneTableProvider {
             let base_sequence = self.reserve_sequences_local(2).await?;
             let (delete_sequence, data_sequence) = (base_sequence, base_sequence + 1);
             tombstones.stamp(delete_sequence);
+            self.left_keys().note_unknown();
             // retain_after(MAX) empties the current tier (version+1, epoch
             // preserved); appending the fresh segment onto that (version+2) and
             // storing ONCE makes the replace a single atomic swap.
@@ -55525,18 +55639,19 @@ impl CayenneTableProvider {
             return Ok(None);
         }
         let _permit = self.admit_write()?;
-        self.ensure_no_incomplete_write().await?;
         let write_start = Instant::now();
         // Serialize with every other writer (the upsert mem path holds this
         // guard across its drain + append), so sequence reservation order
         // matches sub-batch apply order within a burst.
         let write_guard = self.write_lock_arc().lock_owned().await;
+        self.ensure_no_incomplete_write().await?;
 
         let Some((deletions, key_count, incoming_bytes)) =
             self.cdc_delete_intents_from_batch(delete_rows)?
         else {
             return Ok(None);
         };
+        self.note_deleted_rows(delete_rows)?;
 
         // Same admission sequence as the upsert mem path: per-table byte cap
         // spill (double-checked under the checkpoint lock), then global-budget
@@ -57880,6 +57995,7 @@ impl CayenneTableProvider {
                 removed_rows = removed_rows.saturating_add(batch.num_rows() as u64);
             }
         }
+        self.left_keys().note_unknown();
         if let Some(source_epoch) = self.discard_mem_tier().await? {
             self.fire_slot_advancer(source_epoch).await;
         }
@@ -58000,6 +58116,9 @@ impl CayenneTableProvider {
                 if match_count == 0 {
                     return Ok(batch.clone());
                 }
+                let matched_rows = arrow::compute::filter_record_batch(batch, &matched)?;
+                self.note_deleted_rows(&matched_rows)
+                    .map_err(datafusion_common::DataFusionError::from)?;
 
                 // A tier holding an upsert history carries superseded versions that
                 // no scan serves. Removing one is harmless — it is invisible either
@@ -58011,7 +58130,6 @@ impl CayenneTableProvider {
                 // of the tier. With no tombstone anywhere every row is visible and
                 // even that probe is skipped.
                 shard_visible = shard_visible.saturating_add(if tier_has_tombstones {
-                    let matched_rows = arrow::compute::filter_record_batch(batch, &matched)?;
                     self.filter_inlined_batch_for_deletions(
                         matched_rows,
                         data_sequence,
@@ -67585,6 +67703,14 @@ impl Default for PublishOrder {
     }
 }
 
+impl PublishOrder {
+    async fn wait_for_turns_before(&self, turn: u64) {
+        let mut ended = self.ended.subscribe();
+        // The sender lives in `self`, so it never closes.
+        let _ = ended.wait_for(|(through, _)| *through + 1 >= turn).await;
+    }
+}
+
 /// An inline entry a committed record added, for a caller that publishes it
 /// under fences it holds
 /// ([`CayenneTableProvider::publish_inline_appends_under_held_fence`]).
@@ -67636,11 +67762,7 @@ impl PublishTurn {
 
     /// Wait until every earlier turn has ended.
     async fn wait(&self) {
-        let mut ended = self.order.ended.subscribe();
-        // The sender lives in `order`, which this turn holds, so it never closes.
-        let _ = ended
-            .wait_for(|(through, _)| *through + 1 >= self.turn)
-            .await;
+        self.order.wait_for_turns_before(self.turn).await;
     }
 }
 
@@ -68159,12 +68281,15 @@ impl CayenneTableProvider {
         .with_scan_input_version(Arc::clone(&self.scan_input_version))
         .with_owner(self.clone_for_write());
 
+        let unknown = self.left_keys().note_unknown();
         let deleted = sink
             .delete_by_key_hash_probe(&ctx, &all_tables, matched_keys, key_columns)
             .await
             .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
         if deleted > 0 {
             self.clear_cached_pk_keyset();
+        } else {
+            self.left_keys().take_back(unknown);
         }
         Ok(deleted)
     }
@@ -75620,7 +75745,7 @@ mod tests {
                 let token = table.transaction_write_token().await;
                 txn.register(
                     table.table_id().to_owned(),
-                    token,
+                    token.clone(),
                     table.clone_for_write_operations(),
                 );
                 let batch = id_value_batch(table.table_schema(), &[1, 2], &[10, 20]);
@@ -79141,6 +79266,7 @@ mod tests {
         // A full-refresh overwrite atomically REPLACES the tier.
         let b3 = int64_id_batch(&[10, 20, 30, 40]);
         let bytes3 = b3.get_array_memory_size() as u64;
+        let writer = provider.write_lock().lock().await;
         provider
             .write_batches_memory_mode(
                 vec![b3],
@@ -79150,6 +79276,7 @@ mod tests {
             )
             .await
             .expect("overwrite");
+        drop(writer);
         assert_eq!(
             scan_sorted_ids(&provider).await,
             vec![10, 20, 30, 40],
@@ -116237,6 +116364,8 @@ mod tests {
         let footprint: HashSet<u128> = HashSet::from([digest]);
         let empty_write_set = crate::provider::pk_index::PkDigestSet::with_capacity(0);
         let stage_seq = 5_i64;
+        let _writer = provider.write_lock().lock().await;
+        let began = provider.left_keys().begin();
         let current_high_water = 7_i64; // a concurrent commit advanced it
 
         // Consistent keyset (not degraded): per-key OCC correctly sees id=1
@@ -116245,6 +116374,7 @@ mod tests {
         assert!(
             !provider.transaction_has_conflict(
                 stage_seq,
+                &began,
                 &footprint,
                 true,
                 &empty_write_set,
@@ -116259,6 +116389,7 @@ mod tests {
         assert!(
             provider.transaction_has_conflict(
                 stage_seq,
+                &began,
                 &footprint,
                 true,
                 &empty_write_set,
@@ -116284,6 +116415,7 @@ mod tests {
         assert!(
             !provider.transaction_has_conflict(
                 stage_seq,
+                &began,
                 &footprint,
                 true,
                 &empty_write_set,
@@ -116309,6 +116441,7 @@ mod tests {
         assert!(
             provider.transaction_has_conflict(
                 stage_seq,
+                &began,
                 &footprint,
                 true,
                 &empty_write_set,
@@ -116805,9 +116938,12 @@ mod tests {
             .map(|(digest, _)| digest)
             .collect();
         let stage_seq = provider.sequence_high_water().await;
+        let writer = provider.write_lock().lock().await;
+        let began = provider.left_keys().begin();
         assert!(
             !provider.transaction_has_conflict(
                 stage_seq,
+                &began,
                 &footprint,
                 true,
                 &write_set,
@@ -116816,6 +116952,7 @@ mod tests {
             "precondition: per-key OCC is in force, so a commit to another key alone does \
              not conflict"
         );
+        drop(writer);
 
         provider
             .checkpoint_mem_tier()
@@ -116830,8 +116967,10 @@ mod tests {
             "precondition: the checkpoint moved key 7 out of the inline corpus"
         );
         let current = provider.sequence_high_water().await;
+        let _writer = provider.write_lock().lock().await;
         assert!(
-            provider.transaction_has_conflict(stage_seq, &footprint, true, &write_set, current),
+            provider
+                .transaction_has_conflict(stage_seq, &began, &footprint, true, &write_set, current),
             "a transaction that planned against key 7's inline row must conflict once a \
              checkpoint has moved it into a file"
         );
@@ -118680,6 +118819,7 @@ mod tests {
 
     mod cancelled_inline_write;
     mod datalake_merge_during_manifest_read;
+    mod deleted_key_conflicts;
     mod final_key_append_compaction;
     mod full_rewrite_statistics;
     mod grouped_inline_checkpoint;
