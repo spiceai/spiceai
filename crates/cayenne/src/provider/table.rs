@@ -59357,7 +59357,17 @@ impl CayenneTableProvider {
         }
         let project = |rows: &RecordBatch| -> datafusion_common::Result<RecordBatch> {
             let projected = if let Some(proj) = effective_projection {
-                rows.project(proj).map_err(|e| {
+                // The cast below gives a column the batch lacks as NULL, as it
+                // does for a scan with no projection.
+                match Self::stored_places_by_name(
+                    rows.schema_ref().fields(),
+                    proj,
+                    proj_schema.fields(),
+                ) {
+                    None => rows.project(proj),
+                    Some(by_name) => rows.project(&by_name),
+                }
+                .map_err(|e| {
                     datafusion_common::DataFusionError::Execution(format!(
                         "Failed to project in-memory CDC tier batch for table {}: {e}",
                         self.table_metadata.table_name
@@ -59416,6 +59426,34 @@ impl CayenneTableProvider {
                 None,
             )?,
         ))
+    }
+
+    /// Where a batch the in-memory tier stores holds the columns a scan
+    /// projects, for a batch that does not hold each of them at its place in
+    /// the table's schema; `None` for a batch that does, which is projected by
+    /// place.
+    ///
+    /// The tier keeps the rows written before a column was added as they were
+    /// written, so a batch can lack a column the schema has. `places` are the
+    /// projected columns' places in the table's schema and `projected` their
+    /// fields, in the same order. The columns are picked by name, in that
+    /// order, and a column the batch lacks has no place.
+    fn stored_places_by_name(
+        stored: &arrow_schema::Fields,
+        places: &[usize],
+        projected: &arrow_schema::Fields,
+    ) -> Option<Vec<usize>> {
+        let in_place = places.iter().zip(projected).all(|(&place, field)| {
+            stored
+                .get(place)
+                .is_some_and(|stored| stored.name() == field.name())
+        });
+        (!in_place).then(|| {
+            projected
+                .iter()
+                .filter_map(|field| stored.find(field.name()).map(|(place, _)| place))
+                .collect()
+        })
     }
 
     /// A scan of `batches`, spread over up to `target_partitions` partitions,
@@ -108555,7 +108593,12 @@ mod tests {
                                     None,
                                     Some(later),
                                 ])),
-                                Arc::new(Int64Array::from(vec![Some(40), Some(50), None, Some(70)])),
+                                Arc::new(Int64Array::from(vec![
+                                    Some(40),
+                                    Some(50),
+                                    None,
+                                    Some(70),
+                                ])),
                             ],
                         )
                         .expect("rows with the column"),
@@ -108588,9 +108631,8 @@ mod tests {
                             .map(|differs| format!("{name}: {differs}")),
                     );
                     let table = || ctx.read_table(Arc::clone(&provider) as Arc<dyn TableProvider>);
-                    let every_column: std::result::Result<Rows, String> = answered(table())
-                        .await
-                        .map(|rows| {
+                    let every_column: std::result::Result<Rows, String> =
+                        answered(table()).await.map(|rows| {
                             rows.into_iter()
                                 .map(|row| vec![row[0].clone(), row[2].clone()])
                                 .collect()
@@ -110889,7 +110931,12 @@ mod tests {
         for projection in &projections {
             let mut expected: Vec<Vec<Option<String>>> = rows
                 .iter()
-                .map(|row| projection.iter().map(|&column| row[column].clone()).collect())
+                .map(|row| {
+                    projection
+                        .iter()
+                        .map(|&column| row[column].clone())
+                        .collect()
+                })
                 .collect();
             expected.sort();
             let expected: std::result::Result<Scanned, String> = Ok((
@@ -123975,6 +124022,60 @@ mod tests {
             CayenneTableProvider::branch_int64_pk_range(&plan, &[0, 1]),
             None,
             "multi-column PK must never be skipped at plan time"
+        );
+    }
+
+    /// A scan of a table of `id`, `v` and `w` projects a stored batch by place
+    /// where the batch holds each projected column at its place, and by name
+    /// where it lacks one or holds one elsewhere. A column the batch lacks
+    /// has no place in it.
+    #[test]
+    fn a_stored_batch_is_projected_by_place_unless_a_projected_column_is_absent_or_elsewhere() {
+        const TABLE: [&str; 3] = ["id", "v", "w"];
+        let fields = |names: &[&str]| -> arrow_schema::Fields {
+            names
+                .iter()
+                .map(|name| arrow_schema::Field::new(*name, DataType::Int64, true))
+                .collect()
+        };
+        let cases: [(&[&str], &[usize], Option<&[usize]>); 14] = [
+            // The batch holds every column at its place.
+            (&["id", "v", "w"], &[], None),
+            (&["id", "v", "w"], &[2], None),
+            (&["id", "v", "w"], &[2, 0], None),
+            (&["id", "v", "w"], &[0, 1, 2], None),
+            // The batch was written before `w` was added.
+            (&["id", "v"], &[], None),
+            (&["id", "v"], &[0], None),
+            (&["id", "v"], &[1, 0], None),
+            (&["id", "v"], &[2], Some(&[])),
+            (&["id", "v"], &[2, 0], Some(&[0])),
+            (&["id", "v"], &[1, 2, 0], Some(&[1, 0])),
+            (&["id", "v"], &[0, 1, 2], Some(&[0, 1])),
+            // The batch holds a projected column at another place.
+            (&["v", "id"], &[0], Some(&[1])),
+            (&["v", "id"], &[1, 0], Some(&[0, 1])),
+            (&["w", "id", "v"], &[2, 1], Some(&[0, 2])),
+        ];
+        let mut wrong = Vec::new();
+        for (stored, places, expected) in cases {
+            let projected: Vec<&str> = places.iter().map(|place| TABLE[*place]).collect();
+            let picked = CayenneTableProvider::stored_places_by_name(
+                &fields(stored),
+                places,
+                &fields(&projected),
+            );
+            if picked.as_deref() != expected {
+                wrong.push(format!(
+                    "a batch of {stored:?} projected to {projected:?} is read at {picked:?}, not {expected:?}"
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of 14 cases:\n{}",
+            wrong.len(),
+            wrong.join("\n")
         );
     }
 
