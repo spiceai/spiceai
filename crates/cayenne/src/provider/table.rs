@@ -52500,31 +52500,13 @@ impl CayenneTableProvider {
         Ok(adapted)
     }
 
-    /// `batch`, a batch of the in-memory tier, laid out as `live_schema`, the
-    /// table's, for the filters a delete plans against that schema.
-    ///
-    /// The tier keeps the rows written before a column was widened as they
-    /// were written, and a filter of the table's types fails on them, or
-    /// reads another column where one was added. A batch that has the schema
-    /// already is borrowed: one comparison of the fields, no cast and no copy.
-    /// The batch the tier holds is not changed.
-    fn mem_tier_batch_as<'batch>(
-        &self,
-        batch: &'batch RecordBatch,
-        live_schema: &SchemaRef,
-    ) -> Result<Cow<'batch, RecordBatch>> {
-        if batch.schema_ref().fields() == live_schema.fields() {
-            return Ok(Cow::Borrowed(batch));
-        }
-        self.adapt_stored_batch_to(batch.clone(), live_schema, "In-memory")
-            .map(Cow::Owned)
-    }
-
     /// The columns, by their place in the schema `filters` were planned
-    /// against, that the filters read.
-    fn columns_read_by(filters: &[Arc<dyn PhysicalExpr>]) -> Vec<usize> {
+    /// against, that the filters read, in order.
+    fn columns_read_by<'filter>(
+        filters: impl IntoIterator<Item = &'filter Arc<dyn PhysicalExpr>>,
+    ) -> Vec<usize> {
         let mut columns: Vec<usize> = filters
-            .iter()
+            .into_iter()
             .flat_map(datafusion_physical_expr::utils::collect_columns)
             .map(|column| column.index())
             .collect();
@@ -52533,45 +52515,157 @@ impl CayenneTableProvider {
         columns
     }
 
-    /// [`Self::mem_tier_batch_as`] for the filters that decide which rows a
-    /// statement removes or replaces (`decides`), which read the columns
-    /// `read` of `live_schema`.
+    /// The field of `live_schema` at `column`, a place a filter planned
+    /// against that schema reads.
+    fn field_a_filter_reads<'schema>(
+        &self,
+        live_schema: &'schema SchemaRef,
+        column: usize,
+    ) -> Result<&'schema arrow_schema::FieldRef> {
+        live_schema.fields().get(column).ok_or_else(|| {
+            InternalSnafu {
+                table: self.table_metadata.table_name.clone(),
+                message: format!(
+                    "A filter reads column {column} of a schema of {} columns",
+                    live_schema.fields().len()
+                ),
+            }
+            .build()
+        })
+    }
+
+    /// `batch`, a batch of the in-memory tier, as filters planned against
+    /// `live_schema`, the table's, read it. `read` is the columns those
+    /// filters read ([`Self::columns_read_by`]).
+    ///
+    /// The tier keeps the rows written before a column was widened as they
+    /// were written, and a filter of the table's types fails on them, or
+    /// reads another column where one was added. Each column in `read` is
+    /// laid out as the schema has it: a widened column is cast and a column
+    /// the schema added is NULL. No other column is adapted. It keeps its
+    /// place as it is stored, so a stored value the table's type cannot hold
+    /// fails no filter that does not read it, and a column the schema added
+    /// is a NULL column there. The rows, and their order, are those of
+    /// `batch`.
+    ///
+    /// A batch that has the schema already is borrowed: one comparison of the
+    /// fields, no cast and no copy. The batch the tier holds is not changed.
+    fn mem_tier_batch_read_as<'batch>(
+        &self,
+        batch: &'batch RecordBatch,
+        live_schema: &SchemaRef,
+        read: &[usize],
+    ) -> Result<Cow<'batch, RecordBatch>> {
+        if batch.schema_ref().fields() == live_schema.fields() {
+            return Ok(Cow::Borrowed(batch));
+        }
+        let rows = arrow::array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+        let stored_fields = batch.schema_ref().fields();
+
+        let mut read_fields = Vec::with_capacity(read.len());
+        let mut stored_read_fields = Vec::with_capacity(read.len());
+        let mut stored_read = Vec::with_capacity(read.len());
+        for &column in read {
+            let field = self.field_a_filter_reads(live_schema, column)?;
+            read_fields.push(Arc::clone(field));
+            if let Some((stored, stored_field)) = stored_fields.find(field.name()) {
+                stored_read_fields.push(Arc::clone(stored_field));
+                stored_read.push(Arc::clone(batch.column(stored)));
+            }
+        }
+        let read_as = self.adapt_stored_batch_to(
+            RecordBatch::try_new_with_options(
+                Arc::new(arrow_schema::Schema::new(stored_read_fields)),
+                stored_read,
+                &rows,
+            )?,
+            &Arc::new(arrow_schema::Schema::new(read_fields)),
+            "In-memory",
+        )?;
+
+        let mut fields = Vec::with_capacity(live_schema.fields().len());
+        let mut columns = Vec::with_capacity(live_schema.fields().len());
+        for (column, field) in live_schema.fields().iter().enumerate() {
+            if let Ok(read) = read.binary_search(&column) {
+                fields.push(Arc::clone(field));
+                columns.push(Arc::clone(read_as.column(read)));
+            } else if let Some((stored, stored_field)) = stored_fields.find(field.name()) {
+                fields.push(Arc::clone(stored_field));
+                columns.push(Arc::clone(batch.column(stored)));
+            } else {
+                fields.push(Arc::new(Field::new(field.name(), DataType::Null, true)));
+                columns.push(arrow::array::new_null_array(
+                    &DataType::Null,
+                    batch.num_rows(),
+                ));
+            }
+        }
+        Ok(Cow::Owned(RecordBatch::try_new_with_options(
+            Arc::new(arrow_schema::Schema::new(fields)),
+            columns,
+            &rows,
+        )?))
+    }
+
+    /// How many of `rows`, rows of a segment of the in-memory tier written at
+    /// `data_sequence`, a scan serves: those no later write replaced or
+    /// deleted. `deletions` is the tier's tombstones, `None` where it holds
+    /// none and a scan serves every row.
+    fn mem_tier_rows_served(
+        &self,
+        rows: RecordBatch,
+        data_sequence: i64,
+        deletions: Option<&InlinedDeletionMaps>,
+    ) -> Result<usize> {
+        let Some(deletions) = deletions else {
+            return Ok(rows.num_rows());
+        };
+        Ok(self
+            .filter_inlined_batch_for_deletions(rows, data_sequence, deletions)?
+            .map_or(0, |served| served.num_rows()))
+    }
+
+    /// [`Self::mem_tier_batch_read_as`] for the filters that decide which
+    /// rows a statement removes or replaces (`decides`). `served` answers how
+    /// many of some rows of `batch` a scan serves
+    /// ([`Self::mem_tier_rows_served`]).
     ///
     /// # Errors
     ///
-    /// A column the filters read holds a value the column's type cannot
-    /// hold, which reads as NULL under the table's schema (a timestamp too
-    /// far from 1970 for a finer unit): the filters cannot decide that row.
-    /// A column they do not read is not looked at.
+    /// A row a scan serves holds, in a column the filters read, a value the
+    /// column's type cannot hold, which reads as NULL under the table's
+    /// schema (a timestamp too far from 1970 for a finer unit): the filters
+    /// cannot decide that row. A column they do not read is not looked at.
+    /// Nor is a row no scan serves, a version of a key that a later write
+    /// replaced or deleted: whatever the filters answer for it, no scan
+    /// shows it before the statement or after.
     fn mem_tier_batch_decided_as<'batch>(
         &self,
         batch: &'batch RecordBatch,
         live_schema: &SchemaRef,
         read: &[usize],
         decides: crate::provider::WidenedValueDecides,
+        served: impl Fn(RecordBatch) -> Result<usize>,
     ) -> Result<Cow<'batch, RecordBatch>> {
-        let adapted = self.mem_tier_batch_as(batch, live_schema)?;
-        if let Cow::Owned(adapted) = &adapted {
+        let asked = self.mem_tier_batch_read_as(batch, live_schema, read)?;
+        if let Cow::Owned(read_as) = &asked {
             for &column in read {
-                let (Some(field), Some(read_as)) = (
-                    live_schema.fields().get(column),
-                    adapted.columns().get(column),
-                ) else {
-                    return InternalSnafu {
-                        table: self.table_metadata.table_name.clone(),
-                        message: format!(
-                            "A filter reads column {column} of a schema of {} columns",
-                            live_schema.fields().len()
-                        ),
-                    }
-                    .fail();
-                };
+                let field = self.field_a_filter_reads(live_schema, column)?;
                 // A column the schema added since has no stored value to lose.
                 let Some(stored) = batch.column_by_name(field.name()) else {
                     continue;
                 };
+                let read_column = read_as.column(column);
+                if read_column.logical_null_count() <= stored.logical_null_count() {
+                    continue;
+                }
+                let lost = arrow::compute::and(
+                    &arrow::compute::is_not_null(stored.as_ref())?,
+                    &arrow::compute::is_null(read_column.as_ref())?,
+                )?;
+                let holding = arrow::compute::filter_record_batch(batch, &lost)?;
                 ensure!(
-                    read_as.logical_null_count() <= stored.logical_null_count(),
+                    served(holding)? == 0,
                     crate::provider::UndecidableWidenedValueSnafu {
                         decides,
                         table: self.table_metadata.table_name.clone(),
@@ -52582,7 +52676,7 @@ impl CayenneTableProvider {
                 );
             }
         }
-        Ok(adapted)
+        Ok(asked)
     }
 
     /// [`Self::decode_and_filter_inlined_entry`] for each of `entries`, in parallel on
@@ -55068,6 +55162,8 @@ impl CayenneTableProvider {
         let read_columns = Self::columns_read_by(&physical);
         for shard in self.mem_tier.shards() {
             let current = shard.load_full();
+            let deletions = Self::mem_tier_has_tombstones(&current)
+                .then(|| Self::mem_tier_deletion_maps(&current));
             for segment in current.segments.iter() {
                 for batch in segment.batches.iter() {
                     let batch = self.mem_tier_batch_decided_as(
@@ -55075,6 +55171,13 @@ impl CayenneTableProvider {
                         &live_schema,
                         &read_columns,
                         crate::provider::WidenedValueDecides::Append,
+                        |rows| {
+                            self.mem_tier_rows_served(
+                                rows,
+                                segment.data_sequence,
+                                deletions.as_ref(),
+                            )
+                        },
                     )?;
                     if self
                         .delete_match_mask(&batch, &physical)?
@@ -57939,6 +58042,10 @@ impl CayenneTableProvider {
         // (write_lock held by the caller, so no append lands in between).
         let mut rows = DeletedRows::default();
         let live_schema = self.table_schema();
+        let shown_columns = shown
+            .as_ref()
+            .map(|shown| Self::columns_read_by(shown.expressions()))
+            .unwrap_or_default();
         for shard in self.mem_tier.shards().iter().map(ArcSwap::load_full) {
             if shard.is_empty() || shard.segments.is_empty() {
                 continue;
@@ -57947,7 +58054,8 @@ impl CayenneTableProvider {
                 rows.removed = rows.removed.saturating_add(batch.num_rows() as u64);
                 let shown = match shown.as_ref() {
                     Some(shown) => {
-                        let asked = self.mem_tier_batch_as(&batch, &live_schema)?;
+                        let asked =
+                            self.mem_tier_batch_read_as(&batch, &live_schema, &shown_columns)?;
                         Self::shown_row_count(&asked, Some(shown))
                     }
                     None => batch.num_rows(),
@@ -58056,6 +58164,10 @@ impl CayenneTableProvider {
         // changes the schema.
         let live_schema = self.table_schema();
         let read_columns = Self::columns_read_by(&physical_filters);
+        let shown_columns = shown
+            .as_ref()
+            .map(|shown| Self::columns_read_by(shown.expressions()))
+            .unwrap_or_default();
         let mut visible_deleted: u64 = 0;
         let mut shown_deleted: u64 = 0;
         let mut raw_removed: u64 = 0;
@@ -58090,6 +58202,13 @@ impl CayenneTableProvider {
                     &live_schema,
                     &read_columns,
                     crate::provider::WidenedValueDecides::DeleteOrUpdate,
+                    |rows| {
+                        self.mem_tier_rows_served(
+                            rows,
+                            data_sequence,
+                            tier_has_tombstones.then_some(&deletion_maps),
+                        )
+                    },
                 )?;
                 let Some(matched) = self.delete_match_mask(&asked, &physical_filters)? else {
                     return Ok(batch.clone());
@@ -58134,7 +58253,11 @@ impl CayenneTableProvider {
                             visible.num_rows(),
                             match shown.as_ref() {
                                 Some(shown) => {
-                                    let asked = self.mem_tier_batch_as(&visible, &live_schema)?;
+                                    let asked = self.mem_tier_batch_read_as(
+                                        &visible,
+                                        &live_schema,
+                                        &shown_columns,
+                                    )?;
                                     Self::shown_row_count(&asked, Some(shown))
                                 }
                                 None => visible.num_rows(),

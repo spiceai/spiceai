@@ -443,10 +443,15 @@ impl ShownFilter {
     /// are, and no row's value is the cause.
     pub(crate) fn answers_for_no_row(&self, schema: &SchemaRef) -> datafusion_common::Result<()> {
         let no_row = arrow::record_batch::RecordBatch::new_empty(Arc::clone(schema));
-        for form in std::iter::once(&self.filter).chain(&self.where_a_cast_fails) {
+        for form in self.expressions() {
             shown_filter_answers(form, &no_row)?;
         }
         Ok(())
+    }
+
+    /// The expressions the filter is asked as.
+    pub(crate) fn expressions(&self) -> impl Iterator<Item = &Arc<dyn PhysicalExpr>> {
+        std::iter::once(&self.filter).chain(&self.where_a_cast_fails)
     }
 
     /// For each row of `rows`, whether the delete counts it. `evaluations`
