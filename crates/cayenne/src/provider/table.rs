@@ -48248,7 +48248,27 @@ impl CayenneTableProvider {
             self.follow_head_within_deadline(previous).await?
         };
         let revision = followed.revision;
-        if loaded == revision && !reload_incomplete && !self.lacks_catalog_view() {
+        // The read just found this instance still the writer, so its own state
+        // is the head's, and holds the rows it has not committed. The committed
+        // state also holds a copy of the rows it sealed.
+        if !self.only_follows() {
+            self.loaded_revision.store(revision, Ordering::Release);
+            self.note_replica_current(read);
+            return Ok(HeadConfirmation::Current);
+        }
+        // A revision moves when a change is buffered, not when it commits, so
+        // only the pinned state tells whether this table serves the same one.
+        let serves = |state: Option<&ReplicaCatalogView>, state_revision: u64| match (state, &view)
+        {
+            (Some(state), Some(view)) => Arc::ptr_eq(&state.reader, &view.reader),
+            _ => state_revision == revision,
+        };
+        if loaded != u64::MAX
+            && serves(self.replica_catalog_view.load().as_deref(), loaded)
+            && !reload_incomplete
+            && !self.lacks_catalog_view()
+        {
+            self.loaded_revision.store(revision, Ordering::Release);
             self.note_replica_current(read);
             return Ok(HeadConfirmation::Current);
         }
@@ -48267,7 +48287,7 @@ impl CayenneTableProvider {
             let runs = load.runs.lock().take();
             self.adopt_followed(Some(&load.target), load.target.followed, runs)
                 .await?;
-            if load.target.followed.revision == revision {
+            if serves(Some(&load.target), load.target.followed.revision) {
                 self.note_replica_current(read);
                 return Ok(HeadConfirmation::Current);
             }
@@ -53270,8 +53290,14 @@ impl CayenneTableProvider {
         // version + structural epoch and is simply invisible to this capture. When
         // maintained aggregates are configured, `capture_mem_tier_aggregate_scan_state`
         // gates optimizer substitution on an even, unchanged seqlock generation.
-        let (mem_tier_shards, maintained_aggregate_epoch) =
-            self.capture_mem_tier_aggregate_scan_state();
+        //
+        // A table that only follows serves the committed state, which holds every
+        // row it sealed. The rows it never sealed were never acknowledged.
+        let (mem_tier_shards, maintained_aggregate_epoch) = if self.only_follows() {
+            (Vec::new(), None)
+        } else {
+            self.capture_mem_tier_aggregate_scan_state()
+        };
 
         // Capture the (deletion view, protected snapshot map, inlined data) triple
         // atomically under `scan_state_lock.read()`. This serializes with non-staged
@@ -118830,6 +118856,7 @@ mod tests {
     mod ndv_publish;
     mod object_native_append_during_compaction;
     mod object_native_follow_during_capture;
+    mod object_native_former_writer_mem_tier;
     mod object_native_index_run_reload;
     mod object_native_listing_statistics;
     mod object_native_replica_inline;

@@ -730,3 +730,164 @@ async fn a_cancelled_querys_late_follow_leaves_the_next_query_one_state() {
         "the third query's follow never overtook the second's"
     );
 }
+
+/// The instance writes the dataset again through a new table. A query of the
+/// table it replaced reads the log between a write's buffering and its commit;
+/// the next one serves the write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_table_serves_a_write_that_commits_after_a_scan_found_it_buffered() {
+    let Pair {
+        writer,
+        written,
+        successor,
+        ..
+    } = writer_and_replica().await;
+    written.set_replica_view_lag(Duration::ZERO);
+    written.table_writes.set(false);
+    written.table_writes.set(true);
+    let next = SessionContext::new();
+    let current = Arc::new(successor.open().await);
+    register(&next, &current);
+    // Reserves the sequence numbers the buffered write takes one of.
+    insert(&next, 31, 40).await;
+    assert_each_once(&ids(&writer).await, 40, "before the write");
+
+    let ((), commit) = crate::catalog::with_same_record_commits(insert(&next, 41, 50)).await;
+    assert_each_once(&ids(&writer).await, 40, "before the write commits");
+    commit
+        .commit_pending_for(successor.catalog.as_ref(), current.table_id())
+        .await
+        .expect("commit");
+    commit.publish().await;
+    commit.run().await;
+    assert_each_once(&ids(&next).await, 50, "of the table that writes");
+    assert_each_once(&ids(&writer).await, 50, "after the write commits");
+}
+
+/// As above, and the query that found the write buffered started loading a saved
+/// index run, which ends after the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_table_whose_index_loads_across_a_commit_serves_the_committed_write() {
+    const LIMIT: Duration = Duration::from_secs(30);
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let requests = Arc::new(FaultStore::new(Arc::clone(&bucket)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as _;
+    let catalog = open_catalog(&store, Access::Writer).await;
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder(TABLE)
+    );
+    let (queries, writes) = (SessionContext::new(), SessionContext::new());
+    let indexed = |ctx: &SessionContext| {
+        builder(&store, &data_url, &catalog, ctx)
+            .with_secondary_indexes(vec![vec!["version".to_string()]])
+    };
+    let add = async |ctx: &SessionContext, first: i64, last: i64| {
+        ctx.sql(&format!(
+            "INSERT INTO {TABLE} SELECT value AS id, value AS version \
+             FROM generate_series({first}, {last})"
+        ))
+        .await
+        .expect("plan the insert")
+        .collect()
+        .await
+        .expect("insert");
+    };
+    let earlier = Arc::new(
+        indexed(&queries)
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("version", DataType::Int64, false),
+                ])),
+                primary_key: vec!["id".to_string()],
+                on_conflict: Some(OnConflict::Upsert(
+                    datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                        "id".to_string(),
+                    ]),
+                )),
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    compaction_background_interval_ms: 0,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create the table"),
+    );
+    earlier.set_replica_view_lag(Duration::ZERO);
+    register(&queries, &earlier);
+    add(&queries, 1, 10).await;
+    earlier.checkpoint_inlined_data().await.expect("flush");
+    let table_id = earlier.table_id().to_string();
+    let saved = tokio::time::timeout(LIMIT, async {
+        loop {
+            let runs = catalog.list_index_runs(&table_id).await.expect("runs");
+            if let Some(run) = runs.into_iter().next() {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the table saves an index run");
+
+    earlier.table_writes.set(false);
+    earlier.table_writes.set(true);
+    let current = Arc::new(indexed(&writes).open(TABLE).await.expect("open the table"));
+    register(&writes, &current);
+    // Reserves the sequence numbers the buffered write takes one of.
+    add(&writes, 11, 20).await;
+    assert_each_once(&ids(&queries).await, 20, "before the write");
+
+    let run_name = format!("{}-copy", saved.run_name);
+    let saved_at = bucket
+        .list(None)
+        .map_ok(|object| object.location)
+        .try_filter(|path| std::future::ready(path.as_ref().ends_with(&saved.run_name)))
+        .try_next()
+        .await
+        .expect("list the bucket")
+        .expect("the saved run's file");
+    let copy = ObjectStorePath::from(saved_at.as_ref().replace(&saved.run_name, &run_name));
+    bucket.copy(&saved_at, &copy).await.expect("copy the run");
+    requests.gate_reads(move |path| *path == copy);
+    catalog
+        .register_index_run(&crate::metadata::IndexRunRecord { run_name, ..saved })
+        .await
+        .expect("save another run");
+
+    let ((), commit) = crate::catalog::with_same_record_commits(add(&writes, 21, 30)).await;
+    let session = queries.clone();
+    let query = tokio::spawn(async move { ids(&session).await });
+    tokio::time::timeout(LIMIT, requests.wait_gated(1))
+        .await
+        .expect("the query starts loading the run");
+    query.abort();
+    assert!(
+        query.await.is_err_and(|error| error.is_cancelled()),
+        "the query waits for the load"
+    );
+    commit
+        .commit_pending_for(catalog.as_ref(), &table_id)
+        .await
+        .expect("commit");
+    commit.publish().await;
+    commit.run().await;
+    let mut load = earlier
+        .replica_index_load
+        .lock()
+        .as_ref()
+        .expect("the load is pending")
+        .completion
+        .clone();
+    requests.open_reads();
+    tokio::time::timeout(LIMIT, load.wait_for(|done| *done))
+        .await
+        .expect("the load ends in time")
+        .expect("the load ran");
+    assert_each_once(&ids(&queries).await, 30, "after the write commits");
+}

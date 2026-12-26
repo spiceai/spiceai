@@ -74,6 +74,12 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   against the exact state it follows.
 - **Every read sees a consistent snapshot** of committed state, and a node's
   view only moves forward.
+- **A table that no longer writes its dataset serves only committed state.** A
+  writer whose lease renewal is late, while no other instance has committed,
+  still answers from its own state, buffered rows included. Once its role ends,
+  that table never writes again, and its queries drop the rows it only buffered.
+  Those were never acknowledged, so a row it served can disappear, and appear
+  again when the new writer commits it.
 - **A replica's query sees every commit acknowledged at least S (the view
   lag) before it started, except while a lookup index load is in progress.**
   Loading the lookup index is part of switching to a new version. A bounded
