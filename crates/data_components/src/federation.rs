@@ -5038,6 +5038,120 @@ mod tests {
         );
     }
 
+    /// A source that has no list type hands a list column back as JSON text, and
+    /// the SQL-federated scan decodes it into the declared type. The fork gives the
+    /// whole declared type to Arrow's JSON reader, so a list of structs is read. The
+    /// cast it replaces rebuilt each list from scalar items only: a list of structs
+    /// failed the query with "Unsupported list item type".
+    #[test]
+    fn a_federated_json_text_column_decodes_into_a_list_of_structs() {
+        use datafusion::arrow::array::{
+            Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
+        };
+        use datafusion::arrow::datatypes::Fields;
+        use datafusion_federation::schema_cast::record_convert::try_cast_to;
+
+        let item = DataType::Struct(Fields::from(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]));
+        let remote = Arc::new(Schema::new(vec![Field::new("l", DataType::Utf8, true)]));
+        let declared = Arc::new(Schema::new(vec![Field::new(
+            "l",
+            DataType::List(Arc::new(Field::new_list_field(item, true))),
+            true,
+        )]));
+
+        let text = StringArray::from(vec![
+            Some(r#"[{"a": 1, "b": "x"}, {"a": 2, "b": null}]"#),
+            None,
+            Some("[]"),
+        ]);
+        let batch = RecordBatch::try_new(remote, vec![Arc::new(text) as _])
+            .expect("a string batch matching its own schema");
+        let cast = try_cast_to(batch, declared).expect("JSON text of a list of structs decodes");
+
+        let lists = cast
+            .column(0)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .expect("the column was cast to a list");
+        assert_eq!(lists.len(), 3, "one list per input row");
+        assert!(lists.is_valid(0), "a JSON array is a list, not a NULL");
+        assert!(lists.is_null(1), "a NULL string stays a NULL list");
+        assert!(
+            lists.is_valid(2),
+            "an empty JSON array is a list, not a NULL"
+        );
+        assert_eq!(
+            lists.value(2).len(),
+            0,
+            "an empty JSON array is an empty list"
+        );
+
+        let first = lists.value(0);
+        let structs = first
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("the list items are structs");
+        let a = structs
+            .column_by_name("a")
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .expect("field `a` is an Int64 column");
+        let b = structs
+            .column_by_name("b")
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .expect("field `b` is a string column");
+        assert_eq!(
+            structs.null_count(),
+            0,
+            "both JSON objects are structs, not NULLs"
+        );
+        assert_eq!(a.null_count(), 0, "both structs have a number in field `a`");
+        assert_eq!(a.values().as_ref(), &[1, 2], "field `a` of the two structs");
+        assert!(b.is_valid(0), "field `b` of the first struct is a string");
+        assert_eq!(b.value(0), "x", "field `b` of the first struct");
+        assert!(b.is_null(1), "a JSON null field is a NULL");
+    }
+
+    /// A fixed-size list of two declares that every row holds two items. JSON text
+    /// with one item in a row and three in the next has four items in all, and the
+    /// cast the fork replaces put them back together as `[1, 2]` and `[3, 4]`: two
+    /// rows of the right size holding values of the wrong rows, and no error.
+    #[test]
+    fn a_federated_fixed_size_list_of_another_length_is_an_error_not_regrouped() {
+        use datafusion::arrow::array::{RecordBatch, StringArray};
+        use datafusion_federation::schema_cast::record_convert::try_cast_to;
+
+        let remote = Arc::new(Schema::new(vec![Field::new("l", DataType::Utf8, true)]));
+        let declared = Arc::new(Schema::new(vec![Field::new(
+            "l",
+            DataType::FixedSizeList(Arc::new(Field::new_list_field(DataType::Int64, true)), 2),
+            true,
+        )]));
+
+        let uneven = StringArray::from(vec![Some("[1]"), Some("[2, 3, 4]")]);
+        let batch = RecordBatch::try_new(Arc::clone(&remote), vec![Arc::new(uneven) as _])
+            .expect("a string batch matching its own schema");
+        assert!(
+            try_cast_to(batch, Arc::clone(&declared)).is_err(),
+            "rows of one and three items are not rows of two, even though the items add up to four"
+        );
+
+        // The control: rows that do hold two items each still decode.
+        let even = StringArray::from(vec![Some("[1, 2]"), Some("[3, 4]")]);
+        let batch = RecordBatch::try_new(remote, vec![Arc::new(even) as _])
+            .expect("a string batch matching its own schema");
+        let cast = try_cast_to(batch, declared).expect("two rows of two items decode");
+        assert_eq!(
+            datafusion::arrow::util::pretty::pretty_format_batches(&[cast])
+                .expect("the batch formats")
+                .to_string(),
+            "+--------+\n| l      |\n+--------+\n| [1, 2] |\n| [3, 4] |\n+--------+",
+            "each row keeps its own two items"
+        );
+    }
+
     /// A `TableSource` the federation analyzer recognises as federated, so a plan
     /// built on it is one the analyzer will try to wrap.
     fn federated_table_source() -> Arc<dyn TableSource> {

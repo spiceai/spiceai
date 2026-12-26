@@ -6980,7 +6980,7 @@ dependencies = [
 [[package]]
 name = "datafusion-federation"
 version = "0.4.2"
-source = "git+https://github.com/spiceai/datafusion-federation.git?rev=735f5e93b87c0a2fc605cd63a1577325b208dfdc#735f5e93b87c0a2fc605cd63a1577325b208dfdc"
+source = "git+https://github.com/spiceai/datafusion-federation.git?rev=2f2718eee669587e198c191ff2487d464b5c9392#2f2718eee669587e198c191ff2487d464b5c9392"
 dependencies = [
  "arrow-json",
  "async-stream",
@@ -7498,7 +7498,7 @@ dependencies = [
 [[package]]
 name = "datafusion-table-providers"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/datafusion-table-providers.git?rev=f4f17bef68bc87836e775d63a186339bc3f5829a#f4f17bef68bc87836e775d63a186339bc3f5829a"
+source = "git+https://github.com/spiceai/datafusion-table-providers.git?rev=ee41fd31d282a47b44006a3430a4df0ba20ec82b#ee41fd31d282a47b44006a3430a4df0ba20ec82b"
 dependencies = [
  "adbc_core",
  "adbc_driver_manager",

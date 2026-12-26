@@ -119,8 +119,8 @@ own section below — a count here would be one more thing to keep true by hand.
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
 | [datafusion](#datafusion) | `a9d2e906f651394d189cf162c204973fb15176bb` | `spiceai-56` |
 | [datafusion-ballista](#datafusion-ballista) | `ac39fd8a29832a739766a18b89ae1840196b6e54` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
-| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `735f5e93b87c0a2fc605cd63a1577325b208dfdc` | `sgrebnov/spiceai-56` (TEMPORARY: the branch is to be renamed `spiceai-56`) |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `f4f17bef68bc87836e775d63a186339bc3f5829a` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
+| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `2f2718eee669587e198c191ff2487d464b5c9392` | `sgrebnov/spiceai-56-update` (TEMPORARY: spiceai/datafusion-federation#100) |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `ee41fd31d282a47b44006a3430a4df0ba20ec82b` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
 | [iceberg-rust](#iceberg-rust) | `f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad` | `spiceai-0.11.0-df-56` |
@@ -704,14 +704,20 @@ Between `07f67f0` and `a5bec92` (also #151), it builds its `duckdb` features aga
 this workspace does not enable them.
 Between `1f12127` and `d97152b` (spiceai/datafusion-federation#98), `datafusion-federation` moves to DataFusion 56 and
 adds the federation rows at the end of the table.
+Between `735f5e9` and `2f2718e` (spiceai/datafusion-federation#100), it decodes a string column into a list or struct of
+any item type Arrow's JSON reader supports (the last federation row of the table).
+Between `f4f17be` and `ee41fd3` (also spiceai/datafusion-table-providers#151), `datafusion-table-providers` moves its
+federation pin to match, its Python package to the `datafusion` 56 package, and its ClickHouse pool asks the server for
+LZ4 responses; this workspace builds neither the Python package nor that pool.
 
 The federation pin adds [#95](https://github.com/spiceai/datafusion-federation/pull/95) on `109661c`: unnamed computed projection outputs retain their logical names when local table qualifiers are replaced with remote ones. Its test dependency pins match the DataFusion revision used here. It then adds [#96](https://github.com/spiceai/datafusion-federation/pull/96) on `300acfc`: a grouping-set aggregate federated beneath a node that stays local is not asked for its internal grouping id. It then adds [#97](https://github.com/spiceai/datafusion-federation/pull/97) on `c5f1094`: the two rows below for a sort pushed into the federated scan that the executor would not run, and a `DISTINCT ON ... ORDER BY` kept above a federated scan, with their tests (`sql/mod.rs`, `sql/executor.rs`, `analyzer/mod.rs`).
 
 The provider pin descends from `f103fe8`. Since `4a29207` ([#15580](https://github.com/spiceai/spiceai/pull/15580), which moved it for the `duckdb-rs` Brotli fix) it also carries table-providers #89, #90 and #93, described below. On top of those it adds [#101](https://github.com/spiceai/datafusion-table-providers/pull/101) for full source schemas in scan capability callbacks, [#102](https://github.com/spiceai/datafusion-table-providers/pull/102) for positional result nullability, and capability boundaries for nested DuckDB unions, unsupported MySQL FULL JOIN, computed MySQL HAVING predicates, and explicit NULL ordering that MySQL cannot preserve. Guards include `crates/data_components/src/function_support.rs::scan_filter_capability_uses_full_source_schema`, `test/spicescript/federated-result-columns.yaml`, and `test/spicescript/mysql-null-ordering.yaml`.
 
 spiceai/datafusion-table-providers#90 let a `SQLite` acceleration store a list of
-structs that only spiceai/datafusion-federation#92 (still open) can read back. The
-`SQLite` accelerator was removed in v2.5, so no Spice build reaches that half-change now.
+structs, and spiceai/datafusion-federation#100 carries the half that reads it back. The
+`SQLite` accelerator was removed in v2.5, so no Spice build writes such a column now; the
+read half has a row below, because every SQL-federated scan casts through it.
 
 These table-providers patches have no row, because no Spice build compiles or reaches them:
 everything under `core/src/duckdb/` (Spice reaches `DuckDB` through ADBC), the ClickHouse
@@ -725,7 +731,7 @@ have one (`44dba2c`). The insert fix of table-providers PR #73 is a move of its 
 and has its row under [sea-query](#sea-query). Changes upstream has as well have no row either:
 in table-providers, the MongoDB provider with its BSON types and field order, the MySQL character
 set, the PostgreSQL application name and quiet pool errors, and JSON read as text; in federation,
-the casts of lists, structs and intervals, the fallback provider and the public planner.
+the cast of intervals, the fallback provider and the public planner.
 
 | Patch | What breaks if it is lost | Loss | Guard |
 |---|---|---|---|
@@ -827,6 +833,7 @@ the casts of lists, structs and intervals, the fallback provider and the public 
 | A PostgreSQL `NUMERIC` value with more decimals than its column is rounded (table-providers, `5fd82a5`) | A pushed-down `AVG` or division over a `NUMERIC` column fails | silent (query failure) | `crates/runtime/tests/postgres/numeric_scale.rs::test_postgres_avg_rounds_to_declared_scale_instead_of_erroring` |
 | A PostgreSQL `NUMERIC` with no declared scale gets a fixed one, not the first row's (table-providers PR #53), and a `NUMERIC` result column is read into the type the plan expects (table-providers PR #74) | Values that need more decimals than the first row lose them, and a pushed-down `avg` or `sum` over a `bigint` column fails on 19-digit results | silent (wrong data); query failure | `crates/runtime/tests/postgres/numeric_scale.rs::test_postgres_undeclared_numeric_keeps_every_rows_decimals` for the scale, `::test_postgres_bigint_aggregates_read_into_the_planned_types` for the type |
 | The schema of a MongoDB collection merges the declared fields into those of the sampled documents, and an empty collection with none declared is an error that is tried again (table-providers, `4771490`, `16c57a7`) | A declared field that no sampled document has is missing, a declared type is ignored, and an empty collection loads with no columns and keeps none | silent (wrong schema) | `crates/runtime/tests/mongo/schema_registration.rs::no_accel_empty_collection_then_docs_added`, `::no_accel_declared_schema_collection_with_documents_uses_merged_schema`; `::no_accel_declared_columns_change_and_extend_the_sampled_schema` |
+| A string column is decoded into a list, large list, fixed-size list or struct as a whole by Arrow's JSON reader, with any item type that reader supports (`schema_cast/nested_cast.rs`; federation PR #100) | `SchemaCastScanExec` reads the JSON text a SQL-federated source without nested types returns for such a column. The cast this replaces rebuilt each list from scalar items: a list of structs fails the query with `Unsupported list item type`, and a fixed-size list whose JSON arrays have other lengths that add up to whole rows is regrouped across rows instead of refused | query failure; silent (wrong data) | `crates/data_components/src/federation.rs::a_federated_json_text_column_decodes_into_a_list_of_structs`, which decodes a list of two structs, a NULL and an empty array, and `::a_federated_fixed_size_list_of_another_length_is_an_error_not_regrouped`, which requires an error for rows of one and three items in a list of two, with rows of two as the control |
 
 ### Fixes for connectors behind ADBC
 
