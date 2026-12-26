@@ -2584,7 +2584,7 @@ impl HttpTableProvider {
 
     fn get_projected_schema(
         schema: &SchemaRef,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> DataFusionResult<SchemaRef> {
         let mut projected_schema = project_schema(schema, projection)?;
         if projected_schema.fields.is_empty() {
@@ -2637,7 +2637,7 @@ impl TableProvider for HttpTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -11886,7 +11886,7 @@ mod tests {
         );
         let full_schema = provider.schema();
         let projected =
-            HttpTableProvider::get_projected_schema(&full_schema, Some(&vec![])).expect("schema");
+            HttpTableProvider::get_projected_schema(&full_schema, Some(&[])).expect("schema");
         assert_eq!(
             projected.fields().len(),
             1,

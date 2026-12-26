@@ -614,13 +614,11 @@ pub(crate) fn renders_aggregate_order_by(name: &str) -> bool {
 
 /// Renders an aggregate's argument-list `ORDER BY` inside the `DuckDB` call.
 ///
-/// The unparser renders an aggregate `ORDER BY` only as `WITHIN GROUP` and drops
-/// every other one, so `array_agg(x ORDER BY y)` reaches `DuckDB` as `array_agg(x)`
-/// and comes back in whatever order `DuckDB` produced. `DuckDB` takes the ordering
-/// inside the call, as `DataFusion` does, so these aggregates keep both their
-/// pushdown and their order. Any other aggregate, or one without an `ORDER BY`, is
-/// `Ok(None)` and keeps the default rendering; `duckdb_can_translate_aggregate`
-/// does not federate a default rendering that would drop an ordering.
+/// `DuckDB` takes the ordering inside the call, as `DataFusion` does, so these
+/// aggregates keep both their pushdown and their order. Any other aggregate, or one
+/// without an `ORDER BY`, is `Ok(None)` and keeps the default rendering;
+/// `duckdb_can_translate_aggregate` keeps a call local whose ordering `DuckDB` would
+/// not be asked for this way.
 pub(crate) fn ordered_aggregate_to_sql(
     unparser: &datafusion::sql::unparser::Unparser,
     func_name: &str,
@@ -726,7 +724,6 @@ fn spice_array_fn_to_sql(
                         Some(num_elements),
                     )),
                     kind: ast::CastKind::DoubleColon,
-                    array: false,
                     format: None,
                 })
             }
@@ -744,7 +741,6 @@ fn spice_array_fn_to_sql(
                         Some(num_elements),
                     )),
                     kind: ast::CastKind::DoubleColon,
-                    array: false,
                     format: None,
                 })
             }
@@ -919,7 +915,6 @@ pub(crate) fn array_distance_to_sql(
                 Some(n),
             )),
             kind: ast::CastKind::DoubleColon,
-            array: false,
             format: None,
         }
     };

@@ -24,6 +24,7 @@ use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr::conjunction;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
+use datafusion_physical_expr::split_conjunction;
 use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::fmt_sql;
@@ -576,6 +577,18 @@ impl FileSource for VortexSource {
         self.vortex_predicate.as_ref().map(Arc::clone)
     }
 
+    /// Every conjunct pushed into the scan is evaluated on every row, except a dynamic
+    /// filter, which the opener may skip when Vortex cannot evaluate its current value.
+    fn exact_filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
+        let predicate = self.vortex_predicate.as_ref()?;
+        let exact: Vec<_> = split_conjunction(predicate)
+            .into_iter()
+            .filter(|conjunct| !contains_dynamic_filter(conjunct))
+            .map(Arc::clone)
+            .collect();
+        (!exact.is_empty()).then(|| conjunction(exact))
+    }
+
     /// Visits the pruning predicate, the predicate pushed into the Vortex scan (a subset of
     /// the pruning predicate's conjuncts, evaluated separately), and the projection.
     fn apply_expressions(
@@ -776,14 +789,53 @@ fn resolve_scan_concurrency(
 
 #[cfg(test)]
 mod tests {
+    use arrow_schema::DataType;
+    use arrow_schema::Field;
+    use arrow_schema::Schema;
     use datafusion_common::ColumnStatistics;
     use datafusion_common::Statistics;
     use datafusion_common::stats::Precision;
+    use datafusion_expr::Operator;
+    use datafusion_physical_expr::expressions::BinaryExpr;
+    use datafusion_physical_expr::expressions::Column;
+    use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
+    use datafusion_physical_expr::expressions::lit;
+    use vortex::VortexSessionDefault;
 
     use super::*;
 
     /// A ceiling high enough not to bind, for the cases under test.
     const UNCAPPED: usize = usize::MAX;
+
+    /// A static predicate Vortex evaluates on every row is exact, so the scan may derive
+    /// constants from it; a dynamic one is not, because the opener may skip it.
+    #[test]
+    fn exact_filter_keeps_static_conjuncts_only() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]));
+        let a: PhysicalExprRef = Arc::new(Column::new("a", 0));
+        let b: PhysicalExprRef = Arc::new(Column::new("b", 1));
+        let equals_one: PhysicalExprRef = Arc::new(BinaryExpr::new(a, Operator::Eq, lit(1_i64)));
+        let dynamic: PhysicalExprRef = Arc::new(DynamicFilterPhysicalExpr::new(vec![b], lit(true)));
+
+        let exact_filter = |filters: Vec<PhysicalExprRef>| {
+            VortexSource::new(TableSchema::from(&schema), VortexSession::default())
+                .try_pushdown_filters(filters, &ConfigOptions::default())
+                .expect("filters should be accepted")
+                .updated_node
+                .expect("an accepted filter should update the source")
+                .exact_filter()
+                .map(|filter| filter.to_string())
+        };
+
+        assert_eq!(
+            exact_filter(vec![Arc::clone(&equals_one), Arc::clone(&dynamic)]),
+            Some("a@0 = 1".to_string())
+        );
+        assert_eq!(exact_filter(vec![dynamic]), None);
+    }
 
     /// Best first in either direction, by exact and inexact bounds alike, after the
     /// files without a bound; equal files keep their order.

@@ -29,6 +29,9 @@ use datafusion::{
     physical_plan::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter},
     sql::unparser::dialect::{DefaultDialect, Dialect},
 };
+use datafusion_table_providers::sql::sql_provider_datafusion::{
+    UnknownEngineDialect, federation::holds_refused_array,
+};
 
 use super::{FlightSQLTable, query_to_stream};
 
@@ -65,7 +68,11 @@ impl SQLExecutor for FlightSQLTable {
     }
 
     fn dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(DefaultDialect {})
+        if self.spice_sql {
+            Arc::new(DefaultDialect {})
+        } else {
+            Arc::new(UnknownEngineDialect {})
+        }
     }
 
     fn can_execute_plan(&self, logical_plan: &LogicalPlan) -> bool {
@@ -75,6 +82,9 @@ impl SQLExecutor for FlightSQLTable {
         if let Some(func_supp) = self.function_support.as_ref()
             && contains_unsupported_functions(logical_plan, func_supp).unwrap_or(false)
         {
+            return false;
+        }
+        if holds_refused_array(logical_plan, self.dialect().as_ref()) {
             return false;
         }
 

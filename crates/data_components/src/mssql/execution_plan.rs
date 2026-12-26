@@ -58,7 +58,7 @@ pub struct SqlServerExecPlan {
 
 pub fn project_schema_safe(
     schema: &SchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
 ) -> DataFusionResult<SchemaRef> {
     let schema = match projection {
         Some(columns) => {
@@ -75,7 +75,7 @@ pub fn project_schema_safe(
 
 impl SqlServerExecPlan {
     pub fn new(
-        projections: Option<&Vec<usize>>,
+        projections: Option<&[usize]>,
         schema: &SchemaRef,
         table_reference: &TableReference,
         pool: Arc<SqlServerConnectionPool>,

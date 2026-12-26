@@ -22,8 +22,7 @@ use arrow::array::{
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::compute::concat;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
-use arrow_schema::{ArrowError, DataType, Field, Schema};
-use std::collections::HashMap;
+use arrow_schema::{ArrowError, DataType, Field, Metadata, Schema};
 use std::io::Write;
 use std::sync::Arc;
 
@@ -799,11 +798,10 @@ fn column_indices(batch: &RecordBatch, column_names: &[String]) -> Result<Vec<us
         .collect()
 }
 
-fn hashmap_to_string(map: &HashMap<String, String>, separator: &str) -> String {
-    let mut keys: Vec<_> = map.keys().collect();
-    keys.sort(); // To make this function reproducible
-    keys.iter()
-        .map(|k| format!("* {}: {}", k, map[*k]))
+fn metadata_to_string(metadata: &Metadata, separator: &str) -> String {
+    metadata
+        .iter()
+        .map(|(key, value)| format!("* {key}: {value}"))
         .collect::<Vec<_>>()
         .join(separator)
 }
@@ -839,7 +837,7 @@ pub fn table_schemas_to_markdown_table(table_schemas: Vec<(String, Schema)>) -> 
                 to_source_native_type_name(field.data_type()),
                 field.data_type(),
                 field.is_nullable(),
-                hashmap_to_string(field.metadata(), "<br>"),
+                metadata_to_string(field.metadata(), "<br>"),
             ));
         }
 
@@ -847,7 +845,7 @@ pub fn table_schemas_to_markdown_table(table_schemas: Vec<(String, Schema)>) -> 
         if !table_schema.metadata().is_empty() {
             sections.push(format!(
                 "Metadata:\n{}",
-                hashmap_to_string(table_schema.metadata(), "\n")
+                metadata_to_string(table_schema.metadata(), "\n")
             ));
         }
         sections.push(md_table.join("\n"));
@@ -1761,7 +1759,7 @@ Cras venenatis euismod malesuada.",
 
         let element_field = Arc::new(
             Field::new("value", DataType::Int32, false)
-                .with_metadata([("audit".to_string(), "zero_len".to_string())].into()),
+                .with_metadata([("audit".to_string(), "zero_len".to_string())]),
         );
 
         // List<i32> with mixed lengths + one parent NULL
@@ -1904,7 +1902,7 @@ Cras venenatis euismod malesuada.",
 
         let element_field = Arc::new(
             Field::new("value", DataType::Int32, false)
-                .with_metadata([("audit".to_string(), "zero_len_view".to_string())].into()),
+                .with_metadata([("audit".to_string(), "zero_len_view".to_string())]),
         );
 
         // ListView with mixed lengths + one parent NULL (3 lists)

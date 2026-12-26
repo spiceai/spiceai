@@ -152,7 +152,7 @@ impl Step {
 /// means the same, in `PostgreSQL` and in Spice's SQL dialect.
 const HISTORY: &[Step] = &[
     // Predicates whose NULL semantics a translation can lose.
-    no_change("DELETE FROM {t} WHERE grp NOT IN (1, NULL)").refused(),
+    no_change("DELETE FROM {t} WHERE grp NOT IN (1, NULL)"),
     no_change("UPDATE {t} SET qty = 0 WHERE NOT (grp = 1 OR grp IS NULL) AND grp IS NULL")
         .refused(),
     changes("DELETE FROM {t} WHERE grp IS NULL AND qty IS NULL").refused(),

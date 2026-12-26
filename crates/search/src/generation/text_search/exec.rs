@@ -47,12 +47,12 @@ impl FullTextSearchExec {
         index: &Arc<FullTextSearchFieldIndex>,
         query: String,
         schema: SchemaRef,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: Vec<LogicalExpr>,
         limit: usize,
     ) -> Result<Self, ArrowError> {
         let schema = match projection {
-            Some(proj) => Arc::new(schema.project(proj.as_slice())?),
+            Some(proj) => Arc::new(schema.project(proj)?),
             None => schema,
         };
 
@@ -220,18 +220,18 @@ impl TextMatchExec {
     pub fn try_new(
         index: &Arc<FullTextSearchFieldIndex>,
         query: String,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> Result<Self, ArrowError> {
         let schema = index.primary_key_schema();
         let schema = match projection {
-            Some(proj) => Arc::new(schema.project(proj.as_slice())?),
+            Some(proj) => Arc::new(schema.project(proj)?),
             None => schema,
         };
 
         Ok(Self {
             index: Arc::clone(index),
             query,
-            projection: projection.cloned(),
+            projection: projection.map(<[usize]>::to_vec),
             metrics: ExecutionPlanMetricsSet::new(),
             plan_properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(schema),

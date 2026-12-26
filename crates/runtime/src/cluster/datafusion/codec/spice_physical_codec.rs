@@ -1422,6 +1422,7 @@ mod tests {
             physical_plan_type: Some(PhysicalPlanType::Extension(PhysicalExtensionNode {
                 node: tagged,
                 inputs: Vec::new(),
+                plan_name: None,
             })),
         };
         let task_ctx = runtime.datafusion().ctx.state().task_ctx();

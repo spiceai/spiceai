@@ -739,7 +739,7 @@ impl EmbeddingTable {
     fn columns_to_embed(
         &self,
         base: &Arc<dyn TableProvider>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> Vec<String> {
         // Order of embedding columns in [`Self::Schema`] is alphabetical.
         match projection {
@@ -857,7 +857,7 @@ impl EmbeddingTable {
         &self,
         below: &Arc<dyn TableProvider>,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -876,7 +876,7 @@ impl EmbeddingTable {
                     .collect()
             });
             let (base_plan, predicate) =
-                Self::scan_below(below, state, base_projection.as_ref(), filters, limit).await?;
+                Self::scan_below(below, state, base_projection.as_deref(), filters, limit).await?;
             let Some(predicate) = predicate else {
                 return Ok(base_plan);
             };
@@ -898,7 +898,8 @@ impl EmbeddingTable {
             .collect();
 
         // Need to ensure base table gets the underlying column for each embedding column specified (as well as everything in the original [`projection`]).
-        let projection_for_base_table: Option<Vec<usize>> = match projection.cloned() {
+        let projection_for_base_table: Option<Vec<usize>> = match projection.map(<[usize]>::to_vec)
+        {
             None => None,
             Some(mut proj) => {
                 let mut base_cols = scan_embed_columns
@@ -920,7 +921,7 @@ impl EmbeddingTable {
         let (base_plan, predicate) = Self::scan_below(
             below,
             state,
-            projection_for_base_table.as_ref(),
+            projection_for_base_table.as_deref(),
             filters,
             limit,
         )
@@ -950,7 +951,7 @@ impl EmbeddingTable {
     async fn scan_below(
         below: &Arc<dyn TableProvider>,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<(Arc<dyn ExecutionPlan>, Option<Arc<dyn PhysicalExpr>>)> {
@@ -978,7 +979,7 @@ impl EmbeddingTable {
         let below_schema = below.schema();
         let scanned = projection
             .map(|requested| -> DataFusionResult<Vec<usize>> {
-                let mut scanned = requested.clone();
+                let mut scanned = requested.to_vec();
                 for column in predicate.column_refs() {
                     let idx = below_schema.index_of(column.name())?;
                     if !scanned.contains(&idx) {
@@ -988,7 +989,7 @@ impl EmbeddingTable {
                 Ok(scanned)
             })
             .transpose()?;
-        let plan = below.scan(state, scanned.as_ref(), &pushed, None).await?;
+        let plan = below.scan(state, scanned.as_deref(), &pushed, None).await?;
         let predicate =
             state.create_physical_expr(predicate, &DFSchema::try_from(plan.schema())?)?;
         Ok((plan, Some(predicate)))
@@ -1084,12 +1085,11 @@ impl TableLayer for EmbeddingTable {
         state: &dyn Session,
         args: ScanArgs<'a>,
     ) -> DataFusionResult<ScanResult> {
-        let projection = args.projection().map(<[usize]>::to_vec);
         let plan = self
             .scan_plan(
                 below,
                 state,
-                projection.as_ref(),
+                args.projection(),
                 args.filters().unwrap_or(&[]),
                 args.limit(),
             )

@@ -134,6 +134,7 @@ impl AvoidDerivedVectorColumnOnIndexRule {
         .with_projection(Some(proj))
         .with_filters(table_scan.filters.clone())
         .with_fetch(table_scan.fetch)
+        .with_skip(table_scan.skip)
         .build()?;
 
         // Build projection maintaining original column order. For `derived` columns, add NULL literal expressions.

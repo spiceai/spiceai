@@ -21,7 +21,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use app::AppBuilder;
 use arrow::{
-    array::{Int64Array, RecordBatch, StringArray},
+    array::{BooleanArray, Int64Array, RecordBatch, StringArray},
     util::pretty::pretty_format_batches,
 };
 use data_components::flight::FlightFactory;
@@ -177,11 +177,15 @@ async fn sidecar_substrait_connector_roundtrip() -> anyhow::Result<()> {
                 assert_eq!(actual.schema(), expected.schema(), "{sql}");
             }
         }
-        let unsupported = "SELECT id, value IN (SELECT value FROM other_orders) AS present FROM orders ORDER BY id";
-        let oracle_error = oracle.sql(unsupported).await?.collect().await.expect_err("projection IN is unsupported");
-        let remote_error = rows(&sidecar, unsupported).await.expect_err("projection IN is unsupported");
-        assert!(oracle_error.to_string().contains("Physical plan does not support logical expression InSubquery"), "{oracle_error}");
-        assert!(remote_error.to_string().contains("Physical plan does not support logical expression InSubquery"), "{remote_error}");
+        // By SQL's rules for `IN` over a list with a NULL: a NULL probe is unknown,
+        // and a probe found in the list is true.
+        let present = "SELECT id, value IN (SELECT value FROM other_orders) AS present FROM orders ORDER BY id";
+        let expected = RecordBatch::try_from_iter(vec![
+            ("id", Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as arrow::array::ArrayRef),
+            ("present", Arc::new(BooleanArray::from(vec![Some(true), None, Some(true), Some(true)]))),
+        ])?;
+        assert_same_rows(&oracle.sql(present).await?.collect().await?, std::slice::from_ref(&expected), present)?;
+        assert_same_rows(&rows(&sidecar, present).await?, &[expected], present)?;
 
         let explained = rows(&sidecar,
             "EXPLAIN SELECT l.id FROM orders l JOIN other_orders r ON l.id = r.id").await?;

@@ -694,6 +694,7 @@ impl Writer {
         Ok(PutResult {
             e_tag: Some(etag(&metadata)),
             version: None,
+            extensions: object_store::Extensions::default(),
         })
     }
 

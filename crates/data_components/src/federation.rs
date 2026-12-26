@@ -487,15 +487,18 @@ mod tests {
     /// issue reports and the one the join-input transform rebuilds.
     #[test]
     fn a_fetch_pushed_into_a_join_input_survives_unparsing() {
-        let left = LogicalPlanBuilder::scan_with_filters_fetch(
-            "left_table",
-            table_source(vec![
-                Field::new("id", DataType::Utf8, false),
-                Field::new("name", DataType::Utf8, true),
-            ]),
-            None,
-            vec![col("left_table.id").eq(lit("a"))],
-            Some(5),
+        let left = LogicalPlanBuilder::table_scan(
+            datafusion::logical_expr::TableScanBuilder::new(
+                "left_table",
+                table_source(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("name", DataType::Utf8, true),
+                ]),
+            )
+            .with_filters(vec![col("left_table.id").eq(lit("a"))])
+            .with_fetch(Some(5))
+            .build()
+            .expect("scan builds"),
         )
         .expect("scan left");
         let right = LogicalPlanBuilder::scan(
@@ -620,12 +623,14 @@ mod tests {
     /// the probe, bounded only when asked — the correlation's only qualifier is
     /// one the probe side also answers to.
     fn a_correlation_qualified_by_the_probe(fetch: Option<usize>) -> LogicalPlan {
-        let build = LogicalPlanBuilder::scan_with_filters_fetch(
-            "t",
-            table_source(exists_fetch_fields()),
-            None,
-            vec![],
-            fetch,
+        let build = LogicalPlanBuilder::table_scan(
+            datafusion::logical_expr::TableScanBuilder::new(
+                "t",
+                table_source(exists_fetch_fields()),
+            )
+            .with_fetch(fetch)
+            .build()
+            .expect("scan builds"),
         )
         .expect("scan build side")
         .build()
@@ -879,12 +884,15 @@ mod tests {
     /// the *right* input, so the outer query has to read `t2` and the `EXISTS`
     /// body `t1` — the same swap `RightSemi` and `RightAnti` take.
     fn a_right_mark_join(build_fetch: Option<usize>) -> LogicalPlan {
-        let build = LogicalPlanBuilder::scan_with_filters_fetch(
-            "t1",
-            table_source(exists_fetch_fields()),
-            Some(vec![0]),
-            vec![],
-            build_fetch,
+        let build = LogicalPlanBuilder::table_scan(
+            datafusion::logical_expr::TableScanBuilder::new(
+                "t1",
+                table_source(exists_fetch_fields()),
+            )
+            .with_projection(Some(vec![0]))
+            .with_fetch(build_fetch)
+            .build()
+            .expect("scan builds"),
         )
         .expect("scan build side")
         .build()
@@ -1045,11 +1053,12 @@ mod tests {
     /// A scan of `name(id)` carrying `name.id = 'x'` as a scan filter, and one
     /// without, for the `FULL JOIN` shapes below.
     fn filtered_id_scan(name: &str) -> LogicalPlan {
-        LogicalPlanBuilder::scan_with_filters(
-            name,
-            id_source(),
-            Some(vec![0]),
-            vec![col(format!("{name}.id")).eq(lit("x"))],
+        LogicalPlanBuilder::table_scan(
+            datafusion::logical_expr::TableScanBuilder::new(name, id_source())
+                .with_projection(Some(vec![0]))
+                .with_filters(vec![col(format!("{name}.id")).eq(lit("x"))])
+                .build()
+                .expect("scan builds"),
         )
         .expect("filtered scan")
         .build()
@@ -2412,11 +2421,12 @@ mod tests {
                 ]
             };
             let columns = (0..schema.len()).collect();
-            LogicalPlanBuilder::scan_with_filters(
-                name,
-                table_source(schema),
-                Some(columns),
-                filter.into_iter().collect(),
+            LogicalPlanBuilder::table_scan(
+                datafusion::logical_expr::TableScanBuilder::new(name, table_source(schema))
+                    .with_projection(Some(columns))
+                    .with_filters(filter.into_iter().collect::<Vec<_>>())
+                    .build()
+                    .expect("scan builds"),
             )
             .expect("scan")
         };
@@ -3110,12 +3120,14 @@ mod tests {
     /// A build side bounded by `fetch`, and the same one without it.
     fn semi_join_with_build_side_fetch(fetch: Option<usize>) -> LogicalPlan {
         semi_join_over_build(
-            LogicalPlanBuilder::scan_with_filters_fetch(
-                "build",
-                table_source(vec![Field::new("c", DataType::Utf8, false)]),
-                None,
-                Vec::<Expr>::new(),
-                fetch,
+            LogicalPlanBuilder::table_scan(
+                datafusion::logical_expr::TableScanBuilder::new(
+                    "build",
+                    table_source(vec![Field::new("c", DataType::Utf8, false)]),
+                )
+                .with_fetch(fetch)
+                .build()
+                .expect("scan builds"),
             )
             .expect("scan build")
             .build()
@@ -3646,6 +3658,12 @@ mod tests {
         }
     }
 
+    /// How often `sql` calls the random function, which `BigQuery` and `MySQL`
+    /// name `rand()`.
+    fn random_calls(sql: &str) -> usize {
+        sql.matches("random()").count() + sql.matches("rand()").count()
+    }
+
     /// The single-evaluation half of the volatile arm above, asserted separately
     /// because it is a different failure: inlining the producing expression at the
     /// point of use would also make the statement bind, while answering the query
@@ -3671,13 +3689,13 @@ mod tests {
                     continue;
                 }
                 let sql = unparse_with(dialect_name, dialect.as_ref(), &plan);
-                // The call renders as `random()`; a reference to its output renders as
+                // The call renders as `random()` or `rand()`; a reference to its output renders as
                 // a quoted identifier, so counting the unquoted call counts evaluations.
                 let quoted =
                     sql.matches("\"random()\"").count() + sql.matches("`random()`").count();
                 // Saturating so a dialect that renders the call some other way reports 0
                 // evaluations against the SQL rather than overflowing the subtraction.
-                let evaluations = sql.matches("random()").count().saturating_sub(quoted);
+                let evaluations = random_calls(&sql).saturating_sub(quoted);
                 assert_eq!(
                     evaluations, 1,
                     "{dialect_name}/{scope_kind}: the volatile call is evaluated {evaluations} \
@@ -3990,8 +4008,8 @@ mod tests {
                 "{dialect_name}: the predicate has to be applied from the SELECT that reads the \
                  derived table, not inside it beside the SELECT list it cannot see: {sql}"
             );
-            // The output is named `r`, so every `random()` in the SQL is a call.
-            let evaluations = sql.matches("random()").count();
+            // The output is named `r`, so every such call in the SQL is an evaluation.
+            let evaluations = random_calls(&sql);
             assert_eq!(
                 evaluations, 1,
                 "{dialect_name}: the volatile call is evaluated {evaluations} times, so the \
@@ -4136,8 +4154,8 @@ mod tests {
                     continue;
                 }
                 let sql = unparse_with(dialect_name, dialect.as_ref(), &plan);
-                // The output is named `r`, so every `random()` in the SQL is a call.
-                let evaluations = sql.matches("random()").count();
+                // The output is named `r`, so every such call in the SQL is an evaluation.
+                let evaluations = random_calls(&sql);
                 assert_eq!(
                     evaluations, 1,
                     "{arm}: the volatile call is evaluated {evaluations} times, so the rows are \
@@ -4170,6 +4188,34 @@ mod tests {
                 .expect("project")
                 .sort(vec![(col("r") + lit(1.0)).sort(true, true)])
                 .expect("sort")
+                .build()
+                .expect("build")
+        }
+        fn filter_scope(one: &str, two: &str) -> LogicalPlan {
+            LogicalPlanBuilder::scan("t", two_column_source(), None)
+                .expect("scan t")
+                .project(vec![
+                    col("t.a").alias(one),
+                    (col("t.a") + lit(1)).alias(two),
+                    random_call().alias("r"),
+                ])
+                .expect("project")
+                .filter(col("r").gt(lit(0.5)))
+                .expect("filter")
+                .build()
+                .expect("build")
+        }
+        // A projection that reads no output is a `SELECT` above the aggregate.
+        fn aggregate_scope(one: &str, two: &str) -> LogicalPlan {
+            LogicalPlanBuilder::scan("t", two_column_source(), None)
+                .expect("scan t")
+                .aggregate(
+                    vec![col("t.a").alias(one)],
+                    vec![count(col("t.a")).alias(two)],
+                )
+                .expect("aggregate")
+                .project(vec![lit(1)])
+                .expect("project")
                 .build()
                 .expect("build")
         }
@@ -4224,6 +4270,26 @@ mod tests {
                     ),
                 ),
                 (
+                    "filter scope",
+                    filter_scope(&one, &two),
+                    format!(
+                        "This feature is not implemented: Unparsing a filter on a \
+                         projection output that cannot be repeated is not supported when two outputs the derived table \
+                         exposes, {one} and {two}, become one name once the dialect shortens \
+                         each to at most 63 bytes"
+                    ),
+                ),
+                (
+                    "aggregate scope",
+                    aggregate_scope(&one, &two),
+                    format!(
+                        "This feature is not implemented: Cannot scope aggregate \
+                         projection when two outputs the derived table \
+                         exposes, {one} and {two}, become one name once the dialect shortens \
+                         each to at most 63 bytes"
+                    ),
+                ),
+                (
                     "projected EXISTS input",
                     exists_input(&one, &two),
                     "This feature is not implemented: A projected EXISTS input requires unique \
@@ -4255,6 +4321,8 @@ mod tests {
         let (one, two) = (format!("one_{ascii}"), format!("two_{ascii}"));
         for (shape, plan) in [
             ("sort scope", sort_scope(&one, &two)),
+            ("filter scope", filter_scope(&one, &two)),
+            ("aggregate scope", aggregate_scope(&one, &two)),
             ("projected EXISTS input", exists_input(&one, &two)),
         ] {
             let sql = unparse_with("postgres", &PostgreSqlDialect {}, &plan);
@@ -4400,7 +4468,7 @@ mod tests {
                 "{dialect_name}: the EXISTS body keeps a sort whose order nothing observes: {sql}"
             );
             assert_eq!(
-                sql.matches("random()").count(),
+                random_calls(&sql),
                 1,
                 "{dialect_name}: the volatile output has to be computed once: {sql}"
             );
@@ -5020,6 +5088,120 @@ mod tests {
         );
     }
 
+    /// A source that has no list type hands a list column back as JSON text, and
+    /// the SQL-federated scan decodes it into the declared type. The fork gives the
+    /// whole declared type to Arrow's JSON reader, so a list of structs is read. The
+    /// cast it replaces rebuilt each list from scalar items only: a list of structs
+    /// failed the query with "Unsupported list item type".
+    #[test]
+    fn a_federated_json_text_column_decodes_into_a_list_of_structs() {
+        use datafusion::arrow::array::{
+            Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
+        };
+        use datafusion::arrow::datatypes::Fields;
+        use datafusion_federation::schema_cast::record_convert::try_cast_to;
+
+        let item = DataType::Struct(Fields::from(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]));
+        let remote = Arc::new(Schema::new(vec![Field::new("l", DataType::Utf8, true)]));
+        let declared = Arc::new(Schema::new(vec![Field::new(
+            "l",
+            DataType::List(Arc::new(Field::new_list_field(item, true))),
+            true,
+        )]));
+
+        let text = StringArray::from(vec![
+            Some(r#"[{"a": 1, "b": "x"}, {"a": 2, "b": null}]"#),
+            None,
+            Some("[]"),
+        ]);
+        let batch = RecordBatch::try_new(remote, vec![Arc::new(text) as _])
+            .expect("a string batch matching its own schema");
+        let cast = try_cast_to(batch, declared).expect("JSON text of a list of structs decodes");
+
+        let lists = cast
+            .column(0)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .expect("the column was cast to a list");
+        assert_eq!(lists.len(), 3, "one list per input row");
+        assert!(lists.is_valid(0), "a JSON array is a list, not a NULL");
+        assert!(lists.is_null(1), "a NULL string stays a NULL list");
+        assert!(
+            lists.is_valid(2),
+            "an empty JSON array is a list, not a NULL"
+        );
+        assert_eq!(
+            lists.value(2).len(),
+            0,
+            "an empty JSON array is an empty list"
+        );
+
+        let first = lists.value(0);
+        let structs = first
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("the list items are structs");
+        let a = structs
+            .column_by_name("a")
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .expect("field `a` is an Int64 column");
+        let b = structs
+            .column_by_name("b")
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .expect("field `b` is a string column");
+        assert_eq!(
+            structs.null_count(),
+            0,
+            "both JSON objects are structs, not NULLs"
+        );
+        assert_eq!(a.null_count(), 0, "both structs have a number in field `a`");
+        assert_eq!(a.values().as_ref(), &[1, 2], "field `a` of the two structs");
+        assert!(b.is_valid(0), "field `b` of the first struct is a string");
+        assert_eq!(b.value(0), "x", "field `b` of the first struct");
+        assert!(b.is_null(1), "a JSON null field is a NULL");
+    }
+
+    /// A fixed-size list of two declares that every row holds two items. JSON text
+    /// with one item in a row and three in the next has four items in all, and the
+    /// cast the fork replaces put them back together as `[1, 2]` and `[3, 4]`: two
+    /// rows of the right size holding values of the wrong rows, and no error.
+    #[test]
+    fn a_federated_fixed_size_list_of_another_length_is_an_error_not_regrouped() {
+        use datafusion::arrow::array::{RecordBatch, StringArray};
+        use datafusion_federation::schema_cast::record_convert::try_cast_to;
+
+        let remote = Arc::new(Schema::new(vec![Field::new("l", DataType::Utf8, true)]));
+        let declared = Arc::new(Schema::new(vec![Field::new(
+            "l",
+            DataType::FixedSizeList(Arc::new(Field::new_list_field(DataType::Int64, true)), 2),
+            true,
+        )]));
+
+        let uneven = StringArray::from(vec![Some("[1]"), Some("[2, 3, 4]")]);
+        let batch = RecordBatch::try_new(Arc::clone(&remote), vec![Arc::new(uneven) as _])
+            .expect("a string batch matching its own schema");
+        assert!(
+            try_cast_to(batch, Arc::clone(&declared)).is_err(),
+            "rows of one and three items are not rows of two, even though the items add up to four"
+        );
+
+        // The control: rows that do hold two items each still decode.
+        let even = StringArray::from(vec![Some("[1, 2]"), Some("[3, 4]")]);
+        let batch = RecordBatch::try_new(remote, vec![Arc::new(even) as _])
+            .expect("a string batch matching its own schema");
+        let cast = try_cast_to(batch, declared).expect("two rows of two items decode");
+        assert_eq!(
+            datafusion::arrow::util::pretty::pretty_format_batches(&[cast])
+                .expect("the batch formats")
+                .to_string(),
+            "+--------+\n| l      |\n+--------+\n| [1, 2] |\n| [3, 4] |\n+--------+",
+            "each row keeps its own two items"
+        );
+    }
+
     /// A `TableSource` the federation analyzer recognises as federated, so a plan
     /// built on it is one the analyzer will try to wrap.
     fn federated_table_source() -> Arc<dyn TableSource> {
@@ -5251,7 +5433,7 @@ mod tests {
         async fn scan(
             &self,
             _state: &dyn Session,
-            _projection: Option<&Vec<usize>>,
+            _projection: Option<&[usize]>,
             _filters: &[Expr],
             _limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -5881,7 +6063,8 @@ mod tests {
             assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
         }
 
-        /// An executor that refuses `json_get_str` and says nothing about sorts.
+        /// An executor that refuses `json_get_str` and says nothing about sorts. It
+        /// answers `SELECT 1` over a table of three rows, and nothing else.
         struct SilentExecutor;
 
         #[async_trait]
@@ -5908,12 +6091,31 @@ mod tests {
 
             fn execute(
                 &self,
-                _query: &str,
-                _schema: SchemaRef,
+                query: &str,
+                schema: SchemaRef,
                 _filters: &[Arc<dyn datafusion::physical_plan::PhysicalExpr>],
             ) -> DataFusionResult<datafusion::physical_plan::SendableRecordBatchStream>
             {
-                Err(DataFusionError::NotImplemented("planning only".to_string()))
+                use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
+
+                if !query.starts_with("SELECT 1 FROM") {
+                    return Err(DataFusionError::NotImplemented("planning only".to_string()));
+                }
+                // As the DuckDB reader does, refuse a schema of another width.
+                if schema.fields().len() != 1 {
+                    let asked = schema.fields().len();
+                    return Err(DataFusionError::Execution(format!(
+                        "asked for {asked} columns"
+                    )));
+                }
+                let ones: ArrayRef = Arc::new(Int64Array::from(vec![1; 3]));
+                let batch = RecordBatch::try_from_iter([("1", ones)])?;
+                let batches = futures::stream::iter([Ok(batch)]);
+                Ok(Box::pin(
+                    datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                        schema, batches,
+                    ),
+                ))
             }
 
             async fn table_names(&self) -> DataFusionResult<Vec<String>> {
@@ -5934,14 +6136,7 @@ mod tests {
         #[tokio::test]
         async fn an_executor_that_does_not_opt_in_keeps_the_sort_local() {
             let ctx = context();
-            let schema = owned_test_sql_table().schema();
-            let source: Arc<dyn FederatedTableSource> = Arc::new(SQLTableSource::new_with_schema(
-                Arc::new(SQLFederationProvider::new(Arc::new(SilentExecutor))),
-                RemoteTableRef::from(TableReference::bare("r")),
-                schema,
-            ));
-            ctx.register_table("r", Arc::new(FederatedTableProviderAdaptor::new(source)))
-                .expect("register the federated table");
+            register_silent(&ctx);
 
             let sql = "SELECT json_get_str(val) AS j, id FROM r ORDER BY id";
             let plan = physical_plan(&ctx, sql).await;
@@ -5954,6 +6149,186 @@ mod tests {
             assert!(
                 rendered.contains("SortExec"),
                 "the sort must stay local: {rendered}"
+            );
+        }
+
+        /// Registers the table `r` of a `SilentExecutor`.
+        fn register_silent(ctx: &SessionContext) {
+            let source = SQLTableSource::new_with_schema(
+                Arc::new(SQLFederationProvider::new(Arc::new(SilentExecutor))),
+                RemoteTableRef::from(TableReference::bare("r")),
+                owned_test_sql_table().schema(),
+            );
+            let table = FederatedTableProviderAdaptor::new(Arc::new(source));
+            ctx.register_table("r", Arc::new(table))
+                .expect("register the federated table");
+        }
+
+        /// A scan that needs no column is sent as `SELECT 1` to an engine without an
+        /// empty select list. That column is asked for, and only the rows are counted.
+        #[tokio::test]
+        async fn a_scan_that_needs_no_column_keeps_its_rows() {
+            let ctx = context();
+            register_silent(&ctx);
+            let batches = ctx
+                .sql("SELECT json_get_str('x') AS x FROM r")
+                .await
+                .expect("plan the query")
+                .collect()
+                .await
+                .expect("the scan asks for the column its SQL returns");
+            assert_eq!(
+                rows_in_order(&batches),
+                vec![vec![Some("x".to_string())]; 3]
+            );
+        }
+
+        /// What the source refuses runs locally over federated scans, and what the
+        /// source or the unparser would get wrong is not sent: a correlated reference
+        /// to a table outside the statement, an `ASOF JOIN`, a `MATERIALIZED` CTE and a
+        /// table function over a relation. A local `DISTINCT ON` keeps its `ORDER BY`.
+        #[tokio::test]
+        async fn what_the_source_cannot_run_stays_local_over_federated_scans() {
+            let ctx = context();
+            register_shared_tables(&ctx);
+            // Its executor does not itself refuse any of these plans.
+            register_silent(&ctx);
+            ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+                .await
+                .expect("a dialect with MATERIALIZED");
+            let mut mismatches = vec![];
+            // (statement, SQL the source receives, what the local plan runs)
+            for (sql, mut expected_remote, runs) in [
+                (
+                    "SELECT t.id FROM t JOIN u ON t.id = u.id WHERE json_get_str(t.val) = 'x' \
+                  AND t.id + u.id = (SELECT min(v.id) FROM u v WHERE v.val = t.val)",
+                    vec![
+                        "SELECT t.id, t.val FROM t",
+                        "SELECT u.id FROM u",
+                        "SELECT v.id, v.val FROM u AS v",
+                    ],
+                    "HashJoinExec",
+                ),
+                (
+                    "SELECT t.id FROM t JOIN u ON t.id = u.id WHERE json_get_str(t.val) = 'x' \
+                  AND EXISTS (SELECT 1 FROM u v WHERE v.val = t.val)",
+                    vec![
+                        "SELECT t.id, t.val FROM t",
+                        "SELECT v.val FROM u AS v",
+                        "SELECT u.id FROM u",
+                    ],
+                    "HashJoinExec",
+                ),
+                (
+                    "SELECT id FROM t WHERE json_get_str(val) = 'x' AND EXISTS (SELECT 1 FROM u v \
+                  WHERE v.id IN (SELECT w.id FROM u w \
+                  WHERE EXISTS (SELECT 1 FROM u x WHERE x.id = w.id AND x.val = v.val)))",
+                    vec![
+                        "SELECT t.id, t.val FROM t",
+                        "SELECT 1 FROM u AS v WHERE v.id IN (SELECT w.id FROM u AS w WHERE EXISTS (SELECT 1 FROM u AS x WHERE ((x.id = w.id) AND (x.val = v.val))))",
+                    ],
+                    "FilterExec",
+                ),
+                (
+                    "SELECT a.id, b.id FROM r a ASOF JOIN r b MATCH_CONDITION (a.id > b.id)",
+                    vec!["SELECT a.id FROM r AS a", "SELECT b.id FROM r AS b"],
+                    "AsOfJoinExec",
+                ),
+                (
+                    "WITH c AS MATERIALIZED (SELECT id FROM r) SELECT x.id FROM c x JOIN c y ON x.id = y.id",
+                    vec!["SELECT c.id FROM (SELECT c.id FROM r AS c) AS c"],
+                    "MaterializedCteExec",
+                ),
+                (
+                    "SELECT DISTINCT ON (val) json_get_str(val) AS j, id FROM t ORDER BY val, id DESC",
+                    vec!["SELECT t.id, t.val FROM t"],
+                    "first_value(j) ORDER BY [t.val ASC NULLS LAST, t.id DESC NULLS FIRST]",
+                ),
+                (
+                    "SELECT t.id, u.id FROM t ASOF JOIN u MATCH_CONDITION (t.id > u.id)",
+                    vec![
+                        "SELECT t.id FROM t ORDER BY t.id ASC NULLS FIRST",
+                        "SELECT u.id FROM u ORDER BY u.id ASC NULLS FIRST",
+                    ],
+                    "AsOfJoinExec",
+                ),
+                (
+                    "SELECT t.id FROM t ASOF JOIN u MATCH_CONDITION (t.id > u.id) \
+                  WHERE EXISTS (SELECT 1 FROM t c WHERE c.id = u.id)",
+                    vec![
+                        "SELECT t.id FROM t ORDER BY t.id ASC NULLS FIRST",
+                        "SELECT u.id FROM u ORDER BY u.id ASC NULLS FIRST",
+                        "SELECT c.id, c.val FROM t AS c",
+                    ],
+                    "AsOfJoinExec",
+                ),
+                (
+                    "WITH c AS MATERIALIZED (SELECT id FROM t WHERE id > CAST(1 AS INT)) \
+                  SELECT x.id FROM c x JOIN c y ON x.id = y.id",
+                    vec![
+                        "SELECT c.id FROM (SELECT c.id FROM t AS c WHERE (c.id > CAST(1 AS INTEGER))) AS c",
+                    ],
+                    "MaterializedCteExec",
+                ),
+                (
+                    "SELECT id, (WITH c AS MATERIALIZED (SELECT id FROM u) \
+                  SELECT max(c.id) FROM c JOIN c d ON c.id = d.id) AS top FROM t",
+                    vec![
+                        "SELECT t.id FROM t",
+                        "SELECT c.id FROM (SELECT c.id FROM u AS c) AS c",
+                    ],
+                    "MaterializedCteExec",
+                ),
+                (
+                    "SELECT t.id, g.value FROM t CROSS JOIN LATERAL generate_series(3, CAST(t.id AS BIGINT)) AS g",
+                    vec!["SELECT t.id, t.val FROM t"],
+                    "TableFunctionExec",
+                ),
+            ] {
+                let plan = ctx.sql(sql).await.expect(sql).create_physical_plan().await;
+                let plan = match plan {
+                    Ok(plan) => plan,
+                    Err(e) => {
+                        mismatches.push(format!("{sql}\n  {e}"));
+                        continue;
+                    }
+                };
+                let rendered = rendered(&plan);
+                let mut remote = all_pushed_sql(&plan);
+                remote.sort();
+                expected_remote.sort_unstable();
+                if remote != expected_remote || !rendered.contains(runs) {
+                    mismatches.push(format!("{sql}\n  remote SQL: {remote:?}\n{rendered}"));
+                }
+            }
+            assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        }
+
+        /// The unparser writes a relation of no rows as a `SELECT` without a `FROM`,
+        /// which returns one, so a plan that holds such a relation is not sent.
+        #[tokio::test]
+        async fn a_relation_of_no_rows_is_not_sent() {
+            use datafusion::logical_expr::EmptyRelation;
+
+            let ctx = context();
+            register_silent(&ctx);
+            let scan = ctx.table("r").await.expect("the table");
+            let none = LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(scan.schema().clone()),
+            });
+            let plan = LogicalPlanBuilder::from(scan.into_unoptimized_plan())
+                .union(none)
+                .expect("a union")
+                .build()
+                .expect("a plan");
+            let plan = ctx.execute_logical_plan(plan).await.expect("a dataframe");
+            let plan = plan.create_physical_plan().await.expect("a physical plan");
+            assert_eq!(
+                all_pushed_sql(&plan),
+                ["SELECT r.id, r.val FROM r"],
+                "{}",
+                rendered(&plan)
             );
         }
 
@@ -6335,6 +6710,96 @@ mod tests {
             ], |answer| answer).await;
         }
 
+        /// Every clause that names a column follows its table to the source's name:
+        /// join keys, filters, groups, aggregates, windows, sorts and set operations.
+        #[tokio::test]
+        async fn every_clause_moves_to_the_source_name_with_its_table() {
+            assert_source_answers(("t_source", "u_source"), &[
+                "SELECT t.id, u.val FROM t JOIN u ON t.id = u.id AND t.val < u.val",
+                "SELECT a.id, b.val FROM t AS a JOIN u AS b ON a.id = b.id WHERE a.val <> 'b'",
+                "SELECT u.val, count(t.id) AS n FROM t JOIN u ON t.id = u.id GROUP BY u.val HAVING count(t.id) > 1",
+                "SELECT t.id FROM t LEFT JOIN u ON t.val = u.val WHERE u.id IS NULL",
+                "SELECT t.id, row_number() OVER (ORDER BY t.id DESC) AS n FROM t",
+                "SELECT t.id FROM t ORDER BY t.id DESC LIMIT 2",
+                "SELECT max(t.id) FROM t",
+                "SELECT t.val FROM t UNION ALL SELECT u.val FROM u",
+            ], |(_, rows)| rows).await;
+        }
+
+        /// `WHERE FALSE` keeps no row. The unparser writes a relation of no rows as a
+        /// `SELECT` without a `FROM`, which returns one, so it stays a filter.
+        #[tokio::test]
+        async fn where_false_returns_no_row() {
+            assert_source_answers(("t_source", "u_source"), &[
+                "SELECT id FROM t UNION ALL SELECT 99 AS id FROM t WHERE FALSE",
+                "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE FALSE)",
+                "SELECT id FROM t WHERE val NOT IN (SELECT val FROM u WHERE FALSE)",
+                "SELECT t.id, b.id AS b_id FROM t LEFT JOIN (SELECT id FROM u WHERE FALSE) b ON t.id = b.id",
+                "SELECT id FROM t WHERE id > 1 AND FALSE",
+            ], |(_, rows)| rows).await;
+        }
+
+        /// A statement whose only tables are inside a subquery reaches the source
+        /// whole, not as one scan for each row of the relation around it.
+        #[tokio::test]
+        async fn tables_only_inside_a_subquery_are_sent_with_the_statement() {
+            assert_source_answers(
+                ("t_source", "u_source"),
+                &[
+                    "WITH keys AS (SELECT 1 AS k UNION ALL SELECT 2 AS k) \
+                 SELECT keys.k, (SELECT count(*) FROM u WHERE u.id > keys.k) AS n FROM keys",
+                    "SELECT 1 AS one WHERE EXISTS (SELECT 1 FROM t WHERE t.id > 1)",
+                ],
+                |(_, rows)| rows,
+            )
+            .await;
+        }
+
+        /// A filter over a derived table applies to that table's output, above its
+        /// aggregate, limit or computed column, and names it by its alias.
+        #[tokio::test]
+        async fn a_filter_over_a_derived_table_stays_above_it() {
+            assert_source_answers(("t_source", "u_source"), &[
+                "SELECT s.val FROM (SELECT val, count(*) AS n FROM u GROUP BY val) AS s WHERE s.n > 1",
+                "SELECT s.id FROM (SELECT id, val FROM t ORDER BY id LIMIT 2) AS s WHERE s.id > 1",
+                "SELECT s.n FROM (SELECT id + 1 AS n, val FROM t) AS s WHERE s.n > 2",
+                "SELECT s.id FROM (SELECT id, val FROM t) AS s JOIN u ON s.id = u.id WHERE s.val = 'b'",
+                "SELECT x.id FROM (SELECT s.id, s.val FROM (SELECT id, val FROM t) AS s WHERE s.id > 1) AS x WHERE x.val = 'c'",
+            ], |(_, rows)| rows).await;
+        }
+
+        /// A `SqlTable` answers for its engine that an `ASOF JOIN`, a `MATERIALIZED` CTE
+        /// and `AT TIME ZONE` are not to be sent, whatever federation makes of them.
+        #[tokio::test]
+        async fn a_sql_table_refuses_what_only_datafusion_runs() {
+            let ctx = context("t_source", "u_source");
+            ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+                .await
+                .expect("a dialect with MATERIALIZED");
+            let mut mismatches = vec![];
+            for (sql, sends) in [
+                ("SELECT t.id FROM t JOIN u ON t.id > u.id", true),
+                (
+                    "SELECT t.id FROM t ASOF JOIN u MATCH_CONDITION (t.id > u.id)",
+                    false,
+                ),
+                (
+                    "WITH c AS MATERIALIZED (SELECT id FROM t) SELECT id FROM c",
+                    false,
+                ),
+                (
+                    "SELECT id FROM t WHERE now() AT TIME ZONE 'Asia/Seoul' > TIMESTAMP '2026-12-05'",
+                    false,
+                ),
+            ] {
+                let plan = ctx.sql(sql).await.expect(sql).into_unoptimized_plan();
+                if test_executor().can_execute_plan(&plan) != sends {
+                    mismatches.push(sql);
+                }
+            }
+            assert_eq!(mismatches, Vec::<&str>::new());
+        }
+
         /// A scan names its table with every part of the name it was given.
         /// `SQLite` holds a table of the same name in its default schema, which
         /// a scan that drops the schema reads instead.
@@ -6413,12 +6878,7 @@ mod tests {
             let state = SessionContext::new().state();
 
             let plan = provider
-                .scan(
-                    &state,
-                    Some(&vec![0]),
-                    &[refused, accepted.clone()],
-                    Some(5),
-                )
+                .scan(&state, Some(&[0]), &[refused, accepted.clone()], Some(5))
                 .await
                 .expect("plan the scan with a refused filter");
             let rendered = displayable(plan.as_ref()).indent(true).to_string();
@@ -6436,7 +6896,7 @@ mod tests {
 
             // With nothing refused, the whole scan is the source's.
             let plan = provider
-                .scan(&state, Some(&vec![0]), &[accepted], Some(5))
+                .scan(&state, Some(&[0]), &[accepted], Some(5))
                 .await
                 .expect("plan the scan with an accepted filter");
             assert_eq!(
@@ -6444,6 +6904,120 @@ mod tests {
                 "SqlExec sql=SELECT id FROM t WHERE (id > 1) LIMIT 5"
             );
         }
+    }
+
+    /// A scan takes a filter only when it can write it as SQL that names its own table:
+    /// not one with a subquery or a reference to an outer query, whose tables the
+    /// scan does not have, and not one with a value the dialect has no SQL for.
+    #[test]
+    fn a_scan_refuses_a_filter_it_cannot_write() {
+        use datafusion::logical_expr::{TableProviderFilterPushDown, in_subquery, out_ref_col};
+
+        let table = owned_test_sql_table();
+        let subquery = Arc::new(
+            scan_named("other", vec![Field::new("id", DataType::Int32, false)])
+                .build()
+                .expect("build the subquery"),
+        );
+        let refused = [
+            in_subquery(col("id"), Arc::clone(&subquery)),
+            exists(subquery),
+            col("id").eq(out_ref_col(DataType::Int32, "other.id")),
+            col("id").eq(lit(ScalarValue::DurationSecond(Some(1)))),
+        ];
+        let taken = [col("id").eq(lit(1_i32)), col("val").is_not_null()];
+        let verdict = |filter: &Expr| {
+            TableProvider::supports_filters_pushdown(&table, &[filter]).expect("pushdown verdict")
+        };
+        let mismatches: Vec<String> = refused
+            .iter()
+            .map(|filter| (filter, TableProviderFilterPushDown::Unsupported))
+            .chain(
+                taken
+                    .iter()
+                    .map(|filter| (filter, TableProviderFilterPushDown::Exact)),
+            )
+            .filter(|(filter, expected)| verdict(filter) != [expected.clone()])
+            .map(|(filter, expected)| format!("{filter} is not {expected:?}"))
+            .collect();
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    /// `PostgreSQL` has no timestamp type that names a zone, and reads text with an
+    /// offset as a local time beside a column without one. A scan sends the instant
+    /// `DataFusion` reads, midnight of 5 December in Seoul being 15:00 UTC of the 4th,
+    /// or keeps the filter local. An engine without such a rule gets no `AT TIME ZONE`.
+    #[test]
+    fn a_zoned_time_is_sent_as_its_instant_or_stays_local() {
+        use datafusion::functions::datetime::timezone;
+        use datafusion::logical_expr::TableProviderFilterPushDown;
+        use datafusion_table_providers::sql::sql_provider_datafusion::expr::Engine;
+        use datafusion_table_providers::util::zoned_timestamps::ZonedTimestamps;
+
+        let timestamp =
+            |zone: Option<&str>| DataType::Timestamp(TimeUnit::Nanosecond, zone.map(Arc::from));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test fixture over a mock pool: the filters name no Spice function"
+        )]
+        let table = |engine: Option<Engine>, dialect: Arc<dyn Dialect + Send + Sync>| {
+            let pool: Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync> =
+                Arc::new(MockPool {});
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("ts", timestamp(Some("UTC")), true),
+                Field::new("nts", timestamp(None), true),
+            ]));
+            SqlTable::new_with_schema("test", &pool, schema, TableReference::bare("t"), engine)
+                .with_dialect(dialect)
+        };
+        let postgres = table(Some(Engine::Postgres), Arc::new(PostgreSqlDialect {}))
+            .with_zoned_timestamps(Some(ZonedTimestamps::postgres()));
+        // A server that is not known to be PostgreSQL.
+        let unknown = table(Some(Engine::Postgres), Arc::new(PostgreSqlDialect {}));
+        let sqlite = table(Some(Engine::SQLite), Arc::new(SqliteDialect {}));
+
+        let in_seoul = cast(col("ts"), timestamp(Some("Asia/Seoul"))).gt_eq(lit("2026-12-05"));
+        let with_offset = col("nts").lt(lit("2026-12-05T00:00:00+09:00"));
+        // PostgreSQL would round the half microsecond.
+        let finer = col("nts").lt(lit("2026-12-05T00:00:00.0000005+09:00"));
+        let local_time = Expr::ScalarFunction(ScalarFunction::new_udf(
+            timezone(),
+            vec![lit("Asia/Seoul"), col("ts")],
+        ))
+        .eq(lit(ScalarValue::TimestampNanosecond(Some(0), None)));
+        let mut mismatches = vec![];
+        for (engine, table, filter, expected) in [
+            (
+                "postgres",
+                &postgres,
+                &in_seoul,
+                Some(r#""ts" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP WITH TIME ZONE)"#),
+            ),
+            ("unknown", &unknown, &in_seoul, None),
+            (
+                "postgres",
+                &postgres,
+                &with_offset,
+                Some(r#""nts" < '2026-12-04 15:00:00'"#),
+            ),
+            ("postgres", &postgres, &finer, None),
+            ("sqlite", &sqlite, &local_time, None),
+        ] {
+            let verdict = TableProvider::supports_filters_pushdown(table, &[filter])
+                .expect("pushdown verdict");
+            let sent = table
+                .scan_to_sql(None, std::slice::from_ref(filter), None)
+                .ok();
+            let expected =
+                expected.map_or((TableProviderFilterPushDown::Unsupported, None), |sql| {
+                    let sql = format!(r#"SELECT "ts", "nts" FROM "t" WHERE ({sql})"#);
+                    (TableProviderFilterPushDown::Exact, Some(sql))
+                });
+            if (&verdict[0], &sent) != (&expected.0, &expected.1) {
+                mismatches.push(format!("{engine}: {filter}: {verdict:?}, sent {sent:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     /// A date literal names the same day in either Arrow type: `Date32` counts days
@@ -6520,7 +7094,742 @@ mod tests {
         );
         assert_eq!(
             render(ScalarValue::TimestampSecond(Some(771_683_400), None)),
-            "CAST('1994-06-15 12:30:00' AS DATETIME(0))"
+            "CAST('1994-06-15 12:30:00' AS DATETIME)"
         );
+    }
+
+    /// Creates the same tables in `SQLite`, with these rows, and in `DataFusion`, empty.
+    async fn sqlite_and_datafusion(
+        setup: &[(&str, &str)],
+    ) -> (rusqlite::Connection, SessionContext) {
+        let sqlite = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        let ctx = SessionContext::new();
+        for (table, rows) in setup {
+            sqlite
+                .execute_batch(&format!("CREATE {table}; {rows};"))
+                .unwrap_or_else(|error| panic!("SQLite refused {table}: {error}"));
+            ctx.sql(&format!("CREATE {table}"))
+                .await
+                .unwrap_or_else(|error| panic!("DataFusion refused {table}: {error}"));
+        }
+        (sqlite, ctx)
+    }
+
+    /// The rows `SQLite` returns for `sql`, sorted.
+    fn sqlite_answer(sqlite: &rusqlite::Connection, sql: &str) -> Vec<String> {
+        let mut rows = ordered_sqlite_answer(sqlite, sql);
+        rows.sort_unstable();
+        rows
+    }
+
+    /// The rows `SQLite` returns for `sql`, in the order it returns them.
+    fn ordered_sqlite_answer(sqlite: &rusqlite::Connection, sql: &str) -> Vec<String> {
+        let mut statement = sqlite
+            .prepare(sql)
+            .unwrap_or_else(|error| panic!("SQLite refused {sql}: {error}"));
+        let columns = statement.column_count();
+        statement
+            .query_map([], |row| {
+                (0..columns)
+                    .map(|column| Ok(format!("{:?}", row.get_ref(column)?)))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .unwrap_or_else(|error| panic!("SQLite failed on {sql}: {error}"))
+            .into_iter()
+            .map(|row| row.join(","))
+            .collect()
+    }
+
+    /// spiceai/datafusion#357. The optimizer plans `NOT IN` over nullable values as a
+    /// null-aware join, and its SQL dropped that flag, so the remote engine returned rows
+    /// that a NULL excludes. `SQLite` answers the query as it was written and as it is sent.
+    #[tokio::test]
+    async fn a_federated_not_in_keeps_the_null_rules() {
+        let (sqlite, ctx) = sqlite_and_datafusion(&[
+            (
+                "TABLE o (k INT, v INT)",
+                "INSERT INTO o VALUES (1, 10), (2, 20), (3, 40), (4, NULL), (NULL, 20)",
+            ),
+            (
+                "TABLE i (k INT, v INT)",
+                "INSERT INTO i VALUES (1, NULL), (1, 11), (2, 30), (3, 40), (NULL, 20)",
+            ),
+            (
+                "TABLE n (k INT, v INT)",
+                "INSERT INTO n VALUES (1, 10), (2, 30)",
+            ),
+        ])
+        .await;
+        for (predicate, rows) in [
+            ("o.v NOT IN (SELECT i.v FROM i)", 0),
+            ("o.v NOT IN (SELECT n.v FROM n)", 3),
+            ("o.v NOT IN (SELECT i.v FROM i WHERE i.k = o.k)", 3),
+            ("o.v NOT IN (SELECT i.v FROM i WHERE i.k < o.k)", 2),
+            ("(o.k, o.v) NOT IN (SELECT i.k, i.v FROM i)", 0),
+            (
+                "o.k = 1 OR o.v NOT IN (SELECT i.v FROM i WHERE i.k = o.k)",
+                4,
+            ),
+        ] {
+            let query = format!("SELECT o.k, o.v FROM o WHERE {predicate}");
+            let plan = ctx
+                .sql(&query)
+                .await
+                .and_then(datafusion::dataframe::DataFrame::into_optimized_plan)
+                .unwrap_or_else(|error| panic!("plan {query}: {error}"));
+            assert!(
+                plan.to_string().contains("null_aware"),
+                "the plan must have a null-aware join:\n{plan}"
+            );
+            let expected = sqlite_answer(&sqlite, &query);
+            assert_eq!(expected.len(), rows, "{query}");
+            let sent = unparse_with("sqlite", &SqliteDialect {}, &plan);
+            assert_eq!(sqlite_answer(&sqlite, &sent), expected, "{query}\n{sent}");
+        }
+    }
+
+    /// spiceai/datafusion#357. An operand lost its parentheses when it binds weaker than the
+    /// operator beside it: `(NOT a) IN (b, c)` was sent as `NOT a IN (b, c)`, and `-(-x)` as the
+    /// start of a comment. `SQLite` answers each expression as written and as it is sent.
+    #[tokio::test]
+    async fn a_federated_expression_keeps_the_parentheses_of_its_operands() {
+        let truth = ["0", "1", "NULL"];
+        let mut rows = Vec::new();
+        for a in truth {
+            for b in truth {
+                for c in truth {
+                    rows.push(format!(
+                        "({}, {a}, {b}, {c}, {})",
+                        rows.len(),
+                        rows.len() * 7
+                    ));
+                }
+            }
+        }
+        let (sqlite, ctx) = sqlite_and_datafusion(&[(
+            "TABLE t (id INT, a BOOLEAN, b BOOLEAN, c BOOLEAN, x INT)",
+            &format!("INSERT INTO t VALUES {}", rows.join(", ")),
+        )])
+        .await;
+        for expression in [
+            "(NOT a) IN (b)",
+            "(NOT a) IN (b, c)",
+            "(a = b) IN (c)",
+            "(a OR b) IN (c)",
+            "(NOT a) BETWEEN b AND c",
+            "(NOT a) = b",
+            "(a = b) = (NOT c)",
+            "(a IS NULL) = (b < c)",
+            "NOT ((a AND b) OR c)",
+            "(a OR b) AND c",
+            "(NOT a) IN (SELECT b FROM t AS s WHERE s.id IN (0, 4))",
+            "x - (id - 3) > 20",
+            "x - (id + 3) > 20",
+            "-(-x) > 20",
+            "x * (id - 3) > 20",
+        ] {
+            let query = format!("SELECT id FROM t WHERE {expression}");
+            let plan = ctx
+                .sql(&query)
+                .await
+                .unwrap_or_else(|error| panic!("plan {query}: {error}"))
+                .into_unoptimized_plan();
+            let expected = sqlite_answer(&sqlite, &query);
+            assert!(!expected.is_empty(), "{query} must select rows");
+            let sent = unparse_with("sqlite", &SqliteDialect {}, &plan);
+            assert_eq!(sqlite_answer(&sqlite, &sent), expected, "{query}\n{sent}");
+        }
+    }
+
+    /// spiceai/datafusion#357. `PostgreSQL` has no `array_has`. Its `array_positions` lists where
+    /// an element is, and also finds a NULL, for which `array_has` is NULL.
+    #[tokio::test]
+    async fn array_has_is_written_with_a_function_that_postgres_has() {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE t (items BIGINT[], x BIGINT)")
+            .await
+            .expect("create the table");
+        let plan = ctx
+            .sql("SELECT x FROM t WHERE array_has(items, x)")
+            .await
+            .expect("the query plans")
+            .into_unoptimized_plan();
+        let sent = unparse_with("postgres", &PostgreSqlDialect {}, &plan);
+        assert!(
+            sent.contains(
+                r#"CASE WHEN "t"."x" IS NOT NULL THEN cardinality(array_positions("t"."items", "t"."x")) > 0 END"#
+            ),
+            "{sent}"
+        );
+        assert!(!sent.contains("array_has"), "{sent}");
+    }
+
+    /// spiceai/datafusion#357. For a dialect that writes the arguments of a function through the
+    /// public API, as Spice's do, the search for the reason that an expression has no SQL started
+    /// again at each nested function, so planning time doubled with each level.
+    #[tokio::test]
+    async fn an_expression_without_sql_is_searched_once_for_the_reason() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use datafusion::sql::sqlparser::ast;
+
+        #[derive(Default)]
+        struct Counting(AtomicUsize);
+
+        impl Dialect for Counting {
+            fn identifier_quote_style(&self, _: &str) -> Option<char> {
+                Some('"')
+            }
+
+            fn scalar_function_to_sql_overrides(
+                &self,
+                unparser: &Unparser,
+                name: &str,
+                args: &[Expr],
+            ) -> DataFusionResult<Option<ast::Expr>> {
+                if name != "array_has" {
+                    return Ok(None);
+                }
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let args = args.iter().map(|arg| unparser.expr_to_sql(arg));
+                Ok(Some(ast::Expr::Tuple(
+                    args.collect::<DataFusionResult<_>>()?,
+                )))
+            }
+        }
+
+        const DEPTH: usize = 14;
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE t (flags BOOLEAN[], s VARCHAR)")
+            .await
+            .expect("create the table");
+        let nested = format!(
+            "{}CAST(s AS BYTEA) = CAST('a' AS BYTEA){}",
+            "array_has(flags, ".repeat(DEPTH),
+            ")".repeat(DEPTH)
+        );
+        let plan = ctx
+            .sql(&format!("SELECT {nested} AS r FROM t"))
+            .await
+            .expect("the query plans")
+            .into_unoptimized_plan();
+        let counting = Counting::default();
+        Unparser::new(&counting)
+            .plan_to_sql(&plan)
+            .expect_err("a cast to binary has no SQL");
+        // One for the error, and one for each pair of functions.
+        let renders = counting.0.load(Ordering::Relaxed);
+        assert!(
+            renders <= DEPTH + DEPTH * (DEPTH + 1) / 2,
+            "{renders} renders for {DEPTH} nested functions"
+        );
+    }
+
+    /// spiceai/datafusion#250. A mark that a projection over a join passes up is read in the
+    /// enclosing query. The mark join was dropped, so nothing defined the mark there.
+    #[test]
+    fn a_mark_read_through_a_projection_over_a_join_is_refused() {
+        let scan = |name: &str| {
+            LogicalPlanBuilder::scan(
+                name,
+                table_source(vec![Field::new("id", DataType::Int32, true)]),
+                None,
+            )
+            .unwrap_or_else(|error| panic!("scan {name}: {error}"))
+        };
+        let join = |left: LogicalPlanBuilder, right: LogicalPlan, kind, on: (&str, &str)| {
+            left.join(right, kind, (vec![on.0], vec![on.1]), None)
+                .expect("join")
+        };
+        let build = |plan: LogicalPlanBuilder| plan.build().expect("build");
+        let marked = |columns: Vec<Expr>| {
+            let marked = join(
+                scan("b"),
+                build(scan("c")),
+                JoinType::LeftMark,
+                ("b.id", "c.id"),
+            );
+            build(marked.project(columns).expect("project"))
+        };
+
+        let passed_up = join(
+            scan("a"),
+            marked(vec![col("b.id"), col("c.mark")]),
+            JoinType::Left,
+            ("a.id", "b.id"),
+        );
+        let plan = build(
+            passed_up
+                .filter(!col("c.mark"))
+                .and_then(|plan| plan.project(vec![col("a.id")]))
+                .expect("read the mark"),
+        );
+        let error = Unparser::new(&DuckDBDialect::new())
+            .plan_to_sql(&plan)
+            .expect_err("nothing would define the mark");
+        assert!(error.to_string().contains("mark join"), "{error}");
+
+        let left_behind = join(
+            scan("a"),
+            marked(vec![col("b.id")]),
+            JoinType::Left,
+            ("a.id", "b.id"),
+        );
+        let plan = build(
+            left_behind
+                .project(vec![col("a.id"), col("b.id")])
+                .expect("project"),
+        );
+        let sql = unparse_with("duckdb", &DuckDBDialect::new(), &plan);
+        assert!(!sql.contains("mark"), "{sql}");
+    }
+
+    /// spiceai/datafusion#357. A decoded Substrait plan of `ROLLUP` reads the grouping id
+    /// through a projection, which the resolution of `grouping()` dropped, and a decoded
+    /// `NOT IN` lost its NULL rules. The rows are those of the queries in `SQLite`, whose
+    /// `UNION ALL` form stands in for the `ROLLUP` it does not have.
+    #[tokio::test]
+    async fn a_plan_sent_as_substrait_returns_the_same_rows() {
+        use datafusion_substrait::logical_plan::{
+            consumer::from_substrait_plan, producer::to_substrait_plan,
+        };
+
+        let ctx = SessionContext::new();
+        for table in [
+            "CREATE TABLE g(k INT, v INT) AS VALUES (1, 10), (1, 20), (2, 30)",
+            "CREATE TABLE o(k INT, v INT) AS VALUES (1, 10), (2, 20), (3, 40), (4, NULL), (NULL, 20)",
+            "CREATE TABLE i(k INT, v INT) AS VALUES (1, NULL), (1, 11), (2, 30), (3, 40), (NULL, 20)",
+        ] {
+            ctx.sql(table)
+                .await
+                .expect("the table plans")
+                .collect()
+                .await
+                .expect("the table is created");
+        }
+        for (sql, optimized, expected) in [
+            (
+                "SELECT k, sum(v), grouping(k) FROM g GROUP BY ROLLUP (k)",
+                false,
+                vec!["1,30,0", "2,30,0", "NULL,60,1"],
+            ),
+            (
+                "SELECT k, v FROM o WHERE v NOT IN (SELECT i.v FROM i WHERE i.k = o.k)",
+                true,
+                vec!["2,20", "4,NULL", "NULL,20"],
+            ),
+            (
+                "SELECT k, v FROM o WHERE v NOT IN (SELECT i.v FROM i)",
+                true,
+                vec![],
+            ),
+        ] {
+            let query = ctx.sql(sql).await.expect("the query plans");
+            let plan = if optimized {
+                let plan = query.into_optimized_plan().expect("the query optimizes");
+                assert!(plan.to_string().contains("null_aware"), "{sql}:\n{plan}");
+                plan
+            } else {
+                query.into_unoptimized_plan()
+            };
+            let sent = to_substrait_plan(&plan, &ctx.state())
+                .unwrap_or_else(|error| panic!("encode {sql}: {error}"));
+            let decoded = from_substrait_plan(&ctx.state(), &sent)
+                .await
+                .unwrap_or_else(|error| panic!("decode {sql}: {error}"));
+            let batches = datafusion::dataframe::DataFrame::new(ctx.state(), decoded)
+                .collect()
+                .await
+                .unwrap_or_else(|error| panic!("run the decoded {sql}: {error}"));
+            let mut rows: Vec<String> = rows_of(&batches)
+                .into_iter()
+                .map(|row| {
+                    let values = row.into_iter().map(|value| value.unwrap_or("NULL".into()));
+                    values.collect::<Vec<String>>().join(",")
+                })
+                .collect();
+            rows.sort_unstable();
+            assert_eq!(rows, expected, "{sql}");
+        }
+
+        // Substrait has no join whose mark can be NULL, so a selected `NOT IN` is refused.
+        let sql = "SELECT k, v NOT IN (SELECT i.v FROM i) FROM o";
+        let query = ctx.sql(sql).await.expect("the query plans");
+        let plan = query.into_optimized_plan().expect("the query optimizes");
+        let error = to_substrait_plan(&plan, &ctx.state())
+            .expect_err("the NULL of the mark would be lost")
+            .to_string();
+        assert!(
+            error.contains("whose NULL result can be observed"),
+            "{error}"
+        );
+    }
+
+    /// The plan of `sql` before the optimizer rewrites it.
+    async fn written_plan(ctx: &SessionContext, sql: &str) -> LogicalPlan {
+        ctx.sql(sql)
+            .await
+            .unwrap_or_else(|error| panic!("plan {sql}: {error}"))
+            .into_unoptimized_plan()
+    }
+
+    /// spiceai/datafusion#246. The qualifier of an `UNNEST` alias was removed as one that the
+    /// `FROM` does not bind, which leaves `SELECT v, v`, and the qualifier of a struct field
+    /// path was kept when a derived table hides it.
+    #[tokio::test]
+    async fn a_qualifier_that_an_unnest_alias_binds_is_kept() {
+        use datafusion::sql::unparser::dialect::SnowflakeDialect;
+
+        let ctx = SessionContext::new();
+        let plan = written_plan(
+            &ctx,
+            "SELECT a.v, b.v FROM UNNEST([1, 2]) AS a(v) CROSS JOIN UNNEST([3, 4]) AS b(v)",
+        )
+        .await;
+        let table_factor = CustomDialectBuilder::new()
+            .with_unnest_as_table_factor(true)
+            .build();
+        assert_eq!(
+            unparse_with("table factor", &table_factor, &plan),
+            "SELECT a.v, b.v FROM UNNEST([1, 2]) AS a (v) CROSS JOIN UNNEST([3, 4]) AS b (v)"
+        );
+        assert_eq!(
+            unparse_with("snowflake", &SnowflakeDialect::new(), &plan),
+            r#"SELECT "a"."VALUE", "b"."VALUE" FROM LATERAL FLATTEN(INPUT => [1, 2]) AS "a" CROSS JOIN LATERAL FLATTEN(INPUT => [3, 4]) AS "b""#
+        );
+    }
+
+    /// spiceai/datafusion#246. The path of a struct field lost the column it starts at, or kept
+    /// the qualifier of a table that only the derived table below reads.
+    #[test]
+    fn a_struct_field_path_keeps_its_column() {
+        let product = Field::new("product", DataType::Utf8, true);
+        let metadata = Field::new("metadata", DataType::Struct(vec![product].into()), true);
+        let scan = || {
+            LogicalPlanBuilder::scan("test", table_source(vec![metadata.clone()]), None)
+                .expect("scan test")
+        };
+        let product =
+            || datafusion::functions::core::expr_fn::get_field(col("metadata"), "product");
+        let direct = scan().project(vec![product()]);
+        let derived = scan()
+            .project(vec![col("metadata")])
+            .expect("inner projection")
+            .project(vec![product()]);
+        for (plan, expected) in [
+            (direct, r#"SELECT test."metadata".product FROM test"#),
+            (
+                derived,
+                r#"SELECT "metadata".product AS "test.metadata[product]" FROM (SELECT test."metadata" FROM test) AS test"#,
+            ),
+        ] {
+            let plan = plan.expect("projection").build().expect("build");
+            assert_eq!(unparse_with("default", &DefaultDialect {}, &plan), expected);
+        }
+    }
+
+    /// A subquery in a join predicate was sent inside `ON`, which `BigQuery` and other engines
+    /// refuse. An inner join selects the same rows with it in `WHERE`, and a left join with it
+    /// on its right input. `SQLite` answers each query as written and as it is sent.
+    #[tokio::test]
+    async fn a_subquery_in_a_join_predicate_is_sent_outside_on() {
+        use datafusion::logical_expr::in_subquery;
+
+        let (sqlite, ctx) = sqlite_and_datafusion(&[
+            (
+                "TABLE l (id INT, s TEXT)",
+                "INSERT INTO l VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+            ),
+            (
+                "TABLE r (id INT, s TEXT)",
+                "INSERT INTO r VALUES (1, 'a'), (2, 'z'), (3, 'b')",
+            ),
+        ])
+        .await;
+        let inner = "SELECT l.id, r.s FROM l JOIN r ON l.id = r.id AND r.s IN (SELECT l.s FROM l)";
+        let left = inner.replace(" JOIN ", " LEFT JOIN ");
+        // The shape a pushed-down filter leaves: the subquery is already below the join.
+        let found = written_plan(&ctx, "SELECT l.s FROM l").await;
+        let fields = vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, true),
+        ];
+        let scan = |name| {
+            LogicalPlanBuilder::scan(name, table_source(fields.clone()), None).expect("scan")
+        };
+        let kept = scan("r")
+            .filter(in_subquery(col("r.s"), Arc::new(found)))
+            .and_then(LogicalPlanBuilder::build)
+            .expect("filter the right input");
+        let pushed = scan("l")
+            .join(kept, JoinType::Left, (vec!["l.id"], vec!["r.id"]), None)
+            .and_then(|join| join.project(vec![col("l.id"), col("r.s")]))
+            .and_then(LogicalPlanBuilder::build)
+            .expect("join the inputs");
+        for (query, plan, rows) in [
+            (inner, written_plan(&ctx, inner).await, 2),
+            (left.as_str(), written_plan(&ctx, &left).await, 3),
+            (left.as_str(), pushed, 3),
+        ] {
+            let expected = sqlite_answer(&sqlite, query);
+            assert_eq!(expected.len(), rows, "{query}");
+            let sent = unparse_with("bigquery", &BigQueryDialect::new(), &plan);
+            let after_on = &sent[first_offset_of(&sent, " ON ")..];
+            let on = after_on.split(" WHERE ").next().unwrap_or_default();
+            assert!(!on.contains("SELECT"), "{query}\n{sent}");
+            assert_eq!(sqlite_answer(&sqlite, &sent), expected, "{query}\n{sent}");
+        }
+    }
+
+    /// A sort above an aggregate that `BigQuery` reads from a derived table was written with the
+    /// grouping expression, which names a table that only the derived table reads.
+    #[tokio::test]
+    async fn a_sort_over_a_scoped_aggregate_reads_its_output() {
+        let (sqlite, ctx) = sqlite_and_datafusion(&[(
+            "TABLE t (k INT, v INT)",
+            "INSERT INTO t VALUES (3, 1), (3, 2), (1, 4), (2, 8)",
+        )])
+        .await;
+        let query = "SELECT (k + 1) * 2 AS d, max(v) AS top FROM t GROUP BY k + 1 ORDER BY k + 1";
+        let plan = written_plan(&ctx, query).await;
+        let sent = unparse_with("bigquery", &BigQueryDialect::new(), &plan);
+        let order_by = &sent[last_offset_of(&sent, " ORDER BY ")..];
+        assert!(!order_by.contains("`t`."), "{sent}");
+        let expected = ordered_sqlite_answer(&sqlite, query);
+        assert_eq!(expected.len(), 3, "{query}");
+        assert_eq!(ordered_sqlite_answer(&sqlite, &sent), expected, "{sent}");
+    }
+
+    /// spiceai/datafusion#357. A NULL list, struct or map was written as an empty list, which a
+    /// source does not treat as NULL. In an `UNNEST` a NULL list is `[]`: both have no rows.
+    #[test]
+    fn a_null_list_is_written_as_null() {
+        use datafusion::logical_expr::expr::Unnest;
+
+        let item = Arc::new(Field::new("item", DataType::Int64, true));
+        let null_list = DataType::List(Arc::clone(&item));
+        let key = Field::new("key", DataType::Utf8, false);
+        let entries =
+            DataType::Struct(vec![key, Field::new("value", DataType::Int64, true)].into());
+        for data_type in [
+            null_list.clone(),
+            DataType::LargeList(Arc::clone(&item)),
+            DataType::FixedSizeList(Arc::clone(&item), 2),
+            DataType::ListView(Arc::clone(&item)),
+            DataType::LargeListView(Arc::clone(&item)),
+            DataType::Struct(vec![item].into()),
+            DataType::Map(Arc::new(Field::new("entries", entries, false)), false),
+        ] {
+            let null = ScalarValue::try_from(&data_type).expect("a NULL of the type");
+            let sql = Unparser::new(&PostgreSqlDialect {})
+                .expr_to_sql(&lit(null))
+                .unwrap_or_else(|error| panic!("{data_type}: {error}"));
+            assert_eq!(sql.to_string(), "NULL", "{data_type}");
+        }
+        let null = lit(ScalarValue::try_from(&null_list).expect("a NULL of the type"));
+        let sql = Unparser::new(&BigQueryDialect::new())
+            .expr_to_sql(&Expr::Unnest(Unnest::new(null)))
+            .expect("write the UNNEST");
+        assert_eq!(sql.to_string(), "UNNEST([])");
+    }
+
+    /// spiceai/datafusion#128. A column kept the name of a table that no `FROM` beside it holds.
+    /// A scan with a limit, a filter and an alias is a derived table, named by the alias only.
+    #[test]
+    fn a_column_of_a_limited_scan_names_no_table_out_of_scope() {
+        use datafusion::logical_expr::TableScanBuilder;
+
+        let fields = ["id", "amount"].map(|name| Field::new(name, DataType::Int32, false));
+        let plan = TableScanBuilder::new("orders", table_source(fields.to_vec()))
+            .with_projection(Some(vec![0, 1]))
+            .with_filters(vec![col("orders.id").gt(lit(1))])
+            .with_fetch(Some(1))
+            .build()
+            .and_then(LogicalPlanBuilder::table_scan)
+            .and_then(|scan| scan.project(vec![col("orders.id")]))
+            .and_then(|project| project.alias("o"))
+            .and_then(LogicalPlanBuilder::build)
+            .expect("build the plan");
+        let sent = unparse_with("default", &DefaultDialect {}, &plan);
+        let sqlite = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        sqlite
+            .execute_batch(
+                "CREATE TABLE orders (id INT, amount INT); INSERT INTO orders VALUES (1, 5), (2, 5)",
+            )
+            .expect("create the table");
+        assert_eq!(sqlite_answer(&sqlite, &sent), ["Integer(2)"], "{sent}");
+    }
+
+    /// spiceai/datafusion#149. A filter that a scan under an alias applies only in part was
+    /// written with the name of the table, which its alias hides.
+    #[test]
+    fn a_filter_kept_above_an_aliased_scan_names_the_alias() {
+        use datafusion::logical_expr::TableScanBuilder;
+
+        let orders = |filters| {
+            let fields = ["id", "amount"].map(|name| Field::new(name, DataType::Int32, false));
+            TableScanBuilder::new("orders", table_source(fields.to_vec()))
+                .with_filters(filters)
+                .build()
+                .and_then(LogicalPlanBuilder::table_scan)
+                .expect("scan orders")
+        };
+        let plan = orders(vec![col("orders.id").gt(lit(1))])
+            .filter(col("orders.amount").lt(lit(9)))
+            .expect("filter")
+            .alias("o")
+            .expect("alias")
+            .project(vec![col("o.id")])
+            .expect("project")
+            .build()
+            .expect("build");
+        let sent = unparse_with("default", &DefaultDialect {}, &plan);
+        let sqlite = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        sqlite
+            .execute_batch(
+                "CREATE TABLE orders (id INT, amount INT); \
+                 INSERT INTO orders VALUES (1, 5), (2, 5), (3, 9)",
+            )
+            .expect("create the table");
+        assert_eq!(sqlite_answer(&sqlite, &sent), ["Integer(2)"], "{sent}");
+    }
+
+    /// spiceai/datafusion#177, #181 and #184. `PostgreSQL` resolves an output alias in
+    /// `ORDER BY` only when it is the whole sort key. Inside a larger expression the alias
+    /// stood unchanged, and as the whole key it was replaced by its expression.
+    #[tokio::test]
+    async fn an_output_alias_is_kept_only_as_a_whole_sort_key() {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE sales (class TEXT, price INT)")
+            .await
+            .expect("create the table");
+        let ratio = r#"((sum("sales"."price") * 100) / sum(sum("sales"."price")) OVER"#;
+        for (list, key, whole, inlined) in [
+            ("class, price % 2 AS parity", "parity", true, None),
+            (
+                "class, price % 2 AS parity",
+                "CASE WHEN parity = 0 THEN class END",
+                false,
+                Some(r#"("sales"."price" % 2)"#),
+            ),
+            (
+                "class, sum(price) * 100 / sum(sum(price)) OVER (PARTITION BY class) AS ratio",
+                "ratio",
+                true,
+                None,
+            ),
+            (
+                "class, sum(price) * 100 / sum(sum(price)) OVER (PARTITION BY class) AS ratio",
+                "CASE WHEN ratio = 0 THEN class END",
+                false,
+                Some(ratio),
+            ),
+        ] {
+            let group = if list.contains("sum") {
+                "GROUP BY class"
+            } else {
+                ""
+            };
+            let query = format!("SELECT {list} FROM sales {group} ORDER BY {key}");
+            let plan = written_plan(&ctx, &query).await;
+            let sent = unparse_with("postgres", &PostgreSqlDialect {}, &plan);
+            let order_by = &sent[last_offset_of(&sent, " ORDER BY ")..];
+            if whole {
+                assert_eq!(
+                    order_by,
+                    format!(r#" ORDER BY "{key}" ASC NULLS LAST"#),
+                    "{sent}"
+                );
+            }
+            if let Some(inlined) = inlined {
+                assert!(
+                    sent.contains(&format!("ORDER BY CASE WHEN ({inlined}")),
+                    "{sent}"
+                );
+                assert!(
+                    !order_by.contains("ratio") && !order_by.contains("parity"),
+                    "{sent}"
+                );
+            }
+        }
+    }
+
+    /// spiceai/datafusion#181. The joins and the `WHERE` of an `EXISTS` build side were written
+    /// on the outer query, so a chain of `INTERSECT` or `EXCEPT` over joins named tables that
+    /// are not in scope. `SQLite` answers each query as written and as it is sent.
+    #[tokio::test]
+    async fn an_intersect_of_joins_keeps_each_join_in_its_own_subquery() {
+        let (sqlite, ctx) = sqlite_and_datafusion(&[
+            (
+                "TABLE p (id INT, name TEXT)",
+                "INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, NULL)",
+            ),
+            (
+                "TABLE o (pid INT, item INT)",
+                "INSERT INTO o VALUES (1, 10), (1, 20), (2, 20), (3, 30), (4, 20)",
+            ),
+        ])
+        .await;
+        let branch = |filter: &str| {
+            format!("SELECT DISTINCT p.name, o.item FROM p JOIN o ON p.id = o.pid WHERE {filter}")
+        };
+        let [all, large, first] = ["o.item > 0", "o.item > 10", "p.id < 3"].map(branch);
+        for (query, rows) in [
+            (format!("{all} INTERSECT {large} INTERSECT {first}"), 2),
+            (format!("{all} EXCEPT {first} EXCEPT {all}"), 0),
+            (format!("{all} EXCEPT {first}"), 2),
+        ] {
+            let plan = written_plan(&ctx, &query).await;
+            let expected = sqlite_answer(&sqlite, &query);
+            assert_eq!(expected.len(), rows, "{query}");
+            let sent = unparse_with("sqlite", &SqliteDialect {}, &plan);
+            assert_eq!(sqlite_answer(&sqlite, &sent), expected, "{query}\n{sent}");
+        }
+    }
+
+    /// spiceai/datafusion#200. A filter on an output without a name was written with the name
+    /// that `DataFusion` gives it, `"t.a + t.b"`, which is no column of the source.
+    #[tokio::test]
+    async fn a_filter_on_an_output_without_a_name_is_written_as_its_expression() {
+        let (sqlite, ctx) = sqlite_and_datafusion(&[(
+            "TABLE t (a INT, b INT)",
+            "INSERT INTO t VALUES (1, 1), (0, 1), (2, 3)",
+        )])
+        .await;
+        let plan = written_plan(&ctx, "SELECT a + b FROM t").await;
+        let plan = LogicalPlanBuilder::from(plan)
+            .filter(Expr::Column(Column::from_name("t.a + t.b")).gt(lit(1)))
+            .and_then(LogicalPlanBuilder::build)
+            .expect("filter the output");
+        let sent = unparse_with("sqlite", &SqliteDialect {}, &plan);
+        let expected = sqlite_answer(&sqlite, "SELECT a + b FROM t WHERE a + b > 1");
+        assert_eq!(expected.len(), 2);
+        assert_eq!(sqlite_answer(&sqlite, &sent), expected, "{sent}");
+    }
+
+    /// spiceai/datafusion#357. An `EXISTS` has no place for the `DISTINCT ON` of its body, so
+    /// the SQL for another `DataFusion` answered without it. A body whose every output is a key
+    /// has the same rows without it, and is sent.
+    #[tokio::test]
+    async fn a_distinct_on_that_the_sql_would_lose_is_refused() {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE t (id BIGINT, x BIGINT, a BIGINT[])")
+            .await
+            .expect("create the table");
+        for (keys, refused) in [("x > 0", true), ("id", false)] {
+            let query = format!(
+                "SELECT id FROM t WHERE x = ANY(a) \
+                 INTERSECT SELECT DISTINCT ON ({keys}) id FROM t u"
+            );
+            let plan = written_plan(&ctx, &query).await;
+            match Unparser::new(&DefaultDialect {}).plan_to_sql(&plan) {
+                Err(error) => {
+                    assert!(refused, "{query}: {error}");
+                    assert!(error.to_string().contains("lose a DISTINCT ON"), "{error}");
+                }
+                Ok(sent) => assert!(!refused, "{query}\n{sent}"),
+            }
+        }
     }
 }

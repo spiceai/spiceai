@@ -47,7 +47,7 @@ use datafusion_physical_plan::{
     ChildStats, ChildrenPropertiesMode, DisplayAs, ExecutionPlan, InputDistributionRequirements,
     PlanProperties, ReplaceChildrenOptions, SortOrderPushdownResult, StatisticsArgs,
     StatisticsContext,
-    execution_plan::{CardinalityEffect, InvariantLevel, check_default_invariants},
+    execution_plan::{CardinalityEffect, InvariantLevel, LimitBehavior, check_default_invariants},
     expressions::PhysicalSortExpr,
     filter_pushdown::{
         ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
@@ -1669,9 +1669,14 @@ impl ExecutionPlan for CayenneAccelerationExec {
         Ok(self.statistics_with_overlay(Arc::clone(child_stats), args.partition()))
     }
 
-    // Allow optimizer to push limits through to inputs
+    #[expect(deprecated)]
     fn supports_limit_pushdown(&self) -> bool {
         self.inner.supports_limit_pushdown()
+    }
+
+    // Allow optimizer to push limits through to inputs
+    fn limit_behavior(&self) -> LimitBehavior {
+        util::execution_plan::wrapper_limit_behavior(&self.inner)
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {

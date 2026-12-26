@@ -295,7 +295,7 @@ impl TableProvider for MemTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -305,7 +305,11 @@ impl TableProvider for MemTable {
             partitions.push(inner_vec.clone());
         }
         Ok(Arc::new(DataSourceExec::new(Arc::new(
-            MemorySourceConfig::try_new(&partitions, self.schema(), projection.cloned())?,
+            MemorySourceConfig::try_new(
+                &partitions,
+                self.schema(),
+                projection.map(<[usize]>::to_vec),
+            )?,
         ))))
     }
 

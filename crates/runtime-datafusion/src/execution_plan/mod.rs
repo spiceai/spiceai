@@ -47,7 +47,7 @@ impl TableScanParams {
     #[must_use]
     pub fn new(
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Self {
@@ -56,7 +56,7 @@ impl TableScanParams {
         };
         Self {
             state: Arc::new(session_state.clone()),
-            projection: projection.cloned(),
+            projection: projection.map(<[usize]>::to_vec),
             filters: filters.to_vec(),
             limit,
         }
@@ -79,7 +79,7 @@ impl TableScanParams {
         let input = provider
             .scan(
                 self.state.as_ref(),
-                self.projection.as_ref(),
+                self.projection.as_deref(),
                 &self.filters,
                 // A provider cannot safely truncate rows before residual filtering.
                 self.limit.filter(|_| filters_to_reapply.is_empty()),

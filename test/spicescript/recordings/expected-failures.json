@@ -2607,14 +2607,6 @@
     {
       "run": "surface",
       "who": "cluster-flight",
-      "key": "query: SELECT id, CAST(tz AT TIME ZONE 'America/New_York' AS TIMESTAMP) AS ny FROM ev WHERE id < 40",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"ny\", row_number: 1, expected: \"\\\"2024-03-09 08:37:00.000000000\\\"\", actual: \"\\\"2024-03-09 13:37:00.000000000\\\"\" }",
-      "group": "cayenne"
-    },
-    {
-      "run": "surface",
-      "who": "cluster-flight",
       "key": "query: SELECT id, ts - TIMESTAMP '2000-01-01 00:00:00' < INTERVAL '30 days' AS early FROM ev WHERE id < 40",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: DataMismatch { column: \"early\", row_number: 4, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
@@ -2633,7 +2625,7 @@
       "who": "cluster-flight",
       "key": "query: SELECT j ->> 'k' AS k, count(*) FROM ev GROUP BY j ->> 'k'",
       "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clau",
+      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clause satisfies this requirem",
       "group": "cayenne"
     },
     {
@@ -2687,14 +2679,6 @@
     {
       "run": "surface",
       "who": "cluster-sidecar",
-      "key": "query: SELECT id, CAST(tz AT TIME ZONE 'America/New_York' AS TIMESTAMP) AS ny FROM ev WHERE id < 40",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"ny\", row_number: 1, expected: \"\\\"2024-03-09 08:37:00.000000000\\\"\", actual: \"\\\"2024-03-09 13:37:00.000000000\\\"\" }",
-      "group": "cayenne"
-    },
-    {
-      "run": "surface",
-      "who": "cluster-sidecar",
       "key": "query: SELECT id, ts - TIMESTAMP '2000-01-01 00:00:00' < INTERVAL '30 days' AS early FROM ev WHERE id < 40",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: DataMismatch { column: \"early\", row_number: 4, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
@@ -2713,7 +2697,7 @@
       "who": "cluster-sidecar",
       "key": "query: SELECT j ->> 'k' AS k, count(*) FROM ev GROUP BY j ->> 'k'",
       "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clau",
+      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clause satisfies this requirem",
       "group": "cayenne"
     },
     {
@@ -2768,17 +2752,9 @@
     {
       "run": "surface",
       "who": "federated",
-      "key": "query: SELECT id, tz FROM ev WHERE tz >= TIMESTAMPTZ '2024-03-10 01:30:00-08' AND tz < TIMESTAMPTZ '2024-03-10 05:00:00-07'",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1, actual: 2 }",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "surface",
-      "who": "federated",
       "key": "query: SELECT j ->> 'k' AS k, count(*) FROM ev GROUP BY j ->> 'k'",
       "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clau",
+      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clause satisfies this requirem",
       "group": "federation-postgres"
     },
     {
@@ -2840,14 +2816,6 @@
     {
       "run": "surface",
       "who": "cayenne-memory",
-      "key": "query: SELECT id, CAST(tz AT TIME ZONE 'America/New_York' AS TIMESTAMP) AS ny FROM ev WHERE id < 40",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"ny\", row_number: 1, expected: \"\\\"2024-03-09 08:37:00.000000000\\\"\", actual: \"\\\"2024-03-09 13:37:00.000000000\\\"\" }",
-      "group": "datafusion"
-    },
-    {
-      "run": "surface",
-      "who": "cayenne-memory",
       "key": "query: SELECT id, ts - TIMESTAMP '2000-01-01 00:00:00' < INTERVAL '30 days' AS early FROM ev WHERE id < 40",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: DataMismatch { column: \"early\", row_number: 4, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
@@ -2866,7 +2834,7 @@
       "who": "cayenne-memory",
       "key": "query: SELECT j ->> 'k' AS k, count(*) FROM ev GROUP BY j ->> 'k'",
       "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clau",
+      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clause satisfies this requirem",
       "group": "datafusion"
     },
     {
@@ -2920,14 +2888,6 @@
     {
       "run": "surface",
       "who": "cayenne",
-      "key": "query: SELECT id, CAST(tz AT TIME ZONE 'America/New_York' AS TIMESTAMP) AS ny FROM ev WHERE id < 40",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"ny\", row_number: 1, expected: \"\\\"2024-03-09 08:37:00.000000000\\\"\", actual: \"\\\"2024-03-09 13:37:00.000000000\\\"\" }",
-      "group": "cayenne"
-    },
-    {
-      "run": "surface",
-      "who": "cayenne",
       "key": "query: SELECT id, ts - TIMESTAMP '2000-01-01 00:00:00' < INTERVAL '30 days' AS early FROM ev WHERE id < 40",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: DataMismatch { column: \"early\", row_number: 4, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
@@ -2946,7 +2906,7 @@
       "who": "cayenne",
       "key": "query: SELECT j ->> 'k' AS k, count(*) FROM ev GROUP BY j ->> 'k'",
       "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clau",
+      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clause satisfies this requirem",
       "group": "cayenne"
     },
     {
@@ -3000,14 +2960,6 @@
     {
       "run": "surface",
       "who": "cayenne-object-native",
-      "key": "query: SELECT id, CAST(tz AT TIME ZONE 'America/New_York' AS TIMESTAMP) AS ny FROM ev WHERE id < 40",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"ny\", row_number: 1, expected: \"\\\"2024-03-09 08:37:00.000000000\\\"\", actual: \"\\\"2024-03-09 13:37:00.000000000\\\"\" }",
-      "group": "cayenne"
-    },
-    {
-      "run": "surface",
-      "who": "cayenne-object-native",
       "key": "query: SELECT id, ts - TIMESTAMP '2000-01-01 00:00:00' < INTERVAL '30 days' AS early FROM ev WHERE id < 40",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: DataMismatch { column: \"early\", row_number: 4, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
@@ -3026,7 +2978,7 @@
       "who": "cayenne-object-native",
       "key": "query: SELECT j ->> 'k' AS k, count(*) FROM ev GROUP BY j ->> 'k'",
       "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clau",
+      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clause satisfies this requirem",
       "group": "cayenne"
     },
     {

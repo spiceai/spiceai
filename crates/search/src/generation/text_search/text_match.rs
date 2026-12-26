@@ -86,7 +86,7 @@ impl Display for TextMatchQuery {
 pub struct TextMatchScan<'a> {
     pub query: &'a TextMatchQuery,
     /// Indexes into [`TextMatchBackend::schema`].
-    pub projection: Option<&'a Vec<usize>>,
+    pub projection: Option<&'a [usize]>,
     /// Unqualified filters that [`TextMatchBackend::supports_filters_pushdown`] accepted.
     pub filters: &'a [Expr],
     pub limit: Option<usize>,
@@ -171,7 +171,7 @@ impl TableProvider for TextMatchProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {

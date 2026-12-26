@@ -34,7 +34,7 @@ use crate::common;
 use std::sync::Arc;
 
 use arrow::array::{Decimal128Array, Int64Array, RecordBatch};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, Schema, i256};
 use cayenne::MetadataCatalog;
 use cayenne::metadata::{CreateTableOptions, VortexConfig};
 use cayenne::optimizer_rules::CayenneStatsAggregateRewriter;
@@ -201,13 +201,13 @@ async fn test_stats_folded_decimal_avg_matches_scan_impl(fixture: TestFixture) -
     )
     .await?;
 
-    // DECIMAL(38,10) -> AVG is DECIMAL(38,14). The exact quotient is
+    // DECIMAL(38,10) -> AVG is DECIMAL(42,14), a Decimal256. The exact quotient is
     // -6981763.24677857565443272..., truncated at 14 places; an f64 divide gave
     // -6981763.24677857574912.
     assert_served_avg_matches_scan(
         &ctx,
         "big",
-        ScalarValue::Decimal128(Some(-698_176_324_677_857_565_443), 38, 14),
+        ScalarValue::Decimal256(Some(i256::from_i128(-698_176_324_677_857_565_443)), 42, 14),
     )
     .await?;
 

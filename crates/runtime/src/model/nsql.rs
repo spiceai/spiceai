@@ -29,7 +29,7 @@ use data_components::{
 };
 use datafusion::arrow::{
     array::{Array, BooleanArray, StringArray, UInt8Array, UInt64Array},
-    datatypes::Schema,
+    datatypes::{Metadata, Schema},
     record_batch::RecordBatch,
 };
 use datafusion::{
@@ -629,7 +629,7 @@ fn key_context_from_constraints(
     (primary_key, unique_constraints)
 }
 
-fn foreign_keys_from_metadata(metadata: &HashMap<String, String>) -> Vec<NsqlForeignKeyContext> {
+fn foreign_keys_from_metadata(metadata: &Metadata) -> Vec<NsqlForeignKeyContext> {
     let Some(foreign_keys) = metadata.get(FOREIGN_KEYS_METADATA_KEY) else {
         return vec![];
     };

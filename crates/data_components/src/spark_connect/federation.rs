@@ -27,10 +27,11 @@ use datafusion::{
 };
 use datafusion_federation::sql::{SQLExecutor, SQLFederationProvider, SQLTableSource};
 use datafusion_federation::{FederatedTableProviderAdaptor, FederatedTableSource};
+use datafusion_table_providers::sql::sql_provider_datafusion::federation::holds_refused_array;
 use futures::Stream;
 use util::sql_string_literal::{BackslashEscapedStrings, QuoteEscape, refuse_variable_reference};
 
-use crate::function_support::contains_unsupported_functions;
+use crate::function_support::{FunctionSupport, contains_unsupported_functions};
 use crate::spark_connect::map_error_to_datafusion_err;
 use datafusion::logical_expr::LogicalPlan;
 
@@ -81,7 +82,7 @@ impl SQLExecutor for SparkConnectTableProvider {
     /// read as "unsupported", so a plan is never sent on the strength of a
     /// check that did not complete.
     fn can_execute_plan(&self, plan: &LogicalPlan) -> bool {
-        !contains_unsupported_functions(plan, self.spark_connect.function_support()).unwrap_or(true)
+        spark_runs(plan, self.spark_connect.function_support())
     }
 
     fn execute(
@@ -140,6 +141,11 @@ fn spark_query_to_stream(
     }
 }
 
+fn spark_runs(plan: &LogicalPlan, function_support: &FunctionSupport) -> bool {
+    !contains_unsupported_functions(plan, function_support).unwrap_or(true)
+        && !holds_refused_array(plan, &spark_sql_dialect())
+}
+
 fn spark_sql_dialect() -> BackslashEscapedStrings<CustomDialect> {
     BackslashEscapedStrings::new(
         CustomDialectBuilder::new()
@@ -163,7 +169,7 @@ mod tests {
         read_spark, variable_reference_plans,
     };
 
-    use super::spark_sql_dialect;
+    use super::{FunctionSupport, spark_runs, spark_sql_dialect};
 
     #[test]
     fn string_literals_read_back_as_their_value() {
@@ -175,6 +181,14 @@ mod tests {
             UNICODE_QUOTE_LITERALS,
             read_spark,
         );
+    }
+
+    /// Spark's `TIMESTAMP` holds an instant, and its grammar has no `TIMESTAMP WITH TIME ZONE`.
+    #[test]
+    fn a_timestamp_literal_with_a_zone_is_cast_to_timestamp() {
+        use util::sql_string_literal::test_support::assert_zoned_timestamps_are_cast_to_timestamp;
+
+        assert_zoned_timestamps_are_cast_to_timestamp(&spark_sql_dialect());
     }
 
     /// Federation unparses a plan with this dialect and `execute` checks the
@@ -192,5 +206,21 @@ mod tests {
             assert_no_variable_reference_sent(send(plan));
         }
         send(&literal).expect("a string literal that holds ${ is sent");
+    }
+
+    /// Spark has `= ANY` only over a subquery, so Spice evaluates one over an array.
+    #[test]
+    fn array_comparison_is_not_sent() {
+        use crate::sql_expr::test_plans;
+
+        let support = FunctionSupport::new(None, None, None);
+        assert!(!spark_runs(
+            &test_plans::filtered(test_plans::eq_any()),
+            &support
+        ));
+        assert!(spark_runs(
+            &test_plans::filtered(test_plans::plain()),
+            &support
+        ));
     }
 }

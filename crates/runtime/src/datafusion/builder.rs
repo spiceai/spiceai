@@ -175,17 +175,27 @@ pub use runtime_datafusion::analyzer_rule::AnalyzerRulesBuilder;
 pub use runtime_datafusion::session_config::{DEFAULT_DATAFUSION_CONFIG, get_df_default_config};
 
 /// `datafusion-spark` scalar functions the session does not register at all,
-/// matched on the function's name or any of its aliases. `hypot`, `monthname`,
-/// `quote` and `weekday` collide with no built-in, but `datafusion-spark` added
-/// them with `DataFusion` 55 and no release has shipped them: a new SQL
-/// function is new surface, not a side effect of a dependency upgrade.
+/// matched on the function's name or any of its aliases. These collide
+/// with no built-in, but `datafusion-spark` added them with `DataFusion` 55
+/// (`hypot`, `monthname`, `quote`, `weekday`) and 56 (the others), and no
+/// release has shipped them: a new SQL function is new surface, not a side
+/// effect of a dependency upgrade.
 /// Collisions with a function the session already holds are decided in
 /// [`SPARK_SCALAR_COLLISIONS`] instead.
 ///
 /// `the_built_session_registers_exactly_the_shipped_spark_functions` pins what
 /// is registered, so a function a later `datafusion-spark` adds has to be
 /// decided on rather than arriving silently.
-const SPARK_SCALAR_NOT_SHIPPED: &[&str] = &["hypot", "monthname", "quote", "weekday"];
+const SPARK_SCALAR_NOT_SHIPPED: &[&str] = &[
+    "equal_null",
+    "hypot",
+    "monthname",
+    "quote",
+    "stack",
+    "to_binary",
+    "try_to_binary",
+    "weekday",
+];
 
 /// Whether `udf`'s name or any alias is in [`SPARK_SCALAR_NOT_SHIPPED`].
 fn is_not_shipped(udf: &datafusion::logical_expr::ScalarUDF) -> bool {
@@ -1704,16 +1714,22 @@ fn spill_disk_manager(directory: Option<&str>) -> Result<Arc<DiskManager>, Box<s
     if directory.is_some() {
         builder.set_mode(DiskManagerMode::Directories(vec![path.clone()]));
     }
-    let manager = builder
-        .build()
-        .map_err(|source| super::Error::SpillDirectory {
+    let unusable = |source| {
+        Box::new(super::Error::SpillDirectory {
             path: path.clone(),
             source,
-        })?;
+        })
+    };
+    let manager = Arc::new(builder.build().map_err(unusable)?);
+    if directory.is_some() {
+        // The manager creates its directory with the first file, so a path that
+        // cannot hold one would otherwise fail the first query that spills.
+        manager.create_tmp_file("startup check").map_err(unusable)?;
+    }
     if space.is_none() {
         tracing::warn!(path = %path.display(), "Could not determine available spill space, keeping the DataFusion default limit");
     }
-    Ok(Arc::new(manager))
+    Ok(manager)
 }
 
 fn build_query_runtime_env(
@@ -1898,6 +1914,9 @@ enum Keep {
 ///   value to truncate, so `date_trunc(<unit>, <date>)` stops planning, and a
 ///   federated filter comparing a timestamp against one is pushed down as a
 ///   pair `BigQuery` refuses (#13882).
+/// - `encode`: another function of the same name. The built-in writes bytes as
+///   `'hex'` or `'base64'` text and is the inverse of `decode`; Spark's turns a
+///   string into the bytes of a character set such as `'UTF-16'`.
 /// - `factorial`: Spark's signature is `Exact(Int32)`, so `factorial(5)` — an
 ///   `Int64` literal — does not plan at all (#14361).
 /// - `length` (also `character_length`, `char_length`, `len`) is **Spark's on
@@ -1931,6 +1950,7 @@ const SPARK_SCALAR_COLLISIONS: &[(&str, &[&str], Keep)] = &[
     ("concat_ws", &["concat_ws"], Keep::BuiltIn),
     ("date_part", &["date_part", "datepart"], Keep::BuiltIn),
     ("date_trunc", &["date_trunc"], Keep::BuiltIn),
+    ("encode", &["encode"], Keep::BuiltIn),
     ("factorial", &["factorial"], Keep::BuiltIn),
     ("floor", &["floor"], Keep::BuiltIn),
     (
@@ -5171,10 +5191,12 @@ mod tests {
             .iter()
             .map(|r| r.name())
             .collect();
-        let sanity_check_position = rule_names
+        let built_in = super::PhysicalOptimizer::new();
+        let last_built_in = built_in.rules.last().expect("DataFusion has rules").name();
+        let last_built_in_position = rule_names
             .iter()
-            .position(|name| *name == "SanityCheckPlan")
-            .expect("DataFusion sanity check rule should be registered");
+            .rposition(|name| *name == last_built_in)
+            .expect("DataFusion's last physical rule should be registered");
         let cayenne_filter_sharing_position = rule_names
             .iter()
             .position(|name| *name == "CayenneDynamicFilterSharing")
@@ -5193,7 +5215,7 @@ mod tests {
             .expect("Cayenne join rewriter should be registered when exact_join_filter is on");
 
         assert!(
-            sanity_check_position < cayenne_filter_sharing_position,
+            last_built_in_position < cayenne_filter_sharing_position,
             "CayenneDynamicFilterSharing must run after DataFusion's built-in physical optimizer rules"
         );
         assert!(
@@ -5362,7 +5384,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn datafusion::catalog::Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {

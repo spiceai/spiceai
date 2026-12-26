@@ -94,7 +94,7 @@ impl TableProvider for ElasticsearchQueryTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -110,7 +110,7 @@ impl TableProvider for ElasticsearchQueryTable {
             index: self.index.clone(),
             full_schema: Arc::clone(&self.schema),
             projected_schema,
-            projection: projection.cloned(),
+            projection: projection.map(<[usize]>::to_vec),
             limit,
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(project_schema(&self.schema, projection)?),

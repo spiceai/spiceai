@@ -224,7 +224,7 @@ impl TableProvider for FederatedTaskHistoryTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -240,7 +240,7 @@ impl TableProvider for FederatedTaskHistoryTable {
         Ok(Arc::new(FederatedTaskHistoryExec {
             read: FederatedRead {
                 schema: Arc::clone(&self.schema),
-                projection: projection.cloned(),
+                projection: projection.map(<[usize]>::to_vec),
                 local_plan,
                 scheduler_peers: Arc::clone(&self.scheduler_peers),
                 executor_flight_clients: Arc::clone(&self.executor_flight_clients),

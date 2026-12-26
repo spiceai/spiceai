@@ -1270,6 +1270,11 @@ impl MemoryPool for QueryPool {
         self.held.fetch_sub(shrink, Ordering::AcqRel);
     }
 
+    /// Both reservations are this query's, so `held` stays the same.
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        self.shared.transfer(from, to, bytes);
+    }
+
     fn try_grow(
         &self,
         reservation: &MemoryReservation,

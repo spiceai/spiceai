@@ -1539,7 +1539,7 @@ mod accelerator_compat_tests {
             // Test 3: Projection (select only specific columns)
             let projection = Some(vec![0_usize, 2_usize]); // id and value only
             let scan = table
-                .scan(&ctx.state(), projection.as_ref(), &[], None)
+                .scan(&ctx.state(), projection.as_deref(), &[], None)
                 .await
                 .expect("projection scan should be successful");
             let projected_schema = scan.schema();
@@ -1567,7 +1567,7 @@ mod accelerator_compat_tests {
             let projection = Some(vec![1_usize]); // name only
             let limit = Some(5);
             let scan = table
-                .scan(&ctx.state(), projection.as_ref(), &[filter], limit)
+                .scan(&ctx.state(), projection.as_deref(), &[filter], limit)
                 .await
                 .expect("combined scan should be successful");
             let _results = collect(scan, ctx.task_ctx())
@@ -2075,7 +2075,7 @@ mod accelerator_compat_tests {
             // Test projection: select only id and name columns (indices 0 and 1)
             let projection = Some(vec![0_usize, 1_usize]);
             let scan = table
-                .scan(&ctx.state(), projection.as_ref(), &[], None)
+                .scan(&ctx.state(), projection.as_deref(), &[], None)
                 .await
                 .expect("scan should be successful");
 
@@ -2170,7 +2170,7 @@ mod accelerator_compat_tests {
             let limit = Some(2);
 
             let scan = table
-                .scan(&ctx.state(), projection.as_ref(), &[filter], limit)
+                .scan(&ctx.state(), projection.as_deref(), &[filter], limit)
                 .await
                 .expect("combined scan should be successful");
 

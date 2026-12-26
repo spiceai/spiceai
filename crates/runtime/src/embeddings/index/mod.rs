@@ -160,7 +160,7 @@ pub mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
@@ -168,7 +168,7 @@ pub mod tests {
                 self.0.scan(state, projection, filters, limit).await?,
                 filters.to_vec(),
                 limit,
-                projection.cloned(),
+                projection.map(<[usize]>::to_vec),
                 self.1,
             )) as Arc<dyn ExecutionPlan>)
         }

@@ -33,13 +33,14 @@ use datafusion::{
     datasource::empty::EmptyTable,
     error::DataFusionError,
     execution::{TaskContext, context::SessionState},
-    logical_expr::{Expr, Extension, LogicalPlan, LogicalPlanBuilder, TableScan},
+    logical_expr::{Expr, Extension, LogicalPlan, LogicalPlanBuilder, TableScan, TableScanBuilder},
     optimizer::{Analyzer, AnalyzerRule},
     physical_expr::EquivalenceProperties,
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
         SendableRecordBatchStream,
         execution_plan::{Boundedness, EmissionType},
+        sorts::sort::SortExec,
         stream::RecordBatchStreamAdapter,
     },
 };
@@ -54,7 +55,7 @@ use datafusion_substrait::{
     substrait::{
         proto::{
             Expression, ExtensionLeafRel, Plan, PlanRel, Rel, RelRoot, expression::RexType,
-            plan_rel, read_rel::ReadType, rel::RelType,
+            function_argument::ArgType, plan_rel, read_rel::ReadType, rel::RelType,
         },
         version::version_with_producer,
     },
@@ -113,6 +114,33 @@ pub(super) enum Reads {
 struct SpiceProducer {
     extensions: Extensions,
     reads: Reads,
+}
+
+impl SpiceProducer {
+    /// Names a case-insensitive `like` call `ilike`, which every Spice upstream reads.
+    /// `DataFusion` encodes it as `like` with a `case_sensitivity` option, and an upstream
+    /// that does not read the option would match case-sensitively.
+    fn name_ilike(&mut self, encoded: &mut Expression, negated: bool) -> Result<()> {
+        let call = match &mut encoded.rex_type {
+            Some(RexType::ScalarFunction(not)) if negated => {
+                not.arguments
+                    .first_mut()
+                    .and_then(|argument| match &mut argument.arg_type {
+                        Some(ArgType::Value(value)) => value.rex_type.as_mut(),
+                        _ => None,
+                    })
+            }
+            rex_type => rex_type.as_mut(),
+        };
+        let Some(RexType::ScalarFunction(call)) = call else {
+            return Err(DataFusionError::Internal(
+                "Substrait ILIKE producer returned an unexpected expression".into(),
+            ));
+        };
+        call.options.clear();
+        call.function_reference = self.extensions.register_function("ilike");
+        Ok(())
+    }
 }
 
 impl SubstraitProducer for SpiceProducer {
@@ -233,6 +261,11 @@ impl SubstraitProducer for SpiceProducer {
         let mut encoded = datafusion_substrait::logical_plan::producer::to_substrait_rex(
             self, expression, schema,
         )?;
+        if let Expr::Like(like) = expression
+            && like.case_insensitive
+        {
+            self.name_ilike(&mut encoded, like.negated)?;
+        }
         // Aliases delegate to an already-encoded child. Function calls retain
         // function identity; SQL operators retain operator identity.
         if !matches!(
@@ -343,13 +376,31 @@ impl SubstraitProducer for SpiceProducer {
         };
         let read = read_columns(scan)?;
         let mut rel = from_table_scan(self, &read)?;
-        if let Some(RelType::Read(read)) = &mut rel.rel_type
-            && let Some(ReadType::NamedTable(table)) = &mut read.read_type
-        {
-            table.names = names;
-        }
+        rename_read(&mut rel, names)?;
         Ok(rel)
     }
+}
+
+/// Names the table `rel` reads. A scan with a limit or an offset is a read below
+/// a fetch.
+fn rename_read(rel: &mut Rel, names: Vec<String>) -> Result<()> {
+    match &mut rel.rel_type {
+        Some(RelType::Fetch(fetch)) => {
+            if let Some(input) = &mut fetch.input {
+                return rename_read(input, names);
+            }
+        }
+        Some(RelType::Read(read)) => {
+            if let Some(ReadType::NamedTable(table)) = &mut read.read_type {
+                table.names = names;
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
+    Err(DataFusionError::Internal(
+        "Substrait table scan producer returned an unexpected relation".into(),
+    ))
 }
 
 /// The clause of `window_fn` the Substrait window encoding would drop or
@@ -465,6 +516,7 @@ fn read_columns(scan: &TableScan) -> Result<Cow<'_, TableScan>> {
     )
     .with_projection(Some(projection))
     .with_filters(scan.filters.clone())
+    .with_skip(scan.skip)
     .with_fetch(scan.fetch)
     .build()
     .map(Cow::Owned)
@@ -684,7 +736,7 @@ impl FederationPlanner for SpiceFederation {
 
 pub(super) fn scan(
     table: &FlightTable,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     filters: &[Expr],
     limit: Option<usize>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -697,11 +749,11 @@ pub(super) fn scan(
     let source = datafusion::datasource::provider_as_source(Arc::new(EmptyTable::new(Arc::clone(
         &table.schema,
     ))));
-    let mut plan = LogicalPlanBuilder::scan_with_filters(
-        reference.clone(),
-        source,
-        projection.cloned(),
-        filters.to_vec(),
+    let mut plan = LogicalPlanBuilder::table_scan(
+        TableScanBuilder::new(reference.clone(), source)
+            .with_projection(projection.map(<[usize]>::to_vec))
+            .with_filters(filters.to_vec())
+            .build()?,
     )?;
     if let Some(limit) = limit {
         plan = plan.limit(0, Some(limit))?;
@@ -1075,10 +1127,20 @@ impl SubstraitTemplate {
         Arc::clone(&self.plan)
             .transform_up(|node| {
                 if node.children().is_empty() {
-                    Ok(Transformed::yes(Arc::clone(&leaf)))
-                } else {
-                    node.reset_state().map(Transformed::yes)
+                    return Ok(Transformed::yes(Arc::clone(&leaf)));
                 }
+                // `reset_state` leaves every copy of a sort with a limit on one
+                // dynamic filter, so the bound another request's rows set would
+                // drop this one's.
+                if let Some(sort) = node.downcast_ref::<SortExec>()
+                    && sort.fetch().is_some()
+                {
+                    let own = SortExec::new(sort.expr().clone(), Arc::clone(sort.input()))
+                        .with_preserve_partitioning(sort.preserve_partitioning())
+                        .with_fetch(sort.fetch());
+                    return Ok(Transformed::yes(Arc::new(own)));
+                }
+                node.reset_state().map(Transformed::yes)
             })
             .map(|transformed| transformed.data)
     }
@@ -1367,7 +1429,127 @@ mod tests {
         datatypes::{DataType, Field, Schema},
     };
 
-    use super::{Reads, conform_batch, encode_plan};
+    use super::{
+        Reads, SpiceProducer, conform_batch, encode_plan, from_table_scan, read_columns,
+        rename_read,
+    };
+
+    /// Plans bound from one template each keep the top rows of their own
+    /// upstream answer, whichever request finishes first. A sort with a limit
+    /// drops rows below the bound its dynamic filter has reached, so two plans
+    /// on one filter lose the rows of the request with the lower values.
+    #[tokio::test]
+    async fn plans_bound_from_one_template_keep_their_own_top_rows() {
+        use super::{PlanParameters, SubstraitExec, SubstraitTemplate, federated_provider};
+        use crate::flight::{
+            FlightTable,
+            tests::{Payload, TestServer, orders_schema},
+        };
+        use arrow::{array::AsArray, compute::SortOptions, datatypes::Int64Type};
+        use datafusion::{
+            common::{ScalarValue, TableReference},
+            datasource::provider_as_source,
+            logical_expr::{Expr, LogicalPlanBuilder, col, expr::Placeholder},
+            physical_expr::{LexOrdering, PhysicalSortExpr, expressions},
+            physical_plan::{ExecutionPlan, collect, displayable, sorts::sort::SortExec},
+            prelude::SessionContext,
+            sql::unparser::dialect::DefaultDialect,
+        };
+        use flight_client::{Credentials, FlightClient};
+
+        let server = TestServer::serving(Payload::OrdersOfCustomer).await;
+        let client = FlightClient::try_new(
+            Arc::from(format!("http://{}", server.addr)),
+            Credentials::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("client should connect");
+        let table = Arc::new(FlightTable::create_with_schema(
+            "spice.ai",
+            client.clone(),
+            TableReference::bare("orders"),
+            orders_schema(),
+            Arc::new(DefaultDialect {}),
+            None,
+        ));
+        let source = provider_as_source(Arc::new(federated_provider(table, Arc::from([]))));
+        let customer = Expr::Placeholder(Placeholder::new_with_field(
+            "$1".to_string(),
+            Some(Arc::new(Field::new("customer", DataType::Utf8, true))),
+        ));
+        let read = LogicalPlanBuilder::scan("orders", source, None)
+            .and_then(|scan| scan.filter(col("customer").eq(customer)))
+            .and_then(LogicalPlanBuilder::build)
+            .expect("the read should build");
+        let leaf = SubstraitExec::new(
+            client,
+            encode_plan(&read, Reads::Federated).expect("the read should encode"),
+            orders_schema(),
+            "orders".to_string(),
+        )
+        .with_parameters(
+            PlanParameters::of(read)
+                .expect("the parameters should read")
+                .expect("the read has a parameter"),
+        );
+        let amount = expressions::col("amount", &orders_schema()).expect("the column exists");
+        let descending = SortOptions {
+            descending: true,
+            nulls_first: false,
+        };
+        let ordering = LexOrdering::new([PhysicalSortExpr::new(amount, descending)])
+            .expect("the ordering has a column");
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ordering, Arc::new(leaf)).with_fetch(Some(2)));
+        let template = SubstraitTemplate::of(&plan).expect("a sort over one leaf is a template");
+
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let bind = |customer: &str| {
+            let bound = template
+                .bind(&[ScalarValue::Utf8(Some(customer.to_string()))], &state)
+                .expect("the value should bind");
+            assert_eq!(
+                displayable(bound.as_ref()).one_line().to_string(),
+                displayable(plan.as_ref()).one_line().to_string(),
+                "a bound plan is planned as its template"
+            );
+            bound
+        };
+        let amounts = async |bound: Arc<dyn ExecutionPlan>| {
+            collect(bound, ctx.task_ctx())
+                .await
+                .expect("the bound plan should run")
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(1)
+                        .as_primitive::<Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Both are bound before either runs, as two requests at once are.
+        let (high, low) = (bind("customer-high"), bind("customer-low"));
+        assert_eq!(amounts(high).await, vec![100, 90]);
+        assert_eq!(
+            amounts(low).await,
+            vec![5, 4],
+            "a request running after another finished"
+        );
+
+        let (high, low) = (bind("customer-high"), bind("customer-low"));
+        assert_eq!(
+            tokio::join!(amounts(high), amounts(low)),
+            (vec![100, 90], vec![5, 4]),
+            "two requests running at once"
+        );
+        server.shutdown().await;
+    }
 
     /// A read names only the columns it uses: its projection and the columns
     /// its filters reference. An embedding column the scan does not read is
@@ -1394,11 +1576,15 @@ mod tests {
             ),
         ]));
         let scan = |projection: Option<Vec<usize>>| {
-            LogicalPlanBuilder::scan_with_filters(
-                "docs",
-                provider_as_source(Arc::new(EmptyTable::new(Arc::clone(&schema)))),
-                projection,
-                vec![col("value").gt(lit(0_i64))],
+            LogicalPlanBuilder::table_scan(
+                datafusion::logical_expr::TableScanBuilder::new(
+                    "docs",
+                    provider_as_source(Arc::new(EmptyTable::new(Arc::clone(&schema)))),
+                )
+                .with_projection(projection)
+                .with_filters(vec![col("value").gt(lit(0_i64))])
+                .build()
+                .expect("scan builds"),
             )
             .expect("scan")
             .build()
@@ -1438,6 +1624,59 @@ mod tests {
         let error = encode_plan(&scan(Some(vec![0, 2])), Reads::Direct)
             .expect_err("Substrait has no fixed-size list type");
         assert!(error.to_string().contains("FixedSizeList"), "{error}");
+    }
+
+    /// A scan that carries a limit or an offset is read under the table's remote
+    /// name, and keeps both, whether or not it reads every column.
+    #[test]
+    fn a_limited_scan_reads_the_remote_table() {
+        use datafusion::{
+            datasource::{empty::EmptyTable, provider_as_source},
+            logical_expr::{TableScanBuilder, TableSource},
+        };
+        use datafusion_substrait::substrait::proto::{read_rel::ReadType, rel::RelType};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, true),
+        ]));
+        let source: Arc<dyn TableSource> =
+            provider_as_source(Arc::new(EmptyTable::new(Arc::clone(&schema))));
+        for projection in [None, Some(vec![0])] {
+            for (skip, fetch) in [(None, Some(1)), (Some(2), Some(1)), (Some(2), None)] {
+                let scan = TableScanBuilder::new("orders", Arc::clone(&source))
+                    .with_projection(projection.clone())
+                    .with_skip(skip)
+                    .with_fetch(fetch)
+                    .build()
+                    .expect("scan builds");
+                let read = read_columns(&scan).expect("a read");
+                assert_eq!((read.skip, read.fetch), (skip, fetch));
+
+                let mut producer = SpiceProducer {
+                    reads: Reads::Direct,
+                    ..Default::default()
+                };
+                let mut rel = from_table_scan(&mut producer, &read).expect("encodes");
+                rename_read(&mut rel, vec!["remote_orders".to_string()]).expect("renames");
+                let Some(RelType::Fetch(limit)) = &rel.rel_type else {
+                    panic!("a fetch: {rel:?}");
+                };
+                assert_eq!(limit.offset_mode.is_some(), skip.is_some());
+                assert_eq!(limit.count_mode.is_some(), fetch.is_some());
+                let Some(RelType::Read(read)) = limit
+                    .input
+                    .as_ref()
+                    .and_then(|input| input.rel_type.as_ref())
+                else {
+                    panic!("a read: {rel:?}");
+                };
+                let Some(ReadType::NamedTable(table)) = &read.read_type else {
+                    panic!("a named table: {read:?}");
+                };
+                assert_eq!(table.names, vec!["remote_orders".to_string()]);
+            }
+        }
     }
 
     /// Code 10,000 is custom, so another server reporting it is not taken to

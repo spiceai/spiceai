@@ -148,11 +148,7 @@ async fn register_fixture(
             };
             Some((
                 field.name().clone(),
-                [(
-                    data_components::SOURCE_TYPE_METADATA_KEY.into(),
-                    source_type.into(),
-                )]
-                .into(),
+                [(data_components::SOURCE_TYPE_METADATA_KEY, source_type)].into(),
             ))
         })
         .collect();
@@ -586,7 +582,7 @@ async fn run_corpus() {
             table: source_type.into(),
             schema: Schema::new(vec![
                 Field::new("payload", DataType::Utf8, true)
-                    .with_metadata([("BIGQUERY:type".into(), source_type.into())].into()),
+                    .with_metadata([("BIGQUERY:type", source_type)]),
             ]),
         };
         let schemas = Arc::new([(fixture.remote_table(), fixture.schema.clone())].into());

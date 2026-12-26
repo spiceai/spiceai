@@ -548,12 +548,12 @@ impl TableProvider for SpiceTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let args = ScanArgs::default()
-            .with_projection(projection.map(Vec::as_slice))
+            .with_projection(projection)
             .with_filters(Some(filters))
             .with_limit(limit);
         Ok(self
@@ -569,6 +569,12 @@ impl TableProvider for SpiceTable {
         args: ScanArgs<'a>,
     ) -> DataFusionResult<ScanResult> {
         self.layer.scan_with_args(&self.below, state, args).await
+    }
+
+    /// An `OFFSET` stays above the table. A layer may build its own scan arguments, and one that
+    /// left out [`ScanArgs::skip`] would return the skipped rows.
+    fn supports_skip_pushdown(&self) -> bool {
+        false
     }
 
     fn supports_filters_pushdown(

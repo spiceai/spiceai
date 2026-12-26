@@ -296,6 +296,11 @@ impl TableProvider for S3SingleFileCached {
         self.inner.table_type()
     }
 
+    /// The scan takes no offset, so an `OFFSET` stays above it.
+    fn supports_skip_pushdown(&self) -> bool {
+        false
+    }
+
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
@@ -306,15 +311,14 @@ impl TableProvider for S3SingleFileCached {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         // Always delegate to inner ListingTable
         // The metadata check happens during refresh, not during scan
         let plan = self.inner.scan(state, projection, filters, limit).await?;
-        self.check_schema_drift(state, projection.map(Vec::as_slice), &plan)
-            .await?;
+        self.check_schema_drift(state, projection, &plan).await?;
         Ok(plan)
     }
 
@@ -605,6 +609,7 @@ mod tests {
                 attributes: object_store::Attributes::default(),
                 range: 0..0,
                 meta,
+                extensions: object_store::Extensions::default(),
             })
         }
 

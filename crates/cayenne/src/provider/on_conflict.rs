@@ -1423,7 +1423,7 @@ pub(crate) fn pk_deletion_snapshot_for_strategy(
 
 pub(crate) struct ProtectedSnapshotScan<'a> {
     pub(crate) state: &'a dyn Session,
-    pub(crate) projection: Option<&'a Vec<usize>>,
+    pub(crate) projection: Option<&'a [usize]>,
     pub(crate) filters: &'a [Expr],
     pub(crate) limit: Option<usize>,
     pub(crate) pk_indices_in_projection: &'a [usize],

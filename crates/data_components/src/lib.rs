@@ -15,10 +15,10 @@ limitations under the License.
 */
 
 #![allow(clippy::missing_errors_doc)]
-use std::{collections::HashMap, error::Error, hash::BuildHasher, sync::Arc};
+use std::{collections::HashMap, error::Error, sync::Arc};
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::datatypes::{Metadata, Schema, SchemaRef};
 use datafusion::{
     catalog::CatalogProvider,
     common::TableReference,
@@ -41,7 +41,7 @@ pub use arrow_tools::metadata_keys::{
 };
 
 /// Metadata to merge into fields, keyed by field name.
-pub type FieldMetadata = HashMap<String, HashMap<String, String>>;
+pub type FieldMetadata = HashMap<String, Metadata>;
 
 #[cfg(feature = "adbc")]
 pub mod adbc_helpers;
@@ -122,7 +122,7 @@ pub mod update;
 /// `extra_metadata` merged in, and the statistics it can infer from that
 /// metadata. Everything else is the table beneath it.
 pub struct MetadataEnrichedTableProvider {
-    extra_metadata: HashMap<String, String>,
+    extra_metadata: Metadata,
     field_metadata: FieldMetadata,
     /// The schema beneath, and the schema built from it with the metadata merged in.
     /// Built again when the table beneath changes its schema, as a table that widens
@@ -135,13 +135,7 @@ impl MetadataEnrichedTableProvider {
     ///
     /// Keys in `extra_metadata` will overwrite any pre-existing schema metadata with the same key.
     #[must_use]
-    pub fn new<S>(
-        inner: &Arc<dyn TableProvider>,
-        extra_metadata: HashMap<String, String, S>,
-    ) -> Self
-    where
-        S: BuildHasher,
-    {
+    pub fn new(inner: &Arc<dyn TableProvider>, extra_metadata: impl Into<Metadata>) -> Self {
         Self::new_with_field_metadata(inner, extra_metadata, &FieldMetadata::new())
     }
 
@@ -150,15 +144,12 @@ impl MetadataEnrichedTableProvider {
     /// Keys in `extra_metadata` overwrite pre-existing schema metadata with the same key. Keys in
     /// `field_metadata` overwrite pre-existing field metadata for matching field names.
     #[must_use]
-    pub fn new_with_field_metadata<S>(
+    pub fn new_with_field_metadata(
         inner: &Arc<dyn TableProvider>,
-        extra_metadata: HashMap<String, String, S>,
+        extra_metadata: impl Into<Metadata>,
         field_metadata: &FieldMetadata,
-    ) -> Self
-    where
-        S: BuildHasher,
-    {
-        let extra_metadata = extra_metadata.into_iter().collect();
+    ) -> Self {
+        let extra_metadata = extra_metadata.into();
         let base = inner.schema();
         let schema = enriched_schema(&base, &extra_metadata, field_metadata);
         Self {
@@ -172,7 +163,7 @@ impl MetadataEnrichedTableProvider {
 /// `base` with `extra_metadata` merged into its metadata and `field_metadata` into its fields'.
 fn enriched_schema(
     base: &SchemaRef,
-    extra_metadata: &HashMap<String, String>,
+    extra_metadata: &Metadata,
     field_metadata: &FieldMetadata,
 ) -> SchemaRef {
     let mut metadata = base.metadata().clone();
@@ -211,14 +202,12 @@ fn enriched_schema(
 /// federated adaptor with a fallback provider, keep the adaptor as the outer provider and enrich the
 /// fallback provider instead.
 #[must_use]
-pub fn metadata_enriched_table_provider<S>(
+pub fn metadata_enriched_table_provider(
     provider: Arc<dyn TableProvider>,
-    extra_metadata: HashMap<String, String, S>,
+    extra_metadata: impl Into<Metadata>,
     field_metadata: FieldMetadata,
-) -> Arc<dyn TableProvider>
-where
-    S: BuildHasher,
-{
+) -> Arc<dyn TableProvider> {
+    let extra_metadata = extra_metadata.into();
     if extra_metadata.is_empty() && field_metadata.is_empty() {
         return provider;
     }
@@ -473,6 +462,10 @@ impl CatalogProvider for RefreshingCatalogProvider {
     ) -> datafusion::error::Result<Option<Arc<dyn datafusion::catalog::SchemaProvider>>> {
         self.inner.deregister_schema(name, cascade)
     }
+
+    fn prepare_deregister_catalog(&self, cascade: bool) -> datafusion::error::Result<()> {
+        self.inner.prepare_deregister_catalog(cascade)
+    }
 }
 
 impl Drop for RefreshingCatalogProvider {
@@ -580,7 +573,7 @@ mod tests {
         async fn scan(
             &self,
             _state: &dyn Session,
-            _projection: Option<&Vec<usize>>,
+            _projection: Option<&[usize]>,
             _filters: &[Expr],
             _limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -601,7 +594,7 @@ mod tests {
 
         let field_metadata = HashMap::from([(
             "id".to_string(),
-            HashMap::from([("source_type".to_string(), "BIGINT".to_string())]),
+            Metadata::from([("source_type", "BIGINT")]),
         )]);
         let enriched = metadata_enriched_table_provider(
             provider,

@@ -1322,7 +1322,11 @@ mod tests {
         // No value was copied: the result holds the documents' buffers, and the
         // long value's view points into one of them.
         assert_eq!(values.data_buffers().len(), documents.data_buffers().len());
-        for (value, document) in values.data_buffers().iter().zip(documents.data_buffers()) {
+        for (value, document) in values
+            .data_buffers()
+            .iter()
+            .zip(documents.data_buffers().iter())
+        {
             assert_eq!(value.as_ptr(), document.as_ptr());
         }
     }
@@ -1350,7 +1354,7 @@ mod tests {
     /// functions' fast path were proven against by the differential tests, at the
     /// versions they ran with.
     const PROVEN_AGAINST: [(&str, &str); 2] =
-        [("datafusion-functions-json", "0.55.6"), ("jiter", "0.17.0")];
+        [("datafusion-functions-json", "0.56.0"), ("jiter", "0.17.0")];
 
     /// The workspace links exactly the versions of the JSON crates the stored key
     /// columns' rules were proven against. When one moves, the rules may no

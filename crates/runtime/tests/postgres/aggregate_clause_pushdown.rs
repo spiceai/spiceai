@@ -14,11 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! The unparser drops two clauses on their way to `PostgreSQL`: `IGNORE NULLS`
-//! (on a window or an aggregate), and an aggregate's argument-list `ORDER BY`
-//! unless it can be written as `WITHIN GROUP`. A federated `lag(v) IGNORE NULLS`
-//! came back respecting nulls, and `array_agg(id ORDER BY id DESC)` in
-//! `PostgreSQL`'s own order, with no error. Each query here runs against the
+//! Two clauses of a call do not reach `PostgreSQL`: `IGNORE NULLS`, which 17 does
+//! not have, and an aggregate's argument-list `ORDER BY`. A call whose answer
+//! depends on either is evaluated in Spice, and a clause that asks for what the
+//! call does without it is left out of the SQL. Each query here runs against the
 //! federated table and against a Cayenne memory acceleration of the same table,
 //! which `DataFusion` evaluates itself, and must agree with it and with pinned rows.
 
@@ -128,9 +127,8 @@ async fn postgres_keeps_calls_with_unrendered_clauses_local() -> Result<(), anyh
             }
             runtime_ready_check(&rt).await;
 
-            let cases: [ClauseCase; 11] = [
-                // The unparser drops `IGNORE NULLS` from a window, so each of
-                // these reached `PostgreSQL` respecting nulls.
+            let cases: [ClauseCase; 13] = [
+                // `PostgreSQL` 17 has no `IGNORE NULLS`.
                 (
                     "SELECT id, lag(v) IGNORE NULLS OVER (ORDER BY id) AS w \
                      FROM {table} ORDER BY id",
@@ -219,8 +217,7 @@ async fn postgres_keeps_calls_with_unrendered_clauses_local() -> Result<(), anyh
                         "+----+----+",
                     ],
                 ),
-                // The unparser drops an argument-list `ORDER BY`, so these came
-                // back in the order `PostgreSQL` produced.
+                // The order of the rows is the answer.
                 (
                     "SELECT array_agg(id ORDER BY id DESC) AS a FROM {table}",
                     &[],
@@ -290,6 +287,41 @@ async fn postgres_keeps_calls_with_unrendered_clauses_local() -> Result<(), anyh
                         "| a   | 10 |",
                         "| b   | 80 |",
                         "+-----+----+",
+                    ],
+                ),
+                (
+                    "SELECT avg(v ORDER BY id) AS a, count(v ORDER BY id DESC) AS c, \
+                     sum(DISTINCT v ORDER BY v) AS s FROM {table}",
+                    &[
+                        r#"avg("clause_values"."v")"#,
+                        r#"count("clause_values"."v")"#,
+                        r#"sum(DISTINCT "clause_values"."v")"#,
+                    ],
+                    &[],
+                    &[
+                        "+------+---+----+",
+                        "| a    | c | s  |",
+                        "+------+---+----+",
+                        "| 30.0 | 3 | 90 |",
+                        "+------+---+----+",
+                    ],
+                ),
+                // `RESPECT NULLS` is the default, and a syntax error in `PostgreSQL` 17.
+                (
+                    "SELECT id, lag(v) RESPECT NULLS OVER (ORDER BY id) AS w \
+                     FROM {table} ORDER BY id",
+                    &[r#"lag("clause_values"."v") OVER"#],
+                    &["RESPECT"],
+                    &[
+                        "+----+----+",
+                        "| id | w  |",
+                        "+----+----+",
+                        "| 1  |    |",
+                        "| 2  | 10 |",
+                        "| 3  |    |",
+                        "| 4  | 30 |",
+                        "| 5  |    |",
+                        "+----+----+",
                     ],
                 ),
                 (

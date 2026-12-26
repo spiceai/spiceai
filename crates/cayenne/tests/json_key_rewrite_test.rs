@@ -91,7 +91,7 @@ use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::aggregates::group_values::packs_group_keys;
-use datafusion::physical_plan::aggregates::order::GroupOrdering;
+use datafusion::physical_plan::aggregates::order::GroupClustering;
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use datafusion_table_providers::util::column_reference::ColumnReference;
@@ -1825,14 +1825,14 @@ fn aggregate_group_keys(plan: &Arc<dyn ExecutionPlan>) -> TestResult<Vec<(Vec<Da
             let schema = aggregate
                 .group_expr()
                 .group_schema(aggregate.input().schema().as_ref())?;
-            let ordering = GroupOrdering::try_new(aggregate.input_order_mode())?;
+            let clustering = GroupClustering::try_new(aggregate.group_clustering_mode())?;
             found.push((
                 schema
                     .fields()
                     .iter()
                     .map(|field| field.data_type().clone())
                     .collect(),
-                packs_group_keys(&schema, &ordering),
+                packs_group_keys(&schema, &clustering),
             ));
         }
         pending.extend(node.children().into_iter().cloned());

@@ -120,12 +120,14 @@ impl ObjectStore for DownloadingStore {
         let meta = result.meta.clone();
         let range = result.range.clone();
         let attributes = result.attributes.clone();
+        let extensions = result.extensions.clone();
         let body = Bytes::from_owner(Download::new(result.bytes().await?.to_vec(), &self.held));
         Ok(GetResult {
             payload: GetResultPayload::Stream(futures::stream::once(async { Ok(body) }).boxed()),
             meta,
             range,
             attributes,
+            extensions,
         })
     }
 

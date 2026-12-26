@@ -44,7 +44,9 @@ use datafusion::{
         ChildStats, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
         InputDistributionRequirements, PhysicalExpr, ReplaceChildrenOptions, StatisticsArgs,
         StatisticsContext,
-        execution_plan::{CardinalityEffect, InvariantLevel, check_default_invariants},
+        execution_plan::{
+            CardinalityEffect, InvariantLevel, LimitBehavior, check_default_invariants,
+        },
         filter_pushdown::{
             ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
         },
@@ -511,9 +513,13 @@ impl ExecutionPlan for IndexerExec {
         self.with_children(children)
     }
 
-    // Allow optimizer to push limits through to inputs
     fn supports_limit_pushdown(&self) -> bool {
         true
+    }
+
+    // Allow optimizer to push limits through to inputs
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::MoveToInput
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {

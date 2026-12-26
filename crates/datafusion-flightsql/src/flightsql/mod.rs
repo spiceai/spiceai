@@ -129,11 +129,9 @@ mod tests {
     /// schema message it substituted is what the decode is built against, and the batches are
     /// put back under what the client declared.
     fn decode_through_repair(batch: &RecordBatch) -> arrow_tools::map_entries::Result<RecordBatch> {
-        let messages: Vec<FlightData> = arrow_flight::utils::batches_to_flight_data(
-            batch.schema().as_ref(),
-            vec![batch.clone()],
-        )
-        .expect("encoding the batch");
+        let messages: Vec<FlightData> =
+            arrow_flight::utils::batches_to_flight_data(batch.schema().as_ref(), [batch])
+                .expect("encoding the batch");
 
         let decodable = DecodableSchema::default();
         let repaired: Vec<FlightData> = messages

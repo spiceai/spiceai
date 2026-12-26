@@ -21,7 +21,7 @@ use arrow::datatypes::DataType;
 use arrow_schema::FieldRef;
 use datafusion::logical_expr::ReturnFieldArgs;
 use datafusion::{
-    common::{ExprSchema, Result as DataFusionResult},
+    common::{Result as DataFusionResult, ScalarValue},
     logical_expr::{
         ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
         interval_arithmetic::Interval,
@@ -58,21 +58,16 @@ impl<T: ScalarUDFImpl + PartialEq + Eq + Hash + 'static> ScalarUDFImpl for Scala
         self.scalar_udf.return_type(arg_types)
     }
 
-    fn display_name(&self, _args: &[Expr]) -> DataFusionResult<String> {
-        Ok(self.alias.to_string())
-    }
-
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> DataFusionResult<FieldRef> {
         self.scalar_udf.return_field_from_args(args)
     }
 
-    #[expect(deprecated)]
-    fn is_nullable(&self, args: &[Expr], schema: &dyn ExprSchema) -> bool {
-        self.scalar_udf.is_nullable(args, schema)
-    }
-
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
         self.scalar_udf.invoke_with_args(args)
+    }
+
+    fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
+        self.scalar_udf.should_evaluate_const(args)
     }
 
     fn aliases(&self) -> &[String] {
@@ -105,6 +100,15 @@ impl<T: ScalarUDFImpl + PartialEq + Eq + Hash + 'static> ScalarUDFImpl for Scala
 
     fn output_ordering(&self, inputs: &[ExprProperties]) -> DataFusionResult<SortProperties> {
         self.scalar_udf.output_ordering(inputs)
+    }
+
+    fn supports_range_key_locality_analysis(
+        &self,
+        argument_types: &[DataType],
+        literal_arguments: &[Option<&ScalarValue>],
+    ) -> bool {
+        self.scalar_udf
+            .supports_range_key_locality_analysis(argument_types, literal_arguments)
     }
 
     fn preserves_lex_ordering(&self, inputs: &[ExprProperties]) -> DataFusionResult<bool> {

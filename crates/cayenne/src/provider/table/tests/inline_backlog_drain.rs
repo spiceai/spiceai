@@ -473,9 +473,7 @@ async fn open_without_drain(
 
 async fn try_scan_ids(provider: &CayenneTableProvider) -> DataFusionResult<Vec<RecordBatch>> {
     let ctx = SessionContext::new();
-    let plan = provider
-        .scan(&ctx.state(), Some(&vec![0]), &[], None)
-        .await?;
+    let plan = provider.scan(&ctx.state(), Some(&[0]), &[], None).await?;
     datafusion::physical_plan::collect(plan, ctx.task_ctx()).await
 }
 
@@ -711,7 +709,7 @@ async fn inline_rows_a_planned_scan_holds_stay_counted_after_a_flush_replaces_th
     let ctx = SessionContext::new();
     // Planned, not run: the plan holds the inline rows it will read.
     let reader = provider
-        .scan(&ctx.state(), Some(&vec![0]), &[], None)
+        .scan(&ctx.state(), Some(&[0]), &[], None)
         .await
         .expect("the scan is planned");
     let held = view_bytes(&provider).await;

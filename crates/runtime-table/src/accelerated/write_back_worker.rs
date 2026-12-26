@@ -1246,7 +1246,7 @@ mod deliverer_tests {
         async fn scan(
             &self,
             _state: &dyn datafusion::catalog::Session,
-            _projection: Option<&Vec<usize>>,
+            _projection: Option<&[usize]>,
             _filters: &[datafusion::logical_expr::Expr],
             _limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {

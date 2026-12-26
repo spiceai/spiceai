@@ -790,7 +790,8 @@ fn sql_to_arrow_type(sql: &SqlDataType, input: &str) -> Result<DataType, ParseTy
             let element = match spec {
                 ArrayElemTypeDef::AngleBracket(inner)
                 | ArrayElemTypeDef::SquareBracket(inner, _)
-                | ArrayElemTypeDef::Parenthesis(inner) => sql_to_arrow_type(inner, input)?,
+                | ArrayElemTypeDef::Parenthesis(inner)
+                | ArrayElemTypeDef::Qualified(inner, _) => sql_to_arrow_type(inner, input)?,
                 ArrayElemTypeDef::None => return Err(unrecognized()),
             };
             list_of(element)

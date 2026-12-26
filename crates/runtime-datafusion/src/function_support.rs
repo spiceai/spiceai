@@ -27,7 +27,7 @@ use arrow::datatypes::DataType;
 use arrow_tools::schema_evolution::is_widening_cast;
 use datafusion::{
     common::DFSchema,
-    logical_expr::{Expr, ExprSchemable as _, expr::WindowFunctionDefinition},
+    logical_expr::{Expr, ExprSchemable as _, Operator, expr::WindowFunctionDefinition},
     scalar::ScalarValue,
 };
 use datafusion_table_providers::util::supported_functions::{ExpressionSupport, FunctionSupport};
@@ -165,7 +165,8 @@ fn duckdb_function_support() -> FunctionSupport {
 
 /// Whether `DuckDB` evaluates this non-function expression node the way
 /// `DataFusion` does: neither the casts or decimal `/` the dialect refuses
-/// ([`crate::dialect::duckdb_can_evaluate_expression`]) nor a decimal `avg`.
+/// ([`crate::dialect::duckdb_can_evaluate_expression`]), a decimal `avg`, nor
+/// `x <> ALL (array)`.
 ///
 /// `DuckDB`'s `avg` over a `DECIMAL` answers a `DOUBLE`, which carries about
 /// 16 significant digits and rounds, where `DataFusion` divides the exact
@@ -179,6 +180,35 @@ fn duckdb_function_support() -> FunctionSupport {
 pub fn duckdb_can_evaluate_expression(expr: &Expr, schema: Option<&DFSchema>) -> bool {
     crate::dialect::duckdb_can_evaluate_expression(expr, schema)
         && !aggregates_a_decimal(expr, schema, &["avg"])
+        && !is_not_equal_all(expr)
+}
+
+/// Whether `expr` is a planned `x <> ALL (array)`: a `CASE` that answers true for an empty
+/// `array` and ends in `NOT array_eq_any(array, x)`. `DuckDB` would evaluate `x` too, and can
+/// answer it differently.
+fn is_not_equal_all(expr: &Expr) -> bool {
+    fn array_of<'a>(expr: &'a Expr, name: &str) -> Option<&'a Expr> {
+        match expr {
+            Expr::ScalarFunction(call) if call.func.name() == name => call.args.first(),
+            _ => None,
+        }
+    }
+    let Expr::Case(case) = expr else {
+        return false;
+    };
+    let Some(Expr::Not(negated)) = case.else_expr.as_deref() else {
+        return false;
+    };
+    let Some(array) = array_of(negated, "array_eq_any") else {
+        return false;
+    };
+    case.when_then_expr.iter().any(|(when, then)| {
+        matches!(then.as_ref(), Expr::Literal(ScalarValue::Boolean(Some(true)), _))
+            && matches!(when.as_ref(), Expr::BinaryExpr(test)
+                if test.op == Operator::Eq
+                    && array_of(&test.left, "array_length") == Some(array)
+                    && matches!(test.right.as_ref(), Expr::Literal(ScalarValue::UInt64(Some(0)), _)))
+    })
 }
 
 /// Whether `expr` is a call of one of the aggregates `names`, plain or as a
@@ -1318,6 +1348,69 @@ mod tests {
         }
     }
 
+    /// `x <> ALL (array)` stays local with whatever computes `x`, which `DuckDB` can answer
+    /// differently. `x = ANY (array)` and its negation keep their pushdown.
+    #[tokio::test]
+    async fn duckdb_keeps_not_equal_all_over_an_array_local() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.sql("CREATE TABLE arrs (id INT, x INT, a INT[], n INT[] NOT NULL)")
+            .await
+            .expect("the table plans")
+            .collect()
+            .await
+            .expect("the table is created");
+        for (route, support) in [
+            ("duckdb", deny_spice_functions_for_duckdb_table_providers()),
+            (
+                "ducklake",
+                deny_spice_functions_for_duckdb_dialect_without_carve_out(),
+            ),
+        ] {
+            for (predicate, sent) in [
+                ("x <> ALL (a)", false),
+                ("NOT (x <> ALL (a))", false),
+                ("x <> ALL (n)", false),
+                (
+                    "(CASE WHEN (id ^ x) = 5 THEN x ELSE id END) <> ALL (a)",
+                    false,
+                ),
+                ("CAST(x AS DOUBLE) <> ALL (a)", false),
+                ("x <> ALL (ARRAY[id, x])", false),
+                ("(id ^ x) <> ALL (ARRAY[id, x])", false),
+                ("x = ANY (ARRAY[id, x])", true),
+                ("x = ANY (a)", true),
+                ("NOT (x = ANY (a))", true),
+                (
+                    "CASE WHEN array_length(a) = array_length(n) THEN false ELSE NOT (x = ANY (n)) END",
+                    true,
+                ),
+                (
+                    "CASE WHEN array_length(a) = 0 THEN true ELSE NOT (x = ANY (n)) END",
+                    true,
+                ),
+                (
+                    "CASE WHEN id = 0 THEN true ELSE NOT (x = ANY (a)) END",
+                    true,
+                ),
+            ] {
+                for sql in [
+                    format!("SELECT {predicate} AS r FROM arrs"),
+                    format!("SELECT id FROM arrs WHERE {predicate}"),
+                ] {
+                    let plan = ctx
+                        .sql(&sql)
+                        .await
+                        .expect("the query plans")
+                        .into_unoptimized_plan();
+                    let optimized = ctx.state().optimize(&plan).expect("the plan optimizes");
+                    for plan in [plan, optimized] {
+                        assert_eq!(pushes(&plan, &support), sent, "{route}: {sql}\n{plan}");
+                    }
+                }
+            }
+        }
+    }
+
     /// A scan of `t` projecting `expr`.
     fn plan_dividing(expr: Expr) -> LogicalPlan {
         decimal_scan()
@@ -1664,7 +1757,7 @@ mod tests {
     /// `min` and `max` — one added later stays local until it is listed — and
     /// over a window `first_value`, `last_value` and `nth_value` too. Every
     /// `DataFusion` window function is one `SQLite` has, but not with
-    /// `IGNORE NULLS`, which the unparser drops, nor over a `DISTINCT` window,
+    /// `IGNORE NULLS`, nor over a `DISTINCT` window,
     /// which `SQLite` refuses. A grouping set stays local: `SQLite` has none.
     #[test]
     fn sqlite_federates_only_the_aggregates_and_windows_it_has() {
@@ -1783,9 +1876,8 @@ mod tests {
     /// Every policy keeps `IGNORE NULLS`, and an aggregate `ORDER BY` the answer
     /// depends on, above the federated scan, whatever the backend: `PostgreSQL`
     /// and `MySQL`, whose policies add no aggregate or window check of their own,
-    /// included. The unparser drops both clauses, so `PostgreSQL` answered
-    /// `lag(v) IGNORE NULLS` respecting nulls and `array_agg(x ORDER BY y)` in its
-    /// own order. The same window respecting nulls, and an ordering that cannot
+    /// included. `PostgreSQL` 17 has no `IGNORE NULLS` and `MySQL` no `ORDER BY`
+    /// inside a call. The same window respecting nulls, and an ordering that cannot
     /// change a `sum`, keep their pushdown everywhere, and `DuckDB`, whose dialect
     /// renders an `array_agg` ordering, keeps that one too.
     #[test]

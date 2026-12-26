@@ -276,14 +276,18 @@ impl CompositeFlightService {
     /// symbolic link under it that leads out — would read an unrelated file the
     /// executor process can open, so it is refused. An empty path (resolved by
     /// the executor from the fetch identifiers) and a `memory://` key address
-    /// no file and pass through unchanged, as does a file that does not exist.
+    /// no file and pass through unchanged, as does a file that does not exist. A
+    /// pipelined fetch names a running task's output by its identifiers only.
     async fn confine_fetch(&self, action: &BallistaAction) -> Result<Option<String>, Status> {
         let BallistaAction::FetchPartition {
             path,
             layout,
             file_kind,
             ..
-        } = action;
+        } = action
+        else {
+            return Ok(None);
+        };
         if path.is_empty() || path.starts_with("memory://") {
             return Ok(None);
         }

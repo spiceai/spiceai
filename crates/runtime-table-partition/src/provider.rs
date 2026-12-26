@@ -35,7 +35,7 @@ use datafusion::{
         StatisticsArgs, StatisticsContext, collect,
         empty::EmptyExec,
         execution_plan::ChildrenPropertiesMode,
-        execution_plan::{CardinalityEffect, InvariantLevel},
+        execution_plan::{CardinalityEffect, InvariantLevel, LimitBehavior},
         filter_pushdown::{
             ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
         },
@@ -358,6 +358,11 @@ impl TableProvider for PartitionTableProvider {
         TableType::Base
     }
 
+    /// The scan takes no offset, so an `OFFSET` stays above it.
+    fn supports_skip_pushdown(&self) -> bool {
+        false
+    }
+
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
@@ -383,7 +388,7 @@ impl TableProvider for PartitionTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
@@ -543,11 +548,9 @@ impl TableProvider for PartitionTableProvider {
         args: datafusion::catalog::ScanArgs<'a>,
     ) -> datafusion::error::Result<datafusion::catalog::ScanResult> {
         let filters = args.filters().unwrap_or(&[]);
-        let projection = args.projection().map(<[usize]>::to_vec);
+        let projection = args.projection();
         let limit = args.limit();
-        let plan = self
-            .scan(state, projection.as_ref(), filters, limit)
-            .await?;
+        let plan = self.scan(state, projection, filters, limit).await?;
         Ok(datafusion::catalog::ScanResult::new(plan))
     }
 
@@ -1025,8 +1028,13 @@ impl ExecutionPlan for PartitionedUnionExec {
         self.inner_union.statistics_from_inputs(input_stats, args)
     }
 
+    #[expect(deprecated)]
     fn supports_limit_pushdown(&self) -> bool {
         self.inner_union.supports_limit_pushdown()
+    }
+
+    fn limit_behavior(&self) -> LimitBehavior {
+        self.inner_union.limit_behavior()
     }
 
     fn with_fetch(&self, _limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
@@ -1837,7 +1845,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {

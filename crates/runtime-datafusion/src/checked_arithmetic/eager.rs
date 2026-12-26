@@ -143,8 +143,7 @@ fn checked_integer_sum_merges(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Ex
             aggregate.filter_expr().to_vec(),
             Arc::clone(aggregate.input()),
             input_schema,
-        )?
-        .with_limit_options(aggregate.limit_options());
+        )?;
         Ok(Transformed::yes(Arc::new(rebuilt) as Arc<dyn ExecutionPlan>))
     })
     .data()

@@ -1583,4 +1583,225 @@ mod tests {
             "the current generation keeps driving the job"
         );
     }
+
+    /// Guards for patches Spice carries on `spiceai/datafusion-ballista` (see
+    /// `docs/dev/fork_patches.md`).
+    mod ballista_fork {
+        use std::sync::Arc;
+
+        use arrow::array::{ArrayRef, RecordBatch, StringArray};
+        use arrow_schema::{ArrowError, DataType, Field, Schema};
+        use ballista_core::error::BallistaError;
+        use ballista_core::execution_plans::ShuffleReaderExec;
+        use ballista_core::extension::{SessionConfigExt, SessionConfigHelperExt};
+        use ballista_core::serde::BallistaCodec;
+        use ballista_core::serde::protobuf::{
+            ExecutorRegistration, FailedTask, FetchPartitionError, PollWorkParams,
+            failed_task::FailedReason, scheduler_grpc_server::SchedulerGrpc,
+        };
+        use ballista_core::serde::scheduler::{
+            ExecutorEndpoint, ExecutorOperatingSystemSpecification, ExecutorSpecification,
+            PartitionId, PartitionLocation, PartitionStats,
+        };
+        use ballista_scheduler::cluster::BallistaCluster;
+        use ballista_scheduler::config::SchedulerConfig;
+        use ballista_scheduler::metrics::NoopMetricsCollector;
+        use ballista_scheduler::planner::{DefaultDistributedPlanner, DistributedPlanner};
+        use ballista_scheduler::scheduler_server::SchedulerServer;
+        use datafusion::common::JoinType;
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use datafusion::physical_plan::coop::CooperativeExec;
+        use datafusion::physical_plan::joins::{CrossJoinExec, NestedLoopJoinExec};
+        use datafusion::physical_plan::{
+            ExecutionPlan, Partitioning, common::collect, displayable, empty::EmptyExec,
+            union::UnionExec,
+        };
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
+
+        /// An executor cannot decode the expression of a scalar subquery that stage
+        /// splitting has parted from its `ScalarSubqueryExec`, so a distributed session
+        /// plans a join instead.
+        #[tokio::test]
+        async fn a_scalar_subquery_is_planned_as_a_join() {
+            let sql = "SELECT k FROM (VALUES (1), (2)) t(k) \
+                       WHERE k > (SELECT max(m) FROM (VALUES (1)) s(m))";
+            for (config, subquery) in [
+                (SessionConfig::new(), true),
+                (SessionConfig::new_with_ballista(), false),
+                (
+                    SessionConfig::new().ballista_restricted_configuration(),
+                    false,
+                ),
+            ] {
+                let ctx = SessionContext::new_with_config(config);
+                let query = ctx.sql(sql).await.expect("the query parses");
+                let plan = query.create_physical_plan().await.expect("the query plans");
+                let plan = displayable(plan.as_ref()).indent(false).to_string();
+                assert_eq!(plan.contains("ScalarSubqueryExec"), subquery, "{plan}");
+                assert_eq!(plan.contains("JoinExec"), !subquery, "{plan}");
+            }
+        }
+
+        /// The scheduler can swap such a join's sides once its stage resolves, after
+        /// which each task of the union's stage would run the whole branch.
+        #[test]
+        fn a_union_branch_with_a_swappable_join_gets_its_own_stage() {
+            let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+            let scan = |partitions| -> Arc<dyn ExecutionPlan> {
+                Arc::new(EmptyExec::new(Arc::clone(&schema)).with_partitions(partitions))
+            };
+            let inline = |branch: Arc<dyn ExecutionPlan>| {
+                let union = UnionExec::try_new(vec![Arc::clone(&branch), branch]).expect("union");
+                let stages = DefaultDistributedPlanner::new()
+                    .plan_query_stages(&"job".into(), union, SessionConfig::new().options())
+                    .expect("the plan splits into stages");
+                let mut stages = stages
+                    .iter()
+                    .map(|stage| displayable(stage.as_ref()).indent(false).to_string());
+                let union = stages.find(|stage| stage.contains("UnionExec"));
+                union.expect("a stage has the union").contains("JoinExec")
+            };
+            // The sides are swapped only when the right one has a single partition, and
+            // that matters only when every task needs the whole left one.
+            let whole: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(scan(2)));
+            for (left, right_partitions, expected) in
+                [(&whole, 1, false), (&whole, 2, true), (&scan(1), 1, true)]
+            {
+                let right = scan(right_partitions);
+                let nested_loop = NestedLoopJoinExec::try_new(
+                    Arc::clone(left),
+                    Arc::clone(&right),
+                    None,
+                    &JoinType::Inner,
+                    None,
+                );
+                let cross = Arc::new(CrossJoinExec::new(Arc::clone(left), right));
+                assert_eq!(inline(Arc::new(nested_loop.expect("join"))), expected);
+                assert_eq!(inline(Arc::clone(&cross) as _), expected);
+                assert_eq!(inline(Arc::new(CooperativeExec::new(cross))), expected);
+            }
+        }
+
+        /// A column can be planned as `LargeUtf8` and written as `Utf8`. The reader
+        /// combines its small batches.
+        #[tokio::test]
+        async fn a_shuffle_file_can_hold_another_string_type_than_planned() {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("data.arrow");
+            let values: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None, Some("b")]));
+            let batch = RecordBatch::try_from_iter([("s", values)]).expect("batch");
+            let file = std::fs::File::create(&path).expect("create");
+            let mut writer =
+                arrow_ipc::writer::StreamWriter::try_new(file, &batch.schema()).expect("writer");
+            for part in [batch.slice(0, 1), batch.slice(1, 2)] {
+                writer.write(&part).expect("write");
+            }
+            writer.finish().expect("finish");
+
+            let location = PartitionLocation {
+                map_partition_id: 0,
+                partition_id: PartitionId {
+                    job_id: "job".into(),
+                    stage_id: 1,
+                    partition_id: 0,
+                },
+                executor_meta: Arc::new(ExecutorEndpoint {
+                    id: "executor-1".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port: 1,
+                }),
+                partition_stats: PartitionStats::default(),
+                path: path.to_string_lossy().into_owned(),
+                file_id: None,
+                is_sort_shuffle: false,
+            };
+            let planned = Schema::new(vec![Field::new("s", DataType::LargeUtf8, true)]);
+            let one = Partitioning::UnknownPartitioning(1);
+            let reader =
+                ShuffleReaderExec::try_new(1, vec![vec![location]], Arc::new(planned), one)
+                    .expect("reader");
+            let context =
+                TaskContext::default().with_session_config(SessionConfig::new_with_ballista());
+            let stream = reader.execute(0, Arc::new(context)).expect("execute");
+            let rows = collect(stream).await.expect("the file is read");
+            assert_eq!(rows, [batch]);
+        }
+
+        /// The scheduler reruns the map stage only when it is told which fetch failed, and
+        /// a failure reaches the task shared and wrapped in an Arrow error.
+        #[test]
+        fn a_fetch_failure_inside_a_shared_error_is_reported_as_one() {
+            let lost =
+                BallistaError::FetchFailed("executor-1".to_string(), 2, 3, "gone".to_string());
+            let arrow = ArrowError::ExternalError(Box::new(lost));
+            let shared = Arc::new(DataFusionError::ArrowError(Box::new(arrow), None));
+            let error = BallistaError::from(DataFusionError::Shared(Arc::clone(&shared)));
+
+            let expected = FetchPartitionError {
+                executor_id: "executor-1".to_string(),
+                map_stage_id: 2,
+                map_partition_id: 3,
+            };
+            assert_eq!(
+                FailedTask::from(error).failed_reason,
+                Some(FailedReason::FetchPartitionError(expected))
+            );
+        }
+
+        /// Only a Flight read decodes a Vortex shuffle file.
+        #[test]
+        fn remote_reads_use_flight_by_default() {
+            for config in [
+                SessionConfig::new_with_ballista(),
+                SessionConfig::new().ballista_restricted_configuration(),
+            ] {
+                assert!(config.ballista_shuffle_reader_remote_prefer_flight());
+            }
+        }
+
+        /// Spice's executors send none, and register with their first poll.
+        #[tokio::test]
+        async fn an_executor_without_operating_system_details_registers() {
+            let config = SchedulerConfig {
+                scheduling_policy: ballista_core::config::TaskSchedulingPolicy::PullStaged,
+                ..Default::default()
+            };
+            let mut scheduler = SchedulerServer::<LogicalPlanNode, PhysicalPlanNode>::new(
+                "localhost:50050".to_string(),
+                BallistaCluster::new_memory(
+                    "localhost:50050",
+                    Arc::new(|_| Ok(SessionContext::new().state())),
+                    Arc::new(SessionConfig::new_with_ballista),
+                ),
+                BallistaCodec::default(),
+                Arc::new(config),
+                Arc::new(NoopMetricsCollector::default()),
+            );
+            scheduler.init().await.expect("the scheduler starts");
+            let poll = PollWorkParams {
+                metadata: Some(ExecutorRegistration {
+                    id: "executor-1".to_string(),
+                    host: Some("localhost".to_string()),
+                    specification: Some(ExecutorSpecification::default().with_vcores(8).into()),
+                    os_info: None,
+                    ballista_protocol_version: ballista_core::BALLISTA_PROTOCOL_VERSION,
+                    ..Default::default()
+                }),
+                num_free_vcores: 8,
+                task_status: vec![],
+            };
+            let polled = scheduler.poll_work(tonic::Request::new(poll)).await;
+            polled.expect("the poll is accepted");
+
+            let executors = &scheduler.state.executor_manager;
+            let registered = executors.get_executor_metadata("executor-1").await;
+            assert_eq!(
+                registered.expect("the executor registered").os_info,
+                ExecutorOperatingSystemSpecification::default()
+            );
+        }
+    }
 }

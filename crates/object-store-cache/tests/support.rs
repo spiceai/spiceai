@@ -579,10 +579,11 @@ impl ObjectStore for TestStore {
         let shape = *self.body.lock();
         if let Some(shape) = shape.filter(|_| !options.head) {
             let result = self.inner.get_opts(location, options).await?;
-            let (meta, range, attributes) = (
+            let (meta, range, attributes, extensions) = (
                 result.meta.clone(),
                 result.range.clone(),
                 result.attributes.clone(),
+                result.extensions.clone(),
             );
             let body = result.bytes().await?;
             let mut chunks: Vec<object_store::Result<Bytes>> = (0..body.len())
@@ -603,15 +604,17 @@ impl ObjectStore for TestStore {
                 meta,
                 range,
                 attributes,
+                extensions,
             });
         }
         let tracked = self.live_get_bytes.lock().clone();
         if let Some(live) = tracked.filter(|_| !options.head) {
             let result = self.inner.get_opts(location, options).await?;
-            let (meta, range, attributes) = (
+            let (meta, range, attributes, extensions) = (
                 result.meta.clone(),
                 result.range.clone(),
                 result.attributes.clone(),
+                result.extensions.clone(),
             );
             let body = TrackedBuffer::new_bytes(&result.bytes().await?, live);
             return Ok(GetResult {
@@ -621,6 +624,7 @@ impl ObjectStore for TestStore {
                 meta,
                 range,
                 attributes,
+                extensions,
             });
         }
         if !self.versioned.load(Ordering::SeqCst) {

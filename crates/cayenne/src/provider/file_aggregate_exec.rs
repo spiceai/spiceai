@@ -58,7 +58,7 @@ use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::logical_expr::{Operator, Volatility};
-use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, GroupClusteringMode};
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::filter::FilterExec;
@@ -68,9 +68,9 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
-    ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
-    InputOrderMode, Partitioning, PlanProperties, ReplaceChildrenOptions,
-    SendableRecordBatchStream, StatisticsArgs, StatisticsContext,
+    ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream, StatisticsArgs,
+    StatisticsContext,
 };
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DataFusionError, Result, Statistics};
@@ -705,7 +705,7 @@ fn aggregate_parts(aggregate: &AggregateExec, parts: &mut Vec<Part>) -> Option<S
         && plan.dynamic_expressions_produced().is_empty()
         && aggregate.filter_expr().iter().all(Option::is_none)
         && !aggregate.group_expr().has_grouping_set()
-        && matches!(aggregate.input_order_mode(), InputOrderMode::Linear)
+        && matches!(aggregate.group_clustering_mode(), GroupClusteringMode::None)
         && plan.output_ordering().is_none()
         && matches!(
             plan.output_partitioning(),

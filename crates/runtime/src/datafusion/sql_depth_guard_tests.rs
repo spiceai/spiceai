@@ -243,11 +243,13 @@ async fn deep_named_chains_are_rejected_on_the_worker_stack() {
     }
 }
 
-/// Chains at the named cap, and a predicate chain at the general cap, still
-/// plan on the worker stack.
+/// Chains at the named cap, and predicate chains at the general cap, still
+/// plan on the worker stack. The predicates are an operator chain and a cast
+/// chain, which `DataFusion` takes the source span of.
 #[tokio::test]
 async fn chains_at_the_caps_plan_on_the_worker_stack() {
     let or_terms = vec!["id = 1"; MAX_SQL_EXPR_DEPTH - 1].join(" OR ");
+    let casts = "::int".repeat(MAX_SQL_EXPR_DEPTH - 2);
     for sql in [
         format!("SELECT {}", plus_chain("1", MAX_UNPROTECTED_EXPR_DEPTH)),
         format!(
@@ -255,6 +257,7 @@ async fn chains_at_the_caps_plan_on_the_worker_stack() {
             plus_chain("id", MAX_UNPROTECTED_EXPR_DEPTH)
         ),
         format!("SELECT id FROM (VALUES (1)) t(id) WHERE {or_terms}"),
+        format!("SELECT id FROM (VALUES (1)) t(id) WHERE id{casts} = 1"),
     ] {
         plan_on_default_worker_stack(sql.clone())
             .await

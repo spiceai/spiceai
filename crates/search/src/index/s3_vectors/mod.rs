@@ -38,7 +38,7 @@ use data_components::s3_vectors::{
 use datafusion::catalog::TableProvider;
 use datafusion::common::DFSchema;
 use datafusion::datasource::DefaultTableSource;
-use datafusion::functions::core::union_extract::UnionExtractFun;
+use datafusion::functions::core::union_extract::UnionExtractFunc;
 use datafusion::physical_expr::create_physical_expr;
 use datafusion::prelude::arrow_cast;
 use datafusion_expr::execution_props::ExecutionProps;
@@ -571,7 +571,7 @@ pub fn s3_vectors_primary_key_cast(primary_key: &[Field]) -> Vec<Expr> {
                 cast(
                     arrow_cast(
                         Expr::ScalarFunction(ScalarFunction {
-                            func: Arc::new(ScalarUDF::new_from_impl(UnionExtractFun::default())),
+                            func: Arc::new(ScalarUDF::new_from_impl(UnionExtractFunc::default())),
                             args: vec![
                                 Expr::ScalarFunction(ScalarFunction {
                                     func: json_get_udf(),

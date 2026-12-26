@@ -249,7 +249,7 @@ impl TableFunctionEvaluator for PerRowEvaluator {
                 }
                 let provider = function.call_with_args(TableFunctionArgs::new(&call, &*session))?;
                 let plan = provider
-                    .scan(&*session, scan_projection.as_ref(), &[], None)
+                    .scan(&*session, scan_projection.as_deref(), &[], None)
                     .await?;
                 let mut results = execute_stream(plan, Arc::clone(&context))?;
                 while let Some(batch) = results.try_next().await? {

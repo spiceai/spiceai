@@ -2986,6 +2986,7 @@ impl object_store::MultipartUpload for DiscardedUpload {
         Ok(object_store::PutResult {
             e_tag: None,
             version: None,
+            extensions: object_store::Extensions::default(),
         })
     }
 
@@ -3006,6 +3007,7 @@ impl object_store::ObjectStore for DropsOneDataPut {
             return Ok(object_store::PutResult {
                 e_tag: None,
                 version: None,
+                extensions: object_store::Extensions::default(),
             });
         }
         self.inner.put_opts(location, payload, opts).await

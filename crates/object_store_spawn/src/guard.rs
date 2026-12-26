@@ -73,12 +73,14 @@ const UNAPPLIED: &[ClientConfigKey] = &[
     ClientConfigKey::Http2KeepAliveWhileIdle,
     ClientConfigKey::Http2MaxFrameSize,
     ClientConfigKey::Http2Only,
+    ClientConfigKey::NoSystemCertificates,
     ClientConfigKey::PoolIdleTimeout,
     ClientConfigKey::PoolMaxIdlePerHost,
     ClientConfigKey::ProxyUrl,
     ClientConfigKey::ProxyCaCertificate,
     ClientConfigKey::ProxyExcludes,
     ClientConfigKey::RandomizeAddresses,
+    ClientConfigKey::ReadTimeout,
 ];
 
 /// Returns the refusal behind `error`, if a guard caused it.
@@ -116,11 +118,11 @@ pub(crate) fn build_client(
         .iter()
         .find(|key| options.get_config_value(key) != defaults.get_config_value(key))
     {
-        return Err(generic(format!(
-            "the guarded HTTP client does not apply `{}`; it only applies `allow_http`, \
-             `timeout`, `connect_timeout`, `http1_only`, `user_agent`, and default headers",
-            key.as_ref()
-        )));
+        return Err(unapplied(key.as_ref()));
+    }
+    // A resolver has no config key.
+    if options.dns_resolver().is_some() {
+        return Err(unapplied("dns_resolver"));
     }
 
     let egress = Egress::new(Some(guard.clone()), MAX_REDIRECTS);
@@ -171,6 +173,13 @@ pub(crate) fn build_client(
         builder = builder.http1_only();
     }
     builder.build().map_err(generic)
+}
+
+fn unapplied(option: &str) -> object_store::Error {
+    generic(format!(
+        "the guarded HTTP client does not apply `{option}`; it only applies `allow_http`, \
+         `timeout`, `connect_timeout`, `http1_only`, `user_agent`, and default headers"
+    ))
 }
 
 /// Resolves every host through the client's [`Egress`].

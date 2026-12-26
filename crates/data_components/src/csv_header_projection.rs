@@ -630,6 +630,7 @@ impl ObjectStore for HeaderCheckedStore {
         let meta = result.meta.clone();
         let range = result.range.clone();
         let attributes = result.attributes.clone();
+        let extensions = result.extensions.clone();
         let mut body = UnrangedPrefix::new(result.into_stream());
         let refusal = match probe_body(&mut body, &self.options, self.compression).await {
             Ok(BodyHeader::TooLong) => header_too_long_message(location),
@@ -640,6 +641,7 @@ impl ObjectStore for HeaderCheckedStore {
                     meta,
                     range,
                     attributes,
+                    extensions,
                 });
             }
             Err(DataFusionError::ObjectStore(e)) => return Err(*e),
@@ -2335,6 +2337,7 @@ mod tests {
             let meta = result.meta.clone();
             let range = result.range.clone();
             let attributes = result.attributes.clone();
+            let extensions = result.extensions.clone();
             let body = result.bytes().await?;
             let pieces: Vec<bytes::Bytes> = body
                 .chunks(self.chunk)
@@ -2352,6 +2355,7 @@ mod tests {
                 meta,
                 range,
                 attributes,
+                extensions,
             })
         }
 

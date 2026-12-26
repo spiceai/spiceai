@@ -38,7 +38,7 @@ use arrow::datatypes::{
     TimestampNanosecondType, TimestampSecondType,
 };
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::{ExprSchema, Result, ScalarValue};
+use datafusion::common::{Result, ScalarValue};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::logical_expr::interval_arithmetic::Interval;
@@ -155,11 +155,6 @@ impl ScalarUDFImpl for ReservedOutput {
         self.inner.name()
     }
 
-    fn display_name(&self, args: &[Expr]) -> Result<String> {
-        #[expect(deprecated)]
-        self.inner.display_name(args)
-    }
-
     fn schema_name(&self, args: &[Expr]) -> Result<String> {
         self.inner.schema_name(args)
     }
@@ -174,11 +169,6 @@ impl ScalarUDFImpl for ReservedOutput {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         self.inner.return_field_from_args(args)
-    }
-
-    fn is_nullable(&self, args: &[Expr], schema: &dyn ExprSchema) -> bool {
-        #[expect(deprecated)]
-        self.inner.is_nullable(args, schema)
     }
 
     fn is_strict(&self) -> bool {
@@ -202,6 +192,10 @@ impl ScalarUDFImpl for ReservedOutput {
         let reservation = MemoryConsumer::new(self.inner.name()).register(&self.pool);
         reservation.try_grow(bytes)?;
         self.inner.invoke_with_args(args)
+    }
+
+    fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
+        self.inner.should_evaluate_const(args)
     }
 
     fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
@@ -264,6 +258,15 @@ impl ScalarUDFImpl for ReservedOutput {
 
     fn output_ordering(&self, inputs: &[ExprProperties]) -> Result<SortProperties> {
         self.inner.output_ordering(inputs)
+    }
+
+    fn supports_range_key_locality_analysis(
+        &self,
+        argument_types: &[DataType],
+        literal_arguments: &[Option<&ScalarValue>],
+    ) -> bool {
+        self.inner
+            .supports_range_key_locality_analysis(argument_types, literal_arguments)
     }
 
     fn preserves_lex_ordering(&self, inputs: &[ExprProperties]) -> Result<bool> {
@@ -528,7 +531,7 @@ fn value_bytes(array: &dyn Array, row: usize) -> u128 {
         }
         DataType::FixedSizeList(..) => {
             let list = array.as_fixed_size_list();
-            let start = list.value_offset(row).as_usize();
+            let start = list.value_offset_at(row);
             let len = list.value_length().as_usize();
             nested(list.values().as_ref(), start..start + len)
         }

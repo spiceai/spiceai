@@ -29,8 +29,7 @@ limitations under the License.
 //! Keeping the (de)serialization in one place ensures the producer (connector) and
 //! the consumer (runtime) always agree on the wire format.
 
-use std::collections::HashMap;
-
+use arrow_schema::Metadata;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
@@ -68,9 +67,7 @@ pub const INFERRED_METADATA_KEYS: [&str; 7] = [
 /// output schema no longer equals its input schema and the schema-invariant
 /// check fails. Strip them from the scan schema (only) to keep join schemas
 /// stable while leaving the statistics/tuning consumers untouched.
-pub fn strip_inferred_metadata<S: std::hash::BuildHasher>(
-    metadata: &mut HashMap<String, String, S>,
-) {
+pub fn strip_inferred_metadata(metadata: &mut Metadata) {
     for key in INFERRED_METADATA_KEYS {
         metadata.remove(key);
     }
@@ -167,8 +164,8 @@ impl InferredSchema {
     /// A component that fails to serialize is skipped with a warning rather than
     /// failing the whole table.
     #[must_use]
-    pub fn to_metadata(&self) -> HashMap<String, String> {
-        let mut metadata = HashMap::new();
+    pub fn to_metadata(&self) -> Metadata {
+        let mut metadata = Metadata::new();
 
         if !self.primary_key.is_empty() {
             insert_json(
@@ -188,16 +185,10 @@ impl InferredSchema {
             );
         }
         if let Some(row_count) = self.row_count {
-            metadata.insert(
-                INFERRED_ROW_COUNT_METADATA_KEY.to_string(),
-                row_count.to_string(),
-            );
+            metadata.insert(INFERRED_ROW_COUNT_METADATA_KEY, row_count.to_string());
         }
         if let Some(table_bytes) = self.table_bytes {
-            metadata.insert(
-                INFERRED_TABLE_BYTES_METADATA_KEY.to_string(),
-                table_bytes.to_string(),
-            );
+            metadata.insert(INFERRED_TABLE_BYTES_METADATA_KEY, table_bytes.to_string());
         }
         if !self.shard_key.is_empty() {
             insert_json(
@@ -222,7 +213,7 @@ impl InferredSchema {
     /// Missing keys yield empty collections; malformed values are skipped with a
     /// warning. Always succeeds.
     #[must_use]
-    pub fn from_metadata(metadata: &HashMap<String, String>) -> Self {
+    pub fn from_metadata(metadata: &Metadata) -> Self {
         Self {
             primary_key: metadata
                 .get(INFERRED_PRIMARY_KEY_METADATA_KEY)
@@ -254,10 +245,10 @@ impl InferredSchema {
     }
 }
 
-fn insert_json<T: Serialize>(metadata: &mut HashMap<String, String>, key: &str, value: &T) {
+fn insert_json<T: Serialize>(metadata: &mut Metadata, key: &str, value: &T) {
     match serde_json::to_string(value) {
         Ok(json) => {
-            metadata.insert(key.to_string(), json);
+            metadata.insert(key, json);
         }
         Err(error) => {
             tracing::warn!(
@@ -359,13 +350,13 @@ mod tests {
 
     #[test]
     fn missing_keys_yield_empty() {
-        let parsed = InferredSchema::from_metadata(&HashMap::new());
+        let parsed = InferredSchema::from_metadata(&Metadata::new());
         assert!(parsed.is_empty());
     }
 
     #[test]
     fn malformed_values_are_skipped() {
-        let mut metadata = HashMap::new();
+        let mut metadata = Metadata::new();
         metadata.insert(
             INFERRED_PRIMARY_KEY_METADATA_KEY.to_string(),
             "not json".to_string(),
@@ -405,7 +396,7 @@ mod tests {
 
     #[test]
     fn strip_inferred_metadata_is_a_noop_when_absent() {
-        let mut metadata = HashMap::new();
+        let mut metadata = Metadata::new();
         metadata.insert("spice.accelerator".to_string(), "cayenne".to_string());
 
         strip_inferred_metadata(&mut metadata);

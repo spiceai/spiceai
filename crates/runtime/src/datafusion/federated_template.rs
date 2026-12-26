@@ -306,7 +306,7 @@ fn upstream_reads(plan: &LogicalPlan) -> Option<Vec<SpiceSubstraitRead>> {
             | LogicalPlan::Dml(_)
             | LogicalPlan::Ddl(_)
             | LogicalPlan::Copy(_)
-            | LogicalPlan::DescribeTable(_)
+            | LogicalPlan::Show(_)
             | LogicalPlan::Extension(_) => false,
             _ => immutable_expressions(node),
         };

@@ -2050,7 +2050,7 @@ pub(crate) mod tests {
         let item = |value: &str| {
             Arc::new(
                 Field::new("item", DataType::Int32, true)
-                    .with_metadata([(key.to_owned(), value.to_owned())].into()),
+                    .with_metadata([(key.to_owned(), value.to_owned())]),
             )
         };
         let list = ListArray::new(
@@ -2090,9 +2090,8 @@ pub(crate) mod tests {
             None,
         );
         let target = DataType::List(Arc::new(
-            Field::new("item", DataType::Int32, true).with_metadata(
-                [(EXTENSION_TYPE_NAME_KEY.to_owned(), "arrow.uuid".to_owned())].into(),
-            ),
+            Field::new("item", DataType::Int32, true)
+                .with_metadata([(EXTENSION_TYPE_NAME_KEY.to_owned(), "arrow.uuid".to_owned())]),
         ));
         let err = relabel_array_data(list.to_data(), &target)
             .expect_err("promoting a bare field to an extension type must be refused");

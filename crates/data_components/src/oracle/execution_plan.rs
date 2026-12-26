@@ -59,7 +59,7 @@ pub struct OracleExecPlan {
 
 impl OracleExecPlan {
     pub fn new(
-        projections: Option<&Vec<usize>>,
+        projections: Option<&[usize]>,
         schema: &SchemaRef,
         table_reference: &TableReference,
         pool: Arc<OracleConnectionPool>,
@@ -84,7 +84,7 @@ impl OracleExecPlan {
         })
     }
 
-    fn dialect() -> CustomDialect {
+    pub(super) fn dialect() -> CustomDialect {
         CustomDialectBuilder::new()
             .with_identifier_quote_style('"')
             // There is no 'DOUBLE' SQL type in Oracle: it can use 'FLOAT' for both single and double precision float values
@@ -365,7 +365,7 @@ fn quote_table_reference(table: &TableReference) -> String {
 
 fn project_schema_safe(
     schema: &SchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
 ) -> DataFusionResult<SchemaRef> {
     let schema = match projection {
         Some(columns) => {
@@ -388,4 +388,16 @@ pub fn to_execution_error(
 
 fn to_datafusion_err(e: super::Error) -> datafusion::error::DataFusionError {
     datafusion::error::DataFusionError::External(Box::new(e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OracleExecPlan;
+
+    #[test]
+    fn a_timestamp_literal_with_a_zone_is_cast_to_timestamp() {
+        use util::sql_string_literal::test_support::assert_zoned_timestamps_are_cast_to_timestamp;
+
+        assert_zoned_timestamps_are_cast_to_timestamp(&OracleExecPlan::dialect());
+    }
 }

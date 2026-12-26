@@ -1031,6 +1031,13 @@ mod tests {
     };
 
     #[test]
+    fn a_timestamp_literal_with_a_zone_is_cast_to_timestamp() {
+        use util::sql_string_literal::test_support::assert_zoned_timestamps_are_cast_to_timestamp;
+
+        assert_zoned_timestamps_are_cast_to_timestamp(&snowflake_dialect());
+    }
+
+    #[test]
     fn snowflake_dialect_string_literals_read_back_as_their_value() {
         use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
         use datafusion::sql::unparser::Unparser;

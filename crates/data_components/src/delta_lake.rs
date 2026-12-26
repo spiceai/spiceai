@@ -24,6 +24,7 @@ use chrono::TimeZone;
 use datafusion::catalog::Session;
 use datafusion::catalog::memory::DataSourceExec;
 use datafusion::common::TableReference;
+use datafusion::common::parquet_config::DFTimeUnit;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, exec_err};
 use datafusion::config::TableParquetOptions;
@@ -58,7 +59,7 @@ use delta_kernel::schema::{DecimalType, PrimitiveType};
 use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::{
-    DeltaResult, Engine, ExpressionRef, FilteredRowVisitor, Predicate, SnapshotRef,
+    Engine, ExpressionRef, FilteredRowVisitor, KernelResult, Predicate, SnapshotRef,
 };
 use delta_kernel_default_engine::DefaultEngine;
 use delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
@@ -86,12 +87,12 @@ pub enum Error {
     #[snafu(display(
         "Failed to connect to the Delta Lake Table. Verify the Delta Lake Table configuration is valid, and try again. Received the following error while connecting: {source}"
     ))]
-    DeltaTableError { source: delta_kernel::Error },
+    DeltaTableError { source: delta_kernel::KernelError },
 
     #[snafu(display(
         "Delta Lake Table checkpoint files are missing or incorrect. Recreate the checkpoint for the Delta Lake Table and try again. {source}"
     ))]
-    DeltaCheckpointError { source: delta_kernel::Error },
+    DeltaCheckpointError { source: delta_kernel::KernelError },
 
     #[snafu(display(
         "Failed to plan or execute a Delta Lake table due to the following error: {}",
@@ -464,7 +465,7 @@ impl DeltaTable {
     #[expect(clippy::too_many_arguments)]
     fn create_parquet_exec(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         limit: Option<usize>,
         schema: &Arc<Schema>,
         partition_cols: &[Field],
@@ -474,11 +475,10 @@ impl DeltaTable {
         logical_to_physical: &HashMap<String, String>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // this is needed to pass the plan_extension
-        let projection = Some(
-            projection
-                .cloned()
-                .unwrap_or((0..self.arrow_schema.fields().len()).collect::<Vec<_>>()),
-        );
+        let projection = Some(projection.map_or_else(
+            || (0..self.arrow_schema.fields().len()).collect::<Vec<_>>(),
+            <[usize]>::to_vec,
+        ));
 
         let new_projections = projection.map(|projection| {
             projection
@@ -512,8 +512,9 @@ impl DeltaTable {
         // Spark and Databricks write `timestamp` columns as INT96 by default. Read them at the
         // table's microsecond UTC type: as nanoseconds, a value outside 1677-2262 wraps.
         let mut table_parquet_options = self.table_parquet_options.clone();
-        table_parquet_options.global.coerce_int96 = Some("us".to_string());
-        table_parquet_options.global.coerce_int96_tz = Some("UTC".to_string());
+        table_parquet_options.global.coerce_int96 = Some(DFTimeUnit::Microsecond);
+        table_parquet_options.global.coerce_int96_tz =
+            Some("UTC".parse().context(DeltaTableExecutionSnafu)?);
         tracing::trace!(?table_parquet_options, "Creating Delta Lake ParquetSource");
         let parquet_source = ParquetSource::new(table_schema)
             .with_table_parquet_options(table_parquet_options)
@@ -1368,7 +1369,7 @@ impl TableProvider for DeltaTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>, datafusion::error::DataFusionError> {
@@ -1728,7 +1729,7 @@ impl FilteredRowVisitor for DeletionVectorVisitor {
         &mut self,
         getters: &[&'a dyn GetData<'a>],
         rows: RowIndexIterator<'_>,
-    ) -> DeltaResult<()> {
+    ) -> KernelResult<()> {
         for row in rows {
             let Some(path): Option<&str> = getters[0].get_opt(row, "scanFile.path")? else {
                 continue;
@@ -1754,7 +1755,7 @@ impl FilteredRowVisitor for DeletionVectorVisitor {
                     )
                 })
                 .map_err(|e| {
-                    delta_kernel::Error::generic(format!(
+                    delta_kernel::KernelError::generic(format!(
                         "Delta Lake table is corrupt: the deletion vector of data file '{path}' is \
                          not valid: {e}"
                     ))
@@ -1768,7 +1769,7 @@ impl FilteredRowVisitor for DeletionVectorVisitor {
 fn project_delta_schema(
     arrow_logical_schema: &SchemaRef,
     schema: delta_kernel::schema::SchemaRef,
-    projections: Option<&Vec<usize>>,
+    projections: Option<&[usize]>,
 ) -> Result<delta_kernel::schema::SchemaRef, DataFusionError> {
     if let Some(projections) = projections {
         let projected_fields = projections
@@ -1844,7 +1845,7 @@ fn handle_scan_file(scan_context: &mut ScanContext, scan_file: ScanFile) {
             descriptor
                 .filter(|descriptor| DvInfo::from(descriptor.clone()) == dv_info)
                 .ok_or_else(|| {
-                    delta_kernel::Error::internal_error(
+                    delta_kernel::KernelError::internal_error(
                         "the deletion vector read from the scan metadata is not the file's",
                     )
                 })?
@@ -1920,7 +1921,9 @@ fn data_file_location(
         .map_err(|e| DataFusionError::Execution(format!("Error parsing file path: {e}")))
 }
 
-fn map_delta_error_to_datafusion_err(e: delta_kernel::Error) -> datafusion::error::DataFusionError {
+fn map_delta_error_to_datafusion_err(
+    e: delta_kernel::KernelError,
+) -> datafusion::error::DataFusionError {
     datafusion::error::DataFusionError::External(Box::new(e))
 }
 
@@ -2333,9 +2336,9 @@ fn filters_to_delta_kernel_predicate(filters: &[Expr]) -> Option<Predicate> {
     }
 }
 
-fn handle_delta_error(delta_error: delta_kernel::Error) -> Error {
+fn handle_delta_error(delta_error: delta_kernel::KernelError) -> Error {
     match delta_error {
-        delta_kernel::Error::InvalidCheckpoint(_) => Error::DeltaCheckpointError {
+        delta_kernel::KernelError::InvalidCheckpoint(_) => Error::DeltaCheckpointError {
             source: delta_error,
         },
         _ => Error::DeltaTableError {

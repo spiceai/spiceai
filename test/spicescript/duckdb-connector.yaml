@@ -31,6 +31,7 @@ spicepod:
     - { from: 'duckdb:v', name: v, params: '${sources.src.params}' }
     - { from: 'duckdb:regions', name: regions, params: '${sources.src.params}' }
     - { from: 'duckdb:json_test', name: json_test, params: '${sources.src.params}' }
+    - { from: 'duckdb:arrs', name: arrs, params: '${sources.src.params}' }
     - { from: 'duckdb:regions', name: local_regions, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: memory } }
 defaults:
   expect: { oracle: src }
@@ -82,6 +83,10 @@ steps:
           (1, '{"name":"alice","age":30,"score":95.5,"active":true,"tags":["a","b"]}'),
           (2, '{"name":"bob","age":25,"score":88.2,"active":false,"tags":["c"]}'),
           (3, '{"name":"charlie","age":35,"score":92.0,"active":true,"tags":[]}');
+        CREATE TABLE arrs (id INTEGER, a INTEGER[], b INTEGER[], x INTEGER);
+        INSERT INTO arrs VALUES
+          (1, [1, NULL], [2, NULL], 3), (2, [1, 2], [2, 3], 2), (3, [1, 2], [2, 3], 5),
+          (4, [], [1], NULL), (5, NULL, [1], 1), (6, [3], [3, NULL], 3);
   - source-query:
       src: SELECT count(*) FROM diff_items
     expect: { rows: [[16]] }
@@ -113,6 +118,56 @@ steps:
   - corpus: corpus/duckdb-connector-binary.sql
   - corpus: corpus/duckdb-connector-json.sql
   - corpus: corpus/duckdb-connector-regexp.sql
+  # DuckDB does not run the outer filter here, so each subquery is scanned on its own. The scan
+  # reads only the columns that the subquery uses, not every column of the table.
+  - query: SELECT id FROM diff_items WHERE price > (SELECT avg(price) FROM diff_items) ORDER BY id
+  - explain: SELECT id FROM diff_items WHERE price > (SELECT avg(price) FROM diff_items)
+    contains: [VirtualExecutionPlan]
+    omits: [score]
+    only: federated
+  - query: >-
+      SELECT region FROM diff_regions WHERE grp IN
+        (SELECT grp FROM diff_items WHERE length(arrow_typeof(id)) > 3) ORDER BY region
+    oracle-sql: SELECT region FROM diff_regions WHERE grp IN (SELECT grp FROM diff_items) ORDER BY region
+  - explain: >-
+      SELECT region FROM diff_regions WHERE grp IN
+        (SELECT grp FROM diff_items WHERE length(arrow_typeof(id)) > 3)
+    contains: [VirtualExecutionPlan]
+    omits: [score]
+    only: federated
+  # `SELECT *` in an EXISTS asks for no column, so only the correlated key is read.
+  - query: >-
+      SELECT region FROM diff_regions r WHERE length(arrow_typeof(grp)) > 3
+        AND NOT EXISTS (SELECT * FROM diff_items i WHERE i.grp = r.grp) ORDER BY region
+    oracle-sql: >-
+      SELECT region FROM diff_regions r
+        WHERE NOT EXISTS (SELECT * FROM diff_items i WHERE i.grp = r.grp) ORDER BY region
+  - explain: >-
+      SELECT region FROM diff_regions r WHERE length(arrow_typeof(grp)) > 3
+        AND NOT EXISTS (SELECT * FROM diff_items i WHERE i.grp = r.grp)
+    contains: [VirtualExecutionPlan]
+    omits: [score]
+    only: federated
+  # A branch, a subquery and a join side with `WHERE FALSE` have no rows. DuckDB gets the filter,
+  # because a SELECT without a FROM would return one row.
+  - query: SELECT a FROM u UNION ALL SELECT 99 AS a FROM u WHERE FALSE
+  - query: SELECT a FROM u WHERE EXISTS (SELECT 1 FROM v WHERE FALSE)
+    expect-empty: true
+  - query: SELECT a FROM u WHERE a NOT IN (SELECT 2 AS a FROM v WHERE FALSE) ORDER BY a
+  - query: SELECT u.a, w.a AS b FROM u LEFT JOIN (SELECT 2 AS a FROM v WHERE FALSE) w ON u.a = w.a ORDER BY u.a
+  # These have no SQL that is sent to DuckDB, so they run in Spice above scans of the tables.
+  - query: >-
+      WITH big AS MATERIALIZED (SELECT a FROM u WHERE a > 1)
+        SELECT x.a, y.a AS b FROM big x JOIN big y ON x.a = y.a + 1 ORDER BY x.a
+    sent: [{ place: [federated], fragment: MATERIALIZED, sent: false }]
+  - query: SELECT x.a, y.a AS b FROM u x ASOF JOIN u y MATCH_CONDITION (x.a > y.a) ORDER BY x.a
+    oracle-sql: SELECT x.a, y.a AS b FROM u x ASOF LEFT JOIN u y ON x.a > y.a ORDER BY x.a
+    sent: [{ place: [federated], fragment: ASOF, sent: false }]
+  - query: SELECT u.a, g.value AS b FROM u CROSS JOIN LATERAL generate_series(4, u.a) AS g ORDER BY u.a, g.value
+    oracle-sql: SELECT u.a, g.b FROM u, LATERAL (SELECT unnest(generate_series(4, u.a)) AS b) g ORDER BY u.a, g.b
+    sent: [{ place: [federated], fragment: generate_series, sent: false }]
+  # Two columns of one name in the SQL that is sent.
+  - query: SELECT x.a, y.a FROM u x JOIN u y ON x.a + 1 = y.a ORDER BY x.a
   # The kernel's non-finite contract (#13787) is NULL. The CLI's raw
   # array_inner_product returns infinity/NaN, so this uses that explicit
   # contract rather than treating DuckDB's non-finite answers as the oracle.
@@ -124,6 +179,37 @@ steps:
   - explain: SELECT id, inner_product(emb, q) AS ip FROM vecs
     contains: [array_inner_product, isfinite, VirtualExecutionPlan]
     only: federated
+  # `x = ANY (a)` is NULL for a value that is not found beside a NULL, and false over an
+  # empty array. The rows are worked out by hand from that rule of SQL.
+  - query: SELECT id, x = ANY (a) AS r FROM arrs ORDER BY id
+    sent: [{ place: [federated], fragment: array_position, sent: true }]
+    expect: { rows: [[1, null], [2, true], [3, false], [4, false], [5, null], [6, true]] }
+  # DuckDB drops the NULLs of array_intersect. A query with it and `= ANY` has no SQL for
+  # DuckDB, so it runs in Spice above the scan.
+  - query: SELECT id FROM arrs WHERE NOT (3 = ANY (array_intersect(a, b))) ORDER BY id
+    sent: [{ place: [federated], fragment: array_intersect, sent: false }]
+    expect: { rows: [[2], [3], [4]] }
+  # Each call here can run in DuckDB, but `= ANY` over an array that depends on `array_has` or on
+  # the order of a text has no SQL for it, so the query runs in Spice above the scan. The rows are
+  # worked out by hand.
+  - query: SELECT id, x = ANY (a) AS r FROM arrs WHERE array_has(a, 1) ORDER BY id
+    sent: [{ place: [federated], fragment: array_position, sent: false }]
+    expect: { rows: [[1, null], [2, true], [3, false]] }
+  - query: >-
+      SELECT 1 = ANY (array_agg(id ORDER BY CAST(id AS VARCHAR))) AS found,
+        9 = ANY (array_agg(id ORDER BY CAST(id AS VARCHAR))) AS missing FROM arrs
+    sent: [{ place: [federated], fragment: array_position, sent: false }]
+    expect: { rows: [[true, false]] }
+  - query: >-
+      SELECT x, x = ANY (ids) AS r FROM (SELECT x, array_agg(id ORDER BY CAST(id AS VARCHAR)) AS ids
+        FROM arrs GROUP BY x) q ORDER BY x NULLS LAST
+    sent: [{ place: [federated], fragment: array_position, sent: false }]
+    expect: { rows: [[1, false], [2, true], [3, false], [5, false], [null, null]] }
+  - query: >-
+      SELECT 6 = ANY (array_slice(array_agg(id ORDER BY CAST(id AS VARCHAR) DESC), 1, 1)) AS last,
+        1 = ANY (array_slice(array_agg(id ORDER BY CAST(id AS VARCHAR) DESC), 1, 1)) AS first FROM arrs
+    sent: [{ place: [federated], fragment: array_position, sent: false }]
+    expect: { rows: [[true, false]] }
   - corpus: corpus/duckdb-connector-unions.sql
   # The identities can vary at the random / unspecified cutoff, but every
   # chosen row is distinct, from the fixture, and the limit is exactly five.

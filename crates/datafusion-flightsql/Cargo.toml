@@ -9,7 +9,7 @@ description = "Arrow Flight SQL service backed by an arbitrary DataFusion Sessio
 
 [dependencies]
 arrow = { workspace = true }
-arrow-flight = { workspace = true, features = ["flight-sql-experimental"] }
+arrow-flight = { workspace = true, features = ["flight-sql"] }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
 arrow_tools = { path = "../arrow_tools" }

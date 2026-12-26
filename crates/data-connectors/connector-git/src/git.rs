@@ -491,7 +491,7 @@ impl TableProvider for GitTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -544,7 +544,7 @@ impl TableProvider for GitTableProvider {
             rows,
             options,
             Arc::clone(&self.schema),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
         )?))
     }
 }
@@ -2843,7 +2843,7 @@ mod tests {
         let ctx = one_row_batches();
         let state = ctx.state();
         let schema = provider.schema();
-        let read = async |projection: Option<&Vec<usize>>, limit| {
+        let read = async |projection: Option<&[usize]>, limit| {
             let plan = provider
                 .scan(&state, projection, &[], limit)
                 .await
@@ -2871,7 +2871,7 @@ mod tests {
         }
 
         for index in 0..schema.fields().len() {
-            let one = read(Some(&vec![index]), None).await;
+            let one = read(Some(&[index]), None).await;
             assert_eq!(one, all.project(&[index]).expect("project the full scan"));
         }
         let reversed: Vec<usize> = (0..schema.fields().len()).rev().collect();
@@ -2879,7 +2879,7 @@ mod tests {
             read(Some(&reversed), None).await,
             all.project(&reversed).expect("project the full scan")
         );
-        assert_eq!(read(Some(&vec![]), None).await.num_rows(), 7);
+        assert_eq!(read(Some(&[]), None).await.num_rows(), 7);
         assert_eq!(read(None, Some(3)).await, all.slice(0, 3));
     }
 

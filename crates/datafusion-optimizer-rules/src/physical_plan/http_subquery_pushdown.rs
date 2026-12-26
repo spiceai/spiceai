@@ -548,6 +548,10 @@ impl ExecutionPlan for HttpWithDeferredParamsExec {
         false
     }
 
+    fn limit_behavior(&self) -> datafusion::physical_plan::execution_plan::LimitBehavior {
+        datafusion::physical_plan::execution_plan::LimitBehavior::Stops
+    }
+
     fn with_fetch(&self, _limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         None
     }

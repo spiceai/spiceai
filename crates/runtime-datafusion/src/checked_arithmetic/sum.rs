@@ -52,8 +52,8 @@ use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams}
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::{AggregateOrderSensitivity, format_state_name};
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, Documentation, EmitTo, Expr, GroupsAccumulator,
-    Operator, ReversedUDAF, SetMonotonicity, Signature, StatisticsArgs,
+    Accumulator, AggregateUDF, AggregateUDFImpl, DistinctHandling, Documentation, EmitTo, Expr,
+    GroupsAccumulator, Operator, ReversedUDAF, SetMonotonicity, Signature, StatisticsArgs,
 };
 use datafusion::physical_expr::NullState;
 
@@ -264,8 +264,12 @@ impl AggregateUDFImpl for CheckedSum {
         self.inner.aliases()
     }
 
-    fn is_nullable(&self) -> bool {
-        self.inner.is_nullable()
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        self.inner.return_field(arg_fields)
+    }
+
+    fn distinct_handling(&self) -> DistinctHandling {
+        self.inner.distinct_handling()
     }
 
     fn default_value(&self, data_type: &DataType) -> Result<ScalarValue> {

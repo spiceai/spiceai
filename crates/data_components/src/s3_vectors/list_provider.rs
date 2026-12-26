@@ -89,7 +89,7 @@ impl TableProvider for S3VectorsListTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -117,11 +117,7 @@ impl DisplayAs for S3VectorsListExec {
 }
 
 impl S3VectorsListExec {
-    pub fn new(
-        table: &S3VectorsTable,
-        projection: Option<&Vec<usize>>,
-        limit: Option<usize>,
-    ) -> Self {
+    pub fn new(table: &S3VectorsTable, projection: Option<&[usize]>, limit: Option<usize>) -> Self {
         let projected_schema =
             project_schema(&table.schema, projection).unwrap_or_else(|_| Arc::clone(&table.schema));
         let properties = Arc::new(PlanProperties::new(

@@ -68,7 +68,9 @@ pub fn bind_table_function_args(
             CopyToSource::Query(query) => query.visit(&mut binder),
             CopyToSource::Relation(_) => ControlFlow::Continue(()),
         },
-        Statement::CreateExternalTable(_) | Statement::Reset(_) => ControlFlow::Continue(()),
+        Statement::CreateExternalTable(_)
+        | Statement::CreateExternalCatalog(_)
+        | Statement::Reset(_) => ControlFlow::Continue(()),
     };
     if let ControlFlow::Break(error) = flow {
         return Err(error);

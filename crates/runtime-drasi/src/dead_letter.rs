@@ -445,12 +445,8 @@ fn parse_batch_file_name(name: &str) -> Option<u64> {
 }
 
 fn encode(batch: &RecordBatch, metadata: &str) -> Result<Vec<u8>> {
-    let schema = Schema::new_with_metadata(
-        batch.schema().fields().clone(),
-        [(METADATA_KEY.to_string(), metadata.to_string())]
-            .into_iter()
-            .collect(),
-    );
+    let schema =
+        Schema::new_with_metadata(batch.schema().fields().clone(), [(METADATA_KEY, metadata)]);
 
     let mut buffer = Vec::new();
     let mut writer = FileWriter::try_new(&mut buffer, &schema).context(EncodeBatchSnafu)?;

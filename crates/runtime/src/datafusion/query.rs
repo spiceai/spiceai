@@ -67,6 +67,7 @@ pub mod builder;
 pub use builder::QueryBuilder;
 mod cache;
 mod cache_warming;
+mod distributed_cte;
 mod search_dependencies;
 mod warmup_plan;
 pub(crate) use cache_warming::{
@@ -201,6 +202,13 @@ pub enum Error {
         the scheduler. Use the synchronous query API (/v1/sql or Flight SQL) instead."
     ))]
     TaskHistoryNotSupportedInDistributedQuery { table: String },
+
+    #[snafu(display(
+        "Running `WITH {name} AS MATERIALIZED` via async queries API is not currently supported when \
+        it calls a volatile function, such as `random()`, because its readers could get different rows. \
+        Use the synchronous query API (/v1/sql or Flight SQL) instead."
+    ))]
+    VolatileCteNotSupportedInDistributedQuery { name: String },
 
     #[snafu(display("Query {query_id} was cancelled"))]
     QueryCancelled { query_id: String },
@@ -1240,6 +1248,8 @@ impl Query {
                 });
             }
         }
+
+        let plan = distributed_cte::inline_materialized_ctes(plan)?;
 
         // All tables verified non-accelerated above
         tracker = tracker.map(|mut t| {
@@ -4333,7 +4343,7 @@ mod tests {
             async fn scan(
                 &self,
                 state: &dyn Session,
-                projection: Option<&Vec<usize>>,
+                projection: Option<&[usize]>,
                 filters: &[datafusion::logical_expr::Expr],
                 limit: Option<usize>,
             ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -4894,7 +4904,7 @@ mod tests {
             async fn scan(
                 &self,
                 state: &dyn Session,
-                projection: Option<&Vec<usize>>,
+                projection: Option<&[usize]>,
                 filters: &[datafusion::logical_expr::Expr],
                 limit: Option<usize>,
             ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -6349,7 +6359,7 @@ mod tests {
         async fn scan(
             &self,
             _state: &dyn datafusion::catalog::Session,
-            _projection: Option<&Vec<usize>>,
+            _projection: Option<&[usize]>,
             _filters: &[datafusion::prelude::Expr],
             _limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {

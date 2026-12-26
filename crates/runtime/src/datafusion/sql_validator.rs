@@ -212,6 +212,14 @@ fn validate_ddl_operation(
                 datafusion::common::SchemaReference::Bare { .. } => None,
             }
         }
+        // Catalogs come from the Spicepod. These statements name a whole catalog, so no
+        // catalog's `access` setting can allow them.
+        DdlStatement::CreateExternalCatalog(_) | DdlStatement::DropCatalog(_) => {
+            return plan_err!(
+                "DDL operation '{}' is not allowed. Add or remove catalogs in the `catalogs` section of the Spicepod instead.",
+                ddl.name()
+            );
+        }
         // Catalog-level operations - use the catalog name directly
         DdlStatement::CreateCatalog(_)
         | DdlStatement::CreateIndex(_)
@@ -1049,6 +1057,41 @@ mod tests {
             result.is_err(),
             "INSERT should fail on read-only dataset in default catalog"
         );
+    }
+
+    /// `DROP CATALOG` names any catalog, a read-only one included, so DDL being allowed on
+    /// the default catalog does not allow it.
+    #[tokio::test]
+    async fn catalog_statements_are_refused_on_a_ddl_enabled_default_catalog() {
+        let df = create_test_datafusion();
+        df.mark_catalog_ddl_enabled("spice")
+            .expect("should mark default catalog as DDL-enabled");
+
+        for (sql, operation) in [
+            ("DROP CATALOG writable_catalog CASCADE", "DropCatalog"),
+            ("DROP CATALOG IF EXISTS spice", "DropCatalog"),
+            (
+                "CREATE EXTERNAL CATALOG lake STORED AS iceberg LOCATION 'http://localhost'",
+                "CreateExternalCatalog",
+            ),
+        ] {
+            let plan = df
+                .ctx
+                .state()
+                .create_logical_plan(sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql} should plan: {e}"));
+            let error =
+                validate_sql_query_operations(&plan, &df).expect_err("the statement is refused");
+            assert_eq!(
+                error.strip_backtrace(),
+                format!(
+                    "Error during planning: DDL operation '{operation}' is not allowed. Add or \
+                     remove catalogs in the `catalogs` section of the Spicepod instead."
+                ),
+                "{sql}"
+            );
+        }
     }
 
     #[tokio::test]

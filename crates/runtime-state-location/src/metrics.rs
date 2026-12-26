@@ -330,6 +330,7 @@ impl MeteredStore {
             meta,
             range,
             attributes,
+            extensions,
         } = result;
         let payload = match payload {
             GetResultPayload::Stream(stream) => GetResultPayload::Stream(
@@ -350,6 +351,7 @@ impl MeteredStore {
             meta,
             range,
             attributes,
+            extensions,
         }
     }
 }
@@ -813,6 +815,7 @@ mod tests {
             let meta = result.meta.clone();
             let range = result.range.clone();
             let attributes = result.attributes.clone();
+            let extensions = result.extensions.clone();
             let bytes = result.bytes().await?;
             let mut chunks: Vec<Result<Bytes, ObjectStoreError>> = (0..bytes.len())
                 .step_by(self.chunk)
@@ -827,6 +830,7 @@ mod tests {
                 meta,
                 range,
                 attributes,
+                extensions,
             })
         }
 

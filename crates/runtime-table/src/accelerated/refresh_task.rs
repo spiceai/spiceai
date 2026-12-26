@@ -32,7 +32,7 @@ use arrow::{
     error::ArrowError,
     row::{RowConverter, Rows, SortField},
 };
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{Metadata, Schema, SchemaRef};
 use arrow_tools::record_batch::{slice_memory_size, try_cast_to};
 use arrow_tools::schema::schema_meta_get_computed_columns;
 use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, WideningPlan, classify};
@@ -164,7 +164,7 @@ fn table_provider_with_existing_metadata(
 /// layer above it intact so indexes and federation stay discoverable.
 fn metadata_enriched_table_provider_preserving_indexes(
     provider: Arc<dyn TableProvider>,
-    table_metadata: &HashMap<String, String>,
+    table_metadata: &Metadata,
     field_metadata: &FieldMetadata,
 ) -> Arc<dyn TableProvider> {
     if table_metadata.is_empty() && field_metadata.is_empty() {
@@ -4908,9 +4908,9 @@ mod tests {
         let schema = Arc::new(Schema::new_with_metadata(
             vec![
                 Field::new("id", DataType::Int64, false)
-                    .with_metadata([("field_meta".to_string(), "field_value".to_string())].into()),
+                    .with_metadata([("field_meta".to_string(), "field_value".to_string())]),
             ],
-            [("table_meta".to_string(), "table_value".to_string())].into(),
+            [("table_meta".to_string(), "table_value".to_string())],
         ));
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -5885,7 +5885,7 @@ mod tests {
         async fn scan(
             &self,
             _state: &dyn Session,
-            _projection: Option<&Vec<usize>>,
+            _projection: Option<&[usize]>,
             _filters: &[Expr],
             _limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -6594,7 +6594,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {

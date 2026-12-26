@@ -9,7 +9,7 @@ description: >
   backend. Integer division by zero and overflow fail with DataFusion's errors
   on every backend. DuckDB is read through both the duckdb connector and the
   ADBC connector with the DuckDB driver. A double negation reaches PostgreSQL
-  as `- -`, not a `--` comment; aliases that hold quote characters reach each
+  as `-(-`, not a `--` comment; aliases that hold quote characters reach each
   backend unchanged; and SIMILAR TO, a LIKE pattern with a backslash, substr
   with a start below 1, a decimal quotient and DataFusion-only functions
   (to_char, to_unixtime, cardinality) answer as DataFusion does on DuckDB,
@@ -319,6 +319,12 @@ steps:
     when: { backend: [clickhouse, duckdb, ducklake] }
   # An explicit ESCAPE (DataFusion takes only a backslash).
   - query: SELECT id FROM w WHERE p LIKE 'a\%c' ESCAPE '\'
+  # A value looked up in an array: of columns, with a NULL in it, and one an aggregate makes.
+  - query: SELECT id, i = ANY (ARRAY[t_id, 5]) AS r, i <> ALL (ARRAY[i, 5]) AS n FROM (SELECT t.id, t.i, u.t_id FROM t JOIN u ON t.id = u.t_id) q
+  - query: SELECT id FROM w WHERE k = ANY (ARRAY[a, 3, 4]) OR NOT (k = ANY (ARRAY[a, 1]))
+  # MySQL has no array_agg.
+  - query: SELECT i, 7 = ANY (array_agg(id)) AS r FROM t GROUP BY i
+    when: { backend: [postgres, clickhouse, duckdb, ducklake] }
   # The federated query reached the backend rather than being answered locally.
   - explain: SELECT id FROM t WHERE i > 40
     on: upstream

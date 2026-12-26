@@ -284,7 +284,7 @@ impl CommitsTableProvider {
 
     async fn scan_for_requested_ref(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
         requested_ref: &str,
@@ -342,7 +342,7 @@ impl CommitsTableProvider {
 
     fn empty_scan_plan(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let schema = if let Some(projection) = projection {
             Arc::new(self.schema.project(projection)?)
@@ -377,7 +377,7 @@ impl TableProvider for CommitsTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {

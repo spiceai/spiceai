@@ -19,7 +19,9 @@ limitations under the License.
 //! This dialect configures the `DataFusion` unparser to generate Databricks/Spark SQL-compatible
 //! syntax, including function translations like `array_has` -> `array_contains`.
 
+use datafusion::common::tree_node::TreeNode;
 use datafusion::error::DataFusionError;
+use datafusion::logical_expr::utils::is_volatile_over;
 use datafusion::prelude::Expr;
 use datafusion::scalar::ScalarValue;
 use datafusion::sql::sqlparser::ast::{
@@ -71,6 +73,17 @@ impl Dialect for DatabricksDialect {
         Some(backslash_escaped_string_literal(s, QuoteEscape::Unicode))
     }
 
+    /// Measured with Spark 4.0.1, over integers, floats, text and nested arrays with NULLs.
+    /// Spark sorts a NULL last, leaves it out of `array_agg`, and keeps both `0.0` and `-0.0`
+    /// in `array_distinct`. Measure a function before adding it.
+    fn array_function_is_equivalent(&self, func_name: &str, _args: &[Expr]) -> bool {
+        matches!(func_name, "array_eq_any" | "coalesce")
+    }
+
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        true
+    }
+
     /// Override scalar functions to translate `DataFusion` functions to Spark SQL equivalents.
     fn scalar_function_to_sql_overrides(
         &self,
@@ -80,6 +93,7 @@ impl Dialect for DatabricksDialect {
     ) -> datafusion::error::Result<Option<ast::Expr>> {
         match func_name {
             "array_has" | "list_has" => array_has_to_array_contains(unparser, args),
+            "array_eq_any" => array_eq_any_to_sql(unparser, args).map(Some),
             "strpos" => function_call(unparser, "instr", args).map(Some),
             _ => Ok(None),
         }
@@ -113,6 +127,59 @@ fn array_has_to_array_contains(
     }
 
     function_call(unparser, "array_contains", args).map(Some)
+}
+
+/// `element = ANY(array)` in Spark SQL, which has the operator only over a subquery.
+///
+/// `array_contains` has the same NULL rule, except that a NULL element makes it NULL over an
+/// empty array too, where `= ANY` is false. `size(array) <> 0` covers that case; for a NULL
+/// array it is true or NULL, by the server's settings, and both leave the result NULL.
+fn array_eq_any_to_sql(
+    unparser: &Unparser<'_>,
+    args: &[Expr],
+) -> datafusion::error::Result<ast::Expr> {
+    let [array, element] = args else {
+        return Err(DataFusionError::Plan(format!(
+            "= ANY over an array requires exactly 2 arguments, got {}",
+            args.len()
+        )));
+    };
+
+    // The federation looks for the start of these texts to run the plan in Spice.
+    if array
+        .exists(|e| Ok(matches!(e, Expr::Literal(value, _) if value.data_type().is_nested())))?
+    {
+        return Err(DataFusionError::NotImplemented(
+            "= ANY or <> ALL over an array that is written as a literal, which Spark SQL does not have"
+                .to_string(),
+        ));
+    }
+
+    let contains = function_call(unparser, "array_contains", args)?;
+    if matches!(element, Expr::Literal(value, _) if !value.is_null()) {
+        return Ok(contains);
+    }
+    if is_volatile_over(array, &[])? {
+        return Err(DataFusionError::NotImplemented(
+            "= ANY or <> ALL over an array that is volatile, which the SQL for Databricks would read more than once"
+                .to_string(),
+        ));
+    }
+
+    let not_empty = ast::Expr::BinaryOp {
+        left: Box::new(function_call(
+            unparser,
+            "size",
+            std::slice::from_ref(array),
+        )?),
+        op: ast::BinaryOperator::NotEq,
+        right: Box::new(ast::Expr::value(ast::Value::Number("0".to_string(), false))),
+    };
+    Ok(ast::Expr::Nested(Box::new(ast::Expr::BinaryOp {
+        left: Box::new(not_empty),
+        op: ast::BinaryOperator::And,
+        right: Box::new(contains),
+    })))
 }
 
 /// A call of the Spark SQL function `name` with `args` in the order given.
@@ -160,6 +227,14 @@ mod tests {
 
     fn create_dialect() -> DatabricksDialect {
         DatabricksDialect::new()
+    }
+
+    /// Spark's `TIMESTAMP` holds an instant, and its grammar has no `TIMESTAMP WITH TIME ZONE`.
+    #[test]
+    fn a_timestamp_literal_with_a_zone_is_cast_to_timestamp() {
+        use util::sql_string_literal::test_support::assert_zoned_timestamps_are_cast_to_timestamp;
+
+        assert_zoned_timestamps_are_cast_to_timestamp(&create_dialect());
     }
 
     #[test]
@@ -293,6 +368,49 @@ mod tests {
             result_str.contains("array_contains"),
             "Expected 'array_contains' in result for list_has, got: {result_str}"
         );
+    }
+
+    /// The oracle for the NULL cases is the PostgreSQL manual, "9.25.3. ANY/SOME (array)", and
+    /// the Spark SQL reference of `array_contains` and `size`.
+    #[test]
+    fn eq_any_keeps_the_sql_null_rule() {
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion::functions_nested::expr_fn::array_eq_any;
+        use datafusion::prelude::{coalesce, col, random, when};
+
+        let dialect = create_dialect();
+        let unparser = Unparser::new(&dialect);
+        let sql = |expr: &Expr| unparser.expr_to_sql(expr).map(|sql| sql.to_string());
+
+        assert_eq!(
+            sql(&array_eq_any(col("tags"), lit("a"))).expect("literal element"),
+            "array_contains(`tags`, 'a')"
+        );
+        assert_eq!(
+            sql(&!array_eq_any(col("tags"), col("tag"))).expect("nullable element"),
+            "NOT (size(`tags`) <> 0 AND array_contains(`tags`, `tag`))"
+        );
+
+        // `[1, NULL]` is a syntax error in Spark SQL.
+        let literal = ScalarValue::List(ScalarValue::new_list_nullable(
+            &[ScalarValue::Int64(Some(1)), ScalarValue::Int64(None)],
+            &DataType::Int64,
+        ));
+        let volatile = when(random().lt(lit(0.5)), col("tags"))
+            .end()
+            .expect("a volatile array of a column");
+        for (array, reason) in [
+            (lit(literal.clone()), "literal"),
+            (coalesce(vec![col("tags"), lit(literal)]), "literal"),
+            (volatile, "more than once"),
+        ] {
+            let err = sql(&array_eq_any(array, col("x"))).expect_err(reason);
+            assert!(
+                matches!(&err, DataFusionError::NotImplemented(message)
+                    if message.starts_with("= ANY or <> ALL over an array") && message.contains(reason)),
+                "{reason}: {err}"
+            );
+        }
     }
 
     #[test]

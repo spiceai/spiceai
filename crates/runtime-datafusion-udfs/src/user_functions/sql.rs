@@ -260,6 +260,7 @@ fn build_scalar_table_arg_udf(
     )]));
     let table_func = Arc::new(SqlTableFunc {
         name: decl.name.clone(),
+        volatility: map_volatility(decl.volatility),
         arg_schema,
         table_args,
         output_schema,
@@ -439,6 +440,7 @@ pub async fn build_table_udtf(
 
     Ok(Arc::new(SqlTableFunc {
         name: decl.name.clone(),
+        volatility: map_volatility(decl.volatility),
         arg_schema,
         table_args,
         output_schema,
@@ -469,6 +471,7 @@ struct TableArgValue {
 
 #[derive(Clone)]
 struct SqlTableFunc {
+    volatility: DfVolatility,
     name: String,
     arg_schema: SchemaRef,
     table_args: Vec<TableArgSpec>,
@@ -491,6 +494,10 @@ impl Debug for SqlTableFunc {
 }
 
 impl TableFunctionImpl for SqlTableFunc {
+    fn volatility(&self) -> DfVolatility {
+        self.volatility
+    }
+
     /// Runs the function once for each row of a `LATERAL` input whose arguments read its
     /// columns. A NULL argument is passed as NULL, as in a call with a NULL literal.
     fn bind_with_input(
@@ -554,7 +561,7 @@ impl TableProvider for SqlTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -1515,6 +1522,47 @@ mod tests {
         let err = build_scalar_udf(&d, d.body.as_deref().expect("test"), &test_session_config())
             .expect_err("bad sql");
         assert!(matches!(err, SqlBuildError::ParseBody { .. }));
+    }
+
+    /// `IN` reads a table function that is declared `immutable` or `stable`, and
+    /// refuses a `volatile` one, whose rows two reads can disagree on.
+    #[tokio::test]
+    async fn in_reads_a_table_function_by_its_declared_volatility() {
+        use datafusion::prelude::SessionContext;
+
+        for volatility in [
+            Volatility::Immutable,
+            Volatility::Stable,
+            Volatility::Volatile,
+        ] {
+            let mut d = table_decl("SELECT x AS value, x * 2 AS doubled FROM args");
+            d.volatility = volatility;
+            let udtf =
+                build_table_udtf(&d, d.body.as_deref().expect("test"), &test_session_config())
+                    .await
+                    .expect("builds");
+            let ctx = SessionContext::new();
+            ctx.register_udtf(&d.name, udtf);
+            let result = ctx
+                .sql(
+                    "SELECT k FROM (VALUES (3), (4), (5)) AS t(k) \
+                     WHERE k IN (SELECT value FROM emit_pair(4))",
+                )
+                .await
+                .expect("sql compiles")
+                .collect()
+                .await;
+            if volatility == Volatility::Volatile {
+                let error = result.expect_err("a volatile function is refused");
+                assert!(error.to_string().contains("volatile function"), "{error}");
+            } else {
+                let batches = result.expect("runs");
+                datafusion::assert_batches_eq!(
+                    ["+---+", "| k |", "+---+", "| 4 |", "+---+"],
+                    &batches
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -143,6 +143,7 @@ mod tests {
         use datafusion::arrow::array::Int32Array;
         use datafusion::arrow::array::RecordBatch;
         use datafusion::arrow::array::builder::MapBuilder;
+        use datafusion::arrow::array::builder::MapFieldNames;
         use datafusion::arrow::array::builder::StringBuilder;
         use datafusion::arrow::datatypes::DataType;
         use datafusion::arrow::datatypes::Field;
@@ -173,7 +174,12 @@ mod tests {
             Field::new("headers", map_type.clone(), true),
         ]));
 
-        let mut builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        let names = MapFieldNames {
+            entry: "entries".to_string(),
+            key: "keys".to_string(),
+            value: "values".to_string(),
+        };
+        let mut builder = MapBuilder::new(Some(names), StringBuilder::new(), StringBuilder::new());
         builder.keys().append_value("content-type");
         builder.values().append_value("application/json");
         builder.keys().append_value("etag");

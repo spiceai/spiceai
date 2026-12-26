@@ -103,7 +103,7 @@ impl TableProvider for ElasticsearchKnnTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -124,7 +124,7 @@ impl TableProvider for ElasticsearchKnnTable {
             schema: Arc::clone(&self.schema),
             source_schema: Arc::clone(&self.source_schema),
             projected_schema,
-            projection: projection.cloned(),
+            projection: projection.map(<[usize]>::to_vec),
             query_text: self.query_text.clone(),
             embedder: self.embedder.clone(),
             properties: Arc::new(PlanProperties::new(
@@ -351,7 +351,7 @@ impl TableProvider for ElasticsearchTextSearchTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -372,7 +372,7 @@ impl TableProvider for ElasticsearchTextSearchTable {
             schema: Arc::clone(&self.schema),
             source_schema: Arc::clone(&self.source_schema),
             projected_schema,
-            projection: projection.cloned(),
+            projection: projection.map(<[usize]>::to_vec),
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(project_schema(&self.schema, projection)?),
                 Partitioning::UnknownPartitioning(1),

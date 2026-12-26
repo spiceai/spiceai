@@ -554,6 +554,10 @@ impl Debug for FlattenJsonTableFunc {
 }
 
 impl TableFunctionImpl for FlattenJsonTableFunc {
+    fn volatility(&self) -> Volatility {
+        Volatility::Immutable
+    }
+
     /// Flattens the JSON of each row of a `LATERAL` input, as in
     /// `FROM docs d CROSS JOIN LATERAL flatten_json(d.body)`. A NULL document gives no rows.
     fn bind_with_input(
@@ -722,7 +726,7 @@ impl TableProvider for FlattenJsonTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -734,7 +738,7 @@ impl TableProvider for FlattenJsonTable {
         let src = MemorySourceConfig::try_new(
             &[vec![batch]],
             Arc::clone(&self.schema),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
         )?;
         Ok(Arc::new(DataSourceExec::new(Arc::new(src))))
     }

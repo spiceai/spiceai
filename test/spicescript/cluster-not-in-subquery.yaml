@@ -9,8 +9,8 @@ description: >
   matches DuckDB's and Flight's: a NULL among the subquery's values selects no
   row, an empty subquery selects every row with NULL probes included, and
   otherwise a NULL probe is not selected. The plain anti join reads the
-  subquery twice, so a subquery whose rows can differ between reads (a
-  volatile expression or a LIMIT) keeps the null-aware join. A nested loop
+  subquery twice, so a subquery with a LIMIT keeps the null-aware join. One
+  with a volatile function is refused. A nested loop
   join that emits build rows (LEFT, FULL, anti) over the four-file probes
   table, and a null-aware anti join under an aggregate, emit each of those
   rows once, as DuckDB does.
@@ -134,17 +134,47 @@ steps:
         - { pointer: /status, equals: SUCCEEDED }
     eventually: 60s
 
-  # A subquery whose rows can differ between reads is not read twice: it keeps the null-aware join.
+  # The sort runs below the null-aware join, so the stage that reads the join's right input merges it in that order.
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT id, k FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE vals.grp = probes.grp AND v IS NOT NULL) ORDER BY id"}' }
+    expect: { status: 202 }
+    capture: { ordered: /query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.ordered}' }
+    expect:
+      status: 200
+      body-matches: ['null_aware\\n +UnresolvedShuffleExec: [^\\]*broadcast=true[^\\]*\\n +SortPreservingMergeExec: \[id@0 ASC NULLS LAST\]']
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 60s
+
+  # A subquery whose rows can differ between reads is refused, and the error says what to write instead.
   - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE random() < 0.5)"}' }
     expect: { status: 202 }
     capture: { volatile: /query_id }
   - http: { method: GET, path: '/v1/queries/${captured.volatile}' }
     expect:
       status: 200
-      body-matches: [distributed_plan, null_aware]
-      body-lacks: [__ballista_not_in]
+      body-matches: ['ANY, ALL or IN over a subquery with a volatile function', 'AS MATERIALIZED']
       json:
-        - { pointer: /status, equals: SUCCEEDED }
+        - { pointer: /status, equals: FAILED }
+    eventually: 60s
+  # A distributed job computes a materialized CTE where it is read, as the rows are the same each time.
+  - query: >-
+      WITH s AS MATERIALIZED (SELECT v FROM vals WHERE v IS NOT NULL), t AS MATERIALIZED (SELECT v FROM s WHERE v > 100)
+      SELECT count(*) AS n, sum(id) AS s, (SELECT count(*) FROM t) AS values_over_100 FROM probes
+      WHERE k NOT IN (SELECT v FROM s)
+    oracle-sql: >-
+      SELECT count(*) AS n, sum(id) AS s, (SELECT count(*) FROM vals WHERE v > 100) AS values_over_100 FROM probes
+      WHERE k NOT IN (SELECT v FROM vals WHERE v IS NOT NULL)
+  # One with a volatile function would give each reader other rows.
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "WITH s AS MATERIALIZED (SELECT v FROM vals WHERE random() < 0.5) SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM s)"}' }
+    expect: { status: 202 }
+    capture: { volatile_cte: /query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.volatile_cte}' }
+    expect:
+      status: 200
+      body-matches: ['Running `WITH s AS MATERIALIZED` via async queries API is not currently supported', 'Use the synchronous query API']
+      json:
+        - { pointer: /status, equals: FAILED }
     eventually: 60s
   - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals ORDER BY v NULLS LAST LIMIT 50)"}' }
     expect: { status: 202 }
@@ -168,3 +198,14 @@ steps:
       json:
         - { pointer: /status, equals: SUCCEEDED }
     eventually: 60s
+
+  # A join in one branch of a UNION ALL whose sides are swapped once the job knows their sizes.
+  # Each row of the branch appears once.
+  - query: >-
+      SELECT count(*) AS n, sum(id) AS s, sum(v) AS sv FROM (
+        SELECT p.id, v.v FROM probes p LEFT JOIN vals v ON v.v > p.id WHERE p.id <= 2000
+        UNION ALL SELECT id, k FROM probes WHERE id <= 2) u
+  - query: >-
+      SELECT count(*) AS n, sum(id) AS s, sum(v) AS sv FROM (
+        SELECT p.id, v.v FROM probes p CROSS JOIN vals v WHERE p.id <= 2000
+        UNION ALL SELECT id, k FROM probes WHERE id <= 2) u

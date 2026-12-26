@@ -20,9 +20,12 @@ limitations under the License.
 
 #![expect(clippy::expect_used, reason = "integration-test helpers")]
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use axum::{
@@ -34,7 +37,12 @@ use axum::{
     response::IntoResponse,
     routing::get as route_get,
 };
-use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, http::HttpBuilder, path::Path};
+use object_store::{
+    ClientOptions, ObjectStore, ObjectStoreExt,
+    client::{DnsFuture, DnsResolver},
+    http::HttpBuilder,
+    path::Path,
+};
 use object_store_spawn::{DestinationGuard, SpawnedReqwestConnector};
 use tokio::{net::TcpListener, runtime::Handle};
 
@@ -333,31 +341,55 @@ async fn redirects_only_guard_refuses_another_host_that_resolves_to_a_blocked_ad
     assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
 }
 
-/// The guarded client does not apply proxy options, so it refuses to build rather than ignore
-/// one.
+/// The guarded client refuses to build with an option it does not apply, rather than ignore it.
 #[tokio::test]
 async fn guard_rejects_an_option_it_does_not_apply() {
-    let connector =
-        SpawnedReqwestConnector::new(Handle::current()).with_destination_guard(port_guard(0));
-    let error = HttpBuilder::new()
-        .with_url("http://127.0.0.1:1/")
-        .with_client_options(
-            ClientOptions::new()
-                .with_allow_http(true)
-                .with_proxy_url("http://proxy.example:8080"),
-        )
-        .with_http_connector(connector)
-        .build()
-        .expect_err("the client is not built");
+    #[derive(Debug)]
+    struct Resolver;
 
-    let message = error.to_string();
-    assert!(
-        message.contains(
-            "the guarded HTTP client does not apply `proxy_url`; it only applies `allow_http`, \
-             `timeout`, `connect_timeout`, `http1_only`, `user_agent`, and default headers"
+    impl DnsResolver for Resolver {
+        fn resolve(&self, _host: &str) -> DnsFuture {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let options = || ClientOptions::new().with_allow_http(true);
+    for (name, options) in [
+        (
+            "proxy_url",
+            options().with_proxy_url("http://proxy.example:8080"),
         ),
-        "unexpected error: {message}"
-    );
+        (
+            "disable_system_certificates",
+            options().with_no_system_certificates(true),
+        ),
+        (
+            "read_timeout",
+            options().with_read_timeout(Duration::from_secs(1)),
+        ),
+        (
+            "dns_resolver",
+            options().with_dns_resolver(Arc::new(Resolver)),
+        ),
+    ] {
+        let connector =
+            SpawnedReqwestConnector::new(Handle::current()).with_destination_guard(port_guard(0));
+        let error = HttpBuilder::new()
+            .with_url("http://127.0.0.1:1/")
+            .with_client_options(options)
+            .with_http_connector(connector)
+            .build()
+            .expect_err("the client is not built");
+
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!(
+                "the guarded HTTP client does not apply `{name}`; it only applies `allow_http`, \
+                 `timeout`, `connect_timeout`, `http1_only`, `user_agent`, and default headers"
+            )),
+            "unexpected error for {name}: {message}"
+        );
+    }
 }
 
 /// A target that redirects `/a` to `/b` on its own host and port, serves [`BODY`] at `/b`, and

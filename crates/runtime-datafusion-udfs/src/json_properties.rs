@@ -911,6 +911,10 @@ impl Debug for FlattenJsonPropertiesTableFunc {
 }
 
 impl TableFunctionImpl for FlattenJsonPropertiesTableFunc {
+    fn volatility(&self) -> Volatility {
+        Volatility::Immutable
+    }
+
     /// Flattens the JSON Schema of each row of a `LATERAL` input, as in
     /// `FROM docs d CROSS JOIN LATERAL flatten_json_properties(d.body)`. A NULL document gives
     /// no rows.
@@ -1201,7 +1205,7 @@ impl TableProvider for FlattenJsonPropertiesTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -1213,7 +1217,7 @@ impl TableProvider for FlattenJsonPropertiesTable {
         let src = MemorySourceConfig::try_new(
             &[vec![batch]],
             Arc::clone(&self.schema),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
         )?;
         Ok(Arc::new(DataSourceExec::new(Arc::new(src))))
     }

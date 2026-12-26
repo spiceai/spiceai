@@ -1355,7 +1355,7 @@ mod tests {
     }
 
     fn encode_batch_to_flight_data(schema: &SchemaRef, batch: &RecordBatch) -> Vec<FlightData> {
-        batches_to_flight_data(schema, vec![batch.clone()]).expect("encode flight data")
+        batches_to_flight_data(schema, [batch]).expect("encode flight data")
     }
 
     #[test]

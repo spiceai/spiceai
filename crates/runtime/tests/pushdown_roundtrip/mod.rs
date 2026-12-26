@@ -38,6 +38,8 @@ pub(crate) enum Pushed {
     Yes,
     /// Pushed down or not, the rows must match.
     Either,
+    /// The planner sees that no row can match, so the source is not asked.
+    Nothing,
 }
 
 /// One query, with `{t}` standing for the table.
@@ -63,6 +65,15 @@ impl Case {
         Self {
             sql: sql.into(),
             pushed: Pushed::Either,
+            limit: None,
+        }
+    }
+
+    /// `sql` whose filter the planner sees no row can match.
+    pub(crate) fn nothing(sql: impl Into<String>) -> Self {
+        Self {
+            sql: sql.into(),
+            pushed: Pushed::Nothing,
             limit: None,
         }
     }
@@ -122,6 +133,14 @@ pub(crate) async fn assert_round_trips(
             (Pushed::Yes, Ok(plan)) if !(tables.shows_pushdown)(&plan) => {
                 failures.push(format!(
                     "{federated_sql}\n    expected the filter pushed down, plan:\n{plan}"
+                ));
+            }
+            (Pushed::Nothing, Ok(plan))
+                if !plan.contains("EmptyExec") || (tables.shows_pushdown)(&plan) =>
+            {
+                failures.push(format!(
+                    "{federated_sql}\n    expected an empty plan that asks the source nothing, \
+                     plan:\n{plan}"
                 ));
             }
             (_, Ok(plan)) => {

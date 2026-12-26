@@ -24,9 +24,10 @@ use datafusion::{
     common::TableReference,
     datasource::{TableProvider, TableType},
     error::DataFusionError,
-    logical_expr::{Operator, TableProviderFilterPushDown},
+    logical_expr::{BinaryExpr, Operator, TableProviderFilterPushDown},
     physical_plan::ExecutionPlan,
     prelude::Expr,
+    sql::unparser::Unparser,
 };
 
 use std::sync::Arc;
@@ -229,40 +230,16 @@ impl TableProvider for OracleTableProvider {
         &self,
         filters: &[&Expr],
     ) -> std::result::Result<Vec<TableProviderFilterPushDown>, DataFusionError> {
-        let mut results = Vec::with_capacity(filters.len());
-
-        for filter in filters {
-            match filter {
-                Expr::BinaryExpr(binary_expr) => match binary_expr.op {
-                    Operator::Eq
-                    | Operator::Lt
-                    | Operator::LtEq
-                    | Operator::Gt
-                    | Operator::GtEq => {
-                        // Oracle requires a specific format for datetime literals to correctly cast them to timestamps.
-                        // Currently, the expression unparser cannot handle timestamps, resulting in
-                        // an `ORA-01843: not a valid month` error.
-                        // https://github.com/spiceai/spiceai/issues/6325
-                        if is_datetime_related_expr(&binary_expr.left)
-                            || is_datetime_related_expr(&binary_expr.right)
-                        {
-                            results.push(TableProviderFilterPushDown::Unsupported);
-                        } else {
-                            results.push(TableProviderFilterPushDown::Exact);
-                        }
-                    }
-                    _ => results.push(TableProviderFilterPushDown::Unsupported),
-                },
-                _ => results.push(TableProviderFilterPushDown::Unsupported),
-            }
-        }
-        Ok(results)
+        Ok(filters
+            .iter()
+            .map(|filter| classify_filter(filter))
+            .collect())
     }
 
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -274,6 +251,32 @@ impl TableProvider for OracleTableProvider {
             filters,
             limit,
         )?))
+    }
+}
+
+fn classify_filter(filter: &Expr) -> TableProviderFilterPushDown {
+    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = filter else {
+        return TableProviderFilterPushDown::Unsupported;
+    };
+    let compares = matches!(
+        op,
+        Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+    );
+    // Oracle requires a specific format for datetime literals to correctly cast them to timestamps.
+    // Currently, the expression unparser cannot handle timestamps, resulting in
+    // an `ORA-01843: not a valid month` error.
+    // https://github.com/spiceai/spiceai/issues/6325
+    let has_datetime = is_datetime_related_expr(left) || is_datetime_related_expr(right);
+    // `scan` writes the filter with this dialect.
+    let has_sql = || {
+        Unparser::new(&OracleExecPlan::dialect())
+            .expr_to_sql(filter)
+            .is_ok()
+    };
+    if compares && !has_datetime && has_sql() {
+        TableProviderFilterPushDown::Exact
+    } else {
+        TableProviderFilterPushDown::Unsupported
     }
 }
 
@@ -310,5 +313,30 @@ fn is_datetime_related_expr(expr: &Expr) -> bool {
             )
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Oracle has no `= ANY` over an array, so a filter with one inside is not promised.
+    #[test]
+    fn a_filter_without_oracle_sql_is_not_pushed() {
+        use crate::sql_expr::test_plans;
+        use datafusion::logical_expr::{lit, when};
+
+        assert_eq!(
+            classify_filter(&test_plans::plain()),
+            TableProviderFilterPushDown::Exact
+        );
+        let nested = when(test_plans::eq_any(), lit(1_i64))
+            .otherwise(lit(0_i64))
+            .expect("case")
+            .eq(lit(1_i64));
+        assert_eq!(
+            classify_filter(&nested),
+            TableProviderFilterPushDown::Unsupported
+        );
     }
 }

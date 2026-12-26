@@ -335,6 +335,7 @@ impl ObjectStore for SharepointObjectStore {
         Ok(PutResult {
             e_tag: result.e_tag,
             version: result.version,
+            extensions: object_store::Extensions::default(),
         })
     }
 
@@ -399,6 +400,7 @@ impl ObjectStore for SharepointObjectStore {
                 attributes: Attributes::default(),
                 range,
                 meta: object_meta,
+                extensions: object_store::Extensions::default(),
             });
         }
 
@@ -428,6 +430,7 @@ impl ObjectStore for SharepointObjectStore {
                 e_tag: meta.e_tag.clone(),
                 version: meta.version.clone(),
             },
+            extensions: object_store::Extensions::default(),
         })
     }
 
@@ -536,6 +539,7 @@ impl ObjectStore for SharepointObjectStore {
         Ok(ListResult {
             common_prefixes,
             objects,
+            extensions: object_store::Extensions::default(),
         })
     }
 
@@ -720,6 +724,7 @@ impl MultipartUpload for BufferedMultipart {
         Ok(PutResult {
             e_tag: result.e_tag,
             version: result.version,
+            extensions: object_store::Extensions::default(),
         })
     }
 

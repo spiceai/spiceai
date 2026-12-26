@@ -195,7 +195,7 @@ impl TableProvider for SqlServerTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -212,7 +212,7 @@ impl TableProvider for SqlServerTableProvider {
 
 pub fn project_schema(
     schema: &SchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
 ) -> datafusion::error::Result<SchemaRef> {
     let schema = match projection {
         Some(columns) => {

@@ -1424,7 +1424,7 @@ async fn cancel_after_the_commit_is_accepted(
 async fn ids_served(provider: &CayenneTableProvider) -> std::result::Result<Vec<i64>, String> {
     let ctx = SessionContext::new();
     let plan = provider
-        .scan(&ctx.state(), Some(&vec![0]), &[], None)
+        .scan(&ctx.state(), Some(&[0]), &[], None)
         .await
         .map_err(|error| error.to_string())?;
     let batches = collect(plan, ctx.task_ctx())

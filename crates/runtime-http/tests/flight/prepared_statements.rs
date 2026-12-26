@@ -1316,7 +1316,9 @@ mod flight_prepared_statements {
     /// Each parameter (UTC, `America/Los_Angeles`, `Asia/Kolkata` and naive) is
     /// compared with zoned columns of two units and with a naive column. A zoned
     /// parameter must match the row for its instant, return the same rows as the
-    /// equivalent literal, and keep its zone in `arrow_typeof($1)`. Rows 2 and 3
+    /// equivalent literal, and keep its zone in `arrow_typeof($1)`. The naive column
+    /// is read as UTC, as `PostgreSQL` reads it in a UTC session, and a naive parameter
+    /// in the zone of the column it is compared with. Rows 2 and 3
     /// hold the Los Angeles and Kolkata wall-clock times read as UTC, so a
     /// parameter whose zone is dropped matches the wrong row.
     #[tokio::test]
@@ -1400,7 +1402,13 @@ mod flight_prepared_statements {
 
                     for column in ["ts_utc", "ts_la", "ts_us", "ts_naive"] {
                         let ids_sql = |rhs: &str| {
-                            format!("{table} SELECT id FROM t WHERE {column} = {rhs} ORDER BY id")
+                            // The label keeps one parameter's cached result from
+                            // answering for the next: the results cache key has the
+                            // parameter's value and not its zone.
+                            format!(
+                                "{table} SELECT id, '{label}' AS label FROM t \
+                                 WHERE {column} = {rhs} ORDER BY id"
+                            )
                         };
                         let bound = ids_of(
                             &execute_parameterized_query(&mut client, &ids_sql("$1"), batch()?)
@@ -1412,11 +1420,13 @@ mod flight_prepared_statements {
                         );
                         assert_eq!(bound, lit, "[{label}] {column} = $1 vs literal");
 
-                        let expected_instant = zone.is_some() && column != "ts_naive";
-                        let expected_naive = zone.is_none() && column == "ts_naive";
-                        if expected_instant || expected_naive {
-                            assert_eq!(bound, vec![1], "[{label}] {column} = $1");
-                        }
+                        // 10:00 in the column's own zone, Los Angeles, is 17:00Z: no row.
+                        let expected = if zone.is_none() && column == "ts_la" {
+                            vec![]
+                        } else {
+                            vec![1]
+                        };
+                        assert_eq!(bound, expected, "[{label}] {column} = $1");
                     }
                 }
 

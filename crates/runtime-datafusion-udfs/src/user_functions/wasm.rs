@@ -359,6 +359,7 @@ async fn build_table_func(
 
     Ok(Arc::new(WasmTableFunc {
         name: decl.name.clone(),
+        volatility: map_volatility(decl.volatility),
         arg_schema,
         input_schema,
         output_schema,
@@ -442,6 +443,7 @@ impl ScalarUDFImpl for WasmScalarTableArgUdf {
 
 #[derive(Clone)]
 struct WasmTableFunc {
+    volatility: DfVolatility,
     name: String,
     arg_schema: SchemaRef,
     input_schema: Option<SchemaRef>,
@@ -465,6 +467,10 @@ impl Debug for WasmTableFunc {
 }
 
 impl TableFunctionImpl for WasmTableFunc {
+    fn volatility(&self) -> DfVolatility {
+        self.volatility
+    }
+
     /// Runs the function once for each row of a `LATERAL` input whose arguments read its
     /// columns. A NULL argument is passed as NULL, as in a call with a NULL literal.
     fn bind_with_input(
@@ -568,7 +574,7 @@ impl TableProvider for WasmTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -608,7 +614,7 @@ impl TableProvider for WasmTableProvider {
         let memory_source = MemorySourceConfig::try_new(
             &[batches],
             Arc::clone(&self.output_schema),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
         )?;
         Ok(Arc::new(DataSourceExec::new(Arc::new(memory_source))))
     }

@@ -132,12 +132,12 @@ use datafusion_common::stats::Precision as DFPrecision;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{
     ColumnStatistics, Constraint, Constraints, DFSchema, DataFusionError,
-    Result as DataFusionResult, ScalarValue, Statistics, project_schema,
+    Result as DataFusionResult, ScalarValue, SplitPoint, Statistics, project_schema,
 };
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{
-    FileScanConfig, FileScanConfigBuilder, output_partitioning_from_partition_fields,
+    FileScanConfig, FileScanConfigBuilder, output_range_partitioning_from_split_points,
 };
 use datafusion_datasource::{PartitionedFile, TableSchema, compute_all_files_statistics};
 use datafusion_execution::cache::cache_manager::{
@@ -1840,6 +1840,8 @@ struct SnapshotFilesForScan {
     file_groups: Vec<FileGroup>,
     statistics: Statistics,
     grouped_by_partition: bool,
+    /// Boundaries between file groups, empty unless `grouped_by_partition` is true.
+    partition_split_points: Vec<SplitPoint>,
 }
 
 /// An inline append's stream: still to be compressed, or already the payload
@@ -2537,7 +2539,7 @@ struct ColdManifestForSnapshot {
 /// [`ProtectedSnapshotScan`] groups the protected-snapshot branch's.
 struct ColdTierScan<'a> {
     state: &'a dyn Session,
-    projection: Option<&'a Vec<usize>>,
+    projection: Option<&'a [usize]>,
     filters: &'a [Expr],
     limit: Option<usize>,
     scan_config: &'a SessionConfig,
@@ -30347,7 +30349,7 @@ impl CayenneTableProvider {
     ) -> DataFusionResult<Option<ArrayRef>> {
         let ctx = self.create_session_context();
         let state = ctx.state();
-        let plan = TableProvider::scan(self, &state, Some(&vec![index]), &[], None).await?;
+        let plan = TableProvider::scan(self, &state, Some(&[index]), &[], None).await?;
         Self::sample_plan_column(plan, ctx.task_ctx(), data_type, max_rows).await
     }
 
@@ -36598,7 +36600,8 @@ impl CayenneTableProvider {
                             };
                             tracing::error!(
                                 table = self.table_metadata.table_name.as_str(),
-                                "Background retention scan failed (attempt {attempt}): {e}. Retrying in {}s.",
+                                "Background retention scan failed (attempt {attempt}): {}. Retrying in {}s.",
+                                util::single_line(&e.to_string()),
                                 delay.as_secs()
                             );
                             self.schedule_retention_retry(delay, generation);
@@ -44769,7 +44772,7 @@ impl CayenneTableProvider {
         &self,
         state: &dyn Session,
         snapshot_id: &str,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         files: &CapturedSnapshotFiles,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         self.create_snapshot_scan_plan_with_config(
@@ -45468,7 +45471,7 @@ impl CayenneTableProvider {
         let plan = match <Self as TableProvider>::scan(
             self,
             session_state.as_ref(),
-            Some(&columns.to_vec()),
+            Some(columns.as_ref()),
             &[],
             None,
         )
@@ -58504,7 +58507,7 @@ impl CayenneTableProvider {
     fn build_mem_tier_scan_plan_from_segments(
         &self,
         segments: &[VisibleMemTierSegment],
-        effective_projection: Option<&Vec<usize>>,
+        effective_projection: Option<&[usize]>,
         pruning: Option<(&Arc<dyn PhysicalExpr>, &SchemaRef)>,
         target_partitions: usize,
         read_schema: &SchemaRef,
@@ -58924,7 +58927,7 @@ impl CayenneTableProvider {
     fn finish_mem_tier_scan_plan(
         &self,
         visible_batches: Vec<RecordBatch>,
-        effective_projection: Option<&Vec<usize>>,
+        effective_projection: Option<&[usize]>,
         target_partitions: usize,
         read_schema: &SchemaRef,
         json_keys: &[JsonKeyColumn],
@@ -61989,7 +61992,7 @@ impl CayenneTableProvider {
         &self,
         state: &dyn Session,
         snapshot_id: &str,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
@@ -62180,7 +62183,7 @@ impl CayenneTableProvider {
         &self,
         state: &dyn Session,
         snapshot_id: &str,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
         captured: &CapturedSnapshotFiles,
@@ -62220,7 +62223,7 @@ impl CayenneTableProvider {
         &self,
         state: &dyn Session,
         snapshot_id: &str,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
         scan_config: &SessionConfig,
@@ -62337,6 +62340,7 @@ impl CayenneTableProvider {
             file_groups: mut partitioned_file_lists,
             mut statistics,
             grouped_by_partition,
+            partition_split_points,
         } = self
             .list_files_for_snapshot_scan(&SnapshotScanListingRequest {
                 state,
@@ -62405,11 +62409,7 @@ impl CayenneTableProvider {
             let projected_schema = if json_keys.is_empty() {
                 project_schema(&scan_schema, projection)?
             } else {
-                json_shred::schema_with_json_keys(
-                    &scan_schema,
-                    projection.map(Vec::as_slice),
-                    json_keys,
-                )?
+                json_shred::schema_with_json_keys(&scan_schema, projection, json_keys)?
             };
             return Ok(Arc::new(EmptyExec::new(projected_schema)));
         }
@@ -62434,7 +62434,7 @@ impl CayenneTableProvider {
             order,
             max_partitions,
         } = &sorted_ordering
-            // Regrouping files into runs would break the hash partitioning a
+            // Regrouping files into runs would break the range partitioning a
             // partition-grouped scan declares on its partition columns.
             && !grouped_by_partition
             && let Some(first_output_ordering) = output_ordering.first()
@@ -62645,7 +62645,7 @@ impl CayenneTableProvider {
         };
 
         // Files grouped by partition value are read one group per partition, so the
-        // scan declares hash partitioning on the partition columns and the optimizer
+        // scan declares range partitioning on the partition columns and the optimizer
         // can skip repartitioning for aggregates and joins on them.
         let output_partitioning = if grouped_by_partition {
             let partition_fields: Fields = options
@@ -62654,11 +62654,11 @@ impl CayenneTableProvider {
                 .iter()
                 .map(|(name, data_type)| Field::new(name, data_type.clone(), false))
                 .collect();
-            output_partitioning_from_partition_fields(
+            output_range_partitioning_from_split_points(
                 &scan_schema,
                 &partition_fields,
-                partitioned_file_lists.len(),
-            )
+                partition_split_points,
+            )?
         } else {
             None
         };
@@ -62672,7 +62672,7 @@ impl CayenneTableProvider {
                         &self.json_key_stored_reads,
                     ))),
                 ),
-                None => (file_source, projection.cloned(), None),
+                None => (file_source, projection.map(<[usize]>::to_vec), None),
             };
         let plan = plan_format
             .create_physical_plan(
@@ -62708,7 +62708,7 @@ impl CayenneTableProvider {
     /// values when it has them.
     fn json_key_file_source(
         file_source: &Arc<dyn FileSource>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         json_keys: &[JsonKeyColumn],
         trailing: &[usize],
     ) -> datafusion_common::Result<Option<Arc<dyn FileSource>>> {
@@ -62907,9 +62907,9 @@ impl CayenneTableProvider {
         // it is appended to the projection and lands last in the output.
         let threshold_index = base_schema.fields().len();
         let (scan_projection, max_sequence_column) = match (projection, per_file_thresholds) {
-            (_, false) => (projection.cloned(), None),
+            (_, false) => (projection.map(<[usize]>::to_vec), None),
             (Some(projection), true) => {
-                let mut extended = projection.clone();
+                let mut extended = projection.to_vec();
                 extended.push(threshold_index);
                 // Key columns, when requested, sit between the projection and the
                 // threshold column.
@@ -63327,11 +63327,14 @@ impl CayenneTableProvider {
             .config_options()
             .optimizer
             .preserve_file_partitions;
-        let (file_groups, grouped_by_partition) = if threshold > 0
-            && !request.options.listing.table_partition_cols.is_empty()
-        {
-            let grouped = file_group.group_by_partition_values(request.options.target_partitions);
+        let group_by_partition =
+            threshold > 0 && !request.options.listing.table_partition_cols.is_empty();
+        let mut partition_split_points = vec![];
+        let (file_groups, grouped_by_partition) = if group_by_partition {
+            let (grouped, split_points) = file_group
+                .group_by_partition_values_with_split_points(request.options.target_partitions);
             if grouped.len() >= threshold {
+                partition_split_points = split_points;
                 (grouped, true)
             } else {
                 let all_files = grouped
@@ -63369,6 +63372,7 @@ impl CayenneTableProvider {
             file_groups,
             statistics,
             grouped_by_partition,
+            partition_split_points,
         })
     }
 
@@ -65788,7 +65792,7 @@ impl CayenneTableProvider {
     async fn plan_scan_from_view(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
         scan_view: Arc<ScanView>,
@@ -65865,7 +65869,7 @@ impl CayenneTableProvider {
             if need_pk_deletion {
                 if let Some(proj) = projection {
                     // Check which PK columns are missing from the projection
-                    let mut extended_proj: Vec<usize> = proj.clone();
+                    let mut extended_proj: Vec<usize> = proj.to_vec();
                     let mut pk_indices: Vec<usize> =
                         Vec::with_capacity(self.pk_column_indices.len());
                     let mut added_columns = false;
@@ -65899,7 +65903,7 @@ impl CayenneTableProvider {
                 } else {
                     self.pk_column_indices.clone()
                 };
-                (projection.cloned(), pk_indices, false)
+                (projection.map(<[usize]>::to_vec), pk_indices, false)
             };
 
         // Time-based retention: build a keep filter at scan time.
@@ -66112,7 +66116,7 @@ impl CayenneTableProvider {
             .create_snapshot_scan_plan_with_config(
                 state,
                 &current_snapshot_id,
-                effective_projection.as_ref(),
+                effective_projection.as_deref(),
                 scan_filters,
                 branch_limit,
                 scan_listing_config,
@@ -66145,7 +66149,7 @@ impl CayenneTableProvider {
         let (protected_snapshot_plans, protected_explains) = self
             .scan_protected_snapshots(ProtectedSnapshotScan {
                 state,
-                projection: effective_projection.as_ref(),
+                projection: effective_projection.as_deref(),
                 filters: scan_filters,
                 limit: branch_limit,
                 pk_indices_in_projection: &pk_indices_in_projection,
@@ -66183,7 +66187,7 @@ impl CayenneTableProvider {
             Some(cold_files) => self
                 .build_cold_tier_scan_plan(ColdTierScan {
                     state,
-                    projection: effective_projection.as_ref(),
+                    projection: effective_projection.as_deref(),
                     filters: scan_filters,
                     limit,
                     scan_config: scan_listing_config,
@@ -66336,7 +66340,7 @@ impl CayenneTableProvider {
         let mem_plan: Option<Arc<dyn ExecutionPlan>> = self
             .build_mem_tier_scan_plan_from_segments(
                 indexed_segments.unwrap_or(&visible_segments[..]),
-                effective_projection.as_ref(),
+                effective_projection.as_deref(),
                 mem_tier_pruning_predicate
                     .as_ref()
                     .map(|predicate| (predicate, &file_statistics_schema)),
@@ -66472,7 +66476,7 @@ impl CayenneTableProvider {
     async fn query_scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
         json_keys: &[JsonKeyColumn],
@@ -66551,11 +66555,7 @@ impl CayenneTableProvider {
         }
         // The key columns follow the table columns in the scan's output, as in
         // the planned schema.
-        let planned = json_shred::schema_with_json_keys(
-            &planned_schema,
-            projection.map(Vec::as_slice),
-            json_keys,
-        )?;
+        let planned = json_shred::schema_with_json_keys(&planned_schema, projection, json_keys)?;
         conform_scan_to_planned_schema(plan, &planned, self, &captured_schema)
     }
 }
@@ -66736,7 +66736,7 @@ impl TableProvider for CayenneTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
@@ -76684,7 +76684,7 @@ mod tests {
         // others while keeping the total stable).
         let scan_ctx = SessionContext::new();
         let plan = provider
-            .scan(&scan_ctx.state(), Some(&vec![0]), &[], None)
+            .scan(&scan_ctx.state(), Some(&[0]), &[], None)
             .await
             .expect("scan plan");
         let batches = datafusion::physical_plan::collect(plan, scan_ctx.task_ctx())
@@ -76884,7 +76884,7 @@ mod tests {
 
         let scan_ctx = SessionContext::new();
         let plan = provider
-            .scan(&scan_ctx.state(), Some(&vec![0]), &[], None)
+            .scan(&scan_ctx.state(), Some(&[0]), &[], None)
             .await
             .expect("scan plan");
         let batches = datafusion::physical_plan::collect(plan, scan_ctx.task_ctx())
@@ -77927,7 +77927,7 @@ mod tests {
         use arrow::array::Int64Array;
         let ctx = SessionContext::new();
         let plan = provider
-            .scan(&ctx.state(), Some(&vec![0]), &[], None)
+            .scan(&ctx.state(), Some(&[0]), &[], None)
             .await
             .expect("scan plan");
         let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
@@ -110320,7 +110320,7 @@ mod tests {
             .expect("drain seed maintenance before warming the scan cache");
         for _ in 0..8 {
             let plan = table
-                .scan(&ctx.state(), Some(&vec![0]), &[], None)
+                .scan(&ctx.state(), Some(&[0]), &[], None)
                 .await
                 .expect("warmup scan");
             let _ = collect(plan, ctx.task_ctx()).await.expect("warmup collect");
@@ -110344,7 +110344,7 @@ mod tests {
             let before = catalog.metastore_query_count();
             for _ in 0..32 {
                 let plan = table
-                    .scan(&ctx.state(), Some(&vec![0]), &[], None)
+                    .scan(&ctx.state(), Some(&[0]), &[], None)
                     .await
                     .expect("reuse scan");
                 let rows = collect(plan, ctx.task_ctx()).await.expect("reuse collect");
@@ -113443,7 +113443,7 @@ mod tests {
     ) -> Vec<i64> {
         use arrow::array::Int64Array;
         let plan = provider
-            .scan(&ctx.state(), Some(&vec![0]), filters, None)
+            .scan(&ctx.state(), Some(&[0]), filters, None)
             .await
             .expect("scan plan");
         let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())

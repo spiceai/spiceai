@@ -44,6 +44,8 @@ use tokio::{sync::oneshot, time::Instant};
 pub use tracing_util::{in_tracing_context, in_tracing_context_async, single_line};
 pub mod arrow;
 #[cfg(feature = "datafusion")]
+pub mod execution_plan;
+#[cfg(feature = "datafusion")]
 pub mod expr;
 #[cfg(feature = "datafusion")]
 pub mod session_state;
