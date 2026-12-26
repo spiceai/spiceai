@@ -94,6 +94,7 @@ const FILTERS: &[&str] = &[
     "h <> CAST('NaN' AS REAL)",
     "h IN (arrow_cast(-0.0, 'Float32'), CAST('NaN' AS REAL))",
     "h NOT IN (arrow_cast(0.0, 'Float32'))",
+    "h IN (arrow_cast(-0.0, 'Dictionary(Int32, Float32)'), arrow_cast(1.5, 'Dictionary(Int32, Float32)'))",
     "h IS NOT DISTINCT FROM arrow_cast(0.0, 'Float32')",
     "h IS NOT DISTINCT FROM CAST('NaN' AS REAL)",
     "h IS DISTINCT FROM CAST('NaN' AS REAL)",
@@ -282,6 +283,7 @@ async fn the_differential_filters_reach_the_vortex_scan() -> anyhow::Result<()> 
         "h <> arrow_cast(0.0, 'Float32')",
         "h = CAST('NaN' AS REAL)",
         "h IN (arrow_cast(-0.0, 'Float32'), CAST('NaN' AS REAL))",
+        "h IN (arrow_cast(-0.0, 'Dictionary(Int32, Float32)'), arrow_cast(1.5, 'Dictionary(Int32, Float32)'))",
     ] {
         assert!(
             pushed.contains(&expected),

@@ -1378,8 +1378,8 @@ They are not equal in consequence; this is the order to close them in.
 8. `iceberg-rust` pruning of pages, and of a filter that holds `NOT`, beside `NaN` (fork PR #65), one row
    in part. No Spice scan reaches either: the table provider does not turn page pruning on, and
    `TableScan::with_filter` rewrites `NOT` before the reader sees it. The fork's tests cover both; a guard
-   here needs a scan that uses them. A file whose values in the column are all `NaN` is outside the
-   patch: it is still skipped by `x > 5`, which drops its rows.
+   here needs a scan that uses them. With or without the patch,
+   `x > 5.0` skips a file whose values in the column are all `NaN`, and drops its rows.
 
 **Hangs, crashes and failures.** These take a query or the process down:
 
