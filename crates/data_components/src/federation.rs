@@ -495,7 +495,6 @@ mod tests {
                     Field::new("name", DataType::Utf8, true),
                 ]),
             )
-            .with_projection(None)
             .with_filters(vec![col("left_table.id").eq(lit("a"))])
             .with_fetch(Some(5))
             .build()
@@ -629,8 +628,6 @@ mod tests {
                 "t",
                 table_source(exists_fetch_fields()),
             )
-            .with_projection(None)
-            .with_filters(vec![])
             .with_fetch(fetch)
             .build()
             .expect("scan builds"),
@@ -893,7 +890,6 @@ mod tests {
                 table_source(exists_fetch_fields()),
             )
             .with_projection(Some(vec![0]))
-            .with_filters(vec![])
             .with_fetch(build_fetch)
             .build()
             .expect("scan builds"),
@@ -3129,8 +3125,6 @@ mod tests {
                     "build",
                     table_source(vec![Field::new("c", DataType::Utf8, false)]),
                 )
-                .with_projection(None)
-                .with_filters(Vec::<Expr>::new())
                 .with_fetch(fetch)
                 .build()
                 .expect("scan builds"),
