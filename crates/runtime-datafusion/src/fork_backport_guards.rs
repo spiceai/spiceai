@@ -502,6 +502,19 @@ async fn write_parquet(ctx: &SessionContext, select: &str, path: &Path) {
     .await;
 }
 
+/// Creates an external table over the Parquet file or directory at `path`. `table` is its name,
+/// with any columns and order.
+async fn create_parquet_table(ctx: &SessionContext, table: &str, path: &Path) {
+    run_statements(
+        ctx,
+        &[&format!(
+            "CREATE EXTERNAL TABLE {table} STORED AS PARQUET LOCATION '{}'",
+            path.display()
+        )],
+    )
+    .await;
+}
+
 /// spiceai/datafusion#252. `FilterPushdown` gives a hash join its dynamic filter
 /// after `JoinSelection` has chosen the build side, and `HashJoinExec::swap_inputs`
 /// rejects a join that has one. A plan that is optimized twice (a table provider
@@ -2527,14 +2540,7 @@ async fn a_filter_on_parquet_local_times_read_in_a_time_zone_counts_the_offset()
         &dir.path().join("0.parquet"),
     )
     .await;
-    run_statements(
-        &ctx,
-        &[&format!(
-            "CREATE EXTERNAL TABLE zoned_times(id BIGINT, b TIMESTAMPTZ) STORED AS PARQUET LOCATION '{}/'",
-            dir.path().display()
-        )],
-    )
-    .await;
+    create_parquet_table(&ctx, "zoned_times(id BIGINT, b TIMESTAMPTZ)", dir.path()).await;
     for (filter, expected) in [
         ("> '2025-01-01T11:00:00+02:00'", "2"),
         ("< '2025-01-01T11:00:00+02:00'", "1"),
@@ -2567,14 +2573,7 @@ async fn max_reads_a_parquet_file_that_stores_the_column_as_another_type() {
         )
         .await;
     }
-    run_statements(
-        &ctx,
-        &[&format!(
-            "CREATE EXTERNAL TABLE mixed_types(b BIGINT) STORED AS PARQUET LOCATION '{}/'",
-            dir.path().display()
-        )],
-    )
-    .await;
+    create_parquet_table(&ctx, "mixed_types(b BIGINT)", dir.path()).await;
     assert_eq!(
         answer(&ctx, "SELECT max(b) FROM mixed_types").await,
         Ok(owned(&["200"]))
@@ -2941,13 +2940,10 @@ async fn nested_parquet_bytes_read_as_text_are_checked() {
             &file,
         )
         .await;
-        run_statements(
+        create_parquet_table(
             &ctx,
-            &[&format!(
-                "CREATE EXTERNAL TABLE {table}_text(l VARCHAR[], s STRUCT<value VARCHAR>) \
-                 STORED AS PARQUET LOCATION '{}'",
-                file.display()
-            )],
+            &format!("{table}_text(l VARCHAR[], s STRUCT<value VARCHAR>)"),
+            &file,
         )
         .await;
     }
@@ -3034,14 +3030,7 @@ async fn a_parquet_file_with_unordered_row_groups_is_sorted() {
             writer.flush().expect("end the row group");
         }
         writer.close().expect("close the file");
-        run_statements(
-            &ctx,
-            &[&format!(
-                "CREATE EXTERNAL TABLE {table} STORED AS PARQUET LOCATION '{}'",
-                path.display()
-            )],
-        )
-        .await;
+        create_parquet_table(&ctx, table, &path).await;
         assert_eq!(
             answer(&ctx, &format!("SELECT a FROM {table} ORDER BY a")).await,
             Ok(owned(expected)),
@@ -3065,16 +3054,13 @@ async fn a_limit_in_a_subquery_picks_its_rows_before_an_outer_sort_or_filter() {
                  TO '{}' STORED AS PARQUET OPTIONS ('format.max_row_group_size' '3')",
                 sorted_file.display()
             ),
-            &format!(
-                "CREATE EXTERNAL TABLE sorted_file STORED AS PARQUET LOCATION '{}'",
-                sorted_file.display()
-            ),
             "CREATE TABLE outside_the_limit(k BIGINT) AS VALUES (7), (8)",
             // Keeps the limited scan on the probe side, which gets the join's filter.
             "SET datafusion.optimizer.join_reordering = false",
         ],
     )
     .await;
+    create_parquet_table(&ctx, "sorted_file", &sorted_file).await;
     for (sql, expected) in [
         (
             "SELECT s FROM (SELECT * FROM sorted_file ORDER BY s LIMIT 3) ORDER BY s DESC",
@@ -3294,14 +3280,7 @@ async fn a_window_sent_to_another_process_returns_the_same_values() {
         &file,
     )
     .await;
-    run_statements(
-        &ctx,
-        &[&format!(
-            "CREATE EXTERNAL TABLE sent_window STORED AS PARQUET LOCATION '{}'",
-            file.display()
-        )],
-    )
-    .await;
+    create_parquet_table(&ctx, "sent_window", &file).await;
     for (sql, expected) in [
         (
             "SELECT id, count(v) FILTER (WHERE id > 2) OVER (ORDER BY id), \
@@ -3410,13 +3389,10 @@ async fn sorted_parquet_files_that_store_another_type_are_read_in_order() {
         )
         .await;
     }
-    run_statements(
+    create_parquet_table(
         &ctx,
-        &[&format!(
-            "CREATE EXTERNAL TABLE sorted_files(b BIGINT) STORED AS PARQUET WITH ORDER (b ASC) \
-             LOCATION '{}/'",
-            dir.path().display()
-        )],
+        "sorted_files(b BIGINT) WITH ORDER (b ASC)",
+        dir.path(),
     )
     .await;
     assert_eq!(
@@ -3507,14 +3483,7 @@ async fn a_parquet_file_without_null_counts_keeps_its_nulls() {
         .expect("write the footer");
     std::fs::write(&path, &file).expect("write the file");
     let ctx = spice_session(|_| {});
-    run_statements(
-        &ctx,
-        &[&format!(
-            "CREATE EXTERNAL TABLE no_counts STORED AS PARQUET LOCATION '{}'",
-            path.display()
-        )],
-    )
-    .await;
+    create_parquet_table(&ctx, "no_counts", &path).await;
     for (sql, expected) in [
         ("SELECT v FROM no_counts WHERE v IS NULL", "NULL"),
         ("SELECT count(v) FROM no_counts", "5"),
@@ -3634,14 +3603,7 @@ async fn a_struct_field_of_a_parquet_struct_reads_only_its_leaves() {
         &file,
     )
     .await;
-    run_statements(
-        &ctx,
-        &[&format!(
-            "CREATE EXTERNAL TABLE nested STORED AS PARQUET LOCATION '{}'",
-            file.display()
-        )],
-    )
-    .await;
+    create_parquet_table(&ctx, "nested", &file).await;
     assert_eq!(
         sorted_answer(&ctx, "SELECT s['inner'] FROM nested").await,
         Ok(owned(&["{a: 1, b: b1}", "{a: 2, b: b2}", "{a: 3, b: b3}"]))
