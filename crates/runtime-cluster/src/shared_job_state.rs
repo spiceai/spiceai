@@ -1653,23 +1653,26 @@ mod tests {
             let scan = |partitions| -> Arc<dyn ExecutionPlan> {
                 Arc::new(EmptyExec::new(Arc::clone(&schema)).with_partitions(partitions))
             };
-            let inline = |branch: Arc<dyn ExecutionPlan>| {
+            // The joins in the union's stage, and those in other stages.
+            let joins = |branch: Arc<dyn ExecutionPlan>| {
                 let union = UnionExec::try_new(vec![Arc::clone(&branch), branch]).expect("union");
                 let stages = DefaultDistributedPlanner::new()
                     .plan_query_stages(&"job".into(), union, SessionConfig::new().options())
                     .expect("the plan splits into stages");
-                let mut stages = stages
+                let (with_union, others): (Vec<_>, Vec<_>) = stages
                     .iter()
-                    .map(|stage| displayable(stage.as_ref()).indent(false).to_string());
-                let union = stages.find(|stage| stage.contains("UnionExec"));
-                union.expect("a stage has the union").contains("JoinExec")
+                    .map(|stage| displayable(stage.as_ref()).indent(false).to_string())
+                    .partition(|stage| stage.contains("UnionExec"));
+                [with_union, others].map(|stages| stages.concat().matches("JoinExec").count())
             };
-            // The sides are swapped only when the right one has a single partition, and
-            // that matters only when every task needs the whole left one.
+            // The sides are swapped only when the right one has a single partition. After
+            // that, a task can skip the branch only when it can skip the left side.
             let whole: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(scan(2)));
-            for (left, right_partitions, expected) in
-                [(&whole, 1, false), (&whole, 2, true), (&scan(1), 1, true)]
-            {
+            for (left, right_partitions, expected) in [
+                (&whole, 1, [0, 2]),
+                (&whole, 2, [2, 0]),
+                (&scan(1), 1, [2, 0]),
+            ] {
                 let right = scan(right_partitions);
                 let nested_loop = NestedLoopJoinExec::try_new(
                     Arc::clone(left),
@@ -1679,9 +1682,9 @@ mod tests {
                     None,
                 );
                 let cross = Arc::new(CrossJoinExec::new(Arc::clone(left), right));
-                assert_eq!(inline(Arc::new(nested_loop.expect("join"))), expected);
-                assert_eq!(inline(Arc::clone(&cross) as _), expected);
-                assert_eq!(inline(Arc::new(CooperativeExec::new(cross))), expected);
+                assert_eq!(joins(Arc::new(nested_loop.expect("join"))), expected);
+                assert_eq!(joins(Arc::clone(&cross) as _), expected);
+                assert_eq!(joins(Arc::new(CooperativeExec::new(cross))), expected);
             }
         }
 
@@ -1769,13 +1772,12 @@ mod tests {
                 scheduling_policy: ballista_core::config::TaskSchedulingPolicy::PullStaged,
                 ..Default::default()
             };
+            let cluster = BallistaCluster::new_from_config(&config)
+                .await
+                .expect("cluster");
             let mut scheduler = SchedulerServer::<LogicalPlanNode, PhysicalPlanNode>::new(
                 "localhost:50050".to_string(),
-                BallistaCluster::new_memory(
-                    "localhost:50050",
-                    Arc::new(|_| Ok(SessionContext::new().state())),
-                    Arc::new(SessionConfig::new_with_ballista),
-                ),
+                cluster,
                 BallistaCodec::default(),
                 Arc::new(config),
                 Arc::new(NoopMetricsCollector::default()),
