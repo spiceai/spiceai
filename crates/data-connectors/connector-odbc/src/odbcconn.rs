@@ -16,6 +16,8 @@ limitations under the License.
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::mem::ManuallyDrop;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
@@ -96,8 +98,37 @@ pub enum Error {
 /// A check of SQL text that a connection runs before it sends the text.
 pub type SqlCheck = fn(&str) -> datafusion::common::Result<()>;
 
-pub struct ODBCConnection<'a> {
-    pub conn: Arc<Mutex<Connection<'a>>>,
+/// A connection that disconnects on a blocking thread, because `SQLDisconnect`
+/// waits for the database.
+pub struct BlockingDisconnect<'a: 'static>(ManuallyDrop<Connection<'a>>);
+
+impl<'a> BlockingDisconnect<'a> {
+    #[must_use]
+    pub fn new(connection: Connection<'a>) -> Self {
+        Self(ManuallyDrop::new(connection))
+    }
+}
+
+impl<'a> Deref for BlockingDisconnect<'a> {
+    type Target = Connection<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for BlockingDisconnect<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the value is taken only here, and never used again.
+        let connection = unsafe { ManuallyDrop::take(&mut self.0) };
+        if let Ok(runtime) = Handle::try_current() {
+            drop(runtime.spawn_blocking(move || drop(connection)));
+        }
+    }
+}
+
+pub struct ODBCConnection<'a: 'static> {
+    pub conn: Arc<Mutex<BlockingDisconnect<'a>>>,
     pub params: Arc<HashMap<String, SecretString>>,
     pub sql_check: Option<SqlCheck>,
 }
@@ -174,17 +205,16 @@ where
             .map_err(|e| dbconnection::Error::UnableToGetSchema {
                 source: Box::new(e),
             })?;
-        let cxn = self.conn.lock().await;
-
-        let mut prepared = cxn
-            .prepare(&sql)
-            .boxed()
-            .map_err(|e| dbconnection::Error::UnableToGetSchema { source: e })?;
-
-        let schema = is_sqlite(&cxn)
-            .boxed()
-            .and_then(|sqlite| result_set_schema(&mut prepared, sqlite))
-            .map_err(|e| dbconnection::Error::UnableToGetSchema { source: e })?;
+        let conn = Arc::clone(&self.conn);
+        let schema = tokio::task::spawn_blocking(move || {
+            let cxn = Handle::current().block_on(conn.lock());
+            let mut prepared = cxn.prepare(&sql)?;
+            result_set_schema(&mut prepared, is_sqlite(&cxn)?)
+        })
+        .await
+        .boxed()
+        .flatten()
+        .map_err(|e| dbconnection::Error::UnableToGetSchema { source: e })?;
 
         Ok(Arc::new(schema))
     }
