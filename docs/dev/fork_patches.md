@@ -1356,8 +1356,9 @@ They are not equal in consequence; this is the order to close them in.
    hook: a guard belongs with the change that does.
 7. `datafusion-table-providers` time zones on PostgreSQL (table-providers PRs #139, #145, #147, #148
    and #151), two rows, one of them in part. A cast to a named zone and text with an offset are guarded in the
-   filters of a scan; sessions in UTC, `AT TIME ZONE`, `UPDATE` and `DELETE`, and ADBC need a PostgreSQL source
-   in a time zone other than UTC.
+   filters of a scan. The SQL of `AT TIME ZONE` can be checked on a session with no server; sessions in UTC,
+   `UPDATE` and `DELETE`, and ADBC need a PostgreSQL source in a time zone other than UTC, as a new case in
+   `crates/runtime/tests/postgres/dml_differential.rs`.
 8. `iceberg-rust` pruning of pages, and of a filter that holds `NOT`, beside `NaN` (fork PR #65), one row
    in part. No Spice scan reaches either: the table provider does not turn page pruning on, and
    `TableScan::with_filter` rewrites `NOT` before the reader sees it. The fork's tests cover both; a guard

@@ -350,9 +350,11 @@ mod tests {
             .to_string()
             .lines()
             .filter(|line| line.contains("SqlExec") || line.contains("VirtualExecutionPlan"))
-            .filter_map(|line| {
-                line.split_once("sql=")
-                    .map(|(_, sql)| sql.trim().to_string())
+            .map(|line| {
+                line.split_once("sql=").map_or_else(
+                    || format!("no SQL: {line}"),
+                    |(_, sql)| sql.trim().to_string(),
+                )
             })
             .collect()
     }
@@ -6183,6 +6185,21 @@ mod tests {
             );
         }
 
+        /// Whether a rendered plan has the first of `nodes` and, below each, the next.
+        fn nested(rendered: &str, nodes: &[&str]) -> bool {
+            let indent = |line: &str| line.len() - line.trim_start().len();
+            let mut lines = rendered.lines();
+            let mut above = None;
+            nodes.iter().all(|node| {
+                above = lines
+                    .by_ref()
+                    .take_while(|line| above.is_none_or(|above| indent(line) > above))
+                    .find(|line| line.contains(node))
+                    .map(indent);
+                above.is_some()
+            })
+        }
+
         /// What the source refuses runs locally over federated scans, and what the
         /// source or the unparser would get wrong is not sent: a correlated reference
         /// to a table outside the statement, an `ASOF JOIN`, a `MATERIALIZED` CTE and a
@@ -6197,8 +6214,8 @@ mod tests {
                 .await
                 .expect("a dialect with MATERIALIZED");
             let mut mismatches = vec![];
-            // (statement, SQL the source receives, what the local plan runs)
-            for (sql, mut expected_remote, runs) in [
+            // (statement, SQL the source receives, what the local plan runs, each below the last)
+            for (sql, expected_remote, runs) in [
                 (
                     "SELECT t.id FROM t JOIN u ON t.id = u.id WHERE json_get_str(t.val) = 'x' \
                   AND t.id + u.id = (SELECT min(v.id) FROM u v WHERE v.val = t.val)",
@@ -6207,7 +6224,7 @@ mod tests {
                         "SELECT u.id FROM u",
                         "SELECT v.id, v.val FROM u AS v",
                     ],
-                    "HashJoinExec",
+                    &["HashJoinExec"][..],
                 ),
                 (
                     "SELECT t.id FROM t JOIN u ON t.id = u.id WHERE json_get_str(t.val) = 'x' \
@@ -6217,7 +6234,7 @@ mod tests {
                         "SELECT v.val FROM u AS v",
                         "SELECT u.id FROM u",
                     ],
-                    "HashJoinExec",
+                    &["HashJoinExec"],
                 ),
                 (
                     "SELECT id FROM t WHERE json_get_str(val) = 'x' AND EXISTS (SELECT 1 FROM u v \
@@ -6227,22 +6244,22 @@ mod tests {
                         "SELECT t.id, t.val FROM t",
                         "SELECT 1 FROM u AS v WHERE v.id IN (SELECT w.id FROM u AS w WHERE EXISTS (SELECT 1 FROM u AS x WHERE ((x.id = w.id) AND (x.val = v.val))))",
                     ],
-                    "FilterExec",
+                    &["FilterExec"],
                 ),
                 (
                     "SELECT a.id, b.id FROM r a ASOF JOIN r b MATCH_CONDITION (a.id > b.id)",
                     vec!["SELECT a.id FROM r AS a", "SELECT b.id FROM r AS b"],
-                    "AsOfJoinExec",
+                    &["AsOfJoinExec"],
                 ),
                 (
                     "WITH c AS MATERIALIZED (SELECT id FROM r) SELECT x.id FROM c x JOIN c y ON x.id = y.id",
                     vec!["SELECT c.id FROM (SELECT c.id FROM r AS c) AS c"],
-                    "MaterializedCteExec",
+                    &["MaterializedCteExec"],
                 ),
                 (
                     "SELECT DISTINCT ON (val) json_get_str(val) AS j, id FROM t ORDER BY val, id DESC",
                     vec!["SELECT t.id, t.val FROM t"],
-                    "first_value(j) ORDER BY [t.val ASC NULLS LAST, t.id DESC NULLS FIRST]",
+                    &["first_value(j) ORDER BY [t.val ASC NULLS LAST, t.id DESC NULLS FIRST]"],
                 ),
                 (
                     "SELECT t.id, u.id FROM t ASOF JOIN u MATCH_CONDITION (t.id > u.id)",
@@ -6250,7 +6267,7 @@ mod tests {
                         "SELECT t.id FROM t ORDER BY t.id ASC NULLS FIRST",
                         "SELECT u.id FROM u ORDER BY u.id ASC NULLS FIRST",
                     ],
-                    "AsOfJoinExec",
+                    &["AsOfJoinExec"],
                 ),
                 (
                     "SELECT t.id FROM t ASOF JOIN u MATCH_CONDITION (t.id > u.id) \
@@ -6260,7 +6277,7 @@ mod tests {
                         "SELECT u.id FROM u ORDER BY u.id ASC NULLS FIRST",
                         "SELECT c.id, c.val FROM t AS c",
                     ],
-                    "AsOfJoinExec",
+                    &["join_type=LeftSemi", "AsOfJoinExec"],
                 ),
                 (
                     "WITH c AS MATERIALIZED (SELECT id FROM t WHERE id > CAST(1 AS INT)) \
@@ -6268,7 +6285,7 @@ mod tests {
                     vec![
                         "SELECT c.id FROM (SELECT c.id FROM t AS c WHERE (c.id > CAST(1 AS INTEGER))) AS c",
                     ],
-                    "MaterializedCteExec",
+                    &["MaterializedCteExec"],
                 ),
                 (
                     "SELECT id, (WITH c AS MATERIALIZED (SELECT id FROM u) \
@@ -6277,12 +6294,12 @@ mod tests {
                         "SELECT t.id FROM t",
                         "SELECT c.id FROM (SELECT c.id FROM u AS c) AS c",
                     ],
-                    "MaterializedCteExec",
+                    &["MaterializedCteExec"],
                 ),
                 (
                     "SELECT t.id, g.value FROM t CROSS JOIN LATERAL generate_series(3, CAST(t.id AS BIGINT)) AS g",
                     vec!["SELECT t.id, t.val FROM t"],
-                    "TableFunctionExec",
+                    &["TableFunctionExec"],
                 ),
             ] {
                 let plan = ctx.sql(sql).await.expect(sql).create_physical_plan().await;
@@ -6294,21 +6311,21 @@ mod tests {
                     }
                 };
                 let rendered = rendered(&plan);
-                let mut remote = all_pushed_sql(&plan);
-                remote.sort();
-                expected_remote.sort_unstable();
-                if remote != expected_remote || !rendered.contains(runs) {
+                // In plan order, which tells the left input of an ASOF JOIN from the right.
+                let remote = all_pushed_sql(&plan);
+                if remote != expected_remote || !nested(&rendered, runs) {
                     mismatches.push(format!("{sql}\n  remote SQL: {remote:?}\n{rendered}"));
                 }
             }
             assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
         }
 
-        /// The unparser writes a relation of no rows as a `SELECT` without a `FROM`,
-        /// which returns one, so a plan that holds such a relation is not sent.
+        /// The unparser writes a relation of no rows as a `SELECT` without a `FROM`, which
+        /// returns a row or does not parse, so a plan that holds such a relation is not sent.
         #[tokio::test]
         async fn a_relation_of_no_rows_is_not_sent() {
             use datafusion::logical_expr::EmptyRelation;
+            use datafusion::optimizer::AnalyzerRule;
 
             let ctx = context();
             register_silent(&ctx);
@@ -6322,6 +6339,12 @@ mod tests {
                 .expect("a union")
                 .build()
                 .expect("a plan");
+            // No rule removes the relation before federation decides what to send.
+            let federated = federation_analyzer_rule()
+                .analyze(plan.clone(), ctx.state().config_options())
+                .expect("federate the plan")
+                .to_string();
+            assert!(federated.contains("EmptyRelation: rows=0"), "{federated}");
             let plan = ctx.execute_logical_plan(plan).await.expect("a dataframe");
             let plan = plan.create_physical_plan().await.expect("a physical plan");
             assert_eq!(
@@ -6588,7 +6611,10 @@ mod tests {
                 .map_err(refused)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(refused)?;
-            rows.sort();
+            // Only a statement that keeps the first rows of a sort says how its rows are ordered.
+            if !sql.contains(" LIMIT ") {
+                rows.sort();
+            }
             Ok((names, rows))
         }
 
@@ -7007,13 +7033,16 @@ mod tests {
                 .expect("pushdown verdict");
             let sent = table
                 .scan_to_sql(None, std::slice::from_ref(filter), None)
-                .ok();
-            let expected =
-                expected.map_or((TableProviderFilterPushDown::Unsupported, None), |sql| {
-                    let sql = format!(r#"SELECT "ts", "nts" FROM "t" WHERE ({sql})"#);
-                    (TableProviderFilterPushDown::Exact, Some(sql))
-                });
-            if (&verdict[0], &sent) != (&expected.0, &expected.1) {
+                .map_err(|error| error.to_string());
+            let as_expected = if let Some(sql) = expected {
+                let sql = format!(r#"SELECT "ts", "nts" FROM "t" WHERE ({sql})"#);
+                verdict == [TableProviderFilterPushDown::Exact] && sent == Ok(sql)
+            } else {
+                let refusal = format!("The source cannot evaluate the filter {filter}");
+                verdict == [TableProviderFilterPushDown::Unsupported]
+                    && sent.as_ref().is_err_and(|error| error.contains(&refusal))
+            };
+            if !as_expected {
                 mismatches.push(format!("{engine}: {filter}: {verdict:?}, sent {sent:?}"));
             }
         }
@@ -7828,7 +7857,14 @@ mod tests {
                     assert!(refused, "{query}: {error}");
                     assert!(error.to_string().contains("lose a DISTINCT ON"), "{error}");
                 }
-                Ok(sent) => assert!(!refused, "{query}\n{sent}"),
+                Ok(sent) => {
+                    assert!(!refused, "{query}\n{sent}");
+                    assert_eq!(
+                        sent.to_string(),
+                        "SELECT DISTINCT t.id FROM t WHERE t.x = ANY(t.a) \
+                         AND EXISTS (SELECT 1 FROM t AS u WHERE (t.id IS NOT DISTINCT FROM u.id))"
+                    );
+                }
             }
         }
     }
