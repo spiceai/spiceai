@@ -18,5 +18,10 @@ limitations under the License.
 #![allow(clippy::missing_panics_doc)]
 #![allow(clippy::doc_markdown)]
 
+pub mod embedding;
+mod metrics;
+mod route;
 pub mod router;
+pub use embedding::EmbeddingRouter;
+pub use route::{FAILURES_BEFORE_PASSED_OVER, LATENCY_PROBE_EVERY, PASSED_OVER_FOR};
 pub use router::RouterModel;

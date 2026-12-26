@@ -899,6 +899,19 @@ impl DataWriteGate {
     pub fn is_suspended(&self) -> bool {
         self.state.phase.load(std::sync::atomic::Ordering::Acquire) == GATE_SUSPENDED
     }
+
+    /// Whether this instance became the writer again after this table's gate
+    /// was bound: the table refuses every write until it is opened again.
+    #[must_use]
+    pub fn opened_before_takeover(&self) -> bool {
+        self.bound.is_some_and(|bound| {
+            bound
+                != self
+                    .state
+                    .generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
 }
 
 /// The durable effects of one mem-tier seal or checkpoint, or of one inline
@@ -3268,6 +3281,25 @@ mod gate_tests {
         if let Some(hook) = READ_HOOK.with(|hook| hook.borrow_mut().take()) {
             hook();
         }
+    }
+
+    /// Only a takeover after the table opened outdates it: a renewal that lands
+    /// after a suspension lets it write on, and a handover alone leaves it the
+    /// view it serves as a replica.
+    #[test]
+    fn only_a_takeover_outdates_a_table_opened_before_it() {
+        let gate = DataWriteGate::open();
+        let table = gate.for_table();
+        assert!(gate.suspend(), "an open gate is suspended");
+        gate.publish_suspension();
+        gate.set(true);
+        assert!(!table.opened_before_takeover(), "a late renewal");
+        gate.set(false);
+        assert!(!table.opened_before_takeover(), "a handover");
+        gate.set(true);
+        assert!(table.opened_before_takeover(), "a takeover");
+        assert!(!table.allows(), "it refuses every write");
+        assert!(!gate.for_table().opened_before_takeover(), "a new table");
     }
 
     /// A gate that resumed and is suspended again while a reader reads it

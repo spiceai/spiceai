@@ -639,11 +639,21 @@ async fn a_refused_close_does_not_fail_the_drain_of_a_table_that_refuses_work() 
     }
 }
 
+/// What a table's writer lease went through after the table opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaseSinceOpen {
+    Confirmed,
+    /// A late renewal suspended the table's writes, and has resumed them.
+    RenewedLate,
+    /// This instance lost the lease and took it again.
+    TakenAgain,
+}
+
 /// Drains, as [`drain_a_table_whose_close_is_refused`] does, a Cayenne table
 /// whose catalog and data are in an object-native location, at shutdown when
 /// `shutdown` is set.
 async fn drain_an_object_native_cayenne_table_whose_close_is_refused(
-    suspended: bool,
+    lease: LeaseSinceOpen,
     shared: bool,
     shutdown: bool,
 ) -> (datafusion::error::Result<()>, usize) {
@@ -712,15 +722,19 @@ async fn drain_an_object_native_cayenne_table_whose_close_is_refused(
             !cayenne.refuses_work_until_reload(),
             "premise: the table serves, so the drain is not forgiven for refusing work"
         );
-        if suspended {
-            // A late lease renewal suspended the table's writes, and a renewal
-            // has since resumed them: the close failed while this instance
-            // could not confirm its lease.
-            assert!(
-                cayenne.write_gate().suspend(),
-                "the table's writes are suspended"
-            );
-            cayenne.write_gate().set(true);
+        match lease {
+            LeaseSinceOpen::Confirmed => {}
+            LeaseSinceOpen::RenewedLate => {
+                assert!(
+                    cayenne.write_gate().suspend(),
+                    "the table's writes are suspended"
+                );
+                cayenne.write_gate().set(true);
+            }
+            LeaseSinceOpen::TakenAgain => {
+                cayenne.write_gate().set(false);
+                cayenne.write_gate().set(true);
+            }
         }
         let status = runtime_status::RuntimeStatus::new();
         if shutdown {
@@ -771,11 +785,38 @@ async fn drain_an_object_native_cayenne_table_whose_close_is_refused(
 #[tokio::test]
 async fn a_refused_close_after_a_suspension_does_not_fail_the_drain_of_an_object_native_table() {
     for shared in [true, false] {
-        let (result, rows) =
-            drain_an_object_native_cayenne_table_whose_close_is_refused(true, shared, false).await;
+        let (result, rows) = drain_an_object_native_cayenne_table_whose_close_is_refused(
+            LeaseSinceOpen::RenewedLate,
+            shared,
+            false,
+        )
+        .await;
         assert!(
             result.is_ok(),
             "the close of an object-native table settles and does not fail the drain (shared: {shared}): {result:?}"
+        );
+        assert_eq!(
+            rows, 25,
+            "the replacing table holds every committed row (shared: {shared})"
+        );
+    }
+}
+
+/// Nor does the refused close of a table that opened before this instance took
+/// its dataset over again: the table's writes ended with the earlier lease, and
+/// the table that replaces it reads what committed.
+#[tokio::test]
+async fn a_refused_close_after_a_takeover_does_not_fail_the_drain_of_an_object_native_table() {
+    for shared in [true, false] {
+        let (result, rows) = drain_an_object_native_cayenne_table_whose_close_is_refused(
+            LeaseSinceOpen::TakenAgain,
+            shared,
+            false,
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "the close of an outdated table settles and does not fail the drain (shared: {shared}): {result:?}"
         );
         assert_eq!(
             rows, 25,
@@ -791,8 +832,12 @@ async fn a_refused_close_after_a_suspension_does_not_fail_the_drain_of_an_object
 #[tokio::test]
 async fn a_refused_close_without_a_suspension_fails_the_drain_of_an_object_native_table() {
     for shared in [true, false] {
-        let (result, rows) =
-            drain_an_object_native_cayenne_table_whose_close_is_refused(false, shared, false).await;
+        let (result, rows) = drain_an_object_native_cayenne_table_whose_close_is_refused(
+            LeaseSinceOpen::Confirmed,
+            shared,
+            false,
+        )
+        .await;
         let error = result.expect_err("the refused close fails the drain");
         assert!(
             error.to_string().contains(REFUSED_CLOSE),
@@ -812,8 +857,12 @@ async fn a_refused_close_without_a_suspension_fails_the_drain_of_an_object_nativ
 #[tokio::test]
 async fn a_refused_close_after_a_suspension_fails_the_drain_at_shutdown() {
     for shared in [true, false] {
-        let (result, rows) =
-            drain_an_object_native_cayenne_table_whose_close_is_refused(true, shared, true).await;
+        let (result, rows) = drain_an_object_native_cayenne_table_whose_close_is_refused(
+            LeaseSinceOpen::RenewedLate,
+            shared,
+            true,
+        )
+        .await;
         let error = result.expect_err("the refused close fails the drain at shutdown");
         assert!(
             error.to_string().contains(REFUSED_CLOSE),
