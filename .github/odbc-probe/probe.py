@@ -10,6 +10,7 @@ def my(sql): return sh(["mariadb", "-N", "-B", "--default-character-set=utf8mb4"
 def lite(sql): return sh(["sqlite3", W + "/p.db"], sql)
 
 sh(["su", "postgres", "-c", "psql -qc \"create role u login password 'p'\" -c 'create database probe owner u'"])
+open("/etc/odbc.ini", "w").write("[probe]\nDriver=PostgreSQL Unicode\nServername=127.0.0.1\nPort=5432\nDatabase=probe\n")
 sh(["mariadb", "-e", "create database probe character set utf8mb4; create user u@'127.0.0.1' identified by 'p'; grant all on *.* to u@'127.0.0.1'; create user u@localhost identified by 'p'; grant all on *.* to u@localhost; flush privileges"])
 PG = "Driver={PostgreSQL Unicode};Server=127.0.0.1;Port=5432;Database=probe;Uid=u;Pwd=p"
 MY = "Driver={MariaDB Unicode};Server=127.0.0.1;Port=3306;Database=probe;Uid=u;Pwd=p"
@@ -90,6 +91,10 @@ add("p_small_batch", "big", PG, {"odbc_max_num_rows_per_batch": 100})
 add("w_numeric_varchar", "t_numeric_digits", PG + ";NumericAs=12"); add("w_bytea_long", "t_bytea", PG + ";ByteaAsLongVarBinary=1"); add("w_bytea_size", "t_bytea", PG, {"odbc_max_binary_size": 1000000})
 add("w_longtext", "t_longtext_100k", MY, {"odbc_max_text_size": 1000000}); add("w_longblob", "t_longblob", MY, {"odbc_max_binary_size": 1000000}); add("w_json", "t_json", MY, {"odbc_max_text_size": 1000000})
 my("create view v_bit as select id, cast(v as unsigned) v from t_bit_1"); add("w_bit", "v_bit", MY)
+pg("create view v_double as select id, v::numeric(30,10) v from t_double where v < 1e18 or v is null; grant select on v_double to u"); add("w_double", "v_double", PG)
+my("create view v_bigint_u as select id, cast(v as decimal(20,0)) v from t_bigint_u; create view v_time as select id, cast(v as char) v from t_time_over24"); add("w_bigint_u", "v_bigint_u", MY); add("w_time", "v_time", MY)
+lite("create view v_blob as select id, hex(v) v from t_blob; create view v_blob_300 as select id, hex(v) v from t_blob_300"); add("w_blob", "v_blob", LI); add("w_blob_300", "v_blob_300", LI)
+add("w_utc", "t_timestamptz", PG + ";ConnSettings=SET timezone TO 'UTC'"); add("f_dsn_dialect", "a", "DSN=probe;Uid=u;Pwd=p", {"sql_dialect": "postgresql"})
 add("w_tz", "t_timestamptz", PG + ";ConnSettings=SET timezone TO 'America/New_York'")
 DS.append(DS[[i for i, d in enumerate(DS) if "name: m_int_u\n" in d][0]].replace("name: m_int_u", "name: acc_int_u") + "\n    acceleration:\n      enabled: true")
 add("f_missing_table", "nope", PG); add("f_bad_password", "a", PG.replace("Pwd=p", "Pwd=hunter2secret")); add("f_refused", "a", PG.replace("5432", "5999"))
@@ -136,13 +141,14 @@ for s in ("select * from p_int_u", "select id from m_int_u where v > 5", "select
           "select octet_length(v) n from p_cap where id=1", "select octet_length(v) n from p_cap_ok where id=1", "select octet_length(v) n from p_drvmax where id=1", "select c0, c1599 from p_wide", "select c999 from m_wide"): print(s, "->", short(q(s)))
 for s in ("select id from m_int_u where v = 4294967295", "select id from m_int_u where v+0 = 4294967295", "select max(v) m, sum(v) s from m_int_u", "select id from m_bigint_u where v = 18446744073709551615", "select max(v) m from m_bigint_u", "select cast(v as varchar) c from m_bigint_u order by id",
           "select id from p_double where v = 123456789.123", "select sum(v) s from p_double where id < 3", "select cast(v as varchar) c from p_numeric_digits order by id", "select cast(v as varchar) c from w_numeric_varchar order by id", "select id, v from w_bytea_long order by id", "select id, v from w_bytea_size order by id",
-          "select id, octet_length(v) n from w_longtext order by id", "select id, v from w_longblob order by id", "select id, v from w_json order by id", "select id, v from w_bit order by id", "select id, v from w_tz order by id", "select id, v from acc_int_u order by id", "select id from l_int where v = 3000000000", "select sum(v) s from l_int", "select id, v from l_int where v > 5",
+          "select id, octet_length(v) n from w_longtext order by id", "select id, v from w_longblob order by id", "select id, v from w_json order by id", "select id, v from w_bit order by id", "select id, v from w_tz order by id", "select id, v from w_utc order by id", "select id, v from w_double order by id", "select id, cast(v as varchar) v from w_bigint_u order by id", "select id, v from w_time order by id", "select id, v from w_blob order by id", "select id, octet_length(v) n from w_blob_300 order by id", "select id, v from f_dsn_dialect", "select id, v from acc_int_u order by id", "select id from l_int where v = 3000000000", "select sum(v) s from l_int", "select id, v from l_int where v > 5",
           "select id, v from l_datetime order by id", "select id, octet_length(cast(v as varchar)) n from l_blob_300 order by id"): print(s, "->", short(q(s)))
 for t in ("p_wide", "m_wide"): r = q("select * from " + t); print(t, "columns", len(r[0]) if isinstance(r, list) else short(r))
 print("\n== FAILURES (startup log, first line per dataset)")
 lt = logtext()
 for f in re.findall(r"name: (f_\w+)", open("spicepod.yaml").read()):
     ls = [x for x in lt.splitlines() if re.search(r"\b%s\b" % f, x)]; print(f, "lines=%d" % len(ls)); [print("   ", short(x, 700)) for x in ls[:2]]
+[print("  retry:", x[:200]) for x in lt.splitlines() if "f_refused" in x or "f_dsn_dialect" in x]
 print("password in log:", "hunter2secret" in lt)
 print("\n== WARN/ERROR lines naming no dataset"); seen = set()
 for x in lt.splitlines():
