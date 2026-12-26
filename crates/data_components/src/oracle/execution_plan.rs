@@ -397,27 +397,36 @@ struct CancelOnDrop {
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.calls.cancel();
-        if !self.calls.interrupt(|| {}) {
+        // The first interrupt is sent here, because a runtime that is shutting down runs no new task.
+        if !interrupt(&self.conn, &self.calls) {
             return;
         }
-        let (conn, calls) = (Arc::clone(&self.conn), Arc::clone(&self.calls));
-        // Not on a blocking thread: stalled queries can hold all of those. `break_execution` only
-        // sends the interrupt and does not wait for Oracle.
-        let interrupt = async move {
-            // An interrupt that arrives just before the call it is meant for has no effect, so it is
-            // repeated until the reader has left.
-            while calls.interrupt(|| {
-                if let Err(e) = conn.break_execution() {
-                    tracing::debug!("Failed to interrupt a cancelled Oracle query: {e}");
-                }
-            }) {
-                tokio::time::sleep(INTERRUPT_INTERVAL).await;
-            }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
         };
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(interrupt);
-        }
+        let (conn, calls) = (Arc::clone(&self.conn), Arc::clone(&self.calls));
+        // An interrupt that arrives just before the call it is meant for has no effect, so it is
+        // repeated until the reader has left. Not on a blocking thread: stalled queries can hold all
+        // of those.
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(INTERRUPT_INTERVAL).await;
+                if !interrupt(&conn, &calls) {
+                    return;
+                }
+            }
+        });
     }
+}
+
+/// Interrupts the call the reader is inside, without waiting for Oracle, and returns whether it was
+/// inside one.
+fn interrupt(conn: &oracle::Connection, calls: &OracleCalls) -> bool {
+    calls.interrupt(|| {
+        if let Err(e) = conn.break_execution() {
+            tracing::debug!("Failed to interrupt a cancelled Oracle query: {e}");
+        }
+    })
 }
 
 fn send_rows(
