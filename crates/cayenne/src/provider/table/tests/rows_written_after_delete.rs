@@ -27,6 +27,8 @@ use datafusion_table_providers::util::column_reference::ColumnReference;
 use object_store::memory::InMemory;
 
 const TABLE: &str = "accounts";
+/// The ids from here on only give a table the bytes a small-file pass needs.
+const FILLER: i64 = 1_000;
 const MODES: [DeletionMode; 3] = [
     DeletionMode::Auto,
     DeletionMode::Key,
@@ -54,7 +56,10 @@ impl Location {
         let dir = tempfile::tempdir().expect("temp dir");
         std::fs::create_dir(dir.path().join("datalake")).expect("datalake directory");
         let config = VortexConfig {
+            target_vortex_file_size_mb: 1,
             compaction_background_interval_ms: 0,
+            compaction_trigger_files: 2,
+            compaction_trigger_protected_snapshots: 2,
             cold_tier_location: datalake
                 .then(|| format!("file://{}", dir.path().join("datalake").display())),
             cold_tier_warm_max_files: 1,
@@ -109,7 +114,7 @@ impl Location {
 
     async fn create(&self, on_conflict: Option<OnConflict>) -> CayenneTableProvider {
         let (builder, base_path) = self.builder().await;
-        builder
+        let table = builder
             .create(CreateTableOptions {
                 table_name: TABLE.to_string(),
                 schema: schema(),
@@ -120,13 +125,30 @@ impl Location {
                 vortex_config: self.config.clone(),
             })
             .await
-            .expect("create the table")
+            .expect("create the table");
+        without_own_passes(table)
     }
 
     async fn open(&self) -> CayenneTableProvider {
         let (builder, _) = self.builder().await;
-        builder.open(TABLE).await.expect("open the table")
+        without_own_passes(builder.open(TABLE).await.expect("open the table"))
     }
+}
+
+/// Keeps the passes a write would start from running, so that a test's own
+/// calls find what there is to rewrite.
+fn without_own_passes(table: CayenneTableProvider) -> CayenneTableProvider {
+    table
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    table
+}
+
+/// The rows below [`FILLER`].
+async fn read(provider: &CayenneTableProvider) -> Vec<(i64, i64)> {
+    let mut rows = scan_id_values(provider).await;
+    rows.retain(|(id, _)| *id < FILLER);
+    rows
 }
 
 async fn insert(provider: &CayenneTableProvider, rows: &[(i64, i64)]) {
@@ -154,9 +176,10 @@ enum Rewrite {
 }
 
 impl Rewrite {
-    async fn run(self, provider: &CayenneTableProvider) {
+    /// Whether it rewrote anything.
+    async fn run(self, provider: &CayenneTableProvider) -> bool {
         let result = match self {
-            Self::None => return,
+            Self::None => return false,
             Self::SmallFiles => provider.compact_current_snapshot_small_files().await,
             Self::ProtectedSnapshots => {
                 provider
@@ -166,12 +189,23 @@ impl Rewrite {
             Self::Full => provider.rewrite_current_snapshot_for_compaction().await,
             Self::Datalake => provider.promote_warm_to_cold().await,
         };
-        result.unwrap_or_else(|error| panic!("{self:?}: {error}"));
+        result.unwrap_or_else(|error| panic!("{self:?}: {error}"))
+    }
+}
+
+/// Two files of rows that do not compress, large enough for a small-file pass.
+async fn insert_filler(provider: &CayenneTableProvider) {
+    for file in 0..2 {
+        let start = FILLER + file * 20_000;
+        let rows: Vec<(i64, i64)> = (start..start + 20_000)
+            .map(|id| (id, id.wrapping_mul(0x1E37_79B9_7F4A_7C15).rotate_left(29)))
+            .collect();
+        insert(provider, &rows).await;
     }
 }
 
 /// Deletes and writes of single keys, each key in a file of its own, with
-/// `rewrite` after every step.
+/// `rewrite` in between.
 async fn write_delete_and_write_again(object_native: bool, mode: DeletionMode, rewrite: Rewrite) {
     let what = format!("object-native {object_native}, {mode:?}, {rewrite:?}");
     let config = VortexConfig {
@@ -182,59 +216,56 @@ async fn write_delete_and_write_again(object_native: bool, mode: DeletionMode, r
     };
     let location = Location::new(object_native, rewrite == Rewrite::Datalake, config);
     let mut table = location.create(None).await;
+    if rewrite == Rewrite::SmallFiles {
+        insert_filler(&table).await;
+    }
     for id in 0..3 {
         insert(&table, &[(id, 1)]).await;
-        rewrite.run(&table).await;
     }
-    assert_eq!(
-        scan_id_values(&table).await,
-        [(0, 1), (1, 1), (2, 1)],
-        "{what}"
-    );
+    assert_eq!(read(&table).await, [(0, 1), (1, 1), (2, 1)], "{what}");
 
-    for value in [2, 3] {
+    let mut rewrites = 0;
+    for (value, rewrite_before) in [(2, true), (3, false)] {
         delete(&table, 0).await;
-        let left = scan_id_values(&table).await;
-        assert_eq!(left, [(1, 1), (2, 1)], "{what}: deleted before {value}");
-        rewrite.run(&table).await;
-        let left = scan_id_values(&table).await;
-        assert_eq!(left, [(1, 1), (2, 1)], "{what}: rewritten before {value}");
+        let left = [(1, 1), (2, 1)];
+        assert_eq!(read(&table).await, left, "{what}: deleted before {value}");
+        if rewrite_before {
+            rewrites += usize::from(rewrite.run(&table).await);
+            assert_eq!(read(&table).await, left, "{what}: rewritten before {value}");
+        }
 
         insert(&table, &[(0, value)]).await;
         let back = [(0, value), (1, 1), (2, 1)];
-        assert_eq!(scan_id_values(&table).await, back, "{what}: written again");
-        rewrite.run(&table).await;
-        assert_eq!(scan_id_values(&table).await, back, "{what}: rewritten");
+        assert_eq!(read(&table).await, back, "{what}: written again");
+        rewrites += usize::from(rewrite.run(&table).await);
+        assert_eq!(read(&table).await, back, "{what}: rewritten");
         drop(table);
         table = location.open().await;
-        assert_eq!(scan_id_values(&table).await, back, "{what}: opened again");
+        assert_eq!(read(&table).await, back, "{what}: opened again");
     }
 
     delete(&table, 0).await;
     delete(&table, 1).await;
     insert(&table, &[(0, 4), (3, 4)]).await;
     let among_others = [(0, 4), (2, 1), (3, 4)];
-    assert_eq!(
-        scan_id_values(&table).await,
-        among_others,
-        "{what}: with a new key"
-    );
-    rewrite.run(&table).await;
+    assert_eq!(read(&table).await, among_others, "{what}: with a new key");
+    rewrites += usize::from(rewrite.run(&table).await);
     drop(table);
     let table = location.open().await;
-    assert_eq!(
-        scan_id_values(&table).await,
-        among_others,
-        "{what}: at the end"
-    );
+    assert_eq!(read(&table).await, among_others, "{what}: at the end");
+    assert_eq!(rewrites > 0, rewrite != Rewrite::None, "{what}: {rewrites}");
 }
 
 /// [`write_delete_and_write_again`] on each catalog and in each deletion mode.
+/// Only a table with a local catalog that does not delete by position moves
+/// rows to the datalake here.
 async fn a_deleted_key_that_is_written_again_is_read(rewrite: Rewrite) {
     let tables = [false, true]
         .into_iter()
-        .filter(|object_native| !(*object_native && rewrite == Rewrite::Datalake))
         .flat_map(|object_native| MODES.map(|mode| (object_native, mode)))
+        .filter(|(object_native, mode)| {
+            rewrite != Rewrite::Datalake || (!object_native && *mode != DeletionMode::Position)
+        })
         .map(|(object_native, mode)| write_delete_and_write_again(object_native, mode, rewrite));
     futures::future::join_all(tables).await;
 }

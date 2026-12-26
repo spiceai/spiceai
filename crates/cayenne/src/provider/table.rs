@@ -27112,10 +27112,10 @@ impl CayenneTableProvider {
     /// absorbed by an earlier checkpoint, pruned, then re-inserted has a durable
     /// delete-only tombstone but no in-memory entry. Without a reinsert record,
     /// reopen's `load_deletion_vectors_all` reloads that durable tombstone as a
-    /// delete no re-insert follows. So when the table has ANY durable delete file, record
-    /// EVERY flushed PK (the flush is the latest sequence, so any durable
-    /// `delete_sequence < flush_sequence` becomes visible again; a never-deleted
-    /// PK's record is inert — no matching delete vector). With no durable delete
+    /// delete no re-insert follows. So when the table has ANY durable delete
+    /// file, record EVERY flushed PK (the flush is the latest sequence, so the
+    /// record is newer than any durable delete of the key; a never-deleted PK's
+    /// record is inert — no matching delete vector). With no durable delete
     /// file there is nothing to reload, so only the PKs a live in-memory
     /// tombstone hides are recorded, and delete-free tables keep the
     /// metadata-only-publish fast path.
@@ -56859,8 +56859,8 @@ impl CayenneTableProvider {
                 // PRE-EXISTING delete-only tombstone (a re-insert after an
                 // absorbed delete from an earlier checkpoint). Must run AFTER
                 // the publish above (its `deletion_snapshot` store extends the
-                // just-published index, not a stale capture) and BEFORE the
-                // listing refresh, which makes the new file scannable.
+                // just-published index, not a stale capture) and before
+                // `_fence` is released, which lets scans read the new file.
                 self.upgrade_flushed_pk_tombstones_in_memory(&flushed_pks, sequence_number);
                 self.clear_flushed_mem_tier_state_all_shards(
                     &flushed_counts,
