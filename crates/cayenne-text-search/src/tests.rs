@@ -29,16 +29,16 @@ fn fixture() -> Vec<u8> {
     let words =
         |values: &[u64]| -> Vec<u8> { values.iter().flat_map(|word| word.to_le_bytes()).collect() };
     [
-        // Prefix: encoding 2, header_bytes 81.
-        &words(&[2, 81])[..],
+        // Prefix: encoding 3, header_bytes 83.
+        &words(&[3, 83])[..],
         // Sizes: rows_bytes 8, positions_bytes 5.
         &[8, 5],
-        // Files: 2, then (path, row count).
+        // Files: 2, then (path, row count, row lengths bytes).
         &[2, 8],
         b"a.vortex",
-        &[2, 8],
+        &[2, 10, 8],
         b"b.vortex",
-        &[1],
+        &[1, 10],
         // Dictionary index: 3 terms, 1 block, 32 block bytes; block 0 starts with "fox" at
         // offset 0 of the blocks, ROWS and POSITIONS.
         &[3, 1, 32, 3],
@@ -57,19 +57,23 @@ fn fixture() -> Vec<u8> {
         &[3, 1],
         b"s",
         &[1, 1, 1, 2, 1],
-        // ROWS, at 81. Each slice: no skip table, then (row gap, frequency - 1).
+        // ROWS, at 83. Each slice: no skip table, then (row gap, frequency - 1).
         // fox/a: row 1, frequency 2. red/a: row 1, frequency 1. red/b and reds/b: row 0.
         &[1, 1],
         &[1, 0],
         &[0, 0],
         &[0, 0],
-        // POSITIONS, at 89. fox/a: 0 and 3 (gap 3 - 0 - 1 = 2). red/a: 1. red/b: 0. reds/b: 1.
+        // POSITIONS, at 91. fox/a: 0 and 3 (gap 3 - 0 - 1 = 2). red/a: 1. red/b: 0. reds/b: 1.
         &[0, 2],
         &[1],
         &[0],
         &[1],
-        // Row lengths, at 94: a.vortex 0 and 14, b.vortex 8.
-        &words(&[0, 14, 8]),
+        // Row lengths, at 96. a.vortex: one block at offset 8, width 4, 0 and 14 packed as
+        // 0 | 14 << 4. b.vortex: one block at offset 8, width 4, 8.
+        &words(&[8]),
+        &[4, 224],
+        &words(&[8]),
+        &[4, 8],
     ]
     .concat()
 }
@@ -122,12 +126,12 @@ fn encoding_matches_v1_fixture() {
     let expected = fixture();
     assert_eq!(run.bytes, expected);
     assert_eq!(run.row_count, 3);
-    assert_eq!(run.bytes.len() as u64, 118);
+    assert_eq!(run.bytes.len() as u64, 116);
     let digest = blake3::hash(&expected).to_hex();
     assert_eq!(run.run_name(), format!("{digest}.fts"));
     let key = BODY.index_key();
     let key_bytes =
-        b"cayenne:full-text-index\x02\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0bodytest-analyzer-v1";
+        b"cayenne:full-text-index\x03\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0bodytest-analyzer-v1";
     assert_eq!(key, format!("fts-v1-{}", blake3::hash(key_bytes).to_hex()));
     assert_eq!(
         object_path(&Path::from("root/table-id"), &key, &run.run_name()).as_ref(),
@@ -154,15 +158,15 @@ fn encoding_matches_v1_fixture() {
 #[test]
 fn header_decodes_from_an_object_store_prefix() {
     let bytes = fixture();
-    assert_eq!(Header::byte_len(&bytes[..16], 118), Ok(81));
-    let header = Header::decode(&bytes[..81], 118).expect("decode header only");
+    assert_eq!(Header::byte_len(&bytes[..16], 116), Ok(83));
+    let header = Header::decode(&bytes[..83], 116).expect("decode header only");
     assert_eq!(
         header
             .files
             .iter()
             .map(|file| (file.name, file.row_count, file.row_lengths_bytes.clone()))
             .collect::<Vec<_>>(),
-        [("a.vortex", 2, 94..110), ("b.vortex", 1, 110..118)]
+        [("a.vortex", 2, 96..106), ("b.vortex", 1, 106..116)]
     );
     assert_eq!(
         header
@@ -185,14 +189,14 @@ fn header_decodes_from_an_object_store_prefix() {
             ))
             .collect::<Vec<_>>(),
         [
-            (0, 1, 81..83, 89..91),
-            (0, 1, 83..85, 91..92),
-            (1, 1, 85..87, 92..93),
-            (1, 1, 87..89, 93..94)
+            (0, 1, 83..85, 91..93),
+            (0, 1, 85..87, 93..94),
+            (1, 1, 87..89, 94..95),
+            (1, 1, 89..91, 95..96)
         ]
     );
-    assert_eq!(header.rows_bytes, 81..89);
-    assert_eq!(header.positions_bytes, 89..94);
+    assert_eq!(header.rows_bytes, 83..91);
+    assert_eq!(header.positions_bytes, 91..96);
 }
 
 #[test]
@@ -200,37 +204,42 @@ fn malformed_headers_fail_before_requesting_body_ranges() {
     let invalid = |reason| Some(Error::InvalidRun { reason });
     let bytes = fixture();
     assert_eq!(
-        Header::decode(&bytes[..80], 118).err(),
+        Header::decode(&bytes[..82], 116).err(),
         invalid("truncated header")
     );
     let corrupt = |index: usize, value: u8| {
         let mut bytes = fixture();
         bytes[index] = value;
-        Header::decode(&bytes, 118).err()
+        Header::decode(&bytes, 116).err()
     };
     assert_eq!(
         corrupt(0, 1),
         Some(Error::UnsupportedEncoding { encoding: 1 })
     );
-    // a.vortex with 3 rows puts the row lengths past the end of the run.
+    // 11 row-length bytes for a.vortex put the row lengths past the end of the run.
     assert_eq!(
-        corrupt(28, 3),
+        corrupt(29, 11),
         invalid("row lengths must end at the end of the run")
+    );
+    // 8 bytes cannot hold the index and a block for a.vortex.
+    assert_eq!(
+        corrupt(29, 8),
+        invalid("row lengths too short for the file's rows")
     );
     // The index names ROWS offset 1 for the first block.
     assert_eq!(
-        corrupt(47, 1),
+        corrupt(49, 1),
         invalid("dictionary index disagrees with its blocks")
     );
     // The second "red" listing repeats file 0.
     assert_eq!(
-        corrupt(69, 0),
+        corrupt(71, 0),
         invalid("unknown or out-of-order posting file ID")
     );
     // The first "red" listing has no postings.
-    assert_eq!(corrupt(66, 0), invalid("empty posting list"));
+    assert_eq!(corrupt(68, 0), invalid("empty posting list"));
     // "reds" shares 4 bytes with the 3-byte "red".
-    assert_eq!(corrupt(73, 4), invalid("invalid shared term prefix"));
+    assert_eq!(corrupt(75, 4), invalid("invalid shared term prefix"));
 }
 
 #[test]
@@ -251,13 +260,11 @@ fn file_without_tokens_still_has_one_length_per_row() {
     .expect("encode file with no tokens");
     let header = Header::decode(&run.bytes, run.bytes.len() as u64).expect("decode header");
     assert_eq!(header.terms.len(), 0);
-    assert_eq!(header.rows_bytes, 32..32);
-    assert_eq!(header.positions_bytes, 32..32);
-    assert_eq!(header.files[0].row_lengths_bytes, 32..48);
-    assert_eq!(
-        &run.bytes[32..48],
-        &[0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]
-    );
+    assert_eq!(header.rows_bytes, 33..33);
+    assert_eq!(header.positions_bytes, 33..33);
+    assert_eq!(header.files[0].row_lengths_bytes, 33..43);
+    // One block at offset 8: width 3, then 0 | 5 << 3.
+    assert_eq!(&run.bytes[33..43], &[8, 0, 0, 0, 0, 0, 0, 0, 3, 40]);
 }
 
 #[test]

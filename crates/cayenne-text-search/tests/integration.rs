@@ -97,7 +97,10 @@ async fn analyzed_run_can_be_read_by_object_store_range() {
         .get_range(&path, header.files[0].row_lengths_bytes.clone())
         .await
         .expect("read row lengths");
-    assert_eq!(lengths.as_ref(), &11_u64.to_le_bytes());
+    assert_eq!(
+        cayenne_text_search::decode_row_lengths(&lengths, 1).expect("decode row lengths"),
+        [11]
+    );
 }
 
 #[path = "integration/query.rs"]

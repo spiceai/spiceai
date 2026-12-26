@@ -472,8 +472,9 @@ async fn phrases_read_only_the_positions_blocks_with_candidates() {
         files: &files,
         total_field_bytes: rows.iter().map(|row| row.len() as u64).sum(),
     };
-    // "red" is at positions 0 and 1 of every row: two one-byte varints per posting. Only
-    // row 200 has "blue", so only the second block of 128 postings is read.
+    // "red" is at positions 0 and 1 of every row: the values 0 and 0 per posting. A full block
+    // of 128 postings packs them at width zero, one byte; the last 44 postings are two
+    // one-byte varints each. Only row 200 has "blue", so only the second block is read.
     assert_eq!(
         match_rows(
             &store,
@@ -485,7 +486,7 @@ async fn phrases_read_only_the_positions_blocks_with_candidates() {
         .await,
         [200]
     );
-    assert_eq!(store.take_length_bytes(), 2 * 128);
+    assert_eq!(store.take_length_bytes(), 1);
     // Read with its rows, the whole slice is read once.
     assert_eq!(
         match_rows(
@@ -498,7 +499,7 @@ async fn phrases_read_only_the_positions_blocks_with_candidates() {
         .await,
         [200]
     );
-    assert_eq!(store.take_length_bytes(), 2 * 300);
+    assert_eq!(store.take_length_bytes(), 1 + 1 + 2 * 44);
 }
 
 #[tokio::test]
@@ -648,8 +649,9 @@ async fn truncated_file_run_disagrees_with_published_size() {
 async fn malformed_fetched_row_length_returns_format_error() {
     let store = InMemory::new();
     let mut bytes = build_run(&[("a", &["red"])]);
-    let length_start = bytes.len() - size_of::<u64>();
-    bytes[length_start..].fill(0);
+    // The row's length is the last packed byte of its row-lengths block.
+    let last = bytes.len() - 1;
+    bytes[last] = 0;
     let run = upload(&store, "bad-length", bytes).await;
     let files = BTreeMap::from([(
         "a".to_owned(),
@@ -785,8 +787,8 @@ async fn maxscore_keeps_exact_top_k_and_skips_file_length_reads() {
                     .collect::<Vec<_>>(),
                 [("b", 200), ("a", 1), ("a", 2)]
             );
-            assert_eq!(exhaustive_bytes, 4_248);
-            assert_eq!(limited_bytes, 1_040);
+            // Each file's block offset index, then whole blocks of 128 packed lengths.
+            assert_eq!((exhaustive_bytes, limited_bytes), (413, 205));
         }
     }
 }

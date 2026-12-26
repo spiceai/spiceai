@@ -871,11 +871,13 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
             .collect::<Vec<_>>(),
         vec![(file.file_path.as_str(), 1)]
     );
-    let word = |offset: u64| {
-        let offset = usize::try_from(offset).expect("test offset");
-        u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("u64 word"))
-    };
-    assert_eq!(word(header.files[0].row_lengths_bytes.start), 12);
+    let lengths = &header.files[0].row_lengths_bytes;
+    let lengths = &bytes[usize::try_from(lengths.start).expect("test offset")
+        ..usize::try_from(lengths.end).expect("test offset")];
+    assert_eq!(
+        cayenne_text_search::decode_row_lengths(lengths, 1).expect("row lengths"),
+        [12]
+    );
     assert_eq!(
         header
             .terms
@@ -1073,9 +1075,13 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     assert_eq!(replacement.row_count, 1);
     assert!(header.terms.is_empty(), "NULL produces no postings");
     assert_eq!(
-        &bytes[usize::try_from(header.files[0].row_lengths_bytes.start)
-            .expect("row length offset")..],
-        &0_u64.to_le_bytes()
+        cayenne_text_search::decode_row_lengths(
+            &bytes[usize::try_from(header.files[0].row_lengths_bytes.start)
+                .expect("row length offset")..],
+            1
+        )
+        .expect("row lengths"),
+        [0]
     );
 
     drop(ctx);

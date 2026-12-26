@@ -49,7 +49,7 @@ use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use tantivy::tokenizer::TextAnalyzer;
 
-use crate::WORD;
+use crate::{ROW_LENGTH_BLOCK, RowLengthsIndex};
 use candidates::{PhraseCounts, ROW_BATCH_SIZE, find_candidates};
 use postings::{Scoring, load_files, plan_reads};
 use scoring::Weights;
@@ -271,6 +271,7 @@ pub async fn search(
     let mut top = TopHits::new(limit, prune)?;
     for (name, file) in &files {
         let path = &runs[file.run_id].path;
+        let mut lengths = FileLengths::default();
         // Only rows that can match are candidates: set operations on the posting lists
         // decide every row except those a phrase decides.
         let universe = file.universe();
@@ -285,14 +286,10 @@ pub async fn search(
             let cutoff = top.threshold().map(|threshold| (&weights, threshold));
             let hits = find_candidates(store, path, file, &plan, &batch, cutoff, PhraseCounts::All)
                 .await?;
-            let ranges = row_length_ranges(file.lengths.start, hits.iter().map(|hit| hit.row));
-            let buffers = read_ranges(store, path, &ranges).await?;
-            let lengths = buffers
-                .iter()
-                .flat_map(|bytes| bytes.as_chunks::<{ size_of::<u64>() }>().0);
-            for (hit, bytes) in hits.iter().zip(lengths) {
+            let rows = hits.iter().map(|hit| hit.row).collect::<Vec<_>>();
+            let hit_lengths = lengths.read(store, path, file, &rows).await?;
+            for (hit, length) in hits.iter().zip(hit_lengths) {
                 tokio::task::consume_budget().await;
-                let length = u64::from_le_bytes(*bytes);
                 let relevance = weights.score(&plan, file, hit, Some(length))?;
                 top.push(relevance, (name.as_str(), hit.row));
             }
@@ -301,20 +298,68 @@ pub async fn search(
     Ok(top.into_hits())
 }
 
-// Matches are ordered by row. Read adjacent lengths together without pulling
-// in any rows that did not match.
-fn row_length_ranges(start: u64, rows: impl Iterator<Item = u64>) -> Vec<Range<u64>> {
-    let mut ranges: Vec<Range<u64>> = Vec::new();
-    for row in rows {
-        let offset = start + row * WORD;
-        let end = offset + WORD;
-        if let Some(previous) = ranges.last_mut().filter(|range| range.end == offset) {
-            previous.end = end;
-        } else {
-            ranges.push(offset..end);
+/// One file's row lengths, read a block at a time. The block offset index is read once, with
+/// the first lengths a search needs.
+#[derive(Default)]
+struct FileLengths {
+    index: Option<RowLengthsIndex>,
+}
+
+impl FileLengths {
+    /// The length of each of `rows`, in that order.
+    async fn read(
+        &mut self,
+        store: &dyn ObjectStore,
+        path: &Path,
+        file: &postings::FilePostings,
+        rows: &[u64],
+    ) -> Result<Vec<u64>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
         }
+        let section = &file.lengths;
+        let index = match &mut self.index {
+            Some(index) => index,
+            empty => {
+                let len = RowLengthsIndex::index_bytes(file.row_count);
+                let bytes = read_range(store, path, section.start..section.start + len).await?;
+                empty.insert(
+                    RowLengthsIndex::decode(&bytes, file.row_count, section.end - section.start)
+                        .context(FormatSnafu)?,
+                )
+            }
+        };
+        let blocks = rows
+            .iter()
+            .map(|&row| RowLengthsIndex::block_of(row))
+            .collect::<std::collections::BTreeSet<_>>();
+        let ranges = blocks
+            .iter()
+            .map(|&block| {
+                index
+                    .block_bytes(block)
+                    .map(|range| section.start + range.start..section.start + range.end)
+                    .ok_or_else(|| invalid_payload("row outside its file's row lengths"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let buffers = read_ranges(store, path, &ranges).await?;
+        let mut decoded = BTreeMap::new();
+        for (&block, bytes) in blocks.iter().zip(&buffers) {
+            decoded.insert(
+                block,
+                index.decode_block(block, bytes).context(FormatSnafu)?,
+            );
+        }
+        rows.iter()
+            .map(|&row| {
+                decoded
+                    .get(&RowLengthsIndex::block_of(row))
+                    .and_then(|values| values.get((row % ROW_LENGTH_BLOCK) as usize))
+                    .copied()
+                    .ok_or_else(|| invalid_payload("row outside its file's row lengths"))
+            })
+            .collect()
     }
-    ranges
 }
 
 fn count_live_rows(snapshot: &Snapshot<'_>) -> Result<u64> {
@@ -397,18 +442,5 @@ async fn read_ranges(
 fn invalid_payload(reason: &'static str) -> Error {
     Error::Format {
         source: crate::Error::InvalidRun { reason },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::row_length_ranges;
-
-    #[test]
-    fn row_lengths_merge_adjacent_rows_and_preserve_gaps() {
-        assert_eq!(
-            row_length_ranges(100, [0, 1, 3, 4, 5, 9].into_iter()),
-            [100..116, 124..148, 172..180],
-        );
     }
 }

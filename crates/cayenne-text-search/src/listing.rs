@@ -23,8 +23,8 @@ use crate::{Input, InvalidRunSnafu, Result};
 
 /// Postings per block. Only the final block of a listing can be smaller.
 pub(crate) const POSTING_BLOCK: usize = 128;
-/// Bytes of one bit-packed block of `POSTING_BLOCK` values per bit of width.
-const PACKED_BYTES_PER_BIT: usize = POSTING_BLOCK / 8;
+/// Most positions a full block can hold with a bit width of zero.
+const MAX_ZERO_WIDTH_POSITIONS: usize = 1 << 24;
 
 pub(crate) fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
@@ -35,13 +35,20 @@ pub(crate) fn write_varint(out: &mut Vec<u8>, mut value: u64) {
 }
 
 /// Bits needed for `max`; zero when `max` is zero.
-fn bit_width(max: u64) -> u8 {
+pub(crate) fn bit_width(max: u64) -> u8 {
     u8::try_from(max.bit_width()).unwrap_or(64)
 }
 
-/// Pack exactly `POSTING_BLOCK` values of `bits` bits each, least significant bit first.
-fn pack(out: &mut Vec<u8>, values: &[u64], bits: u8) {
-    debug_assert_eq!(values.len(), POSTING_BLOCK);
+/// Bytes that `count` values of `bits` bits each pack into.
+pub(crate) fn packed_bytes(count: u64, bits: u8) -> Option<u64> {
+    count
+        .checked_mul(u64::from(bits))
+        .map(|bits| bits.div_ceil(8))
+}
+
+/// Pack `values` of `bits` bits each, least significant bit first. Value `j` is at bits
+/// `j * bits..(j + 1) * bits`; the last byte is padded with zero bits.
+pub(crate) fn pack(out: &mut Vec<u8>, values: &[u64], bits: u8) {
     let mut buffer: u128 = 0;
     let mut filled = 0_u32;
     for &value in values {
@@ -53,27 +60,33 @@ fn pack(out: &mut Vec<u8>, values: &[u64], bits: u8) {
             filled -= 8;
         }
     }
-    debug_assert_eq!(filled, 0);
+    if filled > 0 {
+        out.push(buffer.to_le_bytes()[0]);
+    }
 }
 
-fn unpack(input: &mut Input<'_>, bits: u8) -> Result<Vec<u64>> {
+/// Unpack `count` values of `bits` bits each, as [`pack`] writes them.
+pub(crate) fn unpack(input: &mut Input<'_>, bits: u8, count: usize) -> Result<Vec<u64>> {
     ensure!(
         bits <= 64,
         InvalidRunSnafu {
             reason: "bit width above 64"
         }
     );
-    let bytes = input.take(PACKED_BYTES_PER_BIT as u64 * u64::from(bits))?;
+    let len = packed_bytes(count as u64, bits).context(InvalidRunSnafu {
+        reason: "bit-packed block size overflow",
+    })?;
+    let bytes = input.take(len)?;
     let mask = if bits == 64 {
         u128::from(u64::MAX)
     } else {
         (1_u128 << bits) - 1
     };
-    let mut values = Vec::with_capacity(POSTING_BLOCK);
+    let mut values = Vec::with_capacity(count);
     let mut bytes = bytes.iter();
     let mut buffer: u128 = 0;
     let mut filled = 0_u32;
-    for _ in 0..POSTING_BLOCK {
+    for _ in 0..count {
         while filled < u32::from(bits) {
             let byte = bytes.next().context(InvalidRunSnafu {
                 reason: "truncated bit-packed block",
@@ -111,19 +124,27 @@ pub(crate) fn encode_listing(docs: &[(u64, usize)], positions: &[u64]) -> Encode
         }
         let mut gaps = Vec::with_capacity(block.len());
         let mut frequencies = Vec::with_capacity(block.len());
+        let mut position_values = Vec::new();
         for &(row, end) in block {
             gaps.push(previous_row.map_or(row, |previous| row - previous - 1));
             frequencies.push((end - position_start) as u64 - 1);
             let mut previous_position: Option<u64> = None;
             for &position in &positions[position_start..end] {
-                write_varint(
-                    &mut positions_out,
-                    previous_position.map_or(position, |previous| position - previous - 1),
-                );
+                position_values
+                    .push(previous_position.map_or(position, |previous| position - previous - 1));
                 previous_position = Some(position);
             }
             previous_row = Some(row);
             position_start = end;
+        }
+        if block.len() == POSTING_BLOCK {
+            let bits = bit_width(position_values.iter().copied().max().unwrap_or(0));
+            positions_out.push(bits);
+            pack(&mut positions_out, &position_values, bits);
+        } else {
+            for value in position_values {
+                write_varint(&mut positions_out, value);
+            }
         }
         if block.len() == POSTING_BLOCK {
             let row_bits = bit_width(gaps.iter().copied().max().unwrap_or(0));
@@ -316,9 +337,12 @@ impl<'a> ListingReader<'a> {
         let (gaps, block_frequencies) = if len == POSTING_BLOCK {
             let row_bits = input.byte()?;
             let frequency_bits = input.byte()?;
-            let gaps = unpack(&mut input, row_bits)?;
+            let gaps = unpack(&mut input, row_bits, POSTING_BLOCK)?;
             if frequencies.is_some() {
-                (gaps, Some(unpack(&mut input, frequency_bits)?))
+                (
+                    gaps,
+                    Some(unpack(&mut input, frequency_bits, POSTING_BLOCK)?),
+                )
             } else {
                 ensure!(
                     frequency_bits <= 64,
@@ -326,7 +350,8 @@ impl<'a> ListingReader<'a> {
                         reason: "bit width above 64"
                     }
                 );
-                input.take(PACKED_BYTES_PER_BIT as u64 * u64::from(frequency_bits))?;
+                input
+                    .take(packed_bytes(POSTING_BLOCK as u64, frequency_bits).unwrap_or(u64::MAX))?;
                 (gaps, None)
             }
         } else {
@@ -377,16 +402,44 @@ impl<'a> ListingReader<'a> {
 }
 
 /// Decode one block of a POSITIONS slice: the positions of each posting, for postings with
-/// `frequencies`. The block must hold exactly those positions.
+/// `frequencies`. The block must hold exactly those positions. A full block of
+/// `POSTING_BLOCK` postings is a u8 bit width and every value bit-packed; a smaller block is
+/// varints.
 pub(crate) fn decode_positions_block(bytes: &[u8], frequencies: &[u64]) -> Result<Vec<Vec<u64>>> {
     let mut input = Input(bytes);
+    let packed = if frequencies.len() == POSTING_BLOCK {
+        let total = frequencies
+            .iter()
+            .try_fold(0_u64, |sum, &frequency| sum.checked_add(frequency))
+            .and_then(|total| usize::try_from(total).ok())
+            .context(InvalidRunSnafu {
+                reason: "term frequency overflow",
+            })?;
+        let bits = input.byte()?;
+        // Values of width zero take no bytes: bound the untrusted total before allocating.
+        ensure!(
+            bits > 0 || total <= MAX_ZERO_WIDTH_POSITIONS,
+            InvalidRunSnafu {
+                reason: "positions block size disagrees with its frequencies"
+            }
+        );
+        Some(unpack(&mut input, bits, total)?.into_iter())
+    } else {
+        None
+    };
+    let mut packed = packed;
     let mut out = Vec::with_capacity(frequencies.len());
     for &frequency in frequencies {
         let mut positions =
             Vec::with_capacity(usize::try_from(frequency).unwrap_or(0).min(bytes.len()));
         let mut previous: Option<u64> = None;
         for _ in 0..frequency {
-            let value = input.varint()?;
+            let value = match packed.as_mut() {
+                Some(values) => values.next().context(InvalidRunSnafu {
+                    reason: "positions block size disagrees with its frequencies",
+                })?,
+                None => input.varint()?,
+            };
             let position = match previous {
                 None => Some(value),
                 Some(previous) => previous
@@ -482,7 +535,8 @@ mod tests {
         let encoded = encode_listing(&docs, &positions);
         // One full block with zero-width rows and frequencies.
         assert_eq!(encoded.rows, [0, 0]);
-        assert_eq!(encoded.positions, vec![0; 128]);
+        // One full positions block: width zero, no packed bytes.
+        assert_eq!(encoded.positions, vec![0]);
     }
 
     #[test]

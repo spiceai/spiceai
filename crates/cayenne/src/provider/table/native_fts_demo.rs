@@ -1735,12 +1735,14 @@ async fn live_field_bytes(
                 .get_range(&run.path, file.row_lengths_bytes.clone())
                 .await
                 .map_err(external)?;
-            for (row, word) in (0_u64..).zip(lengths.as_chunks::<8>().0) {
+            let lengths = cayenne_text_search::decode_row_lengths(&lengths, file.row_count)
+                .map_err(external)?;
+            for (row, length) in (0_u64..).zip(lengths) {
                 if live.deleted_rows.binary_search(&row).is_ok() {
                     continue;
                 }
                 sum = sum
-                    .checked_add(u64::from_le_bytes(*word))
+                    .checked_add(length)
                     .ok_or_else(|| invalid("Native text length overflow"))?;
             }
         }

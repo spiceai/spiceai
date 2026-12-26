@@ -22,12 +22,12 @@ limitations under the License.
 //! |---|---|
 //! | Prefix | u64 encoding, u64 `header_bytes` (the size of every section up to and including the dictionary blocks) |
 //! | Sizes | `rows_bytes`, `positions_bytes` |
-//! | Files | count, then per file: table-relative path, physical row count |
+//! | Files | count, then per file: table-relative path, physical row count, `row_lengths_bytes` |
 //! | Dictionary index | `term_count`, `block_count`, `blocks_bytes`, then per block: first term, `block_byte_offset`, `rows_byte_offset`, `positions_byte_offset` |
 //! | Dictionary blocks | per block, up to 32 terms: shared prefix bytes, suffix, listing count, then per listing: file ID delta, `posting_count`, `rows_bytes`, `positions_bytes` |
 //! | ROWS | one slice per listing (one term in one file), in dictionary order |
 //! | POSITIONS | one slice per listing, in the same order |
-//! | Row lengths | u64 UTF-8 byte length per physical row, in file and row order |
+//! | Row lengths | per file, in file order: the UTF-8 byte length of each physical row, in blocks |
 //!
 //! Encoding rules:
 //!
@@ -51,6 +51,10 @@ limitations under the License.
 //! - Row lengths start after POSITIONS, so a file's row lengths need no stored offset: they
 //!   follow the row lengths of the files before it, and the last file's end at the end of
 //!   the run.
+//! - A file's row lengths split into blocks of 128 rows; only the last block can be smaller.
+//!   They are a block offset index, one little-endian u64 per block (the block's
+//!   `*_byte_offset` from the start of the file's row lengths), then the blocks. A block is a
+//!   u8 bit width, then its lengths bit-packed, the last byte padded with zero bits.
 //!
 //! A listing's `posting_count` (at least one, at most the file's row count) is in its
 //! dictionary entry, so a count needs no ROWS read. A listing's ROWS slice:
@@ -70,10 +74,12 @@ limitations under the License.
 //!   frequencies can be skipped without decoding them. The last block, if smaller than
 //!   128, is varint (row gap, `frequency - 1`) pairs.
 //!
-//! A listing's POSITIONS slice holds, per block and then per posting, `frequency` varints:
+//! A listing's POSITIONS slice holds, per block and then per posting, `frequency` values:
 //! the first analyzer position of the row, then for each later position
 //! `position - previous position - 1`. A posting's positions start after the positions of
-//! the earlier postings in its block, so they need no stored offset.
+//! the earlier postings in its block, so they need no stored offset. A full block of 128
+//! postings stores a u8 bit width, then every value of the block bit-packed, the last byte
+//! padded with zero bits. A smaller block stores varints.
 //!
 //! A data file has at most 2^32 physical rows, so every row number fits in a `u32`.
 //! File IDs, physical row numbers, and analyzer positions are zero-based. Preserve analyzer
@@ -85,6 +91,9 @@ limitations under the License.
 
 mod listing;
 pub mod query;
+mod row_lengths;
+
+pub use row_lengths::{ROW_LENGTH_BLOCK, RowLengthsIndex, decode_row_lengths};
 
 use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
@@ -97,7 +106,7 @@ use snafu::{OptionExt, Snafu, ensure};
 use crate::listing::write_varint;
 
 /// Identifier of the binary encoding specified by this module.
-pub const ENCODING: u64 = 2;
+pub const ENCODING: u64 = 3;
 const WORD: u64 = 8;
 const PREFIX_BYTES: u64 = 2 * WORD;
 /// The prefix, then one byte for each count and size that every header has.
@@ -561,14 +570,19 @@ pub fn encode_files<'a>(
     drop(next);
     drop(sorted);
 
+    let row_lengths = files
+        .iter()
+        .map(|(_, file)| row_lengths::encode_row_lengths(&file.row_lengths))
+        .collect::<Vec<_>>();
     // The header after its fixed-size prefix.
     let mut header = Vec::new();
     write_varint(&mut header, rows_section.len() as u64);
     write_varint(&mut header, positions_section.len() as u64);
     write_varint(&mut header, files.len() as u64);
-    for (name, file) in &files {
+    for ((name, file), lengths) in files.iter().zip(&row_lengths) {
         write_str(&mut header, name);
         write_varint(&mut header, file.row_count());
+        write_varint(&mut header, lengths.len() as u64);
     }
     write_varint(&mut header, term_count as u64);
     write_varint(
@@ -580,9 +594,12 @@ pub fn encode_files<'a>(
     header.extend_from_slice(&dictionary_blocks);
     let header_bytes = add(PREFIX_BYTES, header.len() as u64)?;
 
+    let lengths_bytes = row_lengths
+        .iter()
+        .try_fold(0_u64, |sum, lengths| add(sum, lengths.len() as u64))?;
     let size_bytes = add(
         add(header_bytes, rows_section.len() as u64)?,
-        add(positions_section.len() as u64, mul(row_count, WORD)?)?,
+        add(positions_section.len() as u64, lengths_bytes)?,
     )?;
     let capacity = usize::try_from(size_bytes)
         .ok()
@@ -597,10 +614,8 @@ pub fn encode_files<'a>(
     bytes.extend_from_slice(&header);
     bytes.extend_from_slice(&rows_section);
     bytes.extend_from_slice(&positions_section);
-    for (_, file) in &files {
-        for &length in &file.row_lengths {
-            write_word(&mut bytes, length);
-        }
+    for lengths in &row_lengths {
+        bytes.extend_from_slice(lengths);
     }
     debug_assert_eq!(bytes.len(), capacity);
     Ok(EncodedRun { bytes, row_count })
@@ -622,10 +637,6 @@ fn shared_prefix(previous: &str, term: &str) -> usize {
 
 fn add(left: u64, right: u64) -> Result<u64> {
     left.checked_add(right).context(SizeOverflowSnafu)
-}
-
-fn mul(left: u64, right: u64) -> Result<u64> {
-    left.checked_mul(right).context(SizeOverflowSnafu)
 }
 
 fn write_word(bytes: &mut Vec<u8>, word: u64) {
@@ -994,8 +1005,15 @@ impl<'a> RunHeader<'a> {
                     reason: "too many rows in one data file"
                 }
             );
+            let lengths_len = input.varint()?;
+            ensure!(
+                row_lengths::min_row_lengths_bytes(row_count).is_some_and(|min| min <= lengths_len),
+                InvalidRunSnafu {
+                    reason: "row lengths too short for the file's rows"
+                }
+            );
             let start = row_lengths_end;
-            row_lengths_end = add(start, mul(row_count, WORD)?)?;
+            row_lengths_end = add(start, lengths_len)?;
             files.push(FileEntry {
                 name,
                 row_count,
@@ -1095,6 +1113,7 @@ impl<'a> RunHeader<'a> {
             input.varint()?;
             for _ in 0..input.varint()? {
                 input.string()?;
+                input.varint()?;
                 input.varint()?;
             }
             input.varint()?;
