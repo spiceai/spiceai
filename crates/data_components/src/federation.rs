@@ -6051,7 +6051,7 @@ mod tests {
                 if !query.starts_with("SELECT 1 FROM") {
                     return Err(DataFusionError::NotImplemented("planning only".to_string()));
                 }
-                // As the DuckDB and ADBC readers do, refuse a schema of another width.
+                // As the DuckDB reader does, refuse a schema of another width.
                 if schema.fields().len() != 1 {
                     let asked = schema.fields().len();
                     return Err(DataFusionError::Execution(format!(
@@ -6141,12 +6141,14 @@ mod tests {
         async fn what_the_source_cannot_run_stays_local_over_federated_scans() {
             let ctx = context();
             register_shared_tables(&ctx);
+            // Its executor does not itself refuse any of these plans.
+            register_silent(&ctx);
             ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
                 .await
                 .expect("a dialect with MATERIALIZED");
             let mut mismatches = vec![];
             // (statement, SQL the source receives, what the local plan runs)
-            for (sql, expected_remote, runs) in [
+            for (sql, mut expected_remote, runs) in [
                 (
                     "SELECT t.id FROM t JOIN u ON t.id = u.id WHERE json_get_str(t.val) = 'x' \
                   AND t.id + u.id = (SELECT min(v.id) FROM u v WHERE v.val = t.val)",
@@ -6166,6 +6168,26 @@ mod tests {
                         "SELECT u.id FROM u",
                     ],
                     "HashJoinExec",
+                ),
+                (
+                    "SELECT id FROM t WHERE json_get_str(val) = 'x' AND EXISTS (SELECT 1 FROM u v \
+                  WHERE v.id IN (SELECT w.id FROM u w \
+                  WHERE EXISTS (SELECT 1 FROM u x WHERE x.id = w.id AND x.val = v.val)))",
+                    vec![
+                        "SELECT t.id, t.val FROM t",
+                        "SELECT 1 FROM u AS v WHERE v.id IN (SELECT w.id FROM u AS w WHERE EXISTS (SELECT 1 FROM u AS x WHERE ((x.id = w.id) AND (x.val = v.val))))",
+                    ],
+                    "FilterExec",
+                ),
+                (
+                    "SELECT a.id, b.id FROM r a ASOF JOIN r b MATCH_CONDITION (a.id > b.id)",
+                    vec!["SELECT a.id FROM r AS a", "SELECT b.id FROM r AS b"],
+                    "AsOfJoinExec",
+                ),
+                (
+                    "WITH c AS MATERIALIZED (SELECT id FROM r) SELECT x.id FROM c x JOIN c y ON x.id = y.id",
+                    vec!["SELECT c.id FROM (SELECT c.id FROM r AS c) AS c"],
+                    "MaterializedCteExec",
                 ),
                 (
                     "SELECT DISTINCT ON (val) json_get_str(val) AS j, id FROM t ORDER BY val, id DESC",
@@ -6222,12 +6244,42 @@ mod tests {
                     }
                 };
                 let rendered = rendered(&plan);
-                let remote = all_pushed_sql(&plan);
+                let mut remote = all_pushed_sql(&plan);
+                remote.sort();
+                expected_remote.sort_unstable();
                 if remote != expected_remote || !rendered.contains(runs) {
                     mismatches.push(format!("{sql}\n  remote SQL: {remote:?}\n{rendered}"));
                 }
             }
             assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        }
+
+        /// The unparser writes a relation of no rows as a `SELECT` without a `FROM`,
+        /// which returns one, so a plan that holds such a relation is not sent.
+        #[tokio::test]
+        async fn a_relation_of_no_rows_is_not_sent() {
+            use datafusion::logical_expr::EmptyRelation;
+
+            let ctx = context();
+            register_silent(&ctx);
+            let scan = ctx.table("r").await.expect("the table");
+            let none = LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(scan.schema().clone()),
+            });
+            let plan = LogicalPlanBuilder::from(scan.into_unoptimized_plan())
+                .union(none)
+                .expect("a union")
+                .build()
+                .expect("a plan");
+            let plan = ctx.execute_logical_plan(plan).await.expect("a dataframe");
+            let plan = plan.create_physical_plan().await.expect("a physical plan");
+            assert_eq!(
+                all_pushed_sql(&plan),
+                ["SELECT r.id, r.val FROM r"],
+                "{}",
+                rendered(&plan)
+            );
         }
 
         fn sort_on(name: &str, index: usize) -> Vec<PhysicalSortExpr> {
@@ -6614,7 +6666,7 @@ mod tests {
         async fn every_clause_moves_to_the_source_name_with_its_table() {
             assert_source_answers(("t_source", "u_source"), &[
                 "SELECT t.id, u.val FROM t JOIN u ON t.id = u.id AND t.val < u.val",
-                "SELECT a.id, b.val FROM t AS a JOIN u AS b ON a.id = b.id WHERE a.val IS NOT NULL",
+                "SELECT a.id, b.val FROM t AS a JOIN u AS b ON a.id = b.id WHERE a.val <> 'b'",
                 "SELECT u.val, count(t.id) AS n FROM t JOIN u ON t.id = u.id GROUP BY u.val HAVING count(t.id) > 1",
                 "SELECT t.id FROM t LEFT JOIN u ON t.val = u.val WHERE u.id IS NULL",
                 "SELECT t.id, row_number() OVER (ORDER BY t.id DESC) AS n FROM t",
@@ -6646,7 +6698,7 @@ mod tests {
                 &[
                     "WITH keys AS (SELECT 1 AS k UNION ALL SELECT 2 AS k) \
                  SELECT keys.k, (SELECT count(*) FROM u WHERE u.id > keys.k) AS n FROM keys",
-                    "SELECT 1 AS one WHERE EXISTS (SELECT 1 FROM t WHERE t.id = 2)",
+                    "SELECT 1 AS one WHERE EXISTS (SELECT 1 FROM t WHERE t.id > 1)",
                 ],
                 |(_, rows)| rows,
             )
