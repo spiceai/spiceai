@@ -397,30 +397,31 @@ struct CancelOnDrop {
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.calls.cancel();
-        // The first interrupt is sent here, because a runtime that is shutting down runs no new task.
         if !interrupt(&self.conn, &self.calls) {
             return;
         }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
         let (conn, calls) = (Arc::clone(&self.conn), Arc::clone(&self.calls));
         // An interrupt that arrives just before the call it is meant for has no effect, so it is
-        // repeated until the reader has left. Not on a blocking thread: stalled queries can hold all
-        // of those.
-        runtime.spawn(async move {
-            loop {
-                tokio::time::sleep(INTERRUPT_INTERVAL).await;
-                if !interrupt(&conn, &calls) {
-                    return;
+        // repeated until the reader has left. On a thread of its own: a repeated interrupt can wait
+        // for Oracle, stalled queries can hold every blocking thread, and a runtime that is shutting
+        // down runs no new task. A pool has few connections, so there are few of these threads.
+        let repeat = std::thread::Builder::new()
+            .name("oracle-interrupt".to_string())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(INTERRUPT_INTERVAL);
+                    if !interrupt(&conn, &calls) {
+                        return;
+                    }
                 }
-            }
-        });
+            });
+        if let Err(e) = repeat {
+            tracing::debug!("Failed to start a thread that interrupts a cancelled query: {e}");
+        }
     }
 }
 
-/// Interrupts the call the reader is inside, without waiting for Oracle, and returns whether it was
-/// inside one.
+/// Interrupts the call the reader is inside, and returns whether it was inside one.
 fn interrupt(conn: &oracle::Connection, calls: &OracleCalls) -> bool {
     calls.interrupt(|| {
         if let Err(e) = conn.break_execution() {
