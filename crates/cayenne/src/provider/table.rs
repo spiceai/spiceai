@@ -57827,7 +57827,7 @@ impl CayenneTableProvider {
             }
             for batch in self.visible_mem_tier_batches(&shard, None)? {
                 rows.removed = rows.removed.saturating_add(batch.num_rows() as u64);
-                let shown = self.shown_row_count(&batch, shown.as_ref())?;
+                let shown = Self::shown_row_count(&batch, shown.as_ref());
                 rows.shown = rows.shown.saturating_add(shown as u64);
             }
         }
@@ -57996,7 +57996,7 @@ impl CayenneTableProvider {
                     match visible {
                         Some(visible) => (
                             visible.num_rows(),
-                            self.shown_row_count(&visible, shown.as_ref())?,
+                            Self::shown_row_count(&visible, shown.as_ref()),
                         ),
                         None => (0, 0),
                     }
@@ -60912,12 +60912,12 @@ impl CayenneTableProvider {
                     let (kept, removed_rows) =
                         self.remove_inlined_rows_matching(visible_batch, &physical_filters)?;
                     entry_matched_rows += removed_rows;
-                    shown_deleted_rows += self.shown_rows_removed(
+                    shown_deleted_rows += Self::shown_rows_removed(
                         &visible,
                         kept.as_ref(),
                         removed_rows,
                         shown.as_ref(),
-                    )?;
+                    );
                     if let Some(batch) = kept {
                         remaining_rows += batch.num_rows();
                         rewritten_batches.push(batch);
@@ -60950,12 +60950,12 @@ impl CayenneTableProvider {
                         ))
                     })?;
                 entry_matched_rows += removed_rows;
-                shown_deleted_rows += self.shown_rows_removed(
+                shown_deleted_rows += Self::shown_rows_removed(
                     &visible,
                     filtered_batch.as_ref(),
                     removed_rows,
                     shown.as_ref(),
-                )?;
+                );
                 if let Some(batch) = filtered_batch {
                     remaining_rows += batch.num_rows();
                     rewritten_batches.push(batch);
@@ -61003,14 +61003,52 @@ impl CayenneTableProvider {
         Ok((rewrite, deleted_rows))
     }
 
-    /// `shown`, a delete's shown filter, planned to be asked of rows laid out
-    /// as the table's schema: inline rows and the rows of the in-memory tier.
+    /// The filter a `DELETE` statement counts by, of the rows it removes, those
+    /// a scan shows: the retention period's, written for the stored schema;
+    /// `None` with no period. Called inside the delete's hold of the table.
+    ///
+    /// The count fails no statement and decides no row it removes. Where the
+    /// filter cannot be evaluated ([`Self::counted_retention_keep_filter`])
+    /// the statement counts every row it removes, as with no period, and one
+    /// warning names the table and the cause.
+    pub(crate) fn shown_filter_of_a_delete(&self) -> Option<Expr> {
+        match self.counted_retention_keep_filter() {
+            Ok(filter) => filter,
+            Err(cause) => {
+                tracing::warn!(
+                    "{}",
+                    crate::provider::delete::uncounted_retention_filter_warning(
+                        self.table_name(),
+                        &cause
+                    )
+                );
+                None
+            }
+        }
+    }
+
+    /// The filter of the retention period as a delete counts by it; `None`
+    /// with no period.
     ///
     /// # Errors
     ///
-    /// A filter that fails with no row to ask
-    /// ([`crate::provider::delete::ShownFilter::answers_for_no_row`]), before
-    /// the delete reads a row.
+    /// A filter that cannot be written or planned for the stored schema, and
+    /// one that fails with no row to ask
+    /// ([`crate::provider::delete::ShownFilter::answers_for_no_row`]): it
+    /// fails whatever the rows are, so no row has a count by it.
+    fn counted_retention_keep_filter(&self) -> datafusion_common::Result<Option<Expr>> {
+        let schema = self.table_schema();
+        let Some(filter) = self.retention_keep_filter(&schema)? else {
+            return Ok(None);
+        };
+        if let Some(planned) = self.plan_shown_filter(Some(&filter))? {
+            planned.answers_for_no_row(&schema)?;
+        }
+        Ok(Some(filter))
+    }
+
+    /// `shown`, a delete's shown filter, planned to be asked of rows laid out
+    /// as the table's schema: inline rows and the rows of the in-memory tier.
     fn plan_shown_filter(
         &self,
         shown: Option<&Expr>,
@@ -61019,68 +61057,40 @@ impl CayenneTableProvider {
             return Ok(None);
         };
         let types = DFSchema::try_from(self.table_schema().as_ref().clone())?;
-        let planned = crate::provider::delete::ShownFilter::plan(
-            shown,
-            &types,
-            |shown| -> datafusion_common::Result<_> {
-                let coerced =
-                    self.coerce_filters_for_inlined_delete(std::slice::from_ref(shown))?;
-                Ok(self
-                    .build_physical_filters_for_inlined_delete(&coerced)?
-                    .pop())
-            },
-        )?;
-        if let Some(planned) = &planned {
-            planned.answers_for_no_row(&self.table_schema(), self.table_name())?;
-        }
-        Ok(planned)
+        crate::provider::delete::ShownFilter::plan(shown, &types, |shown| {
+            let coerced = self.coerce_filters_for_inlined_delete(std::slice::from_ref(shown))?;
+            Ok(self
+                .build_physical_filters_for_inlined_delete(&coerced)?
+                .pop())
+        })
     }
 
     /// How many rows of `batch` a delete counts as shown by `shown`
     /// ([`crate::provider::delete::ShownFilter::counts`]): every row with no
     /// filter.
-    ///
-    /// # Errors
-    ///
-    /// A filter that fails with no row to ask.
     fn shown_row_count(
-        &self,
         batch: &RecordBatch,
         shown: Option<&crate::provider::delete::ShownFilter>,
-    ) -> Result<usize> {
+    ) -> usize {
         let Some(shown) = shown else {
-            return Ok(batch.num_rows());
+            return batch.num_rows();
         };
-        shown
-            .counts(batch, &AtomicU64::new(0))
-            .map(|counts| counts.true_count())
-            .map_err(|source| Error::UnevaluableRetentionFilter {
-                table: self.table_name().to_string(),
-                source,
-            })
+        shown.counts(batch, &AtomicU64::new(0)).true_count()
     }
 
     /// Of the `removed` rows a delete took out of `before`, leaving `after`,
     /// how many `shown` is TRUE for: all of them with no filter.
-    ///
-    /// # Errors
-    ///
-    /// A filter that fails with no row to ask.
     fn shown_rows_removed(
-        &self,
         before: &RecordBatch,
         after: Option<&RecordBatch>,
         removed: usize,
         shown: Option<&crate::provider::delete::ShownFilter>,
-    ) -> Result<usize> {
+    ) -> usize {
         if shown.is_none() || removed == 0 {
-            return Ok(removed);
+            return removed;
         }
-        let left = match after {
-            Some(after) => self.shown_row_count(after, shown)?,
-            None => 0,
-        };
-        Ok(self.shown_row_count(before, shown)?.saturating_sub(left))
+        let left = after.map_or(0, |after| Self::shown_row_count(after, shown));
+        Self::shown_row_count(before, shown).saturating_sub(left)
     }
 
     fn coerce_filters_for_inlined_delete(
@@ -105926,122 +105936,138 @@ mod tests {
     }
 
     /// A `DELETE` statement on a table whose filter of the period cannot be
-    /// evaluated, whatever the rows are, fails with an error that names the
-    /// table, and removes no row: the table holds every row it held, and a
-    /// scan shows the rows it showed. So it is wherever the table keeps its
-    /// rows (data files, inline, memory), with a primary key and without one,
-    /// and for a statement with a filter and, on a table with a key, with
-    /// none.
+    /// evaluated, whatever the rows are, succeeds. It removes the rows it
+    /// matches and counts every one of them, as on a table with no period, and
+    /// the warning it logs names the table and the cause. So it is wherever
+    /// the table keeps its rows (data files, inline, memory), with a primary
+    /// key and without one, and for a statement with a filter and, on a table
+    /// with a key, with none.
     ///
     /// Ids 1 and 2 are after the cutoff, id 3 has no time and id 4 is before
-    /// the cutoff, so a scan shows ids 1, 2 and 3. The filter compares the
-    /// time with a text that is no time, read as a timestamp by a function:
-    /// it fails with no row to ask. A filter that reads the text with a cast
-    /// never reaches a delete, as simplifying it fails.
+    /// the cutoff, so a scan shows ids 1, 2 and 3: a statement that matches
+    /// every row counts 3 by the filter of the period, and 4 with no filter.
+    /// The filter compares the time with a text that is no time. Read as a
+    /// timestamp by a function, it is written and fails with no row to ask;
+    /// read by a cast, it fails as it is simplified, and is not written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_delete_statement_fails_when_the_filter_of_its_period_cannot_be_evaluated() {
+    async fn a_delete_statement_counts_the_rows_it_removes_when_the_filter_of_its_period_cannot_be_evaluated()
+     {
+        use crate::provider::delete::{ShownFilterAsks, uncounted_retention_filter_warning};
+        use arrow::datatypes::TimeUnit;
         use datafusion::functions::datetime::expr_fn::to_timestamp_micros;
         use datafusion::prelude::SessionConfig;
-        use datafusion_expr::{col, lit};
+        use datafusion_expr::{cast, col, lit};
         use util::session_state::with_statement_delete;
-
-        /// Whether `failure` is, or is caused by, the refusal of the filter
-        /// of `table`.
-        fn refuses_the_filter_of(
-            failure: &datafusion_common::DataFusionError,
-            table: &str,
-        ) -> bool {
-            let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(failure);
-            while let Some(error) = cause {
-                if let Some(crate::provider::Error::UnevaluableRetentionFilter {
-                    table: named,
-                    ..
-                }) = error.downcast_ref::<crate::provider::Error>()
-                {
-                    return named == table;
-                }
-                cause = error.source();
-            }
-            false
-        }
 
         let rows = [(1, Some(10)), (2, Some(20)), (3, None), (4, Some(-10))];
         let mut tables = 0;
         let mut wrong = Vec::new();
-        for kept_in in [RowsKeptIn::Files, RowsKeptIn::Inline, RowsKeptIn::Memory] {
-            for (key, filters) in [
-                (FixedCutoffKey::None, vec![col("id").gt(lit(0_i64))]),
-                (FixedCutoffKey::Upsert, vec![col("id").gt(lit(0_i64))]),
-                (FixedCutoffKey::Upsert, vec![]),
-            ] {
-                tables += 1;
-                let ctx = SessionContext::new();
-                let name =
-                    format!("no_answer_{kept_in:?}_{key:?}_{}", filters.len()).to_lowercase();
-                let (mut provider, catalog, _dir) =
-                    create_table_that_keeps_rows_in(&name, kept_in, key, &ctx).await;
-                write_rows_kept_in(&provider, kept_in, &rows).await;
-                let held = (
-                    provider.cached_inlined_row_count(),
-                    provider.mem_tier.total_rows(),
-                );
-                match kept_in {
-                    RowsKeptIn::Files => {
-                        assert_eq!(held, (0, 0), "{name}: the rows are in data files");
-                    }
-                    RowsKeptIn::Inline => assert_eq!(held, (4, 0), "{name}: the rows are inline"),
-                    RowsKeptIn::Memory => assert_eq!(held.1, 4, "{name}: the rows are in memory"),
-                }
-                assert_eq!(
-                    scan_ids(&provider).await,
-                    vec![1, 2, 3],
-                    "{name}: the rows a scan shows"
-                );
-
-                let real = provider.time_retention_filter_builder.clone();
-                provider.time_retention_filter_builder = real.clone().map(|builder| {
-                    builder.answering(
-                        col("t")
-                            .gt_eq(to_timestamp_micros(vec![lit("not-a-date")]))
-                            .or(col("t").is_null()),
+        for read_by_a_cast in [false, true] {
+            for kept_in in [RowsKeptIn::Files, RowsKeptIn::Inline, RowsKeptIn::Memory] {
+                for (key, filters) in [
+                    (FixedCutoffKey::None, vec![col("id").gt(lit(0_i64))]),
+                    (FixedCutoffKey::Upsert, vec![col("id").gt(lit(0_i64))]),
+                    (FixedCutoffKey::Upsert, vec![]),
+                ] {
+                    tables += 1;
+                    let ctx = SessionContext::new();
+                    let name = format!(
+                        "uncounted_{kept_in:?}_{key:?}_{}_{read_by_a_cast}",
+                        filters.len()
                     )
-                });
-                let statement =
-                    SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
-                let outcome = match provider.delete_from(&statement.state(), filters).await {
-                    Ok(plan) => collect(plan, statement.task_ctx())
-                        .await
-                        .map(|batches| update_count(&batches)),
-                    Err(error) => Err(error),
-                };
-                let refused = outcome.as_ref().is_err_and(|failure| {
-                    refuses_the_filter_of(failure, &name)
-                        && failure.to_string().contains("not-a-date")
-                });
+                    .to_lowercase();
+                    let (mut provider, catalog, _dir) =
+                        create_table_that_keeps_rows_in(&name, kept_in, key, &ctx).await;
+                    write_rows_kept_in(&provider, kept_in, &rows).await;
+                    let held = (
+                        provider.cached_inlined_row_count(),
+                        provider.mem_tier.total_rows(),
+                    );
+                    match kept_in {
+                        RowsKeptIn::Files => {
+                            assert_eq!(held, (0, 0), "{name}: the rows are in data files");
+                        }
+                        RowsKeptIn::Inline => {
+                            assert_eq!(held, (4, 0), "{name}: the rows are inline");
+                        }
+                        RowsKeptIn::Memory => {
+                            assert_eq!(held.1, 4, "{name}: the rows are in memory");
+                        }
+                    }
+                    assert_eq!(
+                        scan_ids(&provider).await,
+                        vec![1, 2, 3],
+                        "{name}: the rows a scan shows"
+                    );
 
-                provider.time_retention_filter_builder = real;
-                let shown = scan_ids(&provider).await;
-                let held_after = (
-                    provider.cached_inlined_row_count(),
-                    provider.mem_tier.total_rows(),
-                );
-                // Rows in memory are this provider's alone: no other reads them.
-                let stored = if kept_in == RowsKeptIn::Memory {
-                    vec![1, 2, 3, 4]
-                } else {
-                    stored_ids(&catalog, &name, &ctx).await
-                };
-                if !refused || shown != [1, 2, 3] || held_after != held || stored != [1, 2, 3, 4] {
-                    wrong.push(format!(
-                        "{name}: {:?}; a scan then shows {shown:?}; inline and memory rows \
-                         {held_after:?}, were {held:?}; stored {stored:?}",
-                        outcome.map_err(|failure| failure.to_string())
+                    let no_time = if read_by_a_cast {
+                        cast(
+                            lit("not-a-date"),
+                            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                        )
+                    } else {
+                        to_timestamp_micros(vec![lit("not-a-date")])
+                    };
+                    let real = provider.time_retention_filter_builder.clone();
+                    provider.time_retention_filter_builder = real.clone().map(|builder| {
+                        builder.answering(col("t").gt_eq(no_time).or(col("t").is_null()))
+                    });
+                    let written = provider
+                        .retention_keep_filter(&provider.table_schema())
+                        .is_ok();
+                    let warning = match provider.counted_retention_keep_filter() {
+                        Ok(filter) => format!("no warning: the filter is {filter:?}"),
+                        Err(cause) => uncounted_retention_filter_warning(&name, &cause),
+                    };
+                    let warned = warning.starts_with(&format!(
+                        "Failed to evaluate the filter of the retention period of table '{name}' (Cayenne), so the number of rows this DELETE reports includes rows the retention period may hide from queries. Every row the DELETE matches is deleted."
+                    )) && warning.contains("not-a-date");
+                    let counted_by = provider.shown_filter_of_a_delete();
+
+                    provider.take_delete_shown_filter_asks();
+                    let statement = SessionContext::new_with_config(with_statement_delete(
+                        SessionConfig::new(),
                     ));
+                    let outcome = match provider.delete_from(&statement.state(), filters).await {
+                        Ok(plan) => collect(plan, statement.task_ctx())
+                            .await
+                            .map(|batches| update_count(&batches)),
+                        Err(error) => Err(error),
+                    }
+                    .map_err(|failure| failure.to_string());
+                    let asks = provider.take_delete_shown_filter_asks();
+
+                    // With no period a scan shows every row the table holds.
+                    provider.time_retention_filter_builder = None;
+                    let held_by_the_table = scan_ids(&provider).await;
+                    provider.time_retention_filter_builder = real;
+                    let shown = scan_ids(&provider).await;
+                    // Rows in memory are this provider's alone: no other reads them.
+                    let stored = if kept_in == RowsKeptIn::Memory {
+                        Vec::new()
+                    } else {
+                        stored_ids(&catalog, &name, &ctx).await
+                    };
+                    if outcome != Ok(4)
+                        || written == read_by_a_cast
+                        || !warned
+                        || counted_by.is_some()
+                        || asks != ShownFilterAsks::default()
+                        || !held_by_the_table.is_empty()
+                        || !shown.is_empty()
+                        || !stored.is_empty()
+                    {
+                        wrong.push(format!(
+                            "{name}: {outcome:?}; written {written}; warning `{warning}`; counted by \
+                             {counted_by:?}; {asks:?}; the table then holds \
+                             {held_by_the_table:?}, a scan shows {shown:?}, stored {stored:?}"
+                        ));
+                    }
                 }
             }
         }
-        assert_eq!(tables, 9);
-        assert!(wrong.is_empty(), "{} of 9 tables: {wrong:#?}", wrong.len());
+        assert_eq!(tables, 18);
+        assert!(wrong.is_empty(), "{} of 18 tables: {wrong:#?}", wrong.len());
     }
 
     /// The time column of a table with a retention period is widened while the

@@ -189,7 +189,7 @@ impl<'a> ShownPositions<'a> {
         let rows = arrow::compute::concat_batches(&self.schema, &self.waiting)?;
         self.waiting.clear();
         self.waiting_rows = 0;
-        let shown = self.shown.of(&rows)?;
+        let shown = self.shown.of(&rows);
         let positions = rows
             .columns()
             .last()
@@ -858,7 +858,7 @@ impl CayenneDeletionSink {
         read.extend(shown.clone());
         let (_, schema) = self.filtered_delete_projection(&read)?;
         let filters = Self::build_physical_filters(&rest, &schema)?;
-        let shown = ShownRows::plan(shown.as_ref(), &schema, &self.table_metadata.table_name)?;
+        let shown = ShownRows::plan(shown.as_ref(), &schema)?;
         Ok(PositionFilter::DataFusion(DataFusionPositionFilter {
             pushed,
             schema,
