@@ -36,6 +36,7 @@ use futures::StreamExt;
 use snafu::ResultExt;
 
 use super::{
+    SourceColumns,
     connection_manager::SqlServerConnectionPool,
     dialect::{MsSqlDialect, quote_identifier, quote_table_reference},
     is_text_type,
@@ -49,6 +50,7 @@ use async_stream::try_stream;
 pub struct SqlServerExecPlan {
     projected_schema: SchemaRef,
     table_reference: TableReference,
+    source_columns: Arc<SourceColumns>,
     pool: Arc<SqlServerConnectionPool>,
     filters: Vec<Expr>,
     limit: Option<usize>,
@@ -78,6 +80,7 @@ impl SqlServerExecPlan {
         projections: Option<&Vec<usize>>,
         schema: &SchemaRef,
         table_reference: &TableReference,
+        source_columns: Arc<SourceColumns>,
         pool: Arc<SqlServerConnectionPool>,
         filters: &[Expr],
         limit: Option<usize>,
@@ -87,6 +90,7 @@ impl SqlServerExecPlan {
         Ok(Self {
             projected_schema: Arc::clone(&projected_schema),
             table_reference: table_reference.clone(),
+            source_columns,
             pool,
             filters: filters.to_vec(),
             limit,
@@ -236,6 +240,7 @@ impl ExecutionPlan for SqlServerExecPlan {
         Some(Arc::new(SqlServerExecPlan {
             projected_schema: Arc::clone(&self.projected_schema),
             table_reference: self.table_reference.clone(),
+            source_columns: Arc::clone(&self.source_columns),
             pool: Arc::clone(&self.pool),
             filters: self.filters.clone(),
             limit,
@@ -307,6 +312,7 @@ impl ExecutionPlan for SqlServerExecPlan {
         let new_plan = SqlServerExecPlan {
             projected_schema: Arc::clone(&self.projected_schema),
             table_reference: self.table_reference.clone(),
+            source_columns: Arc::clone(&self.source_columns),
             pool: Arc::clone(&self.pool),
             filters: self.filters.clone(),
             limit: self.limit,
@@ -340,7 +346,12 @@ impl ExecutionPlan for SqlServerExecPlan {
 
         let schema = self.schema();
 
-        Ok(query_arrow(Arc::clone(&self.pool), sql, &schema))
+        Ok(query_arrow(
+            Arc::clone(&self.pool),
+            sql,
+            &schema,
+            Arc::clone(&self.source_columns),
+        ))
     }
 }
 
@@ -348,6 +359,7 @@ fn query_arrow(
     pool: Arc<SqlServerConnectionPool>,
     sql: String,
     projected_schema: &SchemaRef,
+    source_columns: Arc<SourceColumns>,
 ) -> SendableRecordBatchStream {
     tracing::debug!("Executing sql: {sql}");
 
@@ -358,8 +370,7 @@ fn query_arrow(
         let query_res = conn
             .simple_query(sql)
             .await
-            .boxed()
-            .context(ConnectionPoolSnafu)
+            .context(QuerySnafu)
             .map_err(to_datafusion_err)?
             .into_row_stream();
 
@@ -372,7 +383,7 @@ fn query_arrow(
                 .context(QuerySnafu)
                 .map_err(to_datafusion_err)?;
 
-            yield rows_to_arrow(&rows, &schema)
+            yield rows_to_arrow(&rows, &schema, &source_columns)
                 .map_err(to_datafusion_err)?;
         }
     };

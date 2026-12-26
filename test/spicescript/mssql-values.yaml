@@ -1,7 +1,3 @@
-# Known failing: `DATETIME` is cut to the millisecond instead of rounded, so
-# .007 reads .006. A `CHAR` loses every trailing white-space character, not
-# only its padding, and one in a UTF-8 collation keeps its padding, so an
-# equality on it returns no rows.
 name: mssql-values
 duration: 30s
 description: >

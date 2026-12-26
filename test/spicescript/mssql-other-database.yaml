@@ -1,6 +1,3 @@
-# Known failing: the columns of `mssql:<database>.<schema>.<table>` are looked up
-# in the database the dataset connects to, not in the one `from` names. The
-# table is not found, or takes the columns of a table with its name.
 name: mssql-other-database
 duration: 50s
 description: >
