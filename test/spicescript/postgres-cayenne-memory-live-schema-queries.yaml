@@ -8,6 +8,8 @@ description: >
   integer to bigint epoch seconds, keeps answering with the rows the period
   shows, under CDC in memory and in files and under a full refresh. Its
   retention check keeps deleting the expired rows a table holds in memory.
+  A query that names a column the source added answers from the rows a
+  table took into memory before the column and after it.
 sources:
   src: { kind: postgres }
 spicepod:
@@ -193,3 +195,13 @@ steps:
   - assert-log: { count: { 'Evicted 1 records for checked_memory': '>=2' } }
     eventually: 30s
   - assert-log: { lacks: ['Error running retention check'] }
+  # The source adds a column. The table keeps ids 1 to 4 in memory as it took
+  # them, with no such column, and takes id 5 with it. Queries that name the
+  # new column, alone, with another, in a filter and in a count, answer as
+  # PostgreSQL does, with no restart.
+  - source-exec: { src: "ALTER TABLE w ADD COLUMN note text; INSERT INTO w VALUES (5, 2.5, 'five')" }
+  - query: SELECT id, note FROM w ORDER BY id
+    eventually: 30s
+  - query: SELECT note FROM w ORDER BY note
+  - query: SELECT id FROM w WHERE note IS NULL ORDER BY id
+  - query: SELECT count(*) AS n, count(note) AS noted FROM w
