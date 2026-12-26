@@ -7241,18 +7241,19 @@ mod tests {
     /// A scan with a limit, a filter and an alias is a derived table, named by the alias only.
     #[test]
     fn a_column_of_a_limited_scan_names_no_table_out_of_scope() {
+        use datafusion::logical_expr::TableScanBuilder;
+
         let fields = ["id", "amount"].map(|name| Field::new(name, DataType::Int32, false));
-        let plan = LogicalPlanBuilder::scan_with_filters_fetch(
-            "orders",
-            table_source(fields.to_vec()),
-            Some(vec![0, 1]),
-            vec![col("orders.id").gt(lit(1))],
-            Some(1),
-        )
-        .and_then(|scan| scan.project(vec![col("orders.id")]))
-        .and_then(|project| project.alias("o"))
-        .and_then(LogicalPlanBuilder::build)
-        .expect("build the plan");
+        let plan = TableScanBuilder::new("orders", table_source(fields.to_vec()))
+            .with_projection(Some(vec![0, 1]))
+            .with_filters(vec![col("orders.id").gt(lit(1))])
+            .with_fetch(Some(1))
+            .build()
+            .and_then(LogicalPlanBuilder::table_scan)
+            .and_then(|scan| scan.project(vec![col("orders.id")]))
+            .and_then(|project| project.alias("o"))
+            .and_then(LogicalPlanBuilder::build)
+            .expect("build the plan");
         let sent = unparse_with("default", &DefaultDialect {}, &plan);
         let sqlite = rusqlite::Connection::open_in_memory().expect("open SQLite");
         sqlite
@@ -7267,15 +7268,15 @@ mod tests {
     /// written with the name of the table, which its alias hides.
     #[test]
     fn a_filter_kept_above_an_aliased_scan_names_the_alias() {
+        use datafusion::logical_expr::TableScanBuilder;
+
         let orders = |filters| {
             let fields = ["id", "amount"].map(|name| Field::new(name, DataType::Int32, false));
-            LogicalPlanBuilder::scan_with_filters(
-                "orders",
-                table_source(fields.to_vec()),
-                None,
-                filters,
-            )
-            .expect("scan orders")
+            TableScanBuilder::new("orders", table_source(fields.to_vec()))
+                .with_filters(filters)
+                .build()
+                .and_then(LogicalPlanBuilder::table_scan)
+                .expect("scan orders")
         };
         let plan = orders(vec![col("orders.id").gt(lit(1))])
             .filter(col("orders.amount").lt(lit(9)))
