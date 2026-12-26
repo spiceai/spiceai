@@ -127,7 +127,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
 | [iceberg-rust](#iceberg-rust) | `e346482a8afec23659874ad51d110332e51facda` | `spiceai-0.11.0-df-55` |
 | [llama.cpp](#llamacpp) | `ae6713cbe257c75bb191108f83a2f7aeb0d50d9e` | `spiceai-v1.3.0` |
-| [mistral.rs](#mistralrs-and-text-embeddings-inference) | `56589e63f58b703cb98c9de22211198f77bb0eac` | `spiceai` |
+| [mistral.rs](#mistralrs-and-text-embeddings-inference) | `6beceecdbb0e787eaf92f423040fb9ca9ea029ae` | `spiceai` |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
 | [orc-rust](#orc-rust) | `d9632e7ae973456c81c660c04e5f55cc86489bcb` | `spiceai-0.9` |
 | [reqwest-eventsource](#dependency-only-forks) | `eb11e695128ce264bf05e4220ce2311c25992c73` | `spiceai` |
@@ -1194,8 +1194,9 @@ ring collectives over RDMA, spiceai/mistral.rs#54, squash-merged as `2f58f444`, 
 DeepSeek-V4 DSML tool-call parser, spiceai/mistral.rs#55, squash-merged as
 `e40436e4`, the candle pin at `zip` 9.1, and spiceai/mistral.rs#58, squash-merged as
 `d7ddf3bb`, Mistral's `[THINK]` reasoning, spiceai/mistral.rs#59, squash-merged as `aaf0209e`, Gemma and
-Gemma 2 tying `lm_head` to the embeddings, and spiceai/mistral.rs#62, commit `56589e63`, sysinfo 0.38.4,
-so `git diff v0.9.4 56589e63` is the whole fork delta. #47 built it in 32 commits. The first replays the Spice patches from the
+Gemma 2 tying `lm_head` to the embeddings, spiceai/mistral.rs#61, squash-merged as `de945648`, the MXFP4
+expert gather's shared input row, and spiceai/mistral.rs#62, merged as `6beceecd`, sysinfo 0.38.4,
+so `git diff v0.9.4 6beceecd` is the whole fork delta. #47 built it in 32 commits. The first replays the Spice patches from the
 `v0.9.0` line: `glm-dsa`
 GGUF loading, the i-quant MoE fallback, ring tensor parallelism past two ranks,
 multi-node NCCL on the GGUF path, and the `spiceai/candle` pin. The rest add the GGUF
@@ -1234,6 +1235,7 @@ rather than by taking them. A re-cut cannot lose what the fork does not carry.
 | `mistral.rs`: GGUF `eot_token_id` and `eom_token_id` stop generation, as `eos_token_id` does | GLM-5.3-Flash's reply runs past `<|user|>` into an invented next turn until `max_tokens` | silent (wrong text) | **GAP** |
 | `mistral.rs`: a `distributed` build serves a single-node model, and a ring head keeps a second request queued while one runs | A model without `distributed_backend` never finishes loading in a `distributed` build, and a second request to a ring deadlocks every rank at the next all-reduce | load failure / hang | **GAP** |
 | `mistral.rs`: Gemma and Gemma 2 configs without `tie_word_embeddings` tie `lm_head` to the token embeddings, as Hugging Face's `GemmaConfig` and `Gemma2Config` default it (spiceai/mistral.rs#59) | `google/gemma-2-2b-it` and `google/gemma-2b-it`, whose `config.json` omits the key and which ship no `lm_head.weight`, fail to load with ``Missing required tensor(s) for replicated_linear at prefix `lm_head` `` | load failure | guarded in the fork, not here: `a_config_without_tie_word_embeddings_ties_lm_head_to_the_embeddings` in `models/gemma.rs` and `models/gemma2.rs`; here, `models::hf::huggingface_test_gemma_chat_completion` in the nightly `integration tests (models)` |
+| `mistral.rs`: the MXFP4 expert gather takes one input row per token as `[tokens, 1, k]` with `[tokens, topk]` indices, as gpt-oss passes it, and the CPU fallback refuses an input that does not match its indices (spiceai/mistral.rs#61) | `openai/gpt-oss-20b` fails its first request on Metal with `Input/indices mismatch: input dims=[68, 1, 2880], indices dims=[68, 4]`; on the CPU fallback it returns one expert's output per token where `topk` are chosen | crash (Metal) / silent (wrong data, CPU) | **GAP** — guarded in the fork, not here: `mxfp4::tests::gather_with_a_single_input_row_per_token_matches_a_dense_matmul_per_expert`, its `metal_` twin and `gather_refuses_an_input_whose_experts_do_not_match_the_indices` (`mistralrs-quant/src/mxfp4/mod.rs`); see [Open gaps](#open-gaps) |
 | `mistral.rs`: sysinfo 0.38.4, whose available memory on macOS does not subtract compressed pages as 0.36.1 does (spiceai/mistral.rs#62) | On a Mac with much compressed memory no model loads on the CPU: `cannot fit … within 0 MB of usable capacity` | load failure | **GAP** — `local_model_files` in `crates/llms` fails only on such a machine |
 | `text-embeddings-inference`: Spice integration + candle re-pointing | Local embedding models fail to load | build | compile-guarded |
 | `text-embeddings-inference`: pooling/model-loading fixes | Embeddings differ from the reference implementation | silent (wrong vectors) | **GAP** |
@@ -1399,7 +1401,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**149 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**150 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1424,13 +1426,15 @@ They are not equal in consequence; this is the order to close them in.
    at world size 3, with no error. A guard needs either a 3-rank ring in a test
    or the collective run over a fake transport from this repo.
 3. `mistral.rs` chat-template defaults, GGUF end-of-turn tokens, the
-   `deepseek41` decode fixes, and the DSML tool-call parser — four rows. Losing the
+   `deepseek41` decode fixes, and the DSML tool-call parser — four rows (a fifth is added below). Losing the
    first renders every template with thinking on, so DeepSeek-V4.1 returns an empty
    `content`; losing the second lets GLM-5.3-Flash run past the end of its turn;
    losing the third makes DeepSeek-V4.1 degenerate after a few tokens; losing the
    fourth returns DeepSeek-V4's tool calls as markup in `content`. The fork's own
    tests guard the third and fourth, and only run there. A guard needs a GGUF-loaded model in a test here; today's
-   evidence is the three models served on the 3-node DGX Spark cluster.
+   evidence is the three models served on the 3-node DGX Spark cluster. A fifth row, the MXFP4 expert gather's shared
+   input row (fork PR #61), is guarded by the fork's own tests too: losing it fails `openai/gpt-oss-20b`'s first request
+   on Metal and drops all but one chosen expert on the CPU fallback. A guard needs `openai/gpt-oss-20b` loaded in a test here.
 4. `snowflake-rs` chunked JSON responses and the order of a streamed result's batches, two rows —
    a large JSON-format result comes back truncated, or a result comes back in the wrong order.
    Neither needs a Snowflake account: `SnowflakeApiBuilder::with_client` takes a client with
