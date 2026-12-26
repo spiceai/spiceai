@@ -2355,6 +2355,93 @@ mod tests {
     }
 
     /// A state rebuilt from its checkpoint equals it.
+    /// A chain of replaced snapshots, each kept as a delta from the next and
+    /// naming the one file the next dropped, as a table replaced many times
+    /// keeps them: forgetting file `j` forgets `c0` to `cj` (`cj` names it, and
+    /// every older one resolves through `cj`) and keeps every newer one with
+    /// the files it was built with.
+    #[test]
+    fn forgetting_a_file_of_a_chain_forgets_exactly_the_snapshots_resolving_through_it() {
+        const CHAIN: usize = 40;
+        const LIVE: usize = 3;
+        let file = |k: usize| format!("f{k:03}");
+        let built = |k: usize| -> Vec<String> { (k..k + LIVE).map(file).collect() };
+        let entries = |k: usize| -> Vec<FileEntry> {
+            (k..k + LIVE)
+                .map(|i| entry(&file(i), i64::try_from(i).expect("fits") + 1))
+                .collect()
+        };
+        let mut chain = DatasetState::default();
+        commit(
+            &mut chain,
+            vec![Action::new(Kind::CreateTable(CreateTable {
+                table_id: TABLE.into(),
+                name: TABLE.into(),
+                path: "data".into(),
+                current_snapshot_id: "c0".into(),
+                ..CreateTable::default()
+            }))],
+        );
+        commit(&mut chain, vec![add("c0", entries(0), false)]);
+        for k in 1..=CHAIN {
+            let id = format!("c{k}");
+            commit(
+                &mut chain,
+                vec![add(&id, entries(k), false), set_current(&id)],
+            );
+        }
+        let table = &chain.tables[TABLE];
+        let replaced: BTreeSet<String> = table.replaced.keys().map(ToString::to_string).collect();
+        let expected: BTreeSet<String> = (0..CHAIN).map(|k| format!("c{k}")).collect();
+        assert_eq!(
+            replaced, expected,
+            "precondition: c0 to c39 are kept replaced"
+        );
+        let retired: BTreeSet<&str> = table.retired.keys().map(String::as_str).collect();
+        let expected: Vec<String> = (0..CHAIN).map(file).collect();
+        assert_eq!(
+            retired,
+            expected.iter().map(String::as_str).collect(),
+            "precondition: each replacement retired the file it dropped"
+        );
+
+        for j in [0, 1, CHAIN / 2, CHAIN - 2, CHAIN - 1] {
+            let mut state = chain.clone();
+            commit(
+                &mut state,
+                vec![Action::new(Kind::ForgetRetired(p::FileKeys {
+                    table_id: TABLE.into(),
+                    keys: vec![file(j)],
+                }))],
+            );
+            let table = &state.tables[TABLE];
+            let kept: BTreeSet<String> = table.replaced.keys().map(ToString::to_string).collect();
+            let expected: BTreeSet<String> = (j + 1..CHAIN).map(|k| format!("c{k}")).collect();
+            assert_eq!(
+                kept,
+                expected,
+                "forgetting {} keeps exactly the newer snapshots",
+                file(j)
+            );
+            for k in 0..=j {
+                assert_eq!(
+                    table.snapshot_manifest(&format!("c{k}")),
+                    None,
+                    "forgetting {} forgets c{k}",
+                    file(j)
+                );
+            }
+            for k in j + 1..=CHAIN {
+                let paths: Vec<String> = names(&state, &format!("c{k}"))
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .collect();
+                assert_eq!(paths, built(k), "c{k} keeps the files it was built with");
+            }
+            assert_replays(&state);
+        }
+    }
+
     fn assert_replays(state: &DatasetState) {
         let root = state_as_root(state);
         let decoded = Record::decode(root.encode_to_vec().as_slice()).expect("decode");
