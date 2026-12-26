@@ -1,9 +1,12 @@
 name: postgres-cayenne-memory-live-schema-queries
-duration: 6s
+duration: 5s
 description: >
   Concurrent queries keep serving during a PostgreSQL CDC column widening
   from integer to double precision. The invariant query has the same exact
   answer before and after; PostgreSQL supplies the final rows and types.
+  A dataset with a retention period whose time column is widened, from
+  integer to bigint epoch seconds, keeps answering with the rows the period
+  shows, under CDC in memory and in files and under a full refresh.
 sources:
   src: { kind: postgres }
 spicepod:
@@ -18,10 +21,42 @@ spicepod:
       params: ${sources.src.params}
       on_schema_change: sync_all_columns
       acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: changes, primary_key: id }
+    # A retention period of one hour on `ts`, epoch seconds. Every query of these
+    # carries the period's filter, which compares `ts` with a number of its type.
+    - &kept
+      from: postgres:public.kept_memory
+      name: kept_memory
+      params: ${sources.src.params}
+      on_schema_change: sync_all_columns
+      time_column: ts
+      time_format: unix_seconds
+      acceleration: &kept_acceleration
+        enabled: true
+        engine: cayenne
+        mode: memory
+        refresh_mode: changes
+        primary_key: id
+        retention_period: 1h
+        retention_check_enabled: false
+    - { <<: *kept, from: postgres:public.kept_file, name: kept_file, acceleration: { <<: *kept_acceleration, mode: file } }
+    - { <<: *kept, from: postgres:public.kept_full, name: kept_full, acceleration: { <<: *kept_acceleration, mode: file, refresh_mode: full } }
 defaults:
   expect: { oracle: src }
 steps:
   - source-exec: { src: 'CREATE TABLE w (id bigint PRIMARY KEY, k integer); INSERT INTO w VALUES (1,10),(2,20),(3,30)' }
+  # Of each `kept` table's rows the period shows id 2, a day ahead, and id 3,
+  # which has no time; id 1 is a day old.
+  - source-exec:
+      src: |
+        CREATE TABLE kept_memory (id integer PRIMARY KEY, ts integer);
+        INSERT INTO kept_memory VALUES
+          (1, extract(epoch FROM now())::integer - 86400),
+          (2, extract(epoch FROM now())::integer + 86400),
+          (3, NULL);
+        CREATE TABLE kept_file (LIKE kept_memory INCLUDING ALL);
+        INSERT INTO kept_file SELECT * FROM kept_memory;
+        CREATE TABLE kept_full (LIKE kept_memory INCLUDING ALL);
+        INSERT INTO kept_full SELECT * FROM kept_memory;
   - start: {}
   - query: SELECT * FROM w
   - explain: &read_seed_rows |
@@ -90,3 +125,46 @@ steps:
   - stop-background: fractional_row
   - stop-background: weighted_rows
   - stop-background: formatted_row
+  # The time column of a retention period is widened. The rows of the wide type
+  # are id 4, a day old, ids 5 and 7, ahead, and id 6, which has no time: with
+  # ids 2 and 3 a query shows five of the seven rows the source holds.
+  - query: &kept_memory_shown SELECT id FROM kept_memory ORDER BY id
+    oracle-sql: &kept_memory_oracle SELECT id FROM kept_memory WHERE ts >= extract(epoch FROM now()) - 3600 OR ts IS NULL ORDER BY id
+    eventually: 30s
+  - query: &kept_file_shown SELECT id FROM kept_file ORDER BY id
+    oracle-sql: &kept_file_oracle SELECT id FROM kept_file WHERE ts >= extract(epoch FROM now()) - 3600 OR ts IS NULL ORDER BY id
+    eventually: 30s
+  - query: &kept_full_shown SELECT id FROM kept_full ORDER BY id
+    oracle-sql: &kept_full_oracle SELECT id FROM kept_full WHERE ts >= extract(epoch FROM now()) - 3600 OR ts IS NULL ORDER BY id
+    eventually: 30s
+  - query: SELECT (SELECT count(*) FROM kept_memory) AS memory, (SELECT count(*) FROM kept_file) AS file, (SELECT count(*) FROM kept_full) AS full_refresh
+    expect: { rows: [['2', '2', '2']] }
+  - source-exec:
+      src:
+        - ALTER TABLE kept_memory ALTER COLUMN ts TYPE bigint
+        - ALTER TABLE kept_file ALTER COLUMN ts TYPE bigint
+        - ALTER TABLE kept_full ALTER COLUMN ts TYPE bigint
+        - |
+          INSERT INTO kept_memory VALUES
+            (4, extract(epoch FROM now())::bigint - 86400),
+            (5, extract(epoch FROM now())::bigint + 86400),
+            (6, NULL),
+            (7, extract(epoch FROM now())::bigint + 3600)
+        - INSERT INTO kept_file SELECT * FROM kept_memory WHERE id > 3
+        - INSERT INTO kept_full SELECT * FROM kept_memory WHERE id > 3
+  - refresh: kept_full
+  - query: *kept_memory_shown
+    oracle-sql: *kept_memory_oracle
+    eventually: 30s
+  - query: *kept_file_shown
+    oracle-sql: *kept_file_oracle
+    eventually: 30s
+  - query: *kept_full_shown
+    oracle-sql: *kept_full_oracle
+    eventually: 30s
+  - query: SELECT arrow_typeof(ts) AS kind, count(*) AS n FROM kept_memory GROUP BY arrow_typeof(ts)
+    expect: { rows: [['Int64', '5']] }
+  - query: SELECT arrow_typeof(ts) AS kind, count(*) AS n FROM kept_file GROUP BY arrow_typeof(ts)
+    expect: { rows: [['Int64', '5']] }
+  - query: SELECT arrow_typeof(ts) AS kind, count(*) AS n FROM kept_full GROUP BY arrow_typeof(ts)
+    expect: { rows: [['Int64', '5']] }
