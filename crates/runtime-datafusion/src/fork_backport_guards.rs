@@ -3274,19 +3274,21 @@ async fn a_limit_in_a_subquery_picks_its_rows_before_an_outer_sort_or_filter() {
 }
 
 /// A source whose rows are sorted by `v` in each of its partitions. It says so when it is
-/// asked for that order, and leaves a limit to the plan above it.
+/// asked for that order, and leaves a limit to the plan above it. It can report how many rows
+/// it has and nothing about its column.
 mod sorted_leaf {
     use std::sync::Arc;
 
     use arrow::array::{Int64Array, RecordBatch};
     use arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::common::Result;
     use datafusion::common::tree_node::TreeNodeRecursion;
+    use datafusion::common::{Result, Statistics, stats::Precision};
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::execution::{SendableRecordBatchStream, TaskContext};
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
     use datafusion::physical_plan::execution_plan::LimitBehavior;
+    use datafusion::physical_plan::statistics::StatisticsArgs;
     use datafusion::physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SortOrderPushdownResult,
     };
@@ -3295,6 +3297,7 @@ mod sorted_leaf {
     pub(super) struct SortedLeaf {
         rows: Arc<dyn ExecutionPlan>,
         properties: Arc<PlanProperties>,
+        only_counts_rows: bool,
     }
 
     pub(super) fn order() -> LexOrdering {
@@ -3303,6 +3306,15 @@ mod sorted_leaf {
 
     /// `partitions` partitions of four rows each.
     pub(super) fn sorted_leaf(partitions: i64) -> Arc<dyn ExecutionPlan> {
+        Arc::new(leaf(partitions, false))
+    }
+
+    /// One partition of four rows, with statistics that have no entry for the column.
+    pub(super) fn leaf_without_column_statistics() -> Arc<dyn ExecutionPlan> {
+        Arc::new(leaf(1, true))
+    }
+
+    fn leaf(partitions: i64, only_counts_rows: bool) -> SortedLeaf {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
         let batches: Vec<Vec<RecordBatch>> = (0..partitions)
             .map(|partition| {
@@ -3316,7 +3328,11 @@ mod sorted_leaf {
         let rows =
             MemorySourceConfig::try_new_exec(&batches, schema, None).expect("build the source");
         let properties = Arc::clone(rows.properties());
-        Arc::new(SortedLeaf { rows, properties })
+        SortedLeaf {
+            rows,
+            properties,
+            only_counts_rows,
+        }
     }
 
     impl DisplayAs for SortedLeaf {
@@ -3352,6 +3368,19 @@ mod sorted_leaf {
             Ok(self)
         }
 
+        fn statistics_from_inputs(
+            &self,
+            _: &[Arc<Statistics>],
+            _: &StatisticsArgs,
+        ) -> Result<Arc<Statistics>> {
+            let mut statistics = Statistics::new_unknown(&self.schema());
+            if self.only_counts_rows {
+                statistics.num_rows = Precision::Inexact(4);
+                statistics.column_statistics.clear();
+            }
+            Ok(Arc::new(statistics))
+        }
+
         fn limit_behavior(&self) -> LimitBehavior {
             LimitBehavior::MoveToInput
         }
@@ -3369,6 +3398,7 @@ mod sorted_leaf {
                 inner: Arc::new(Self {
                     rows: Arc::clone(&self.rows),
                     properties: Arc::new(properties),
+                    only_counts_rows: self.only_counts_rows,
                 }),
             })
         }
@@ -3380,6 +3410,69 @@ mod sorted_leaf {
         ) -> Result<SendableRecordBatchStream> {
             self.rows.execute(partition, context)
         }
+    }
+}
+
+/// spiceai/datafusion#128. A filter, a join, or the bounds of a grouped column panicked over a
+/// source that reports statistics for fewer columns than it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_without_column_statistics_can_be_filtered_joined_and_grouped() {
+    use std::sync::Arc;
+
+    use datafusion::common::{JoinType, NullEquality, Result};
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
+    use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+    use datafusion::physical_plan::{ExecutionPlan, collect};
+
+    let leaf = sorted_leaf::leaf_without_column_statistics;
+    let v = || Arc::new(Column::new("v", 0)) as Arc<dyn PhysicalExpr>;
+    let with_v = |op, value: i64| Arc::new(BinaryExpr::new(v(), op, lit(value)));
+    let filter = || -> Result<Arc<dyn ExecutionPlan>> {
+        let filter = FilterExec::try_new(with_v(Operator::Eq, 10), leaf())?;
+        Ok(Arc::new(filter))
+    };
+    let join = || -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(HashJoinExec::try_new(
+            leaf(),
+            leaf(),
+            vec![(v(), v())],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?))
+    };
+    // `v` is not the first key, because the estimate of the number of groups stops at a
+    // computed key and otherwise reads the missing entry too, which the patch does not cover.
+    let group = || -> Result<Arc<dyn ExecutionPlan>> {
+        let keys = vec![
+            (with_v(Operator::Plus, 1) as _, "next".to_string()),
+            (v(), "v".to_string()),
+        ];
+        let keys = PhysicalGroupBy::new_single(keys);
+        let (input, schema) = (leaf(), leaf().schema());
+        let mode = AggregateMode::Single;
+        let group = AggregateExec::try_new(mode, keys, vec![], vec![], input, schema)?;
+        Ok(Arc::new(group))
+    };
+    // The source has the rows 0, 10, 20 and 30.
+    for (plan, expected) in [(filter(), 1), (join(), 4), (group(), 4)] {
+        let plan = plan.expect("build the plan");
+        StatisticsContext::new()
+            .compute(plan.as_ref(), &StatisticsArgs::new())
+            .expect("estimate the plan");
+        let batches = collect(plan, SessionContext::new().task_ctx())
+            .await
+            .expect("the plan runs");
+        let rows: usize = batches.iter().map(arrow::array::RecordBatch::num_rows).sum();
+        assert_eq!(rows, expected);
     }
 }
 
