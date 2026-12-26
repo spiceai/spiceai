@@ -46021,11 +46021,12 @@ impl CayenneTableProvider {
             .await
             .map_err(|err| retention_failed(Box::new(err)))?;
 
-        // Cleared INSIDE the hold. A key this pass just removed stays in the existence
-        // cache until something clears it. A transaction that read the row and takes
-        // `write_lock` in that window would commit, and on a `DoNothing` table an insert
-        // would be dropped as a duplicate of a row that no longer exists.
-        if file_deleted > 0 || mem_tier_deleted > 0 {
+        // Cleared INSIDE the hold, unlike the durable clear below. A key this pass just
+        // removed from the tier stays in the existence cache until something clears it,
+        // and on a `DoNothing` table a concurrent insert that takes `write_lock` in that
+        // window is dropped as a duplicate of a row that no longer exists. Clearing after
+        // the fact cannot undo a conflict decision already taken.
+        if mem_tier_deleted > 0 {
             self.clear_cached_pk_keyset();
         }
         drop(write_guard);
@@ -46060,6 +46061,14 @@ impl CayenneTableProvider {
 
         // Refresh deletion cache after applying retention filters
         if deleted_count > 0 {
+            // `file_deleted`, not `deleted_count`: the mem-tier arm already cleared its own
+            // keys inside the hold above. A file delete clears here, before
+            // `refresh_deletion_cache` awaits the catalog, so a writer in that window cannot
+            // judge a deleted key present; the refresh clears again once it has loaded the
+            // new deletion vectors.
+            if file_deleted > 0 {
+                self.clear_cached_pk_keyset();
+            }
             // The sink published each file's whole deletion vector under the
             // write lock. Reloading the cache now, without it, could overwrite a
             // vector a later delete published, and the delete after that would
@@ -55311,12 +55320,12 @@ impl CayenneTableProvider {
             return Ok(None);
         }
         let _permit = self.admit_write()?;
+        self.ensure_no_incomplete_write().await?;
         let write_start = Instant::now();
         // Serialize with every other writer (the upsert mem path holds this
         // guard across its drain + append), so sequence reservation order
         // matches sub-batch apply order within a burst.
         let write_guard = self.write_lock_arc().lock_owned().await;
-        self.ensure_no_incomplete_write().await?;
 
         let Some((deletions, key_count, incoming_bytes)) =
             self.cdc_delete_intents_from_batch(delete_rows)?

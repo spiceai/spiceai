@@ -573,8 +573,9 @@ impl CayenneTableProvider {
         let staging_clean = !self.has_inflight_staging_appends();
         let earlier_writes = self.writes_so_far_published();
         drop(guard);
-        // A write that waits for its record's commit is from before this token: the transaction reads once that write is visible, or it
-        // would take the rows from before the write for the ones after it.
+        // A write that waits for its record's commit is from before this token. The
+        // transaction reads once that write is visible, or it would take the rows
+        // from before the write for the ones after it.
         let staging_clean = staging_clean && earlier_writes.await;
         TransactionWriteToken {
             stage_seq,
