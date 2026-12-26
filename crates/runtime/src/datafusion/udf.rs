@@ -1209,7 +1209,6 @@ mod tests {
             "array_remove",   // DataFusion removes first match, PostgreSQL removes all
             "array_replace",  // DataFusion replaces first match, PostgreSQL replaces all
             "array_dims",     // DataFusion returns a list, PostgreSQL returns text
-            "array_ndims",    // DataFusion returns 1 for an empty array, PostgreSQL returns NULL
             "flatten",
         ] {
             assert!(

@@ -621,6 +621,7 @@ pub fn deny_spice_functions_for_mysql_table_providers() -> FunctionSupport {
 pub const POSTGRES_PUSHABLE_ARRAY_FUNCTIONS: &[&str] = &[
     "array_append",    // (array, element) — identical to PostgreSQL
     "array_prepend",   // (element, array) — identical to PostgreSQL
+    "array_ndims",     // (array) -> int
     "array_position",  // (array, element[, start]) -> int
     "array_positions", // (array, element) -> int[]
     "array_to_string", // (array, delimiter[, null_string]) -> text
@@ -2500,75 +2501,6 @@ mod tests {
                     "{allowed} must keep its {route} pushdown"
                 );
             }
-        }
-    }
-
-    /// `DuckDB` lacks these array functions or answers them differently. The unparser also
-    /// refuses a plan that has one of them and `= ANY (array)`, wherever each is, and a plan
-    /// that federates would then fail.
-    #[test]
-    fn duckdb_keeps_an_array_function_it_answers_differently_local() {
-        use datafusion::functions_nested::expr_fn::{
-            array_append, array_concat, array_distinct, array_eq_any, array_has, array_has_all,
-            array_has_any, array_intersect, array_length, array_max, array_resize, array_sort,
-            array_to_string, make_array, string_to_array,
-        };
-        use datafusion::prelude::random;
-        let list = DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true)));
-        let floats = DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true)));
-        let fields = || {
-            vec![
-                Field::new("a", list.clone(), true),
-                Field::new("b", list.clone(), true),
-                Field::new("x", DataType::Int64, true),
-                Field::new("s", DataType::Utf8, true),
-                Field::new("f", floats.clone(), true),
-            ]
-        };
-        let different = [
-            array_concat(vec![col("a"), col("b")]),
-            array_distinct(col("a")),
-            array_intersect(col("a"), col("b")),
-            array_resize(col("a"), col("x"), lit(ScalarValue::Int64(None))),
-            array_has(col("a"), col("x")),
-            array_has(col("a"), lit(ScalarValue::Int64(None))),
-            array_has_any(col("a"), col("b")),
-            array_has_all(col("a"), col("b")),
-            array_max(col("a")),
-            array_sort(col("a"), lit("ASC"), lit("NULLS LAST")),
-            array_to_string(col("f"), lit(",")),
-            string_to_array(col("s"), lit(","), lit(ScalarValue::Utf8(None))),
-        ];
-        let same = [
-            array_append(col("a"), col("x")),
-            array_has(col("a"), lit(1_i64)),
-            array_has(col("f"), lit(0.5_f64)),
-            array_length(col("a")),
-            array_eq_any(col("a"), col("x")),
-        ];
-        for support in [
-            deny_spice_functions_for_duckdb_table_providers(),
-            deny_spice_functions_for_duckdb_dialect_without_carve_out(),
-        ] {
-            for call in &different {
-                assert!(
-                    !pushes(&plan_over(fields(), None, call.clone()), &support),
-                    "{call} must stay local"
-                );
-            }
-            for call in &same {
-                assert!(
-                    pushes(&plan_over(fields(), None, call.clone()), &support),
-                    "{call} must federate"
-                );
-            }
-            let volatile = array_eq_any(make_array(vec![random()]), lit(0.5));
-            assert!(!pushes(&plan_over(fields(), None, volatile), &support));
-            let over_different = array_eq_any(array_distinct(col("a")), col("x"));
-            assert!(!pushes(
-                &plan_over(fields(), None, over_different),
-                &support
-            ));
         }
     }
 

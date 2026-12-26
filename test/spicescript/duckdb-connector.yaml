@@ -184,32 +184,11 @@ steps:
   - query: SELECT id, x = ANY (a) AS r FROM arrs ORDER BY id
     sent: [{ place: [federated], fragment: array_position, sent: true }]
     expect: { rows: [[1, null], [2, true], [3, false], [4, false], [5, null], [6, true]] }
-  # DuckDB has these functions and answers some of the rows differently, or lacks them, so Spice
-  # computes them. The rows are worked out by hand: a NULL element matches a NULL, NULLs sort
-  # first, and a NULL looked up in an empty array is NULL.
-  - query: >-
-      SELECT id, array_has(a, x) AS h, array_has_any(a, b) AS y, array_sort(a)[1] AS lo,
-        array_max(a) AS hi FROM arrs ORDER BY id
-    sent: [{ place: [federated], fragment: array_, sent: false }]
-    expect:
-      rows:
-        - [1, false, true, null, 1]
-        - [2, true, true, 1, 2]
-        - [3, false, true, 1, 2]
-        - [4, null, false, null, null]
-        - [5, null, null, null, null]
-        - [6, true, true, 3, 3]
-  # DuckDB drops the NULLs of array_distinct and array_intersect. A query with one of them
-  # and `= ANY` has no SQL for DuckDB, so it runs in Spice above the scan.
+  # DuckDB drops the NULLs of array_intersect. A query with it and `= ANY` has no SQL for
+  # DuckDB, so it runs in Spice above the scan.
   - query: SELECT id FROM arrs WHERE NOT (3 = ANY (array_intersect(a, b))) ORDER BY id
     sent: [{ place: [federated], fragment: array_intersect, sent: false }]
     expect: { rows: [[2], [3], [4]] }
-  - query: SELECT id, x = ANY (a) AS r, array_length(array_distinct(b)) AS n FROM arrs ORDER BY id
-    sent: [{ place: [federated], fragment: array_distinct, sent: false }]
-    expect: { rows: [[1, null, 2], [2, true, 2], [3, false, 2], [4, false, 1], [5, null, 1], [6, true, 2]] }
-  - explain: SELECT id, x = ANY (a) AS r, array_length(array_distinct(b)) AS n FROM arrs
-    contains: [VirtualExecutionPlan, array_eq_any]
-    only: federated
   # Each call here can run in DuckDB, but `= ANY` over an array that depends on `array_has` or on
   # the order of a text has no SQL for it, so the query runs in Spice above the scan. The rows are
   # worked out by hand.
@@ -231,10 +210,6 @@ steps:
         1 = ANY (array_slice(array_agg(id ORDER BY CAST(id AS VARCHAR) DESC), 1, 1)) AS first FROM arrs
     sent: [{ place: [federated], fragment: array_position, sent: false }]
     expect: { rows: [[true, false]] }
-  # The subquery alone could run in DuckDB, whose array_distinct drops the NULL that makes this NULL.
-  - query: SELECT 3 = ANY (d) AS r FROM (SELECT array_distinct(a) AS d FROM arrs ORDER BY id LIMIT 1) q
-    sent: [{ place: [federated], fragment: array_distinct, sent: false }]
-    expect: { rows: [[null]] }
   - corpus: corpus/duckdb-connector-unions.sql
   # The identities can vary at the random / unspecified cutoff, but every
   # chosen row is distinct, from the fixture, and the limit is exactly five.

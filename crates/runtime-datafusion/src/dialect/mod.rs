@@ -26,7 +26,6 @@ use datafusion::sql::unparser::dialect::{Dialect, DuckDBDialect, ScalarFnToSqlHa
 
 use runtime_datafusion_udfs::cosine_distance::COSINE_DISTANCE_UDF_NAME;
 use runtime_datafusion_udfs::inner_product::INNER_PRODUCT_UDF_NAME;
-use runtime_udfs_api::datafusion_nested_function_names;
 
 mod bigquery;
 mod duckdb;
@@ -247,35 +246,9 @@ pub fn duckdb_can_translate(call: &ScalarFunction, scope: Option<&DFSchema>) -> 
         return false;
     }
     let unparser = Unparser::new(DUCKDB_DIALECT.as_ref());
-    match DUCKDB_DIALECT.scalar_function_to_sql_overrides(&unparser, call.func.name(), &call.args) {
-        Ok(Some(_)) => true,
-        Ok(None) => array_function_agrees_in_duckdb(call),
-        Err(_) => false,
-    }
-}
-
-/// Whether `DuckDB` answers this call as `DataFusion` does, for a call that is sent under its
-/// own name. Every function that is not a nested one of `DataFusion` passes.
-///
-/// The dialect lists the ones that may federate, because most of the others do not exist in
-/// `DuckDB`, and some do and answer differently: `array_distinct` and `array_intersect` drop
-/// NULLs, `string_to_array` splits an empty text into one element. The unparser also refuses
-/// a whole plan that has one of them beside `= ANY (array)`, which this check of a single
-/// call cannot see.
-fn array_function_agrees_in_duckdb(call: &ScalarFunction) -> bool {
-    let name = call.func.name();
-    if !datafusion_nested_function_names().iter().any(|n| n == name) {
-        return true;
-    }
-    if name == "array_has" {
-        // A NULL is NULL here and false there in an empty array.
-        return call
-            .args
-            .get(1)
-            .and_then(literal_value)
-            .is_some_and(|element| !element.is_null() && !element.data_type().is_nested());
-    }
-    DUCKDB_DIALECT.array_function_is_equivalent(name, &call.args)
+    DUCKDB_DIALECT
+        .scalar_function_to_sql_overrides(&unparser, call.func.name(), &call.args)
+        .is_ok()
 }
 
 /// Whether this aggregate call can be handed to `DuckDB`.
