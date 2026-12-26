@@ -2036,6 +2036,9 @@ the cascade is not required).
   deletes a folder that no name refers to once its marker is older than an
   hour, comparing the marker's store time with the registry head's
   `LastModified`, so no machine's clock is involved.
+- A folder holds one log ever. A create mints the folder it uses, whatever data
+  path its caller gives, because that path may have been read before a drop. So a
+  replica that still follows a dropped log never finds another at its path.
 
 **Orphans.**
 

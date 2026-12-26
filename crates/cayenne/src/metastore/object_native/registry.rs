@@ -152,8 +152,6 @@ pub struct ObjectNativeCatalog {
     opening_logs: tokio::sync::Mutex<()>,
     /// On a copy, only lookups of the same registered dataset share an open lock.
     opening_dataset_logs: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Folders of datasets dropped in this process whose deletion is pending.
-    pub(super) dropping: Arc<parking_lot::Mutex<HashSet<String>>>,
     /// Restore-point and export holds on each table's deletions, by table id.
     deletion_holds: parking_lot::Mutex<HashMap<String, Vec<TableDeletionHolds>>>,
     /// The URL of the folder `datasets/` is in, when the catalog was opened at a
@@ -544,7 +542,6 @@ impl ObjectNativeCatalog {
             ddl: Arc::new(tokio::sync::Mutex::new(())),
             opening_logs: tokio::sync::Mutex::new(()),
             opening_dataset_logs: parking_lot::Mutex::default(),
-            dropping: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             deletion_holds: parking_lot::Mutex::new(HashMap::new()),
             anchor,
             location: None,
@@ -748,6 +745,10 @@ impl ObjectNativeCatalog {
         // A dataset whose data files go in the location names its folder in its
         // table path (`<datasets>/<folder>/data`, see [`new_dataset_folder`]), so the
         // files and the log share one folder and a drop reclaims both.
+        // The folder is always a new one: the path may be a dropped dataset's,
+        // read before the drop, whose log other instances may still follow.
+        let mut options = options;
+        options.base_path = self.in_new_folder(&name, options.base_path);
         let folder = self
             .folder_named_by(&name, &options.base_path)
             .unwrap_or_else(|| new_dataset_folder(&name));
@@ -858,11 +859,7 @@ impl ObjectNativeCatalog {
             // The registry moved to another instance during the create, so the
             // registration was fenced: wait for the dataset, or the registry,
             // again.
-            // The log just created keeps its folder, so the create starts again
-            // in a new one.
             if retries > 0 && !self.registry.data_writes.allows() {
-                let mut retry = retry;
-                retry.base_path = self.in_new_folder(&name, retry.base_path);
                 return Box::pin(self.create_dataset_retrying(retry, retries - 1)).await;
             }
             return Err(error);
@@ -2402,5 +2399,207 @@ mod tests {
         let unnamed = super::units_for(&store, &prefix, config, WriteUnits::default(), None)
             .expect("a leased catalog has write units");
         assert_eq!(unnamed.location(), prefix.as_ref());
+    }
+
+    /// Dataset `orders`, dropped and created again, over one location.
+    struct Recreated {
+        store: Arc<dyn ObjectStore>,
+    }
+
+    impl Recreated {
+        fn new() -> Self {
+            Self {
+                store: Arc::new(InMemory::new()),
+            }
+        }
+
+        async fn open(&self, identity: &'static str) -> super::ObjectNativeCatalog {
+            super::ObjectNativeCatalog::open_or_create_at_with_config(
+                Arc::clone(&self.store),
+                Path::from("state/cayenne/v1/catalog"),
+                "s3://bucket/state/cayenne/v1",
+                NativeCatalogConfig {
+                    access: Access::Leased(LeaseSettings {
+                        duration: std::time::Duration::from_secs(60),
+                        identity: Some(identity),
+                        process: Some(identity),
+                    }),
+                    dropped_grace: std::time::Duration::from_millis(100),
+                    ..NativeCatalogConfig::default()
+                },
+            )
+            .await
+            .expect("open the catalog")
+        }
+
+        /// Create `orders` at `path`, and return its table's id, path and log.
+        async fn create(
+            catalog: &super::ObjectNativeCatalog,
+            path: String,
+        ) -> (String, String, Path) {
+            use crate::catalog::MetadataCatalog;
+            let id =
+                catalog
+                    .create_table(crate::metadata::CreateTableOptions {
+                        table_name: "orders".to_string(),
+                        schema: Arc::new(arrow_schema::Schema::new(vec![
+                            arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+                        ])),
+                        primary_key: Vec::new(),
+                        on_conflict: None,
+                        base_path: path,
+                        partition_column: None,
+                        vortex_config: crate::metadata::VortexConfig::default(),
+                    })
+                    .await
+                    .expect("create orders");
+            let path = catalog.get_table("orders").await.expect("orders").path;
+            let log = catalog.dataset_log("orders").expect("its log");
+            assert_eq!(
+                path,
+                format!("s3://bucket/{log}/data"),
+                "its data and its log share a folder"
+            );
+            (id, path, log)
+        }
+
+        fn new_path(catalog: &super::ObjectNativeCatalog) -> String {
+            format!(
+                "s3://bucket/{}/{}/data",
+                catalog.datasets_prefix(),
+                super::new_dataset_folder("orders")
+            )
+        }
+
+        async fn stored_under(&self, prefix: &Path) -> Vec<Path> {
+            use futures::TryStreamExt;
+            self.store
+                .list(Some(prefix))
+                .map_ok(|object| object.location)
+                .try_collect()
+                .await
+                .expect("list the folder")
+        }
+
+        async fn drop_and_wait_until_deleted(
+            &self,
+            catalog: &super::ObjectNativeCatalog,
+            log: &Path,
+        ) {
+            use crate::catalog::MetadataCatalog;
+            assert!(catalog.drop_table("orders").await.expect("drop orders"));
+            let started = std::time::Instant::now();
+            while !self.stored_under(log).await.is_empty() {
+                assert!(
+                    started.elapsed().as_secs() < 30,
+                    "the dropped folder is deleted"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    /// A create given the path of a dataset dropped since the path was read
+    /// creates its log in a folder of its own, on the instance that dropped the
+    /// dataset and on another.
+    #[tokio::test]
+    async fn a_create_given_a_dropped_datasets_path_uses_a_folder_of_its_own() {
+        let location = Recreated::new();
+        let writer = location.open("w").await;
+        let (first_id, dropped, first) =
+            Recreated::create(&writer, Recreated::new_path(&writer)).await;
+        location.drop_and_wait_until_deleted(&writer, &first).await;
+
+        let (second_id, _, second) = Recreated::create(&writer, dropped.clone()).await;
+        assert_ne!(
+            second, first,
+            "a log was created again at a dropped log's path"
+        );
+        assert_ne!(second_id, first_id);
+        assert_eq!(location.stored_under(&first).await, Vec::<Path>::new());
+
+        location.drop_and_wait_until_deleted(&writer, &second).await;
+        writer.release_writer_leases().await;
+        let other = location.open("x").await;
+        let (third_id, live, third) = Recreated::create(&other, dropped).await;
+        assert!(third != first && third != second, "{third}");
+        assert_eq!(location.stored_under(&first).await, Vec::<Path>::new());
+
+        // The log is live, so a restart opens the dataset in its folder.
+        other.release_writer_leases().await;
+        drop(other);
+        let restarted = location.open("x").await;
+        assert_eq!(
+            Recreated::create(&restarted, live.clone()).await,
+            (third_id, live, third)
+        );
+    }
+
+    /// The same while the dropped folder waits to be deleted: the create does
+    /// not take it, and it is still deleted.
+    #[tokio::test]
+    async fn a_create_does_not_take_a_dropped_folder_that_waits_to_be_deleted() {
+        use crate::catalog::MetadataCatalog;
+        let location = Recreated::new();
+        let writer = location.open("w").await;
+        let (_, dropped, first) = Recreated::create(&writer, Recreated::new_path(&writer)).await;
+        assert!(writer.drop_table("orders").await.expect("drop orders"));
+        let (_, _, second) = Recreated::create(&writer, dropped).await;
+        assert_ne!(second, first);
+        let started = std::time::Instant::now();
+        while !location.stored_under(&first).await.is_empty() {
+            assert!(
+                started.elapsed().as_secs() < 30,
+                "the dropped folder is deleted"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(writer.dataset_log("orders"), Some(second));
+    }
+
+    /// An instance that still follows a dropped log never finds another log at
+    /// its path, and one that opens after the dataset is created again reads it
+    /// from its new folder.
+    #[tokio::test]
+    async fn a_replica_of_a_dropped_dataset_never_finds_another_log_at_its_path() {
+        use crate::catalog::MetadataCatalog;
+        let location = Recreated::new();
+        let writer = location.open("w").await;
+        let (first_id, dropped, first) =
+            Recreated::create(&writer, Recreated::new_path(&writer)).await;
+        let replica = location.open("r").await;
+        assert_eq!(
+            replica.dataset_log("orders"),
+            Some(first.clone()),
+            "precondition: another instance follows it"
+        );
+        location.drop_and_wait_until_deleted(&writer, &first).await;
+        let (second_id, path, second) = Recreated::create(&writer, dropped).await;
+
+        let followed = replica.follow_commits(&first_id, 0).await;
+        eprintln!("the replica of the dropped log follows: {followed:?}");
+        let found = replica
+            .get_table("orders")
+            .await
+            .map(|table| table.table_id);
+        eprintln!("the replica of the dropped log finds: {found:?}, created again as {second_id}");
+        assert!(
+            followed.is_err() && found.is_err(),
+            "a replica of the dropped log answered: {followed:?}, {found:?}"
+        );
+        assert_eq!(
+            location.stored_under(&first).await,
+            Vec::<Path>::new(),
+            "a log is stored at the path a replica still follows"
+        );
+        assert_ne!(first, second);
+
+        let opened = location.open("n").await;
+        let table = opened.get_table("orders").await.expect("orders");
+        assert_eq!(
+            (table.table_id, table.path, opened.dataset_log("orders")),
+            (second_id, path, Some(second)),
+            "(table, data path, log)"
+        );
     }
 }

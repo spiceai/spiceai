@@ -3546,3 +3546,147 @@ async fn a_same_location_replica_keeps_the_last_adoption_delay() {
     assert_eq!(replica.count_and_sum().await, expected(1..=101));
     assert_eq!(table.replica_lag(), Some(delay));
 }
+
+/// A query through a table another instance opened before the dataset was
+/// dropped, once its folder is deleted and the dataset is created again with
+/// the dropped dataset's path. `lag` is how old a view its scans may reuse.
+async fn select_after_a_dataset_is_created_again(lag: Option<std::time::Duration>) {
+    use futures::TryStreamExt;
+    use std::time::Duration;
+    const WITHIN: Duration = Duration::from_secs(30);
+
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog = Arc::new(
+        ObjectNativeCatalog::open_or_create_at_with_config(
+            Arc::clone(&objects),
+            Path::from(crate::common::LOCATION_CATALOG),
+            LOCATION,
+            NativeCatalogConfig {
+                dropped_grace: Duration::from_millis(100),
+                ..NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("open the writer's catalog"),
+    );
+    let writer = Instance {
+        catalog: Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+        ctx: SessionContext::new(),
+    };
+    let options = |base_path: String| CreateTableOptions {
+        table_name: TABLE.to_string(),
+        schema: schema(),
+        primary_key: Vec::new(),
+        on_conflict: None,
+        base_path,
+        partition_column: None,
+        vortex_config: VortexConfig {
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            ..VortexConfig::default()
+        },
+    };
+    let data_url = crate::common::location_data_url(&catalog, TABLE);
+    let first = writer
+        .builder(&objects, &data_url)
+        .create(options(data_url.clone()))
+        .await
+        .expect("create the dataset");
+    let dropped = first.table_path_str().to_string();
+    let first_log = catalog.dataset_log(TABLE).expect("its log");
+    writer.register(first);
+    writer.insert(1, 100).await.expect("insert 1..=100");
+
+    let (replica, _) = Instance::open(&objects, Access::Replica).await;
+    let mut builder = replica.builder(&objects, &dropped);
+    if let Some(lag) = lag {
+        builder = builder.with_replica_view_lag(lag);
+    }
+    let table = Arc::new(builder.open(TABLE).await.expect("open the replica"));
+    table.init_scan_view_cache();
+    replica
+        .ctx
+        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    let select = |when: &'static str| {
+        let ctx = replica.ctx.clone();
+        async move {
+            let read = async {
+                let batches = ctx
+                    .sql(&format!(
+                        "SELECT count(id), coalesce(sum(v), 0) FROM {TABLE} WHERE v > 0"
+                    ))
+                    .await?
+                    .collect()
+                    .await?;
+                let value = |column: usize| {
+                    batches[0]
+                        .column(column)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("Int64")
+                        .value(0)
+                };
+                Ok::<_, datafusion::error::DataFusionError>((value(0), value(1)))
+            };
+            let read = tokio::time::timeout(WITHIN, read)
+                .await
+                .unwrap_or_else(|_| panic!("the SELECT {when} returns"));
+            eprintln!("SELECT on the old replica (view lag {lag:?}) {when}: {read:?}");
+            read
+        }
+    };
+    let old = expected(1..=100);
+    assert_eq!(
+        select("before the drop").await.expect("the replica reads"),
+        old,
+        "precondition: the replica serves the dataset"
+    );
+
+    writer.ctx.deregister_table(TABLE).expect("deregister");
+    assert!(catalog.drop_table(TABLE).await.expect("drop the dataset"));
+    let stored = || async {
+        objects
+            .list(Some(&first_log))
+            .map_ok(|object| object.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("list the dropped folder")
+    };
+    let started = std::time::Instant::now();
+    while !stored().await.is_empty() {
+        assert!(started.elapsed() < WITHIN, "the dropped folder is deleted");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = select("once the folder is deleted").await;
+
+    let second = writer
+        .builder(&objects, &dropped)
+        .create(options(dropped.clone()))
+        .await
+        .expect("create the dataset again");
+    writer.register(second);
+    writer.insert(1001, 1010).await.expect("insert 1001..=1010");
+    assert_eq!(writer.count_and_sum().await, expected(1001..=1010));
+    let read = select("once the dataset is created again").await;
+    let again = select("a second time").await;
+    assert_eq!(
+        stored().await,
+        Vec::<Path>::new(),
+        "nothing is stored where the replica still looks"
+    );
+    for read in [read, again] {
+        let error = read.expect_err("the old replica answers with rows");
+        eprintln!("the error: {error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_select_on_a_dropped_datasets_replica_fails_once_it_is_created_again() {
+    select_after_a_dataset_is_created_again(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_select_through_a_cached_view_of_a_dropped_dataset_fails_once_it_is_created_again() {
+    select_after_a_dataset_is_created_again(Some(std::time::Duration::from_millis(50))).await;
+}
