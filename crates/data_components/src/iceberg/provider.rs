@@ -1354,7 +1354,8 @@ mod tests {
 
     /// A file that holds `NaN` beside other values is not skipped by its float bounds, which
     /// leave `NaN` out.
-    /// As in `PostgreSQL`, `NaN` equals itself and is greater than every number.
+    /// `NaN` equals itself and is greater than every number, as in `PostgreSQL`, and `-NaN` is
+    /// less than every number, as in IEEE 754's total order.
     #[tokio::test]
     async fn float_bounds_do_not_skip_a_nan_row() {
         for (float, sql_type) in [
@@ -1375,6 +1376,7 @@ mod tests {
             for values in [
                 "(1, '1.5'), (2, 'NaN'), (3, '0.5')",
                 "(4, 'NaN'), (5, NULL)",
+                "(6, '-NaN'), (7, '2.5')",
             ] {
                 sql(
                     &ctx,
@@ -1393,8 +1395,10 @@ mod tests {
                 ("x >= 5.0", vec![2, 4]),
                 ("x = CAST('NaN' AS DOUBLE)", vec![2, 4]),
                 ("x IN (7.0, 8.0, 9.0, CAST('NaN' AS DOUBLE))", vec![2, 4]),
-                ("x > 1.0", vec![1, 2, 4]),
-                ("x < 5.0", vec![1, 3]),
+                ("x > 1.0", vec![1, 2, 4, 7]),
+                ("x < 5.0", vec![1, 3, 6, 7]),
+                ("x < -5.0", vec![6]),
+                ("x <= -5.0", vec![6]),
             ] {
                 let returned = ids(&ctx, &format!("SELECT id FROM t WHERE {filter}")).await;
                 if returned != expected {
@@ -1503,12 +1507,15 @@ mod tests {
                 .expect("the insert commits");
         }
 
-        let groups = sql(
-            &ctx,
-            "SELECT category, count(*) AS n FROM t GROUP BY category",
-        )
-        .await
-        .expect("the groups are counted");
+        let query = "SELECT category, count(*) AS n FROM t GROUP BY category";
+        let plan = sql(&ctx, &format!("EXPLAIN FORMAT INDENT {query}"))
+            .await
+            .expect("the groups plan");
+        assert!(
+            plan.contains("RepartitionExec: partitioning=Hash"),
+            "the groups are repartitioned:\n{plan}"
+        );
+        let groups = sql(&ctx, query).await.expect("the groups are counted");
         assert_eq!(
             groups,
             [
