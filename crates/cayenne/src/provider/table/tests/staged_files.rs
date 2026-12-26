@@ -3715,9 +3715,9 @@ fn head_writes(store: &PanicStore) -> Vec<String> {
 }
 
 /// Send each batch encoded in `sent` to `provider` from a task of its own
-/// while this test holds the table's write lock, so every commit waits for
-/// it, then release the lock and return each commit's answer, in `sent`'s
-/// order.
+/// while this test holds the table's write lock, release the lock once every
+/// batch is queued, so one round takes them all, and return each commit's
+/// answer, in `sent`'s order.
 async fn commit_together(
     provider: &CayenneTableProvider,
     sent: &[Vec<u8>],
@@ -3725,8 +3725,8 @@ async fn commit_together(
     commit_together_after(provider, sent, async {}).await
 }
 
-/// [`commit_together`], running `before_release` once every commit waits for
-/// the write lock and before the lock is released.
+/// [`commit_together`], running `before_release` once every batch is queued
+/// and before the lock is released.
 async fn commit_together_after(
     provider: &CayenneTableProvider,
     sent: &[Vec<u8>],
@@ -3741,41 +3741,30 @@ async fn commit_together_after(
 }
 
 /// Send each batch encoded in `sent` as [`commit_together`] does, run
-/// `before_release` once every commit waits for the write lock, release the
-/// lock, and return the commits' tasks, in `sent`'s order, without waiting
-/// for their answers.
-#[expect(
-    clippy::needless_collect,
-    reason = "the tables are cloned before the lock's references are counted, so the count measures only the commits waiting for it"
-)]
+/// `before_release` once every batch is queued, release the lock, and return
+/// the commits' tasks, in `sent`'s order, without waiting for their answers.
 async fn send_together(
     provider: &CayenneTableProvider,
     sent: &[Vec<u8>],
     before_release: impl std::future::Future<Output = ()>,
 ) -> Vec<tokio::task::JoinHandle<Result<StagedCommit>>> {
-    let tables: Vec<CayenneTableProvider> =
-        sent.iter().map(|_| provider.clone_for_write()).collect();
-    let write_lock = provider.write_lock_arc();
-    let held = Arc::clone(&write_lock).lock_owned().await;
-    let holders = Arc::strong_count(&write_lock);
-    let commits: Vec<_> = tables
-        .into_iter()
-        .zip(sent)
-        .map(|(table, bytes)| {
+    let held = provider.write_lock_arc().lock_owned().await;
+    let commits: Vec<_> = sent
+        .iter()
+        .map(|bytes| {
+            let table = provider.clone_for_write();
             let bytes = bytes.clone();
             tokio::spawn(async move { commit_encoded(&table, &bytes).await })
         })
         .collect();
-    // A commit waiting for the lock holds two references to it: its own
-    // handle on the lock, and the table its commit runs on (or, before
-    // commits were grouped, the lock's handle and the guard it waits for).
+    // The commit that takes the lock next carries every batch queued by then.
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while Arc::strong_count(&write_lock) < holders + 2 * sent.len() {
+        while provider.staged_commits.queued() < sent.len() {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await
-    .expect("every commit waits for the write lock");
+    .expect("every batch is queued");
     before_release.await;
     drop(held);
     commits
@@ -4937,8 +4926,8 @@ async fn a_stamped_batch_reads_none_of_its_files() {
         );
     }
     assert_eq!(store.reads(), (0, 0), "no stamped batch's file is read");
-    // The first round is done, retirement step included, before the second
-    // counts the write lock's holders.
+    // The first round is done, retirement step included, before the store
+    // counts the reads of the second.
     after_the_round(provider).await;
     provider
         .flush_pending_maintenance()
@@ -8672,13 +8661,42 @@ impl StalledStore {
         }
     }
 
+    /// Hold the next request `at`, and with it every copy of it: the log sends
+    /// a head write again that the store has not answered within two seconds,
+    /// and a copy that reached the store would commit the round. The table's
+    /// statistics update writes the head too, a second after a commit, so what
+    /// earlier commits scheduled runs first.
+    async fn hold_next(&self, at: HeldAt) {
+        self.provider()
+            .flush_pending_maintenance()
+            .await
+            .expect("drain the earlier commits' maintenance");
+        let (op, is_it) = Self::request(at);
+        self.faults
+            .arm(op, is_it, object_store_sim::fault::Fault::Stall);
+    }
+
+    /// Refuse the `requests` requests `at` that follow those already armed,
+    /// copies of a held one included.
+    fn refuse_next(&self, at: HeldAt, requests: usize) {
+        let (op, is_it) = Self::request(at);
+        for _ in 0..requests {
+            self.faults
+                .arm(op, is_it, object_store_sim::fault::Fault::Fail);
+        }
+    }
+
     /// Commit the batch encoded in `sent` from a task of its own, and return
     /// once the store holds its commit at `at`.
     async fn commit_held_at(&self, at: HeldAt, sent: &[u8]) -> HeldCommit {
-        let (op, is_it) = Self::request(at);
+        self.hold_next(at).await;
+        self.commit_until_held(sent).await
+    }
+
+    /// Commit the batch encoded in `sent` from a task of its own, and return
+    /// once the store holds a request of it.
+    async fn commit_until_held(&self, sent: &[u8]) -> HeldCommit {
         let last = self.faults.held_ids().into_iter().max();
-        self.faults
-            .arm(op, is_it, object_store_sim::fault::Fault::Hold);
         let answer = tokio::spawn({
             let provider = self.provider().clone_for_write();
             let sent = sent.to_vec();
@@ -8689,12 +8707,9 @@ impl StalledStore {
     }
 
     /// Commit the batches encoded in `sent` in one round, from a task of its
-    /// own, and return once the store holds the round's first request `at`.
-    async fn commit_together_held_at(&self, at: HeldAt, sent: &[Vec<u8>]) -> HeldRound {
-        let (op, is_it) = Self::request(at);
+    /// own, and return once the store holds a request of the round.
+    async fn commit_together_until_held(&self, sent: &[Vec<u8>]) -> HeldRound {
         let last = self.faults.held_ids().into_iter().max();
-        self.faults
-            .arm(op, is_it, object_store_sim::fault::Fault::Hold);
         let answers = send_together(self.provider(), sent, async {}).await;
         let request = soon(
             "the store holds a request of the round",
@@ -8873,20 +8888,16 @@ async fn a_held_rows_commit_that_fails_adds_no_rows(name: &'static str, at: Held
         .await
         .encode();
 
-    let held = store.commit_held_at(at, &a2).await;
     // The held request and every retry of it fail: the commit and its two
     // retries upload the record once each, and send its head three times.
-    let (op, is_it) = StalledStore::request(at);
     let retries = match at {
         HeldAt::RecordUpload => 2,
         HeldAt::HeadWrite => 8,
     };
     let refused_before = store.faults.blocked().len();
-    for _ in 0..retries {
-        store
-            .faults
-            .arm(op, is_it, object_store_sim::fault::Fault::Fail);
-    }
+    store.hold_next(at).await;
+    store.refuse_next(at, retries);
+    let held = store.commit_until_held(&a2).await;
     store.expect_rows(&[1, 2], "while the commit is held").await;
     store
         .faults
@@ -8956,10 +8967,16 @@ async fn queries_answer_through_every_head_write_of_a_round_of_files_and_rows() 
     let sent = [files, rows].map(StagedBatch::encode);
     let read = || collect_id_value_pairs(&store.ctx, provider, store.fixture.name);
 
-    let (op, is_it) = StalledStore::request(HeldAt::HeadWrite);
-    let held = store
-        .commit_together_held_at(HeldAt::HeadWrite, &sent)
-        .await;
+    store.hold_next(HeldAt::HeadWrite).await;
+    // The statistics update of the published files writes the head too: it
+    // waits until the round is over.
+    let (round_over, wait_for_it) = tokio::sync::oneshot::channel::<()>();
+    *provider.test_pre_maintenance_statistics_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = wait_for_it.await;
+        })
+    }));
+    let held = store.commit_together_until_held(&sent).await;
     let files_record = held.request;
     let [mut files_commit, mut rows_commit]: [_; 2] = held
         .answers
@@ -8981,10 +8998,21 @@ async fn queries_answer_through_every_head_write_of_a_round_of_files_and_rows() 
         (false, false),
         "no batch is answered before its record commits"
     );
-    // The round's next head write is held too, before this one goes on.
-    store
+    // The round's next head write is held too, before this one goes on. The
+    // store may hold copies of this one by then, which have its bytes.
+    let files_head = store
         .faults
-        .arm(op, is_it, object_store_sim::fault::Fault::Hold);
+        .held_bytes(files_record)
+        .expect("a held head write");
+    let (op, is_it) = StalledStore::request(HeldAt::HeadWrite);
+    store.faults.arm_put(
+        op,
+        {
+            let files_head = files_head.clone();
+            move |path, head| is_it(path) && bytes::Bytes::from(head.clone()) != files_head
+        },
+        object_store_sim::fault::Fault::Stall,
+    );
     store
         .faults
         .deliver(files_record)
@@ -8994,10 +9022,13 @@ async fn queries_answer_through_every_head_write_of_a_round_of_files_and_rows() 
         .faults
         .respond(files_record)
         .expect("answer the record of files");
-    let rows_record = soon(
-        "the round writes the head for its record of rows",
-        store.faults.wait_held(Some(files_record)),
-    )
+    let rows_record = soon("the round writes the head for its record of rows", async {
+        let mut held = files_record;
+        while store.faults.held_bytes(held).as_ref() == Some(&files_head) {
+            held = store.faults.wait_held(Some(held)).await;
+        }
+        held
+    })
     .await;
 
     // The store holds the head write of the round's second record, the rows.
@@ -9043,6 +9074,7 @@ async fn queries_answer_through_every_head_write_of_a_round_of_files_and_rows() 
         .expect("the batch of rows commits"),
         StagedCommit::Committed { rows: 1 }
     );
+    drop(round_over);
 
     let expected = [1, 2, 10, 11, 20];
     store.expect_rows(&expected, "after the round").await;
@@ -9084,17 +9116,11 @@ async fn a_round_records_nothing_after_a_failed_record(name: &'static str, later
 
     // The head write of the round's first record, slice a's files, and every
     // retry of it fail; a head write after those would land.
-    let held = store
-        .commit_together_held_at(HeldAt::HeadWrite, &sent)
-        .await;
-    let (op, is_it) = StalledStore::request(HeldAt::HeadWrite);
     let retries = 8;
     let refused_before = store.faults.blocked().len();
-    for _ in 0..retries {
-        store
-            .faults
-            .arm(op, is_it, object_store_sim::fault::Fault::Fail);
-    }
+    store.hold_next(HeldAt::HeadWrite).await;
+    store.refuse_next(HeldAt::HeadWrite, retries);
+    let held = store.commit_together_until_held(&sent).await;
     store
         .faults
         .drop_response(held.request)
@@ -9546,6 +9572,13 @@ async fn a_compaction_races_a_held_rows_commit(name: &'static str, racing: Racin
         .flush_pending_maintenance()
         .await
         .expect("drain the writes' maintenance");
+    // The pass they scheduled declines while the hold lasts.
+    soon("the writes' own pass declines", async {
+        while provider.detached_maintenance_scheduled() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await;
     drop(no_pass);
     let a2 = rows_batch(provider, &[10, 11, 12], "a", 2, Some(STAGED_AT))
         .await

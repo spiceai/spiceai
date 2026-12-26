@@ -1,0 +1,3 @@
+{"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}
+{"metaData": {"id": "signed-delta", "format": {"provider": "parquet", "options": {}}, "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"s\", \"type\": \"string\", \"nullable\": true, \"metadata\": {}}]}", "partitionColumns": [], "configuration": {}}}
+{"add": {"path": "0.parquet", "partitionValues": {}, "size": 414, "modificationTime": 0, "dataChange": true}}
