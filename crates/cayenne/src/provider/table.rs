@@ -18758,7 +18758,7 @@ impl CayenneTableProvider {
 
         // Fail construction if a staging WAL exists — the table may contain
         // partial data from an interrupted append and must be resolved first.
-        provider.ensure_no_incomplete_write().await?;
+        provider.recover_incomplete_writes().await?;
 
         // Recovery (above) completes any interrupted staged append by moving its
         // replacement files into their snapshot. Any inline tombstone still
@@ -22682,6 +22682,7 @@ impl CayenneTableProvider {
     /// it commits, so neither sees a delete half done, and a delete that took no
     /// key can be taken back.
     pub(crate) fn left_keys(&self) -> parking_lot::MutexGuard<'_, LeftKeys> {
+        debug_assert!(self.write_lock.try_lock().is_err(), "without write_lock");
         self.left_keys.lock()
     }
 
@@ -68112,13 +68113,15 @@ impl CayenneTableProvider {
         .with_scan_input_version(Arc::clone(&self.scan_input_version))
         .with_owner(self.clone_for_write());
 
-        self.left_keys().note_unknown();
+        let unknown = self.left_keys().note_unknown();
         let deleted = sink
             .delete_by_key_hash_probe(&ctx, &all_tables, matched_keys, key_columns)
             .await
             .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
         if deleted > 0 {
             self.clear_cached_pk_keyset();
+        } else {
+            self.left_keys().take_back(unknown);
         }
         Ok(deleted)
     }
@@ -79095,6 +79098,7 @@ mod tests {
         // A full-refresh overwrite atomically REPLACES the tier.
         let b3 = int64_id_batch(&[10, 20, 30, 40]);
         let bytes3 = b3.get_array_memory_size() as u64;
+        let writer = provider.write_lock().lock().await;
         provider
             .write_batches_memory_mode(
                 vec![b3],
@@ -79104,6 +79108,7 @@ mod tests {
             )
             .await
             .expect("overwrite");
+        drop(writer);
         assert_eq!(
             scan_sorted_ids(&provider).await,
             vec![10, 20, 30, 40],
@@ -116191,6 +116196,7 @@ mod tests {
         let footprint: HashSet<u128> = HashSet::from([digest]);
         let empty_write_set = crate::provider::pk_index::PkDigestSet::with_capacity(0);
         let stage_seq = 5_i64;
+        let _writer = provider.write_lock().lock().await;
         let began = provider.left_keys().begin();
         let current_high_water = 7_i64; // a concurrent commit advanced it
 
@@ -116764,6 +116770,7 @@ mod tests {
             .map(|(digest, _)| digest)
             .collect();
         let stage_seq = provider.sequence_high_water().await;
+        let writer = provider.write_lock().lock().await;
         let began = provider.left_keys().begin();
         assert!(
             !provider.transaction_has_conflict(
@@ -116777,6 +116784,7 @@ mod tests {
             "precondition: per-key OCC is in force, so a commit to another key alone does \
              not conflict"
         );
+        drop(writer);
 
         provider
             .checkpoint_mem_tier()
@@ -116791,6 +116799,7 @@ mod tests {
             "precondition: the checkpoint moved key 7 out of the inline corpus"
         );
         let current = provider.sequence_high_water().await;
+        let _writer = provider.write_lock().lock().await;
         assert!(
             provider
                 .transaction_has_conflict(stage_seq, &began, &footprint, true, &write_set, current),

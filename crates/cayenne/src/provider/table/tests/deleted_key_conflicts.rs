@@ -334,6 +334,7 @@ impl Table {
                 if deleter == Deleter::OtherHandle {
                     self.provider.refresh(&other).await.expect("reload");
                 } else {
+                    let _writer = self.provider.write_lock().lock().await;
                     let recovered = self.provider.publish_recovered_protected_snapshots();
                     recovered.await.expect("recover");
                 }
@@ -816,13 +817,14 @@ async fn a_transaction_begins_once_a_batch_is_wholly_visible() {
 /// tell a transaction of a delete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_transaction_that_read_a_table_without_a_key_conflicts() {
-    let mut committed = Vec::new();
-    for (rows, merge) in [
-        (Rows::Inline, false),
-        (Rows::Inline, true),
-        (Rows::Files, false),
-        (Rows::Files, true),
-        (Rows::Memory, false),
+    let mut wrong = Vec::new();
+    for (rows, merge, id) in [
+        (Rows::Inline, false, READ),
+        (Rows::Inline, true, READ),
+        (Rows::Files, false, READ),
+        (Rows::Files, true, READ),
+        (Rows::Files, true, NEVER),
+        (Rows::Memory, false, READ),
     ] {
         let read = Box::pin(Table::create_without_key(rows)).await;
         let written = Box::pin(Table::create(Rows::Files, true, None)).await;
@@ -835,19 +837,19 @@ async fn a_transaction_that_read_a_table_without_a_key_conflicts() {
         );
         txn.mark_footprint_incomplete(provider.table_id());
         if merge {
-            let keys = HashSet::from([vec![ScalarValue::Int64(Some(READ))]]);
+            let keys = HashSet::from([vec![ScalarValue::Int64(Some(id))]]);
             let columns = ["id".to_string()];
             let deleted = provider.delete_matched_rows_by_key_probe(keys, &columns);
-            assert_eq!(deleted.await.expect("delete"), 1);
+            assert_eq!(deleted.await.expect("delete"), u64::from(id == READ));
         } else {
-            assert!(read.delete(Deleter::Client(READ)).await);
+            assert!(read.delete(Deleter::Client(id)).await);
         }
-        assert!(!read.has(READ).await, "{rows:?} merge={merge}: still there");
-        if Box::pin(written.commits(txn)).await {
-            committed.push(format!("{rows:?} merge={merge}"));
+        assert_eq!(read.has(READ).await, id != READ, "{rows:?} merge={merge}");
+        if Box::pin(written.commits(txn)).await != (id != READ) {
+            wrong.push(format!("{rows:?} merge={merge} id={id}"));
         }
     }
-    assert!(committed.is_empty(), "no conflict: {committed:?}");
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// The keys are indexed again between a delete's start and its turn at the write
