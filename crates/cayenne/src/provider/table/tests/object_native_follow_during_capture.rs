@@ -730,3 +730,133 @@ async fn a_cancelled_querys_late_follow_leaves_the_next_query_one_state() {
         "the third query's follow never overtook the second's"
     );
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Compaction {
+    Merge,
+    Bake,
+}
+
+/// The first writer commits a merge of two runs. Its successor merges that
+/// output with a third run before the first writer publishes its own output.
+async fn former_writer_compaction(pass: Compaction, adopt_first: bool) {
+    const QUERY: &str = r#"SELECT "OrderId" FROM logs ORDER BY "OrderId""#;
+    const EXPECTED: [i64; 6] = [1, 2, 3, 4, 5, 6];
+    let ctx = SessionContext::new();
+    let (table, catalog, store) = create_object_native_test_table(
+        TABLE,
+        &ctx,
+        VortexConfig {
+            inline_max_rows: 0,
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            compaction_trigger_protected_snapshots: 2,
+            compaction_background_interval_ms: 0,
+            ..VortexConfig::default()
+        },
+        ["OrderId", "Value"],
+        Some("OrderId"),
+        vec![],
+    )
+    .await;
+    let table = Arc::new(table);
+    table.set_replica_view_lag(Duration::ZERO);
+    register(&ctx, &table);
+    let quiet = table.compaction_lock.write().await;
+    for first in [1, 3] {
+        insert_batch(
+            &table,
+            id_value_batch_for_range(table.table_schema(), first, 2),
+        )
+        .await;
+    }
+    release_compaction_quiet(&table, quiet).await;
+    assert_eq!(table.protected_snapshot_ids().len(), 2);
+    assert_eq!(int64s(&ctx, QUERY).await, EXPECTED[..4]);
+
+    let former = Arc::clone(&table);
+    *table.test_pre_publish_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            assert!(former.table_writes.suspend(), "late lease renewal");
+            let next_ctx = SessionContext::new();
+            let next_catalog = open_catalog(&store.store, Access::Writer).await;
+            let next = Arc::new(
+                builder(&store.store, store.url.as_str(), &next_catalog, &next_ctx)
+                    .open(TABLE)
+                    .await
+                    .expect("the next writer takes over"),
+            );
+            register(&next_ctx, &next);
+            assert_eq!(next.protected_snapshot_ids().len(), 1);
+            let quiet = next.compaction_lock.write().await;
+            insert_batch(&next, id_value_batch_for_range(next.table_schema(), 5, 2)).await;
+            release_compaction_quiet(&next, quiet).await;
+            assert_eq!(next.protected_snapshot_ids().len(), 2);
+            assert!(
+                next.compact_protected_snapshots_subset(usize::MAX)
+                    .await
+                    .expect("second merge")
+            );
+            assert_eq!(next.protected_snapshot_ids().len(), 1);
+            assert_eq!(
+                next.get_current_snapshot_id(),
+                former.get_current_snapshot_id()
+            );
+            assert_eq!(int64s(&next_ctx, QUERY).await, EXPECTED, "successor");
+            catalog
+                .follow_commits(former.table_id(), 0)
+                .await
+                .expect("follow the new writer");
+            assert!(
+                former.table_writes.ended(),
+                "the former writer lost the lease"
+            );
+            if adopt_first {
+                former
+                    .follow_committed_revision()
+                    .await
+                    .expect("adopt before publication");
+                assert_eq!(
+                    former.protected_snapshot_ids(),
+                    next.protected_snapshot_ids()
+                );
+            }
+        })
+    }));
+    let committed = match pass {
+        Compaction::Merge => table.compact_protected_snapshots_subset(usize::MAX).await,
+        Compaction::Bake => table.bake_seq_prefix_protected_snapshots().await,
+    }
+    .expect("first compaction");
+    assert!(committed && table.test_pre_publish_hook.lock().is_none());
+    if !adopt_first {
+        table
+            .follow_committed_revision()
+            .await
+            .expect("adopt after publication");
+    }
+    assert_eq!(
+        int64s(&ctx, QUERY).await,
+        EXPECTED,
+        "former writer after {pass:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn former_writer_merge_before_adoption() {
+    former_writer_compaction(Compaction::Merge, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn former_writer_bake_before_adoption() {
+    former_writer_compaction(Compaction::Bake, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn former_writer_merge_after_adoption() {
+    former_writer_compaction(Compaction::Merge, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn former_writer_bake_after_adoption() {
+    former_writer_compaction(Compaction::Bake, true).await;
+}
