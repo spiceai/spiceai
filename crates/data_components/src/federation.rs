@@ -6720,11 +6720,18 @@ mod tests {
 
     /// The rows `SQLite` returns for `sql`, sorted.
     fn sqlite_answer(sqlite: &rusqlite::Connection, sql: &str) -> Vec<String> {
+        let mut rows = ordered_sqlite_answer(sqlite, sql);
+        rows.sort_unstable();
+        rows
+    }
+
+    /// The rows `SQLite` returns for `sql`, in the order it returns them.
+    fn ordered_sqlite_answer(sqlite: &rusqlite::Connection, sql: &str) -> Vec<String> {
         let mut statement = sqlite
             .prepare(sql)
             .unwrap_or_else(|error| panic!("SQLite refused {sql}: {error}"));
         let columns = statement.column_count();
-        let mut rows = statement
+        statement
             .query_map([], |row| {
                 (0..columns)
                     .map(|column| Ok(format!("{:?}", row.get_ref(column)?)))
@@ -6734,9 +6741,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("SQLite failed on {sql}: {error}"))
             .into_iter()
             .map(|row| row.join(","))
-            .collect::<Vec<_>>();
-        rows.sort_unstable();
-        rows
+            .collect()
     }
 
     /// spiceai/datafusion#357. The optimizer plans `NOT IN` over nullable values as a
@@ -7050,6 +7055,18 @@ mod tests {
             rows.sort_unstable();
             assert_eq!(rows, expected, "{sql}");
         }
+
+        // Substrait has no join whose mark can be NULL, so a selected `NOT IN` is refused.
+        let sql = "SELECT k, v NOT IN (SELECT i.v FROM i) FROM o";
+        let query = ctx.sql(sql).await.expect("the query plans");
+        let plan = query.into_optimized_plan().expect("the query optimizes");
+        let error = to_substrait_plan(&plan, &ctx.state())
+            .expect_err("the NULL of the mark would be lost")
+            .to_string();
+        assert!(
+            error.contains("whose NULL result can be observed"),
+            "{error}"
+        );
     }
 
     /// The plan of `sql` before the optimizer rewrites it.
@@ -7182,9 +7199,9 @@ mod tests {
         let sent = unparse_with("bigquery", &BigQueryDialect::new(), &plan);
         let order_by = &sent[last_offset_of(&sent, " ORDER BY ")..];
         assert!(!order_by.contains("`t`."), "{sent}");
-        let expected = sqlite_answer(&sqlite, query);
+        let expected = ordered_sqlite_answer(&sqlite, query);
         assert_eq!(expected.len(), 3, "{query}");
-        assert_eq!(sqlite_answer(&sqlite, &sent), expected, "{sent}");
+        assert_eq!(ordered_sqlite_answer(&sqlite, &sent), expected, "{sent}");
     }
 
     /// spiceai/datafusion#357. A NULL list, struct or map was written as an empty list, which a
@@ -7195,11 +7212,17 @@ mod tests {
 
         let item = Arc::new(Field::new("item", DataType::Int64, true));
         let null_list = DataType::List(Arc::clone(&item));
+        let key = Field::new("key", DataType::Utf8, false);
+        let entries =
+            DataType::Struct(vec![key, Field::new("value", DataType::Int64, true)].into());
         for data_type in [
             null_list.clone(),
             DataType::LargeList(Arc::clone(&item)),
             DataType::FixedSizeList(Arc::clone(&item), 2),
+            DataType::ListView(Arc::clone(&item)),
+            DataType::LargeListView(Arc::clone(&item)),
             DataType::Struct(vec![item].into()),
+            DataType::Map(Arc::new(Field::new("entries", entries, false)), false),
         ] {
             let null = ScalarValue::try_from(&data_type).expect("a NULL of the type");
             let sql = Unparser::new(&PostgreSqlDialect {})

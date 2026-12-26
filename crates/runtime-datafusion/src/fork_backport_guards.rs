@@ -2743,6 +2743,10 @@ async fn any_all_and_in_read_one_value_of_each_side() {
             "SELECT o.k, o.v < ALL (SELECT 40 FROM one_value_inner i WHERE i.k = o.k HAVING count(*) = 0) FROM one_value_outer o",
             &["1,true", "2,true", "3,false"][..],
         ),
+        (
+            "SELECT o.k, o.v > ANY (SELECT count(*) FROM one_value_inner i WHERE i.k = o.k HAVING count(*) < o.k) FROM one_value_outer o",
+            &["1,false", "2,true", "3,true"][..],
+        ),
     ] {
         assert_eq!(
             sorted_answer(&ctx, sql).await,
@@ -3510,6 +3514,7 @@ fn replace_statistics(
     let metadata = ParquetMetaDataReader::new()
         .parse_and_finish(&std::fs::File::open(path).expect("open the file"))
         .expect("read the footer");
+    assert_eq!(metadata.num_row_groups(), statistics.len());
     let row_groups = metadata
         .row_groups()
         .iter()
@@ -4213,6 +4218,11 @@ async fn array_position_finds_a_null_among_lists_and_structs() {
              arrow_cast(NULL, 'Struct(\"a\": Int64)'))",
             "2",
         ),
+        (
+            "SELECT array_position([map(['a'], [1]), NULL], m) \
+             FROM (VALUES (map(['a'], [1])), (NULL)) AS t(m) WHERE m IS NULL",
+            "2",
+        ),
     ] {
         assert_eq!(answer(&ctx, sql).await, Ok(owned(&[expected])), "{sql}");
     }
@@ -4299,6 +4309,42 @@ async fn a_limit_keeps_a_nan_that_the_parquet_bounds_leave_out() {
             "{files:?}"
         );
     }
+
+    // A writer that does not count NaN values leaves it unknown whether the bounds omit one.
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("no_counts.parquet");
+    let ctx = spice_session(|config| {
+        let execution = &mut config.options_mut().execution;
+        execution.target_partitions = 1;
+        execution.batch_size =
+            datafusion::config::ConfigNonZeroUsize::try_new(1).expect("not zero");
+    });
+    let copy = format!(
+        "COPY (SELECT CAST(a AS DOUBLE) AS a FROM (VALUES (3), (3), (CAST('NaN' AS DOUBLE)), (2)) AS t(a)) \
+         TO '{}' STORED AS PARQUET \
+         OPTIONS ('format.max_row_group_size' '2', 'format.statistics_enabled' 'chunk')",
+        path.display()
+    );
+    run_statements(&ctx, &[&copy]).await;
+    let bounds = |min, max| {
+        datafusion::parquet::file::statistics::Statistics::double(
+            Some(min),
+            Some(max),
+            None,
+            Some(0),
+            false,
+        )
+    };
+    replace_statistics(&path, &[bounds(3.0, 3.0), bounds(2.0, 2.0)]);
+    create_parquet_table(&ctx, "uncounted_nan", &path).await;
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT a FROM uncounted_nan ORDER BY a DESC NULLS LAST LIMIT 2"
+        )
+        .await,
+        Ok(owned(&["NaN", "3.0"]))
+    );
 }
 
 /// apache/datafusion#27118. The filter that `ORDER BY … LIMIT` passes to a scan was rewritten
@@ -4458,6 +4504,57 @@ async fn a_table_function_reads_the_name_of_an_argument_that_is_not_a_literal() 
         *names.lock().expect("the names"),
         [None, Some("labels".to_string()), Some("top".to_string())]
     );
+}
+
+/// spiceai/datafusion#128. The name of a literal argument did not reach a scalar function, and
+/// a call that leaves out an argument in the middle was refused, although the function has a
+/// `UserDefined` signature and so checks its own arguments.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scalar_function_reads_the_names_of_its_arguments() {
+    use arrow::datatypes::DataType;
+    use datafusion::common::Result;
+    use datafusion::logical_expr::{
+        ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    };
+    use datafusion::scalar::ScalarValue;
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Names(Signature);
+
+    impl ScalarUDFImpl for Names {
+        fn name(&self) -> &'static str {
+            "argument_names"
+        }
+        fn signature(&self) -> &Signature {
+            &self.0
+        }
+        fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+            Ok(types.to_vec())
+        }
+        fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Utf8)
+        }
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let name = |field: &arrow::datatypes::FieldRef| {
+                let name = field.metadata().get("spice.parameter_name");
+                name.map_or("-", String::as_str).to_string()
+            };
+            let names: Vec<String> = args.arg_fields.iter().map(name).collect();
+            Ok(ColumnarValue::Scalar(ScalarValue::from(names.join(" "))))
+        }
+    }
+
+    let signature = Signature::user_defined(Volatility::Immutable)
+        .with_parameter_names(["a", "b", "c"].map(String::from).to_vec())
+        .expect("parameter names");
+    let ctx = spice_session(|_| {});
+    ctx.register_udf(ScalarUDF::from(Names(signature)));
+    for (sql, expected) in [
+        ("SELECT argument_names(1, b => 2, c => 3)", "- b c"),
+        ("SELECT argument_names(1, c => 3)", "- c"),
+    ] {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(&[expected])), "{sql}");
+    }
 }
 
 /// spiceai/datafusion#357. `IN` over a table function that does not say whether two calls
