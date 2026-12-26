@@ -4334,10 +4334,10 @@ async fn a_single_grouping_set_over_an_endless_sorted_input_is_planned() {
     );
 }
 
-/// spiceai/datafusion#357. `array_position` did not find a NULL among lists or structs.
+/// spiceai/datafusion#357. `array_position` did not find a NULL among lists, structs or maps.
 /// `DuckDB` returns the same positions.
 #[tokio::test(flavor = "multi_thread")]
-async fn array_position_finds_a_null_among_lists_and_structs() {
+async fn array_position_finds_a_null_among_lists_structs_and_maps() {
     let ctx = spice_session(|_| {});
     for (sql, expected) in [
         (
@@ -4445,41 +4445,46 @@ async fn a_limit_keeps_a_nan_that_the_parquet_bounds_leave_out() {
         );
     }
 
-    // A writer that does not count NaN values leaves it unknown whether the bounds omit one.
-    let dir = tempfile::tempdir().expect("temporary directory");
-    let path = dir.path().join("no_counts.parquet");
-    let ctx = spice_session(|config| {
-        let execution = &mut config.options_mut().execution;
-        execution.target_partitions = 1;
-        execution.batch_size =
-            datafusion::config::ConfigNonZeroUsize::try_new(1).expect("not zero");
-    });
-    let copy = format!(
-        "COPY (SELECT CAST(a AS DOUBLE) AS a FROM (VALUES (3), (3), (CAST('NaN' AS DOUBLE)), (2)) AS t(a)) \
-         TO '{}' STORED AS PARQUET \
-         OPTIONS ('format.max_row_group_size' '2', 'format.statistics_enabled' 'chunk')",
-        path.display()
-    );
-    run_statements(&ctx, &[&copy]).await;
-    let bounds = |min, max| {
-        datafusion::parquet::file::statistics::Statistics::double(
-            Some(min),
-            Some(max),
-            None,
-            Some(0),
-            false,
-        )
-    };
-    replace_statistics(&path, &[bounds(3.0, 3.0), bounds(2.0, 2.0)]);
-    create_parquet_table(&ctx, "uncounted_nan", &path).await;
-    assert_eq!(
-        answer(
-            &ctx,
-            "SELECT a FROM uncounted_nan ORDER BY a DESC NULLS LAST LIMIT 2"
-        )
-        .await,
-        Ok(owned(&["NaN", "3.0"]))
-    );
+    // A writer that does not count NaN values leaves it unknown whether the bounds omit one,
+    // for the row group and, if the file has page bounds, for a page.
+    for statistics in ["chunk", "page"] {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("no_counts.parquet");
+        let ctx = spice_session(|config| {
+            let execution = &mut config.options_mut().execution;
+            execution.target_partitions = 1;
+            execution.batch_size =
+                datafusion::config::ConfigNonZeroUsize::try_new(1).expect("not zero");
+        });
+        let copy = format!(
+            "COPY (SELECT CAST(a AS DOUBLE) AS a \
+             FROM (VALUES (1, 3), (2, 3), (3, CAST('NaN' AS DOUBLE)), (4, 2)) AS t(i, a) ORDER BY i) \
+             TO '{}' STORED AS PARQUET \
+             OPTIONS ('format.max_row_group_size' '2', 'format.statistics_enabled' '{statistics}')",
+            path.display()
+        );
+        run_statements(&ctx, &[&copy]).await;
+        let bounds = |min, max| {
+            datafusion::parquet::file::statistics::Statistics::double(
+                Some(min),
+                Some(max),
+                None,
+                Some(0),
+                false,
+            )
+        };
+        replace_statistics(&path, &[bounds(3.0, 3.0), bounds(2.0, 2.0)]);
+        create_parquet_table(&ctx, "uncounted_nan", &path).await;
+        assert_eq!(
+            answer(
+                &ctx,
+                "SELECT a FROM uncounted_nan ORDER BY a DESC NULLS LAST LIMIT 2"
+            )
+            .await,
+            Ok(owned(&["NaN", "3.0"])),
+            "{statistics}"
+        );
+    }
 }
 
 /// apache/datafusion#27118. The filter that `ORDER BY … LIMIT` passes to a scan was rewritten
@@ -4685,7 +4690,7 @@ async fn a_scalar_function_reads_the_names_of_its_arguments() {
     let ctx = spice_session(|_| {});
     ctx.register_udf(ScalarUDF::from(Names(signature)));
     for (sql, expected) in [
-        ("SELECT argument_names(1, b => 2, c => 3)", "- b c"),
+        ("SELECT argument_names(1, c => 3, b => 2)", "- b c"),
         ("SELECT argument_names(1, c => 3)", "- c"),
     ] {
         assert_eq!(answer(&ctx, sql).await, Ok(owned(&[expected])), "{sql}");
