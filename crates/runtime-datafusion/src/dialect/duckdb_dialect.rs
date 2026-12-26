@@ -34,10 +34,10 @@ use super::duckdb::ordered_aggregate_to_sql;
 /// [`ordered_aggregate_to_sql`] renders.
 ///
 /// `DuckDBDialect` takes scalar renderings but has no seam for an aggregate one, so
-/// this wraps it, forwarding every other [`Dialect`] method to the inner dialect.
-/// **Every** method is forwarded explicitly: inheriting a trait default here would
-/// silently unparse `DuckDB` SQL as if it were the generic dialect, changing quoting,
-/// casts and interval rendering with no error anywhere.
+/// this wraps it, forwarding every other [`Dialect`] method to the inner dialect except
+/// `binary_operator_to_sql`. **Every** method is written out: inheriting a trait default
+/// here would silently unparse `DuckDB` SQL as if it were the generic dialect, changing
+/// quoting, casts and interval rendering with no error anywhere.
 pub(crate) struct SpiceDuckDBDialect {
     inner: DuckDBDialect,
 }
@@ -48,7 +48,7 @@ impl SpiceDuckDBDialect {
     }
 }
 
-/// Every `Dialect` method is forwarded explicitly, and the lint keeps it that way.
+/// Every `Dialect` method is written out, and the lint keeps it that way.
 ///
 /// An unlisted method falls back to the *trait default*, which is the generic
 /// rendering rather than `DuckDB`'s — so a method added upstream would silently
