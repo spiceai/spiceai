@@ -32,6 +32,12 @@ limitations under the License.
 //! know (an [`InlineEncoding`] when it reads the rows). It drops an unknown field
 //! of the messages below without an error, and its next checkpoint (inside a
 //! [`Prepare`], the one after its [`Resolve`]) removes the field for good.
+//!
+//! A table's settings are JSON (`vortex_config_json`). A build keeps a setting
+//! that it does not know, but does not follow it, so one that an older build must
+//! not ignore takes a head feature. When it opens the table, it refuses an unknown
+//! value of a setting that it does know. It drops an unknown member inside such a
+//! setting, so a new setting is a member of its own.
 
 /// A reference to an immutable object: its BLAKE3 digest, its length, and its
 /// key under its table's directory, or the object's bytes themselves.

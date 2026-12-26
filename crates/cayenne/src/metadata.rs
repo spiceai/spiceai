@@ -1519,6 +1519,11 @@ pub struct VortexConfig {
     /// interval to finish. From `cayenne_datalake_gc_interval_ms`; defaults to
     /// 5min, lowered in tests.
     pub cold_tier_gc_interval_ms: u64,
+    /// Stored settings that this build does not know, by name: another version
+    /// wrote them. A rewrite of the stored form keeps them, and nothing follows
+    /// them. Empty for a configuration made from a Spicepod.
+    #[serde(flatten)]
+    pub unknown_settings: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl VortexConfig {
@@ -1914,6 +1919,62 @@ impl Default for VortexConfig {
             cold_tier_warm_max_files: 0,
             cold_tier_background_interval_ms: 60_000,
             cold_tier_gc_interval_ms: 300_000,
+            unknown_settings: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// Stored settings as another version writes them, for the tests of each catalog.
+#[cfg(test)]
+pub(crate) mod settings_of_another_version {
+    use serde_json::{Value, json};
+
+    /// Each renamed setting: its old name, its name, and the value it is stored with.
+    fn renamed() -> [(&'static str, &'static str, Value); 4] {
+        [
+            (
+                "inline_memtable_max_rows",
+                "inline_flush_max_rows",
+                json!(7),
+            ),
+            (
+                "inline_memtable_max_segments",
+                "inline_flush_max_segments",
+                json!(8),
+            ),
+            (
+                "inline_memtable_max_bytes",
+                "inline_flush_max_bytes",
+                json!(9),
+            ),
+            ("cold_clustering_columns", "cluster_by", json!(["id"])),
+        ]
+    }
+
+    /// `stored` with a setting this build does not know, and with the old name
+    /// of every renamed one.
+    pub(crate) fn write(stored: &str) -> String {
+        let mut settings: Value = serde_json::from_str(stored).expect("stored settings");
+        let members = settings.as_object_mut().expect("an object");
+        members.insert("future".to_string(), json!({"mode": "new", "of": [1, 2]}));
+        for (old, name, value) in renamed() {
+            assert!(members.remove(name).is_some(), "{name} is stored");
+            members.insert(old.to_string(), value);
+        }
+        settings.to_string()
+    }
+
+    /// `rewritten`, what this build made of [`write`]'s settings when it changed
+    /// the scan concurrency to `scan`, keeps the unknown setting and holds every
+    /// renamed one once, under its name.
+    pub(crate) fn assert_kept(rewritten: &str, scan: &str) {
+        let settings: Value = serde_json::from_str(rewritten).expect("stored settings");
+        assert_eq!(settings["scan_concurrency"], scan);
+        assert_eq!(settings["future"], json!({"mode": "new", "of": [1, 2]}));
+        for (old, name, value) in renamed() {
+            assert_eq!(settings[name], value, "{name}");
+            let times = |name: &str| rewritten.matches(&format!("\"{name}\":")).count();
+            assert_eq!((times(old), times(name)), (0, 1), "{old} and {name}");
         }
     }
 }
@@ -1928,6 +1989,36 @@ mod tests {
         DeletionMode, PkConflictDetection, ScanConcurrency, VortexConfig,
         same_partition_expression, stored_partition_by_entries,
     };
+
+    /// A known setting with a value this build does not know fails to load, with
+    /// an error that names the value, rather than fall back to the default.
+    #[test]
+    fn an_unknown_value_of_a_known_setting_is_refused() {
+        let config = VortexConfig {
+            schema_evolution: super::SchemaEvolutionMode::Widen,
+            ..VortexConfig::default()
+        };
+        let stored = serde_json::to_value(&config).expect("serialize");
+        let words: Vec<&String> = stored
+            .as_object()
+            .expect("an object")
+            .iter()
+            .filter_map(|(name, value)| value.is_string().then_some(name))
+            .collect();
+        let mut accepted = Vec::new();
+        for name in &words {
+            let mut newer = stored.clone();
+            newer[name.as_str()] = "word-of-a-later-version".into();
+            match serde_json::from_str::<VortexConfig>(&newer.to_string()) {
+                Ok(_) => accepted.push(name),
+                Err(error) => assert!(
+                    error.to_string().contains("word-of-a-later-version"),
+                    "{name}: {error}"
+                ),
+            }
+        }
+        assert!(accepted.is_empty(), "of {words:?} loaded: {accepted:?}");
+    }
 
     #[test]
     fn test_deletion_mode_resolved() {
