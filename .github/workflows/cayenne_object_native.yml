@@ -149,6 +149,7 @@ jobs:
           fi
           if [ "$threads" -lt 1 ]; then threads=1; fi
           echo "Checker threads: $threads (nproc $(nproc), cpu.max $(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo absent))"
+          echo "Memory limit: $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo absent)"
           echo "MODEL_THREADS=$threads" >> "$GITHUB_ENV"
       - name: Check the design documents' model citations
         run: target/release/cayenne-metastore-model cite-check docs/design/object-native-metastore.md docs/design/object-native-metastore-technical.md

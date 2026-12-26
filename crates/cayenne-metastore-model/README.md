@@ -61,7 +61,8 @@ cargo run --release -p cayenne-metastore-model -- cite-check docs/design/object-
 ```
 
 Retirement graphs have a 30-minute watchdog for the combined scan, restore-point
-and retention-clock interleavings; other graphs keep the 9-minute watchdog.
+and retention-clock interleavings, and `standby-reads-install-recreate-lease` has
+one for its two leases; other graphs keep the 9-minute watchdog.
 A watchdog timeout is incomplete, never an exhaustive safety result.
 
 ## Exploring runs in the Stateright Explorer
