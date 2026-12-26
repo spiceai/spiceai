@@ -954,7 +954,7 @@ async fn a_full_rewrite_that_commits_nothing_keeps_the_exact_count() {
     let epoch = table.provider.post_write_maintenance.counted_below_epoch();
     let staged = table
         .provider
-        .stage_rewrite_statistics(epoch, &HashSet::new(), &accumulator)
+        .stage_rewrite_statistics(epoch, &HashSet::new(), false, &accumulator)
         .await;
     assert!(staged.is_none(), "precondition: the record cannot be built");
     assert!(table.provider.table_statistics.read().count_exact);
@@ -967,7 +967,7 @@ async fn a_full_rewrite_that_commits_nothing_keeps_the_exact_count() {
         .await;
     let begun = table
         .provider
-        .begin_rewrite_statistics(guard, epoch, &HashSet::new(), &accumulator)
+        .begin_rewrite_statistics(guard, epoch, &HashSet::new(), false, &accumulator)
         .await;
     assert!(
         begun.record.is_err(),

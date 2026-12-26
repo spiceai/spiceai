@@ -36,16 +36,39 @@ pub(super) type FileMarks = BTreeMap<String, (u64, u64)>;
 /// `mark-files` leaves out.
 const HARNESS_WRITTEN: &[&str] = &["spicepod.yaml", "spiced.log"];
 
+/// The paths in `dir`, a directory under `root`. None when `dir` is gone: a
+/// running instance removes directories while the tree is read.
+fn list_dir(dir: &std::path::Path, root: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
+    let list = || -> std::io::Result<Vec<std::path::PathBuf>> {
+        std::fs::read_dir(dir)?
+            .map(|entry| Ok(entry?.path()))
+            .collect()
+    };
+    match list() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && dir != root => Ok(Vec::new()),
+        listed => listed.with_context(|| format!("Failed to list {}", dir.display())),
+    }
+}
+
+/// The size and digest of the file at `path`, or `None` when it is gone: a
+/// running instance renames and removes files after they were listed.
+fn mark_file(path: &std::path::Path) -> Result<Option<(u64, u64)>> {
+    use std::hash::{DefaultHasher, Hasher};
+    let contents = match std::fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        read => read.with_context(|| format!("Failed to read {}", path.display()))?,
+    };
+    let mut hasher = DefaultHasher::new();
+    hasher.write(&contents);
+    Ok(Some((contents.len() as u64, hasher.finish())))
+}
+
 /// The size and digest of every file under `dir`, but the harness's own.
 pub(super) fn mark_files(dir: &std::path::Path) -> Result<FileMarks> {
-    use std::hash::{DefaultHasher, Hasher};
     let mut marks = FileMarks::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(next) = pending.pop() {
-        for entry in std::fs::read_dir(&next)
-            .with_context(|| format!("Failed to list {}", next.display()))?
-        {
-            let path = entry?.path();
+        for path in list_dir(&next, dir)? {
             if path.is_dir() {
                 pending.push(path);
                 continue;
@@ -57,14 +80,9 @@ pub(super) fn mark_files(dir: &std::path::Path) -> Result<FileMarks> {
             if HARNESS_WRITTEN.contains(&relative.as_str()) {
                 continue;
             }
-            let contents = std::fs::read(&path)
-                .with_context(|| format!("Failed to read {}", path.display()))?;
-            let mut hasher = DefaultHasher::new();
-            hasher.write(&contents);
-            let size = std::fs::metadata(&path)
-                .with_context(|| format!("Failed to read {}", path.display()))?
-                .len();
-            marks.insert(relative, (size, hasher.finish()));
+            if let Some(mark) = mark_file(&path)? {
+                marks.insert(relative, mark);
+            }
         }
     }
     Ok(marks)
@@ -85,10 +103,7 @@ pub(super) fn assert_files(
     let mut dirs = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(next) = pending.pop() {
-        for entry in std::fs::read_dir(&next)
-            .with_context(|| format!("Failed to list {}", next.display()))?
-        {
-            let path = entry?.path();
+        for path in list_dir(&next, dir)? {
             if path.is_dir() {
                 if let Ok(relative) = path.strip_prefix(dir) {
                     dirs.push(format!("{}/", relative.to_string_lossy()));
@@ -116,11 +131,10 @@ pub(super) fn assert_files(
         }
     }
     if let Some(marked) = unchanged {
-        let now = mark_files(dir)?;
         for (file, then) in marked {
-            match now.get(file) {
+            match mark_file(&dir.join(file))? {
                 None => problems.push(format!("{file} is gone")),
-                Some(current) if current != then => {
+                Some(current) if current != *then => {
                     problems.push(format!(
                         "{file} changed ({} bytes, then {})",
                         current.0, then.0
@@ -575,7 +589,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        check_log, mark_baseline, metric_value, rise_since, rise_text, rose_at_most, status_failure,
+        assert_files, check_log, mark_baseline, mark_files, metric_value, rise_since, rise_text,
+        rose_at_most, status_failure,
     };
     use crate::script::{Action, LineCount, LogStep, Script, Timing};
 
@@ -866,6 +881,39 @@ mod tests {
         assert_eq!(
             rise_text("reads", Some(2.5), 0.5, None),
             "reads = 2.5 (+2 since the step started)"
+        );
+    }
+
+    /// A symbolic link to nothing is listed and cannot be read, like a file a
+    /// running instance renamed after it was listed.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_goes_away_while_the_files_are_read_fails_no_check() {
+        let root = tempfile::tempdir().expect("instance directory");
+        std::fs::write(root.path().join("kept"), "one").expect("write a file");
+        std::os::unix::fs::symlink("gone", root.path().join("head#1")).expect("link to nothing");
+
+        let marks = mark_files(root.path()).expect("mark the files that can be read");
+        assert_eq!(marks.keys().collect::<Vec<_>>(), ["kept"]);
+        assert_files(root.path(), &[], &[], &[], Some(&marks)).expect("the marked file is there");
+    }
+
+    #[test]
+    fn a_marked_file_that_changed_or_is_gone_fails_the_check() {
+        let root = tempfile::tempdir().expect("instance directory");
+        for file in ["changed", "gone", "kept"] {
+            std::fs::write(root.path().join(file), "one").expect("write a file");
+        }
+        let marks = mark_files(root.path()).expect("mark the files");
+        std::fs::write(root.path().join("changed"), "two").expect("change a file");
+        std::fs::remove_file(root.path().join("gone")).expect("remove a file");
+
+        let problems = assert_files(root.path(), &[], &[], &[], Some(&marks))
+            .expect_err("two files are not as they were")
+            .to_string();
+        assert!(
+            problems.starts_with("changed changed (3 bytes, then 3); gone is gone --- under "),
+            "{problems}"
         );
     }
 }

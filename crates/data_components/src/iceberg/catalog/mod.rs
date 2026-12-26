@@ -16,6 +16,8 @@ limitations under the License.
 
 use snafu::prelude::*;
 
+use crate::iceberg::access::AccessRefusal;
+
 pub mod hadoop;
 pub mod metadata_file;
 pub mod rest;
@@ -26,6 +28,9 @@ pub enum Error {
         "An unknown error occurred while interacting with the Iceberg catalog. Report an issue at https://github.com/spiceai/spiceai/issues {source}"
     ))]
     Unknown { source: iceberg::Error },
+
+    #[snafu(display("{refusal}"))]
+    AccessRefused { refusal: AccessRefusal },
 
     #[snafu(display(
         "The data in the Iceberg table is invalid. The table may be corrupted or incomplete. {source}"

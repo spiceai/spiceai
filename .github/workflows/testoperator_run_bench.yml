@@ -151,7 +151,7 @@ jobs:
     timeout-minutes: 600
     services:
       mssql_tpch:
-        image: ${{ contains(github.event.inputs.spicepod_path, 'mssql') && 'ghcr.io/spiceai/spice-mssql-bench:latest' || '' }}
+        image: ${{ contains(github.event.inputs.spicepod_path, 'mssql') && github.event.inputs.query_set != 'tpcds' && 'ghcr.io/spiceai/spice-mssql-bench:latest' || '' }}
         ports:
           - 1433:1433
         env:
@@ -636,12 +636,20 @@ jobs:
       # The image restores its database once, after a fixed sleep, and never retries;
       # see .github/scripts/mssql_tpch_restore.sh.
       - name: Wait for the SQL Server TPC-H database
-        if: ${{ contains(github.event.inputs.spicepod_path, 'mssql') }}
+        if: ${{ contains(github.event.inputs.spicepod_path, 'mssql') && github.event.inputs.query_set != 'tpcds' }}
         # The script gives up after ten minutes; this also bounds a hung docker call.
         timeout-minutes: 15
         env:
           MSSQL_SA_PASSWORD: S3cretP@ssw0rd
         run: bash .github/scripts/mssql_tpch_restore.sh "${{ job.services.mssql_tpch.id }}" tpch_sf1
+
+      - name: Setup SQL Server TPC-DS
+        if: ${{ contains(github.event.inputs.spicepod_path, 'mssql') && github.event.inputs.query_set == 'tpcds' }}
+        uses: $/.github/actions/setup-mssql-tpcds
+        with:
+          scale-factor: ${{ github.event.inputs.scale_factor }}
+          database: tpcds_sf${{ github.event.inputs.scale_factor }}
+          sa-password: S3cretP@ssw0rd
 
       # Short-lived AWS credentials, kept out of the job's environment and passed to the step below.
       - name: Assume the Databricks Delta role
@@ -753,6 +761,7 @@ jobs:
           MSSQL_USER: sa
           MSSQL_PASSWORD: S3cretP@ssw0rd
           MSSQL_TPCH_DB: tpch_sf1
+          MSSQL_TPCDS_DB: tpcds_sf${{ github.event.inputs.scale_factor }}
           ORACLE_CLOUD_CONNECTION_STRING: ${{ secrets.ORACLE_CLOUD_CONNECTION_STRING }}
           ORACLE_CLOUD_USERNAME: ${{ secrets.ORACLE_CLOUD_USERNAME }}
           ORACLE_CLOUD_PASSWORD: ${{ secrets.ORACLE_CLOUD_PASSWORD }}
@@ -763,6 +772,10 @@ jobs:
           SCYLLADB_PORT: ${{ contains(github.event.inputs.spicepod_path, 'scylladb') && '9042' || '' }}
           SCYLLADB_KEYSPACE: ${{ contains(github.event.inputs.spicepod_path, 'scylladb') && 'tpch_sf1' || '' }}
           CHBENCH_PG_HOST: 127.0.0.1
+
+      - name: Remove the SQL Server TPC-DS container
+        if: ${{ always() && contains(github.event.inputs.spicepod_path, 'mssql') && github.event.inputs.query_set == 'tpcds' }}
+        run: docker rm -f mssql-tpcds
 
       # The `-vnext` configs keep their `runtime.state` under
       # `s3://benchmarks/cayenne-object-native-state/<run id>-<attempt>/` (testoperator resolves both) in the
