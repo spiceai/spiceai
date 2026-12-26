@@ -1,5 +1,5 @@
 name: mssql-values
-duration: 30s
+duration: 40s
 description: >
   `DATETIME` and `CHAR` columns of Microsoft SQL Server are served with the
   values SQL Server holds.

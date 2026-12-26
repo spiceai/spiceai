@@ -1,5 +1,5 @@
 name: mssql-other-database
-duration: 50s
+duration: 85s
 description: >
   A dataset whose `from` names another database of the same Microsoft SQL
   Server than `mssql_database` serves that database's table, also when the

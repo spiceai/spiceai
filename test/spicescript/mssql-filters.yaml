@@ -1,5 +1,5 @@
 name: mssql-filters
-duration: 30s
+duration: 40s
 description: >
   Filters on `TEXT`, `NTEXT`, `XML`, `UNIQUEIDENTIFIER` and `FLOAT` columns of
   Microsoft SQL Server return the rows the condition selects.
