@@ -6063,7 +6063,8 @@ mod tests {
             assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
         }
 
-        /// An executor that refuses `json_get_str` and says nothing about sorts.
+        /// An executor that refuses `json_get_str` and says nothing about sorts. It
+        /// answers `SELECT 1` over a table of three rows, and nothing else.
         struct SilentExecutor;
 
         #[async_trait]
@@ -6090,12 +6091,31 @@ mod tests {
 
             fn execute(
                 &self,
-                _query: &str,
-                _schema: SchemaRef,
+                query: &str,
+                schema: SchemaRef,
                 _filters: &[Arc<dyn datafusion::physical_plan::PhysicalExpr>],
             ) -> DataFusionResult<datafusion::physical_plan::SendableRecordBatchStream>
             {
-                Err(DataFusionError::NotImplemented("planning only".to_string()))
+                use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
+
+                if !query.starts_with("SELECT 1 FROM") {
+                    return Err(DataFusionError::NotImplemented("planning only".to_string()));
+                }
+                // As the DuckDB reader does, refuse a schema of another width.
+                if schema.fields().len() != 1 {
+                    let asked = schema.fields().len();
+                    return Err(DataFusionError::Execution(format!(
+                        "asked for {asked} columns"
+                    )));
+                }
+                let ones: ArrayRef = Arc::new(Int64Array::from(vec![1; 3]));
+                let batch = RecordBatch::try_from_iter([("1", ones)])?;
+                let batches = futures::stream::iter([Ok(batch)]);
+                Ok(Box::pin(
+                    datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                        schema, batches,
+                    ),
+                ))
             }
 
             async fn table_names(&self) -> DataFusionResult<Vec<String>> {
@@ -6116,14 +6136,7 @@ mod tests {
         #[tokio::test]
         async fn an_executor_that_does_not_opt_in_keeps_the_sort_local() {
             let ctx = context();
-            let schema = owned_test_sql_table().schema();
-            let source: Arc<dyn FederatedTableSource> = Arc::new(SQLTableSource::new_with_schema(
-                Arc::new(SQLFederationProvider::new(Arc::new(SilentExecutor))),
-                RemoteTableRef::from(TableReference::bare("r")),
-                schema,
-            ));
-            ctx.register_table("r", Arc::new(FederatedTableProviderAdaptor::new(source)))
-                .expect("register the federated table");
+            register_silent(&ctx);
 
             let sql = "SELECT json_get_str(val) AS j, id FROM r ORDER BY id";
             let plan = physical_plan(&ctx, sql).await;
@@ -6136,6 +6149,186 @@ mod tests {
             assert!(
                 rendered.contains("SortExec"),
                 "the sort must stay local: {rendered}"
+            );
+        }
+
+        /// Registers the table `r` of a `SilentExecutor`.
+        fn register_silent(ctx: &SessionContext) {
+            let source = SQLTableSource::new_with_schema(
+                Arc::new(SQLFederationProvider::new(Arc::new(SilentExecutor))),
+                RemoteTableRef::from(TableReference::bare("r")),
+                owned_test_sql_table().schema(),
+            );
+            let table = FederatedTableProviderAdaptor::new(Arc::new(source));
+            ctx.register_table("r", Arc::new(table))
+                .expect("register the federated table");
+        }
+
+        /// A scan that needs no column is sent as `SELECT 1` to an engine without an
+        /// empty select list. That column is asked for, and only the rows are counted.
+        #[tokio::test]
+        async fn a_scan_that_needs_no_column_keeps_its_rows() {
+            let ctx = context();
+            register_silent(&ctx);
+            let batches = ctx
+                .sql("SELECT json_get_str('x') AS x FROM r")
+                .await
+                .expect("plan the query")
+                .collect()
+                .await
+                .expect("the scan asks for the column its SQL returns");
+            assert_eq!(
+                rows_in_order(&batches),
+                vec![vec![Some("x".to_string())]; 3]
+            );
+        }
+
+        /// What the source refuses runs locally over federated scans, and what the
+        /// source or the unparser would get wrong is not sent: a correlated reference
+        /// to a table outside the statement, an `ASOF JOIN`, a `MATERIALIZED` CTE and a
+        /// table function over a relation. A local `DISTINCT ON` keeps its `ORDER BY`.
+        #[tokio::test]
+        async fn what_the_source_cannot_run_stays_local_over_federated_scans() {
+            let ctx = context();
+            register_shared_tables(&ctx);
+            // Its executor does not itself refuse any of these plans.
+            register_silent(&ctx);
+            ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+                .await
+                .expect("a dialect with MATERIALIZED");
+            let mut mismatches = vec![];
+            // (statement, SQL the source receives, what the local plan runs)
+            for (sql, mut expected_remote, runs) in [
+                (
+                    "SELECT t.id FROM t JOIN u ON t.id = u.id WHERE json_get_str(t.val) = 'x' \
+                  AND t.id + u.id = (SELECT min(v.id) FROM u v WHERE v.val = t.val)",
+                    vec![
+                        "SELECT t.id, t.val FROM t",
+                        "SELECT u.id FROM u",
+                        "SELECT v.id, v.val FROM u AS v",
+                    ],
+                    "HashJoinExec",
+                ),
+                (
+                    "SELECT t.id FROM t JOIN u ON t.id = u.id WHERE json_get_str(t.val) = 'x' \
+                  AND EXISTS (SELECT 1 FROM u v WHERE v.val = t.val)",
+                    vec![
+                        "SELECT t.id, t.val FROM t",
+                        "SELECT v.val FROM u AS v",
+                        "SELECT u.id FROM u",
+                    ],
+                    "HashJoinExec",
+                ),
+                (
+                    "SELECT id FROM t WHERE json_get_str(val) = 'x' AND EXISTS (SELECT 1 FROM u v \
+                  WHERE v.id IN (SELECT w.id FROM u w \
+                  WHERE EXISTS (SELECT 1 FROM u x WHERE x.id = w.id AND x.val = v.val)))",
+                    vec![
+                        "SELECT t.id, t.val FROM t",
+                        "SELECT 1 FROM u AS v WHERE v.id IN (SELECT w.id FROM u AS w WHERE EXISTS (SELECT 1 FROM u AS x WHERE ((x.id = w.id) AND (x.val = v.val))))",
+                    ],
+                    "FilterExec",
+                ),
+                (
+                    "SELECT a.id, b.id FROM r a ASOF JOIN r b MATCH_CONDITION (a.id > b.id)",
+                    vec!["SELECT a.id FROM r AS a", "SELECT b.id FROM r AS b"],
+                    "AsOfJoinExec",
+                ),
+                (
+                    "WITH c AS MATERIALIZED (SELECT id FROM r) SELECT x.id FROM c x JOIN c y ON x.id = y.id",
+                    vec!["SELECT c.id FROM (SELECT c.id FROM r AS c) AS c"],
+                    "MaterializedCteExec",
+                ),
+                (
+                    "SELECT DISTINCT ON (val) json_get_str(val) AS j, id FROM t ORDER BY val, id DESC",
+                    vec!["SELECT t.id, t.val FROM t"],
+                    "first_value(j) ORDER BY [t.val ASC NULLS LAST, t.id DESC NULLS FIRST]",
+                ),
+                (
+                    "SELECT t.id, u.id FROM t ASOF JOIN u MATCH_CONDITION (t.id > u.id)",
+                    vec![
+                        "SELECT t.id FROM t ORDER BY t.id ASC NULLS FIRST",
+                        "SELECT u.id FROM u ORDER BY u.id ASC NULLS FIRST",
+                    ],
+                    "AsOfJoinExec",
+                ),
+                (
+                    "SELECT t.id FROM t ASOF JOIN u MATCH_CONDITION (t.id > u.id) \
+                  WHERE EXISTS (SELECT 1 FROM t c WHERE c.id = u.id)",
+                    vec![
+                        "SELECT t.id FROM t ORDER BY t.id ASC NULLS FIRST",
+                        "SELECT u.id FROM u ORDER BY u.id ASC NULLS FIRST",
+                        "SELECT c.id, c.val FROM t AS c",
+                    ],
+                    "AsOfJoinExec",
+                ),
+                (
+                    "WITH c AS MATERIALIZED (SELECT id FROM t WHERE id > CAST(1 AS INT)) \
+                  SELECT x.id FROM c x JOIN c y ON x.id = y.id",
+                    vec![
+                        "SELECT c.id FROM (SELECT c.id FROM t AS c WHERE (c.id > CAST(1 AS INTEGER))) AS c",
+                    ],
+                    "MaterializedCteExec",
+                ),
+                (
+                    "SELECT id, (WITH c AS MATERIALIZED (SELECT id FROM u) \
+                  SELECT max(c.id) FROM c JOIN c d ON c.id = d.id) AS top FROM t",
+                    vec![
+                        "SELECT t.id FROM t",
+                        "SELECT c.id FROM (SELECT c.id FROM u AS c) AS c",
+                    ],
+                    "MaterializedCteExec",
+                ),
+                (
+                    "SELECT t.id, g.value FROM t CROSS JOIN LATERAL generate_series(3, CAST(t.id AS BIGINT)) AS g",
+                    vec!["SELECT t.id, t.val FROM t"],
+                    "TableFunctionExec",
+                ),
+            ] {
+                let plan = ctx.sql(sql).await.expect(sql).create_physical_plan().await;
+                let plan = match plan {
+                    Ok(plan) => plan,
+                    Err(e) => {
+                        mismatches.push(format!("{sql}\n  {e}"));
+                        continue;
+                    }
+                };
+                let rendered = rendered(&plan);
+                let mut remote = all_pushed_sql(&plan);
+                remote.sort();
+                expected_remote.sort_unstable();
+                if remote != expected_remote || !rendered.contains(runs) {
+                    mismatches.push(format!("{sql}\n  remote SQL: {remote:?}\n{rendered}"));
+                }
+            }
+            assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        }
+
+        /// The unparser writes a relation of no rows as a `SELECT` without a `FROM`,
+        /// which returns one, so a plan that holds such a relation is not sent.
+        #[tokio::test]
+        async fn a_relation_of_no_rows_is_not_sent() {
+            use datafusion::logical_expr::EmptyRelation;
+
+            let ctx = context();
+            register_silent(&ctx);
+            let scan = ctx.table("r").await.expect("the table");
+            let none = LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(scan.schema().clone()),
+            });
+            let plan = LogicalPlanBuilder::from(scan.into_unoptimized_plan())
+                .union(none)
+                .expect("a union")
+                .build()
+                .expect("a plan");
+            let plan = ctx.execute_logical_plan(plan).await.expect("a dataframe");
+            let plan = plan.create_physical_plan().await.expect("a physical plan");
+            assert_eq!(
+                all_pushed_sql(&plan),
+                ["SELECT r.id, r.val FROM r"],
+                "{}",
+                rendered(&plan)
             );
         }
 
@@ -6517,6 +6710,96 @@ mod tests {
             ], |answer| answer).await;
         }
 
+        /// Every clause that names a column follows its table to the source's name:
+        /// join keys, filters, groups, aggregates, windows, sorts and set operations.
+        #[tokio::test]
+        async fn every_clause_moves_to_the_source_name_with_its_table() {
+            assert_source_answers(("t_source", "u_source"), &[
+                "SELECT t.id, u.val FROM t JOIN u ON t.id = u.id AND t.val < u.val",
+                "SELECT a.id, b.val FROM t AS a JOIN u AS b ON a.id = b.id WHERE a.val <> 'b'",
+                "SELECT u.val, count(t.id) AS n FROM t JOIN u ON t.id = u.id GROUP BY u.val HAVING count(t.id) > 1",
+                "SELECT t.id FROM t LEFT JOIN u ON t.val = u.val WHERE u.id IS NULL",
+                "SELECT t.id, row_number() OVER (ORDER BY t.id DESC) AS n FROM t",
+                "SELECT t.id FROM t ORDER BY t.id DESC LIMIT 2",
+                "SELECT max(t.id) FROM t",
+                "SELECT t.val FROM t UNION ALL SELECT u.val FROM u",
+            ], |(_, rows)| rows).await;
+        }
+
+        /// `WHERE FALSE` keeps no row. The unparser writes a relation of no rows as a
+        /// `SELECT` without a `FROM`, which returns one, so it stays a filter.
+        #[tokio::test]
+        async fn where_false_returns_no_row() {
+            assert_source_answers(("t_source", "u_source"), &[
+                "SELECT id FROM t UNION ALL SELECT 99 AS id FROM t WHERE FALSE",
+                "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE FALSE)",
+                "SELECT id FROM t WHERE val NOT IN (SELECT val FROM u WHERE FALSE)",
+                "SELECT t.id, b.id AS b_id FROM t LEFT JOIN (SELECT id FROM u WHERE FALSE) b ON t.id = b.id",
+                "SELECT id FROM t WHERE id > 1 AND FALSE",
+            ], |(_, rows)| rows).await;
+        }
+
+        /// A statement whose only tables are inside a subquery reaches the source
+        /// whole, not as one scan for each row of the relation around it.
+        #[tokio::test]
+        async fn tables_only_inside_a_subquery_are_sent_with_the_statement() {
+            assert_source_answers(
+                ("t_source", "u_source"),
+                &[
+                    "WITH keys AS (SELECT 1 AS k UNION ALL SELECT 2 AS k) \
+                 SELECT keys.k, (SELECT count(*) FROM u WHERE u.id > keys.k) AS n FROM keys",
+                    "SELECT 1 AS one WHERE EXISTS (SELECT 1 FROM t WHERE t.id > 1)",
+                ],
+                |(_, rows)| rows,
+            )
+            .await;
+        }
+
+        /// A filter over a derived table applies to that table's output, above its
+        /// aggregate, limit or computed column, and names it by its alias.
+        #[tokio::test]
+        async fn a_filter_over_a_derived_table_stays_above_it() {
+            assert_source_answers(("t_source", "u_source"), &[
+                "SELECT s.val FROM (SELECT val, count(*) AS n FROM u GROUP BY val) AS s WHERE s.n > 1",
+                "SELECT s.id FROM (SELECT id, val FROM t ORDER BY id LIMIT 2) AS s WHERE s.id > 1",
+                "SELECT s.n FROM (SELECT id + 1 AS n, val FROM t) AS s WHERE s.n > 2",
+                "SELECT s.id FROM (SELECT id, val FROM t) AS s JOIN u ON s.id = u.id WHERE s.val = 'b'",
+                "SELECT x.id FROM (SELECT s.id, s.val FROM (SELECT id, val FROM t) AS s WHERE s.id > 1) AS x WHERE x.val = 'c'",
+            ], |(_, rows)| rows).await;
+        }
+
+        /// A `SqlTable` answers for its engine that an `ASOF JOIN`, a `MATERIALIZED` CTE
+        /// and `AT TIME ZONE` are not to be sent, whatever federation makes of them.
+        #[tokio::test]
+        async fn a_sql_table_refuses_what_only_datafusion_runs() {
+            let ctx = context("t_source", "u_source");
+            ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+                .await
+                .expect("a dialect with MATERIALIZED");
+            let mut mismatches = vec![];
+            for (sql, sends) in [
+                ("SELECT t.id FROM t JOIN u ON t.id > u.id", true),
+                (
+                    "SELECT t.id FROM t ASOF JOIN u MATCH_CONDITION (t.id > u.id)",
+                    false,
+                ),
+                (
+                    "WITH c AS MATERIALIZED (SELECT id FROM t) SELECT id FROM c",
+                    false,
+                ),
+                (
+                    "SELECT id FROM t WHERE now() AT TIME ZONE 'Asia/Seoul' > TIMESTAMP '2026-12-05'",
+                    false,
+                ),
+            ] {
+                let plan = ctx.sql(sql).await.expect(sql).into_unoptimized_plan();
+                if test_executor().can_execute_plan(&plan) != sends {
+                    mismatches.push(sql);
+                }
+            }
+            assert_eq!(mismatches, Vec::<&str>::new());
+        }
+
         /// A scan names its table with every part of the name it was given.
         /// `SQLite` holds a table of the same name in its default schema, which
         /// a scan that drops the schema reads instead.
@@ -6621,6 +6904,120 @@ mod tests {
                 "SqlExec sql=SELECT id FROM t WHERE (id > 1) LIMIT 5"
             );
         }
+    }
+
+    /// A scan takes a filter only when it can write it as SQL that names its own table:
+    /// not one with a subquery or a reference to an outer query, whose tables the
+    /// scan does not have, and not one with a value the dialect has no SQL for.
+    #[test]
+    fn a_scan_refuses_a_filter_it_cannot_write() {
+        use datafusion::logical_expr::{TableProviderFilterPushDown, in_subquery, out_ref_col};
+
+        let table = owned_test_sql_table();
+        let subquery = Arc::new(
+            scan_named("other", vec![Field::new("id", DataType::Int32, false)])
+                .build()
+                .expect("build the subquery"),
+        );
+        let refused = [
+            in_subquery(col("id"), Arc::clone(&subquery)),
+            exists(subquery),
+            col("id").eq(out_ref_col(DataType::Int32, "other.id")),
+            col("id").eq(lit(ScalarValue::DurationSecond(Some(1)))),
+        ];
+        let taken = [col("id").eq(lit(1_i32)), col("val").is_not_null()];
+        let verdict = |filter: &Expr| {
+            TableProvider::supports_filters_pushdown(&table, &[filter]).expect("pushdown verdict")
+        };
+        let mismatches: Vec<String> = refused
+            .iter()
+            .map(|filter| (filter, TableProviderFilterPushDown::Unsupported))
+            .chain(
+                taken
+                    .iter()
+                    .map(|filter| (filter, TableProviderFilterPushDown::Exact)),
+            )
+            .filter(|(filter, expected)| verdict(filter) != [expected.clone()])
+            .map(|(filter, expected)| format!("{filter} is not {expected:?}"))
+            .collect();
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    /// `PostgreSQL` has no timestamp type that names a zone, and reads text with an
+    /// offset as a local time beside a column without one. A scan sends the instant
+    /// `DataFusion` reads, midnight of 5 December in Seoul being 15:00 UTC of the 4th,
+    /// or keeps the filter local. An engine without such a rule gets no `AT TIME ZONE`.
+    #[test]
+    fn a_zoned_time_is_sent_as_its_instant_or_stays_local() {
+        use datafusion::functions::datetime::timezone;
+        use datafusion::logical_expr::TableProviderFilterPushDown;
+        use datafusion_table_providers::sql::sql_provider_datafusion::expr::Engine;
+        use datafusion_table_providers::util::zoned_timestamps::ZonedTimestamps;
+
+        let timestamp =
+            |zone: Option<&str>| DataType::Timestamp(TimeUnit::Nanosecond, zone.map(Arc::from));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test fixture over a mock pool: the filters name no Spice function"
+        )]
+        let table = |engine: Option<Engine>, dialect: Arc<dyn Dialect + Send + Sync>| {
+            let pool: Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync> =
+                Arc::new(MockPool {});
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("ts", timestamp(Some("UTC")), true),
+                Field::new("nts", timestamp(None), true),
+            ]));
+            SqlTable::new_with_schema("test", &pool, schema, TableReference::bare("t"), engine)
+                .with_dialect(dialect)
+        };
+        let postgres = table(Some(Engine::Postgres), Arc::new(PostgreSqlDialect {}))
+            .with_zoned_timestamps(Some(ZonedTimestamps::postgres()));
+        // A server that is not known to be PostgreSQL.
+        let unknown = table(Some(Engine::Postgres), Arc::new(PostgreSqlDialect {}));
+        let sqlite = table(Some(Engine::SQLite), Arc::new(SqliteDialect {}));
+
+        let in_seoul = cast(col("ts"), timestamp(Some("Asia/Seoul"))).gt_eq(lit("2026-12-05"));
+        let with_offset = col("nts").lt(lit("2026-12-05T00:00:00+09:00"));
+        // PostgreSQL would round the half microsecond.
+        let finer = col("nts").lt(lit("2026-12-05T00:00:00.0000005+09:00"));
+        let local_time = Expr::ScalarFunction(ScalarFunction::new_udf(
+            timezone(),
+            vec![lit("Asia/Seoul"), col("ts")],
+        ))
+        .eq(lit(ScalarValue::TimestampNanosecond(Some(0), None)));
+        let mut mismatches = vec![];
+        for (engine, table, filter, expected) in [
+            (
+                "postgres",
+                &postgres,
+                &in_seoul,
+                Some(r#""ts" >= CAST('2026-12-04T15:00:00+00:00' AS TIMESTAMP WITH TIME ZONE)"#),
+            ),
+            ("unknown", &unknown, &in_seoul, None),
+            (
+                "postgres",
+                &postgres,
+                &with_offset,
+                Some(r#""nts" < '2026-12-04 15:00:00'"#),
+            ),
+            ("postgres", &postgres, &finer, None),
+            ("sqlite", &sqlite, &local_time, None),
+        ] {
+            let verdict = TableProvider::supports_filters_pushdown(table, &[filter])
+                .expect("pushdown verdict");
+            let sent = table
+                .scan_to_sql(None, std::slice::from_ref(filter), None)
+                .ok();
+            let expected =
+                expected.map_or((TableProviderFilterPushDown::Unsupported, None), |sql| {
+                    let sql = format!(r#"SELECT "ts", "nts" FROM "t" WHERE ({sql})"#);
+                    (TableProviderFilterPushDown::Exact, Some(sql))
+                });
+            if (&verdict[0], &sent) != (&expected.0, &expected.1) {
+                mismatches.push(format!("{engine}: {filter}: {verdict:?}, sent {sent:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     /// A date literal names the same day in either Arrow type: `Date32` counts days
