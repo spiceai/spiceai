@@ -116,6 +116,24 @@ fn between<T>(
     first..end.max(first)
 }
 
+/// For each of `sorted` (ascending), the last entry whose first term is at or before it, in
+/// one merge pass over both lists.
+fn locate_sorted<T>(
+    entries: &[T],
+    first_term: impl Fn(&T) -> &str,
+    sorted: &[&str],
+) -> Vec<Option<usize>> {
+    let mut found = Vec::with_capacity(sorted.len());
+    let mut next = 0;
+    for &term in sorted {
+        while next < entries.len() && first_term(&entries[next]) <= term {
+            next += 1;
+        }
+        found.push(next.checked_sub(1));
+    }
+    found
+}
+
 /// The dictionary root of a run, kept in memory: one entry per dictionary page. Read the
 /// pages a lookup needs with [`Self::page_bytes`] and decode them with [`Self::decode_page`].
 pub struct DictionaryIndex {
@@ -260,6 +278,12 @@ impl DictionaryIndex {
         (!pages.is_empty()).then_some(pages.start)
     }
 
+    /// [`Self::page_of`] for each of `sorted`, which must be in ascending order.
+    #[must_use]
+    pub fn pages_of_sorted(&self, sorted: &[&str]) -> Vec<Option<usize>> {
+        locate_sorted(&self.pages, |page| &page.first_term, sorted)
+    }
+
     /// Bytes this root holds in memory, approximately.
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
@@ -387,6 +411,12 @@ impl DictionaryPage {
         let bound = Bound::Included(term.as_bytes());
         let blocks = self.blocks_between(bound, bound);
         (!blocks.is_empty()).then_some(blocks.start)
+    }
+
+    /// [`Self::block_of`] for each of `sorted`, which must be in ascending order.
+    #[must_use]
+    pub fn blocks_of_sorted(&self, sorted: &[&str]) -> Vec<Option<usize>> {
+        locate_sorted(&self.blocks, |block| &block.first_term, sorted)
     }
 
     /// Bytes this page holds in memory, approximately.

@@ -399,12 +399,8 @@ pub(super) async fn plan_reads(
         // A term selected in one run lies in the blocks of its pattern in every run, so this
         // usually reads nothing.
         for ((run_id, header, _), blocks) in headers.iter().zip(&mut blocks) {
-            let needed = plan
-                .terms
-                .iter()
-                .map(String::as_str)
-                .filter(|term| !blocks.covers(header, term))
-                .collect::<Vec<_>>();
+            let names = plan.terms.iter().map(String::as_str).collect::<Vec<_>>();
+            let needed = blocks.uncovered(header, &names);
             if !needed.is_empty() {
                 blocks.extend(
                     cache

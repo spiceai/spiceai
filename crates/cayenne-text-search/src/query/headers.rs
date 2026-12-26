@@ -148,8 +148,12 @@ impl RunHeaderCache {
         ranges: &[TermBounds],
     ) -> Result<LoadedBlocks> {
         let dictionary = &index.dictionary;
+        let mut sorted = terms.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let term_pages = dictionary.pages_of_sorted(&sorted);
         let mut needed_pages = BTreeSet::new();
-        needed_pages.extend(terms.iter().filter_map(|term| dictionary.page_of(term)));
+        needed_pages.extend(term_pages.iter().flatten());
         for range in ranges {
             let (lower, upper) = bounds(range);
             needed_pages.extend(dictionary.pages_between(lower, upper));
@@ -197,12 +201,15 @@ impl RunHeaderCache {
         }
         let mut blocks = BTreeMap::new();
         for (&page, decoded) in &pages {
+            // Sorted terms map to pages in order, so this page's terms are contiguous.
+            let first = term_pages.partition_point(|found| found.is_none_or(|found| found < page));
+            let end = term_pages.partition_point(|found| found.is_none_or(|found| found <= page));
             let mut needed = BTreeSet::new();
             needed.extend(
-                terms
-                    .iter()
-                    .filter(|term| dictionary.page_of(term) == Some(page))
-                    .filter_map(|term| decoded.block_of(term)),
+                decoded
+                    .blocks_of_sorted(&sorted[first..end])
+                    .into_iter()
+                    .flatten(),
             );
             for range in ranges {
                 let (lower, upper) = bounds(range);
@@ -347,18 +354,32 @@ impl LoadedBlocks {
             .collect()
     }
 
-    /// The block that can hold `term`: `Ok(None)` when no block can, an error when its page
-    /// is not loaded.
-    fn block_of(&self, index: &RunIndex, term: &str) -> Result<Option<BlockId>> {
-        let Some(page) = index.dictionary.page_of(term) else {
-            return Ok(None);
-        };
-        let decoded = self
-            .pages
-            .get(&page)
-            .context(crate::BlockNotLoadedSnafu { block: page })
-            .context(FormatSnafu)?;
-        Ok(decoded.block_of(term).map(|block| (page, block)))
+    /// The block that can hold each of `sorted` (ascending), in one merge pass per level:
+    /// `None` when no block can, an error when a needed page is not loaded.
+    fn blocks_of_sorted(&self, index: &RunIndex, sorted: &[&str]) -> Result<Vec<Option<BlockId>>> {
+        let pages = index.dictionary.pages_of_sorted(sorted);
+        let mut found = vec![None; sorted.len()];
+        let mut start = 0;
+        while start < sorted.len() {
+            let Some(page) = pages[start] else {
+                start += 1;
+                continue;
+            };
+            let end = start + pages[start..].partition_point(|other| *other == Some(page));
+            let decoded = self
+                .pages
+                .get(&page)
+                .context(crate::BlockNotLoadedSnafu { block: page })
+                .context(FormatSnafu)?;
+            for (slot, block) in found[start..end]
+                .iter_mut()
+                .zip(decoded.blocks_of_sorted(&sorted[start..end]))
+            {
+                *slot = block.map(|block| (page, block));
+            }
+            start = end;
+        }
+        Ok(found)
     }
 
     /// The entry of each of `terms` in the run, if it has the term, in `terms` order. The
@@ -374,10 +395,8 @@ impl LoadedBlocks {
     ) -> Result<Vec<Option<&'b RunTerm>>> {
         let mut order: Vec<usize> = (0..terms.len()).collect();
         order.sort_by_key(|&term| terms[term]);
-        let blocks = order
-            .iter()
-            .map(|&term| self.block_of(index, terms[term]))
-            .collect::<Result<Vec<_>>>()?;
+        let sorted = order.iter().map(|&term| terms[term]).collect::<Vec<_>>();
+        let blocks = self.blocks_of_sorted(index, &sorted)?;
         let mut found = vec![None; terms.len()];
         let mut next = 0;
         while next < order.len() {
@@ -407,13 +426,35 @@ impl LoadedBlocks {
         Ok(found)
     }
 
-    /// Whether the block that can hold `term` is loaded, or no block can hold it.
-    pub(super) fn covers(&self, index: &RunIndex, term: &str) -> bool {
-        match self.block_of(index, term) {
-            Ok(None) => true,
-            Ok(Some(block)) => self.blocks.contains_key(&block),
-            Err(_) => false,
+    /// The terms of `terms` whose block is not loaded (no block can hold the others).
+    pub(super) fn uncovered<'t>(&self, index: &RunIndex, terms: &[&'t str]) -> Vec<&'t str> {
+        let mut sorted = terms.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let pages = index.dictionary.pages_of_sorted(&sorted);
+        let mut missing = Vec::new();
+        let mut start = 0;
+        while start < sorted.len() {
+            let Some(page) = pages[start] else {
+                start += 1;
+                continue;
+            };
+            let end = start + pages[start..].partition_point(|other| *other == Some(page));
+            match self.pages.get(&page) {
+                None => missing.extend_from_slice(&sorted[start..end]),
+                Some(decoded) => missing.extend(
+                    sorted[start..end]
+                        .iter()
+                        .zip(decoded.blocks_of_sorted(&sorted[start..end]))
+                        .filter(|(_, block)| {
+                            block.is_some_and(|block| !self.blocks.contains_key(&(page, block)))
+                        })
+                        .map(|(term, _)| *term),
+                ),
+            }
+            start = end;
         }
+        missing
     }
 
     /// Add more pages and blocks.
@@ -489,5 +530,11 @@ mod tests {
             blocks: BTreeMap::new(),
         };
         assert!(partial.get_many(&index, &["t100"]).is_err());
+        // Every block is loaded; with no page loaded, every term a page can hold is missing.
+        assert!(loaded.uncovered(&index, &["t100", "a", "t063"]).is_empty());
+        assert_eq!(
+            partial.uncovered(&index, &["t100", "a", "t063"]),
+            ["t063", "t100"]
+        );
     }
 }

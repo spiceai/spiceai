@@ -104,7 +104,7 @@ pub use row_lengths::{ROW_LENGTH_BLOCK, RowLengthsIndex, decode_row_lengths};
 use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
 use std::collections::{BinaryHeap, HashMap};
-use std::ops::{Bound, Range};
+use std::ops::Range;
 
 use object_store::path::Path;
 use snafu::{OptionExt, Snafu, ensure};
