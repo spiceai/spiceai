@@ -1,0 +1,81 @@
+# Known failing: an INSERT through Spice that leaves a column out writes NULL
+# to it, where the source's own INSERT writes the column's DEFAULT. A NOT NULL
+# column with a DEFAULT refuses the insert instead.
+name: adbc-insert-column-defaults
+duration: 1s
+description: >
+  An INSERT through an ADBC dataset (`access: read_write`) that leaves a column
+  out stores that column's DEFAULT, as the same statement does when DuckDB and
+  SQLite run it themselves; an explicit NULL stays NULL.
+sources:
+  duck: { kind: duckdb }
+  lite: { kind: sqlite }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: adbc-insert-column-defaults
+  datasets:
+    - from: adbc:defaults
+      name: duck_defaults
+      access: read_write
+      params: ${sources.duck.adbc_params}
+    - from: adbc:required
+      name: duck_required
+      access: read_write
+      params: ${sources.duck.adbc_params}
+    - from: adbc:defaults
+      name: lite_defaults
+      access: read_write
+      params: ${sources.lite.adbc_params}
+    - from: adbc:required
+      name: lite_required
+      access: read_write
+      params: ${sources.lite.adbc_params}
+steps:
+  # Each source runs the statements under test itself first, as ids 10 and 11:
+  # the rows Spice's ids 1 and 2 must match.
+  - source-exec:
+      duck: |
+        CREATE TABLE defaults (id INTEGER, name VARCHAR DEFAULT 'dflt', n INTEGER DEFAULT 7);
+        INSERT INTO defaults (id) VALUES (10);
+        INSERT INTO defaults (id, name) VALUES (11, NULL);
+        CREATE TABLE required (id INTEGER, n INTEGER NOT NULL DEFAULT 7);
+        INSERT INTO required (id) VALUES (10);
+  - source-exec:
+      lite: |
+        CREATE TABLE defaults (id INTEGER, name TEXT DEFAULT 'dflt', n INTEGER DEFAULT 7);
+        INSERT INTO defaults (id) VALUES (10);
+        INSERT INTO defaults (id, name) VALUES (11, NULL);
+        CREATE TABLE required (id INTEGER, n INTEGER NOT NULL DEFAULT 7);
+        INSERT INTO required (id) VALUES (10);
+  - source-query:
+      duck: SELECT * FROM defaults ORDER BY id
+    expect: { rows: [[10, dflt, 7], [11, null, 7]] }
+  - source-query:
+      lite: SELECT * FROM defaults ORDER BY id
+    expect: { rows: [[10, dflt, 7], [11, null, 7]] }
+  - start: {}
+  - spice-exec: INSERT INTO duck_defaults (id) VALUES (1)
+  - spice-exec: INSERT INTO duck_defaults (id, name) VALUES (2, NULL)
+  - spice-exec: INSERT INTO lite_defaults (id) VALUES (1)
+  - spice-exec: INSERT INTO lite_defaults (id, name) VALUES (2, NULL)
+  - spice-exec: INSERT INTO duck_required (id) VALUES (1)
+  - spice-exec: INSERT INTO lite_required (id) VALUES (1)
+  - query: SELECT * FROM duck_defaults ORDER BY id
+    expect: { rows: &defaults [[1, dflt, 7], [2, null, 7], [10, dflt, 7], [11, null, 7]] }
+  - query: SELECT * FROM lite_defaults ORDER BY id
+    expect: { rows: *defaults }
+  # Release DuckDB's write lock before its CLI reads the file.
+  - stop: {}
+  - source-query:
+      duck: SELECT * FROM defaults ORDER BY id
+    expect: { rows: *defaults }
+  - source-query:
+      lite: SELECT * FROM defaults ORDER BY id
+    expect: { rows: *defaults }
+  - source-query:
+      duck: SELECT * FROM required ORDER BY id
+    expect: { rows: [[1, 7], [10, 7]] }
+  - source-query:
+      lite: SELECT * FROM required ORDER BY id
+    expect: { rows: [[1, 7], [10, 7]] }

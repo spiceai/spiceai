@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use arrow::array::Int64Array;
 use cayenne::lookup_index::IndexPersistence;
-use cayenne::metadata::{CreateTableOptions, ObjectStoreConfig, VortexConfig};
+use cayenne::metadata::{CreateTableOptions, InlinedData, ObjectStoreConfig, VortexConfig};
 use cayenne::metastore::object_native::{
     Access, LeaseSettings, NativeCatalogConfig, ObjectNativeCatalog,
 };
@@ -981,6 +981,171 @@ async fn writes_after_a_writer_follows_the_head_are_served() {
         200,
         "the flush takes every inlined row"
     );
+}
+
+/// A writer table can follow the dataset head after a write has buffered its
+/// rows and before they commit. They are served once they have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_committed_after_the_writer_follows_the_head_is_served() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", Duration::from_secs(120)).await;
+    a.create_with(VortexConfig {
+        inline_max_rows: 1_000,
+        ..VortexConfig::default()
+    })
+    .await;
+    a.insert(1, 100).await.expect("A writes inline");
+    let provider = a.ctx.table_provider(TABLE).await.expect("A's table");
+    let table = provider
+        .downcast_ref::<CayenneTableProvider>()
+        .expect("a Cayenne table");
+    table
+        .follow_committed_revision()
+        .await
+        .expect("A follows the head");
+    assert_eq!(a.count_and_sum().await, expected(1..=100));
+    // Reserves the sequence numbers the write below takes one of.
+    a.insert(101, 5_100).await.expect("A writes files");
+    assert_eq!(a.count_and_sum().await, expected(1..=5_100));
+
+    let (buffered, after_commit) =
+        cayenne::catalog::with_same_record_commits(a.insert(5_101, 5_200)).await;
+    buffered.expect("A buffers rows");
+    table
+        .follow_committed_revision()
+        .await
+        .expect("A follows the head");
+    after_commit
+        .commit_pending_for(a.catalog.as_ref(), table.table_id())
+        .await
+        .expect("commit");
+    after_commit.publish().await;
+    after_commit.run().await;
+    assert_eq!(a.count_and_sum().await, expected(1..=5_200));
+}
+
+/// Every row `instance` serves, in order.
+async fn served_rows(instance: &Instance) -> Vec<(Option<i64>, Option<i64>)> {
+    replica_lookup_rows(
+        instance,
+        &format!("SELECT id, v FROM {TABLE} ORDER BY id, v"),
+    )
+    .await
+}
+
+/// A replica decodes a followed append's rows into the inline view it holds,
+/// not every waiting row again, and serves the writer's rows after a flush, a
+/// delete, an overwrite, a checkpoint of the log and a change of writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_decodes_only_the_inline_rows_a_followed_append_added() {
+    let lease = Duration::from_secs(120);
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", lease).await;
+    let data_url = a.create_with(VortexConfig::default()).await;
+    a.insert(1, 100).await.expect("A writes");
+    let written = a.ctx.table_provider(TABLE).await.expect("A's table");
+    let written = written
+        .downcast_ref::<CayenneTableProvider>()
+        .expect("a Cayenne table");
+    let b = Instance::start(&objects, "b", lease).await;
+    b.open_table(&data_url).await;
+    let followed = b.ctx.table_provider(TABLE).await.expect("B's table");
+    let followed = followed
+        .downcast_ref::<CayenneTableProvider>()
+        .expect("a Cayenne table");
+    followed.set_replica_view_lag(Duration::ZERO);
+
+    let mut next = 101;
+    // The first append after `step` may read every waiting row again. Each one
+    // after it adds one entry, the only one decoded.
+    let mut appends_after = async |step: &str, writer: &Instance| {
+        assert_eq!(served_rows(&b).await, served_rows(writer).await, "{step}");
+        for append in 0..4 {
+            writer.insert(next, next + 9).await.expect("append");
+            next += 10;
+            let before = followed.inline_entries_decoded();
+            assert_eq!(
+                served_rows(&b).await,
+                served_rows(writer).await,
+                "append {append} after {step}"
+            );
+            let decoded = followed.inline_entries_decoded() - before;
+            assert!(
+                append == 0 || decoded == 1,
+                "append {append} after {step}: the replica decoded {decoded} entries for one"
+            );
+        }
+    };
+
+    appends_after("the open", &a).await;
+    let flushed = written.checkpoint_inlined_data().await.expect("flush");
+    assert!(flushed > 0, "the flush takes the waiting rows");
+    appends_after("a flush", &a).await;
+    for (step, id) in [
+        ("a delete of a waiting row", 145),
+        ("a delete of a flushed row", 5),
+    ] {
+        a.ctx
+            .sql(&format!("DELETE FROM {TABLE} WHERE id = {id}"))
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("delete");
+        appends_after(step, &a).await;
+    }
+    a.overwrite(1, 50).await.expect("overwrite");
+    appends_after("an overwrite", &a).await;
+    for id in 10_000..10_080 {
+        a.insert(id, id).await.expect("a commit B does not follow");
+    }
+    appends_after("a checkpoint of the log past the replica", &a).await;
+
+    a.catalog.shutdown().await.expect("A shuts down");
+    let c = Instance::start(&objects, "c", lease).await;
+    c.insert_once_writer(&data_url, 20_000, 20_009).await;
+    appends_after("a change of writer", &c).await;
+}
+
+/// An entry can be committed after one with a higher sequence number. A replica
+/// that extends its inline view serves its rows too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_serves_an_inline_entry_committed_below_the_last_one() {
+    let lease = Duration::from_secs(120);
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", lease).await;
+    let data_url = a.create_with(VortexConfig::default()).await;
+    a.insert(1, 10).await.expect("A writes");
+    let b = Instance::start(&objects, "b", lease).await;
+    b.open_table(&data_url).await;
+    let provider = b.ctx.table_provider(TABLE).await.expect("B's table");
+    let followed = provider
+        .downcast_ref::<CayenneTableProvider>()
+        .expect("a Cayenne table");
+    followed.set_replica_view_lag(Duration::ZERO);
+    for first in [11, 21] {
+        a.insert(first, first + 9).await.expect("A writes");
+        assert_eq!(b.count_and_sum().await, expected(1..=first + 9));
+    }
+
+    let waiting = a
+        .catalog
+        .get_inlined_data(followed.table_id())
+        .await
+        .expect("the waiting entries");
+    let first = waiting.first().expect("an entry").clone();
+    a.catalog
+        .add_inlined_data(InlinedData {
+            inlined_id: "late".to_string(),
+            ..first
+        })
+        .await
+        .expect("commit an entry below the last one");
+    let before = followed.inline_entries_decoded();
+    let (rows, sum) = expected(1..=30);
+    let (late_rows, late_sum) = expected(1..=10);
+    assert_eq!(b.count_and_sum().await, (rows + late_rows, sum + late_sum));
+    assert_eq!(followed.inline_entries_decoded() - before, 1);
 }
 
 /// Batches sent to a streaming insert, one at a time, as a long-lived client

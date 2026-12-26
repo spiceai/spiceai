@@ -96,6 +96,7 @@ use crate::metadata::{
     PkConflictDetection, RecordedFileStatistics, SnapshotFile, SnapshotFileStatistics,
     TableMetadata, TableStatistics,
 };
+use crate::metastore::state_reader::{DatasetStateReader, InlineEntryDigests};
 use crate::provider::scan::{
     CayenneAccelerationExec, SnapshotScanRef, round_robin_repartition_if_needed,
 };
@@ -2431,9 +2432,8 @@ struct RawScanInput {
     /// captured in one fenced instant: a scan that pairs a warm snapshot captured
     /// before that publish with a cold manifest read after it counts every promoted
     /// row TWICE. Carrying the file set on the capture is what makes the pair
-    /// atomic — every plan branch descends from this one instant. Needs no separate
-    /// [`ScanViewKey`] component: a cold-manifest change always mints a new snapshot
-    /// id, which the key already carries.
+    /// atomic — every plan branch descends from this one instant. A datalake merge
+    /// replaces this set without a new snapshot id, so [`ScanViewKey`] carries it.
     cold_files: Option<Arc<Vec<crate::metadata::ColdTierFile>>>,
     /// Inline-memtable structural epoch (`inlined_structural_epoch`) observed at
     /// capture. Part of the [`Self::changed`] key — the same key the retired memos
@@ -2482,6 +2482,10 @@ impl RawScanInput {
             position_deletions_ptr: Arc::as_ptr(&self.warm_files.positions).addr(),
             protected_map_ptr: Arc::as_ptr(&self.protected_map).addr(),
             inlined_view_ptr: Arc::as_ptr(&self.inlined_view).addr(),
+            cold_files_ptr: self
+                .cold_files
+                .as_ref()
+                .map(|files| Arc::as_ptr(files).addr()),
             lookup_index_ptr: self
                 .lookup_index
                 .as_ref()
@@ -2647,6 +2651,9 @@ struct ScanViewKey {
     position_deletions_ptr: usize,
     protected_map_ptr: usize,
     inlined_view_ptr: usize,
+    /// The datalake files the view reads. The GC deletes the files a datalake
+    /// merge replaced, so a view that names them must not outlive the merge.
+    cold_files_ptr: Option<usize>,
     /// A background build publishing for the same snapshot must mint a new
     /// view, or cached views would keep scanning without it.
     lookup_index_ptr: Option<usize>,
@@ -3712,6 +3719,9 @@ struct TestListingSeams {
     shared_requests: AtomicU64,
     /// Fail the next listing build. Consumed on first use.
     fail_next: AtomicBool,
+    /// Runs once a scan has selected its files from the listing. Consumed on
+    /// first fire.
+    after_file_selection: ParkingMutex<Option<TestPostCaptureHook>>,
 }
 
 /// Test-only synchronous hook fired at the start of the checkpoint's fold-and-union
@@ -3994,6 +4004,10 @@ pub struct CayenneTableProvider {
     replica_index_load: Arc<ParkingMutex<Option<ReplicaIndexLoad>>>,
     replica_served_read: Arc<ParkingMutex<Option<ReplicaHeadRead>>>,
     replica_catalog_reload_incomplete: Arc<AtomicBool>,
+    /// The inline entries of the state this table last followed, and the schema
+    /// the inline view holds them in, while the view may be extended by what the
+    /// next state adds ([`Self::follow_inline_entries`]).
+    followed_inline_entries: Arc<ParkingMutex<Option<(SchemaRef, InlineEntryDigests)>>>,
     /// When the latest head confirmation that found the location unreachable
     /// gave up, and its error; `None` once a later one ends otherwise. A query
     /// that arrived before it gave up fails with it rather than make an
@@ -4153,6 +4167,10 @@ pub struct CayenneTableProvider {
     /// `listing_fence.read()`. Consumed on first fire.
     #[cfg(test)]
     test_pre_scan_capture_fence_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after a followed state's inline entries are read,
+    /// before its counters are. Consumed on first fire.
+    #[cfg(test)]
+    test_followed_inline_entries_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam after selecting a scan view, before building its file plan.
     /// Consumed on first fire, outside the listing fence.
     #[cfg(test)]
@@ -11446,12 +11464,15 @@ impl CayenneTableProvider {
     /// afterwards nothing of this table can still land, and a table that
     /// replaces it holds every change that committed. Returns whether it did:
     /// `false` for a table outside the object-native location, for one whose
-    /// writes were never suspended for a late lease renewal since it opened
-    /// (its failures are not the location's), and once its state stays
-    /// unreadable for a writer lease's duration: no table can replace this
-    /// one safely until then, so it stays fenced.
+    /// writes were neither suspended for a late lease renewal nor ended by a
+    /// takeover since it opened (its failures are not the location's), and
+    /// once its state stays unreadable for a writer lease's duration: no table
+    /// can replace this one safely until then, so it stays fenced.
     pub async fn settle_before_replacement(&self) -> bool {
-        if !self.data_in_object_native_location() || !self.table_writes.suspended_since_bound() {
+        if !self.data_in_object_native_location()
+            || !(self.table_writes.suspended_since_bound()
+                || self.table_writes.opened_before_takeover())
+        {
             return false;
         }
         let deadline =
@@ -18337,6 +18358,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_scan_capture_fence_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_followed_inline_entries_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_post_scan_view_selection_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_post_snapshot_list_hook: Arc::new(ParkingMutex::new(None)),
@@ -18506,6 +18529,7 @@ impl CayenneTableProvider {
             )),
             replica_index_load: Arc::new(ParkingMutex::new(None)),
             replica_catalog_reload_incomplete: Arc::new(AtomicBool::new(false)),
+            followed_inline_entries: Arc::new(ParkingMutex::new(None)),
             failed_head_confirmation: Arc::new(parking_lot::Mutex::new(None)),
             replica_view_lag_ns: Arc::new(AtomicU64::new(
                 u64::try_from(replica_view_lag.as_nanos()).unwrap_or(u64::MAX),
@@ -21488,6 +21512,7 @@ impl CayenneTableProvider {
             replica_index_load: Arc::clone(&self.replica_index_load),
             replica_served_read: Arc::clone(&self.replica_served_read),
             replica_catalog_reload_incomplete: Arc::clone(&self.replica_catalog_reload_incomplete),
+            followed_inline_entries: Arc::clone(&self.followed_inline_entries),
             failed_head_confirmation: Arc::clone(&self.failed_head_confirmation),
             replica_view_lag_ns: Arc::clone(&self.replica_view_lag_ns),
             oldest_unserved_commit_ms: Arc::clone(&self.oldest_unserved_commit_ms),
@@ -21540,6 +21565,8 @@ impl CayenneTableProvider {
             test_post_scan_input_capture_hook: Arc::clone(&self.test_post_scan_input_capture_hook),
             #[cfg(test)]
             test_pre_scan_capture_fence_hook: Arc::clone(&self.test_pre_scan_capture_fence_hook),
+            #[cfg(test)]
+            test_followed_inline_entries_hook: Arc::clone(&self.test_followed_inline_entries_hook),
             #[cfg(test)]
             test_post_scan_view_selection_hook: Arc::clone(
                 &self.test_post_scan_view_selection_hook,
@@ -43134,14 +43161,11 @@ impl CayenneTableProvider {
                 );
                 return Ok(false);
             }
-            self.protected_snapshots.rcu(|current| {
-                let mut new_map = (**current).clone();
-                for (id, _) in &inputs {
-                    new_map.remove(id);
-                }
-                new_map.insert(new_snapshot_id.clone(), fence_max_delete_seq);
-                Arc::new(new_map)
-            });
+            self.publish_merged_protected_snapshot(
+                &old_ids,
+                &new_snapshot_id,
+                fence_max_delete_seq,
+            );
         }
         // Published, from a plan that held nothing back beside no claim or
         // reservation. A merge merges one size tier, so another tier the delete
@@ -43253,6 +43277,28 @@ impl CayenneTableProvider {
         self.schedule_orphan_dv_sweep();
 
         Ok(true)
+    }
+
+    /// Make scans read the protected snapshot `merged_id` instead of `input_ids`,
+    /// whose rows it holds. The caller holds `listing_fence.write()`.
+    ///
+    /// The inputs' files are deleted once their retention ends, so no later scan
+    /// may reuse a view that names them, even when no write follows.
+    fn publish_merged_protected_snapshot(
+        &self,
+        input_ids: &[String],
+        merged_id: &str,
+        max_delete_seq: i64,
+    ) {
+        self.protected_snapshots.rcu(|current| {
+            let mut protected = (**current).clone();
+            for id in input_ids {
+                protected.remove(id);
+            }
+            protected.insert(merged_id.to_owned(), max_delete_seq);
+            Arc::new(protected)
+        });
+        self.notify_scan_input_change();
     }
 
     /// Seq-prefix BAKE (Stage 2): consolidate the OLD protected snapshots that
@@ -44199,14 +44245,11 @@ impl CayenneTableProvider {
                 );
                 return Ok(false);
             }
-            self.protected_snapshots.rcu(|current| {
-                let mut new_map = (**current).clone();
-                for (id, _) in &selected {
-                    new_map.remove(id);
-                }
-                new_map.insert(new_snapshot_id.clone(), fence_max_delete_seq);
-                Arc::new(new_map)
-            });
+            self.publish_merged_protected_snapshot(
+                &old_ids,
+                &new_snapshot_id,
+                fence_max_delete_seq,
+            );
         }
         if clean_prefix_holds {
             // Capped at the delete fence: every tombstone at or below it was applied,
@@ -48410,6 +48453,14 @@ impl CayenneTableProvider {
             }
             cache.count_exact = count_exact && !distrusted;
         }
+        let (inline_entries, extended_view) = self.follow_inline_entries().await?;
+        #[cfg(test)]
+        {
+            let hook = self.test_followed_inline_entries_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
         let table_id = &self.table_metadata.table_id;
         let inlined = self
             .catalog
@@ -48427,10 +48478,22 @@ impl CayenneTableProvider {
         // renewed publishes above the watermark set below. Only a block refill
         // holds the allocator across an await.
         self.seq_allocator.lock().await.skip_past(sequence);
-        // Drop the materialized inline view first: invalidating also zeroes the
-        // counters, which are then set to what the catalog holds, and the
-        // structural bump publishes them to the next scan.
-        self.invalidate_inlined_cache();
+        // The view and the counters must be of one state: another table that
+        // shares this log can have followed it further in between.
+        let extended_view = match extended_view {
+            Some((state, view)) => self
+                .current_native_state()
+                .await?
+                .filter(|now| Arc::ptr_eq(now, &state))
+                .map(|_| view),
+            None => None,
+        };
+        // Drop the materialized inline view first, unless it was extended:
+        // invalidating also zeroes the counters, which are then set to what the
+        // catalog holds, and the bump below publishes them to the next scan.
+        if extended_view.is_none() {
+            self.invalidate_inlined_cache();
+        }
         self.inlined_row_count
             .store(inlined.record_count, Ordering::Release);
         self.durable_inlined_row_count
@@ -48439,8 +48502,104 @@ impl CayenneTableProvider {
             .store(inlined.tombstone_metastore_bytes(), Ordering::Release);
         self.published_inlined_seq
             .fetch_max(sequence, Ordering::AcqRel);
-        self.bump_inlined_structural_epoch();
+        if let Some(mut view) = extended_view {
+            view.materialized_through_sequence = self.published_inlined_seq.load(Ordering::Acquire);
+            // Stored before the bump. A scan that saw the new generation without
+            // this view would extend the old one by sequence, and an entry the
+            // writer committed late can lie below the old view's boundary.
+            self.store_inlined_cache(&Arc::new(view));
+            self.bump_inlined_generation();
+        } else {
+            self.bump_inlined_structural_epoch();
+        }
+        *self.followed_inline_entries.lock() =
+            inline_entries.map(|entries| (self.table_schema(), entries));
         Ok(())
+    }
+
+    /// The state this table's reads see now, when its log is object-native.
+    async fn current_native_state(&self) -> Result<Option<Arc<DatasetStateReader>>> {
+        let Some(native) = self
+            .catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        else {
+            return Ok(None);
+        };
+        native
+            .current_state(&self.table_metadata.table_id)
+            .await
+            .map(Some)
+            .map_err(|source| Error::Catalog { source })
+    }
+
+    /// The inline entries of the state just followed, and that state with the
+    /// inline view of the one followed before it, the added entries decoded into
+    /// it. There is no view when an entry was removed or rewritten, when the
+    /// schema changed, or when the cached view is not of exactly the entries
+    /// followed before: the next scan rebuilds it.
+    ///
+    /// Only for a table without a primary key, as in
+    /// [`Self::inline_cache_extension_point`]: a key delete can hide rows of
+    /// entries the view already holds. And only for a table that never writes
+    /// again: a writer's commit in flight can land later with a sequence below
+    /// the view's boundary, where the next scan does not look for it.
+    async fn follow_inline_entries(
+        &self,
+    ) -> Result<(
+        Option<InlineEntryDigests>,
+        Option<(Arc<DatasetStateReader>, InlinedCache)>,
+    )> {
+        // Taken, so a reload that fails leaves the next one nothing to extend.
+        let held = self.followed_inline_entries.lock().take();
+        if !self.is_position_based()
+            || self.table_writes.after_suspension() != crate::catalog::AfterSuspension::Ended
+        {
+            return Ok((None, None));
+        }
+        let Some(state) = self.current_native_state().await? else {
+            return Ok((None, None));
+        };
+        let base = self.inlined_cache.load_full();
+        let held = held.filter(|(schema, entries)| {
+            Arc::ptr_eq(schema, &self.table_schema())
+                && base.generation == self.inlined_generation.load(Ordering::Acquire)
+                && base.structural_epoch == self.inlined_structural_epoch.load(Ordering::Acquire)
+                && base.view.len() == entries.len()
+                && base
+                    .view
+                    .iter()
+                    .all(|entry| entries.contains(&entry.envelope.inlined_id))
+        });
+        let (entries, added) = state.inlined_data_since(
+            &self.table_metadata.table_id,
+            held.as_ref().map(|(_, entries)| entries),
+        );
+        let entries = Some(entries);
+        let Some(added) = added else {
+            return Ok((entries, None));
+        };
+        let mut view = (*base.view).clone();
+        if !added.is_empty() {
+            self.count_inline_cache_refill(true);
+            if let Err(error) = self
+                .extend_inline_view(&mut view, added, InlinedDeletionMaps::default())
+                .await
+            {
+                tracing::debug!(table = %self.table_metadata.table_name, %error,
+                    "Could not extend the inline view by the followed rows; the next scan rebuilds it");
+                return Ok((entries, None));
+            }
+            view.sort_by_key(|entry| entry.envelope.sequence_number);
+        }
+        let view = Self::assemble_inlined_cache(
+            base.generation.saturating_add(1),
+            base.structural_epoch,
+            base.materialized_through_sequence,
+            base.tombstone_delta_seq,
+            view,
+        );
+        Ok((entries, Some((state, view))))
     }
 
     /// Reload deletion vectors, protected snapshots, the current snapshot and the
@@ -51691,14 +51850,7 @@ impl CayenneTableProvider {
         generation: u64,
         structural_epoch: u64,
     ) -> Result<InlinedCache> {
-        self.inline_cache_refills.fetch_add(1, Ordering::Relaxed);
-        telemetry::cayenne::track_inline_cache_populate(
-            false,
-            &[telemetry::KeyValue::new(
-                "table",
-                self.table_metadata.table_name.clone(),
-            )],
-        );
+        self.count_inline_cache_refill(false);
 
         // Capture the watermark BEFORE the corpus read so the materialized
         // boundary is the value entries were filtered against. A publish that
@@ -52013,14 +52165,7 @@ impl CayenneTableProvider {
         structural_epoch: u64,
         base: &InlinedCache,
     ) -> Result<InlinedCache> {
-        self.inline_cache_refills.fetch_add(1, Ordering::Relaxed);
-        telemetry::cayenne::track_inline_cache_populate(
-            true,
-            &[telemetry::KeyValue::new(
-                "table",
-                self.table_metadata.table_name.clone(),
-            )],
-        );
+        self.count_inline_cache_refill(true);
 
         // cycle-5 TASK 1: snapshot the tombstone removals published since `base`
         // was built (those with `seq > base.tombstone_delta_seq`) plus the queue's
@@ -52107,36 +52252,8 @@ impl CayenneTableProvider {
                 .into_iter()
                 .filter(|entry| entry.sequence_number <= new_watermark)
                 .collect();
-            // The view the extension makes, measured as the flush caps measure
-            // the stored tier: past its admitted caps it grows only into memory
-            // the pool grants.
-            let backlog = inlined_view_stats(
-                view.iter()
-                    .map(|entry| entry.envelope.as_ref())
-                    .chain(published.iter()),
-            );
-            if self.inline_view_over_admitted_caps(backlog) {
-                let payload = self.admit_inline_payload(
-                    backlog,
-                    published.iter().map(|entry| entry.data_ipc.len()).sum(),
-                )?;
-                view.extend(
-                    self.decode_inlined_entries_within(
-                        payload,
-                        published,
-                        &inlined_deletions,
-                        backlog,
-                    )
-                    .await?,
-                );
-            } else {
-                view.extend(
-                    self.count_inlined_entries(
-                        self.decode_and_filter_inlined_entries(published, inlined_deletions)
-                            .await?,
-                    ),
-                );
-            }
+            self.extend_inline_view(&mut view, published, inlined_deletions)
+                .await?;
         }
 
         Ok(Self::assemble_inlined_cache(
@@ -52146,6 +52263,54 @@ impl CayenneTableProvider {
             new_tombstone_seq,
             view,
         ))
+    }
+
+    /// Count a fill of the inline cache from the metastore: `delta` when only new
+    /// entries were decoded, a full rebuild otherwise.
+    fn count_inline_cache_refill(&self, delta: bool) {
+        self.inline_cache_refills.fetch_add(1, Ordering::Relaxed);
+        telemetry::cayenne::track_inline_cache_populate(
+            delta,
+            &[telemetry::KeyValue::new(
+                "table",
+                self.table_metadata.table_name.clone(),
+            )],
+        );
+    }
+
+    /// Decode `added`, without the rows `deletions` hides, onto the end of `view`.
+    async fn extend_inline_view(
+        &self,
+        view: &mut Vec<Arc<InlinedViewEntry>>,
+        added: Vec<InlinedData>,
+        deletions: InlinedDeletionMaps,
+    ) -> Result<()> {
+        // The view the extension makes, measured as the flush caps measure
+        // the stored tier: past its admitted caps it grows only into memory
+        // the pool grants.
+        let backlog = inlined_view_stats(
+            view.iter()
+                .map(|entry| entry.envelope.as_ref())
+                .chain(added.iter()),
+        );
+        if self.inline_view_over_admitted_caps(backlog) {
+            let payload = self.admit_inline_payload(
+                backlog,
+                added.iter().map(|entry| entry.data_ipc.len()).sum(),
+            )?;
+            view.extend(
+                self.decode_inlined_entries_within(payload, added, &deletions, backlog)
+                    .await?,
+            );
+        } else {
+            view.extend(
+                self.count_inlined_entries(
+                    self.decode_and_filter_inlined_entries(added, deletions)
+                        .await?,
+                ),
+            );
+        }
+        Ok(())
     }
 
     /// Re-filter an already-materialized base entry's batches against a tombstone
@@ -53296,9 +53461,13 @@ impl CayenneTableProvider {
                 }
             }
             // Check and publish under the capture fence: an off-fence fetch may
-            // have crossed either a promotion or schema statistics invalidation.
+            // have crossed a promotion, a schema statistics invalidation or a
+            // datalake merge. A merge changes only the cached manifest.
             let _fence = self.listing_fence.read().await;
-            if self.get_current_snapshot_id() == snapshot_id && self.table_schema() == schema {
+            if self.get_current_snapshot_id() == snapshot_id
+                && self.table_schema() == schema
+                && Arc::ptr_eq(&cached, &self.cold_manifest.load())
+            {
                 self.store_cold_manifest(&snapshot_id, &schema, &files);
             }
         }
@@ -62992,6 +63161,14 @@ impl CayenneTableProvider {
             collect_stats,
             truncated_file_set || has_pending_deletions,
         )?;
+
+        #[cfg(test)]
+        {
+            let hook = self.test_listing.after_file_selection.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
 
         Ok(SnapshotFilesForScan {
             file_groups,
@@ -88321,27 +88498,31 @@ mod tests {
         );
     }
 
-    /// Concurrent PK lookup throughput on the production planner path
-    /// (`read_table` + `id = ?` + collect), covering both reuse modes.
+    /// Warm PK lookups on the production planner path (`read_table` + `id = ?` +
+    /// collect) reuse the scan view and the file listing, and none waits for
+    /// another, in both reuse modes.
     ///
-    /// Sequential p50 tests do not catch a lock that serializes the warm hit.
-    /// This drives 8 workers against many on-disk files after the listing cache
-    /// and `ScanView` are warm, and requires: every row is the seeded
-    /// `value = id * 10`, zero metastore queries, no per-file statistics
-    /// collected, and concurrent elapsed at least 2× faster than a one-worker
-    /// baseline on the same fixture.
+    /// First, eight workers look up rows of many on-disk files at once. Every
+    /// row is the seeded `value = id * 10`, and no lookup captures the table,
+    /// lists its files, queries the metastore or collects a file's statistics.
+    ///
+    /// Then the test takes the lock every capture needs and stops seven lookups
+    /// partway, each before the next one starts. Each still gets to its stop, and
+    /// the eighth worker's lookups still finish. They would not if a lookup took
+    /// that lock before it reuses the view, or held another one at a stop.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-    async fn pk_point_lookup_warm_concurrent_throughput_reuses_listing_and_scan_view() {
+    async fn pk_point_lookup_warm_concurrent_lookups_reuse_listing_and_scan_view() {
         const FILES: i64 = 32;
         const ROWS_PER_FILE: i64 = 256;
         const WORKERS: usize = 8;
         const LOOKUPS_PER_WORKER: usize = 64;
         let cases: [(&str, ScanViewReuse); 2] = [
             ("full_append", ScanViewReuse::UntilInvalidated),
-            ("changes", ScanViewReuse::WithinLag(Duration::from_secs(1))),
+            // A lag no run outlasts, so every lookup may reuse the view.
+            ("changes", ScanViewReuse::WithinLag(Duration::from_hours(1))),
         ];
         for (mode, reuse) in cases {
-            pk_lookup_concurrent_throughput_case(
+            pk_lookup_concurrent_reuse_case(
                 mode,
                 reuse,
                 FILES,
@@ -88353,7 +88534,72 @@ mod tests {
         }
     }
 
-    async fn pk_lookup_concurrent_throughput_case(
+    /// Where [`stopped_pk_lookup`] stops.
+    #[derive(Clone, Copy, Debug)]
+    enum LookupStop {
+        /// It selected its scan view and has not selected its files.
+        ViewSelected,
+        /// It selected its files and has not finished its plan.
+        FilesSelected,
+        /// It returned its first rows and has not ended its stream.
+        RowsReturned,
+    }
+
+    /// Start `SELECT value WHERE id = ?`, and return once it is at `stop`, where
+    /// it stays until `go_on` is closed.
+    async fn stopped_pk_lookup(
+        provider: &Arc<CayenneTableProvider>,
+        ctx: &Arc<SessionContext>,
+        id: i64,
+        stop: LookupStop,
+        go_on: &Arc<tokio::sync::Semaphore>,
+    ) -> tokio::task::JoinHandle<Vec<i64>> {
+        let (stopped, at_stop) = tokio::sync::oneshot::channel();
+        let go_on = Arc::clone(go_on);
+        let hook: TestPostCaptureHook = Box::new(move || {
+            Box::pin(async move {
+                let _ = stopped.send(());
+                // Nobody adds a permit: this returns once the semaphore closes.
+                let _ = go_on.acquire().await;
+            })
+        });
+        let mut after_rows = None;
+        match stop {
+            LookupStop::ViewSelected => {
+                *provider.test_post_scan_view_selection_hook.lock() = Some(hook);
+            }
+            LookupStop::FilesSelected => {
+                *provider.test_listing.after_file_selection.lock() = Some(hook);
+            }
+            LookupStop::RowsReturned => after_rows = Some(hook),
+        }
+        let table = Arc::clone(provider) as Arc<dyn TableProvider>;
+        let ctx = Arc::clone(ctx);
+        let lookup = tokio::spawn(async move {
+            let mut rows = ctx
+                .read_table(table)
+                .expect("read_table")
+                .filter(col("id").eq(lit_i64(id)))
+                .expect("pk filter")
+                .select_columns(&["value"])
+                .expect("project")
+                .execute_stream()
+                .await
+                .expect("pk execute");
+            let mut batches = vec![rows.next().await.expect("a batch").expect("pk read")];
+            if let Some(hook) = after_rows {
+                hook().await;
+            }
+            while let Some(batch) = rows.next().await {
+                batches.push(batch.expect("pk read"));
+            }
+            collect_i64_column(&batches, 0)
+        });
+        at_stop.await.expect("the lookup reaches its stop");
+        lookup
+    }
+
+    async fn pk_lookup_concurrent_reuse_case(
         mode: &str,
         reuse: ScanViewReuse,
         files: i64,
@@ -88361,6 +88607,13 @@ mod tests {
         workers: usize,
         lookups_per_worker: usize,
     ) {
+        /// Longer than one lookup takes unless it waits for a stopped one.
+        const STUCK: Duration = Duration::from_secs(60);
+        const STOPS: [LookupStop; 3] = [
+            LookupStop::ViewSelected,
+            LookupStop::FilesSelected,
+            LookupStop::RowsReturned,
+        ];
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("value", DataType::Int64, false),
@@ -88391,7 +88644,7 @@ mod tests {
             CayenneTableProviderBuilder::new(catalog_dyn, runtime_env)
                 .with_scan_view_reuse(reuse)
                 .create(CreateTableOptions {
-                    table_name: format!("pk_lookup_throughput_{mode}"),
+                    table_name: format!("pk_lookup_concurrent_{mode}"),
                     schema: Arc::clone(&schema),
                     primary_key: vec!["id".to_string()],
                     on_conflict: None,
@@ -88402,7 +88655,13 @@ mod tests {
                 .await
                 .expect("create table"),
         );
-        provider.init_scan_view_cache();
+        // Builds run off the scan's task as in production, without the evictor
+        // `init_scan_view_cache` starts: it drops a view that no lookup used for
+        // 5 s, which a slow machine can take between two of them.
+        provider
+            .weak_self
+            .set(Arc::downgrade(&provider))
+            .expect("nothing set the weak self-reference yet");
         for f in 0..files {
             let start = f * rows_per_file;
             let batch = RecordBatch::try_new(
@@ -88417,14 +88676,14 @@ mod tests {
             .expect("batch");
             insert_batch_with_context(&ctx, &provider, batch).await;
         }
-        // The inserts leave a post-write maintenance pass behind them, which
-        // persists table statistics and rebuilds the snapshot manifest through
-        // the metastore. Finish it before the warmup, so it neither runs inside
-        // the measured window nor holds the warmup's statistics writes back.
+        // The inserts leave a post-write maintenance pass behind them, and opening
+        // the table an orphan sweep, and both query the metastore. Finish them
+        // before the warmup, so they neither run while the lookups are counted nor
+        // hold the warmup's statistics writes back.
         provider
-            .flush_pending_maintenance()
+            .drain_in_flight_maintenance()
             .await
-            .expect("flush post-write maintenance");
+            .expect("finish the table's maintenance");
         let ctx = Arc::new(ctx);
         let total_rows = files * rows_per_file;
         // One PK from each quartile so workers prune different files.
@@ -88455,84 +88714,111 @@ mod tests {
         // background; let those writes land before anything is measured.
         provider.wait_for_scan_file_statistics_persistence().await;
 
-        // One-worker baseline on the same fixture: 8 mutex-serialized workers
-        // at ~307 µs/lookup would still beat a 10 ms serial budget. Require
-        // the concurrent run to beat fully-serialized one-worker time.
-        let baseline_t0 = Instant::now();
-        for n in 0..lookups_per_worker {
-            let id = target_ids[n % target_ids.len()];
-            assert_eq!(
-                query_pk_i64(
-                    Arc::clone(&provider) as Arc<dyn TableProvider>,
-                    &ctx,
-                    id,
-                    "value",
-                )
-                .await,
-                vec![id * 10],
-                "{mode}: one-worker baseline PK lookup id={id}"
-            );
-        }
-        let baseline = baseline_t0.elapsed();
+        let view_before = latest_scan_view(&provider);
+        let listings_before = snapshot_listing_builds(&provider);
         let queries_before = catalog.metastore_query_count();
         let statistics_before = provider.scan_file_statistics_counters();
+        // Runs when a scan captures the table, so it is still there if none did.
+        *provider.test_post_scan_input_capture_hook.lock() = Some(Box::new(|| Box::pin(async {})));
 
-        let errors = Arc::new(AtomicU64::new(0));
-        let t0 = Instant::now();
         let mut joins = Vec::with_capacity(workers);
         for worker in 0..workers {
             let provider = Arc::clone(&provider);
             let ctx = Arc::clone(&ctx);
-            let errors = Arc::clone(&errors);
             joins.push(tokio::spawn(async move {
+                let mut wrong = 0_u64;
                 for n in 0..lookups_per_worker {
                     let id = target_ids[(worker + n) % target_ids.len()];
-                    let values = query_pk_i64(
-                        Arc::clone(&provider) as Arc<dyn TableProvider>,
-                        &ctx,
-                        id,
-                        "value",
-                    )
-                    .await;
-                    if values != vec![id * 10] {
-                        errors.fetch_add(1, Ordering::Relaxed);
+                    if lookup_value(&provider, &ctx, id).await != vec![id * 10] {
+                        wrong += 1;
                     }
                 }
+                wrong
             }));
         }
+        let mut wrong = 0;
         for join in joins {
-            join.await.expect("throughput worker");
+            wrong += join.await.expect("lookup worker");
         }
-        let elapsed = t0.elapsed();
-        let completed = u64::try_from(workers.saturating_mul(lookups_per_worker))
-            .expect("lookup count fits u64");
-        let error_count = errors.load(Ordering::Relaxed);
-        let queries_after = catalog.metastore_query_count();
-        let statistics_after = provider.scan_file_statistics_counters();
-        let elapsed_ms = u64::try_from(elapsed.as_millis())
-            .expect("elapsed ms fits u64")
-            .max(1);
-        let qps = completed.saturating_mul(1000) / elapsed_ms;
-        // Fully serialized: `workers` copies of the one-worker baseline.
-        // Wait-free hits must beat that by at least 2×.
-        let serialized =
-            baseline.saturating_mul(u32::try_from(workers).expect("worker count fits u32"));
         assert_eq!(
-            error_count, 0,
-            "{mode}: {error_count} PK lookups returned the wrong row"
-        );
-        assert_eq!(
-            queries_before, queries_after,
-            "{mode}: warm concurrent PK lookups queried the metastore ({queries_before} -> {queries_after})"
-        );
-        assert_eq!(
-            statistics_before, statistics_after,
-            "{mode}: warm concurrent PK lookups collected per-file statistics"
+            wrong, 0,
+            "{mode}: {wrong} PK lookups returned the wrong row"
         );
         assert!(
-            elapsed.saturating_mul(2) < serialized,
-            "{mode}: {workers} workers took {elapsed:?} for {lookups_per_worker} lookups each; one worker took {baseline:?} for {lookups_per_worker}, so fully serialized is {serialized:?}. Want concurrent at least 2× faster (elapsed*2 < serialized); qps={qps}"
+            provider
+                .test_post_scan_input_capture_hook
+                .lock()
+                .take()
+                .is_some(),
+            "{mode}: a warm concurrent PK lookup captured the table instead of reusing its view"
         );
+        assert!(
+            Arc::ptr_eq(&view_before, &latest_scan_view(&provider)),
+            "{mode}: warm concurrent PK lookups replaced the scan view"
+        );
+        assert_eq!(
+            listings_before,
+            snapshot_listing_builds(&provider),
+            "{mode}: warm concurrent PK lookups built the file listing again"
+        );
+        assert_eq!(
+            queries_before,
+            catalog.metastore_query_count(),
+            "{mode}: warm concurrent PK lookups queried the metastore"
+        );
+        assert_eq!(
+            statistics_before,
+            provider.scan_file_statistics_counters(),
+            "{mode}: warm concurrent PK lookups collected per-file statistics"
+        );
+
+        let capture_lock = provider.scan_view_cache.build_lock.lock().await;
+        let go_on = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut stopped = Vec::with_capacity(workers - 1);
+        for (id, stop) in target_ids
+            .into_iter()
+            .cycle()
+            .zip(STOPS.into_iter().cycle())
+            .take(workers - 1)
+        {
+            let lookup = tokio::time::timeout(
+                STUCK,
+                stopped_pk_lookup(&provider, &ctx, id, stop, &go_on),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{mode}: a lookup did not get to {stop:?} while the lock of a capture is held and {} lookups are stopped",
+                    stopped.len()
+                )
+            });
+            stopped.push((id, stop, lookup));
+        }
+        for n in 0..lookups_per_worker {
+            let id = target_ids[n % target_ids.len()];
+            let values = tokio::time::timeout(STUCK, lookup_value(&provider, &ctx, id))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{mode}: a lookup waited for one of {} stopped lookups",
+                        stopped.len()
+                    )
+                });
+            assert_eq!(
+                values,
+                vec![id * 10],
+                "{mode}: PK lookup id={id} while others are stopped"
+            );
+        }
+        go_on.close();
+        for (id, stop, lookup) in stopped {
+            assert_eq!(
+                lookup.await.expect("stopped lookup"),
+                vec![id * 10],
+                "{mode}: PK lookup id={id} that was stopped at {stop:?}"
+            );
+        }
+        drop(capture_lock);
     }
 
     /// Phase 2 manifest snapshot model: with `scan_from_manifest` ON, the scan's
@@ -118299,6 +118585,7 @@ mod tests {
     }
 
     mod cancelled_inline_write;
+    mod datalake_merge_during_manifest_read;
     mod final_key_append_compaction;
     mod full_rewrite_statistics;
     mod grouped_inline_checkpoint;
@@ -118311,9 +118598,11 @@ mod tests {
     mod object_native_follow_during_capture;
     mod object_native_index_run_reload;
     mod object_native_listing_statistics;
+    mod object_native_replica_inline;
     mod object_native_scan_consistency;
     mod object_native_transaction_publish_window;
     mod object_native_unknown_outcome_reopen;
+    mod object_native_view_after_merge;
     mod partition_key_before_delete;
     mod partitioned_compaction_path;
     mod partitioned_compaction_trigger;

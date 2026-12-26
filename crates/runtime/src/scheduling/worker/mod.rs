@@ -28,76 +28,72 @@ use tracing_futures::Instrument;
 use runtime_auth::{AuthPrincipalRef, AuthRequestContext, SystemPrincipal};
 use runtime_request_context::{Protocol, RequestContext};
 
-use crate::Runtime;
+use crate::{
+    Runtime,
+    worker::{Worker, WorkerScheduleParameters},
+};
 
 pub struct WorkerPromptTask {
     runtime: Arc<Runtime>,
-    worker_name: Arc<str>,
-    prompt: Arc<str>,
+    worker: Arc<dyn Worker>,
 }
 
 impl WorkerPromptTask {
-    pub fn new(runtime: Arc<Runtime>, worker_name: Arc<str>, prompt: Arc<str>) -> Self {
-        Self {
-            runtime,
-            worker_name,
-            prompt,
-        }
+    pub fn new(runtime: Arc<Runtime>, worker: Arc<dyn Worker>) -> Self {
+        Self { runtime, worker }
     }
 }
 
 #[async_trait]
 impl ScheduledTask for WorkerPromptTask {
     async fn execute(&self) -> Result<()> {
-        let span = tracing::span!(target: "task_history", tracing::Level::INFO, "scheduled_worker", input = %self.prompt, worker = %self.worker_name, prompt = %self.prompt);
-
+        let runtime = &self.runtime;
+        let worker_name = self.worker.name();
+        let Some(WorkerScheduleParameters::Prompt {
+            model: model_name,
+            prompt,
+            ..
+        }) = self.worker.schedule_parameters()
+        else {
+            return Ok(());
+        };
+        if !is_current(runtime, &self.worker).await {
+            return Ok(());
+        }
+        let input = if runtime.zero_data_retention().is_enabled() {
+            "[redacted]"
+        } else {
+            prompt.as_str()
+        };
+        let span = tracing::span!(target: "task_history", tracing::Level::INFO, "scheduled_worker", input = %input, worker = %worker_name, model = %model_name);
         async {
-            let worker_name = Arc::clone(&self.worker_name);
-            let prompt = Arc::clone(&self.prompt);
-            let runtime = Arc::clone(&self.runtime);
-
-            let Some(worker) = runtime
-                .workers
+            let failure = |detail: &str| {
+                let message = format!(
+                    "Worker '{}' failed to run a prompt on '{}'. {detail}",
+                    worker_name.escape_debug(),
+                    model_name.escape_debug()
+                );
+                tracing::error!(target: "task_history", "{message}");
+                scheduler::Error::RefreshTaskFailure {
+                    source: message.into(),
+                }
+            };
+            let model = runtime
+                .completion_llms()
                 .read()
                 .await
-                .get(worker_name.as_ref())
+                .get(model_name)
                 .cloned()
-            else {
-                tracing::debug!("Worker not found for ScheduledTask: {worker_name}");
-                return Ok(());
-            };
-
-            tracing::debug!(
-                "Executing worker prompt task for worker: {worker_name}, prompt: {prompt}",
-            );
-
-            let Some(model) = worker.as_model() else {
-                tracing::debug!(
-                    "Worker is not a model worker, skipping prompt execution: {worker_name}",
-                );
-                return Ok(());
-            };
-
-            let Ok(message_args) = ChatCompletionRequestUserMessageArgs::default()
-                .content(prompt.to_string())
+                .ok_or_else(|| failure("The chat model is unavailable. Check the model status."))?;
+            let message_args = ChatCompletionRequestUserMessageArgs::default()
+                .content(prompt.clone())
                 .build()
-            else {
-                tracing::error!(
-                    "Failed to build chat completion request message for worker '{worker_name}'",
-                );
-                return Ok(());
-            };
-
-            let Ok(chat_request) = CreateChatCompletionRequestArgs::default()
+                .map_err(|_| failure("Check params.prompt."))?;
+            let chat_request = CreateChatCompletionRequestArgs::default()
+                .model(model_name.as_str())
                 .messages(vec![message_args.into()])
                 .build()
-            else {
-                tracing::error!(
-                    "Failed to build chat completion request for worker '{worker_name}'",
-                );
-
-                return Ok(());
-            };
+                .map_err(|_| failure("Check the model name and prompt."))?;
 
             // The prompt is the operator's, configured in the Spicepod, so it runs as the
             // runtime acting for the operator: with write access, so its model may call the
@@ -112,33 +108,40 @@ impl ScheduledTask for WorkerPromptTask {
                     Ok(())
                 }
                 .await;
-            if let Err(e) = outcome {
-                tracing::error!(
-                    "Failed to execute worker prompt task for worker '{worker_name}': {e}",
-                );
-            }
-
-            Ok(())
+            outcome.map_err(|error| {
+                if runtime.zero_data_retention().is_enabled() {
+                    failure("Check the model status and tool permissions.")
+                } else {
+                    failure(&error.to_string())
+                }
+            })
         }
         .instrument(span)
         .await
     }
 }
 
+async fn is_current(runtime: &Runtime, worker: &Arc<dyn Worker>) -> bool {
+    runtime
+        .workers
+        .read()
+        .await
+        .get(worker.name().as_ref())
+        .is_some_and(|current| Arc::ptr_eq(current, worker))
+}
+
 pub struct WorkerSqlTask {
     runtime: Arc<Runtime>,
-    worker_name: Arc<str>,
-    sql: Arc<str>,
+    worker: Arc<dyn Worker>,
     /// Whether the run before this one was skipped, so a run of skips warns once.
     skipped: AtomicBool,
 }
 
 impl WorkerSqlTask {
-    pub fn new(runtime: Arc<Runtime>, worker_name: Arc<str>, sql: Arc<str>) -> Self {
+    pub fn new(runtime: Arc<Runtime>, worker: Arc<dyn Worker>) -> Self {
         Self {
             runtime,
-            worker_name,
-            sql,
+            worker,
             skipped: AtomicBool::new(false),
         }
     }
@@ -147,13 +150,23 @@ impl WorkerSqlTask {
 #[async_trait]
 impl ScheduledTask for WorkerSqlTask {
     async fn execute(&self) -> Result<()> {
-        let span = tracing::span!(target: "task_history", tracing::Level::INFO, "scheduled_worker", input = %self.sql, worker = %self.worker_name);
+        let runtime = &self.runtime;
+        let worker_name = self.worker.name();
+        let Some(WorkerScheduleParameters::Sql { sql, .. }) = self.worker.schedule_parameters()
+        else {
+            return Ok(());
+        };
+        if !is_current(runtime, &self.worker).await {
+            return Ok(());
+        }
+        let input = if runtime.zero_data_retention().is_enabled() {
+            "[redacted]"
+        } else {
+            sql.as_str()
+        };
+        let span = tracing::span!(target: "task_history", tracing::Level::INFO, "scheduled_worker", input = %input, worker = %worker_name);
 
         async {
-            let worker_name = Arc::clone(&self.worker_name);
-            let sql = Arc::clone(&self.sql);
-            let runtime = Arc::clone(&self.runtime);
-
             if !runtime.status.is_ready_for_scheduled_work() {
                 if self.skipped.swap(true, Ordering::Relaxed) {
                     tracing::debug!("Worker '{worker_name}' skipped a scheduled run: the runtime is not ready.");
@@ -164,18 +177,13 @@ impl ScheduledTask for WorkerSqlTask {
             }
             self.skipped.store(false, Ordering::Relaxed);
 
-            if !runtime.workers.read().await.contains_key(worker_name.as_ref()) {
-                tracing::debug!("Worker not found for ScheduledTask: {worker_name}");
-                return Ok(());
-            }
-
-            tracing::debug!("Executing worker SQL task for worker: {worker_name}, SQL: {sql}");
-
             let df = runtime.datafusion();
-            if let Err(e) = run_sql(df, &sql).await {
-                tracing::error!(
-                    "Failed to execute worker SQL task for worker '{worker_name}': {e}",
-                );
+            if let Err(e) = run_sql(df, sql).await {
+                if runtime.zero_data_retention().is_enabled() {
+                    tracing::error!(target: "task_history", "SQL worker '{worker_name}' failed. Check the query and dataset status.");
+                } else {
+                    tracing::error!(target: "task_history", "SQL worker '{worker_name}' failed: {e}");
+                }
             }
 
             Ok(())
