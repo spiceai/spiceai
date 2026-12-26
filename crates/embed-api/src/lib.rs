@@ -145,9 +145,6 @@ pub enum Error {
     #[snafu(display("Failed to extract embeddings from AWS Bedrock: {message}"))]
     FailedToExtractEmbeddings { message: String },
 
-    #[snafu(display("Failed to construct request blobs: {message}"))]
-    FailedToConstructRequestBlobs { message: String },
-
     #[snafu(display("Unsupported embedding input for {model}: {message}"))]
     UnsupportedEmbeddingInput { model: String, message: String },
 }

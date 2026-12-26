@@ -1,0 +1,54 @@
+name: bedrock-titan-g1
+duration: 5s
+description: >
+  An embedding model from `bedrock:amazon.titan-embed-text-v1` is Titan Text
+  Embeddings G1, and never another model: its vectors are G1's, or it does not
+  load. Spice sends its requests to Titan Text Embeddings V2, whose vectors are
+  not comparable with G1's, and reports no error (#17746). A mock server stands
+  in for Bedrock Runtime, reached through the AWS SDK's
+  `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`.
+
+sources:
+  api: { kind: mock-http }
+
+variants:
+  mock:
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: '${sources.api.url}'
+      AWS_REGION: us-east-1
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: bedrock-titan-g1
+  embeddings:
+    # Spice refuses a Titan model without `dimensions`.
+    - from: bedrock:amazon.titan-embed-text-v1
+      name: g1
+      params: { aws_access_key_id: AKIDEXAMPLETEST, aws_secret_access_key: test-secret, aws_region: us-east-1, dimensions: 1024 }
+    - from: bedrock:cohere.embed-english-v3
+      name: last
+      params: { aws_access_key_id: AKIDEXAMPLETEST, aws_secret_access_key: test-secret, aws_region: us-east-1 }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /model/amazon.titan-embed-text-v1/invoke
+          headers: { content-type: application/json }
+          body: '{"embedding":[1.0,1.0],"inputTextTokenCount":1}'
+        - |
+          path: /model/amazon.titan-embed-text-v2%3A0/invoke
+          headers: { content-type: application/json }
+          body: '{"embedding":[2.0,2.0],"inputTextTokenCount":1}'
+        - |
+          path: /model/cohere.embed-english-v3/invoke
+          headers: { content-type: application/json }
+          body: '{"id":"1","response_type":"embeddings_by_type","embeddings":{"float":[[1.0,2.0]]},"texts":["one"]}'
+  - start: { ready: false }
+  - assert-log: { contains: ['Embedding Model last ready'] }
+    eventually: 30s
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "g1", "input": "hello"}' }
+    expect: { body-lacks: '2.0' }
+  - source-query: { api: count /model/amazon.titan-embed-text-v2%3A0/invoke }
+    expect: { rows: [['0']] }

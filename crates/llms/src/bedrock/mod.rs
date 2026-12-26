@@ -26,7 +26,10 @@ pub use auth_error::BedrockAuthError;
 
 pub use list_models::BedrockModelLister;
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use aws_sdk_bedrockruntime::{
     Client,
@@ -108,9 +111,7 @@ impl BedrockClient {
                             auth_error::Operation::ChatStream,
                         ))),
                     },
-                    Err(e) => Err(RetryError::permanent(
-                        Box::new(e) as Box<dyn std::error::Error + Send + Sync>
-                    ))
+                    Err(e) => Err(RetryError::permanent(auth_error::explain_no_answer(e, &model_id, auth_error::Operation::ChatStream)))
                 }
             }
         })
@@ -147,9 +148,7 @@ impl BedrockClient {
                             auth_error::Operation::Chat,
                         ))),
                     },
-                    Err(e) => Err(RetryError::permanent(
-                        Box::new(e) as Box<dyn std::error::Error + Send + Sync>
-                    ))
+                    Err(e) => Err(RetryError::permanent(auth_error::explain_no_answer(e, &model_id, auth_error::Operation::Chat)))
                 }
             }
         })
@@ -192,9 +191,7 @@ impl BedrockClient {
                         auth_error::Operation::Embeddings,
                     ))),
                 },
-                Err(e) => Err(RetryError::permanent(
-                    Box::new(e) as Box<dyn std::error::Error + Send + Sync>
-                )),
+                Err(e) => Err(RetryError::permanent(auth_error::explain_no_answer(e, &m, auth_error::Operation::Embeddings))),
             }}
         })
         .await
@@ -213,8 +210,12 @@ impl BedrockClient {
     {
         let permit = self.rate_controller.acquire().await.boxed()?;
 
+        // `acquire` took the rate budget of the first attempt.
+        let retrying = AtomicBool::new(false);
         let result = retry(self.retry_strategy.clone(), || async {
-            permit.until_ready().await.boxed()?;
+            if retrying.swap(true, Ordering::Relaxed) {
+                permit.until_ready().await.boxed()?;
+            }
             make_request(Arc::clone(&self.client)).await
         })
         .await;
