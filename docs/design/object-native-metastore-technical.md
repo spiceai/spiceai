@@ -2052,7 +2052,11 @@ the cascade is not required).
   the dataset, and the registry names the log that holds it. Its controls let a
   dropped log take the table again (`dataset-drop-takes-a-table-again`: the deletion
   removes it) and unregister the name whatever folder it names
-  (`dataset-drop-unregisters-any-folder`: the new dataset loses its name).
+  (`dataset-drop-unregisters-any-folder`: the new dataset loses its name). A drop that
+  finds no dataset on the log an instance has open drops the one the registry names,
+  so a load that starts over starts empty; its control
+  (`dataset-drop-misses-the-new-dataset`) reports that there is none. An open that
+  finds a registered log missing unregisters the name under the same check.
 
 **Orphans.**
 

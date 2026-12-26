@@ -486,7 +486,7 @@ impl ObjectNativeCatalog {
                 match store.head(&prefix.clone().join("head")).await {
                     Ok(_) => {}
                     // Registered, then the process stopped before its log was created.
-                    Err(object_store::Error::NotFound { .. }) => return Ok((name, None)),
+                    Err(object_store::Error::NotFound { .. }) => return Ok((name, folder, None)),
                     Err(error) => return Err(store_error(error)),
                 }
                 let domain = open_registered_domain(
@@ -501,6 +501,7 @@ impl ObjectNativeCatalog {
                 .await?;
                 Ok::<_, CatalogError>((
                     name,
+                    folder.clone(),
                     domain.map(|mut domain| {
                         domain.folder = folder;
                         domain
@@ -510,9 +511,9 @@ impl ObjectNativeCatalog {
         }))
         .await?;
         let mut stale = Vec::new();
-        for (name, domain) in opened {
+        for (name, folder, domain) in opened {
             let Some(domain) = domain else {
-                stale.push(position(REGISTRY, &name, None));
+                stale.push((name, folder));
                 continue;
             };
             let domain = Arc::new(domain);
@@ -525,7 +526,16 @@ impl ObjectNativeCatalog {
         }
         // Only the instance that writes the registry removes its stale entries.
         if registry.data_writes.allows() {
-            registry.commit_actions(stale).await?;
+            for (name, folder) in stale {
+                // Another instance may have created the dataset again since.
+                registry
+                    .unregister_if_named(
+                        &(REGISTRY.to_string(), name.clone()),
+                        |entry| Ok(registered_folder(&name, entry)? == folder),
+                        vec![position(REGISTRY, &name, None)],
+                    )
+                    .await?;
+            }
         }
         let catalog = Self {
             store,
@@ -1143,6 +1153,17 @@ impl ObjectNativeCatalog {
                 return Err(CatalogError::InvalidOperationNoSource {
                     message: super::replica_change_message(name),
                 });
+            }
+            // Another instance may have created the dataset since this one opened
+            // the location, or since it opened a log whose table was dropped.
+            if self.copy_of.is_none() && retries > 0 {
+                if !self.registry.data_writes.allows() {
+                    self.registry.follow_commits("", 0).await?;
+                }
+                self.open_new_dataset_logs(None).await?;
+                if self.routes.read().by_name.contains_key(name) {
+                    return Box::pin(self.drop_dataset_retrying(name, retries - 1)).await;
+                }
             }
             return self.registry.drop_table(name).await;
         };
@@ -2580,18 +2601,18 @@ mod tests {
 
         /// Wait until `catalog` writes the registry and the log it routes `orders` to.
         async fn wait_until_writes(catalog: &super::ObjectNativeCatalog) {
-            let log = catalog
-                .routes
-                .read()
-                .datasets
-                .get("orders")
-                .cloned()
-                .expect("the log of orders");
+            let log = catalog.routes.read().datasets.get("orders").cloned();
+            Self::wait_until(&log.expect("the log of orders")).await;
+            Self::wait_until(&catalog.registry).await;
+        }
+
+        /// Wait until this process writes `log`.
+        async fn wait_until(log: &super::Domain) {
             let started = std::time::Instant::now();
-            while !(log.data_writes.allows() && catalog.registry.data_writes.allows()) {
+            while !log.data_writes.allows() {
                 assert!(
                     started.elapsed().as_secs() < 20,
-                    "precondition: the instance writes both logs"
+                    "precondition: the instance writes the log"
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
@@ -2894,35 +2915,121 @@ mod tests {
         }
     }
 
-    /// An instance that still routes the dataset to its dropped log drops the dataset
-    /// another one created since, so a load that starts over starts empty.
+    /// A drop on an instance that opened the location before the dataset was created
+    /// again drops the new dataset, so a load that starts over starts empty. The
+    /// instance opened it before the first drop, or after that drop removed the table
+    /// and before it unregistered the dataset, or before the dataset existed.
     #[tokio::test]
-    async fn a_drop_on_an_instance_that_routes_to_a_dropped_log_drops_the_dataset_created_again() {
+    async fn a_drop_drops_the_dataset_another_instance_created_since() {
         use crate::catalog::MetadataCatalog;
         const LEASE: std::time::Duration = std::time::Duration::from_secs(1);
         const GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+        for opened in ["before the drop", "during the drop", "before any create"] {
+            let location = Recreated::new();
+            let writer = location.open_with("w", LEASE, GRACE).await;
+            let proposed = Recreated::new_path(&writer);
+            let open_when = async |now: &str| {
+                if now == opened {
+                    Some(location.open_with("o", LEASE, GRACE).await)
+                } else {
+                    None
+                }
+            };
+            let early = open_when("before any create").await;
+            let (_, _, first) = Recreated::create(&writer, proposed.clone()).await;
+            let before = open_when("before the drop").await;
+            let log = writer.for_name("orders");
+            assert!(log.drop_table("orders").await.expect("drop the table"));
+            let during = open_when("during the drop").await;
+            let (second_id, _, second) = Recreated::create(&writer, proposed.clone()).await;
+            assert_ne!(second, first);
+            writer.release_writer_leases().await;
+            drop((log, writer));
+            let other = early.or(before).or(during).expect("one instance");
+            let routed = (opened != "before any create").then(|| first.clone());
+            assert_eq!(
+                other.dataset_log("orders"),
+                routed,
+                "precondition: {opened}"
+            );
+            Recreated::wait_until(&other.registry).await;
+
+            assert!(
+                other.drop_table("orders").await.expect("drop orders"),
+                "opened {opened}: the drop found no dataset"
+            );
+            let (third_id, _, third) = Recreated::create(&other, proposed).await;
+            assert!(
+                third != first && third != second,
+                "opened {opened}: {third}"
+            );
+            assert_ne!(third_id, second_id, "opened {opened}");
+        }
+    }
+
+    /// The registry named a log when an instance began to open the location, and that
+    /// log was deleted and the dataset created again before the instance looked for it:
+    /// the instance leaves the new dataset registered.
+    #[tokio::test]
+    async fn an_open_leaves_a_dataset_created_again_meanwhile_registered() {
+        use crate::catalog::MetadataCatalog;
+        use object_store::ObjectStoreExt as _;
+        const LEASE: std::time::Duration = std::time::Duration::from_secs(1);
+        let grace = std::time::Duration::from_millis(100);
         let location = Recreated::new();
-        let writer = location.open_with("w", LEASE, GRACE).await;
-        let (_, dropped, first) = Recreated::create(&writer, Recreated::new_path(&writer)).await;
-        let other = location.open_with("o", LEASE, GRACE).await;
-        assert!(writer.drop_table("orders").await.expect("drop orders"));
-        let (second_id, _, second) = Recreated::create(&writer, dropped.clone()).await;
+        let writer = location.open_with("w", LEASE, grace).await;
+        let proposed = Recreated::new_path(&writer);
+        let (_, _, first) = Recreated::create(&writer, proposed.clone()).await;
+
+        let reads = Arc::new(object_store_sim::fault::FaultStore::new(Arc::clone(
+            &location.store,
+        )));
+        let held = first.clone();
+        reads.gate_reads(move |path| path.prefix_matches(&held));
+        let slow = Recreated {
+            store: Arc::clone(&reads) as Arc<dyn ObjectStore>,
+        };
+        let opening = tokio::spawn(async move { slow.open_with("o", LEASE, grace).await });
+        tokio::time::timeout(std::time::Duration::from_secs(20), reads.wait_gated(1))
+            .await
+            .expect("precondition: the open looks for the first log");
+
+        location.drop_and_wait_until_deleted(&writer, &first).await;
+        let (id, path, second) = Recreated::create(&writer, proposed).await;
         writer.release_writer_leases().await;
         drop(writer);
-        Recreated::wait_until_writes(&other).await;
-        assert_eq!(
-            other.dataset_log("orders"),
-            Some(first.clone()),
-            "precondition: it still routes to the dropped log"
-        );
+        // The opening instance takes the registry over, and with it the new entry: its
+        // takeover follows the lease, and moves the registry's head.
+        let registry = Path::from("state/cayenne/v1/catalog/head");
+        let head = || async {
+            let head = location.store.head(&registry).await.expect("its head");
+            head.e_tag
+        };
+        let released = head().await;
+        let started = std::time::Instant::now();
+        while head().await == released {
+            assert!(
+                started.elapsed().as_secs() < 20,
+                "precondition: the opening instance takes the registry over"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(LEASE).await;
+        reads.open_reads();
+        tokio::time::timeout(std::time::Duration::from_secs(20), opening)
+            .await
+            .expect("the open returns")
+            .expect("join the open")
+            .release_writer_leases()
+            .await;
 
-        assert!(
-            other.drop_table("orders").await.expect("drop orders"),
-            "the drop found no dataset"
+        let opened = location.open("n").await;
+        let table = opened.get_table("orders").await.expect("orders");
+        assert_eq!(
+            (table.table_id, table.path, opened.dataset_log("orders")),
+            (id, path, Some(second)),
+            "(table, data path, log)"
         );
-        let (third_id, _, third) = Recreated::create(&other, dropped).await;
-        assert!(third != first && third != second, "{third}");
-        assert_ne!(third_id, second_id);
     }
 
     /// An instance that still routes a partitioned dataset to its dropped log creates

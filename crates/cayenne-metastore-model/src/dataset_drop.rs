@@ -11,9 +11,11 @@
 //!
 //! The design: a create on an opened log commits only while the log holds the
 //! dataset, an unregistration only while the registry names the dropped folder, and a
-//! registered log without the dataset is a drop to finish. Each control removes one
-//! rule: `takes-a-table-again` lets a create put the dataset back on a dropped log, and
-//! `unregisters-any-folder` unregisters the name whatever folder it names.
+//! registered log without the dataset is a drop to finish. A drop that finds no dataset
+//! on the log it has open drops the one the registry names. Each control removes one
+//! rule: `takes-a-table-again` lets a create put the dataset back on a dropped log,
+//! `unregisters-any-folder` unregisters the name whatever folder it names, and
+//! `misses-the-new-dataset` reports no dataset without reading the registry.
 //! Creating a log and registering it is one step here; `registry-create` splits it.
 use stateright::{Model, Property};
 
@@ -31,6 +33,8 @@ pub(crate) struct Log {
     /// The folder is marked as dropped.
     marked: bool,
     deleted: bool,
+    /// Its drop stopped before it unregistered the dataset.
+    stopped: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -46,7 +50,9 @@ pub(crate) struct State {
     moves: u8,
     /// Witness: a deletion removed a folder that held the dataset.
     lost: bool,
-    /// Witness: a create finished another drop.
+    /// Witness: a drop reported no dataset while the registry named one.
+    missed: bool,
+    /// Witness: a create finished a drop that stopped.
     finished_drop: bool,
     /// Witness: an instance forgot a dropped log it had open.
     forgot: bool,
@@ -130,13 +136,23 @@ impl Model for Protocol {
         let mut n = s.clone();
         match action {
             Action::DropTable(i) => {
-                let folder = s.route[i]?;
-                let log = s.logs[folder];
-                if log.holder != i || !log.table || log.deleted {
-                    return None;
+                let live = |folder: &usize| s.logs[*folder].table && !s.logs[*folder].deleted;
+                if let Some(folder) = s.route[i].filter(live) {
+                    if s.logs[folder].holder != i {
+                        return None;
+                    }
+                    n.logs[folder].table = false;
+                    n.dropping[i] = Some(folder);
+                } else {
+                    // The drop starts again on the log it finds, or reports none.
+                    let found = if self.has("misses-the-new-dataset") {
+                        None
+                    } else {
+                        s.registered.filter(live)
+                    };
+                    n.route[i] = found;
+                    n.missed |= found.is_none() && s.logs.iter().any(|log| log.table);
                 }
-                n.logs[folder].table = false;
-                n.dropping[i] = Some(folder);
             }
             Action::Unregister(i) => {
                 let folder = s.dropping[i]?;
@@ -145,8 +161,8 @@ impl Model for Protocol {
                 n.route[i] = None;
             }
             Action::StopDrop(i) => {
+                n.logs[s.dropping[i]?].stopped = true;
                 n.dropping[i] = None;
-                n.route[i] = None;
             }
             Action::Delete(folder) => {
                 n.lost |= s.logs[folder].table;
@@ -171,7 +187,7 @@ impl Model for Protocol {
                         return None;
                     }
                     self.unregister(&mut n, i, folder);
-                    n.finished_drop = true;
+                    n.finished_drop |= s.logs[folder].stopped && n.registered.is_none();
                 }
                 (None, None) => {
                     let folder = s.logs.iter().position(|log| !log.exists)?;
@@ -211,6 +227,10 @@ impl Model for Protocol {
                         .enumerate()
                         .all(|(folder, log)| !log.table || s.registered == Some(folder))
                 },
+            ),
+            Property::always(
+                "a drop reports no dataset only when there is none",
+                |_, s: &State| !s.missed,
             ),
             Property::sometimes("a create finishes a drop that stopped", |_, s: &State| {
                 s.finished_drop && s.logs.iter().any(|log| log.table)

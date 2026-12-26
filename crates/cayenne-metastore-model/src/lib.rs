@@ -451,6 +451,14 @@ pub fn runs() -> Vec<Run> {
             failure: "the registry names the log that holds the dataset",
         },
         Run {
+            name: "dataset-drop-misses-the-new-dataset",
+            family: "dataset-drop",
+            mode: "dataset-drop-misses-the-new-dataset",
+            bound: 0,
+            seed: None,
+            failure: "a drop reports no dataset only when there is none",
+        },
+        Run {
             name: "registry-create",
             family: "registry-create",
             mode: "registry-create",
