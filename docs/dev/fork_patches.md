@@ -119,11 +119,11 @@ own section below — a count here would be one more thing to keep true by hand.
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
 | [datafusion](#datafusion) | `a9d2e906f651394d189cf162c204973fb15176bb` | `spiceai-56` |
 | [datafusion-ballista](#datafusion-ballista) | `ac39fd8a29832a739766a18b89ae1840196b6e54` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
-| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `87c22abbca889324d7656bbbe3817893a6e3baa0` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-federation#98) |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `a5bec920488a8dc97f393e5b3bb57eadfd307252` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
+| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `735f5e93b87c0a2fc605cd63a1577325b208dfdc` | `sgrebnov/spiceai-56` (TEMPORARY: the branch is to be renamed `spiceai-56`) |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `f4f17bef68bc87836e775d63a186339bc3f5829a` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
-| [iceberg-rust](#iceberg-rust) | `450fabb23a5a1f52fad5f106ba480ba60b8b48f0` | `sgrebnov/spiceai-0.11.0-df-56-patches` (TEMPORARY: spiceai/iceberg-rust#65) |
+| [iceberg-rust](#iceberg-rust) | `f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad` | `spiceai-0.11.0-df-56` |
 | [llama.cpp](#llamacpp) | `ae6713cbe257c75bb191108f83a2f7aeb0d50d9e` | `spiceai-v1.3.0` |
 | [mistral.rs](#mistralrs-and-text-embeddings-inference) | `aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0` | `spiceai` |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
@@ -916,7 +916,7 @@ them until the pin moves to that release or a later one.
 ## iceberg-rust
 
 Upstream [apache/iceberg-rust](https://github.com/apache/iceberg-rust), branch
-`sgrebnov/spiceai-0.11.0-df-56-patches`: the `spiceai-0.11.0-df-55` line, which has upstream's
+`spiceai-0.11.0-df-56`: the `spiceai-0.11.0-df-55` line, which has upstream's
 `0.11.x` release branch merged in, moved to DataFusion 56 and Arrow 60 (spiceai/iceberg-rust#65).
 Each row below was re-confirmed present on that branch. Its README-only change
 for extended file metadata is dropped there, and its row here with it.
