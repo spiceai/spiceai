@@ -254,7 +254,7 @@ async fn commit_metadata(
     catalog: &dyn MetadataCatalog,
     prepared: &mut PreparedOnConflictDeletionPublish,
     files: &[crate::metadata::SnapshotFile],
-    full_text_runs: &[crate::metadata::IndexRunRecord],
+    full_text_runs: &[crate::full_text_index::FullTextRun],
     lookup_runs: &[crate::metadata::IndexRunRecord],
 ) -> std::result::Result<(), Failure> {
     for attempt in 1..=DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS {

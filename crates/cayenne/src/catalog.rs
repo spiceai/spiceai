@@ -954,7 +954,7 @@ pub struct MemTierDurableCommit {
     /// together.
     pub manifest_files: Vec<SnapshotFile>,
     /// Full-text runs for the Vortex files written by this checkpoint.
-    pub full_text_runs: Vec<IndexRunRecord>,
+    pub full_text_runs: Vec<crate::full_text_index::FullTextRun>,
     /// Lookup runs uploaded for the manifest files in this commit.
     pub lookup_runs: Vec<IndexRunRecord>,
     /// The snapshot the table must still serve as current for the commit to
@@ -1024,7 +1024,7 @@ pub struct CatalogPublication<'a> {
     /// it live. Empty when the writer names them in a commit of its own.
     pub files: &'a [SnapshotFile],
     /// Full-text runs covering the newly published data files.
-    pub full_text_runs: &'a [IndexRunRecord],
+    pub full_text_runs: &'a [crate::full_text_index::FullTextRun],
     /// Lookup runs uploaded for the manifest files in this commit.
     pub lookup_runs: &'a [IndexRunRecord],
 }
@@ -1765,7 +1765,7 @@ pub struct SnapshotManifest<'a> {
     /// Physical files in the new snapshot.
     pub files: &'a [SnapshotFile],
     /// The uploaded full-text runs, when the table indexes text.
-    pub full_text_runs: &'a [IndexRunRecord],
+    pub full_text_runs: &'a [crate::full_text_index::FullTextRun],
     /// Lookup runs uploaded for the manifest files in this commit.
     pub lookup_runs: &'a [IndexRunRecord],
 }

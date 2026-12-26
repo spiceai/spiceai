@@ -148,21 +148,24 @@ pub(super) fn snapshot_manifest_action(
     Ok(actions::add_files(table_id, snapshot_id, files, upsert))
 }
 
+/// The action that registers full-text run `run` with the data files it covers.
 pub(super) fn full_text_run_action(
     table: &str,
-    run: &crate::metadata::IndexRunRecord,
+    run: &crate::full_text_index::FullTextRun,
 ) -> CatalogResult<Action> {
-    if run.table_id != table || !crate::full_text_index::owns_index_key(&run.index_key) {
+    let crate::full_text_index::FullTextRun { record, covers } = run;
+    if record.table_id != table || !crate::full_text_index::owns_index_key(&record.index_key) {
         return Err(invalid(format!(
             "full-text run identity does not match table '{table}'"
         )));
     }
     Ok(Action::new(Kind::AddIndexRun(proto::IndexRun {
-        table_id: run.table_id.clone(),
-        index_key: run.index_key.clone(),
-        run_name: run.run_name.clone(),
-        rows: run.row_count,
-        size: run.size_bytes,
+        table_id: record.table_id.clone(),
+        index_key: record.index_key.clone(),
+        run_name: record.run_name.clone(),
+        rows: record.row_count,
+        size: record.size_bytes,
+        covers: covers.to_vec(),
     })))
 }
 
@@ -187,6 +190,7 @@ pub(super) fn add_lookup_run_actions(
             run_name: run.run_name.clone(),
             rows: run.row_count,
             size: run.size_bytes,
+            covers: Vec::new(),
         })));
     }
     Ok(())

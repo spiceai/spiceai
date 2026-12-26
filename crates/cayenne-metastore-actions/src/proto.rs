@@ -570,6 +570,10 @@ pub struct IndexRun {
     pub rows: u64,
     #[prost(uint64, tag = "5")]
     pub size: u64,
+    /// Table-relative keys of the data files a full-text run covers. Empty for
+    /// a lookup run, and for a full-text run recorded before coverage was kept.
+    #[prost(string, repeated, tag = "6")]
+    pub covers: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]

@@ -956,6 +956,73 @@ impl ObjectNativeCatalog {
             .retire_orphans(table_id, keys)
             .await
     }
+
+    /// Unregister and retire, in one commit, every registered full-text run
+    /// of `table_id` of which no covered data file is readable; `in_flight`
+    /// names the files this process's writes hold uncommitted, which are.
+    /// Returns the retired keys, relative to the table's directory, or `None`
+    /// while the table's committed state is not settled.
+    /// # Errors
+    /// Returns an error when the commit is not accepted, as when another
+    /// instance has taken writing the table over.
+    pub async fn retire_full_text_runs(
+        &self,
+        table_id: &str,
+        in_flight: &std::collections::HashSet<String>,
+    ) -> CatalogResult<Option<Vec<String>>> {
+        self.for_table(table_id)
+            .retire_full_text_runs(table_id, in_flight)
+            .await
+    }
+
+    /// The full-text runs of `table_id` registered without the data files
+    /// they cover, as `(index_key, run_name, size)`.
+    /// # Errors
+    /// Returns an error when the table is unknown.
+    pub async fn full_text_runs_without_coverage(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Vec<(String, String, u64)>> {
+        self.for_table(table_id)
+            .full_text_runs_without_coverage(table_id)
+            .await
+    }
+
+    /// Record the coverage of full-text runs registered without it, read
+    /// from their headers, in one commit. Returns whether it committed.
+    /// # Errors
+    /// Returns an error when the commit is not accepted.
+    pub async fn record_full_text_coverage(
+        &self,
+        table_id: &str,
+        runs: &[(
+            String,
+            String,
+            cayenne_metastore_actions::state::RunCoverage,
+        )],
+    ) -> CatalogResult<bool> {
+        self.for_table(table_id)
+            .record_full_text_coverage(table_id, runs)
+            .await
+    }
+
+    /// Retire the full-text run objects of `runs` that no run is registered
+    /// for and of which no covered data file is readable (`in_flight` names
+    /// the files this process's writes hold uncommitted), in one commit.
+    /// Returns the keys retired, or `None` while the table's committed state
+    /// is not settled.
+    /// # Errors
+    /// Returns an error when the commit is not accepted.
+    pub async fn retire_orphan_full_text_runs(
+        &self,
+        table_id: &str,
+        runs: &[super::FullTextRunObject<'_>],
+        in_flight: &std::collections::HashSet<String>,
+    ) -> CatalogResult<Option<Vec<String>>> {
+        self.for_table(table_id)
+            .retire_orphan_full_text_runs(table_id, runs, in_flight)
+            .await
+    }
     /// Whether the stored head of `table_id`'s log is still at the generation
     /// this process writes it at, so no other instance's takeover has
     /// published; `None` when this process does not write the log. One read

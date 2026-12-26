@@ -558,9 +558,26 @@ pub fn object_path(table_root: &Path, record: &IndexRunRecord) -> Path {
     cayenne_text_search::object_path(table_root, &record.index_key, &record.run_name)
 }
 
+/// An uploaded full-text run and the data files it covers, for the commit that
+/// publishes those files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullTextRun {
+    /// The run's metastore record.
+    pub record: IndexRunRecord,
+    /// The table-relative keys of the data files the run indexes.
+    pub covers: cayenne_metastore_actions::state::RunCoverage,
+}
+
+/// The key, relative to the table's directory, that the retirement record
+/// names a full-text run object by.
+#[must_use]
+pub(crate) fn retired_key(index_key: &str, run_name: &str) -> String {
+    cayenne_metastore_actions::state::index_run_key(index_key, run_name)
+}
+
 /// Whether a metastore row belongs to the reserved full-text index namespace.
 pub(crate) fn owns_index_key(key: &str) -> bool {
-    key.starts_with("fts-")
+    cayenne_metastore_actions::state::is_full_text_index_key(key)
 }
 
 #[cfg(test)]

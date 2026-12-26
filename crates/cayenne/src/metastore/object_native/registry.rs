@@ -1214,7 +1214,7 @@ impl ObjectNativeCatalog {
     pub async fn add_new_snapshot_files_and_advance_counters_under(
         &self,
         files: &[crate::metadata::SnapshotFile],
-        full_text_runs: &[crate::metadata::IndexRunRecord],
+        full_text_runs: &[crate::full_text_index::FullTextRun],
         groups: &[(&str, &[(String, i64)])],
         gate: Option<&crate::catalog::DataWriteGate>,
     ) -> CatalogResult<Option<String>> {

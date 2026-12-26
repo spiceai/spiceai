@@ -56,6 +56,18 @@ pub struct IndexRunFile<'a> {
     pub run_key: &'a str,
 }
 
+/// A full-text run object that no run is registered for, found by the orphan
+/// sweep ([`ObjectNativeCatalog::retire_orphan_full_text_runs`]).
+#[derive(Clone, Copy, Debug)]
+pub struct FullTextRunObject<'a> {
+    /// The full-text index the run belongs to.
+    pub index_key: &'a str,
+    /// The run's name, its object's name.
+    pub run_name: &'a str,
+    /// The data files the run covers, read from its header.
+    pub covers: &'a cayenne_metastore_actions::state::RunCoverage,
+}
+
 /// One head log: a serial writer and its last acknowledged state. The catalog
 /// keeps one for its name registry and one per dataset. No database is used.
 struct Domain {

@@ -368,7 +368,7 @@ pub struct PreparedTxnCommit {
     /// the snapshot live, so no crash leaves its files named but never live.
     /// Empty for a table outside the object-native location.
     manifest: Vec<crate::metadata::SnapshotFile>,
-    full_text_runs: Vec<crate::metadata::IndexRunRecord>,
+    full_text_runs: Vec<crate::full_text_index::FullTextRun>,
     lookup_runs: Vec<crate::metadata::IndexRunRecord>,
 }
 

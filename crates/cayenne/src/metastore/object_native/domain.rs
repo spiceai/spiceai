@@ -1344,6 +1344,9 @@ impl Inner {
 
     pub(super) async fn commit(&mut self, actions: Vec<Action>) -> CatalogResult<()> {
         self.ensure_accepting()?;
+        if let Some(message) = index_run_conflict(&self.reader.state, &self.dataset, &actions) {
+            return Err(CatalogError::InvalidOperationNoSource { message });
+        }
         // A scope whose earlier changes were dropped buffers nothing more: a
         // later commit would save these without them.
         if let Some(scope) = crate::catalog::scope_changes() {
@@ -1773,7 +1776,7 @@ impl Domain {
         &self,
         table_id: &str,
         files: &[SnapshotFile],
-        full_text_runs: &[crate::metadata::IndexRunRecord],
+        full_text_runs: &[crate::full_text_index::FullTextRun],
         groups: &[(&str, &[(String, i64)])],
         gate: Option<&crate::catalog::DataWriteGate>,
     ) -> CatalogResult<Option<String>> {
@@ -3281,6 +3284,59 @@ fn snapshot_file_actions_with(files: &[SnapshotFile], upsert: bool) -> Vec<Actio
         .iter()
         .map(|(table, snapshot, rows)| actions::add_files(table, snapshot, rows, upsert))
         .collect()
+}
+
+/// Why `actions` would register an index run whose object is retired, or
+/// retire the object of a run that stays registered, against `state`: the
+/// state refuses both, and a refused record stops the log, so the commit is
+/// refused here instead and changes nothing. A run's name derives from its
+/// bytes, so a write that meets this uploads new files, under new names.
+fn index_run_conflict(
+    state: &cayenne_metastore_actions::DatasetState,
+    dataset: &str,
+    actions: &[Action],
+) -> Option<String> {
+    use cayenne_metastore_actions::state::index_run_key;
+    let mut unregistered: std::collections::HashSet<(&str, String)> =
+        std::collections::HashSet::new();
+    for action in actions {
+        match &action.kind {
+            Some(Kind::RemoveIndexRun(run)) => {
+                unregistered.insert((
+                    run.table_id.as_str(),
+                    index_run_key(&run.index_key, &run.run_name),
+                ));
+            }
+            Some(Kind::AddIndexRun(run)) => {
+                let key = index_run_key(&run.index_key, &run.run_name);
+                if state
+                    .tables
+                    .get(&run.table_id)
+                    .is_some_and(|table| table.retired.contains(&key))
+                {
+                    return Some(format!(
+                        "Dataset '{dataset}' did not commit this change, because it registers index run '{key}', which is retired and waits to be deleted. Retry the change: it writes new files, whose index runs have new names."
+                    ));
+                }
+            }
+            Some(Kind::RetireFiles(files)) => {
+                let Some(table) = state.tables.get(&files.table_id) else {
+                    continue;
+                };
+                let registered: std::collections::HashSet<String> = table
+                    .registered_run_keys()
+                    .filter(|key| !unregistered.contains(&(files.table_id.as_str(), key.clone())))
+                    .collect();
+                if let Some(key) = files.keys.iter().find(|key| registered.contains(*key)) {
+                    return Some(format!(
+                        "Dataset '{dataset}' did not commit this change, because it retires the object of index run '{key}', which stays registered. Retry the change."
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
