@@ -34,7 +34,7 @@ target/dial9/release/spiced
 | --- | --- | --- |
 | `DIAL9_ENABLED` | `false` | Records only when `true`. |
 | `DIAL9_TRACE_DIR` | `/tmp/dial9-traces` | Each process writes to its own `<boot id>` subdirectory. |
-| `DIAL9_GC_DEAD_NAMESPACES` | `true` | At startup, deletes the traces that exited processes left in the trace directory. Set `false` to keep earlier runs. |
+| `DIAL9_GC_DEAD_NAMESPACES` | `true` | At startup, deletes the traces that exited processes left in the trace directory. Set `false` to keep earlier runs, or when several processes share the directory. |
 | `DIAL9_MAX_DISK_USAGE_MB` | `1024` | Oldest segments are deleted beyond this. A busy `spiced` writes about 1 MB/s, so size it for the run. |
 | `DIAL9_RUNTIME_NAME` | none | Names the main runtime. Without it, the analyzer shows `<unmapped>`. |
 | `DIAL9_CPU_PROFILE_ENABLED` | `true` on Linux | Samples stacks, which shows what ran inside a long poll. Not available elsewhere. |
@@ -55,11 +55,11 @@ The script needs Node.js and no packages. It reads the trace with the parser fro
 - per spawn location: how task lifetime splits into running, queued, and idle;
 - per runtime and spawn location: busy time, longest poll, and total delay.
 
-`--long '*' --long-ms 50` lists each poll of at least 50 ms. `--from-s` and `--to-s` select a time window, and `--every N` reads every Nth segment of a large trace.
+`--long '*' --long-ms 50` lists each poll of at least 50 ms. `--from-s` and `--to-s` select a time window, and `--every N` reads every Nth segment of a large trace. With `--every`, polls that cross into a skipped segment are left out.
 
 For a timeline, run `cargo install dial9 --features cli` and `dial9 serve --local-dir <trace dir>`. Read a trace file locally rather than uploading it to a hosted viewer: it contains source paths and task names.
 
 ## Reading the numbers
 
 - Compare only runs of the same dial9 binary. Its flags change how Tokio and every other crate compile, so its throughput and latency do not stand for a release build's, even with recording off.
-- Except on Linux with scheduler profiling, a thread that the operating system deschedules during a poll counts as running.
+- Running and busy time are the wall time of polls. A thread that the operating system deschedules during a poll still counts as running.
