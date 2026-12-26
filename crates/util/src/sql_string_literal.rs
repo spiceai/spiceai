@@ -391,10 +391,12 @@ pub mod test_support {
     use datafusion::logical_expr::expr::Like;
     use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, cast};
     use datafusion::prelude::{Expr, col, lit};
+    use datafusion::scalar::ScalarValue;
     use datafusion::sql::sqlparser::dialect::{
         BigQueryDialect, DatabricksDialect, Dialect as ParserDialect,
     };
     use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+    use datafusion::sql::unparser::{Unparser, dialect::Dialect};
 
     /// Quotes and backslashes in the orders a string literal grammar treats
     /// differently: a lone and a doubled quote, a lone backslash, a backslash
@@ -442,6 +444,29 @@ pub mod test_support {
         "'${x}'",
         "'a\r\nb'",
     ];
+
+    /// Asserts that `dialect` casts a timestamp literal that has a time zone to `TIMESTAMP`.
+    ///
+    /// # Panics
+    ///
+    /// When it writes another type or value.
+    pub fn assert_zoned_timestamps_are_cast_to_timestamp(dialect: &dyn Dialect) {
+        for (value, text) in [
+            (
+                ScalarValue::TimestampSecond(Some(1_757_934_000), Some("+00:00".into())),
+                "CAST('2025-09-15T11:00:00+00:00' AS TIMESTAMP)",
+            ),
+            (
+                ScalarValue::TimestampMillisecond(Some(1_757_934_000_123), Some("+01:00".into())),
+                "CAST('2025-09-15T12:00:00.123+01:00' AS TIMESTAMP)",
+            ),
+        ] {
+            let sql = Unparser::new(dialect)
+                .expr_to_sql(&Expr::Literal(value, None))
+                .unwrap_or_else(|e| panic!("{text} does not unparse: {e}"));
+            assert_eq!(sql.to_string(), text);
+        }
+    }
 
     /// Asserts that `unparse` writes column `c` compared with each of
     /// [`VALUES`] as `<column> = <literal>`, and a `LIKE` that escapes with `\`

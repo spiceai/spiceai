@@ -186,26 +186,9 @@ mod tests {
     /// Spark's `TIMESTAMP` holds an instant, and its grammar has no `TIMESTAMP WITH TIME ZONE`.
     #[test]
     fn a_timestamp_literal_with_a_zone_is_cast_to_timestamp() {
-        use datafusion::{logical_expr::Expr, scalar::ScalarValue};
+        use util::sql_string_literal::test_support::assert_zoned_timestamps_are_cast_to_timestamp;
 
-        let dialect = spark_sql_dialect();
-        let unparser = Unparser::new(&dialect);
-        for (value, text) in [
-            (
-                ScalarValue::TimestampSecond(Some(1_757_934_000), Some("+00:00".into())),
-                "CAST('2025-09-15T11:00:00+00:00' AS TIMESTAMP)",
-            ),
-            (
-                ScalarValue::TimestampMillisecond(Some(1_757_934_000_123), Some("+01:00".into())),
-                "CAST('2025-09-15T12:00:00.123+01:00' AS TIMESTAMP)",
-            ),
-        ] {
-            let sql = unparser
-                .expr_to_sql(&Expr::Literal(value, None))
-                .expect("unparse")
-                .to_string();
-            assert_eq!(sql, text);
-        }
+        assert_zoned_timestamps_are_cast_to_timestamp(&spark_sql_dialect());
     }
 
     /// Federation unparses a plan with this dialect and `execute` checks the

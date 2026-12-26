@@ -392,27 +392,12 @@ fn to_datafusion_err(e: super::Error) -> datafusion::error::DataFusionError {
 
 #[cfg(test)]
 mod tests {
-    use datafusion::{logical_expr::Expr, scalar::ScalarValue, sql::unparser::Unparser};
-
     use super::OracleExecPlan;
 
     #[test]
     fn a_timestamp_literal_with_a_zone_is_cast_to_timestamp() {
-        let dialect = OracleExecPlan::dialect();
-        let unparser = Unparser::new(&dialect);
-        let literal = |value| Expr::Literal(value, None);
-        for (value, text) in [
-            (
-                ScalarValue::TimestampSecond(Some(1_757_934_000), Some("+00:00".into())),
-                "CAST('2025-09-15T11:00:00+00:00' AS TIMESTAMP)",
-            ),
-            (
-                ScalarValue::TimestampMillisecond(Some(1_757_934_000_123), Some("+01:00".into())),
-                "CAST('2025-09-15T12:00:00.123+01:00' AS TIMESTAMP)",
-            ),
-        ] {
-            let sql = unparser.expr_to_sql(&literal(value)).expect("unparse");
-            assert_eq!(sql.to_string(), text);
-        }
+        use util::sql_string_literal::test_support::assert_zoned_timestamps_are_cast_to_timestamp;
+
+        assert_zoned_timestamps_are_cast_to_timestamp(&OracleExecPlan::dialect());
     }
 }
