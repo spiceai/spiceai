@@ -60,6 +60,11 @@ pub enum Error {
     #[snafu(display("API error ({status}): {message}"))]
     Api { status: u16, message: String },
 
+    /// A passthrough request named a path outside the Management API, or one
+    /// that would not stay on the API's origin. Nothing was sent.
+    #[snafu(display("Invalid Management API path: {message}"))]
+    InvalidPath { message: String },
+
     /// Failed to parse a JSON response body.
     #[snafu(display("Failed to parse response: {source}"))]
     JsonParse { source: serde_json::Error },

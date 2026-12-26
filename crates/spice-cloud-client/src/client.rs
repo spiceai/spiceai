@@ -578,6 +578,74 @@ impl CloudClient {
     }
 
     // ========================================================================
+    // Passthrough
+    // ========================================================================
+
+    /// Send any Management API request with this client's credential and org,
+    /// and return the response whatever its status.
+    ///
+    /// This backs `spice cloud api`, so a script can reach a route the typed
+    /// methods do not cover without ever holding the credential itself.
+    /// `path_and_query` must pass [`check_management_path`] and resolve on this
+    /// client's own origin, so the bearer token goes only where the typed
+    /// methods already send it, and redirects stay same-origin through the
+    /// shared client. The credential is redacted from the returned body.
+    pub async fn request(
+        &self,
+        method: reqwest::Method,
+        path_and_query: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<RawResponse> {
+        let url = self.management_url(path_and_query)?;
+        let mut request = self.authed(self.client.request(method, url));
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request.send().await.context(HttpRequestSnafu)?;
+        let status = response.status();
+        let version = response.version();
+        let headers = response.headers().clone();
+        let body = if status.is_success() {
+            let body = bounded_response_body(response, MAX_SUCCESS_RESPONSE_BYTES).await?;
+            redact_passthrough_body(body, self.token.as_deref())
+        } else {
+            // The same bound and redaction as every typed method's error body.
+            self.sanitized_error_body(response, &[]).await?.into_bytes()
+        };
+
+        Ok(RawResponse {
+            status,
+            version,
+            headers,
+            body,
+        })
+    }
+
+    /// Where a passthrough request goes: `path_and_query` under the base URL,
+    /// refused unless, once parsed and normalized (`..` and `%2e%2e` segments
+    /// included), it is still on the base origin and under its `/v1/`.
+    fn management_url(&self, path_and_query: &str) -> Result<reqwest::Url> {
+        check_management_path(path_and_query)?;
+        let base = reqwest::Url::parse(&self.base_url).map_err(|e| error::Error::InvalidPath {
+            message: format!("the Cloud API base URL {} is not a URL: {e}", self.base_url),
+        })?;
+        let url =
+            reqwest::Url::parse(&format!("{}{path_and_query}", self.base_url)).map_err(|e| {
+                error::Error::InvalidPath {
+                    message: format!("{path_and_query:?} is not a valid path: {e}"),
+                }
+            })?;
+        let prefix = format!("{}/v1/", base.path().trim_end_matches('/'));
+        if url.origin() != base.origin() || !url.path().starts_with(&prefix) {
+            return error::InvalidPathSnafu {
+                message: format!("{path_and_query:?} resolves outside the Management API (/v1/)"),
+            }
+            .fail();
+        }
+        Ok(url)
+    }
+
+    // ========================================================================
     // Response handling
     // ========================================================================
 
@@ -723,6 +791,89 @@ impl CloudClient {
             None => request,
         }
     }
+}
+
+/// The response to [`CloudClient::request`], returned for every status.
+#[derive(Debug)]
+pub struct RawResponse {
+    /// The HTTP status.
+    pub status: reqwest::StatusCode,
+    /// The HTTP version the response came back on.
+    pub version: reqwest::Version,
+    /// The response headers.
+    pub headers: HeaderMap,
+    /// The body, with the client's credential redacted. An error body is
+    /// bounded and sanitized as for the typed methods, so it can be empty.
+    pub body: Vec<u8>,
+}
+
+/// Check that `path_and_query` is an origin-relative Management API path: it
+/// starts with `/v1/`, and holds no backslash, fragment, whitespace, or
+/// control character. [`CloudClient::request`] also checks where it resolves.
+///
+/// # Errors
+///
+/// Returns [`error::Error::InvalidPath`] naming what is wrong.
+pub fn check_management_path(path_and_query: &str) -> Result<()> {
+    let problem = if !path_and_query.starts_with("/v1/") {
+        Some("must start with /v1/, the Management API prefix")
+    } else if path_and_query.contains('\\') {
+        Some("must not contain a backslash")
+    } else if path_and_query.contains('#') {
+        Some("must not contain a fragment (#)")
+    } else if path_and_query
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        Some("must not contain whitespace or control characters")
+    } else {
+        None
+    };
+    match problem {
+        Some(problem) => error::InvalidPathSnafu {
+            message: format!("{path_and_query:?} {problem}"),
+        }
+        .fail(),
+        None => Ok(()),
+    }
+}
+
+/// Redact `sensitive` from a successful passthrough body without disturbing
+/// anything else. A raw match is replaced in place. A JSON body is also
+/// searched after decoding, because an escape can spell the credential in bytes
+/// a raw match does not see; only a body whose decoded form still holds it is
+/// re-serialized.
+fn redact_passthrough_body(body: Vec<u8>, sensitive: Option<&str>) -> Vec<u8> {
+    let Some(sensitive) = sensitive.filter(|value| !value.is_empty()) else {
+        return body;
+    };
+    let body = replace_bytes(&body, sensitive.as_bytes(), b"[REDACTED]");
+    let Ok(decoded) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return body;
+    };
+    let mut redacted = decoded.clone();
+    redact_json_strings(&mut redacted, sensitive);
+    if redacted == decoded {
+        body
+    } else {
+        serde_json::to_vec(&redacted).unwrap_or_default()
+    }
+}
+
+/// Replace every occurrence of a non-empty `needle` in `haystack`.
+fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut rest = haystack;
+    while let Some(at) = rest
+        .windows(needle.len())
+        .position(|window| window == needle)
+    {
+        out.extend_from_slice(&rest[..at]);
+        out.extend_from_slice(replacement);
+        rest = &rest[at + needle.len()..];
+    }
+    out.extend_from_slice(rest);
+    out
 }
 
 async fn bounded_response_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
@@ -1210,5 +1361,147 @@ mod tests {
         assert_eq!(ctx.org_name, "analytics");
         assert_eq!(ctx.app_name.as_deref(), Some("dashboard"));
         assert_eq!(ctx.app_api_key.as_deref(), Some("secret"));
+    }
+
+    fn passthrough_client(stub: &crate::test_support::Stub) -> CloudClient {
+        CloudClient::new_allowing_http_for_test(&stub.url(""))
+            .expect("construct a loopback client")
+            .with_token("secret-token")
+            .with_org("acme")
+    }
+
+    fn respond(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn a_passthrough_request_carries_the_credential_and_org_and_returns_any_status() {
+        let stub = crate::test_support::Stub::serve(|_| {
+            respond(
+                "404 Not Found",
+                r#"{"error":"no project 9 for secret-token"}"#,
+            )
+        });
+        let client = passthrough_client(&stub);
+
+        let response = client
+            .request(reqwest::Method::GET, "/v1/projects/9?limit=1", None)
+            .await
+            .expect("a 404 is a response, not an error");
+
+        assert_eq!(response.status, reqwest::StatusCode::NOT_FOUND);
+        let body = String::from_utf8(response.body).expect("utf-8 body");
+        assert!(
+            !body.contains("secret-token"),
+            "the credential leaked: {body}"
+        );
+        assert!(body.contains("[REDACTED]"));
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("get /v1/projects/9?limit=1 http/1.1"));
+        assert!(requests[0].contains("authorization: bearer secret-token"));
+        assert!(requests[0].contains("x-org-name: acme"));
+    }
+
+    #[tokio::test]
+    async fn a_passthrough_body_is_sent_as_json() {
+        let stub = crate::test_support::Stub::serve(|_| respond("201 Created", r#"{"id":7}"#));
+        let client = passthrough_client(&stub);
+
+        let response = client
+            .request(
+                reqwest::Method::POST,
+                "/v1/projects/9/monitors",
+                Some(&serde_json::json!({"name": "drill"})),
+            )
+            .await
+            .expect("the stub answers");
+
+        assert_eq!(response.status, reqwest::StatusCode::CREATED);
+        assert_eq!(response.body, br#"{"id":7}"#);
+        let requests = stub.requests();
+        assert!(requests[0].starts_with("post /v1/projects/9/monitors http/1.1"));
+        assert!(requests[0].contains("content-type: application/json"));
+    }
+
+    #[tokio::test]
+    async fn a_passthrough_path_off_the_management_api_is_refused_before_sending() {
+        let stub = crate::test_support::Stub::serve(|_| respond("200 OK", "{}"));
+        let client = passthrough_client(&stub);
+
+        for path in [
+            "",
+            "v1/projects",
+            "/projects",
+            "/v2/projects",
+            "//evil.example/v1/projects",
+            "https://evil.example/v1/projects",
+            "/v1/../admin",
+            "/v1/%2e%2e/admin",
+            "/v1\\projects",
+            "/v1/projects#x",
+            "/v1/projects x",
+            "/v1/projects\n",
+        ] {
+            let error = client
+                .request(reqwest::Method::GET, path, None)
+                .await
+                .expect_err(&format!("{path:?} should be refused"));
+            assert!(
+                matches!(error, error::Error::InvalidPath { .. }),
+                "{path:?} gave {error:?}"
+            );
+        }
+        assert!(
+            stub.requests().is_empty(),
+            "a refused path reached the server"
+        );
+    }
+
+    #[test]
+    fn a_management_path_must_start_with_v1() {
+        super::check_management_path("/v1/projects?limit=5").expect("a plain path passes");
+        super::check_management_path("/v1/orgs/acme/secrets").expect("a nested path passes");
+        assert!(super::check_management_path("/v1").is_err());
+        assert!(super::check_management_path("/api/oauth/token").is_err());
+    }
+
+    #[test]
+    fn a_passthrough_body_without_the_credential_is_returned_byte_for_byte() {
+        let pretty = b"{\n  \"name\": \"app\",\n  \"id\": 1\n}\n".to_vec();
+        assert_eq!(
+            super::redact_passthrough_body(pretty.clone(), Some("secret-token")),
+            pretty
+        );
+        let text = b"2026-12-19 INFO ready\n".to_vec();
+        assert_eq!(
+            super::redact_passthrough_body(text.clone(), Some("secret-token")),
+            text
+        );
+        assert_eq!(super::redact_passthrough_body(text.clone(), None), text);
+    }
+
+    #[test]
+    fn a_passthrough_body_loses_raw_and_json_escaped_credentials() {
+        let raw = b"token=secret-token; again secret-token".to_vec();
+        assert_eq!(
+            super::redact_passthrough_body(raw, Some("secret-token")),
+            b"token=[REDACTED]; again [REDACTED]".to_vec()
+        );
+
+        // `\u002d` decodes to `-`, so this spells the credential only after parsing.
+        let escaped = br#"{"echo":"secret\u002dtoken","secret\u002dtoken":1}"#.to_vec();
+        let redacted = super::redact_passthrough_body(escaped, Some("secret-token"));
+        let decoded: serde_json::Value =
+            serde_json::from_slice(&redacted).expect("still a JSON document");
+        assert_eq!(
+            decoded,
+            serde_json::json!({"echo": "[REDACTED]", "[REDACTED]": 1})
+        );
     }
 }
