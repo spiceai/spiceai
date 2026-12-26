@@ -13,7 +13,7 @@ make build-spiced-dial9     # target/dial9/release/spiced
 The target adds two things to a normal release build:
 
 - the `dial9` feature of `bin/spiced`;
-- the compiler flags in `bin/spiced/.cargo/dial9.toml`: `--cfg tokio_unstable`, and frame pointers on Linux. Building the feature without `tokio_unstable` is a compile error, because the trace would miss most tasks.
+- the compiler flags in `bin/spiced/.cargo/dial9.toml`: `--cfg tokio_unstable`, and frame pointers on Linux. A build of the feature without `tokio_unstable` refuses to record, because the trace would miss most tasks.
 
 The flags change every crate's fingerprint, so the build has its own target directory, and the first one compiles everything. `SPICED_CUSTOM_FEATURES` and `RUST_PROFILE` work as they do for `make build-spiced`. Unset `RUSTFLAGS`, which would replace the flags from the config files.
 

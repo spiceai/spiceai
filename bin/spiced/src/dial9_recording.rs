@@ -24,15 +24,15 @@ use runtime_async::ThreadStartFn;
 use tokio::runtime::{Builder, Runtime};
 use util::in_tracing_context;
 
-#[cfg(not(tokio_unstable))]
-compile_error!(
-    "the `dial9` feature records only part of each runtime without `--cfg tokio_unstable`: build with `make build-spiced-dial9`"
-);
-
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Build the main runtime, and record it and every later dedicated runtime when
 /// `DIAL9_ENABLED=true`.
+///
+/// # Errors
+///
+/// Fails if a runtime cannot be built, or if recording is on in a build without
+/// `--cfg tokio_unstable`, whose trace would miss most tasks.
 pub fn start(
     main_worker_threads: usize,
 ) -> Result<(Recorder, Runtime), Box<dyn std::error::Error>> {
@@ -41,6 +41,9 @@ pub fn start(
             builder.worker_threads(main_worker_threads);
         })?;
         if recorder.handle().is_enabled() {
+            if !cfg!(tokio_unstable) {
+                return Err("Failed to record with dial9: this build lacks `--cfg tokio_unstable`. Build with `make build-spiced-dial9`".into());
+            }
             recorder.install_global_handle()?;
             runtime_async::install_runtime_build_hook(build_recorded_runtime)?;
             tracing::info!("Recording Tokio runtimes with dial9");
