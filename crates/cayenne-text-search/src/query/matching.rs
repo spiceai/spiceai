@@ -242,6 +242,36 @@ impl MatchPlan {
             .boxed()
     }
 
+    /// The number of matching rows when the query is a single term, from the posting counts
+    /// in the dictionary: a file without deleted rows reads nothing more, and a file with
+    /// deleted rows reads only that term's ROWS slice. `None` when the query is not a single
+    /// term, so the count needs the matches.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid posting count or ROWS slice, or a failed read.
+    pub async fn single_term_count(
+        &self,
+        store: &dyn ObjectStore,
+        runs: &[RunObject],
+        concurrency: usize,
+    ) -> Result<Option<u64>> {
+        let Some(term) = self.plan.single_term() else {
+            return Ok(None);
+        };
+        let counts = self
+            .reads
+            .values()
+            .map(|read| read.live_count(store, &runs[read.run_id()].path, term))
+            .collect::<Vec<_>>();
+        let total = futures::stream::iter(counts)
+            .buffer_unordered(concurrency.max(1))
+            .try_fold(0_u64, |sum, count| {
+                std::future::ready(sum.checked_add(count).ok_or(Error::Overflow))
+            })
+            .await?;
+        Ok(Some(total))
+    }
+
     /// A file's matching rows: the decided rows, and the unsure rows whose phrases match.
     async fn verify(
         &self,

@@ -20,7 +20,7 @@ use std::num::NonZeroU64;
 
 use cayenne_text_search::query::{
     Error, FileVisibility, Hit, RunHeaderCache, RunObject, SearchRequest, Snapshot,
-    TextSearchConfig, matches, search,
+    TextSearchConfig, matches, plan_matches, search,
 };
 use cayenne_text_search::{Header, IndexedFile, IndexedRow, RunHeader, Token, encode_run};
 use object_store::{
@@ -1373,6 +1373,149 @@ async fn rows_with_every_phrase_term_out_of_order_do_not_match_the_phrase() {
                 expected,
                 "{query}"
             );
+        }
+    }
+}
+
+/// The single-term count of `query`, or `None` when the shortcut does not apply.
+async fn single_term_count(
+    store: &dyn ObjectStore,
+    runs: &[RunObject],
+    snapshot: &Snapshot<'_>,
+    query: &str,
+) -> Option<u64> {
+    let mut request = SearchRequest::new(query, "body", usize::MAX);
+    request.allow_regexes();
+    // A small first header read, so a count of the bytes read from ROWS sees only postings.
+    let config = TextSearchConfig {
+        index_read_bytes: std::num::NonZeroUsize::MIN,
+        ..TextSearchConfig::default()
+    };
+    let plan = plan_matches(
+        store,
+        &headers(),
+        runs,
+        snapshot,
+        &mut analyzer(),
+        &request,
+        &config,
+    )
+    .await
+    .expect("plan query")?;
+    plan.single_term_count(store, runs, 4)
+        .await
+        .expect("count query")
+}
+
+#[tokio::test]
+async fn single_term_counts_read_rows_only_for_files_with_deletes() {
+    // "red" is in every row of "a" (300 rows, two full posting blocks and a partial one) and in
+    // the even rows of "b". Deletes hit rows with and without "red".
+    let a = red_rows(300, &[5, 200]);
+    let b = (0..50)
+        .map(|row| if row % 2 == 0 { "red car" } else { "blue car" })
+        .collect::<Vec<_>>();
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let a_rows = a.iter().map(String::as_str).collect::<Vec<_>>();
+    let bytes = build_run(&[("a", &a_rows), ("b", &b)]);
+    let header = Header::decode(&bytes, bytes.len() as u64).expect("decode fixture header");
+    let rows_section = header.rows_bytes.clone();
+    let run = upload(&local, "run", bytes).await;
+    let store =
+        read_store::ReadStore::new(local, BTreeMap::from([(Path::from("run"), rows_section)]));
+    let runs = [run];
+    let deletes_b: &[u64] = &[0, 1, 2, 48];
+    for (deleted_a, deleted_b) in [
+        (&[][..], &[][..]),
+        (&[][..], deletes_b),
+        (&[0_u64, 5, 299][..], deletes_b),
+    ] {
+        let files = BTreeMap::from([
+            (
+                "a".to_owned(),
+                FileVisibility {
+                    row_count: 300,
+                    deleted_rows: deleted_a,
+                },
+            ),
+            (
+                "b".to_owned(),
+                FileVisibility {
+                    row_count: 50,
+                    deleted_rows: deleted_b,
+                },
+            ),
+        ]);
+        let snapshot = Snapshot {
+            files: &files,
+            total_field_bytes: 1,
+        };
+        for query in ["red", "+red", "red^2", "(red)", "blue", "car"] {
+            store.take_length_bytes();
+            let count = single_term_count(&store, &runs, &snapshot, query)
+                .await
+                .unwrap_or_else(|| panic!("{query} takes the single-term count"));
+            let shortcut_rows_bytes = store.take_length_bytes();
+            let expected = match_rows(
+                &store,
+                &runs,
+                &snapshot,
+                query,
+                &TextSearchConfig::default(),
+            )
+            .await
+            .len() as u64;
+            assert_eq!(count, expected, "{query} {deleted_a:?} {deleted_b:?}");
+            // Without deletes the count reads no ROWS slice at all.
+            if deleted_a.is_empty() && deleted_b.is_empty() {
+                assert_eq!(shortcut_rows_bytes, 0, "{query}");
+            }
+        }
+        assert_eq!(
+            single_term_count(&store, &runs, &snapshot, "absent").await,
+            Some(0)
+        );
+    }
+}
+
+#[tokio::test]
+async fn queries_that_are_not_one_term_do_not_take_the_single_term_count() {
+    let store = InMemory::new();
+    let run = upload(
+        &store,
+        "run",
+        build_run(&[("a", &["red fox", "red", "blue fox"])]),
+    )
+    .await;
+    let runs = [run];
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: 3,
+            deleted_rows: &[1],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 1,
+    };
+    for query in [
+        "red fox",
+        "+red +fox",
+        "+red -fox",
+        "-red",
+        "\"red fox\"",
+        "body:/re.*/",
+        "red OR *",
+        "red red",
+    ] {
+        let count = single_term_count(&store, &runs, &snapshot, query).await;
+        // "red red" names one term twice; it is still one term.
+        if query == "red red" {
+            assert_eq!(count, Some(1), "{query}");
+        } else {
+            assert_eq!(count, None, "{query}");
         }
     }
 }

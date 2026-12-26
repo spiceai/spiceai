@@ -333,6 +333,25 @@ impl Plan {
         }) == Match::Yes
     }
 
+    /// The term that decides the query alone, if one does: a row matches exactly when it
+    /// has the term, as for `error`, `+error` or `error^2`.
+    pub(super) fn single_term(&self) -> Option<usize> {
+        if self.terms.len() != 1
+            || !self.phrases.is_empty()
+            || !self.expansions.is_empty()
+            || !self.prefix_phrases.is_empty()
+        {
+            return None;
+        }
+        let when = |has: Match| {
+            self.expr.matches(&|leaf| match leaf {
+                Leaf::Term(0) => has,
+                _ => Match::Maybe,
+            })
+        };
+        (when(Match::Yes) == Match::Yes && when(Match::No) == Match::No).then_some(0)
+    }
+
     /// Per term id, whether the query names the term as a leaf, not only inside a phrase or
     /// an expansion.
     pub(super) fn leaf_terms(&self) -> Vec<bool> {

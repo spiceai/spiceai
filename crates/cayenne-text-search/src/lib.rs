@@ -24,7 +24,7 @@ limitations under the License.
 //! | Sizes | `rows_bytes`, `positions_bytes` |
 //! | Files | count, then per file: table-relative path, physical row count |
 //! | Dictionary index | `term_count`, `block_count`, `blocks_bytes`, then per block: first term, `block_byte_offset`, `rows_byte_offset`, `positions_byte_offset` |
-//! | Dictionary blocks | per block, up to 32 terms: shared prefix bytes, suffix, listing count, then per listing: file ID delta, `rows_bytes`, `positions_bytes` |
+//! | Dictionary blocks | per block, up to 32 terms: shared prefix bytes, suffix, listing count, then per listing: file ID delta, `posting_count`, `rows_bytes`, `positions_bytes` |
 //! | ROWS | one slice per listing (one term in one file), in dictionary order |
 //! | POSITIONS | one slice per listing, in the same order |
 //! | Row lengths | u64 UTF-8 byte length per physical row, in file and row order |
@@ -52,9 +52,9 @@ limitations under the License.
 //!   follow the row lengths of the files before it, and the last file's end at the end of
 //!   the run.
 //!
-//! A listing's ROWS slice:
+//! A listing's `posting_count` (at least one, at most the file's row count) is in its
+//! dictionary entry, so a count needs no ROWS read. A listing's ROWS slice:
 //!
-//! - `posting_count` (at least one, at most the file's row count).
 //! - A skip table with one entry per block except the last. Postings split into blocks of
 //!   128; only the last block can be smaller. Entry `i` holds the last row of block `i`,
 //!   then the `rows_byte_offset` and `positions_byte_offset` of block `i + 1`. In the skip
@@ -97,7 +97,7 @@ use snafu::{OptionExt, Snafu, ensure};
 use crate::listing::write_varint;
 
 /// Identifier of the binary encoding specified by this module.
-pub const ENCODING_V1: u64 = 1;
+pub const ENCODING: u64 = 2;
 const WORD: u64 = 8;
 const PREFIX_BYTES: u64 = 2 * WORD;
 /// The prefix, then one byte for each count and size that every header has.
@@ -122,7 +122,7 @@ impl FullTextColumn<'_> {
     pub fn index_key(&self) -> String {
         let mut digest = blake3::Hasher::new();
         digest.update(b"cayenne:full-text-index");
-        digest.update(&ENCODING_V1.to_le_bytes());
+        digest.update(&ENCODING.to_le_bytes());
         digest.update(&(self.name.len() as u64).to_le_bytes());
         digest.update(self.name.as_bytes());
         digest.update(self.analyzer.as_bytes());
@@ -548,6 +548,7 @@ pub fn encode_files<'a>(
             previous_file = Some(file_id);
             decode_stream(&stream.bytes, &mut docs, &mut positions)?;
             let encoded = listing::encode_listing(&docs, &positions);
+            write_varint(&mut dictionary_blocks, docs.len() as u64);
             write_varint(&mut dictionary_blocks, encoded.rows.len() as u64);
             write_varint(&mut dictionary_blocks, encoded.positions.len() as u64);
             rows_section.extend_from_slice(&encoded.rows);
@@ -591,7 +592,7 @@ pub fn encode_files<'a>(
         .try_reserve_exact(capacity)
         .ok()
         .context(SizeOverflowSnafu)?;
-    write_word(&mut bytes, ENCODING_V1);
+    write_word(&mut bytes, ENCODING);
     write_word(&mut bytes, header_bytes);
     bytes.extend_from_slice(&header);
     bytes.extend_from_slice(&rows_section);
@@ -660,6 +661,8 @@ pub struct FileEntry<'a> {
 pub struct PostingList {
     /// Index into the header's file array.
     pub file_id: u64,
+    /// Postings in the listing, deleted rows included.
+    pub posting_count: u64,
     /// Byte range of the listing's ROWS slice in the run.
     pub rows_bytes: Range<u64>,
     /// Byte range of the listing's POSITIONS slice in the run.
@@ -703,10 +706,7 @@ impl Header<'_> {
     pub fn byte_len(prefix: &[u8], object_size: u64) -> Result<u64> {
         let mut input = Input(prefix);
         let encoding = input.word()?;
-        ensure!(
-            encoding == ENCODING_V1,
-            UnsupportedEncodingSnafu { encoding }
-        );
+        ensure!(encoding == ENCODING, UnsupportedEncodingSnafu { encoding });
         let header_bytes = input.word()?;
         ensure!(
             (MIN_HEADER_BYTES..=object_size).contains(&header_bytes),
@@ -916,10 +916,11 @@ impl DictionaryIndex {
                 .context(InvalidRunSnafu {
                     reason: "unknown or out-of-order posting file ID",
                 })?;
+                let posting_count = input.varint()?;
                 let rows_len = input.varint()?;
                 let positions_len = input.varint()?;
                 ensure!(
-                    rows_len > 0 && positions_len > 0,
+                    posting_count > 0 && rows_len > 0 && positions_len > 0,
                     InvalidRunSnafu {
                         reason: "empty posting list"
                     }
@@ -930,6 +931,7 @@ impl DictionaryIndex {
                 positions_offset = add(positions_offset, positions_len)?;
                 listings.push(PostingList {
                     file_id,
+                    posting_count,
                     rows_bytes: rows..add(rows, rows_len)?,
                     positions_bytes: positions..add(positions, positions_len)?,
                 });

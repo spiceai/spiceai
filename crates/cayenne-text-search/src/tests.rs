@@ -29,39 +29,40 @@ fn fixture() -> Vec<u8> {
     let words =
         |values: &[u64]| -> Vec<u8> { values.iter().flat_map(|word| word.to_le_bytes()).collect() };
     [
-        // Prefix: encoding 1, header_bytes 77.
-        &words(&[1, 77])[..],
-        // Sizes: rows_bytes 12, positions_bytes 5.
-        &[12, 5],
+        // Prefix: encoding 2, header_bytes 81.
+        &words(&[2, 81])[..],
+        // Sizes: rows_bytes 8, positions_bytes 5.
+        &[8, 5],
         // Files: 2, then (path, row count).
         &[2, 8],
         b"a.vortex",
         &[2, 8],
         b"b.vortex",
         &[1],
-        // Dictionary index: 3 terms, 1 block, 28 block bytes; block 0 starts with "fox" at
+        // Dictionary index: 3 terms, 1 block, 32 block bytes; block 0 starts with "fox" at
         // offset 0 of the blocks, ROWS and POSITIONS.
-        &[3, 1, 28, 3],
+        &[3, 1, 32, 3],
         b"fox",
         &[0, 0, 0],
-        // "fox": shared 0, suffix "fox", 1 listing: file 0, rows 3 bytes, positions 2 bytes.
+        // "fox": shared 0, suffix "fox", 1 listing: file 0, 1 posting, rows 2 bytes,
+        // positions 2 bytes.
         &[0, 3],
         b"fox",
-        &[1, 0, 3, 2],
-        // "red": shared 0, suffix "red", 2 listings: file 0 (3, 1), file 0 + 1 (3, 1).
+        &[1, 0, 1, 2, 2],
+        // "red": shared 0, suffix "red", 2 listings: file 0 (1, 2, 1), file 0 + 1 (1, 2, 1).
         &[0, 3],
         b"red",
-        &[2, 0, 3, 1, 1, 3, 1],
-        // "reds": shared 3 ("red"), suffix "s", 1 listing: file 1 (3, 1).
+        &[2, 0, 1, 2, 1, 1, 1, 2, 1],
+        // "reds": shared 3 ("red"), suffix "s", 1 listing: file 1 (1, 2, 1).
         &[3, 1],
         b"s",
-        &[1, 1, 3, 1],
-        // ROWS, at 77. Each slice: count 1, no skip table, then (row gap, frequency - 1).
+        &[1, 1, 1, 2, 1],
+        // ROWS, at 81. Each slice: no skip table, then (row gap, frequency - 1).
         // fox/a: row 1, frequency 2. red/a: row 1, frequency 1. red/b and reds/b: row 0.
-        &[1, 1, 1],
-        &[1, 1, 0],
-        &[1, 0, 0],
-        &[1, 0, 0],
+        &[1, 1],
+        &[1, 0],
+        &[0, 0],
+        &[0, 0],
         // POSITIONS, at 89. fox/a: 0 and 3 (gap 3 - 0 - 1 = 2). red/a: 1. red/b: 0. reds/b: 1.
         &[0, 2],
         &[1],
@@ -126,7 +127,7 @@ fn encoding_matches_v1_fixture() {
     assert_eq!(run.run_name(), format!("{digest}.fts"));
     let key = BODY.index_key();
     let key_bytes =
-        b"cayenne:full-text-index\x01\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0bodytest-analyzer-v1";
+        b"cayenne:full-text-index\x02\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0bodytest-analyzer-v1";
     assert_eq!(key, format!("fts-v1-{}", blake3::hash(key_bytes).to_hex()));
     assert_eq!(
         object_path(&Path::from("root/table-id"), &key, &run.run_name()).as_ref(),
@@ -153,8 +154,8 @@ fn encoding_matches_v1_fixture() {
 #[test]
 fn header_decodes_from_an_object_store_prefix() {
     let bytes = fixture();
-    assert_eq!(Header::byte_len(&bytes[..16], 118), Ok(77));
-    let header = Header::decode(&bytes[..77], 118).expect("decode header only");
+    assert_eq!(Header::byte_len(&bytes[..16], 118), Ok(81));
+    let header = Header::decode(&bytes[..81], 118).expect("decode header only");
     assert_eq!(
         header
             .files
@@ -178,18 +179,19 @@ fn header_decodes_from_an_object_store_prefix() {
             .flat_map(|entry| &entry.listings)
             .map(|list| (
                 list.file_id,
+                list.posting_count,
                 list.rows_bytes.clone(),
                 list.positions_bytes.clone()
             ))
             .collect::<Vec<_>>(),
         [
-            (0, 77..80, 89..91),
-            (0, 80..83, 91..92),
-            (1, 83..86, 92..93),
-            (1, 86..89, 93..94)
+            (0, 1, 81..83, 89..91),
+            (0, 1, 83..85, 91..92),
+            (1, 1, 85..87, 92..93),
+            (1, 1, 87..89, 93..94)
         ]
     );
-    assert_eq!(header.rows_bytes, 77..89);
+    assert_eq!(header.rows_bytes, 81..89);
     assert_eq!(header.positions_bytes, 89..94);
 }
 
@@ -198,7 +200,7 @@ fn malformed_headers_fail_before_requesting_body_ranges() {
     let invalid = |reason| Some(Error::InvalidRun { reason });
     let bytes = fixture();
     assert_eq!(
-        Header::decode(&bytes[..76], 118).err(),
+        Header::decode(&bytes[..80], 118).err(),
         invalid("truncated header")
     );
     let corrupt = |index: usize, value: u8| {
@@ -207,8 +209,8 @@ fn malformed_headers_fail_before_requesting_body_ranges() {
         Header::decode(&bytes, 118).err()
     };
     assert_eq!(
-        corrupt(0, 2),
-        Some(Error::UnsupportedEncoding { encoding: 2 })
+        corrupt(0, 1),
+        Some(Error::UnsupportedEncoding { encoding: 1 })
     );
     // a.vortex with 3 rows puts the row lengths past the end of the run.
     assert_eq!(
@@ -222,11 +224,13 @@ fn malformed_headers_fail_before_requesting_body_ranges() {
     );
     // The second "red" listing repeats file 0.
     assert_eq!(
-        corrupt(67, 0),
+        corrupt(69, 0),
         invalid("unknown or out-of-order posting file ID")
     );
+    // The first "red" listing has no postings.
+    assert_eq!(corrupt(66, 0), invalid("empty posting list"));
     // "reds" shares 4 bytes with the 3-byte "red".
-    assert_eq!(corrupt(70, 4), invalid("invalid shared term prefix"));
+    assert_eq!(corrupt(73, 4), invalid("invalid shared term prefix"));
 }
 
 #[test]

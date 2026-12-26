@@ -895,10 +895,11 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     assert_eq!(
         (
             posting.file_id,
+            posting.posting_count,
             slice(&posting.rows_bytes),
             slice(&posting.positions_bytes)
         ),
-        (0, vec![1, 0, 1], vec![0, 1])
+        (0, 1, vec![0, 1], vec![0, 1])
     );
 
     store.fail_while(Op::Create, |path: &Path| {
@@ -1792,4 +1793,52 @@ async fn native_text_match_applies_exact_filters_and_limits() {
     }
     assert_eq!(pushed, [vec![9, 7], vec![1, 3], vec![9, 7, 6]]);
     set("SET datafusion.optimizer.enable_topk_dynamic_filter_pushdown = true").await;
+    // A count of one term with no filter comes from the dictionary's posting counts; with a
+    // filter it reads the matches. After a delete, the count stays exact.
+    let explain = |sql: String| {
+        let ctx = &ctx;
+        async move {
+            let plan = ctx
+                .sql(&format!("EXPLAIN {sql}"))
+                .await
+                .expect("plan explain")
+                .collect()
+                .await
+                .expect("run explain");
+            arrow::util::pretty::pretty_format_batches(&plan)
+                .expect("format plan")
+                .to_string()
+        }
+    };
+    let count_of = |sql: &'static str| {
+        let ctx = &ctx;
+        async move {
+            ctx.sql(sql)
+                .await
+                .expect("plan count")
+                .collect()
+                .await
+                .expect("run count")[0]
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .value(0)
+        }
+    };
+    let all = "SELECT count(*) FROM red_notes";
+    let filtered = "SELECT count(*) FROM red_notes WHERE id > 3";
+    let plan = explain(all.to_owned()).await;
+    assert!(plan.contains("count=Some(6)"), "{plan}");
+    let plan = explain(filtered.to_owned()).await;
+    assert!(plan.contains("count=None"), "{plan}");
+    ctx.sql("DELETE FROM notes WHERE id = 3 OR id = 5")
+        .await
+        .expect("plan delete")
+        .collect()
+        .await
+        .expect("delete");
+    let plan = explain(all.to_owned()).await;
+    assert!(plan.contains("count=Some(5)"), "{plan}");
+    assert_eq!(count_of(all).await, 5);
+    assert_eq!(count_of(filtered).await, 4);
+    assert_eq!(ids("SELECT id FROM red_notes").await, vec![1, 4, 6, 7, 9]);
 }

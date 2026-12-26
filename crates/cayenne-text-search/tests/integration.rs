@@ -79,12 +79,13 @@ async fn analyzed_run_can_be_read_by_object_store_range() {
     assert_eq!(header.terms[0].term, "café");
     let list = &header.terms[0].listings[0];
     assert_eq!(list.file_id, 0);
-    // ROWS: one posting, row 0, frequency 2 (stored as 1).
+    // One posting; ROWS: row 0, frequency 2 (stored as 1).
+    assert_eq!(list.posting_count, 1);
     let rows = store
         .get_range(&path, list.rows_bytes.clone())
         .await
         .expect("read rows");
-    assert_eq!(rows.as_ref(), &[1, 0, 1]);
+    assert_eq!(rows.as_ref(), &[0, 1]);
     // POSITIONS: 0, then 1 as the gap 1 - 0 - 1.
     let positions = store
         .get_range(&path, list.positions_bytes.clone())

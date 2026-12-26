@@ -139,8 +139,7 @@ pub(crate) fn encode_listing(docs: &[(u64, usize)], positions: &[u64]) -> Encode
             }
         }
     }
-    let mut rows = Vec::with_capacity(data.len() + 4 + skips.len() * 6);
-    write_varint(&mut rows, docs.len() as u64);
+    let mut rows = Vec::with_capacity(data.len() + skips.len() * 6);
     for (last_row, rows_offset, positions_offset) in skips {
         write_varint(&mut rows, last_row);
         write_varint(&mut rows, rows_offset);
@@ -164,9 +163,10 @@ pub(crate) struct Listing {
     pub(crate) block_positions_offsets: Vec<u64>,
 }
 
-/// Decode and validate every block of a ROWS slice of a file with `row_count` physical rows.
-pub(crate) fn decode_listing(bytes: &[u8], row_count: u64) -> Result<Listing> {
-    let reader = ListingReader::new(bytes, row_count)?;
+/// Decode and validate every block of a ROWS slice of `count` postings in a file with
+/// `row_count` physical rows.
+pub(crate) fn decode_listing(bytes: &[u8], count: u64, row_count: u64) -> Result<Listing> {
+    let reader = ListingReader::new(bytes, count, row_count)?;
     // Bound allocations by the slice size, not by the untrusted count.
     let capacity = reader
         .count()
@@ -195,8 +195,8 @@ struct Skip {
     positions_offset: u64,
 }
 
-/// A ROWS slice whose posting count and skip table are read and checked, so each block can
-/// be decoded on its own.
+/// A ROWS slice whose skip table is read and checked against its posting count, so each
+/// block can be decoded on its own.
 pub(crate) struct ListingReader<'a> {
     count: usize,
     row_count: u64,
@@ -207,11 +207,10 @@ pub(crate) struct ListingReader<'a> {
 }
 
 impl<'a> ListingReader<'a> {
-    /// Read the posting count and skip table of a ROWS slice of a file with `row_count`
-    /// physical rows.
-    pub(crate) fn new(bytes: &'a [u8], row_count: u64) -> Result<Self> {
+    /// Read the skip table of a ROWS slice of `count` postings, the count its dictionary
+    /// listing records, in a file with `row_count` physical rows.
+    pub(crate) fn new(bytes: &'a [u8], count: u64, row_count: u64) -> Result<Self> {
         let mut input = Input(bytes);
-        let count = input.varint()?;
         ensure!(
             count > 0 && count <= row_count,
             InvalidRunSnafu {
@@ -434,7 +433,8 @@ mod tests {
         for count in [1, 127, 128, 129, 257] {
             let (docs, positions) = listing(count);
             let encoded = encode_listing(&docs, &positions);
-            let decoded = decode_listing(&encoded.rows, 3 * count as u64).expect("decode rows");
+            let decoded =
+                decode_listing(&encoded.rows, count as u64, 3 * count as u64).expect("decode rows");
             let rows = docs.iter().map(|&(row, _)| row).collect::<Vec<_>>();
             assert_eq!(decoded.rows, rows, "{count}");
             assert_eq!(
@@ -480,8 +480,8 @@ mod tests {
             .collect::<Vec<_>>();
         let positions = vec![0; 128];
         let encoded = encode_listing(&docs, &positions);
-        // Count, then one full block with zero-width rows and frequencies.
-        assert_eq!(encoded.rows, [128, 1, 0, 0]);
+        // One full block with zero-width rows and frequencies.
+        assert_eq!(encoded.rows, [0, 0]);
         assert_eq!(encoded.positions, vec![0; 128]);
     }
 
@@ -489,7 +489,10 @@ mod tests {
     fn rejects_rows_outside_the_file() {
         let (docs, positions) = listing(3);
         let encoded = encode_listing(&docs, &positions);
-        assert!(decode_listing(&encoded.rows, 6).is_err());
-        decode_listing(&encoded.rows, 7).expect("rows that end inside the file decode");
+        assert!(decode_listing(&encoded.rows, 3, 6).is_err());
+        decode_listing(&encoded.rows, 3, 7).expect("rows that end inside the file decode");
+        // The count comes from the dictionary; one that disagrees with the slice is an error.
+        assert!(decode_listing(&encoded.rows, 4, 7).is_err());
+        assert!(decode_listing(&encoded.rows, 0, 7).is_err());
     }
 }
