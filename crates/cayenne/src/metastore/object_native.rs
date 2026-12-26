@@ -215,6 +215,14 @@ struct Unconfirmed {
     attempt: Option<object_store_occ::headlog::PreparedAttempt>,
 }
 
+/// Source of [`Inner::table_change_revision`] numbers: unique in this process,
+/// so a table's number never repeats across reads back or reopens.
+static NEXT_TABLE_CHANGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_table_change() -> u64 {
+    NEXT_TABLE_CHANGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 struct Inner {
     /// Shared with the state published for reads until the next change, which
     /// copies it first if it is still shared: a copy shares the state's
@@ -291,6 +299,17 @@ struct Inner {
     outcomes: group_commit::BufferOutcomes,
     /// Commit every change when it is made, even inside a deferred scope.
     immediate: bool,
+    /// For each table, a number drawn from [`NEXT_TABLE_CHANGE`] when a change
+    /// to its rows, files or deletes last applied here
+    /// ([`Inner::table_change_revision`]).
+    table_changes: std::collections::HashMap<String, u64>,
+    /// Drawn when the state was last read back, so a table with no change
+    /// since then gets a number no earlier state had.
+    table_changes_base: u64,
+    /// While a one-change scope's task holds the state, the state without the
+    /// scope's held change, which [`Self::reader`] serves the scope instead;
+    /// put back when the lease drops, by a cancelled or panicking holder too.
+    held_base: Option<Arc<DatasetStateReader>>,
     /// Deletes the log's objects below its floor, off the commit path: at
     /// most one collection runs at a time, started after a checkpoint.
     collector: Arc<tokio::sync::Mutex<Collector>>,
@@ -662,6 +681,9 @@ pub(crate) fn replica_schema_unservable_message(dataset: &str, reason: &str) -> 
         "Failed to query dataset '{dataset}' (cayenne): its writer stored a schema this instance cannot widen to ({reason}), so the query fails rather than return columns that do not match it. Restart this instance to load the dataset with the stored schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     )
 }
+
+#[cfg(test)]
+mod held_view_tests;
 
 #[cfg(test)]
 mod dropped_grace_tests {

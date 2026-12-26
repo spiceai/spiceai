@@ -303,6 +303,9 @@ impl Inner {
     /// Commit every buffered change as one record. Nothing that depends on a
     /// buffered change may be acknowledged before this returns `Ok`.
     pub(super) async fn flush(&mut self) -> CatalogResult<()> {
+        // What a flush commits, and a checkpoint it writes, never holds a
+        // one-change scope's uncommitted view.
+        self.leave_held_view();
         // A replica buffers nothing, so it has nothing to commit.
         if self.stop == Some(Stop::Replica) && self.pending.is_empty() {
             return Ok(());
@@ -324,6 +327,7 @@ impl Inner {
 
     /// Commit `buffers`, oldest first, as one record.
     async fn publish_buffers(&mut self, buffers: Vec<Pending>) -> CatalogResult<()> {
+        self.leave_held_view();
         self.ensure_accepting()?;
         if buffers.is_empty() {
             return Ok(());

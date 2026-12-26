@@ -1585,7 +1585,11 @@ impl<'a> AppendMutationWriter<'a> {
             // the publish re-enters it: a nested write then shares the lock instead
             // of waiting on it.
             let outer_write = held.outer_write();
-            return tokio::spawn(async move {
+            // Task-locals do not cross `tokio::spawn` either, so the publish
+            // re-enters the caller's commit scope: inside one, its changes
+            // still go to the scope's owner instead of committing on their own.
+            let commit_scope = crate::catalog::CommitScopeHandle::current();
+            return tokio::spawn(commit_scope.enter(async move {
                 let _held = held;
                 let _permit = permit;
                 #[cfg(test)]
@@ -1606,7 +1610,7 @@ impl<'a> AppendMutationWriter<'a> {
                     Some(guard) => super::write_lock_held::scope(guard, publish).await,
                     None => publish.await,
                 }
-            })
+            }))
             .await
             .map_err(|source| super::Error::TaskPanicked {
                 table: table_name,

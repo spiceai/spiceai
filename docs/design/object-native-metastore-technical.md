@@ -1507,6 +1507,50 @@ write, the object-native placement did not show the file. The same test counted
   table from the store: with two commits, a kill before the second left neither
   all the rows from before the write nor all from after it; with one record,
   every kill point leaves one or the other.
+- **An UPDATE commits once.** An UPDATE of a dataset without an upsert key
+  removes the rows it matches and adds their new versions. Both changes are
+  held back in the statement's held change (`with_one_change_commits` in
+  `crates/cayenne/src/catalog.rs`) and handed to the log as one record,
+  conditional on the table not having changed since the UPDATE read it. A
+  change in between refuses the attempt, which committed nothing, and the
+  UPDATE re-runs on the new head, up to three attempts, as decision C7's
+  re-run does (any change to the table is a conflict until read validation
+  lands). Then it reports the write conflict. A refused attempt that kept an
+  in-memory hold stops the statement instead, since its outcome is unknown
+  until the table reloads; each attempt's removal and addition also refuse to
+  stage while the outcome is unknown. Readers see the table before or after
+  the UPDATE, never between. Rows a change stream holds only in memory are made
+  durable in their own record before the held change opens, so the UPDATE never
+  carries them and no source position is acknowledged for rows only the
+  UPDATE's record would make durable.
+  - **Cancellation.** The in-memory holds an UPDATE takes are counted and
+    released when dropped. An UPDATE cancelled before its record was handed to
+    the log, with every hold released, changed nothing anywhere: its uploads
+    are orphans and the table is not reloaded. Any other unfinished UPDATE (its
+    record handed over, or a hold not released) marks its outcome unknown: the
+    table refuses queries until it reloads from the head.
+  - **A volatile WHERE clause is refused.** The rows an UPDATE changes are
+    chosen once to compute their new versions and again to remove them. A
+    WHERE clause that calls a volatile function, such as `random()`, could
+    choose different rows each time, so the UPDATE is refused before it writes.
+    A volatile function in `SET` is computed once and is allowed.
+  - **A file the delete leg empties is taken out in the same record.** As for
+    a position delete that commits on its own (see *Lost races* below), a
+    file of the current snapshot left with no row gets no vector: the held
+    record takes it out of the snapshot and retires it, together with the
+    leg's vectors and the insert leg's new files. A delete in another deferred scope still writes
+    the vector, because the removal must be published under the scan fences
+    held from before the commit, and only the held UPDATE, which takes them
+    before it hands its change over and runs its publishes under them,
+    commits under that hold. A crash after the record lands leaves the
+    removal and the replacements durable together, so a restart lists
+    neither the emptied file nor the rows twice.
+  - Not covered: an UPDATE of a partitioned table, memory mode, and a table
+    whose data is outside the object-native location. There the insert leg
+    renames its files into the snapshot's directory, where a listing finds
+    them before the change commits, so the legs commit one after the other.
+
+  Model: `held-update-held-exhaust`, and the controls `held-update-two-commits-exhaust` (two records tear the head), `held-update-no-mark-after-hand-over-exhaust` and `held-update-no-mark-for-holds-exhaust` (skipping the mark serves rows the head does not hold), `held-update-retry-after-leaked-hold-exhaust` (running again after a refusal that leaked a hold, past the retry's outcome check and the attempt's own, reads a table missing the matched row and reports success without applying it), and `held-update-retry-after-lost-answer-exhaust` (running again after a lost answer, past both checks, applies twice an UPDATE whose rows still match after it, such as one that adds 1 to a column: once the table reloads the landed record, the retry reads a revision that includes it. The publication's condition fences only the earlier attempt's own copies, so the outcome checks are what keep the UPDATE from applying twice). The held run includes maintenance commits beside the UPDATE, refusals and the retries; it checks that the UPDATE applies at most once and that one reporting success applied once.
 - **S3 Express One Zone `RenameObject`** is not used. It renames an object
   atomically and moves no data, but only in directory buckets, and the
   `object_store` client does not expose it. With every write at its final key,
@@ -2456,7 +2500,10 @@ equals running the accepted writes one at a time in commit order.**
   rows).
 - **Retry and re-plan.** No conflict: keep snapshot, actions and footprint and
   retry under the `seq` rule. A conflict: discard the actions and re-run the
-  statement on the new head, up to a bounded number of attempts.
+  statement on the new head, up to a bounded number of attempts. Implemented
+  so far for an UPDATE of a dataset without an upsert key, which treats any
+  change to its table as a conflict (`apply_update` in
+  `crates/cayenne/src/provider/update_exec.rs`; see *An UPDATE commits once*).
 - **A transaction validates as one unit.** `BEGIN` fixes one snapshot, each
   statement reads it plus the transaction's earlier writes, and `COMMIT`
   publishes one record whose footprint is the union over every statement,

@@ -370,6 +370,10 @@ impl CayenneStagedAppend {
         record_cayenne_write_phase(self.table.table_name(), "publish_lock_wait", lock_start);
         let moved_into = self.table.get_current_snapshot_id();
 
+        // Whether the move renames files rather than naming files already at
+        // their final keys.
+        let renames_files = !self.table.data_in_object_native_location()
+            && !self.table.write_is_at_final_keys(&self.staging_snapshot_id);
         let move_start = Instant::now();
         self.move_staged_files_with_lookup_runs(&lookup_runs)
             .await?;
@@ -377,6 +381,40 @@ impl CayenneStagedAppend {
 
         let commit_start = Instant::now();
         self.remove_wal().await?;
+        if crate::catalog::held_changes().is_some() {
+            // Outside the object-native location the move renamed the files
+            // into the current snapshot's directory, and nothing renames them
+            // back if the held change is dropped, so it keeps the unknown-
+            // outcome mark and the table reloads from what committed.
+            if renames_files && let Some(count) = crate::catalog::HeldChanges::count_hold() {
+                std::mem::forget(count);
+            }
+            // The move's catalog change is held for the scope's owner, so the
+            // files are not committed yet: they become visible only once the
+            // owner commits it, under the publish fences the owner then holds.
+            drop(fence);
+            drop(visibility_guard);
+            record_cayenne_write_phase(self.table.table_name(), "publish_commit", commit_start);
+            let table = self.table.clone_for_write();
+            self.table
+                .publish_when_committed(async move {
+                    let visibility_guard = table.visibility_for_publish().await;
+                    let fence = table.listing_fence_for_publish().await;
+                    table.publish_current_snapshot_files_changed_under_held_fence();
+                    table.mark_maintained_aggregates_stale();
+                    drop(fence);
+                    drop(visibility_guard);
+                    // The owner runs this publish with the table's scans
+                    // fenced, so the digests are recorded after it lets go of
+                    // the write lock, as a write of their own.
+                    tokio::spawn(async move {
+                        let _write = table.write_lock().lock().await;
+                        record_staged_append_digests(&table, &moved_into, staged_digests).await;
+                    });
+                })
+                .await;
+            return Ok(());
+        }
         self.table
             .publish_current_snapshot_files_changed_under_held_fence();
         self.table.mark_maintained_aggregates_stale();
@@ -384,18 +422,7 @@ impl CayenneStagedAppend {
         drop(fence);
         drop(visibility_guard);
 
-        // The rows are already visible, so a failure here does not fail the
-        // append: post-write maintenance records the files, hashing them then.
-        if let Err(error) = self
-            .table
-            .record_staged_plain_append_digests(&moved_into, staged_digests)
-            .await
-        {
-            tracing::warn!(
-                "Failed to record the digests of an append's data files for table {}; post-write maintenance records them: {error}",
-                self.table.table_name(),
-            );
-        }
+        record_staged_append_digests(&self.table, &moved_into, staged_digests).await;
         Ok(())
     }
 
@@ -3337,6 +3364,25 @@ impl CayenneTableProvider {
         }
 
         Ok(wals)
+    }
+}
+
+/// Record an append's data-file digests once its rows are visible. A failure
+/// does not fail the append: post-write maintenance records the files,
+/// hashing them then.
+async fn record_staged_append_digests(
+    table: &CayenneTableProvider,
+    moved_into: &str,
+    staged_digests: Vec<(String, u64, String)>,
+) {
+    if let Err(error) = table
+        .record_staged_plain_append_digests(moved_into, staged_digests)
+        .await
+    {
+        tracing::warn!(
+            "Failed to record the digests of an append's data files for table {}; post-write maintenance records them: {error}",
+            table.table_name(),
+        );
     }
 }
 

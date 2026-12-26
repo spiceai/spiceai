@@ -186,6 +186,23 @@ impl MetadataCatalog for ObjectNativeCatalog {
         self.for_table(table_id).commit_pending_for(table_id).await
     }
 
+    async fn table_change_revision(&self, table_id: &str) -> Option<u64> {
+        self.for_table(table_id)
+            .table_change_revision(table_id)
+            .await
+    }
+
+    async fn commit_held(
+        &self,
+        table_id: &str,
+        base: u64,
+        actions: Vec<cayenne_metastore_actions::Action>,
+    ) -> CatalogResult<bool> {
+        self.for_table(table_id)
+            .commit_held(table_id, base, actions)
+            .await
+    }
+
     async fn settle_changes(&self) -> CatalogResult<()> {
         // A dataset's changes apply to its in-process state before they are
         // written, and every table opened on this catalog reads that state, so

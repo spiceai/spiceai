@@ -254,14 +254,202 @@ async fn apply_update(
     upsert_only: bool,
     context: Arc<TaskContext>,
 ) -> Result<RecordBatch, DataFusionError> {
+    // On an upsert-on-key table the insert leg alone supersedes each matched
+    // row in one change. Otherwise the statement is a delete leg and an insert
+    // leg, which must commit as one change and become visible together. A
+    // catalog that commits every change as it is made (`None`) holds nothing
+    // back, so there the legs commit one after the other.
+    if !upsert_only {
+        // Every attempt rematerializes from the table's state when it starts.
+        // A refused attempt committed nothing, so running the statement again
+        // applies it once.
+        for attempt in 1..=HELD_UPDATE_ATTEMPTS {
+            match apply_held_update(
+                &logical_plan,
+                &table,
+                &session_state,
+                filters.clone(),
+                validator.as_deref(),
+                Arc::clone(&context),
+            )
+            .await?
+            {
+                HeldAttempt::Committed(matched) => return affected_rows(matched),
+                HeldAttempt::NotHeld => break,
+                HeldAttempt::Refused => {
+                    // An attempt that kept an in-memory hold leaves the
+                    // table's view unknown until it reloads: the statement
+                    // stops there.
+                    if attempt == HELD_UPDATE_ATTEMPTS
+                        || table.ensure_publication_outcome_known().is_err()
+                    {
+                        return Err(DataFusionError::from(super::Error::WriteConflict {
+                            table: table.table_name().to_string(),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    let matched = apply_legs(
+        &logical_plan,
+        &table,
+        &session_state,
+        filters,
+        validator.as_deref(),
+        upsert_only,
+        context,
+    )
+    .await?;
+    affected_rows(matched)
+}
+
+/// What one attempt of a held UPDATE did.
+enum HeldAttempt {
+    /// The table's catalog commits every change as it is made, so nothing ran.
+    NotHeld,
+    /// Something else changed the table while the legs ran; nothing committed.
+    Refused,
+    /// The change committed and its rows are visible; the rows matched.
+    Committed(u64),
+}
+
+/// How many times a held UPDATE runs before it reports a write conflict:
+/// maintenance that does not wait for the write lock (a compaction of a
+/// key-delete table, a change stream's in-memory checkpoint) can commit while
+/// an attempt runs.
+const HELD_UPDATE_ATTEMPTS: usize = 3;
+
+/// Run the UPDATE's legs as one held change and commit it.
+async fn apply_held_update(
+    logical_plan: &LogicalPlan,
+    table: &CayenneTableProvider,
+    session_state: &SessionState,
+    filters: Vec<Expr>,
+    validator: Option<&dyn UpdateValidator>,
+    context: Arc<TaskContext>,
+) -> Result<HeldAttempt, DataFusionError> {
+    // Outside the object-native location the insert leg renames its files into
+    // the snapshot's directory, where a listing finds them before the held
+    // change commits, so there the legs commit one after the other.
+    if !table.data_in_object_native_location() {
+        return Ok(HeldAttempt::NotHeld);
+    }
+    let catalog = Arc::clone(table.catalog());
+    // Rows a change stream holds in memory are made durable in a record of
+    // their own first, which a checkpoint inside the held change cannot do.
+    // Change-stream writes take the write lock this UPDATE holds, so no rows
+    // arrive in memory between this checkpoint and the commit.
+    if table.mem_tier_holds_rows() {
+        table.checkpoint_mem_tier_for_delete().await?;
+    }
+    let Some(base) = catalog.table_change_revision(table.table_id()).await else {
+        return Ok(HeldAttempt::NotHeld);
+    };
+
+    // This statement's turn to publish, taken before its legs take theirs:
+    // every earlier write publishes first, and the legs publish once it ends.
+    let turn = table.take_publish_turn();
+    // Every change the legs make is held back from the dataset's log and
+    // handed over below as one change, so no flush of another write can
+    // commit one leg without the other, and an UPDATE that fails or is
+    // dropped before then leaves nothing in the log. The legs leave what
+    // makes their rows visible for after that commit.
+    // This statement takes the scan fences before it hands the change over and
+    // runs the legs' publishes under them, so the delete leg may take a file
+    // it empties out of the snapshot in the held record rather than write a
+    // deletion vector that hides every row of it.
+    let (matched, after_commit, held) = crate::catalog::with_one_change_commits(async {
+        if let Some(held) = crate::catalog::held_changes() {
+            held.publish_under_owner_fences();
+        }
+        apply_legs(
+            logical_plan,
+            table,
+            session_state,
+            filters,
+            validator,
+            false,
+            context,
+        )
+        .await
+    })
+    .await;
+    let matched = matched?;
+    #[cfg(test)]
+    run_test_before_held_commit(table).await;
+    turn.wait().await;
+    // A scan waits from here until the change has committed and both legs are
+    // visible, so it sees the table before the UPDATE or after it.
+    // `after_commit` is bound after `fences` in this pattern, so it drops
+    // first: if this statement ends before its publishes run (an error, or a
+    // cancel), the steps it never ran are abandoned, and a change that reached
+    // the log marks the table's outcome unknown, before the fences let a scan
+    // list the snapshot.
+    let (fences, after_commit) = (table.lock_delete_publish().await, after_commit);
+    #[cfg(test)]
+    attach_test_fence_release(table, &fences);
+    let committed = after_commit
+        .commit_held(catalog.as_ref(), table.table_id(), base, &held)
+        .await
+        .map_err(|source| DataFusionError::External(Box::new(source)))?;
+    if !committed {
+        // Something else changed the table while the legs ran (maintenance
+        // that does not wait for the write lock). The held change was built
+        // on the state before it, so it is dropped, unapplied, before the
+        // statement's turn ends.
+        drop(fences);
+        drop(held);
+        drop(after_commit);
+        drop(turn);
+        return Ok(HeldAttempt::Refused);
+    }
+    drop(turn);
+    // The change has committed, so its publishes run to the end in their own
+    // task even if this UPDATE is cancelled: dropped, they would leave the
+    // committed rows hidden from readers.
+    let table = table.clone_for_write();
+    let publishing = tokio::spawn(async move {
+        table
+            .run_under_publish_fences(&fences, after_commit.run())
+            .await;
+        drop(fences);
+    });
+    publishing
+        .await
+        .map_err(|source| DataFusionError::External(Box::new(source)))?;
+    Ok(HeldAttempt::Committed(matched))
+}
+
+/// The UPDATE's result: the number of rows its predicate matched.
+fn affected_rows(matched: u64) -> Result<RecordBatch, DataFusionError> {
+    RecordBatch::try_from_iter_with_nullable(vec![(
+        "count",
+        Arc::new(UInt64Array::from(vec![matched])) as ArrayRef,
+        false,
+    )])
+    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+}
+
+/// Run the UPDATE's delete leg (unless `upsert_only`) and its insert leg, and
+/// return the number of rows the predicate matched.
+async fn apply_legs(
+    logical_plan: &LogicalPlan,
+    table: &CayenneTableProvider,
+    session_state: &SessionState,
+    filters: Vec<Expr>,
+    validator: Option<&dyn UpdateValidator>,
+    upsert_only: bool,
+    context: Arc<TaskContext>,
+) -> Result<u64, DataFusionError> {
     // Always rematerialize under the already-held `write_lock`. Prepare-time
     // rows are a stale capture: an inline write does not rotate `snapshot_id`,
     // so a "rematerialize if the snapshot changed" check would miss it.
     let rows = materialize_from_logical(
-        &logical_plan,
-        &session_state,
-        &table,
-        validator.as_deref(),
+        logical_plan,
+        session_state,
+        table,
+        validator,
         Arc::clone(&context),
     )
     .await?;
@@ -271,9 +459,7 @@ async fn apply_update(
     // UPDATE already re-inserted.
     let matched: u64 = rows.iter().map(|b| b.num_rows() as u64).sum();
     // A replacement row whose partition key cannot be computed is refused
-    // before the rows it replaces are deleted: the insert leg would refuse it
-    // only after the delete leg had committed, and the statement would have
-    // removed rows without storing their replacements.
+    // before the rows it replaces are deleted.
     table
         .check_partition_key_computes(&rows)
         .await
@@ -281,32 +467,236 @@ async fn apply_update(
     let provider: Arc<dyn TableProvider> = Arc::new(table.clone_for_write());
     let target_schema = provider.schema();
 
-    // A separate delete leg publishes the tombstones in their own commit, so a
-    // reader resolving the snapshot between that commit and the insert sees
-    // the matched rows missing. On an upsert-on-key table the insert leg alone
-    // supersedes each matched row by key in a single commit.
     if !upsert_only {
-        let delete_plan = provider.delete_from(&session_state, filters).await?;
+        let delete_plan = provider.delete_from(session_state, filters).await?;
         let delete_stream = execute_stream(delete_plan, Arc::clone(&context))?;
         let _delete_batches: Vec<RecordBatch> = delete_stream.try_collect().await?;
     }
 
     if !rows.is_empty() {
+        // Inside the one change, the replacements are appended without a key
+        // lookup, which would still find the rows the delete leg removes.
+        let held = !upsert_only && crate::catalog::held_changes().is_some();
+        let replacement_writer = held;
+        #[cfg(test)]
+        let (replacement_writer, rows) = test_replacement_fault(table, replacement_writer, rows);
+        let insert_provider: Arc<dyn TableProvider> = if replacement_writer {
+            Arc::new(table.for_update_replacements())
+        } else {
+            Arc::clone(&provider)
+        };
         let input_exec =
             MemorySourceConfig::try_new_exec(&[rows], Arc::clone(&target_schema), None)?;
-        let insert_plan = provider
-            .insert_into(&session_state, input_exec, InsertOp::Append)
+        let insert_plan = insert_provider
+            .insert_into(session_state, input_exec, InsertOp::Append)
             .await?;
         let insert_stream = execute_stream(insert_plan, context)?;
-        let _insert_batches: Vec<RecordBatch> = insert_stream.try_collect().await?;
+        let insert_batches: Vec<RecordBatch> = insert_stream.try_collect().await?;
+        if held {
+            // Every matched row is written back: a replacement dropped on the
+            // way (as a duplicate of the row it replaces) would lose the row.
+            // Checked only inside the one change, where failing drops the
+            // change and nothing commits; elsewhere the insert has committed
+            // by now, and an error would invite a retry that applies the
+            // UPDATE twice.
+            let written = written_rows(table.table_name(), &insert_batches)?;
+            if written != matched {
+                return Err(DataFusionError::Execution(format!(
+                    "Failed to update dataset '{}': the UPDATE matched {matched} rows but wrote {written} of them back. Report this at https://github.com/spiceai/spiceai/issues",
+                    table.table_name()
+                )));
+            }
+            // The cached keys were not told of the replacements; the next
+            // write rebuilds them from the table.
+            table.clear_cached_pk_keyset();
+        }
     }
+    Ok(matched)
+}
 
-    RecordBatch::try_from_iter_with_nullable(vec![(
-        "count",
-        Arc::new(UInt64Array::from(vec![matched])) as ArrayRef,
-        false,
-    )])
-    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+/// A fault a test injects into an UPDATE's replacement rows, by table name.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReplacementFault {
+    /// Write them through the table's own writer, whose key check drops a
+    /// replacement whose key the table still holds.
+    OwnWriter,
+    /// Leave the last replacement row out.
+    DropLast,
+}
+
+/// Work a test runs in an attempt of a held UPDATE of the named table after
+/// its legs ran and before it commits, one item per attempt, oldest first.
+#[cfg(test)]
+pub(crate) static BEFORE_HELD_COMMIT: std::sync::LazyLock<
+    parking_lot::Mutex<
+        std::collections::HashMap<String, Vec<futures::future::BoxFuture<'static, ()>>>,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+async fn run_test_before_held_commit(table: &CayenneTableProvider) {
+    let work = {
+        let mut pending = BEFORE_HELD_COMMIT.lock();
+        pending
+            .get_mut(table.table_name())
+            .filter(|work| !work.is_empty())
+            .map(|work| work.remove(0))
+    };
+    if let Some(work) = work {
+        work.await;
+    }
+}
+
+/// Work a test runs right after a held UPDATE of the named table releases
+/// its scan fences, for the next attempt that takes them.
+#[cfg(test)]
+pub(crate) static ON_HELD_FENCES_RELEASE: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, FenceReleaseWork>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) type FenceReleaseWork = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+fn attach_test_fence_release(
+    table: &CayenneTableProvider,
+    fences: &super::table::DeletePublishFences,
+) {
+    if let Some(work) = ON_HELD_FENCES_RELEASE.lock().remove(table.table_name()) {
+        fences.on_release(work);
+    }
+}
+
+#[cfg(test)]
+pub(crate) static REPLACEMENT_FAULTS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, ReplacementFault>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn test_replacement_fault(
+    table: &CayenneTableProvider,
+    replacement_writer: bool,
+    mut rows: Vec<RecordBatch>,
+) -> (bool, Vec<RecordBatch>) {
+    match REPLACEMENT_FAULTS.lock().get(table.table_name()) {
+        Some(ReplacementFault::OwnWriter) => (false, rows),
+        Some(ReplacementFault::DropLast) => {
+            if let Some(last) = rows.pop()
+                && last.num_rows() > 1
+            {
+                rows.push(last.slice(0, last.num_rows() - 1));
+            }
+            (replacement_writer, rows)
+        }
+        None => (replacement_writer, rows),
+    }
+}
+
+/// The rows an insert reports it wrote: one `UInt64` count column, which every
+/// insert sink returns. Any other shape is an error, never read as 0 rows.
+fn written_rows(table_name: &str, batches: &[RecordBatch]) -> Result<u64, DataFusionError> {
+    let mut written: u64 = 0;
+    for batch in batches {
+        let counts = (batch.num_columns() == 1)
+            .then(|| batch.column(0).as_any().downcast_ref::<UInt64Array>())
+            .flatten()
+            .filter(|counts| arrow::array::Array::null_count(*counts) == 0);
+        let Some(counts) = counts else {
+            tracing::debug!(
+                "The insert of an UPDATE of dataset '{table_name}' reported its row count in columns {:?}",
+                batch.schema().fields()
+            );
+            return Err(DataFusionError::Execution(unreported_rows_message(
+                table_name,
+            )));
+        };
+        written = counts
+            .values()
+            .iter()
+            .fold(written, |sum, count| sum.saturating_add(*count));
+    }
+    Ok(written)
+}
+
+/// The first volatile function `filters` call, by name: one whose value
+/// changes on each call, such as `random()`. Subqueries in `filters` are
+/// searched too.
+pub(crate) fn first_volatile_function(filters: &[Expr]) -> Option<String> {
+    filters.iter().find_map(first_volatile_in_expr)
+}
+
+fn first_volatile_in_expr(expr: &Expr) -> Option<String> {
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
+    let mut found = None;
+    // The closure never fails.
+    let _ = expr.apply(|expr| {
+        found = if expr.is_volatile_node() {
+            Some(volatile_function_name(expr))
+        } else if let Expr::Exists(Exists { subquery, .. })
+        | Expr::InSubquery(InSubquery { subquery, .. })
+        | Expr::SetComparison(SetComparison { subquery, .. })
+        | Expr::ScalarSubquery(subquery) = expr
+        {
+            first_volatile_in_plan(&subquery.subquery)
+        } else {
+            None
+        };
+        Ok(if found.is_some() {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    found
+}
+
+fn first_volatile_in_plan(plan: &LogicalPlan) -> Option<String> {
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    let mut found = None;
+    // The closures never fail.
+    let _ = plan.apply(|node| {
+        let _ = node.apply_expressions(|expr| {
+            found = first_volatile_in_expr(expr);
+            Ok(if found.is_some() {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        });
+        Ok(if found.is_some() {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    found
+}
+
+/// The name of the function `expr`, a volatile node, calls.
+fn volatile_function_name(expr: &Expr) -> String {
+    match expr {
+        Expr::ScalarFunction(function) => function.func.name().to_string(),
+        Expr::AggregateFunction(function) => function.func.name().to_string(),
+        Expr::WindowFunction(function) => function.fun.name().to_string(),
+        Expr::HigherOrderFunction(function) => function.name().to_string(),
+        other => other.schema_name().to_string(),
+    }
+}
+
+/// What an UPDATE whose WHERE clause calls `function`, a volatile function,
+/// is refused with.
+pub(crate) fn volatile_where_message(table_name: &str, function: &str) -> String {
+    format!(
+        "Failed to update dataset '{table_name}': its WHERE clause calls {function}(), which returns a different value on each call, so the rows to update can't be chosen once. Nothing was changed. Use a condition that doesn't call a volatile function."
+    )
+}
+
+fn unreported_rows_message(table_name: &str) -> String {
+    format!(
+        "Failed to update dataset '{table_name}': the write did not report how many rows it wrote. Report this at https://github.com/spiceai/spiceai/issues"
+    )
 }
 
 async fn materialize_from_logical(
@@ -349,4 +739,160 @@ async fn materialize(
         validator.validate(&rows, context).await?;
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod written_rows_tests {
+    use super::*;
+
+    fn batch(column: ArrayRef) -> RecordBatch {
+        RecordBatch::try_from_iter([("count", column)]).expect("a count batch")
+    }
+
+    const UNREPORTED: &str = "Failed to update dataset 't': the write did not report how many rows it wrote. Report this at https://github.com/spiceai/spiceai/issues";
+
+    #[test]
+    fn a_volatile_where_clause_is_named_by_its_first_volatile_function() {
+        use datafusion_expr::{col, lit};
+        let random = || datafusion::functions::math::expr_fn::random();
+        let filters = vec![
+            col("id").gt(lit(5_i64)),
+            col("v").lt(lit(3_i64)).and(random().lt(lit(0.5))),
+        ];
+        assert_eq!(first_volatile_function(&filters).as_deref(), Some("random"));
+        // `now()` is the same value throughout a statement.
+        let stable = vec![col("ts").lt(datafusion::functions::datetime::expr_fn::now())];
+        assert_eq!(first_volatile_function(&stable), None);
+        assert_eq!(first_volatile_function(&[]), None);
+        assert_eq!(
+            volatile_where_message("t", "random"),
+            "Failed to update dataset 't': its WHERE clause calls random(), which returns a different value on each call, so the rows to update can't be chosen once. Nothing was changed. Use a condition that doesn't call a volatile function."
+        );
+    }
+
+    #[test]
+    fn a_volatile_function_in_a_subquery_or_a_higher_order_call_is_named() {
+        use datafusion_expr::{LogicalPlanBuilder, Subquery, col, lit};
+        let random = datafusion::functions::math::expr_fn::random();
+        let plan = LogicalPlanBuilder::empty(true)
+            .project(vec![random.alias("r")])
+            .expect("project random()")
+            .build()
+            .expect("build the subquery");
+        let subquery = Expr::ScalarSubquery(Subquery {
+            subquery: Arc::new(plan),
+            outer_ref_columns: vec![],
+            spans: datafusion_common::Spans::default(),
+        });
+        assert_eq!(
+            first_volatile_function(&[col("id").lt(subquery)]).as_deref(),
+            Some("random")
+        );
+
+        let pick = |volatility| {
+            Expr::HigherOrderFunction(datafusion_expr::expr::HigherOrderFunction::new(
+                Arc::new(datafusion_expr::HigherOrderUDF::new_from_impl(Pick {
+                    signature: datafusion_expr::HigherOrderSignature::any(1, volatility),
+                })),
+                vec![col("id")],
+            ))
+        };
+        assert_eq!(
+            first_volatile_function(&[pick(datafusion_expr::Volatility::Volatile).eq(lit(true))])
+                .as_deref(),
+            Some("pick")
+        );
+        assert_eq!(
+            first_volatile_function(&[pick(datafusion_expr::Volatility::Immutable).eq(lit(true))]),
+            None
+        );
+    }
+
+    /// A higher-order function of the given volatility; only its name and
+    /// signature are read.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Pick {
+        signature: datafusion_expr::HigherOrderSignature,
+    }
+
+    impl datafusion_expr::HigherOrderUDFImpl for Pick {
+        fn name(&self) -> &'static str {
+            "pick"
+        }
+
+        fn signature(&self) -> &datafusion_expr::HigherOrderSignature {
+            &self.signature
+        }
+
+        fn lambda_parameters(
+            &self,
+            _step: usize,
+            _fields: &[datafusion_expr::ValueOrLambda<
+                arrow::datatypes::FieldRef,
+                Option<arrow::datatypes::FieldRef>,
+            >],
+        ) -> datafusion_common::Result<datafusion_expr::LambdaParametersProgress> {
+            datafusion_common::not_impl_err!("pick is never planned")
+        }
+
+        fn return_field_from_args(
+            &self,
+            _args: datafusion_expr::HigherOrderReturnFieldArgs,
+        ) -> datafusion_common::Result<arrow::datatypes::FieldRef> {
+            datafusion_common::not_impl_err!("pick is never planned")
+        }
+
+        fn invoke_with_args(
+            &self,
+            _args: datafusion_expr::HigherOrderFunctionArgs,
+        ) -> datafusion_common::Result<datafusion_expr::ColumnarValue> {
+            datafusion_common::not_impl_err!("pick is never evaluated")
+        }
+    }
+
+    #[test]
+    fn counts_sum_across_batches() {
+        let batches = [
+            batch(Arc::new(UInt64Array::from(vec![3_u64, 4]))),
+            batch(Arc::new(UInt64Array::from(vec![5_u64]))),
+        ];
+        assert_eq!(written_rows("t", &batches).expect("a UInt64 count"), 12);
+        assert_eq!(written_rows("t", &[]).expect("no batches"), 0);
+    }
+
+    #[test]
+    fn a_count_of_another_shape_is_an_error_not_zero() {
+        let shapes = [
+            (
+                "an Int64 count",
+                batch(Arc::new(arrow::array::Int64Array::from(vec![10_i64]))),
+            ),
+            (
+                "a null count",
+                batch(Arc::new(UInt64Array::from(vec![Some(10_u64), None]))),
+            ),
+            (
+                "two columns",
+                RecordBatch::try_from_iter([
+                    (
+                        "count",
+                        Arc::new(UInt64Array::from(vec![10_u64])) as ArrayRef,
+                    ),
+                    (
+                        "other",
+                        Arc::new(UInt64Array::from(vec![1_u64])) as ArrayRef,
+                    ),
+                ])
+                .expect("a two-column batch"),
+            ),
+        ];
+        for (shape, batch) in shapes {
+            let error = written_rows("t", &[batch]).expect_err(shape);
+            assert_eq!(
+                error.strip_backtrace(),
+                format!("Execution error: {UNREPORTED}"),
+                "{shape}"
+            );
+        }
+    }
 }
