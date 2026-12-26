@@ -9,7 +9,9 @@ description: >
   `llm_completion_tokens_total`. `llm_internal_request_duration_ms` of a
   streamed answer, on Chat Completions and on Responses, includes the wait for
   the provider to start it. A streamed answer with no usage is counted too, and
-  one with running usage on every chunk is counted once. runtime.task_history records each completion
+  one with running usage on every chunk is counted once. The duration of a
+  completion that calls a tool leaves out the tool and the next completion.
+  runtime.task_history records each completion
   as an `ai_completion` task whose parent is the request's `ai_chat` task. A
   mock server stands in for the provider and answers with token
   counts no other request uses, so each number traces back to one answer.
@@ -31,6 +33,10 @@ spicepod:
     - from: openai:gpt-4o-mini
       name: m
       params: { endpoint: '${sources.api.url}/v1', openai_api_key: test }
+    # Runs the `sql` tool. Its requests have a path of their own.
+    - from: openai:gpt-4o-mini
+      name: tooled
+      params: { endpoint: '${sources.api.url}/tooled/v1', openai_api_key: test, tools: sql }
   # The table `spice nsql` queries.
   datasets:
     - from: 'file://${sources.lake.path}/t/'
@@ -43,6 +49,10 @@ steps:
       api:
         - |
           path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c-sync","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"sync answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}'
+        - |
+          path: /tooled/v1/chat/completions
           headers: { content-type: application/json }
           body: '{"id":"c-sync","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"sync answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}'
   - generate:
@@ -165,6 +175,84 @@ steps:
         - ['ai_chat', 'true', 'false', 'true', 'true']
         - ['ai_chat', 'true', 'false', 'false', 'true']
         - ['ai_chat', 'true', 'false', 'false', 'true']
+
+  # A tool call takes two completions, and the second takes 1.5 s to start. The first one's
+  # duration ends with its own answer, so it does not include the second.
+  # The usage comes with the finish.
+  - source-exec:
+      api:
+        - |+
+          path: /tooled/v1/chat/completions
+          times: 1
+          delay-ms: 1500
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"id":"c-ans","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"role":"assistant","content":"tooled answer"},"finish_reason":"stop"}]}
+
+            data: {"id":"c-ans","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":5,"total_tokens":10}}
+
+            data: [DONE]
+
+        - |+
+          path: /tooled/v1/chat/completions
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"id":"c-call","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"sql","arguments":"{\"query\": \"SELECT count(*) AS n FROM t\"}"}}]},"finish_reason":null}]}
+
+            data: {"id":"c-call","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":5,"total_tokens":10}}
+
+            data: [DONE]
+
+  - mark-metrics: before-tool-1
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "tooled", "stream": true, "messages": [{"role": "user", "content": "How many rows?"}]}'
+    expect: { status: 200, body-contains: tooled answer }
+  - wait-metric: { name: llm_requests, labels: { model: tooled, stream: 'true' }, increased-by: 2, since: before-tool-1, timeout: 5s }
+  - wait-metric: { name: llm_internal_request_duration_ms_sum, labels: { model: tooled, stream: 'true' }, above: 1400, timeout: 5s }
+  - wait-metric: { name: llm_internal_request_duration_ms_sum, labels: { model: tooled, stream: 'true' }, below: 2500, timeout: 1s }
+
+  # The usage comes after it, in a chunk of its own. The sum has the 1.5 s of the case above too.
+  - source-exec:
+      api:
+        - |+
+          path: /tooled/v1/chat/completions
+          times: 1
+          delay-ms: 1500
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"id":"c-ans","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"role":"assistant","content":"tooled answer"},"finish_reason":"stop"}]}
+
+            data: {"id":"c-ans","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":5,"total_tokens":10}}
+
+            data: [DONE]
+
+        - |+
+          path: /tooled/v1/chat/completions
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"id":"c-call","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"sql","arguments":"{\"query\": \"SELECT count(*) AS n FROM t\"}"}}]},"finish_reason":null}]}
+
+            data: {"id":"c-call","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+            data: {"id":"c-call","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":5,"total_tokens":10}}
+
+            data: [DONE]
+
+  - mark-metrics: before-tool-2
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "tooled", "stream": true, "messages": [{"role": "user", "content": "How many rows?"}]}'
+    expect: { status: 200, body-contains: tooled answer }
+  - wait-metric: { name: llm_requests, labels: { model: tooled, stream: 'true' }, increased-by: 2, since: before-tool-2, timeout: 5s }
+  - wait-metric: { name: llm_internal_request_duration_ms_sum, labels: { model: tooled, stream: 'true' }, above: 2900, timeout: 5s }
+  - wait-metric: { name: llm_internal_request_duration_ms_sum, labels: { model: tooled, stream: 'true' }, below: 4000, timeout: 1s }
 
   # The CLI steps that reach the model run after the checks above, so their
   # completions cannot change the task history those checks read. So far the

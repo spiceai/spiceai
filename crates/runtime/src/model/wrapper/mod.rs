@@ -42,6 +42,7 @@ use crate::model::metrics::{handle_metrics, handle_token_metrics};
 
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use super::metrics::request_labels;
 
@@ -320,6 +321,9 @@ struct TracedChatCompletionStream<S> {
     model_public_name: String,
     started: Instant,
     labels: Vec<KeyValue>,
+    /// When the last choice arrived. A tool loop runs the tools and the next completion before it
+    /// reads the rest of this stream, so the end of the stream can come much later.
+    answered_after: Option<Duration>,
     usage: Option<CompletionUsage>,
     metrics_recorded: bool,
 }
@@ -330,7 +334,11 @@ impl<S> TracedChatCompletionStream<S> {
         if std::mem::replace(&mut self.metrics_recorded, true) {
             return;
         }
-        handle_metrics(self.started.elapsed(), is_failure, &self.labels);
+        let duration = self
+            .answered_after
+            .filter(|_| !is_failure)
+            .unwrap_or_else(|| self.started.elapsed());
+        handle_metrics(duration, is_failure, &self.labels);
         if let Some(usage) = &self.usage {
             handle_token_metrics(usage.prompt_tokens, usage.completion_tokens, &self.labels);
         }
@@ -355,6 +363,7 @@ where
             model_public_name,
             started,
             labels,
+            answered_after: None,
             usage: None,
             metrics_recorded: false,
         }
@@ -370,6 +379,10 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match Pin::new(&mut self.inner).poll_next(cx) {
             Poll::Ready(Some(Ok(item))) => {
+                if !item.choices.is_empty() {
+                    self.answered_after = Some(self.started.elapsed());
+                }
+
                 // Aggregate the response.
                 if let Ok(mut acc) = self.accumulated_response.lock() {
                     fold_completion_stream(&mut acc, &item);
