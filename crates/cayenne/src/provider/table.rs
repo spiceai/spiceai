@@ -48488,6 +48488,16 @@ impl CayenneTableProvider {
                 .map(|_| view),
             None => None,
         };
+        // A write that committed before this table lost its lease can still
+        // publish, under this lock. The extended view then lacks its change.
+        let _publishes = self.scan_state_lock.write().await;
+        let extended_view = extended_view.filter(|view| {
+            view.generation
+                == self
+                    .inlined_generation
+                    .load(Ordering::Acquire)
+                    .saturating_add(1)
+        });
         // Drop the materialized inline view first, unless it was extended:
         // invalidating also zeroes the counters, which are then set to what the
         // catalog holds, and the bump below publishes them to the next scan.
@@ -48507,8 +48517,14 @@ impl CayenneTableProvider {
             // Stored before the bump. A scan that saw the new generation without
             // this view would extend the old one by sequence, and an entry the
             // writer committed late can lie below the old view's boundary.
+            let removed =
+                view.structural_epoch != self.inlined_structural_epoch.load(Ordering::Acquire);
             self.store_inlined_cache(&Arc::new(view));
-            self.bump_inlined_generation();
+            if removed {
+                self.bump_inlined_structural_epoch();
+            } else {
+                self.bump_inlined_generation();
+            }
         } else {
             self.bump_inlined_structural_epoch();
         }
@@ -48534,8 +48550,9 @@ impl CayenneTableProvider {
     }
 
     /// The inline entries of the state just followed, and that state with the
-    /// inline view of the one followed before it, the added entries decoded into
-    /// it. There is no view when an entry was removed or rewritten, when the
+    /// inline view of the one followed before it: without the entries removed
+    /// since, and with the added and rewritten ones decoded. The view is of the
+    /// next structural epoch when an entry left it. There is no view when the
     /// schema changed, or when the cached view is not of exactly the entries
     /// followed before: the next scan rebuilds it.
     ///
@@ -48571,15 +48588,20 @@ impl CayenneTableProvider {
                     .iter()
                     .all(|entry| entries.contains(&entry.envelope.inlined_id))
         });
-        let (entries, added) = state.inlined_data_since(
-            &self.table_metadata.table_id,
-            held.as_ref().map(|(_, entries)| entries),
-        );
-        let entries = Some(entries);
-        let Some(added) = added else {
-            return Ok((entries, None));
+        let table_id = &self.table_metadata.table_id;
+        let entries = state.inline_entry_digests(table_id);
+        let Some((_, held)) = held else {
+            return Ok((Some(entries), None));
         };
-        let mut view = (*base.view).clone();
+        let added = state.inlined_data_not_in(table_id, &held);
+        let mut view: Vec<_> = base
+            .view
+            .iter()
+            .filter(|entry| entries.both_hold(&held, &entry.envelope.inlined_id))
+            .map(Arc::clone)
+            .collect();
+        let removed = view.len() < base.view.len();
+        let entries = Some(entries);
         if !added.is_empty() {
             self.count_inline_cache_refill(true);
             if let Err(error) = self
@@ -48594,7 +48616,7 @@ impl CayenneTableProvider {
         }
         let view = Self::assemble_inlined_cache(
             base.generation.saturating_add(1),
-            base.structural_epoch,
+            base.structural_epoch.saturating_add(u64::from(removed)),
             base.materialized_through_sequence,
             base.tombstone_delta_seq,
             view,
@@ -53550,7 +53572,8 @@ impl CayenneTableProvider {
     /// dataset wakes to notice the table's teardown, while it waits for the
     /// table to stop writing.
     const WRITER_REFRESH_RECHECK: Duration = Duration::from_secs(30);
-    /// The shortest period between a replica's background view refreshes.
+    /// The shortest period between a replica's background view refreshes, and
+    /// the shortest pause between two of them.
     const REPLICA_VIEW_REFRESH_MIN_PERIOD: Duration = Duration::from_millis(100);
     /// How long after its last round the disk-cache reconciler runs one
     /// without a reload waking it.
@@ -53583,8 +53606,11 @@ impl CayenneTableProvider {
     }
 
     /// Background refresh of a replica's scan view: while queries use the
-    /// table, it confirms the head and rebuilds the view every half lag (every
-    /// [`Self::REPLICA_STRICT_REFRESH_PERIOD`] for a strict replica). A lagging
+    /// table, it confirms the head and rebuilds the view every half lag, counted
+    /// from the start of each round, or [`Self::REPLICA_VIEW_REFRESH_MIN_PERIOD`]
+    /// after a round that took longer than that. A strict replica, and one whose
+    /// last round failed, pauses for the whole period after a round
+    /// ([`Self::REPLICA_STRICT_REFRESH_PERIOD`] for a strict one). A lagging
     /// replica's queries then find a view within their lag and read nothing
     /// themselves; a strict replica's queries still confirm the head, but
     /// usually find it unchanged and the view already built. A table no query
@@ -53595,6 +53621,8 @@ impl CayenneTableProvider {
     /// serves another writer.
     async fn run_replica_view_refresh(weak: std::sync::Weak<Self>) {
         let mut last_idle_confirm: Option<Instant> = None;
+        // When the last round started, if it refreshed a lagging replica's view.
+        let mut last_refresh: Option<Instant> = None;
         loop {
             let (period, writes) = {
                 let Some(provider) = weak.upgrade() else {
@@ -53618,7 +53646,12 @@ impl CayenneTableProvider {
                 }
                 continue;
             }
-            tokio::time::sleep(period).await;
+            let pause = last_refresh.take().map_or(period, |started| {
+                period
+                    .saturating_sub(started.elapsed())
+                    .max(Self::REPLICA_VIEW_REFRESH_MIN_PERIOD)
+            });
+            tokio::time::sleep(pause).await;
             let Some(provider) = weak.upgrade() else {
                 return;
             };
@@ -53670,7 +53703,7 @@ impl CayenneTableProvider {
                 provider
                     .scan_view_confirming_head(ScanViewReuse::WithinLag(period / 2), true, false)
                     .await
-                    .map(|_| ())
+                    .map(|_| last_refresh = Some(now))
                     .map_err(|error| error.to_string())
             };
             if let Err(error) = refreshed {

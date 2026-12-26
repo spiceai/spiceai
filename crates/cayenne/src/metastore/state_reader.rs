@@ -50,6 +50,13 @@ impl InlineEntryDigests {
     pub(crate) fn contains(&self, inlined_id: &str) -> bool {
         self.0.contains_key(inlined_id)
     }
+
+    /// Whether both states hold the entry with the same payload.
+    pub(crate) fn both_hold(&self, other: &Self, inlined_id: &str) -> bool {
+        self.0
+            .get(inlined_id)
+            .is_some_and(|digest| other.0.get(inlined_id) == Some(digest))
+    }
 }
 
 /// Metadata reads over one replayed [`DatasetState`].
@@ -616,35 +623,31 @@ impl DatasetStateReader {
         rows.sort_by_key(|r| r.sequence_number);
         rows
     }
-    /// The table's inline entries, and the ones added since a state that held
-    /// `held`, in sequence order: `None` when an entry of `held` is gone or
-    /// rewritten, or without a `held`. Copies the payloads of the added entries
-    /// only.
-    pub(crate) fn inlined_data_since(
+    pub(crate) fn inline_entry_digests(&self, table_id: &str) -> InlineEntryDigests {
+        InlineEntryDigests(
+            self.rows(table_id)
+                .inlined_data
+                .iter()
+                .map(|(id, r)| (id.clone(), r.payload.digest.clone()))
+                .collect(),
+        )
+    }
+    /// The table's inline entries that `held` does not have with the same
+    /// payload, in sequence order. Copies the payloads of those only.
+    pub(crate) fn inlined_data_not_in(
         &self,
         table_id: &str,
-        held: Option<&InlineEntryDigests>,
-    ) -> (InlineEntryDigests, Option<Vec<InlinedData>>) {
-        let rows = &self.rows(table_id).inlined_data;
-        let kept = held.filter(|held| {
-            held.0
-                .iter()
-                .all(|(id, digest)| rows.get(id).is_some_and(|r| r.payload.digest == *digest))
-        });
-        let added = kept.map(|held| {
-            let mut added: Vec<_> = rows
-                .iter()
-                .filter(|(id, _)| !held.contains(id))
-                .map(|(id, r)| inlined_entry(table_id, id, r))
-                .collect();
-            added.sort_by_key(|r| r.sequence_number);
-            added
-        });
-        let entries = rows
+        held: &InlineEntryDigests,
+    ) -> Vec<InlinedData> {
+        let mut rows: Vec<_> = self
+            .rows(table_id)
+            .inlined_data
             .iter()
-            .map(|(id, r)| (id.clone(), r.payload.digest.clone()))
+            .filter(|(id, r)| held.0.get(*id) != Some(&r.payload.digest))
+            .map(|(id, r)| inlined_entry(table_id, id, r))
             .collect();
-        (InlineEntryDigests(entries), added)
+        rows.sort_by_key(|r| r.sequence_number);
+        rows
     }
     /// [`crate::catalog::MetadataCatalog::get_inlined_data_range`]: copies the
     /// payloads of the page's entries only.

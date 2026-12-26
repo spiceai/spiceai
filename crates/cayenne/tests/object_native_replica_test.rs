@@ -1028,6 +1028,66 @@ async fn a_replica_refreshes_its_view_in_the_background_while_queried() {
     assert_eq!(head_polls(&requests, before), 0, "and reads nothing itself");
 }
 
+/// The background refresh of a queried replica starts a round every half lag,
+/// however long the round before it took to read the head, so the next view is
+/// built before this one is older than the lag. A round that takes longer than
+/// that ends before the next one starts, and a failed one is followed by a whole
+/// pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_starts_its_refresh_rounds_half_a_lag_apart() {
+    let lag = std::time::Duration::from_secs(4);
+    let half = lag / 2;
+    let (_a, b, table, requests) =
+        writer_and_replica_with(ScanViewReuse::UntilInvalidated, Some(lag)).await;
+    let is_head = |path: &Path| path.filename() == Some("head");
+    // When the next round reads the head. The read is held from then on.
+    let next_round = async || {
+        tokio::time::timeout(lag * 2, requests.wait_gated(1))
+            .await
+            .expect("a round reads the head");
+        std::time::Instant::now()
+    };
+    b.count_and_sum().await;
+    requests.gate_polls(is_head);
+    table.init_scan_view_cache();
+
+    let mut started = next_round().await;
+    // The shortest pause between two rounds.
+    let pause = std::time::Duration::from_millis(100);
+    for (held, expected) in [(half * 3 / 4, half), (half * 3 / 2, half * 3 / 2 + pause)] {
+        tokio::time::sleep(held).await;
+        let from = requests.log().len();
+        requests.open_reads();
+        while head_polls(&requests, from) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Keeps the table in use, and waits for the round if its view is needed.
+        b.count_and_sum().await;
+        requests.gate_polls(is_head);
+        let next = next_round().await;
+        let apart = next - started;
+        assert!(
+            apart >= expected && apart < expected + half / 2,
+            "a round that took {held:?} began {apart:?} before the next one"
+        );
+        started = next;
+    }
+
+    tokio::time::sleep(half / 2).await;
+    requests.fail_while(Op::GetConditional, is_head);
+    let failed = std::time::Instant::now();
+    requests.open_reads();
+    tokio::time::sleep(half / 4).await;
+    requests.clear_rules();
+    requests.gate_polls(is_head);
+    let apart = next_round().await - failed;
+    assert!(
+        apart >= half,
+        "the next round began {apart:?} after a failed one"
+    );
+    requests.open_reads();
+}
+
 /// A replica built without a view lag, or with a zero one
 /// (`CAYENNE_SCAN_VIEW_FRESHNESS_MS=0`), is strict whatever view lag the table
 /// allows its writer: a query serves every commit acknowledged before it
