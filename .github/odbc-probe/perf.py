@@ -13,7 +13,7 @@ for n, t, e in (("p_small", "small", "p"), ("m_small", "small", "m"), ("l_small"
     pod += "  - from: odbc:%s\n    name: %s\n    params:\n      odbc_connection_string: %s\n" % (t, n, json.dumps(CS[e]))
 open("/tmp/w/spicepod.yaml", "w").write(pod); os.chdir("/tmp/w")
 def q(s): return json.loads(urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8090/v1/sql", data=s.encode(), headers={"Content-Type": "text/plain", "Cache-Control": "no-cache"}), timeout=60).read())
-QS = (("p_big, 200,000 rows", 1000, "select count(distinct id) n, max(v) v, max(length(s || cast(id as varchar))) l from p_big", 1))
+QS = (("p_big, 200,000 rows", 1000, "select count(distinct id) n, max(v) v, max(length(s || cast(id as varchar))) l from p_big", 1),)
 for arm in ("base", "fix", "fix", "base", "base", "fix", "fix", "base"):
     print("== arm", arm, sh(["/probe/" + arm, "--version"]))
     log = open("spiced.log", "w"); sp = subprocess.Popen(["/probe/" + arm, "--http", "127.0.0.1:8090", "--flight", "127.0.0.1:50051", "--metrics", "127.0.0.1:9090"], stdout=log, stderr=log)
