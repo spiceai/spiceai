@@ -70,8 +70,8 @@ steps:
   # writes /tmp/forced and never lets that upload go. Such a commit usually is
   # the statistics record of the write before, about a second after it. After 2s
   # without one the proxy lets the upload through, waits for the changes queued
-  # behind it, and tries again. Only a vector of an inline write counts, so one
-  # over 21000 bytes, about 1000 keys, is not held.
+  # behind it, and tries again. The write under test is stored inline, so a
+  # vector over 21000 bytes, about 1000 keys, is not held.
   - source-exec:
       cut: >-
         printf '%s\n'
@@ -273,7 +273,7 @@ steps:
     comparison: exact
     eventually: 10s
     only: b
-  # The state B saved, not only what it held in memory.
+  # Still so once B has reopened the dataset from the state location.
   - restart: {}
     only: b
   - query: SELECT id, v FROM events ORDER BY id
