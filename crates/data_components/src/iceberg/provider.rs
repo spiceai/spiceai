@@ -30,6 +30,7 @@ use tokio::sync::Semaphore;
 use util::single_line;
 
 use crate::RefreshableCatalogProvider;
+use crate::iceberg::access::AccessRefusal;
 use crate::iceberg::catalog::Error;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -564,6 +565,10 @@ impl SchemaProvider for IcebergSchemaProvider {
 }
 
 fn handle_iceberg_error(e: iceberg::Error) -> Error {
+    if let Some(refusal) = AccessRefusal::of(&e) {
+        return Error::AccessRefused { refusal };
+    }
+
     match e.kind() {
         iceberg::ErrorKind::DataInvalid => Error::DataInvalid { source: e },
         iceberg::ErrorKind::FeatureUnsupported => Error::FeatureUnsupported { source: e },
