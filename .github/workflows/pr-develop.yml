@@ -85,9 +85,11 @@ jobs:
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
 
-      - name: Warn that the compiler cache is off
+      - name: Turn the compiler cache off
         if: steps.setup-spiceio.outcome == 'failure'
-        run: echo "::warning::spiceio did not start, so this job builds without the compiler cache. The log of the step 'Set up spiceio' has the reason."
+        run: |
+          echo "::warning::spiceio did not start, so this job builds without the compiler cache. The log of the step 'Set up spiceio' has the reason."
+          echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
 
       - name: Set up sccache
         if: runner.os == 'macOS' && steps.setup-spiceio.outputs.endpoint != ''
@@ -168,9 +170,11 @@ jobs:
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
 
-      - name: Warn that the compiler cache is off
+      - name: Turn the compiler cache off
         if: steps.setup-spiceio.outcome == 'failure'
-        run: echo "::warning::spiceio did not start, so this job builds without the compiler cache. The log of the step 'Set up spiceio' has the reason."
+        run: |
+          echo "::warning::spiceio did not start, so this job builds without the compiler cache. The log of the step 'Set up spiceio' has the reason."
+          echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
 
       - name: Set up sccache
         if: runner.os == 'macOS' && steps.setup-spiceio.outputs.endpoint != ''
