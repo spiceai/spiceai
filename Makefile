@@ -16,6 +16,11 @@ build-cli-dev:
 build-spiced:
 	make -C bin/spiced
 
+# A spiced that records its Tokio runtimes, in target/dial9. See docs/dev/profiling_with_dial9.md
+.PHONY: build-spiced-dial9
+build-spiced-dial9:
+	make -C bin/spiced dial9
+
 .PHONY: build-spiced-dev
 build-spiced-dev:
 	cargo build --locked -p spiced
