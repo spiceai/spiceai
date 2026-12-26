@@ -185,6 +185,10 @@ impl AccelerationSource for IcebergDdlAccelerationSource {
         self.time_column.as_deref()
     }
 
+    fn unix_timestamp_scale(&self) -> Option<u128> {
+        None
+    }
+
     fn native_full_text_column(&self) -> Option<&str> {
         // A table created by DDL declares no full-text search columns.
         None

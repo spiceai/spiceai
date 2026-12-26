@@ -1,0 +1,534 @@
+name: results-cache-directive-matrix
+duration: 400s
+tags: [long]
+description: >
+  The SQL results cache answers each request Cache-Control directive (none,
+  only-if-cached, min-fresh=1, 3 and 5, max-stale=0, 3, 100 and without a
+  value, and no-cache) for an entry of each age (0.5, 2, 3.5, 5.5, 8.5 and 11.5
+  s, against an item_ttl of 4 s) as RFC 9111 and the cache's rules say: a fresh
+  entry is a HIT, one past item_ttl and inside the stale-while-revalidate
+  window is STALE unless min-fresh forbids it, an expired one is a MISS (a 504
+  under only-if-cached), min-fresh=N serves only an entry still fresh for N
+  more seconds, max-stale=N ends the stale part at item_ttl plus N (at most
+  the window), and no-cache is BYPASS at every age. With no window there is
+  no stale part. Keyed by the plan and by the SQL text.
+
+variants:
+  plan-key-window: {}
+  sql-key-window: { spicepod: { runtime: { caching: { sql_results: { cache_key_type: sql } } } } }
+  plan-key-no-window: { spicepod: { runtime: { caching: { sql_results: { stale_while_revalidate_ttl: null } } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: results-cache-directive-matrix
+  runtime:
+    caching:
+      sql_results:
+        enabled: true
+        item_ttl: 4s
+        stale_while_revalidate_ttl: 6s
+  views:
+    - name: v
+      sql: SELECT * FROM (VALUES (1), (2), (3)) AS t(id)
+
+steps:
+  - start: {}
+
+  # Entries made now are probed when each is 0.5 s old.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1001 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1002 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1003 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1004 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1005 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1006 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1007 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1008 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1009 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1010 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - sleep: 500ms
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1001 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1004' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1001 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1004' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1002 AS n FROM v', headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1005' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1002 AS n FROM v', headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1005' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1003 AS n FROM v', headers: { Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1006' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1003 AS n FROM v', headers: { Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1006' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1004 AS n FROM v', headers: { Cache-Control: min-fresh=3 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1007' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1004 AS n FROM v', headers: { Cache-Control: min-fresh=3 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1007' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1005 AS n FROM v', headers: { Cache-Control: min-fresh=5 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1008' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1005 AS n FROM v', headers: { Cache-Control: min-fresh=5 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1008' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1006 AS n FROM v', headers: { Cache-Control: max-stale=0 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1009' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1006 AS n FROM v', headers: { Cache-Control: max-stale=0 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1009' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1007 AS n FROM v', headers: { Cache-Control: max-stale=3 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1010' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1007 AS n FROM v', headers: { Cache-Control: max-stale=3 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1010' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1008 AS n FROM v', headers: { Cache-Control: max-stale=100 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1011' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1008 AS n FROM v', headers: { Cache-Control: max-stale=100 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1011' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1009 AS n FROM v', headers: { Cache-Control: max-stale } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1012' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1009 AS n FROM v', headers: { Cache-Control: max-stale } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1012' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1010 AS n FROM v', headers: { Cache-Control: no-cache } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS }, body-contains: '"n":1013' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1010 AS n FROM v', headers: { Cache-Control: no-cache } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS }, body-contains: '"n":1013' }
+    only: plan-key-no-window
+
+  # Entries made now are probed when each is 2 s old.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1011 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1012 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1013 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1014 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1015 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1016 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1017 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1018 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1019 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1020 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - sleep: 2000ms
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1011 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1014' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1011 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1014' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1012 AS n FROM v', headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1015' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1012 AS n FROM v', headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1015' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1013 AS n FROM v', headers: { Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1016' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1013 AS n FROM v', headers: { Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1016' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1014 AS n FROM v', headers: { Cache-Control: min-fresh=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1017' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1014 AS n FROM v', headers: { Cache-Control: min-fresh=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1017' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1015 AS n FROM v', headers: { Cache-Control: min-fresh=5 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1018' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1015 AS n FROM v', headers: { Cache-Control: min-fresh=5 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1018' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1016 AS n FROM v', headers: { Cache-Control: max-stale=0 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1019' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1016 AS n FROM v', headers: { Cache-Control: max-stale=0 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1019' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1017 AS n FROM v', headers: { Cache-Control: max-stale=3 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1020' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1017 AS n FROM v', headers: { Cache-Control: max-stale=3 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1020' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1018 AS n FROM v', headers: { Cache-Control: max-stale=100 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1021' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1018 AS n FROM v', headers: { Cache-Control: max-stale=100 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1021' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1019 AS n FROM v', headers: { Cache-Control: max-stale } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1022' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1019 AS n FROM v', headers: { Cache-Control: max-stale } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1022' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1020 AS n FROM v', headers: { Cache-Control: no-cache } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS }, body-contains: '"n":1023' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1020 AS n FROM v', headers: { Cache-Control: no-cache } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS }, body-contains: '"n":1023' }
+    only: plan-key-no-window
+
+  # Entries made now are probed when each is 3.5 s old.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1021 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1022 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1023 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1024 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1025 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1026 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1027 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1028 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1029 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1030 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - sleep: 3500ms
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1021 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1024' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1021 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1024' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1022 AS n FROM v', headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1025' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1022 AS n FROM v', headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1025' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1023 AS n FROM v', headers: { Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1026' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1023 AS n FROM v', headers: { Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1026' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1024 AS n FROM v', headers: { Cache-Control: min-fresh=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1027' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1024 AS n FROM v', headers: { Cache-Control: min-fresh=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1027' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1025 AS n FROM v', headers: { Cache-Control: min-fresh=5 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1028' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1025 AS n FROM v', headers: { Cache-Control: min-fresh=5 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1028' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1026 AS n FROM v', headers: { Cache-Control: max-stale=0 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1029' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1026 AS n FROM v', headers: { Cache-Control: max-stale=0 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1029' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1027 AS n FROM v', headers: { Cache-Control: max-stale=3 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1030' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1027 AS n FROM v', headers: { Cache-Control: max-stale=3 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1030' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1028 AS n FROM v', headers: { Cache-Control: max-stale=100 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1031' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1028 AS n FROM v', headers: { Cache-Control: max-stale=100 } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1031' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1029 AS n FROM v', headers: { Cache-Control: max-stale } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1032' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1029 AS n FROM v', headers: { Cache-Control: max-stale } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":1032' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1030 AS n FROM v', headers: { Cache-Control: no-cache } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS }, body-contains: '"n":1033' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1030 AS n FROM v', headers: { Cache-Control: no-cache } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS }, body-contains: '"n":1033' }
+    only: plan-key-no-window
+
+  # Entries made now are probed when each is 5.5 s old.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1031 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1032 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1033 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1034 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1035 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1036 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1037 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1038 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1039 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1040 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - sleep: 5500ms
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1031 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: STALE }, body-contains: '"n":1034' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1031 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1034' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1032 AS n FROM v', headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: STALE }, body-contains: '"n":1035' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1032 AS n FROM v', headers: { Cache-Control: only-if-cached } }
+    expect: { status: 504, lacks-headers: [results-cache-status] }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1033 AS n FROM v', headers: { Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1036' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1033 AS n FROM v', headers: { Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1036' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1034 AS n FROM v', headers: { Cache-Control: min-fresh=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1037' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1034 AS n FROM v', headers: { Cache-Control: min-fresh=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1037' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1035 AS n FROM v', headers: { Cache-Control: min-fresh=5 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1038' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1035 AS n FROM v', headers: { Cache-Control: min-fresh=5 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1038' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1036 AS n FROM v', headers: { Cache-Control: max-stale=0 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1039' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1036 AS n FROM v', headers: { Cache-Control: max-stale=0 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1039' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1037 AS n FROM v', headers: { Cache-Control: max-stale=3 } }
+    expect: { status: 200, headers: { results-cache-status: STALE }, body-contains: '"n":1040' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1037 AS n FROM v', headers: { Cache-Control: max-stale=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1040' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1038 AS n FROM v', headers: { Cache-Control: max-stale=100 } }
+    expect: { status: 200, headers: { results-cache-status: STALE }, body-contains: '"n":1041' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1038 AS n FROM v', headers: { Cache-Control: max-stale=100 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1041' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1039 AS n FROM v', headers: { Cache-Control: max-stale } }
+    expect: { status: 200, headers: { results-cache-status: STALE }, body-contains: '"n":1042' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1039 AS n FROM v', headers: { Cache-Control: max-stale } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1042' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1040 AS n FROM v', headers: { Cache-Control: no-cache } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS }, body-contains: '"n":1043' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1040 AS n FROM v', headers: { Cache-Control: no-cache } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS }, body-contains: '"n":1043' }
+    only: plan-key-no-window
+
+  # Entries made now are probed when each is 8.5 s old.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1041 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1042 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1043 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1044 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1045 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1046 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1047 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1048 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1049 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1050 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - sleep: 8500ms
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1041 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: STALE }, body-contains: '"n":1044' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1041 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1044' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1042 AS n FROM v', headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: STALE }, body-contains: '"n":1045' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1042 AS n FROM v', headers: { Cache-Control: only-if-cached } }
+    expect: { status: 504, lacks-headers: [results-cache-status] }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1043 AS n FROM v', headers: { Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1046' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1043 AS n FROM v', headers: { Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1046' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1044 AS n FROM v', headers: { Cache-Control: min-fresh=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1047' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1044 AS n FROM v', headers: { Cache-Control: min-fresh=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1047' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1045 AS n FROM v', headers: { Cache-Control: min-fresh=5 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1048' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1045 AS n FROM v', headers: { Cache-Control: min-fresh=5 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1048' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1046 AS n FROM v', headers: { Cache-Control: max-stale=0 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1049' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1046 AS n FROM v', headers: { Cache-Control: max-stale=0 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1049' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1047 AS n FROM v', headers: { Cache-Control: max-stale=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1050' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1047 AS n FROM v', headers: { Cache-Control: max-stale=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1050' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1048 AS n FROM v', headers: { Cache-Control: max-stale=100 } }
+    expect: { status: 200, headers: { results-cache-status: STALE }, body-contains: '"n":1051' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1048 AS n FROM v', headers: { Cache-Control: max-stale=100 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1051' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1049 AS n FROM v', headers: { Cache-Control: max-stale } }
+    expect: { status: 200, headers: { results-cache-status: STALE }, body-contains: '"n":1052' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1049 AS n FROM v', headers: { Cache-Control: max-stale } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1052' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1050 AS n FROM v', headers: { Cache-Control: no-cache } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS }, body-contains: '"n":1053' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1050 AS n FROM v', headers: { Cache-Control: no-cache } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS }, body-contains: '"n":1053' }
+    only: plan-key-no-window
+
+  # Entries made now are probed when each is 11.5 s old.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1051 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1052 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1053 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1054 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1055 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1056 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1057 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1058 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1059 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1060 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - sleep: 11500ms
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1051 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1054' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1051 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1054' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1052 AS n FROM v', headers: { Cache-Control: only-if-cached } }
+    expect: { status: 504, lacks-headers: [results-cache-status] }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1052 AS n FROM v', headers: { Cache-Control: only-if-cached } }
+    expect: { status: 504, lacks-headers: [results-cache-status] }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1053 AS n FROM v', headers: { Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1056' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1053 AS n FROM v', headers: { Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1056' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1054 AS n FROM v', headers: { Cache-Control: min-fresh=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1057' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1054 AS n FROM v', headers: { Cache-Control: min-fresh=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1057' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1055 AS n FROM v', headers: { Cache-Control: min-fresh=5 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1058' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1055 AS n FROM v', headers: { Cache-Control: min-fresh=5 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1058' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1056 AS n FROM v', headers: { Cache-Control: max-stale=0 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1059' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1056 AS n FROM v', headers: { Cache-Control: max-stale=0 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1059' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1057 AS n FROM v', headers: { Cache-Control: max-stale=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1060' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1057 AS n FROM v', headers: { Cache-Control: max-stale=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1060' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1058 AS n FROM v', headers: { Cache-Control: max-stale=100 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1061' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1058 AS n FROM v', headers: { Cache-Control: max-stale=100 } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1061' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1059 AS n FROM v', headers: { Cache-Control: max-stale } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1062' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1059 AS n FROM v', headers: { Cache-Control: max-stale } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1062' }
+    only: plan-key-no-window
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1060 AS n FROM v', headers: { Cache-Control: no-cache } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS }, body-contains: '"n":1063' }
+    only: [plan-key-window, sql-key-window]
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1060 AS n FROM v', headers: { Cache-Control: no-cache } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS }, body-contains: '"n":1063' }
+    only: plan-key-no-window

@@ -277,6 +277,33 @@ mod tests {
     }
 
     #[test]
+    fn test_unix_nanos_uint64_column() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "time_unix_nano",
+            DataType::UInt64,
+            false,
+        )]));
+
+        assert!(
+            TimeRetentionFilterBuilder::try_new("time_unix_nano", 60, &schema).is_err(),
+            "an integer column needs a unix scale"
+        );
+
+        let builder = TimeRetentionFilterBuilder::try_new_with_unix_scale(
+            "time_unix_nano",
+            60,
+            &schema,
+            Some(1),
+        )
+        .expect("UInt64 with unix_nanos scale should be supported");
+        let filter_str = format!("{}", builder.keep_filter());
+        assert!(
+            filter_str.contains("time_unix_nano >= UInt64("),
+            "keep filter should compare the raw column with a nanosecond literal: {filter_str}"
+        );
+    }
+
+    #[test]
     fn test_missing_column() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
 

@@ -17,12 +17,40 @@ limitations under the License.
 use std::sync::Arc;
 
 use app::App;
-use headers::HeaderMapExt;
-use http::HeaderMap;
+use http::{HeaderMap, HeaderValue};
 use spicepod::component::caching::SQLResultsCacheConfig;
 
 #[cfg(test)]
 use http::header::CACHE_CONTROL;
+
+/// Lower-cases the directive names of a `Cache-Control` value, leaving
+/// directive arguments (after `=`, including quoted strings) unchanged.
+fn lowercase_directive_names(value: &HeaderValue) -> HeaderValue {
+    let mut out = value.as_bytes().to_vec();
+    let mut in_name = true;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for byte in &mut out {
+        if in_quotes {
+            match (escaped, *byte) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => in_quotes = false,
+                _ => {}
+            }
+            continue;
+        }
+        match *byte {
+            b'"' => in_quotes = true,
+            b',' => in_name = true,
+            b'=' => in_name = false,
+            _ if in_name => byte.make_ascii_lowercase(),
+            _ => {}
+        }
+    }
+    // Only ASCII letters changed, so the bytes are still a valid header value.
+    HeaderValue::from_bytes(&out).unwrap_or_else(|_| value.clone())
+}
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub enum CacheKeyType {
@@ -112,8 +140,16 @@ impl CacheControl {
             _ => CacheKeyType::Default,
         };
 
-        // Try to parse using the headers crate's CacheControl
-        if let Some(cache_control_header) = headers.typed_get::<headers::CacheControl>() {
+        // The headers crate matches directive names in lower case only, but
+        // RFC 9111 makes them case-insensitive, so lower-case them first.
+        let normalized: Vec<HeaderValue> = headers
+            .get_all(http::header::CACHE_CONTROL)
+            .iter()
+            .map(lowercase_directive_names)
+            .collect();
+        if let Ok(cache_control_header) =
+            <headers::CacheControl as headers::Header>::decode(&mut normalized.iter())
+        {
             return Self::parse_cache_control_header(&cache_control_header, cache_key_type);
         }
 
@@ -381,6 +417,38 @@ mod tests {
             result,
             CacheControl::Revalidate(CacheKeyType::Default)
         ));
+    }
+
+    #[test]
+    fn directive_names_are_case_insensitive() {
+        let parse = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static(value));
+            CacheControl::from_headers(&headers)
+        };
+        assert_eq!(
+            parse("No-Cache"),
+            CacheControl::Revalidate(CacheKeyType::Default)
+        );
+        assert_eq!(
+            parse("NO-CACHE"),
+            CacheControl::Revalidate(CacheKeyType::Default)
+        );
+        assert_eq!(
+            parse("Only-If-Cached"),
+            CacheControl::OnlyIfCached(CacheKeyType::Default)
+        );
+        assert_eq!(
+            parse("MIN-FRESH=100"),
+            CacheControl::MinFresh(CacheKeyType::Default, std::time::Duration::from_secs(100))
+        );
+        assert_eq!(
+            parse("max-age=60, Max-Stale=30"),
+            CacheControl::MaxStale(
+                CacheKeyType::Default,
+                Some(std::time::Duration::from_secs(30))
+            )
+        );
     }
 
     #[test]

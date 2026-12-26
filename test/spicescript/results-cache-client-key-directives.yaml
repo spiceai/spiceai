@@ -1,0 +1,64 @@
+# Guards that a request with `Spice-Cache-Key` and a `Cache-Control` directive
+# (`only-if-cached`, `min-fresh=N`, `max-stale=N`) uses its client key: it
+# reads only the entries that its own key made, never the entry of a request
+# with no key or with another key.
+name: results-cache-client-key-directives
+duration: 20s
+description: >
+  A request that sends `Spice-Cache-Key` and a Cache-Control directive reads
+  only the entries its own key made: with `only-if-cached` an entry made with
+  no key is a 504, and `min-fresh=1` and `max-stale=3` miss it; an entry made
+  with the key is a HIT for `only-if-cached`, `min-fresh=1` and `max-stale=3`
+  sent with that key, and a request with no key does not read it.
+
+variants:
+  plan-key: {}
+  sql-key: { spicepod: { runtime: { caching: { sql_results: { cache_key_type: sql } } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: results-cache-client-key-directives
+  runtime:
+    caching:
+      sql_results:
+        enabled: true
+        item_ttl: 30s
+  views:
+    - name: v
+      sql: SELECT * FROM (VALUES (1), (2), (3)) AS t(id)
+
+steps:
+  - start: {}
+
+  # An entry made with no key.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  # A request with a key is not served from it.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1 AS n FROM v', headers: { Spice-Cache-Key: k9, Cache-Control: only-if-cached } }
+    expect: { status: 504, lacks-headers: [results-cache-status] }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1 AS n FROM v', headers: { Spice-Cache-Key: k9, Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 2 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 2 AS n FROM v', headers: { Spice-Cache-Key: k9, Cache-Control: max-stale=3 } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+
+  # An entry made with a key.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 3 AS n FROM v', headers: { Spice-Cache-Key: k9 } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 3 AS n FROM v', headers: { Spice-Cache-Key: k9 } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 3 AS n FROM v', headers: { Spice-Cache-Key: k9, Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 3 AS n FROM v', headers: { Spice-Cache-Key: k9, Cache-Control: min-fresh=1 } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 3 AS n FROM v', headers: { Spice-Cache-Key: k9, Cache-Control: max-stale=3 } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  # A request with another key, or none, does not read it.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 3 AS n FROM v', headers: { Spice-Cache-Key: other, Cache-Control: only-if-cached } }
+    expect: { status: 504, lacks-headers: [results-cache-status] }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 3 AS n FROM v', headers: { Cache-Control: only-if-cached } }
+    expect: { status: 504, lacks-headers: [results-cache-status] }

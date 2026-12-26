@@ -1,0 +1,44 @@
+# An `otlp_metrics: all` dataset can have a retention period. Its time column,
+# `time_unix_nano`, is a UInt64 of unix nanoseconds (`time_format: unix_nanos`),
+# so retention must compare the raw integer with a nanosecond cutoff. Exports
+# are accepted (200) and points older than the period are evicted.
+name: otlp-metrics-store-retention
+duration: 20s
+description: >
+  A metrics store dataset with a retention period accepts exports (200), and
+  evicts data points older than the period: points from 2023 are not kept
+  under a one-hour retention.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-metrics-store-retention
+  datasets:
+    - from: sink:otel_metrics
+      name: otel_metrics
+      access: read_write
+      params: { otlp_metrics: all }
+      time_column: time_unix_nano
+      time_format: unix_nanos
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        primary_key: '(time_unix_nano, series_hash)'
+        retention_check_enabled: true
+        retention_period: 1h
+        retention_check_interval: 2s
+
+steps:
+  - start: {}
+  - assert-status: { dataset: otel_metrics, ready: true }
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"old","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asInt":"1"}]}}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT count(*) AS n FROM otel_metrics
+    expect: { rows: [['0']] }
+    eventually: 30s

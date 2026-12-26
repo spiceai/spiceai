@@ -1,0 +1,75 @@
+# Guards the request body limit of authenticated HTTP endpoints: a body over
+# 2 MiB (axum's default extractor limit) must be accepted up to the 128 MiB
+# the router sets. An OTLP exporter that sends 2.5 MiB of uncompressed logs
+# must not get a 413, because OTLP exporters do not retry it.
+name: http-request-body-limit
+duration: 40s
+description: >
+  An authenticated `POST` with a body of 3 MiB is accepted, up to the 128 MiB
+  limit the router sets: OTLP logs as JSON to `/v1/logs`, OTLP metrics as JSON
+  to `/v1/metrics`, and a 3 MiB SQL text to `/v1/sql`. A body just under 2 MiB
+  is accepted today, and a gzip body is judged by its compressed size.
+
+sources:
+  poster:
+    kind: docker
+    image: python:3.12-alpine
+    host-network: true
+    command: [sleep, infinity]
+    ready: 'true'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: http-request-body-limit
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+steps:
+  - start: {}
+  # A client in the container, which prints the status of each request.
+  - source-exec:
+      poster: |
+        cat > /tmp/post.py <<'PY'
+        import gzip, http.client, json, sys
+        host, port, key = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+        def post(path, ctype, body, encoding=None):
+            conn = http.client.HTTPConnection(host, port, timeout=60)
+            headers = {'content-type': ctype, 'x-api-key': key}
+            if encoding:
+                headers['content-encoding'] = encoding
+            conn.request('POST', path, body=body, headers=headers)
+            r = conn.getresponse()
+            return r.status, r.read()[:200].decode(errors='replace')
+        def logs(n):
+            recs = [{'timeUnixNano': str(1900000000000000000 + i), 'body': {'stringValue': 'record-%d' % i}} for i in range(n)]
+            return json.dumps({'resourceLogs': [{'scopeLogs': [{'logRecords': recs}]}]}).encode()
+        def metrics(n):
+            pts = [{'timeUnixNano': str(1900000000000000000 + i), 'asInt': str(i)} for i in range(n)]
+            return json.dumps({'resourceMetrics': [{'scopeMetrics': [{'metrics': [{'name': 'big', 'gauge': {'dataPoints': pts}}]}]}]}).encode()
+        MiB = 1048576
+        cases = [
+            ('logs just under 2 MiB', '/v1/logs', 'application/json', logs(19000), None),
+            ('logs 3 MiB', '/v1/logs', 'application/json', logs(30000), None),
+            ('logs 3 MiB, gzip', '/v1/logs', 'application/json', gzip.compress(logs(30000)), 'gzip'),
+            ('metrics 3 MiB', '/v1/metrics', 'application/json', metrics(45000), None),
+            ('sql 3 MiB', '/v1/sql', 'text/plain', ("SELECT length('" + 'x' * (3 * MiB) + "') AS n").encode(), None),
+        ]
+        bad = 0
+        for name, path, ctype, body, enc in cases:
+            status, text = post(path, ctype, body, enc)
+            print('%-24s %8.2f MiB  status %s  %s' % (name, len(body) / MiB, status, text if status != 200 else ''), file=sys.stderr)
+            if status != 200:
+                bad += 1
+        sys.exit(1 if bad else 0)
+        PY
+        python3 /tmp/post.py ${instance.host_from_container} ${instance.http_port} ${instance.api_key}
+  # The exports that were accepted are stored.
+  - query: SELECT count(*) AS n FROM otel_logs
+    expect: { rows: [['79000']] }
+    eventually: 30s

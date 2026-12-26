@@ -1,0 +1,239 @@
+name: otlp-json-logs
+duration: 20s
+tags: [long]
+description: >
+  OTLP/JSON posted to `/v1/logs` is stored as the logs PR says: every kind of
+  body (a string as is, numbers and booleans as text, a byte string and a list
+  or map as JSON, an empty value as NULL, a missing body as NULL), attributes as
+  a JSON object with sorted keys and typed values (the last of a repeated key,
+  an empty key, Unicode keys), trace and span ids in lower case with an
+  all-zero or empty id as NULL, `severity_number` 0 as NULL, the record's time
+  or else its observed time or else the time it arrived, `service_name` from
+  the last `service.name` of the resource (NULL when it is not a string), the
+  resource, scope and schema columns, `flags` up to 4294967295 and `event_name`.
+  A time past 2262 in one record of two stores the other and answers with a
+  partial success; a time of 2^64 - 1 refuses the request; flags over 2^32 - 1,
+  a non-hex id and a severity name instead of a number are a 400.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-json-logs
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+steps:
+  - start: {}
+  - query: SELECT count(*) AS n FROM otel_logs
+    expect: { rows: [['0']] }
+
+  # Every kind of body.
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: >-
+        {"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"bodies"}}]},
+        "scopeLogs":[{"scope":{"name":"s"},"logRecords":[
+        {"timeUnixNano":"1700000000000000000","attributes":[{"key":"m","value":{"stringValue":"00"}}],"body":{"bytesValue":"aGVsbG8="}},
+        {"timeUnixNano":"1700000000000000001","attributes":[{"key":"m","value":{"stringValue":"01"}}],"body":{}},
+        {"timeUnixNano":"1700000000000000002","attributes":[{"key":"m","value":{"stringValue":"02"}}]},
+        {"timeUnixNano":"1700000000000000003","attributes":[{"key":"m","value":{"stringValue":"03"}}],"body":{"stringValue":""}},
+        {"timeUnixNano":"1700000000000000004","attributes":[{"key":"m","value":{"stringValue":"04"}}],"body":{"doubleValue":1e300}},
+        {"timeUnixNano":"1700000000000000005","attributes":[{"key":"m","value":{"stringValue":"05"}}],"body":{"intValue":"-9223372036854775808"}},
+        {"timeUnixNano":"1700000000000000006","attributes":[{"key":"m","value":{"stringValue":"06"}}],"body":{"arrayValue":{"values":[]}}},
+        {"timeUnixNano":"1700000000000000007","attributes":[{"key":"m","value":{"stringValue":"07"}}],"body":{"kvlistValue":{"values":[]}}},
+        {"timeUnixNano":"1700000000000000008","attributes":[{"key":"m","value":{"stringValue":"08"}}],"body":{"boolValue":false}},
+        {"timeUnixNano":"1700000000000000009","attributes":[{"key":"m","value":{"stringValue":"09"}}],"body":{"doubleValue":-0.0}},
+        {"timeUnixNano":"1700000000000000010","attributes":[{"key":"m","value":{"stringValue":"10"}}],"body":{"doubleValue":1.0}},
+        {"timeUnixNano":"1700000000000000011","attributes":[{"key":"m","value":{"stringValue":"11"}}],"body":{"intValue":"0"}},
+        {"timeUnixNano":"1700000000000000012","attributes":[{"key":"m","value":{"stringValue":"12"}}],"body":{"arrayValue":{"values":[{"intValue":"1"},{"stringValue":"x"}]}}},
+        {"timeUnixNano":"1700000000000000013","attributes":[{"key":"m","value":{"stringValue":"13"}}],"body":{"kvlistValue":{"values":[{"key":"a","value":{"kvlistValue":{"values":[{"key":"b","value":{"boolValue":false}}]}}}]}}},
+        {"timeUnixNano":"1700000000000000014","attributes":[{"key":"m","value":{"stringValue":"14"}}],"body":{"stringValue":"日本語 ✓ \"q\" \\ \n tab\t"}}
+        ]}]}]}
+    expect: { status: 200 }
+  - query: SELECT attributes, body FROM otel_logs WHERE service_name = 'bodies' ORDER BY attributes
+    expect:
+      rows:
+        - ['{"m":"00"}', '{"bytes":"aGVsbG8="}']
+        - ['{"m":"01"}', null]
+        - ['{"m":"02"}', null]
+        - ['{"m":"03"}', '']
+        - ['{"m":"04"}', '1e+300']
+        - ['{"m":"05"}', '-9223372036854775808']
+        - ['{"m":"06"}', '[]']
+        - ['{"m":"07"}', '{}']
+        - ['{"m":"08"}', 'false']
+        - ['{"m":"09"}', '-0.0']
+        - ['{"m":"10"}', '1.0']
+        - ['{"m":"11"}', '0']
+        - ['{"m":"12"}', '[1,"x"]']
+        - ['{"m":"13"}', '{"a":{"b":false}}']
+        - ['{"m":"14"}', "日本語 ✓ \"q\" \\ \n tab\t"]
+    eventually: 30s
+
+  # Attributes: typed values, sorted keys, the last of a repeated key.
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: >-
+        {"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"attrs"}}]},
+        "scopeLogs":[{"scope":{"name":"s"},"logRecords":[
+        {"timeUnixNano":"1700000001000000000","body":{"stringValue":"A"},"attributes":[{"key":"s","value":{"stringValue":"x"}},{"key":"i","value":{"intValue":"5"}},{"key":"d","value":{"doubleValue":1.25}},{"key":"b","value":{"boolValue":true}}]},
+        {"timeUnixNano":"1700000001000000001","body":{"stringValue":"B"},"attributes":[{"key":"bytes","value":{"bytesValue":"AQID"}},{"key":"arr","value":{"arrayValue":{"values":[{"intValue":"1"},{"stringValue":"z"}]}}},{"key":"kv","value":{"kvlistValue":{"values":[{"key":"n","value":{"stringValue":"v"}}]}}},{"key":"empty","value":{}}]},
+        {"timeUnixNano":"1700000001000000002","body":{"stringValue":"C"},"attributes":[{"key":"dup","value":{"stringValue":"1"}},{"key":"dup","value":{"stringValue":"2"}},{"key":"","value":{"stringValue":"emptykey"}},{"key":"日本","value":{"stringValue":"é"}}]},
+        {"timeUnixNano":"1700000001000000003","body":{"stringValue":"D"},"attributes":[{"key":"z","value":{"stringValue":"1"}},{"key":"a","value":{"stringValue":"2"}},{"key":"m","value":{"stringValue":"3"}}]},
+        {"timeUnixNano":"1700000001000000004","body":{"stringValue":"E"}}
+        ]}]}]}
+    expect: { status: 200 }
+  - query: SELECT body, attributes FROM otel_logs WHERE service_name = 'attrs' ORDER BY body
+    expect:
+      rows:
+        - [A, '{"b":true,"d":1.25,"i":5,"s":"x"}']
+        - [B, '{"arr":[1,"z"],"bytes":{"bytes":"AQID"},"empty":null,"kv":{"n":"v"}}']
+        - [C, '{"":"emptykey","dup":"2","日本":"é"}']
+        - [D, '{"a":"2","m":"3","z":"1"}']
+        - [E, '{}']
+    eventually: 30s
+
+  # Trace and span ids, severity and flags.
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: >-
+        {"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"ids"}}]},
+        "scopeLogs":[{"scope":{"name":"s"},"logRecords":[
+        {"timeUnixNano":"1700000002000000000","body":{"stringValue":"lower"},"traceId":"5b8efff798038103d269b633813fc60c","spanId":"eee19b7ec3c1b174"},
+        {"timeUnixNano":"1700000002000000001","body":{"stringValue":"upper"},"traceId":"5B8EFFF798038103D269B633813FC60C","spanId":"EEE19B7EC3C1B174"},
+        {"timeUnixNano":"1700000002000000002","body":{"stringValue":"empty"},"traceId":"","spanId":""},
+        {"timeUnixNano":"1700000002000000003","body":{"stringValue":"zero"},"traceId":"00000000000000000000000000000000","spanId":"0000000000000000"},
+        {"timeUnixNano":"1700000002000000004","body":{"stringValue":"trace only"},"traceId":"5b8efff798038103d269b633813fc60c","spanId":"0000000000000000"},
+        {"timeUnixNano":"1700000002000000005","body":{"stringValue":"sev0"},"severityNumber":0,"severityText":"UNSPECIFIED"},
+        {"timeUnixNano":"1700000002000000006","body":{"stringValue":"sev1"},"severityNumber":1,"severityText":"TRACE"},
+        {"timeUnixNano":"1700000002000000007","body":{"stringValue":"sev24"},"severityNumber":24,"severityText":"FATAL4"},
+        {"timeUnixNano":"1700000002000000008","body":{"stringValue":"flags"},"flags":4294967295,"eventName":"my.event"}
+        ]}]}]}
+    expect: { status: 200 }
+  - query: SELECT body, trace_id, span_id, severity_number, severity_text, flags, event_name FROM otel_logs WHERE service_name = 'ids' ORDER BY body
+    expect:
+      rows:
+        - [empty, null, null, null, null, '0', null]
+        - [flags, null, null, null, null, '4294967295', my.event]
+        - [lower, 5b8efff798038103d269b633813fc60c, eee19b7ec3c1b174, null, null, '0', null]
+        - [sev0, null, null, null, UNSPECIFIED, '0', null]
+        - [sev1, null, null, '1', TRACE, '0', null]
+        - [sev24, null, null, '24', FATAL4, '0', null]
+        - ['trace only', 5b8efff798038103d269b633813fc60c, null, null, null, '0', null]
+        - [upper, 5b8efff798038103d269b633813fc60c, eee19b7ec3c1b174, null, null, '0', null]
+        - [zero, null, null, null, null, '0', null]
+    eventually: 30s
+
+  # The resource: the last service.name, NULL when it is not a string.
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"one"}},{"key":"service.name","value":{"stringValue":"two"}}]},"scopeLogs":[{"scope":{"name":"sc","version":"9","attributes":[{"key":"sa","value":{"stringValue":"1"}}]},"logRecords":[{"timeUnixNano":"1700000003000000000","body":{"stringValue":"R1"}}]}]}]}'
+    expect: { status: 200 }
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"intValue":"5"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000003000000001","body":{"stringValue":"R2"}}]}]}]}'
+    expect: { status: 200 }
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":""}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000003000000002","body":{"stringValue":"R3"}}]}]}]}'
+    expect: { status: 200 }
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000003000000003","body":{"stringValue":"R4"}}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT body, service_name, resource_attributes, scope_name, scope_version, scope_attributes FROM otel_logs WHERE body IN ('R1', 'R2', 'R3', 'R4') ORDER BY body
+    expect:
+      rows:
+        - [R1, two, '{"service.name":"two"}', sc, '9', '{"sa":"1"}']
+        - [R2, null, '{"service.name":5}', null, null, '{}']
+        - [R3, '', '{"service.name":""}', null, null, '{}']
+        - [R4, null, '{}', null, null, '{}']
+    eventually: 30s
+
+  # Times: the record's, else the observed time, else the time it arrived; zero is unset.
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: >-
+        {"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"times"}}]},
+        "scopeLogs":[{"scope":{"name":"s"},"logRecords":[
+        {"timeUnixNano":"1700000004000000000","observedTimeUnixNano":"1700000004500000000","body":{"stringValue":"both"}},
+        {"observedTimeUnixNano":"1700000004500000001","body":{"stringValue":"observed only"}},
+        {"timeUnixNano":1700000004000000002,"body":{"stringValue":"number form"}},
+        {"timeUnixNano":"1","body":{"stringValue":"one ns"}},
+        {"timeUnixNano":"0","observedTimeUnixNano":"1700000004500000003","body":{"stringValue":"zero then observed"}}
+        ]}]}]}
+    expect: { status: 200 }
+  - query: SELECT body, CAST(timestamp AS BIGINT) AS ts, CAST(observed_timestamp AS BIGINT) AS ots FROM otel_logs WHERE service_name = 'times' ORDER BY body
+    expect:
+      rows:
+        - [both, '1700000004000000000', '1700000004500000000']
+        - ['number form', '1700000004000000002', null]
+        - ['observed only', '1700000004500000001', '1700000004500000001']
+        - ['one ns', '1', null]
+        - ['zero then observed', '1700000004500000003', '1700000004500000003']
+    eventually: 30s
+  - query: SELECT count(*) AS n FROM otel_logs WHERE service_name = 'times' AND timestamp > now() - INTERVAL '1' DAY
+    expect: { rows: [['0']] }
+
+  # A time past 2262 cannot be a nanosecond timestamp: that record is rejected
+  # and the other is stored (a partial success); a request whose only record is
+  # such a time is refused.
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"partial"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"9223372036854775807","body":{"stringValue":"max i64 ns"}},{"timeUnixNano":"9223372036854775808","body":{"stringValue":"too late"}}]}]}]}'
+    expect: { status: 200, body-matches: '"rejectedLogRecords":"1"' }
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"refused"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"18446744073709551615","body":{"stringValue":"u64 max"}}]}]}]}'
+    expect: { status: 400, body-contains: rejected }
+  - query: SELECT service_name, body FROM otel_logs WHERE service_name IN ('partial', 'refused') ORDER BY body
+    expect: { rows: [[partial, max i64 ns]] }
+    eventually: 30s
+
+  # Values that are not valid for their field are a 400, and store nothing.
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000005000000000","flags":4294967296,"body":{"stringValue":"flags too big"}}]}]}]}'
+    expect: { status: 400 }
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000005000000001","traceId":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz","body":{"stringValue":"not hex"}}]}]}]}'
+    expect: { status: 400 }
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000005000000002","severityNumber":"SEVERITY_NUMBER_ERROR","body":{"stringValue":"severity name"}}]}]}]}'
+    expect: { status: 400 }
+  - query: SELECT count(*) AS n FROM otel_logs WHERE body IN ('flags too big', 'not hex', 'severity name')
+    expect: { rows: [['0']] }
+  - assert-log: { lacks: [panicked] }

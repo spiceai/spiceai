@@ -1,0 +1,180 @@
+name: sql-json-bodies
+duration: 20s
+tags: [long]
+description: >
+  `POST /v1/sql` takes JSON when Content-Type's media type and subtype are
+  `application/json`, whatever their case or parameters (a charset, a boundary,
+  spaces, a trailing semicolon), and SQL text for every other type, including
+  `text/plain`, `text/html`, `application/octet-stream` and a form type. A JSON
+  body needs a string `sql`; `parameters` may be absent, null, an empty array
+  or object, an array of scalars for `$n` or an object of scalars for `:name`,
+  and keeps booleans, nulls, strings, floats and 64-bit signed integers exact.
+  A missing, null, non-string, empty or duplicated `sql`, nested parameter
+  values, a string or number as `parameters`, too few parameters, two
+  statements, trailing text and a number out of range are each a 400 that
+  names the fault.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sql-json-bodies
+
+steps:
+  - start: {}
+
+  # JSON by media type, in any case and with any parameters.
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT 1 AS one\"}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: '"one":1' }
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT 1 AS one\"}", headers: { content-type: "application/json; charset=utf-8" } }
+    expect: { status: 200, body-contains: '"one":1' }
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT 1 AS one\"}", headers: { content-type: "application/json;charset=UTF-8" } }
+    expect: { status: 200, body-contains: '"one":1' }
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT 1 AS one\"}", headers: { content-type: "Application/JSON" } }
+    expect: { status: 200, body-contains: '"one":1' }
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT 1 AS one\"}", headers: { content-type: "APPLICATION/JSON; CHARSET=UTF-8" } }
+    expect: { status: 200, body-contains: '"one":1' }
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT 1 AS one\"}", headers: { content-type: "application/json ; charset=utf-8" } }
+    expect: { status: 200, body-contains: '"one":1' }
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT 1 AS one\"}", headers: { content-type: "application/json;" } }
+    expect: { status: 200, body-contains: '"one":1' }
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT 1 AS one\"}", headers: { content-type: "application/json; boundary=x" } }
+    expect: { status: 200, body-contains: '"one":1' }
+
+  # Any other media type is SQL text, so a JSON object is not valid SQL.
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT 1 AS one\"}", headers: { content-type: "text/plain" } }
+    expect: { status: 400, body-contains: ParserError }
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT 1 AS one\"}", headers: { content-type: "text/plain; charset=utf-8" } }
+    expect: { status: 400, body-contains: ParserError }
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT 1 AS one\"}", headers: { content-type: "text/html" } }
+    expect: { status: 400, body-contains: ParserError }
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT 1 AS one\"}", headers: { content-type: "application/octet-stream" } }
+    expect: { status: 400, body-contains: ParserError }
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT 1 AS one\"}", headers: { content-type: "application/x-www-form-urlencoded" } }
+    expect: { status: 400, body-contains: ParserError }
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT 1 AS one\"}", headers: { content-type: "application/sql" } }
+    expect: { status: 400, body-contains: ParserError }
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT 1 AS one\"}", headers: { content-type: "text/x-sql" } }
+    expect: { status: 400, body-contains: ParserError }
+  - http: { method: POST, path: /v1/sql, body: 'SELECT 1 AS one' }
+    expect: { status: 200, body-contains: '"one":1' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT 1 AS one", headers: { content-type: "text/plain" } }
+    expect: { status: 200, body-contains: '"one":1' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT 1 AS one", headers: { content-type: "text/plain; charset=utf-8" } }
+    expect: { status: 200, body-contains: '"one":1' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT 1 AS one", headers: { content-type: "text/html" } }
+    expect: { status: 200, body-contains: '"one":1' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT 1 AS one", headers: { content-type: "application/octet-stream" } }
+    expect: { status: 200, body-contains: '"one":1' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT 1 AS one", headers: { content-type: "application/x-www-form-urlencoded" } }
+    expect: { status: 200, body-contains: '"one":1' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT 1 AS one", headers: { content-type: "application/sql" } }
+    expect: { status: 200, body-contains: '"one":1' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT 1 AS one", headers: { content-type: "text/x-sql" } }
+    expect: { status: 200, body-contains: '"one":1' }
+
+  # JSON body shapes.
+  # sql only
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select 1 as one\"}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"one\":1" }
+  # parameters null
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select 1 as one\", \"parameters\": null}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"one\":1" }
+  # parameters empty array
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select 1 as one\", \"parameters\": []}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"one\":1" }
+  # parameters empty object
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select 1 as one\", \"parameters\": {}}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"one\":1" }
+  # positional integer
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select $1 as v\", \"parameters\": [7]}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"v\":7" }
+  # named integer
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select :a as v\", \"parameters\": {\"a\": 7}}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"v\":7" }
+  # positional string
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select $1 as v\", \"parameters\": [\"x\"]}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"v\":\"x\"" }
+  # positional boolean and null
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select $1 as a, $2 as b\", \"parameters\": [true, null]}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"a\":true,\"b\":null" }
+  # positional float
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select $1 as v\", \"parameters\": [1.5]}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"v\":1.5" }
+  # largest signed integer
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select $1 as v\", \"parameters\": [9223372036854775807]}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"v\":9223372036854775807" }
+  # smallest signed integer
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select $1 as v\", \"parameters\": [-9223372036854775808]}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"v\":-9223372036854775808" }
+  # unicode raw
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select '日本' as v\"}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"v\":\"日本\"" }
+  # unicode escape
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select \\u0027x\\u0027 as v\"}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"v\":\"x\"" }
+  # unknown field ignored
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select 1 as one\", \"foo\": 1}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"one\":1" }
+  # trailing newline
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select 1 as one\"}\n", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"one\":1" }
+  # leading whitespace
+  - http: { method: POST, path: /v1/sql, body: "  {\"sql\": \"select 1 as one\"}", headers: { content-type: "application/json" } }
+    expect: { status: 200, body-contains: "\"one\":1" }
+  # too few parameters
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select $1 as a, $2 as b\", \"parameters\": [1]}", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "No value found for placeholder" }
+  # nested array parameter
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select $1 as v\", \"parameters\": [[1, 2]]}", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "Nested arrays or objects" }
+  # nested object parameter
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select $1 as v\", \"parameters\": [{\"a\": 1}]}", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "Nested arrays or objects" }
+  # parameters a string
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select 1\", \"parameters\": \"x\"}", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "Parameters must be a JSON array or an object" }
+  # parameters a number
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select 1\", \"parameters\": 5}", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "Parameters must be a JSON array or an object" }
+  # missing sql
+  - http: { method: POST, path: /v1/sql, body: "{\"parameters\": [1]}", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "missing field `sql`" }
+  # sql null
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": null}", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "expected a string" }
+  # sql a number
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": 5}", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "expected a string" }
+  # sql an array
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": [\"select 1\"]}", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "expected a string" }
+  # empty sql
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"\"}", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "No SQL statements" }
+  # blank sql
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"   \"}", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "No SQL statements" }
+  # duplicate sql field
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select 1 as a\", \"sql\": \"select 2 as a\"}", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "duplicate field" }
+  # empty object
+  - http: { method: POST, path: /v1/sql, body: "{}", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "missing field `sql`" }
+  # empty body
+  - http: { method: POST, path: /v1/sql, body: "", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "Invalid JSON" }
+  # trailing garbage
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select 1 as one\"} xyz", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "trailing characters" }
+  # two statements
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select 1 as a; select 2 as b\"}", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "single SQL statement" }
+  # number out of range
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select $1 as v\", \"parameters\": [1e400]}", headers: { content-type: "application/json" } }
+    expect: { status: 400, body-contains: "number out of range" }
+
+  # The same parameterized query with the charset form of the type.
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select $1 as v\", \"parameters\": [41]}", headers: { content-type: "application/json; charset=utf-8" } }
+    expect: { status: 200, body-contains: '"v":41' }
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"select :n + 1 as v\", \"parameters\": {\"n\": 41}}", headers: { content-type: "Application/JSON" } }
+    expect: { status: 200, body-contains: '"v":42' }

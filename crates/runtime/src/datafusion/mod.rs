@@ -391,6 +391,10 @@ pub enum Error {
     #[snafu(display("The table {table_name} is not writable"))]
     TableNotWritable { table_name: String },
 
+    /// The reason is complete, so it is shown as it is.
+    #[snafu(display("{reason}"))]
+    SchedulerWriteRefused { reason: String },
+
     #[snafu(display("{}", status::read_replica_write_message(dataset, recorded_address)))]
     WriteOnReadReplica {
         dataset: String,
@@ -3791,6 +3795,17 @@ impl DataFusion {
                     table_name: table_reference.to_string(),
                 }
             );
+        }
+
+        // A scheduler holds no acceleration data, so a write that goes only to the
+        // acceleration is refused here, as it is for SQL, and not lost.
+        if let Some(reason) = spice_table::find_layer::<AcceleratedTable>(
+            table_provider.as_ref(),
+            spice_table::LayerWalk::Read,
+        )
+        .and_then(|accelerated| accelerated.scheduler_write_refusal("Write"))
+        {
+            return SchedulerWriteRefusedSnafu { reason }.fail();
         }
 
         let DataUpdate {
@@ -9276,6 +9291,31 @@ pub fn is_schema_mismatch(error: &runtime_query_engine::query_engine::Error) -> 
         .is_some_and(|e| matches!(e, Error::SchemaMismatch { .. }))
 }
 
+/// The reason a write was refused because the node is a cluster scheduler and the table's
+/// writes go only to the acceleration, which the executors hold. Retrying cannot help.
+///
+/// Reads the wrapping `write_data`'s [`QueryEngine`] impl applies, like [`is_schema_mismatch`].
+#[must_use]
+pub fn scheduler_write_refusal(error: &runtime_query_engine::query_engine::Error) -> Option<&str> {
+    let runtime_query_engine::query_engine::Error::WriteData { source, .. } = error else {
+        return None;
+    };
+    let DataFusionError::External(inner) = source else {
+        return None;
+    };
+    scheduler_refusal_reason(inner.downcast_ref::<Error>()?)
+}
+
+/// [`scheduler_write_refusal`] for an error of [`DataFusion::write_data`] or
+/// [`DataFusion::write_data_storing`] itself, not wrapped by the [`QueryEngine`] impl.
+#[must_use]
+pub fn scheduler_refusal_reason(error: &Error) -> Option<&str> {
+    match error {
+        Error::SchedulerWriteRefused { reason } => Some(reason),
+        _ => None,
+    }
+}
+
 /// Where the writer records its completed initial load and replicas read it.
 async fn shared_initial_load_record(
     source: &dyn AccelerationSource,
@@ -9943,6 +9983,34 @@ async fn clear_recreated_acceleration_state(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod scheduler_write_refusal_tests {
+    use super::*;
+
+    fn write_error(source: Error) -> runtime_query_engine::query_engine::Error {
+        runtime_query_engine::query_engine::Error::WriteData {
+            table_ref: "t".to_string(),
+            source: DataFusionError::External(Box::new(source)),
+        }
+    }
+
+    #[test]
+    fn reports_the_reason_of_a_scheduler_refusal_only() {
+        let refused = write_error(Error::SchedulerWriteRefused {
+            reason: "not on a scheduler".to_string(),
+        });
+        assert_eq!(
+            scheduler_write_refusal(&refused),
+            Some("not on a scheduler")
+        );
+
+        let other = write_error(Error::TableNotWritable {
+            table_name: "t".to_string(),
+        });
+        assert_eq!(scheduler_write_refusal(&other), None);
+    }
 }
 
 #[cfg(test)]

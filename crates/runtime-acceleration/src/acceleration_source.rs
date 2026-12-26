@@ -147,6 +147,11 @@ pub trait AccelerationSource: Send + Sync {
     /// Views always return None as they don't support time-based append mode.
     fn time_column(&self) -> Option<&str>;
 
+    /// The divisor that turns nanoseconds into the unit of an integer
+    /// `time_column` (`1_000_000_000` for seconds, `1_000_000` for milliseconds,
+    /// `1` for nanoseconds). `None` when the column is not a unix-epoch integer.
+    fn unix_timestamp_scale(&self) -> Option<u128>;
+
     /// The column whose full-text index an accelerator that keeps one beside
     /// its data (Cayenne in the object-native location) should maintain, or
     /// `None` when this source asks for no such index: no full-text column,

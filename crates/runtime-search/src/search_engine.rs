@@ -528,14 +528,22 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                 cache_key.as_raw_key_in_namespace(cache_provider.hasher(), ns_tag, ns_id)
             };
 
-            let cached = cache_provider
-                .get_raw_key_validated(&raw_cache_key.as_u64(), &|value| {
-                    !cache_provider.tables_changed_since(
-                        value.as_table_refs().as_ref(),
-                        value.read_started_at(),
-                    )
-                })
-                .await;
+            // A bypass never reads the cache, so it must not be counted as a cache request or hit.
+            let cached = if matches!(
+                cache_control,
+                CacheControl::NoCache | CacheControl::Revalidate(_)
+            ) {
+                None
+            } else {
+                cache_provider
+                    .get_raw_key_validated(&raw_cache_key.as_u64(), &|value| {
+                        !cache_provider.tables_changed_since(
+                            value.as_table_refs().as_ref(),
+                            value.read_started_at(),
+                        )
+                    })
+                    .await
+            };
             match (cache_control, cached) {
                 (CacheControl::NoCache | CacheControl::Revalidate(_), _) => {
                     tracing::trace!("Search cache bypass");
@@ -551,11 +559,15 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                         CacheStatus::CacheBypass,
                     )
                 }
+                // An `only-if-cached` request is answered from the cache or refused.
+                (CacheControl::OnlyIfCached(_), None) => {
+                    tracing::trace!("Search cache miss with only-if-cached");
+                    return Err(Error::NotCached {});
+                }
                 (
                     CacheControl::Cache(_)
                     | CacheControl::MaxStale(_, _)
-                    | CacheControl::MinFresh(_, _)
-                    | CacheControl::OnlyIfCached(_),
+                    | CacheControl::MinFresh(_, _),
                     None,
                 ) => {
                     tracing::trace!("Search cache miss");

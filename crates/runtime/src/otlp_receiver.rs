@@ -509,10 +509,144 @@ pub const MAX_JSON_VALUES: usize = 4 * 1024 * 1024;
 
 /// Decodes an OTLP JSON metrics export.
 pub fn decode_json(body: &[u8]) -> Result<ExportMetricsServiceRequest, String> {
+    check_metric_numbers(body)?;
     decode_json_as::<
         opentelemetry_proto_json::tonic::collector::metrics::v1::ExportMetricsServiceRequest,
         _,
     >(body)
+}
+
+/// Rejects a metrics body with a data point or exemplar whose `asInt` or `asDouble` is not a valid
+/// number. The `opentelemetry-proto` JSON mapping flattens the value `oneof` into an `Option`, so
+/// serde swallows such an error and the point would be stored with no value.
+fn check_metric_numbers(body: &[u8]) -> Result<(), String> {
+    serde_json::from_slice::<NumberCheck>(body)
+        .map(|_| ())
+        .map_err(|e| format!("Invalid OTLP JSON body: {e}"))
+}
+
+/// An `asInt` value: a JSON integer, or a string holding one, that fits `i64`.
+struct JsonInt64;
+
+impl<'de> serde::Deserialize<'de> for JsonInt64 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IntVisitor;
+
+        impl serde::de::Visitor<'_> for IntVisitor {
+            type Value = JsonInt64;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an `asInt` that is an i64 integer or a string holding one")
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<JsonInt64, E> {
+                Ok(JsonInt64)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<JsonInt64, E> {
+                i64::try_from(value)
+                    .map(|_| JsonInt64)
+                    .map_err(|_| E::custom(format!("`asInt` {value} is out of range for i64")))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<JsonInt64, E> {
+                value
+                    .parse::<i64>()
+                    .map(|_| JsonInt64)
+                    .map_err(|e| E::custom(format!("`asInt` {value:?} is not an i64: {e}")))
+            }
+        }
+
+        deserializer.deserialize_any(IntVisitor)
+    }
+}
+
+/// An `asDouble` value: a JSON number, or one of the strings the protobuf JSON mapping uses for
+/// `NaN` and the infinities.
+struct JsonDouble;
+
+impl<'de> serde::Deserialize<'de> for JsonDouble {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DoubleVisitor;
+
+        impl serde::de::Visitor<'_> for DoubleVisitor {
+            type Value = JsonDouble;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str(
+                    "an `asDouble` that is a number, \"NaN\", \"Infinity\" or \"-Infinity\"",
+                )
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<JsonDouble, E> {
+                Ok(JsonDouble)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<JsonDouble, E> {
+                Ok(JsonDouble)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<JsonDouble, E> {
+                Ok(JsonDouble)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<JsonDouble, E> {
+                SpecialDouble::from_json_str(value)
+                    .map(|_| JsonDouble)
+                    .ok_or_else(|| E::custom(format!("`asDouble` {value:?} is not a number")))
+            }
+        }
+
+        deserializer.deserialize_any(DoubleVisitor)
+    }
+}
+
+/// The number fields of a data point or exemplar. Other fields are ignored.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(dead_code, reason = "deserialized only to validate the numbers")]
+struct NumberFields {
+    as_int: Option<JsonInt64>,
+    as_double: Option<JsonDouble>,
+    exemplars: Option<Vec<NumberFields>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(dead_code, reason = "deserialized only to validate the numbers")]
+struct PointList {
+    data_points: Option<Vec<NumberFields>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(dead_code, reason = "deserialized only to validate the numbers")]
+struct MetricNumbers {
+    gauge: Option<PointList>,
+    sum: Option<PointList>,
+    histogram: Option<PointList>,
+    exponential_histogram: Option<PointList>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(dead_code, reason = "deserialized only to validate the numbers")]
+struct ScopeNumbers {
+    metrics: Option<Vec<MetricNumbers>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(dead_code, reason = "deserialized only to validate the numbers")]
+struct ResourceNumbers {
+    scope_metrics: Option<Vec<ScopeNumbers>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(dead_code, reason = "deserialized only to validate the numbers")]
+struct NumberCheck {
+    resource_metrics: Option<Vec<ResourceNumbers>>,
 }
 
 /// Decodes an OTLP JSON export with its `opentelemetry-proto` 0.33.1 JSON mapping `J`, then
@@ -523,10 +657,148 @@ where
     P: Message + Default,
 {
     check_json_value_count(body, MAX_JSON_VALUES)?;
-    let request: J =
-        serde_json::from_slice(body).map_err(|e| format!("Invalid OTLP JSON body: {e}"))?;
-    P::decode(request.encode_to_vec().as_slice())
-        .map_err(|e| format!("Invalid OTLP JSON body: {e}"))
+    let invalid = |e: &dyn std::fmt::Display| format!("Invalid OTLP JSON body: {e}");
+    if !SpecialDouble::may_occur_in(body) {
+        let request: J = serde_json::from_slice(body).map_err(|e| invalid(&e))?;
+        return P::decode(request.encode_to_vec().as_slice()).map_err(|e| invalid(&e));
+    }
+
+    // The JSON mapping types reject `"NaN"` and the infinities in most double fields. Decode
+    // finite stand-ins instead, then restore the real values in the encoded protobuf.
+    let mut value: serde_json::Value = serde_json::from_slice(body).map_err(|e| invalid(&e))?;
+    substitute_special_doubles(&mut value)?;
+    let request: J = serde_json::from_value(value).map_err(|e| invalid(&e))?;
+    let mut encoded = request.encode_to_vec();
+    restore_special_doubles(&mut encoded);
+    P::decode(encoded.as_slice()).map_err(|e| invalid(&e))
+}
+
+/// A double that the protobuf JSON mapping writes as a string.
+#[derive(Clone, Copy)]
+enum SpecialDouble {
+    Nan,
+    PositiveInfinity,
+    NegativeInfinity,
+}
+
+impl SpecialDouble {
+    const ALL: [Self; 3] = [Self::Nan, Self::PositiveInfinity, Self::NegativeInfinity];
+
+    const fn json_str(self) -> &'static str {
+        match self {
+            Self::Nan => "NaN",
+            Self::PositiveInfinity => "Infinity",
+            Self::NegativeInfinity => "-Infinity",
+        }
+    }
+
+    fn from_json_str(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.json_str() == text)
+    }
+
+    fn value(self) -> f64 {
+        match self {
+            Self::Nan => f64::NAN,
+            Self::PositiveInfinity => f64::INFINITY,
+            Self::NegativeInfinity => f64::NEG_INFINITY,
+        }
+    }
+
+    /// A finite double with an unlikely bit pattern that stands in for `self` while decoding.
+    fn stand_in(self) -> f64 {
+        f64::from_bits(match self {
+            Self::Nan => 0x2A7F_5A17_C0DE_0001,
+            Self::PositiveInfinity => 0x2A7F_5A17_C0DE_0002,
+            Self::NegativeInfinity => 0x2A7F_5A17_C0DE_0003,
+        })
+    }
+
+    fn from_stand_in_bits(bits: u64) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.stand_in().to_bits() == bits)
+    }
+
+    /// Cheap check that the body has one of the special strings, so other bodies skip the rewrite.
+    fn may_occur_in(body: &[u8]) -> bool {
+        Self::ALL.into_iter().any(|s| {
+            let quoted = format!("\"{}\"", s.json_str());
+            body.windows(quoted.len()).any(|w| w == quoted.as_bytes())
+        })
+    }
+}
+
+/// JSON fields that hold a double, or for `explicitBounds` an array of doubles.
+const DOUBLE_FIELDS: [&str; 6] = [
+    "asDouble",
+    "doubleValue",
+    "sum",
+    "min",
+    "max",
+    "zeroThreshold",
+];
+const DOUBLE_ARRAY_FIELD: &str = "explicitBounds";
+
+/// Replaces special-double strings in double fields with their stand-in numbers. Fails if the body
+/// already holds a stand-in number, which could not be told apart from a substituted one.
+fn substitute_special_doubles(value: &mut serde_json::Value) -> Result<(), String> {
+    use serde_json::Value;
+
+    fn replace(value: &mut Value) {
+        let special = value.as_str().and_then(SpecialDouble::from_json_str);
+        if let Some(number) = special.and_then(|s| serde_json::Number::from_f64(s.stand_in())) {
+            *value = Value::Number(number);
+        }
+    }
+
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                // Check the body's own numbers before a stand-in is put in their place.
+                substitute_special_doubles(child)?;
+                if DOUBLE_FIELDS.contains(&key.as_str()) {
+                    replace(child);
+                } else if key == DOUBLE_ARRAY_FIELD
+                    && let Value::Array(items) = child
+                {
+                    items.iter_mut().for_each(replace);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                substitute_special_doubles(item)?;
+            }
+        }
+        Value::Number(number) => {
+            let reserved = number
+                .as_f64()
+                .is_some_and(|f| SpecialDouble::from_stand_in_bits(f.to_bits()).is_some());
+            if reserved {
+                return Err(
+                    "Invalid OTLP JSON body: number uses a reserved bit pattern".to_string()
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Overwrites each 8-byte stand-in double in `encoded` with the special value it stands for.
+/// A protobuf double is 8 little-endian bytes, so the swap keeps the message layout. A stand-in
+/// pattern inside a string would break its UTF-8, and decoding then fails.
+fn restore_special_doubles(encoded: &mut [u8]) {
+    let mut i = 0;
+    while let Some(window) = encoded.get(i..i + 8) {
+        let bits = u64::from_le_bytes(window.try_into().unwrap_or_default());
+        if let Some(special) = SpecialDouble::from_stand_in_bits(bits) {
+            encoded[i..i + 8].copy_from_slice(&special.value().to_bits().to_le_bytes());
+            i += 8;
+        } else {
+            i += 1;
+        }
+    }
 }
 
 /// Rejects a JSON body with more than `max` values. The check parses without allocating values.
@@ -1150,6 +1422,93 @@ mod tests {
             Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(42))
         );
         assert_eq!(point.attributes[0].key, "route");
+    }
+
+    #[test]
+    fn invalid_metric_numbers_are_rejected() {
+        let body = |point: &str| {
+            format!(
+                r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[{{"name":"m","gauge":{{"dataPoints":[{point}]}}}}]}}]}}]}}"#
+            )
+        };
+        for point in [
+            r#"{"asInt":"abc"}"#,
+            r#"{"asInt":"1.5"}"#,
+            r#"{"asInt":"9223372036854775808"}"#,
+            r#"{"asInt":9223372036854775808}"#,
+            r#"{"asDouble":"x"}"#,
+            r#"{"asInt":"1","exemplars":[{"asInt":"abc"}]}"#,
+        ] {
+            let error = decode_json(body(point).as_bytes()).expect_err(point);
+            assert!(error.starts_with("Invalid OTLP JSON body"), "{error}");
+        }
+        for point in [
+            r#"{"asInt":"-9223372036854775808"}"#,
+            r#"{"asInt":5}"#,
+            r#"{"asDouble":1.5}"#,
+            r#"{"asDouble":2}"#,
+            r#"{"asDouble":"NaN"}"#,
+            r#"{"asDouble":"-Infinity"}"#,
+            r"{}",
+        ] {
+            decode_json(body(point).as_bytes()).expect(point);
+        }
+    }
+
+    #[test]
+    fn special_double_strings_decode_to_real_doubles() {
+        use opentelemetry_proto::tonic::metrics::v1::{metric::Data, number_data_point::Value};
+
+        let body = r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[
+            {"name":"g","gauge":{"dataPoints":[
+              {"timeUnixNano":"1","asDouble":"NaN"},
+              {"timeUnixNano":"1","asDouble":"Infinity"},
+              {"timeUnixNano":"1","asDouble":"-Infinity"},
+              {"timeUnixNano":"1","asDouble":1.5}]}},
+            {"name":"h","histogram":{"dataPoints":[{"timeUnixNano":"1","count":"1","sum":"NaN",
+              "min":"-Infinity","max":"Infinity","explicitBounds":[1.0,"Infinity"],
+              "bucketCounts":["1","0","0"]}]}}]}]}]}"#;
+        let request = decode_json(body.as_bytes()).expect("decodes");
+        let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
+        let Some(Data::Gauge(gauge)) = &metrics[0].data else {
+            panic!("expected a gauge");
+        };
+        let values: Vec<f64> = gauge
+            .data_points
+            .iter()
+            .map(|p| match p.value {
+                Some(Value::AsDouble(v)) => v,
+                _ => panic!("expected a double"),
+            })
+            .collect();
+        assert!(values[0].is_nan());
+        assert_eq!(values[1..], [f64::INFINITY, f64::NEG_INFINITY, 1.5]);
+        let Some(Data::Histogram(histogram)) = &metrics[1].data else {
+            panic!("expected a histogram");
+        };
+        let point = &histogram.data_points[0];
+        assert!(point.sum.is_some_and(f64::is_nan));
+        assert_eq!(point.min, Some(f64::NEG_INFINITY));
+        assert_eq!(point.max, Some(f64::INFINITY));
+        assert_eq!(point.explicit_bounds, [1.0, f64::INFINITY]);
+    }
+
+    #[test]
+    fn special_double_strings_are_accepted_in_log_bodies() {
+        use opentelemetry_proto::tonic::common::v1::any_value::Value;
+
+        let body = r#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[
+            {"body":{"doubleValue":"-Infinity"},
+             "attributes":[{"key":"v","value":{"doubleValue":"NaN"}}]}]}]}]}"#;
+        let request = <LogsIngestService as Signal>::decode_json(body.as_bytes()).expect("decodes");
+        let record = &request.resource_logs[0].scope_logs[0].log_records[0];
+        let body = record.body.as_ref().and_then(|b| b.value.as_ref());
+        assert_eq!(body, Some(&Value::DoubleValue(f64::NEG_INFINITY)));
+        let attribute = record.attributes[0]
+            .value
+            .as_ref()
+            .and_then(|v| v.value.as_ref());
+        assert!(matches!(attribute, Some(Value::DoubleValue(v)) if v.is_nan()));
     }
 
     #[test]
