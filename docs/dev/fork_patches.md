@@ -1384,7 +1384,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**148 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**149 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1505,6 +1505,8 @@ They are not equal in consequence; this is the order to close them in.
    no end if lost. The fork's `test-rpc-transport` checks the setting on both ends; a guard
    here would need a peer that stops answering with its socket open, which needs root to
    simulate.
+   The same holds for `mistral.rs`'s sysinfo 0.38.4 (spiceai/mistral.rs#62): without it a model that runs on the CPU
+   of a Mac with much compressed memory fails to load, which a guard here would need such a Mac for.
 11. `orc-rust` in-codec decode allowance — losing it lets one compressed metadata
    chunk decode in full before the stream is rejected. A guard needs a memory
    measurement around one ORC open; the rejection itself is guarded.
