@@ -105198,6 +105198,136 @@ mod tests {
         }
     }
 
+    /// A `DELETE` statement counts a row whose date is past the nanoseconds a
+    /// timestamp counts, and removes it, whichever type of date the time
+    /// column has: the filter of the period fails on the row, so the row is
+    /// not known to be hidden.
+    ///
+    /// Each table holds one file of ids 1 to 64, each after the cutoff but id
+    /// 6, before it, id 10, with no time, id 37, 2262-04-11, the last day a
+    /// timestamp counts, id 38, the day after it, and id 39, 9999-12-31. The
+    /// cutoff is 2020-01-01T00:00:00Z.
+    ///
+    /// The filter of a `Date32` is asked twice of rows it fails on. The
+    /// filter of a `Date64` is asked itself, of halves of the rows down to the
+    /// row it fails on: the `TRY_CAST` of the cast it holds is not NULL where
+    /// the cast fails.
+    #[tokio::test]
+    async fn a_delete_statement_counts_a_date_past_the_range_of_a_timestamp() {
+        use crate::provider::delete::ShownFilterAsks;
+        use arrow::array::Int64Array;
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::{col, lit};
+        use util::session_state::with_statement_delete;
+
+        const CUTOFF_SECONDS: i64 = 1_577_836_800;
+        /// 2262-04-11, in days from 1970.
+        const LAST_DAY: i64 = 106_751;
+        let days: Vec<Option<i64>> = (1..=64)
+            .map(|id| match id {
+                6 => Some(CUTOFF_SECONDS / 86_400 - 1),
+                10 => None,
+                37 => Some(LAST_DAY),
+                38 => Some(LAST_DAY + 1),
+                39 => Some(2_932_896),
+                _ => Some(CUTOFF_SECONDS / 86_400 + 1),
+            })
+            .collect();
+        // (the type, its units in a day, the askings of the row of 9999 alone,
+        // the askings of the 63 rows left: for a `Date64` the 63 rows and no
+        // row, then each half of the 63, 32, 16, 8, 4 and 2 rows that hold
+        // id 38)
+        for (time, in_a_day, askings_of_one, askings_of_the_rest) in [
+            (DataType::Date32, 1, 2, 2),
+            (DataType::Date64, 86_400_000, 1, 14),
+        ] {
+            let ctx = SessionContext::new();
+            let statement =
+                SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+            let name = format!("past_the_range_of_{time:?}").to_lowercase();
+            let (provider, catalog, _dir) = create_table_with_a_fixed_cutoff_in(
+                &name,
+                time.clone(),
+                None,
+                (CUTOFF_SECONDS + 3600) * 1_000_000_000,
+                ctx.runtime_env(),
+                VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    inline_max_buffer_bytes: 0,
+                    compaction_background_interval_ms: 3_600_000,
+                    ..VortexConfig::default()
+                },
+                FixedCutoffKey::None,
+            )
+            .await;
+            let counts: Vec<Option<i64>> = days
+                .iter()
+                .map(|day| day.map(|day| day * in_a_day))
+                .collect();
+            let times =
+                arrow::compute::cast(&Int64Array::from(counts), &time).expect("times of the type");
+            insert_time_files(&provider, &[(1, times)]).await;
+            assert_eq!(
+                stored_ids(&catalog, &name, &ctx).await,
+                (1..=64).collect::<Vec<_>>(),
+                "{name}"
+            );
+
+            provider.take_delete_shown_filter_asks();
+            let plan = provider
+                .delete_from(&statement.state(), vec![col("id").eq(lit(39_i64))])
+                .await
+                .expect("delete plan");
+            let counted = update_count(
+                &collect(plan, statement.task_ctx())
+                    .await
+                    .expect("a date past the range fails no DELETE"),
+            );
+            assert_eq!(counted, 1, "{name}: the row of 9999-12-31");
+            assert_eq!(
+                provider.take_delete_shown_filter_asks(),
+                ShownFilterAsks {
+                    evaluations: askings_of_one,
+                    rows: 1
+                },
+                "{name}: the row of 9999-12-31"
+            );
+            assert_eq!(
+                stored_ids(&catalog, &name, &ctx).await,
+                (1..=64).filter(|id| *id != 39).collect::<Vec<_>>(),
+                "{name}"
+            );
+
+            let plan = provider
+                .delete_from(&statement.state(), vec![col("id").gt(lit(0_i64))])
+                .await
+                .expect("delete plan");
+            let counted = update_count(
+                &collect(plan, statement.task_ctx())
+                    .await
+                    .expect("a date past the range fails no DELETE"),
+            );
+            assert_eq!(
+                counted, 62,
+                "{name}: every row left but the one before the cutoff"
+            );
+            assert_eq!(
+                provider.take_delete_shown_filter_asks(),
+                ShownFilterAsks {
+                    evaluations: askings_of_the_rest,
+                    rows: 63
+                },
+                "{name}: the rows left, with 2262-04-12 among them"
+            );
+            assert_eq!(
+                stored_ids(&catalog, &name, &ctx).await,
+                Vec::<i64>::new(),
+                "{name}"
+            );
+        }
+    }
+
     /// Inserts each `(first id, times)` as one data file of consecutive ids.
     async fn insert_time_files(
         provider: &CayenneTableProvider,
