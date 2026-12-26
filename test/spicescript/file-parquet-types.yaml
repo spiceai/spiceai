@@ -138,17 +138,18 @@ steps:
           TIMESTAMPTZ '1969-01-01 00:00:00+00' + g * INTERVAL 1 HOUR AS tz,
           repeat('prefix-', 20) || lpad(g::VARCHAR, 6, '0') AS s,
           CASE WHEN g % 777 = 0 THEN NULL WHEN g IN (13000, 17000) THEN 'NaN'::DOUBLE
-               WHEN g = 5 THEN -0.0 ELSE (g - 10000) * 1.5 END AS f
+               WHEN g = 5 THEN '-0.0'::DOUBLE ELSE (g - 10000) * 1.5 END AS f
         FROM range(1, 20001) r(g);
         COPY (SELECT * FROM staged_big ORDER BY "Id") TO '${instance.dir}/big.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2000);
         CREATE VIEW big AS SELECT * FROM read_parquet('${instance.dir}/big.parquet');
-  # The fixture is what the filters below assume: ten row groups, and NaN in two.
+  # The fixture is what the filters below assume: ten row groups, NaN in two,
+  # and one negative zero.
   - source-query:
       src: SELECT count(DISTINCT row_group_id) FROM parquet_metadata('${instance.dir}/big.parquet')
     expect: { rows: [[10]] }
   - source-query:
-      src: SELECT count(*), count(f), count(*) FILTER (WHERE isnan(f)) FROM big
-    expect: { rows: [[20000, 19975, 2]] }
+      src: SELECT count(*), count(f), count(*) FILTER (WHERE isnan(f)), count(*) FILTER (WHERE f = 0 AND signbit(f)) FROM big
+    expect: { rows: [[20000, 19975, 2, 1]] }
   - start: {}
 
   # The Arrow type each Parquet logical type names: the integer's width and
@@ -224,7 +225,7 @@ steps:
   - query: SELECT "Id" FROM ids WHERE t_uuid = X'123e4567e89b12d3a456426614174000'
     oracle-sql: SELECT "Id" FROM ids WHERE t_uuid = '123e4567-e89b-12d3-a456-426614174000'
     expect: { oracle: src }
-  - query: SELECT "Id", array_length(t_list_int) AS n, t_list_int[1] AS a, t_list_int[2] AS b, t_list_int[4] AS c FROM t ORDER BY "Id"
+  - query: SELECT "Id", array_length(t_list_int) AS n, t_list_int[1] AS a, t_list_int[2] AS b, t_list_int[3] AS c, t_list_int[4] AS d FROM t ORDER BY "Id"
     protocols: [flight, flightsql, http]
     expect: { oracle: src }
   - query: SELECT "Id", unnest(t_list_int) AS e FROM t
@@ -242,7 +243,12 @@ steps:
     expect: { oracle: src }
   - query: SELECT "Id", unnest(map_keys(t_map)) AS k, unnest(map_values(t_map)) AS v FROM t
     expect: { oracle: src }
-  - query: SELECT "Id", array_length(t_list_list) AS n, array_length(t_list_list[1]) AS n1, t_list_list[2] IS NULL AS z2, t_list_list[2][2] AS e FROM t ORDER BY "Id"
+  # Each element by its position: the unnested rows alone would agree for
+  # lists that hold the same elements in other places.
+  - query: >-
+      SELECT "Id", array_length(t_list_list) AS n, array_length(t_list_list[1]) AS n1, array_length(t_list_list[2]) AS n2,
+      t_list_list[2] IS NULL AS z2, t_list_list[1][1] AS e11, t_list_list[2][1] AS e21, t_list_list[2][2] AS e22,
+      t_list_list[3] IS NULL AS z3 FROM t ORDER BY "Id"
     protocols: [flight, flightsql, http]
     expect: { oracle: src }
   - query: SELECT "Id", unnest(unnest(t_list_list)) AS e FROM t
@@ -266,6 +272,9 @@ steps:
     expect: { oracle: src }
   - query: SELECT "Id", f FROM big WHERE f > 14990
     comparison: exact
+    expect: { oracle: src }
+  # The comparison reads 0.0 and -0.0 as equal, so the sign is compared as text.
+  - query: SELECT "Id", CAST(f AS VARCHAR) AS v FROM big WHERE "Id" IN (5, 10000)
     expect: { oracle: src }
   - query: SELECT "Id" FROM big WHERE isnan(f)
     expect: { oracle: src }
