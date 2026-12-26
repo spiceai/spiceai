@@ -8,7 +8,8 @@ description: >
   and adds the provider's token counts to `llm_prompt_tokens_total` and
   `llm_completion_tokens_total`. `llm_internal_request_duration_ms` of a
   streamed answer, on Chat Completions and on Responses, includes the wait for
-  the provider to start it. runtime.task_history records each completion
+  the provider to start it. A streamed answer with no usage is counted too, and
+  one with running usage on every chunk is counted once. runtime.task_history records each completion
   as an `ai_completion` task whose parent is the request's `ai_chat` task. A
   mock server stands in for the provider and answers with token
   counts no other request uses, so each number traces back to one answer.
@@ -112,6 +113,45 @@ steps:
   # The provider takes 200 ms to start its answer, and that wait is part of the request's duration.
   - wait-metric: { name: llm_internal_request_duration_ms_sum, labels: { model: m, stream: 'true' }, above: 150, timeout: 5s }
 
+  # A provider that sends no usage: the completion is still counted and timed, with no tokens.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          delay-ms: 200
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c-bare\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"bare answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+  - mark-metrics: before-bare
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "marker-bare"}]}'
+    expect: { status: 200, body-contains: bare answer }
+  - wait-metric: { name: llm_requests, labels: { model: m, stream: 'true' }, increased-by: 1, since: before-bare, timeout: 5s }
+  - wait-metric: { name: llm_internal_request_duration_ms_sum, labels: { model: m, stream: 'true' }, above: 350, timeout: 5s }
+  - wait-metric: { name: llm_completion_tokens_total, labels: { model: m, stream: 'true' }, increased-at-most: 0, since: before-bare }
+
+  # A provider that sends running usage on every chunk: one completion, with the last counts.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c-run\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"running \"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":1,\"total_tokens\":20}}\n\ndata: {\"id\":\"c-run\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"usage\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":2,\"total_tokens\":21}}\n\ndata: [DONE]\n\n"
+  - mark-metrics: before-running
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "marker-running"}]}'
+    expect: { status: 200, body-contains: usage }
+  - wait-metric: { name: llm_requests, labels: { model: m, stream: 'true' }, increased-by: 1, since: before-running, timeout: 5s }
+  - wait-metric: { name: llm_prompt_tokens_total, labels: { model: m, stream: 'true' }, increased-by: 19, since: before-running, timeout: 5s }
+  - wait-metric: { name: llm_completion_tokens_total, labels: { model: m, stream: 'true' }, increased-by: 2, since: before-running, timeout: 5s }
+
   # Each completion is an `ai_completion` task whose parent is the request's `ai_chat` task.
   - query: >-
       SELECT p.task AS parent, c.labels['stream'] AS stream, strpos(c.input, 'marker-sync') > 0 AS sync_input,
@@ -123,11 +163,13 @@ steps:
       rows:
         - ['ai_chat', 'false', 'true', 'false', 'true']
         - ['ai_chat', 'true', 'false', 'true', 'true']
+        - ['ai_chat', 'true', 'false', 'false', 'true']
+        - ['ai_chat', 'true', 'false', 'false', 'true']
 
   # The CLI steps that reach the model run after the checks above, so their
   # completions cannot change the task history those checks read. So far the
-  # model has had three chat completions: the health check, the plain one and
-  # the streamed one. The Responses API answers with a stream of one text delta.
+  # model has had five chat completions: the health check, the plain one and
+  # the three streamed ones. The Responses API answers with a stream of one text delta.
   - source-exec:
       api:
         # `|+` keeps the blank line that ends the last event.
@@ -148,7 +190,7 @@ steps:
             data: {"type":"response.completed","sequence_number":2,"response":{"created_at":1,"id":"resp_1","model":"gpt-4o-mini","object":"response","output":[],"status":"completed"}}
 
   - source-query: { api: count /v1/chat/completions }
-    expect: { rows: [['3']] }
+    expect: { rows: [['5']] }
   # The runtime's own Responses stream for the model ends with its terminal
   # event, which the CLI waits for.
   - http: { method: POST, path: /v1/responses, headers: { content-type: application/json }, body: '{"model":"m","input":"hi","stream":true}' }
@@ -161,7 +203,7 @@ steps:
   - source-query: { api: count /v1/responses }
     expect: { rows: [['2']] }
   - source-query: { api: count /v1/chat/completions }
-    expect: { rows: [['3']] }
+    expect: { rows: [['5']] }
 
   # nsql asks the model for SQL with one chat completion; this answer, added
   # last, is the one it gets.
@@ -178,4 +220,4 @@ steps:
     input: "all rows\n"
     output-contains: ' 3 rows.'
   - source-query: { api: count /v1/chat/completions }
-    expect: { rows: [['4']] }
+    expect: { rows: [['6']] }

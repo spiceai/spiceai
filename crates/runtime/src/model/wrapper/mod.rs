@@ -320,6 +320,21 @@ struct TracedChatCompletionStream<S> {
     model_public_name: String,
     started: Instant,
     labels: Vec<KeyValue>,
+    usage: Option<CompletionUsage>,
+    metrics_recorded: bool,
+}
+
+impl<S> TracedChatCompletionStream<S> {
+    /// Counts the request once, however its stream ends.
+    fn record_metrics(&mut self, is_failure: bool) {
+        if std::mem::replace(&mut self.metrics_recorded, true) {
+            return;
+        }
+        handle_metrics(self.started.elapsed(), is_failure, &self.labels);
+        if let Some(usage) = &self.usage {
+            handle_token_metrics(usage.prompt_tokens, usage.completion_tokens, &self.labels);
+        }
+    }
 }
 
 impl<S> TracedChatCompletionStream<S>
@@ -340,6 +355,8 @@ where
             model_public_name,
             started,
             labels,
+            usage: None,
+            metrics_recorded: false,
         }
     }
 }
@@ -369,28 +386,29 @@ where
                         cached_tokens = %cached_tokens(&usage),
                         "labels"
                     );
-
-                    // Usage should be on last message, so we can add latency metrics here.
-                    handle_metrics(self.started.elapsed(), false, &self.labels);
-                    handle_token_metrics(
-                        usage.prompt_tokens,
-                        usage.completion_tokens,
-                        &self.labels,
-                    );
+                    self.usage = Some(usage);
                 }
                 Poll::Ready(Some(Ok(item)))
             }
             Poll::Ready(Some(Err(e))) => {
-                handle_metrics(self.started.elapsed(), true, &self.labels);
+                self.record_metrics(true);
                 Poll::Ready(Some(Err(e)))
             }
-            other => other,
+            Poll::Ready(None) => {
+                self.record_metrics(false);
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
 
 impl<S> Drop for TracedChatCompletionStream<S> {
     fn drop(&mut self) {
+        // A reader may stop at the usage chunk, which ends an answer, without polling for the end.
+        if self.usage.is_some() {
+            self.record_metrics(false);
+        }
         if let Ok(output) = self.accumulated_response.lock() {
             let _guard = self.span.enter();
             if let Ok(resp_str) = serde_json::to_string(&*output) {
