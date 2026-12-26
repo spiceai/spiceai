@@ -244,7 +244,7 @@ impl TeiEmbed {
         .await
         .map_err(|e| Error::FailedToInstantiateEmbeddingModel {
             source: format!(
-                "Cannot start the model: its weights are damaged, Spice does not support its architecture (`model_type` '{}'), or this device cannot run it. The error logged before this one says which. {e}.",
+                "Cannot start the model (`model_type` '{}'). The error logged before this one gives the cause. Check the model's weights and `config.json`, and that this device can run it. {e}.",
                 config.model_type
             )
             .into(),

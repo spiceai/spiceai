@@ -191,10 +191,10 @@ steps:
         - "Failed to load Embedding Model no_files\\..* The model weights '[^']*/model\\.safetensors' need a `config\\.json`, and the model has none\\. List it in the model's `files`\\."
         - "Failed to load Embedding Model no_weights\\..* Cannot read '/no/such/model\\.safetensors': No such file or directory"
         - "Failed to load Embedding Model gguf\\..* Cannot load the model weights '/no/such/model\\.gguf'\\. Point `from` at a file named `model\\.safetensors` or `pytorch_model\\.bin`\\."
-        - "Failed to load Embedding Model bad_weights\\..* Cannot start the model: its weights are damaged, Spice does not support its architecture \\(`model_type` 'bert'\\), or this device cannot run it\\. The error logged before this one says which\\."
+        - "Failed to load Embedding Model bad_weights\\..* Cannot start the model \\(`model_type` 'bert'\\)\\. The error logged before this one gives the cause\\."
         - "Failed to load Embedding Model bad_config\\..* The model's `config\\.json` is not valid: "
         - "Failed to load Embedding Model bad_tokenizer\\..* The model's `tokenizer\\.json` is not valid: "
-        - 'Could not start Candle backend: .*header too small'
+        - 'Could not start Candle backend: .*header too large'
       lacks:
         - "No 'config_path' parameter"
     eventually: 60s
