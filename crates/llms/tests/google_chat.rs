@@ -591,6 +591,9 @@ async fn a_missing_or_unfinished_answer_is_an_error() {
 
     let unfinished =
         json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "par"}]}}]});
+    for reply in [json!({"candidates": [{}]}), unfinished.clone()] {
+        assert_eq!(refused(complete(reply).await).message, cut_short);
+    }
     for (events, chunks_before, message) in [
         (vec![], 0, no_answer),
         (vec![usage_only], 0, no_answer),

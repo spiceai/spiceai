@@ -618,6 +618,9 @@ fn convert_google_response_to_openai(
                 candidate.finish_message.as_deref(),
                 !answer.tool_calls.is_empty(),
             )?;
+            if finish_reason.is_none() {
+                return Err(openai_api_error(CUT_SHORT));
+            }
             Ok(ChatChoice {
                 index,
                 message: ChatCompletionResponseMessage {
@@ -1019,7 +1022,10 @@ mod tests {
     #[test]
     fn a_reply_without_thoughts_has_no_reasoning_content() {
         let response: GenerateContentResponse = serde_json::from_value(serde_json::json!({
-            "candidates": [{"content": {"role": "model", "parts": [{"text": "42"}]}}]
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "42"}]},
+                "finishReason": "STOP"
+            }]
         }))
         .expect("a response");
         let response = convert_google_response_to_openai(response, "gemini-2.5-flash")
