@@ -52463,20 +52463,126 @@ impl CayenneTableProvider {
 
         batches
             .into_iter()
-            .map(|batch| {
-                arrow_tools::record_batch::try_cast_to(batch, Arc::clone(&live_schema)).map_err(
-                    |e| super::Error::DataValidation {
+            .map(|batch| self.adapt_stored_batch_to(batch, &live_schema, "Inlined"))
+            .collect()
+    }
+
+    /// `batch`, `stored` rows this table wrote under an earlier schema, laid
+    /// out as `live_schema`: a column the schema added is NULL and a widened
+    /// column is cast. The rows, and their order, are those of `batch`.
+    fn adapt_stored_batch_to(
+        &self,
+        batch: RecordBatch,
+        live_schema: &SchemaRef,
+        stored: &str,
+    ) -> Result<RecordBatch> {
+        let rows = batch.num_rows();
+        let adapted = arrow_tools::record_batch::try_cast_to(batch, Arc::clone(live_schema))
+            .map_err(|e| super::Error::DataValidation {
+                table: self.table_metadata.table_name.clone(),
+                message: format!(
+                    "{stored} rows were written under an earlier schema that cannot be \
+                     read under the current one: {e}. Set 'on_schema_change: \
+                     drop_and_recreate' to rebuild the acceleration on an incompatible \
+                     schema change. See: https://spiceai.org/docs/components/data-accelerators"
+                ),
+            })?;
+        ensure!(
+            adapted.num_rows() == rows,
+            InternalSnafu {
+                table: self.table_metadata.table_name.clone(),
+                message: format!(
+                    "{stored} rows read under the current schema are {} rows, not the {rows} stored",
+                    adapted.num_rows()
+                ),
+            }
+        );
+        Ok(adapted)
+    }
+
+    /// `batch`, a batch of the in-memory tier, laid out as `live_schema`, the
+    /// table's, for the filters a delete plans against that schema.
+    ///
+    /// The tier keeps the rows written before a column was widened as they
+    /// were written, and a filter of the table's types fails on them, or
+    /// reads another column where one was added. A batch that has the schema
+    /// already is borrowed: one comparison of the fields, no cast and no copy.
+    /// The batch the tier holds is not changed.
+    fn mem_tier_batch_as<'batch>(
+        &self,
+        batch: &'batch RecordBatch,
+        live_schema: &SchemaRef,
+    ) -> Result<Cow<'batch, RecordBatch>> {
+        if batch.schema_ref().fields() == live_schema.fields() {
+            return Ok(Cow::Borrowed(batch));
+        }
+        self.adapt_stored_batch_to(batch.clone(), live_schema, "In-memory")
+            .map(Cow::Owned)
+    }
+
+    /// The columns, by their place in the schema `filters` were planned
+    /// against, that the filters read.
+    fn columns_read_by(filters: &[Arc<dyn PhysicalExpr>]) -> Vec<usize> {
+        let mut columns: Vec<usize> = filters
+            .iter()
+            .flat_map(datafusion_physical_expr::utils::collect_columns)
+            .map(|column| column.index())
+            .collect();
+        columns.sort_unstable();
+        columns.dedup();
+        columns
+    }
+
+    /// [`Self::mem_tier_batch_as`] for the filters that decide which rows a
+    /// statement removes or replaces (`decides`), which read the columns
+    /// `read` of `live_schema`.
+    ///
+    /// # Errors
+    ///
+    /// A column the filters read holds a value the column's type cannot
+    /// hold, which reads as NULL under the table's schema (a timestamp too
+    /// far from 1970 for a finer unit): the filters cannot decide that row.
+    /// A column they do not read is not looked at.
+    fn mem_tier_batch_decided_as<'batch>(
+        &self,
+        batch: &'batch RecordBatch,
+        live_schema: &SchemaRef,
+        read: &[usize],
+        decides: crate::provider::WidenedValueDecides,
+    ) -> Result<Cow<'batch, RecordBatch>> {
+        let adapted = self.mem_tier_batch_as(batch, live_schema)?;
+        if let Cow::Owned(adapted) = &adapted {
+            for &column in read {
+                let (Some(field), Some(read_as)) = (
+                    live_schema.fields().get(column),
+                    adapted.columns().get(column),
+                ) else {
+                    return InternalSnafu {
                         table: self.table_metadata.table_name.clone(),
                         message: format!(
-                            "Inlined rows were written under an earlier schema that cannot be \
-                             read under the current one: {e}. Set 'on_schema_change: \
-                             drop_and_recreate' to rebuild the acceleration on an incompatible \
-                             schema change. See: https://spiceai.org/docs/components/data-accelerators"
+                            "A filter reads column {column} of a schema of {} columns",
+                            live_schema.fields().len()
                         ),
-                    },
-                )
-            })
-            .collect()
+                    }
+                    .fail();
+                };
+                // A column the schema added since has no stored value to lose.
+                let Some(stored) = batch.column_by_name(field.name()) else {
+                    continue;
+                };
+                ensure!(
+                    read_as.logical_null_count() <= stored.logical_null_count(),
+                    crate::provider::UndecidableWidenedValueSnafu {
+                        decides,
+                        table: self.table_metadata.table_name.clone(),
+                        column: field.name().clone(),
+                        stored: stored.data_type().clone(),
+                        current: field.data_type().clone(),
+                    }
+                );
+            }
+        }
+        Ok(adapted)
     }
 
     /// [`Self::decode_and_filter_inlined_entry`] for each of `entries`, in parallel on
@@ -54958,12 +55064,20 @@ impl CayenneTableProvider {
             // An unfiltered delete may remove the entire tier.
             return Ok(());
         }
+        let live_schema = self.table_schema();
+        let read_columns = Self::columns_read_by(&physical);
         for shard in self.mem_tier.shards() {
             let current = shard.load_full();
             for segment in current.segments.iter() {
                 for batch in segment.batches.iter() {
+                    let batch = self.mem_tier_batch_decided_as(
+                        batch,
+                        &live_schema,
+                        &read_columns,
+                        crate::provider::WidenedValueDecides::Append,
+                    )?;
                     if self
-                        .delete_match_mask(batch, &physical)?
+                        .delete_match_mask(&batch, &physical)?
                         .is_some_and(|matched| matched.true_count() > 0)
                     {
                         return Ok(());
@@ -57824,13 +57938,20 @@ impl CayenneTableProvider {
         // Count the visible rows removed BEFORE the clear empties the segments
         // (write_lock held by the caller, so no append lands in between).
         let mut rows = DeletedRows::default();
+        let live_schema = self.table_schema();
         for shard in self.mem_tier.shards().iter().map(ArcSwap::load_full) {
             if shard.is_empty() || shard.segments.is_empty() {
                 continue;
             }
             for batch in self.visible_mem_tier_batches(&shard, None)? {
                 rows.removed = rows.removed.saturating_add(batch.num_rows() as u64);
-                let shown = Self::shown_row_count(&batch, shown.as_ref());
+                let shown = match shown.as_ref() {
+                    Some(shown) => {
+                        let asked = self.mem_tier_batch_as(&batch, &live_schema)?;
+                        Self::shown_row_count(&asked, Some(shown))
+                    }
+                    None => batch.num_rows(),
+                };
                 rows.shown = rows.shown.saturating_add(shown as u64);
             }
         }
@@ -57931,6 +58052,10 @@ impl CayenneTableProvider {
             return Ok(DeletedRows::default());
         }
 
+        // The caller holds `write_lock`, which a live widening takes before it
+        // changes the schema.
+        let live_schema = self.table_schema();
+        let read_columns = Self::columns_read_by(&physical_filters);
         let mut visible_deleted: u64 = 0;
         let mut shown_deleted: u64 = 0;
         let mut raw_removed: u64 = 0;
@@ -57958,7 +58083,15 @@ impl CayenneTableProvider {
             let mut shard_visible: u64 = 0;
             let mut shard_shown: u64 = 0;
             let (next, removed) = current.retain_rows(|batch, data_sequence| {
-                let Some(matched) = self.delete_match_mask(batch, &physical_filters)? else {
+                // The filters are planned for the table's schema. The mask has a
+                // row for each row of `batch`, which is filtered as it is stored.
+                let asked = self.mem_tier_batch_decided_as(
+                    batch,
+                    &live_schema,
+                    &read_columns,
+                    crate::provider::WidenedValueDecides::DeleteOrUpdate,
+                )?;
+                let Some(matched) = self.delete_match_mask(&asked, &physical_filters)? else {
                     return Ok(batch.clone());
                 };
                 let match_count = matched.true_count();
@@ -57999,7 +58132,13 @@ impl CayenneTableProvider {
                     match visible {
                         Some(visible) => (
                             visible.num_rows(),
-                            Self::shown_row_count(&visible, shown.as_ref()),
+                            match shown.as_ref() {
+                                Some(shown) => {
+                                    let asked = self.mem_tier_batch_as(&visible, &live_schema)?;
+                                    Self::shown_row_count(&asked, Some(shown))
+                                }
+                                None => visible.num_rows(),
+                            },
                         ),
                         None => (0, 0),
                     }
@@ -79387,6 +79526,906 @@ mod tests {
             matches!(err, Error::MemTierLimitExceeded { .. }),
             "expected MemTierLimitExceeded, got: {err:?}"
         );
+    }
+
+    /// A table of an id and a column `v` of the type `value` that keeps its
+    /// rows in memory, of at most `max_bytes` when given.
+    async fn create_memory_table_with_a_value_column(
+        name: &str,
+        value: &DataType,
+        max_bytes: Option<u64>,
+        runtime_env: Arc<RuntimeEnv>,
+    ) -> (CayenneTableProvider, tempfile::TempDir) {
+        let mut config = VortexConfig {
+            memory_mode: true,
+            cdc_mem_tier_shards: 1,
+            ..VortexConfig::default()
+        };
+        if let Some(max_bytes) = max_bytes {
+            config.cdc_mem_tier_max_bytes = i64::try_from(max_bytes).expect("cap fits");
+        }
+        create_cayenne_table_with_config(
+            name,
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("v", value.clone(), true),
+            ])),
+            config,
+            vec![],
+            runtime_env,
+        )
+        .await
+    }
+
+    /// Writes rows of `ids` and `values`, a column `column` of the type of
+    /// `values`, to a table that keeps its rows in memory.
+    async fn write_to_memory(
+        provider: &CayenneTableProvider,
+        ids: &[i64],
+        column: &str,
+        values: arrow::array::ArrayRef,
+    ) {
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new(column, values.data_type().clone(), true),
+            ])),
+            vec![
+                Arc::new(arrow::array::Int64Array::from(ids.to_vec())),
+                values,
+            ],
+        )
+        .expect("rows");
+        let bytes = batch.get_array_memory_size() as u64;
+        provider
+            .write_batches_memory_mode(
+                vec![batch],
+                bytes,
+                false,
+                &crate::provider::on_conflict::OnConflictDeletions::default(),
+            )
+            .await
+            .expect("rows written to memory");
+    }
+
+    /// Widens the second column of `provider`, `column`, to the type `wide`
+    /// while the table is open.
+    async fn widen_live(provider: &CayenneTableProvider, column: &str, wide: &DataType) {
+        let SchemaEvolution::Widening(plan) = classify(
+            &provider.table_schema(),
+            &Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new(column, wide.clone(), true),
+            ]),
+            &EvolutionContext {
+                constraint_columns: &[],
+            },
+        ) else {
+            panic!("to {wide} must be a widening");
+        };
+        provider
+            .evolve_schema_live(&plan)
+            .await
+            .expect("column widened");
+    }
+
+    /// The id and the second column, as text, of each row a scan of
+    /// `provider` shows, in id order.
+    async fn scan_ids_and_values(
+        provider: &CayenneTableProvider,
+    ) -> std::result::Result<Vec<(i64, Option<String>)>, String> {
+        use arrow::array::{Array, Int64Array, StringArray};
+
+        let ctx = SessionContext::new();
+        let plan = provider
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .map_err(|error| error.to_string())?;
+        let batches = collect(plan, ctx.task_ctx())
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id column is Int64");
+            let values = arrow::compute::cast(batch.column(1), &DataType::Utf8).expect("text");
+            let values = values
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("values as text");
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    ids.value(row),
+                    values.is_valid(row).then(|| values.value(row).to_string()),
+                ));
+            }
+        }
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// A table that keeps its rows in memory keeps the rows written before a
+    /// column was widened as the narrow type. A `DELETE` and an `UPDATE` ask
+    /// their filters of those rows as the table's type.
+    ///
+    /// The column `v` is no time column, the table has no retention period,
+    /// and `v` is widened from `Int32` to `Int64`. The table holds id 1 (10),
+    /// id 2 (20) and id 3 (no value) as the narrow type, and id 4 (10), id 5
+    /// (20) and id 6 (3000000000) as the wide one. `WHERE v > 15` is TRUE for
+    /// ids 2, 5 and 6: a `DELETE` removes and counts those three, and an
+    /// `UPDATE` adds one to each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_reads_rows_kept_in_memory_before_a_column_was_widened() {
+        use arrow::array::{Int32Array, Int64Array};
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::{col, lit};
+        use util::session_state::with_statement_delete;
+
+        async fn table(name: &str, ctx: &SessionContext) -> (CayenneTableProvider, TempDir) {
+            let (provider, dir) = create_memory_table_with_a_value_column(
+                name,
+                &DataType::Int32,
+                None,
+                ctx.runtime_env(),
+            )
+            .await;
+            write_to_memory(
+                &provider,
+                &[1, 2, 3],
+                "v",
+                Arc::new(Int32Array::from(vec![Some(10), Some(20), None])),
+            )
+            .await;
+            widen_live(&provider, "v", &DataType::Int64).await;
+            write_to_memory(
+                &provider,
+                &[4, 5, 6],
+                "v",
+                Arc::new(Int64Array::from(vec![10, 20, 3_000_000_000])),
+            )
+            .await;
+            (provider, dir)
+        }
+        let row = |id: i64, value: Option<i64>| (id, value.map(|value| value.to_string()));
+        let over_15 = || vec![col("v").gt(lit(15_i64))];
+        let mut wrong = Vec::new();
+
+        let ctx = SessionContext::new();
+        let statement =
+            SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+        let (provider, _dir) = table("memory_widened_value_delete", &ctx).await;
+        let scan = scan_ids_and_values(&provider).await;
+        let every_row = vec![
+            row(1, Some(10)),
+            row(2, Some(20)),
+            row(3, None),
+            row(4, Some(10)),
+            row(5, Some(20)),
+            row(6, Some(3_000_000_000)),
+        ];
+        if scan.as_ref() != Ok(&every_row) {
+            wrong.push(format!("a scan before the DELETE shows {scan:?}"));
+        }
+        let count = match provider.delete_from(&statement.state(), over_15()).await {
+            Ok(plan) => collect(plan, statement.task_ctx())
+                .await
+                .map(|batches| update_count(&batches))
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        if count != Ok(3) {
+            wrong.push(format!("DELETE WHERE v > 15 counts {count:?}, not 3"));
+        }
+        let left = scan_ids_and_values(&provider).await;
+        if left != Ok(vec![row(1, Some(10)), row(3, None), row(4, Some(10))]) {
+            wrong.push(format!("DELETE WHERE v > 15 leaves {left:?}"));
+        }
+
+        let (provider, _dir) = table("memory_widened_value_update", &ctx).await;
+        let add_one = vec![("v".to_string(), col("v") + lit(1_i64))];
+        let count = match provider.update(&ctx.state(), add_one, over_15()).await {
+            Ok(plan) => collect(plan, ctx.task_ctx())
+                .await
+                .map(|batches| update_count(&batches))
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        if count != Ok(3) {
+            wrong.push(format!(
+                "UPDATE SET v = v + 1 WHERE v > 15 counts {count:?}, not 3"
+            ));
+        }
+        let left = scan_ids_and_values(&provider).await;
+        if left
+            != Ok(vec![
+                row(1, Some(10)),
+                row(2, Some(21)),
+                row(3, None),
+                row(4, Some(10)),
+                row(5, Some(21)),
+                row(6, Some(3_000_000_001)),
+            ])
+        {
+            wrong.push(format!("UPDATE SET v = v + 1 WHERE v > 15 leaves {left:?}"));
+        }
+        assert!(wrong.is_empty(), "{} failures: {wrong:#?}", wrong.len());
+    }
+
+    /// The time column of a table with a retention period that keeps its rows
+    /// in memory is widened while the table is open: a date, a text, a
+    /// timestamp and an epoch. The delete of a retention check, and then a
+    /// `DELETE` statement, ask their filters on the time column of the rows
+    /// kept as the narrow type.
+    ///
+    /// The cutoff is 2020-01-01T09:30:00Z. The table holds id 1 (thirty days
+    /// before the cutoff), id 2 (thirty days after it) and id 3 (no time) as
+    /// the narrow type, and ids 4, 5 and 6 the same way and id 7 (two hours
+    /// after the cutoff) as the wide one. The retention check deletes the rows
+    /// before the cutoff, ids 1 and 4, and counts two. The statement then
+    /// deletes the rows at or after the cutoff, ids 2, 5 and 7, each of which
+    /// a scan shows, and counts three. The rows with no time are left. On a
+    /// second table of each type a `DELETE` with no predicate discards all
+    /// seven rows and counts the five a scan showed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_by_the_time_column_reads_rows_kept_in_memory_before_it_was_widened() {
+        use arrow::array::{
+            ArrayRef, Date32Array, Date64Array, Int32Array, Int64Array, StringArray,
+            TimestampSecondArray,
+        };
+        use arrow::datatypes::TimeUnit;
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::Operator;
+        use util::session_state::{with_statement_delete, with_time_retention_delete};
+        use util::timestamp_filter::{TimestampFilterConvert, data_type_to_timestamp_format};
+
+        const THIRTY_DAYS: i64 = 30 * 86_400;
+
+        /// `seconds` of the unix epoch as a column of `time`.
+        fn times(time: &DataType, seconds: &[Option<i64>]) -> ArrayRef {
+            match time {
+                DataType::Date32 => Arc::new(Date32Array::from(
+                    seconds
+                        .iter()
+                        .map(|s| s.map(|s| i32::try_from(s.div_euclid(86_400)).expect("a day")))
+                        .collect::<Vec<_>>(),
+                )),
+                DataType::Date64 => Arc::new(Date64Array::from(
+                    seconds
+                        .iter()
+                        .map(|s| s.map(|s| s * 1_000))
+                        .collect::<Vec<_>>(),
+                )),
+                DataType::Timestamp(_, _) => {
+                    arrow::compute::cast(&TimestampSecondArray::from(seconds.to_vec()), time)
+                        .expect("timestamps of the type")
+                }
+                DataType::Int32 => Arc::new(Int32Array::from(
+                    seconds
+                        .iter()
+                        .map(|s| s.map(|s| i32::try_from(s).expect("fits")))
+                        .collect::<Vec<_>>(),
+                )),
+                DataType::Int64 => Arc::new(Int64Array::from(seconds.to_vec())),
+                text => arrow::compute::cast(
+                    &StringArray::from(
+                        seconds
+                            .iter()
+                            .map(|s| {
+                                s.map(|s| {
+                                    chrono::DateTime::from_timestamp(s, 0)
+                                        .expect("a time")
+                                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                                })
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                    text,
+                )
+                .expect("texts of the type"),
+            }
+        }
+
+        /// The ids of the rows `provider` holds: those a scan shows with no
+        /// retention period.
+        async fn held(
+            provider: &mut CayenneTableProvider,
+        ) -> std::result::Result<Vec<i64>, String> {
+            let period = provider.time_retention_filter_builder.take();
+            let rows = scan_ids_and_values(provider).await;
+            provider.time_retention_filter_builder = period;
+            rows.map(|rows| rows.into_iter().map(|(id, _)| id).collect())
+        }
+
+        let now_seconds: i64 = 1_577_874_600;
+        let cutoff = now_seconds - 3600;
+        let (before, after) = (Some(cutoff - THIRTY_DAYS), Some(cutoff + THIRTY_DAYS));
+        let widenings: [(&str, DataType, DataType, Option<u128>); 4] = [
+            ("date", DataType::Date32, DataType::Date64, None),
+            ("text", DataType::Utf8, DataType::LargeUtf8, None),
+            (
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Second, None),
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                None,
+            ),
+            (
+                "epoch",
+                DataType::Int32,
+                DataType::Int64,
+                Some(1_000_000_000),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for ((name, narrow, wide, scale), every_row) in widenings
+            .into_iter()
+            .flat_map(|widening| [(widening.clone(), false), (widening, true)])
+        {
+            let ctx = SessionContext::new();
+            let (mut provider, _dir) = create_cayenne_table_with_config(
+                &format!("memory_widened_time_{name}_{every_row}"),
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("t", narrow.clone(), true),
+                ])),
+                VortexConfig {
+                    memory_mode: true,
+                    cdc_mem_tier_shards: 1,
+                    ..VortexConfig::default()
+                },
+                // A `DELETE` with no predicate needs a key.
+                if every_row {
+                    vec!["id".to_string()]
+                } else {
+                    vec![]
+                },
+                ctx.runtime_env(),
+            )
+            .await;
+            provider.time_retention_filter_builder = Some(
+                crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                    "t",
+                    3600,
+                    &provider.table_schema(),
+                    scale,
+                )
+                .expect("retention builder")
+                .at(now_seconds * 1_000_000_000),
+            );
+            write_to_memory(
+                &provider,
+                &[1, 2, 3],
+                "t",
+                times(&narrow, &[before, after, None]),
+            )
+            .await;
+            widen_live(&provider, "t", &wide).await;
+            write_to_memory(
+                &provider,
+                &[4, 5, 6, 7],
+                "t",
+                times(&wide, &[before, after, None, Some(cutoff + 7200)]),
+            )
+            .await;
+
+            let rows = held(&mut provider).await;
+            if rows != Ok(vec![1, 2, 3, 4, 5, 6, 7]) {
+                wrong.push(format!(
+                    "{name}: the table holds {rows:?} after the widening"
+                ));
+            }
+            if every_row {
+                // No predicate: the statement discards every row the table
+                // holds, and counts the five a scan showed.
+                let statement =
+                    SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+                let count = match provider.delete_from(&statement.state(), vec![]).await {
+                    Ok(plan) => collect(plan, statement.task_ctx())
+                        .await
+                        .map(|batches| update_count(&batches))
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                if count != Ok(5) {
+                    wrong.push(format!(
+                        "{name}: a DELETE with no predicate counts {count:?}, not 5"
+                    ));
+                }
+                let rows = held(&mut provider).await;
+                if rows != Ok(vec![]) {
+                    wrong.push(format!(
+                        "{name}: the DELETE with no predicate leaves {rows:?}"
+                    ));
+                }
+                continue;
+            }
+            // The filter a retention check deletes by, written for the type
+            // the table has, and its opposite.
+            let converter = TimestampFilterConvert::new(
+                "t".to_string(),
+                data_type_to_timestamp_format(&wide, scale).expect("a time format"),
+                None,
+                None,
+            );
+            let cutoff_nanos = i128::from(cutoff) * 1_000_000_000;
+            let check =
+                SessionContext::new_with_config(with_time_retention_delete(SessionConfig::new()));
+            let expired = converter.convert(cutoff_nanos, Operator::Lt);
+            let count = match provider.delete_from(&check.state(), vec![expired]).await {
+                Ok(plan) => collect(plan, check.task_ctx())
+                    .await
+                    .map(|batches| update_count(&batches))
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            if count != Ok(2) {
+                wrong.push(format!(
+                    "{name}: the retention check counts {count:?}, not 2"
+                ));
+            }
+            let rows = held(&mut provider).await;
+            if rows != Ok(vec![2, 3, 5, 6, 7]) {
+                wrong.push(format!("{name}: the retention check leaves {rows:?}"));
+            }
+
+            let statement =
+                SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+            let kept = converter.convert(cutoff_nanos, Operator::GtEq);
+            let count = match provider.delete_from(&statement.state(), vec![kept]).await {
+                Ok(plan) => collect(plan, statement.task_ctx())
+                    .await
+                    .map(|batches| update_count(&batches))
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            if count != Ok(3) {
+                wrong.push(format!(
+                    "{name}: a DELETE of the rows at or after the cutoff counts {count:?}, not 3"
+                ));
+            }
+            let rows = held(&mut provider).await;
+            if rows != Ok(vec![3, 6]) {
+                wrong.push(format!("{name}: the DELETE leaves {rows:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{} failures: {wrong:#?}", wrong.len());
+    }
+
+    /// An append that does not fit a table that keeps its rows in memory is
+    /// let through when the rows it replaces free the space. The filters of
+    /// the replacement are asked of the rows kept from before a column was
+    /// widened as the table's type.
+    #[tokio::test]
+    async fn memory_append_preflight_reads_rows_kept_before_a_column_was_widened() {
+        use arrow::array::Int32Array;
+        use datafusion_expr::{col, lit};
+
+        let ctx = SessionContext::new();
+        let ids = [0_i64; 80];
+        let values: arrow::array::ArrayRef = Arc::new(Int32Array::from(vec![0; 80]));
+        let bytes = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("v", DataType::Int32, true),
+            ])),
+            vec![
+                Arc::new(arrow::array::Int64Array::from(ids.to_vec())),
+                Arc::clone(&values),
+            ],
+        )
+        .expect("rows")
+        .get_array_memory_size() as u64;
+        let (provider, _dir) = create_memory_table_with_a_value_column(
+            "memory_append_preflight_widened",
+            &DataType::Int32,
+            Some(bytes + bytes / 2),
+            ctx.runtime_env(),
+        )
+        .await;
+        write_to_memory(&provider, &ids, "v", values).await;
+        widen_live(&provider, "v", &DataType::Int64).await;
+
+        let missing = [col("v").eq(lit(9_i64))];
+        let refused = provider
+            .preflight_memory_append(bytes, Some(&missing))
+            .await;
+        assert!(
+            matches!(refused, Err(Error::MemTierLimitExceeded { .. })),
+            "no row is replaced: {refused:?}"
+        );
+        let existing = [col("v").eq(lit(0_i64))];
+        let let_through = provider
+            .preflight_memory_append(bytes, Some(&existing))
+            .await;
+        assert!(
+            let_through.is_ok(),
+            "the rows of the narrow type are replaced: {let_through:?}"
+        );
+    }
+
+    /// The text of the error of a statement whose predicate reads a column
+    /// that holds a value the column's type cannot hold: the table, the
+    /// column, the two types, what cannot be decided and what to do.
+    #[test]
+    fn the_error_of_a_value_a_widened_column_cannot_hold_names_the_table_and_the_column() {
+        use arrow::datatypes::TimeUnit;
+
+        use crate::provider::WidenedValueDecides;
+
+        let error = |decides| {
+            Error::UndecidableWidenedValue {
+                decides,
+                table: "orders".to_string(),
+                column: "placed_at".to_string(),
+                stored: DataType::Timestamp(TimeUnit::Second, None),
+                current: DataType::Timestamp(TimeUnit::Millisecond, None),
+            }
+            .to_string()
+        };
+        assert_eq!(
+            error(WidenedValueDecides::DeleteOrUpdate),
+            "Failed to delete or update rows of table 'orders' (Cayenne): column 'placed_at' holds a value written as Timestamp(s) that Timestamp(ms) cannot hold, so the rows the statement matches cannot be decided. Set `on_schema_change: drop_and_recreate` to rebuild the acceleration on an incompatible schema change. See: https://spiceai.org/docs/components/data-accelerators"
+        );
+        assert_eq!(
+            error(WidenedValueDecides::Append),
+            "Failed to append to table 'orders' (Cayenne): column 'placed_at' holds a value written as Timestamp(s) that Timestamp(ms) cannot hold, so the rows the append replaces cannot be decided. Set `on_schema_change: drop_and_recreate` to rebuild the acceleration on an incompatible schema change. See: https://spiceai.org/docs/components/data-accelerators"
+        );
+    }
+
+    /// A table that keeps its rows in memory holds, from before its column `v`
+    /// was widened from seconds to milliseconds, a time milliseconds cannot
+    /// hold. A statement whose predicate reads `v` cannot decide that row: it
+    /// fails, naming the table and the column, and removes or changes no row.
+    /// A statement that does not read `v` runs.
+    ///
+    /// The table holds id 1 (1970), id 2 (the time too far ahead) and id 3 (no
+    /// time) as seconds, and id 4 (1970) as milliseconds. With a retention
+    /// period, whose cutoff is in 2020, a scan shows ids 2 and 3.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_does_not_decide_rows_by_a_value_the_widened_type_cannot_hold() {
+        use arrow::array::{Int64Array, TimestampMillisecondArray, TimestampSecondArray};
+        use arrow::datatypes::TimeUnit;
+        use datafusion::prelude::SessionConfig;
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::{col, lit};
+        use util::session_state::with_statement_delete;
+
+        use crate::provider::WidenedValueDecides;
+
+        const TOO_FAR_SECONDS: i64 = i64::MAX / 100;
+        const NOW_NANOS: i64 = 1_577_874_600 * 1_000_000_000;
+
+        /// The ids of the rows the in-memory tier of `provider` holds.
+        fn held(provider: &CayenneTableProvider) -> Vec<i64> {
+            let mut ids = Vec::new();
+            for shard in provider.mem_tier.shards().iter().map(ArcSwap::load_full) {
+                for segment in shard.segments.iter() {
+                    for batch in segment.batches.iter() {
+                        let column = batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .expect("id column is Int64");
+                        ids.extend(column.values().iter().copied());
+                    }
+                }
+            }
+            ids.sort_unstable();
+            ids
+        }
+
+        let seconds = DataType::Timestamp(TimeUnit::Second, None);
+        let millis = DataType::Timestamp(TimeUnit::Millisecond, None);
+        let refusal = |table: &str, decides| {
+            Error::UndecidableWidenedValue {
+                decides,
+                table: table.to_string(),
+                column: "v".to_string(),
+                stored: seconds.clone(),
+                current: millis.clone(),
+            }
+            .to_string()
+        };
+        let one_millisecond = || lit(ScalarValue::TimestampMillisecond(Some(1), None));
+        let mut wrong = Vec::new();
+        for period in [false, true] {
+            let name = format!("memory_value_too_far_{period}");
+            let ctx = SessionContext::new();
+            let (mut provider, _dir) =
+                create_memory_table_with_a_value_column(&name, &seconds, None, ctx.runtime_env())
+                    .await;
+            if period {
+                provider.time_retention_filter_builder = Some(
+                    crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                        "v",
+                        3600,
+                        &provider.table_schema(),
+                        None,
+                    )
+                    .expect("retention builder")
+                    .at(NOW_NANOS),
+                );
+            }
+            write_to_memory(
+                &provider,
+                &[1, 2, 3],
+                "v",
+                Arc::new(TimestampSecondArray::from(vec![
+                    Some(0),
+                    Some(TOO_FAR_SECONDS),
+                    None,
+                ])),
+            )
+            .await;
+            widen_live(&provider, "v", &millis).await;
+            write_to_memory(
+                &provider,
+                &[4],
+                "v",
+                Arc::new(TimestampMillisecondArray::from(vec![1_000])),
+            )
+            .await;
+            let shown = if period { vec![2, 3] } else { vec![1, 2, 3, 4] };
+            let unchanged =
+                |provider: &CayenneTableProvider, after: &str, wrong: &mut Vec<String>| {
+                    let held = held(provider);
+                    if held != vec![1, 2, 3, 4] {
+                        wrong.push(format!("{name}: the table holds {held:?} after {after}"));
+                    }
+                };
+            let scan = scan_ids(&provider).await;
+            if scan != shown {
+                wrong.push(format!("{name}: a scan shows {scan:?}, not {shown:?}"));
+            }
+
+            let statement =
+                SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+            let expected = Err(format!(
+                "External error: {}",
+                refusal(&name, WidenedValueDecides::DeleteOrUpdate)
+            ));
+            for (text, predicate) in [
+                ("DELETE WHERE v IS NULL", col("v").is_null()),
+                ("DELETE WHERE v < 1 ms", col("v").lt(one_millisecond())),
+            ] {
+                let deleted = match provider
+                    .delete_from(&statement.state(), vec![predicate])
+                    .await
+                {
+                    Ok(plan) => collect(plan, statement.task_ctx())
+                        .await
+                        .map(|batches| update_count(&batches))
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                if deleted != expected {
+                    wrong.push(format!("{name}: {text} answers {deleted:?}"));
+                }
+                unchanged(&provider, text, &mut wrong);
+            }
+            let updated = match provider
+                .update(
+                    &ctx.state(),
+                    vec![("v".to_string(), one_millisecond())],
+                    vec![col("v").is_null()],
+                )
+                .await
+            {
+                Ok(plan) => collect(plan, ctx.task_ctx())
+                    .await
+                    .map(|batches| update_count(&batches))
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            if updated != expected {
+                wrong.push(format!(
+                    "{name}: UPDATE WHERE v IS NULL answers {updated:?}"
+                ));
+            }
+            unchanged(&provider, "UPDATE WHERE v IS NULL", &mut wrong);
+            let scan = scan_ids(&provider).await;
+            if scan != shown {
+                wrong.push(format!("{name}: a scan shows {scan:?} after the refusals"));
+            }
+
+            // The predicate reads `id` alone. The scan showed the row, so the
+            // statement counts it.
+            let deleted = match provider
+                .delete_from(&statement.state(), vec![col("id").eq(lit(2_i64))])
+                .await
+            {
+                Ok(plan) => collect(plan, statement.task_ctx())
+                    .await
+                    .map(|batches| update_count(&batches))
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            if deleted != Ok(1) {
+                wrong.push(format!(
+                    "{name}: DELETE WHERE id = 2 counts {deleted:?}, not 1"
+                ));
+            }
+            let left = held(&provider);
+            if left != vec![1, 3, 4] {
+                wrong.push(format!("{name}: DELETE WHERE id = 2 leaves {left:?}"));
+            }
+        }
+
+        // An append that does not fit, whose replacement filter reads `v`.
+        let name = "memory_value_too_far_append";
+        let ctx = SessionContext::new();
+        let values: arrow::array::ArrayRef = Arc::new(TimestampSecondArray::from(vec![
+            Some(0),
+            Some(TOO_FAR_SECONDS),
+            None,
+        ]));
+        let bytes = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("v", seconds.clone(), true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::clone(&values),
+            ],
+        )
+        .expect("rows")
+        .get_array_memory_size() as u64;
+        let (provider, _dir) = create_memory_table_with_a_value_column(
+            name,
+            &seconds,
+            Some(bytes + bytes / 2),
+            ctx.runtime_env(),
+        )
+        .await;
+        write_to_memory(&provider, &[1, 2, 3], "v", values).await;
+        widen_live(&provider, "v", &millis).await;
+        let appended = provider
+            .preflight_memory_append(bytes, Some(&[col("v").is_null()]))
+            .await
+            .map_err(|error| error.to_string());
+        if appended != Err(refusal(name, WidenedValueDecides::Append)) {
+            wrong.push(format!("{name}: the append preflight answers {appended:?}"));
+        }
+        let appended = provider
+            .preflight_memory_append(bytes, Some(&[col("id").eq(lit(2_i64))]))
+            .await
+            .map_err(|error| error.to_string());
+        if appended != Ok(()) {
+            wrong.push(format!(
+                "{name}: the append preflight by id answers {appended:?}"
+            ));
+        }
+        assert!(wrong.is_empty(), "{} failures: {wrong:#?}", wrong.len());
+    }
+
+    /// An insert planned before the time column was widened runs after it,
+    /// so its rows arrive as the narrow type at a table that has the wide
+    /// one. A scan and a `DELETE` statement read them as they read the rows
+    /// written before the widening.
+    ///
+    /// The cutoff is 2020-01-01T09:30:00Z. The table holds id 1 (thirty days
+    /// before the cutoff), id 2 (thirty days after it) and id 3 (no time) from
+    /// before the widening, and the late insert brings ids 4, 5 and 6 the same
+    /// way: a scan shows ids 2, 3, 5 and 6.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_written_as_the_narrow_type_after_a_widening_are_read_as_the_widened_type() {
+        use arrow::array::{Int32Array, Int64Array};
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::{col, lit};
+        use util::session_state::with_statement_delete;
+
+        const CUTOFF_SECONDS: i32 = 1_577_871_000;
+        const THIRTY_DAYS: i32 = 30 * 86_400;
+
+        let now_nanos = (i64::from(CUTOFF_SECONDS) + 3600) * 1_000_000_000;
+        let mut wrong = Vec::new();
+        for kept_in in [RowsKeptIn::Files, RowsKeptIn::Inline, RowsKeptIn::Memory] {
+            let name = format!("late_narrow_rows_{kept_in:?}").to_lowercase();
+            let ctx = SessionContext::new();
+            let (mut provider, catalog, _dir) = create_table_with_a_fixed_cutoff_in(
+                &name,
+                DataType::Int32,
+                Some(1_000_000_000),
+                now_nanos,
+                ctx.runtime_env(),
+                match kept_in {
+                    RowsKeptIn::Memory => VortexConfig {
+                        memory_mode: true,
+                        cdc_mem_tier_shards: 1,
+                        ..VortexConfig::default()
+                    },
+                    kept_in => rows_inline_or_in_files(kept_in == RowsKeptIn::Inline),
+                },
+                FixedCutoffKey::None,
+            )
+            .await;
+            let narrow_schema = Arc::clone(&provider.table_metadata.schema);
+            let narrow_rows = |ids: Vec<i64>| {
+                RecordBatch::try_new(
+                    Arc::clone(&narrow_schema),
+                    vec![
+                        Arc::new(Int64Array::from(ids)),
+                        Arc::new(Int32Array::from(vec![
+                            Some(CUTOFF_SECONDS - THIRTY_DAYS),
+                            Some(CUTOFF_SECONDS + THIRTY_DAYS),
+                            None,
+                        ])),
+                    ],
+                )
+                .expect("rows of the narrow type")
+            };
+            insert_batch_with_context(&ctx, &provider, narrow_rows(vec![1, 2, 3])).await;
+            let late = provider
+                .insert_into(
+                    &ctx.state(),
+                    MemorySourceConfig::try_new_exec(
+                        &[vec![narrow_rows(vec![4, 5, 6])]],
+                        Arc::clone(&narrow_schema),
+                        None,
+                    )
+                    .expect("memory exec created"),
+                    InsertOp::Append,
+                )
+                .await
+                .expect("insert planned before the widening");
+            let SchemaEvolution::Widening(plan) = classify(
+                &narrow_schema,
+                &schema_with_time_column(&DataType::Int64),
+                &EvolutionContext {
+                    constraint_columns: &[],
+                },
+            ) else {
+                panic!("Int32 to Int64 must be a widening");
+            };
+            provider
+                .evolve_schema_live(&plan)
+                .await
+                .expect("time column widened");
+            let written = collect(late, ctx.task_ctx())
+                .await
+                .map(|batches| update_count(&batches))
+                .map_err(|error| error.to_string());
+            if written != Ok(3) {
+                wrong.push(format!(
+                    "{name}: the late insert writes {written:?}, not 3 rows"
+                ));
+            }
+
+            let scan = scan_ids(&provider).await;
+            if scan != vec![2, 3, 5, 6] {
+                wrong.push(format!("{name}: a scan shows {scan:?}, not [2, 3, 5, 6]"));
+            }
+            let statement =
+                SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+            let count = match provider
+                .delete_from(&statement.state(), vec![col("id").gt(lit(0_i64))])
+                .await
+            {
+                Ok(plan) => collect(plan, statement.task_ctx())
+                    .await
+                    .map(|batches| update_count(&batches))
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            if count != Ok(4) {
+                wrong.push(format!(
+                    "{name}: a DELETE of every row counts {count:?}, not 4"
+                ));
+            }
+            let stored = if kept_in == RowsKeptIn::Memory {
+                provider.time_retention_filter_builder = None;
+                scan_ids(&provider).await
+            } else {
+                stored_ids(&catalog, &name, &ctx).await
+            };
+            if !stored.is_empty() {
+                wrong.push(format!("{name}: the DELETE left {stored:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{} failures: {wrong:#?}", wrong.len());
     }
 
     #[tokio::test]
@@ -106275,6 +107314,9 @@ mod tests {
     /// An epoch column counts in a unit its narrow type holds the year 2020
     /// in ([`epoch_unit_seconds`]): its rows are thirty units before and
     /// after the cutoff's unit, and id 7 one unit later still.
+    ///
+    /// A table that keeps its rows in memory keeps those of the narrow type in
+    /// memory as they are; no other reads them, so it is not opened again.
     async fn tables_wrong_after_their_time_column_is_widened(
         widenings: &[(DataType, DataType)],
     ) -> Vec<String> {
@@ -106461,7 +107503,7 @@ mod tests {
                 )
             };
             for key in [FixedCutoffKey::None, FixedCutoffKey::Upsert] {
-                for kept_in in [RowsKeptIn::Files, RowsKeptIn::Inline] {
+                for kept_in in [RowsKeptIn::Files, RowsKeptIn::Inline, RowsKeptIn::Memory] {
                     for reopened in [false, true] {
                         if kept_in == RowsKeptIn::Memory && reopened {
                             continue;
@@ -106605,7 +107647,7 @@ mod tests {
             wrong.is_empty(),
             "{} failures of {} tables: {wrong:#?}",
             wrong.len(),
-            allowed.len() * 8
+            allowed.len() * 10
         );
     }
 

@@ -221,6 +221,32 @@ use snafu::prelude::*;
 /// Result type for Cayenne table provider operations.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// What a predicate decides when it reads a column
+/// ([`Error::UndecidableWidenedValue`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidenedValueDecides {
+    /// The rows a `DELETE` removes or an `UPDATE` changes.
+    DeleteOrUpdate,
+    /// The rows an append replaces.
+    Append,
+}
+
+impl WidenedValueDecides {
+    fn action(self) -> &'static str {
+        match self {
+            Self::DeleteOrUpdate => "delete or update rows of",
+            Self::Append => "append to",
+        }
+    }
+
+    fn rows(self) -> &'static str {
+        match self {
+            Self::DeleteOrUpdate => "the statement matches",
+            Self::Append => "the append replaces",
+        }
+    }
+}
+
 /// Error types for Cayenne table provider operations.
 #[derive(Debug, Snafu)]
 #[expect(missing_docs)]
@@ -331,6 +357,21 @@ pub enum Error {
     /// Internal invariant violation or missing configuration. Should never happen in normal operation.
     #[snafu(display("Internal error in table '{table}': {message}"))]
     Internal { table: String, message: String },
+
+    /// A statement's predicate reads a column that holds a value, written before the column
+    /// was widened, that the column's type cannot hold.
+    #[snafu(display(
+        "Failed to {} table '{table}' (Cayenne): column '{column}' holds a value written as {stored} that {current} cannot hold, so the rows {} cannot be decided. Set `on_schema_change: drop_and_recreate` to rebuild the acceleration on an incompatible schema change. See: https://spiceai.org/docs/components/data-accelerators",
+        decides.action(),
+        decides.rows()
+    ))]
+    UndecidableWidenedValue {
+        decides: WidenedValueDecides,
+        table: String,
+        column: String,
+        stored: arrow_schema::DataType,
+        current: arrow_schema::DataType,
+    },
 
     /// The process reached its open file limit. Client connections and every other
     /// open file count against the same limit, so the message names it and keeps

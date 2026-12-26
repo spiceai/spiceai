@@ -770,7 +770,18 @@ async fn apply_mem_tier_delete(
         table
             .delete_mem_tier_rows(filters, shown)
             .await
-            .map_err(|error| crate::provider::Error::DataFusion { source: error })
+            .map_err(|error| match error {
+                // An error of this provider, as it is.
+                datafusion_common::DataFusionError::External(source) => {
+                    match source.downcast::<crate::provider::Error>() {
+                        Ok(error) => *error,
+                        Err(source) => crate::provider::Error::DataFusion {
+                            source: datafusion_common::DataFusionError::External(source),
+                        },
+                    }
+                }
+                source => crate::provider::Error::DataFusion { source },
+            })
     }
 }
 
