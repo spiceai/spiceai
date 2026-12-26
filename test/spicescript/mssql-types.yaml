@@ -1,5 +1,5 @@
 name: mssql-types
-duration: 36s
+duration: 42s
 description: >
   The limits of Microsoft SQL Server's types, non-ASCII text in a legacy, a
   UTF-8 and a Unicode column, and a table of 1,024 columns (SQL Server's

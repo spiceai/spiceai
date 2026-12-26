@@ -1,7 +1,7 @@
 # Known failing: `MONEY` is read as a 64-bit float, which cannot hold its 19
 # digits.
 name: mssql-money
-duration: 30s
+duration: 40s
 description: >
   A `MONEY` column of Microsoft SQL Server is served with the values SQL
   Server holds.

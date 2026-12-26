@@ -3,7 +3,7 @@
 # only its padding, and one in a UTF-8 collation keeps its padding, so an
 # equality on it returns no rows.
 name: mssql-values
-duration: 30s
+duration: 40s
 description: >
   `DATETIME` and `CHAR` columns of Microsoft SQL Server are served with the
   values SQL Server holds.

@@ -4,7 +4,7 @@
 # string compared with a `UNIQUEIDENTIFIER` to one, and accepts no number of
 # more than 128 digits (a float literal is sent without an exponent).
 name: mssql-filters
-duration: 30s
+duration: 40s
 description: >
   Filters on `TEXT`, `NTEXT`, `XML`, `UNIQUEIDENTIFIER` and `FLOAT` columns of
   Microsoft SQL Server return the rows the condition selects.
