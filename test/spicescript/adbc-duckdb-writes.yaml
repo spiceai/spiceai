@@ -1,0 +1,196 @@
+name: adbc-duckdb-writes
+duration: 2s
+description: >
+  Rows written through Spice to a DuckDB file over ADBC (`access: read_write`,
+  HTTP and Flight SQL) are the rows the standalone DuckDB CLI reads back, with
+  their column types: integer and decimal bounds, NaN, infinities and negative
+  zero, dates, times, timestamps, blobs, UUIDs and mixed-case column names. An
+  insert the source rejects leaves none of its rows behind, UPDATE and DELETE
+  are refused, and the file reopens with the same rows.
+sources:
+  src: { kind: duckdb }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: adbc-duckdb-writes
+  datasets:
+    - from: adbc:writes
+      name: writes
+      access: read_write
+      params: ${sources.src.adbc_params}
+    - from: adbc:wide
+      name: wide
+      access: read_write
+      params: ${sources.src.adbc_params}
+    - from: adbc:mixed
+      name: mixed
+      access: read_write
+      params: ${sources.src.adbc_params}
+    - from: adbc:seed
+      name: seed
+      params: ${sources.src.adbc_params}
+steps:
+  # Seed before direct ADBC opens the file read-write and takes its lock.
+  - source-exec:
+      src: |
+        CREATE TABLE writes (
+          id INTEGER PRIMARY KEY, name VARCHAR, value DOUBLE, big BIGINT,
+          amount DECIMAL(10,2), day DATE, seen_at TIMESTAMP, active BOOLEAN
+        );
+        INSERT INTO writes VALUES
+          (0, 'seed', 0.5, 0, 0.25, DATE '2024-01-01', TIMESTAMP '2024-01-01 00:00:00', true);
+        CREATE TABLE wide (
+          id INTEGER, t TINYINT, s SMALLINT, ub UBIGINT, f FLOAT, dbl DOUBLE,
+          d38 DECIMAL(38,10), tm TIME, ns TIMESTAMP_NS, b BLOB, u UUID
+        );
+        CREATE TABLE mixed ("Id" INTEGER, "MixedCase" VARCHAR, "select" INTEGER, "with space" DOUBLE);
+        INSERT INTO mixed VALUES (0, 'seed', 0, 0.0);
+        CREATE TABLE seed (id INTEGER, name VARCHAR, value DOUBLE);
+        INSERT INTO seed VALUES
+          (1, 'alice', 10.5), (2, 'bob', 20.3), (3, '', NULL), (4, NULL, -1.5), (5, '東京', 0.0);
+  - start: {}
+  # The Arrow types the DuckDB driver reports, which the written values must fit.
+  - query: >
+      SELECT column_name, data_type FROM information_schema.columns
+      WHERE table_name = 'wide' ORDER BY ordinal_position
+    expect:
+      rows:
+        - [id, Int32]
+        - [t, Int8]
+        - [s, Int16]
+        - [ub, UInt64]
+        - [f, Float32]
+        - [dbl, Float64]
+        - [d38, 'Decimal128(38, 10)']
+        - [tm, Time64(µs)]
+        - [ns, Timestamp(ns)]
+        - [b, Binary]
+        - [u, Utf8]
+
+  - spice-exec: >
+      INSERT INTO writes VALUES
+        (1, 'alice', 1.5, 9223372036854775807, 12.50, DATE '2024-02-29', TIMESTAMP '2024-02-29 23:59:59.123456', true),
+        (2, NULL, NULL, -9223372036854775808, NULL, NULL, NULL, NULL),
+        (3, '', -0.25, 0, -99999999.99, DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:59', false),
+        (4, '東京😀', 1e300, NULL, 99999999.99, DATE '9999-12-31', TIMESTAMP '2262-04-11 23:47:16', true)
+  - query: SELECT * FROM writes ORDER BY id
+    expect:
+      rows:
+        - [0, seed, '0.5', 0, '0.25', '2024-01-01', '2024-01-01 00:00:00', 'true']
+        - [1, alice, '1.5', 9223372036854775807, '12.50', '2024-02-29', '2024-02-29 23:59:59.123456', 'true']
+        - [2, null, null, -9223372036854775808, null, null, null, null]
+        - [3, '', '-0.25', 0, '-99999999.99', '1969-12-31', '1969-12-31 23:59:59', 'false']
+        - [4, '東京😀', '1e300', null, '99999999.99', '9999-12-31', '2262-04-11 23:47:16', 'true']
+  - flight-exec: >
+      INSERT INTO writes
+      SELECT id + 100, name, value, id * 10, CAST(id AS DECIMAL(10,2)) / 4, DATE '2024-03-01', TIMESTAMP '2024-03-01 12:00:00', id % 2 = 0
+      FROM seed
+    count: 5
+  - query: SELECT * FROM writes WHERE id > 100 ORDER BY id
+    expect:
+      rows: &after_select
+        - [101, alice, '10.5', 10, '0.25', '2024-03-01', '2024-03-01 12:00:00', 'false']
+        - [102, bob, '20.3', 20, '0.50', '2024-03-01', '2024-03-01 12:00:00', 'true']
+        - [103, '', null, 30, '0.75', '2024-03-01', '2024-03-01 12:00:00', 'false']
+        - [104, null, '-1.5', 40, '1.00', '2024-03-01', '2024-03-01 12:00:00', 'true']
+        - [105, 東京, '0.0', 50, '1.25', '2024-03-01', '2024-03-01 12:00:00', 'false']
+  # A rejected insert leaves the table as it was, including the rows before
+  # the conflicting one in the same statement.
+  - spice-exec: INSERT INTO writes (id, name) VALUES (200, 'kept?'), (1, 'dup')
+    expect-error: 'Duplicate key "id: 1" violates primary key constraint'
+  - query: SELECT count(*), sum(id) FROM writes
+    expect: { rows: [[10, 525]] }
+
+  # Each type's bounds, and the float values that have no decimal form.
+  - spice-exec: >
+      INSERT INTO wide (id, t, s, ub, f, dbl) VALUES
+        (1, -128, -32768, 18446744073709551615, 3.4028235e38, 'NaN'::DOUBLE),
+        (2, 127, 32767, 0, -1.5, '-Infinity'::DOUBLE),
+        (3, NULL, NULL, NULL, NULL, -0.0),
+        (4, 0, 0, 9223372036854775808, 'Infinity'::FLOAT, 5e-324)
+  # Row 6's timestamp is the earliest DuckDB holds: it reads the two values
+  # below it as `-infinity` and NULL.
+  - spice-exec: >
+      INSERT INTO wide (id, d38, tm, ns, b, u) VALUES
+        (5, 1234567890123456789012345678.0123456789, TIME '23:59:59.999999', TIMESTAMP '2024-06-01 12:00:00.123456789', X'00FF10', '123e4567-e89b-12d3-a456-426614174000'),
+        (6, -9999999999999999999999999999.9999999999, TIME '00:00:00', TIMESTAMP '1677-09-21 00:12:43.145224194', X'', '00000000-0000-0000-0000-000000000000')
+  - query: SELECT id, t, s, ub, d38, tm, ns, u FROM wide ORDER BY id
+    expect:
+      rows: &wide_exact
+        - [1, -128, -32768, '18446744073709551615', null, null, null, null]
+        - [2, 127, 32767, 0, null, null, null, null]
+        - [3, null, null, null, null, null, null, null]
+        - [4, 0, 0, '9223372036854775808', null, null, null, null]
+        - [5, null, null, null, '1234567890123456789012345678.0123456789', '23:59:59.999999', '2024-06-01 12:00:00.123456789', 123e4567-e89b-12d3-a456-426614174000]
+        - [6, null, null, null, '-9999999999999999999999999999.9999999999', '00:00:00', '1677-09-21 00:12:43.145224194', 00000000-0000-0000-0000-000000000000]
+
+  # Column lists that name a subset of the columns, in another order, with
+  # names that need quoting.
+  - spice-exec: INSERT INTO mixed VALUES (1, 'a', 2, 3.5)
+  - spice-exec: INSERT INTO mixed ("select", "Id") VALUES (20, 2)
+  - flight-exec: INSERT INTO mixed ("with space", "MixedCase", "Id") VALUES (1.25, 'b', 3)
+    count: 1
+  - query: SELECT * FROM mixed ORDER BY "Id"
+    expect:
+      rows: &mixed
+        - [0, seed, 0, '0.0']
+        - [1, a, 2, '3.5']
+        - [2, null, 20, null]
+        - [3, b, null, '1.25']
+  # An ADBC dataset takes inserts only; the refused statements change nothing.
+  - spice-exec: UPDATE mixed SET "MixedCase" = 'upd' WHERE "Id" = 1
+    expect-error: UPDATE not supported for Base table
+  - spice-exec: DELETE FROM mixed WHERE "Id" = 2
+    expect-error: DELETE not supported for Base table
+
+  # Release the ADBC write lock before the independent CLI reads the file.
+  - stop: {}
+  # The CLI prints 1e300 as 1e+300, so each DOUBLE is compared with its literal.
+  - source-query:
+      src: >
+        SELECT w.id, w.name, w.value IS NOT DISTINCT FROM e.v, w.big, w.amount, w.day, w.seen_at, w.active
+        FROM writes w LEFT JOIN (VALUES (0, 0.5), (1, 1.5), (2, NULL), (3, -0.25), (4, 1e300)) e(id, v) ON e.id = w.id
+        WHERE w.id <= 100 ORDER BY w.id
+    expect:
+      rows:
+        - [0, seed, 'true', 0, '0.25', '2024-01-01', '2024-01-01 00:00:00', 'true']
+        - [1, alice, 'true', 9223372036854775807, '12.50', '2024-02-29', '2024-02-29 23:59:59.123456', 'true']
+        - [2, null, 'true', -9223372036854775808, null, null, null, null]
+        - [3, '', 'true', 0, '-99999999.99', '1969-12-31', '1969-12-31 23:59:59', 'false']
+        - [4, '東京😀', 'true', null, '99999999.99', '9999-12-31', '2262-04-11 23:47:16', 'true']
+  - source-query:
+      src: SELECT * FROM writes WHERE id > 100 ORDER BY id
+    expect: { rows: *after_select }
+  - source-query:
+      src: SELECT count(*), sum(id) FROM writes
+    expect: { rows: [[10, 525]] }
+  - source-query:
+      src: SELECT id, t, s, ub, d38, tm, ns, u FROM wide ORDER BY id
+    expect: { rows: *wide_exact }
+  # NaN, the infinities, negative zero and the smallest subnormal, by their
+  # bits; blobs by their bytes.
+  - source-query:
+      src: >
+        SELECT id, f = e.f32 OR (f IS NULL AND e.f32 IS NULL), isnan(dbl), isinf(dbl), signbit(dbl), dbl = 5e-324, hex(b)
+        FROM wide LEFT JOIN (VALUES (1, 3.4028235e38::FLOAT), (2, -1.5::FLOAT), (3, NULL), (4, 'Infinity'::FLOAT)) e(eid, f32) ON eid = id
+        ORDER BY id
+    expect:
+      rows:
+        - [1, 'true', 'true', 'false', 'false', 'false', null]
+        - [2, 'true', 'false', 'true', 'true', 'false', null]
+        - [3, 'true', 'false', 'false', 'true', 'false', null]
+        - [4, 'true', 'false', 'false', 'false', 'true', null]
+        - [5, 'true', null, null, null, null, 00FF10]
+        - [6, 'true', null, null, null, null, '']
+  - source-query:
+      src: SELECT * FROM mixed ORDER BY "Id"
+    expect: { rows: *mixed }
+
+  # The file Spice wrote opens again with the same rows.
+  - start: {}
+  - query: SELECT * FROM writes WHERE id > 100 ORDER BY id
+    expect: { rows: *after_select }
+  - query: SELECT id, t, s, ub, d38, tm, ns, u FROM wide ORDER BY id
+    expect: { rows: *wide_exact }
+  - query: SELECT * FROM mixed ORDER BY "Id"
+    expect: { rows: *mixed }
