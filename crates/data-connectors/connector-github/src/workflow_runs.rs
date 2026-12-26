@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use crate::github::{Error as GithubError, GithubRestClient, workflow_logs_field};
+use crate::github::{Error as GithubError, GithubRestClient};
 use crate::identity::push_identity_fields;
 use async_trait::async_trait;
 use datafusion::{
@@ -231,7 +231,24 @@ impl WorkflowRunsTableProvider {
         ];
 
         if fetch_logs {
-            fields.push(workflow_logs_field());
+            fields.push(Field::new(
+                "logs",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(
+                            vec![
+                                Field::new("keys", DataType::Utf8, false),
+                                Field::new("values", DataType::Utf8, true),
+                            ]
+                            .into(),
+                        ),
+                        false,
+                    )),
+                    false,
+                ),
+                true,
+            ));
         }
 
         push_identity_fields(&mut fields, true);
