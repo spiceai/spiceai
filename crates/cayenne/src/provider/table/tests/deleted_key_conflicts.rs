@@ -712,6 +712,25 @@ async fn a_transaction_commits_beside_a_delete_of_another_key() {
     );
 }
 
+/// The key was absent when the transaction read it, and is again at the commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_conflicts_when_a_key_came_and_left_since_it_read() {
+    let mut missed = Vec::new();
+    for rows in ROWS {
+        let table = Box::pin(Table::create(rows, true, None)).await;
+        assert!(table.delete(Deleter::Client(READ)).await);
+        assert!(!table.has(READ).await, "{rows:?}: still there");
+        let txn = table.begin(Read::Key(READ)).await;
+        Box::pin(table.then(Then::InsertsAgain)).await;
+        assert!(Box::pin(table.delete(Deleter::Source)).await, "{rows:?}");
+        assert!(!table.has(READ).await, "{rows:?}: back again");
+        if Box::pin(table.commits(txn)).await {
+            missed.push(rows);
+        }
+    }
+    assert!(missed.is_empty(), "committed: {missed:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delete_by_a_key_of_two_columns_conflicts_only_with_its_reader() {
     for rows in [
