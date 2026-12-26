@@ -58964,6 +58964,7 @@ impl CayenneTableProvider {
     /// inline structural epoch, and then the staged file is discarded and the
     /// flush runs again under the re-acquired lock.
     async fn flush_inline_corpus(&self, locking: InlineFlushLocking) -> Result<InlineFlushOutcome> {
+        let began = Instant::now();
         let capture = match self.capture_inline_flush().await? {
             InlineFlushCaptured::Rows(capture) => capture,
             InlineFlushCaptured::NoRows(outcome) => return Ok(outcome),
@@ -58977,16 +58978,37 @@ impl CayenneTableProvider {
         // tombstone for one of its rows, or record its keys as inline in the
         // keyset the publish relabels.
         let release = owned_guard.is_some() && self.pk_deletion_strategy.is_position_based();
+        let log_times =
+            |outcome: &Result<InlineFlushOutcome>, encode: Duration, write_lock: Duration| {
+                if let Ok(outcome) = outcome {
+                    tracing::debug!(
+                        table = %self.table_metadata.table_name,
+                        rows = outcome.rows,
+                        entries = capture.entry_ids.len(),
+                        encode_ms = encode.as_millis(),
+                        write_lock_ms = write_lock.as_millis(),
+                        fence_ms = outcome.fence_held.as_millis(),
+                        encoded_under_lock = !release,
+                        "Checkpointed inlined rows"
+                    );
+                }
+            };
+        let encoding = Instant::now();
         if !release {
             let staged = self.encode_inline_flush(&capture).await?;
+            let encode = encoding.elapsed();
             let outcome = self.publish_inline_flush(staged, &capture).await;
+            let write_lock = began.elapsed();
             drop(owned_guard);
+            log_times(&outcome, encode, write_lock);
             return outcome;
         }
 
         drop(owned_guard);
         let staged = self.encode_inline_flush(&capture).await;
+        let encode = encoding.elapsed();
         let guard = self.write_lock_arc().lock_owned().await;
+        let locked = Instant::now();
         let staged = staged?;
         let still_holds = match self
             .inline_flush_capture_still_holds(&capture, &staged)
@@ -59000,7 +59022,9 @@ impl CayenneTableProvider {
         };
         if still_holds {
             let outcome = self.publish_inline_flush(staged, &capture).await;
+            let write_lock = locked.elapsed();
             drop(guard);
+            log_times(&outcome, encode, write_lock);
             return outcome;
         }
         tracing::debug!(
@@ -59088,9 +59112,9 @@ impl CayenneTableProvider {
             .await?;
         self.clear_flushed_inline_state(&capture);
         Ok(InlineFlushCaptured::NoRows(InlineFlushOutcome {
-            rows: 0,
             removed: true,
             partial: capture.partial,
+            ..InlineFlushOutcome::default()
         }))
     }
 
@@ -59585,21 +59609,23 @@ impl CayenneTableProvider {
         capture: &InlineFlushCapture,
     ) -> Result<InlineFlushOutcome> {
         let StagedInlineFlush { file, stats, rows } = staged;
-        match file {
+        let fence_held = match file {
             StagedInlineFlushFile::ProtectedSnapshot { snapshot_id } => {
                 self.publish_inline_flush_snapshot(&snapshot_id, capture)
-                    .await?;
+                    .await?
             }
             StagedInlineFlushFile::Staged {
                 staging_snapshot_id,
                 registration,
                 encoded_files,
             } => {
-                self.publish_inline_flush_staged(&staging_snapshot_id, &encoded_files, capture)
+                let fence_held = self
+                    .publish_inline_flush_staged(&staging_snapshot_id, &encoded_files, capture)
                     .await?;
                 drop(registration);
+                fence_held
             }
-        }
+        };
 
         self.queue_flushed_statistics(stats);
         // A flush can make a pass due that no later write would schedule: its
@@ -59610,6 +59636,7 @@ impl CayenneTableProvider {
             rows: u64::try_from(rows).unwrap_or(u64::MAX),
             removed: true,
             partial: capture.partial,
+            fence_held,
         })
     }
 
@@ -59660,11 +59687,12 @@ impl CayenneTableProvider {
     /// Publish a primary-key table's flush: one commit registers the new
     /// protected snapshot, names its files, and removes the captured entries
     /// and tombstones; the in-memory publish follows under the same fence.
+    /// Returns how long it held the fence.
     async fn publish_inline_flush_snapshot(
         &self,
         snapshot_id: &str,
         capture: &InlineFlushCapture,
-    ) -> Result<()> {
+    ) -> Result<Duration> {
         // After the flush these PKs live in the new file at `sequence_number`.
         // Any pending tombstone with `insert_seq=None` for one of them would
         // otherwise make `vortex_key_delete_pushdown_filter` add the PK to its
@@ -59691,6 +59719,7 @@ impl CayenneTableProvider {
             }
         };
         let _fence = self.listing_fence.write().await;
+        let fenced = Instant::now();
         let sequence_number = self.reserve_sequences_local(1).await?;
         let publication = InlineFlushPublication::begin(self);
         let committed = async {
@@ -59780,7 +59809,7 @@ impl CayenneTableProvider {
         // duplicate record. `write_lock` is held, so no other row is inline.
         self.flip_inlined_keyset_entries_to_file_unlocated();
         publication.published();
-        Ok(())
+        Ok(fenced.elapsed())
     }
 
     /// Publish a position-based table's flush into its current snapshot. The
@@ -59788,13 +59817,13 @@ impl CayenneTableProvider {
     /// a staged file is moved into the snapshot only after it, under a staging
     /// WAL naming those entries, so recovery finishes the move only when it
     /// committed. A file written at its final key is named in the same record
-    /// as the removal instead.
+    /// as the removal instead. Returns how long it held the listing fence.
     async fn publish_inline_flush_staged(
         &self,
         staging_snapshot_id: &str,
         encoded_files: &[(String, u64)],
         capture: &InlineFlushCapture,
-    ) -> Result<()> {
+    ) -> Result<Duration> {
         let table_id = self.table_metadata.table_id.clone();
         let final_key_directory = self
             .uncommitted_files
@@ -59847,6 +59876,7 @@ impl CayenneTableProvider {
         // rewrites the current snapshot already holds the visibility lock, and
         // the fence orders this publish with every other one.
         let fence = self.listing_fence.write().await;
+        let fenced = Instant::now();
         if self.get_current_snapshot_id() != target_snapshot_id
             || !self.inline_flush_file_commits_into(staging_snapshot_id, &target_snapshot_id)
         {
@@ -60040,8 +60070,9 @@ impl CayenneTableProvider {
                 "Failed to remove a published inline flush's staging directory; the next write's recovery removes it"
             );
         }
+        let fence_held = fenced.elapsed();
         drop(fence);
-        Ok(())
+        Ok(fence_held)
     }
 
     /// Discard a staged flush file that will not be published.
@@ -66866,6 +66897,8 @@ pub(crate) struct InlineFlushOutcome {
     /// Whether it left visible entries inline for another flush
     /// ([`InlineFlushCapture::partial`]).
     partial: bool,
+    /// How long the publish of its file held the listing fence, which scans wait for.
+    fence_held: Duration,
 }
 
 /// The inline corpus as an inline flush read it under `write_lock`.
