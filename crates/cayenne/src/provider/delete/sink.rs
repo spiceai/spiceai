@@ -3141,7 +3141,7 @@ mod tests {
         let message = failure.to_string();
         assert!(
             message.starts_with(
-                "Failed to delete from table 'orders' (Cayenne): the filter of the table's retention period cannot be evaluated: "
+                "Failed to delete from table 'orders' (Cayenne): the filter of the table's retention period cannot be evaluated, so no rows were deleted. This is a bug; report it at https://github.com/spiceai/spiceai/issues. Cause: "
             ) && message.contains("not-a-date"),
             "{message}"
         );

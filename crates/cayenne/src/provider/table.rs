@@ -105919,78 +105919,121 @@ mod tests {
 
     /// A `DELETE` statement on a table whose filter of the period cannot be
     /// evaluated, whatever the rows are, fails with an error that names the
-    /// table and the cause, and removes no row: with no key and with a key,
-    /// with the rows in a data file and inline.
+    /// table, and removes no row: the table holds every row it held, and a
+    /// scan shows the rows it showed. So it is wherever the table keeps its
+    /// rows (data files, inline, memory), with a primary key and without one,
+    /// and for a statement with a filter and, on a table with a key, with
+    /// none.
     ///
-    /// The filter compares the time with a text that is no time, read as a
-    /// timestamp by a function: it fails with no row to ask. A filter that
-    /// reads the text with a cast never reaches a delete, as simplifying it
-    /// fails.
-    #[tokio::test]
+    /// Ids 1 and 2 are after the cutoff, id 3 has no time and id 4 is before
+    /// the cutoff, so a scan shows ids 1, 2 and 3. The filter compares the
+    /// time with a text that is no time, read as a timestamp by a function:
+    /// it fails with no row to ask. A filter that reads the text with a cast
+    /// never reaches a delete, as simplifying it fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delete_statement_fails_when_the_filter_of_its_period_cannot_be_evaluated() {
-        use arrow::array::Int64Array;
-        use arrow::datatypes::TimeUnit;
-        use datafusion::functions::datetime::expr_fn::to_timestamp_nanos;
+        use datafusion::functions::datetime::expr_fn::to_timestamp_micros;
         use datafusion::prelude::SessionConfig;
         use datafusion_expr::{col, lit};
         use util::session_state::with_statement_delete;
 
-        const CUTOFF_SECONDS: i64 = 1_577_836_800;
-        let time = DataType::Timestamp(TimeUnit::Nanosecond, None);
-        let mut wrong = Vec::new();
-        for key in [FixedCutoffKey::None, FixedCutoffKey::Upsert] {
-            for inline in [false, true] {
-                let ctx = SessionContext::new();
-                let name = format!("no_answer_for_no_row_{key:?}_{inline}").to_lowercase();
-                let (mut provider, catalog, _dir) = create_table_with_a_fixed_cutoff_in(
-                    &name,
-                    time.clone(),
-                    None,
-                    (CUTOFF_SECONDS + 3600) * 1_000_000_000,
-                    ctx.runtime_env(),
-                    rows_inline_or_in_files(inline),
-                    key,
-                )
-                .await;
-                let after = (CUTOFF_SECONDS + 86_400) * 1_000_000_000;
-                let times = arrow::compute::cast(&Int64Array::from(vec![after; 3]), &time)
-                    .expect("times of the type");
-                insert_time_files(&provider, &[(1, times)]).await;
-                provider.time_retention_filter_builder = provider
-                    .time_retention_filter_builder
-                    .take()
-                    .map(|builder| {
-                        builder.answering(
-                            col("t")
-                                .gt_eq(to_timestamp_nanos(vec![lit("not-a-date")]))
-                                .or(col("t").is_null()),
-                        )
-                    });
+        /// Whether `failure` is, or is caused by, the refusal of the filter
+        /// of `table`.
+        fn refuses_the_filter_of(
+            failure: &datafusion_common::DataFusionError,
+            table: &str,
+        ) -> bool {
+            let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(failure);
+            while let Some(error) = cause {
+                if let Some(crate::provider::Error::UnevaluableRetentionFilter {
+                    table: named,
+                    ..
+                }) = error.downcast_ref::<crate::provider::Error>()
+                {
+                    return named == table;
+                }
+                cause = error.source();
+            }
+            false
+        }
 
+        let rows = [(1, Some(10)), (2, Some(20)), (3, None), (4, Some(-10))];
+        let mut tables = 0;
+        let mut wrong = Vec::new();
+        for kept_in in [RowsKeptIn::Files, RowsKeptIn::Inline, RowsKeptIn::Memory] {
+            for (key, filters) in [
+                (FixedCutoffKey::None, vec![col("id").gt(lit(0_i64))]),
+                (FixedCutoffKey::Upsert, vec![col("id").gt(lit(0_i64))]),
+                (FixedCutoffKey::Upsert, vec![]),
+            ] {
+                tables += 1;
+                let ctx = SessionContext::new();
+                let name =
+                    format!("no_answer_{kept_in:?}_{key:?}_{}", filters.len()).to_lowercase();
+                let (mut provider, catalog, _dir) =
+                    create_table_that_keeps_rows_in(&name, kept_in, key, &ctx).await;
+                write_rows_kept_in(&provider, kept_in, &rows).await;
+                let held = (
+                    provider.cached_inlined_row_count(),
+                    provider.mem_tier.total_rows(),
+                );
+                match kept_in {
+                    RowsKeptIn::Files => {
+                        assert_eq!(held, (0, 0), "{name}: the rows are in data files");
+                    }
+                    RowsKeptIn::Inline => assert_eq!(held, (4, 0), "{name}: the rows are inline"),
+                    RowsKeptIn::Memory => assert_eq!(held.1, 4, "{name}: the rows are in memory"),
+                }
+                assert_eq!(
+                    scan_ids(&provider).await,
+                    vec![1, 2, 3],
+                    "{name}: the rows a scan shows"
+                );
+
+                let real = provider.time_retention_filter_builder.clone();
+                provider.time_retention_filter_builder = real.clone().map(|builder| {
+                    builder.answering(
+                        col("t")
+                            .gt_eq(to_timestamp_micros(vec![lit("not-a-date")]))
+                            .or(col("t").is_null()),
+                    )
+                });
                 let statement =
                     SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
-                let outcome = match provider
-                    .delete_from(&statement.state(), vec![col("id").gt(lit(0_i64))])
-                    .await
-                {
+                let outcome = match provider.delete_from(&statement.state(), filters).await {
                     Ok(plan) => collect(plan, statement.task_ctx())
                         .await
-                        .map(|batches| update_count(&batches))
-                        .map_err(|error| error.to_string()),
-                    Err(error) => Err(error.to_string()),
+                        .map(|batches| update_count(&batches)),
+                    Err(error) => Err(error),
                 };
                 let refused = outcome.as_ref().is_err_and(|failure| {
-                    failure.contains(&format!(
-                        "Failed to delete from table '{name}' (Cayenne): the filter of the table's retention period cannot be evaluated: "
-                    )) && failure.contains("not-a-date")
+                    refuses_the_filter_of(failure, &name)
+                        && failure.to_string().contains("not-a-date")
                 });
-                let stored = stored_ids(&catalog, &name, &ctx).await;
-                if !refused || stored != [1, 2, 3] {
-                    wrong.push(format!("{name}: {outcome:?}, stored {stored:?}"));
+
+                provider.time_retention_filter_builder = real;
+                let shown = scan_ids(&provider).await;
+                let held_after = (
+                    provider.cached_inlined_row_count(),
+                    provider.mem_tier.total_rows(),
+                );
+                // Rows in memory are this provider's alone: no other reads them.
+                let stored = if kept_in == RowsKeptIn::Memory {
+                    vec![1, 2, 3, 4]
+                } else {
+                    stored_ids(&catalog, &name, &ctx).await
+                };
+                if !refused || shown != [1, 2, 3] || held_after != held || stored != [1, 2, 3, 4] {
+                    wrong.push(format!(
+                        "{name}: {:?}; a scan then shows {shown:?}; inline and memory rows \
+                         {held_after:?}, were {held:?}; stored {stored:?}",
+                        outcome.map_err(|failure| failure.to_string())
+                    ));
                 }
             }
         }
-        assert!(wrong.is_empty(), "{} of 4 tables: {wrong:#?}", wrong.len());
+        assert_eq!(tables, 9);
+        assert!(wrong.is_empty(), "{} of 9 tables: {wrong:#?}", wrong.len());
     }
 
     /// Inserts each `(first id, times)` as one data file of consecutive ids.

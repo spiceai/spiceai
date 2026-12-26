@@ -334,10 +334,9 @@ pub enum Error {
 
     /// The filter of a table's retention period, by which a `DELETE` counts
     /// the rows it removes that a scan shows, fails with no row to ask: it
-    /// fails whatever the rows are, and no row's value is the cause.
-    #[snafu(display(
-        "Failed to delete from table '{table}' (Cayenne): the filter of the table's retention period cannot be evaluated: {source}"
-    ))]
+    /// fails whatever the rows are, and no row's value is the cause. The
+    /// delete is refused before it reads a row.
+    #[snafu(display("{}", unevaluable_retention_filter_message(table, source)))]
     UnevaluableRetentionFilter {
         table: String,
         source: datafusion_common::DataFusionError,
@@ -460,6 +459,14 @@ impl From<CatalogError> for Error {
     fn from(source: CatalogError) -> Self {
         Error::Catalog { source }
     }
+}
+
+/// The text of [`Error::UnevaluableRetentionFilter`] for `table`: what failed,
+/// what it means for the statement, what to do, and the cause.
+fn unevaluable_retention_filter_message(table: &str, cause: &dyn std::fmt::Display) -> String {
+    format!(
+        "Failed to delete from table '{table}' (Cayenne): the filter of the table's retention period cannot be evaluated, so no rows were deleted. This is a bug; report it at https://github.com/spiceai/spiceai/issues. Cause: {cause}"
+    )
 }
 
 impl Error {
@@ -3528,5 +3535,24 @@ mod tests {
             )
             .await;
         }
+    }
+
+    /// The refusal of a retention filter that cannot be evaluated names the
+    /// table, what it means for the statement, what to do, and the cause.
+    #[test]
+    fn an_unevaluable_retention_filter_names_the_table_the_impact_the_fix_and_the_cause() {
+        assert_eq!(
+            unevaluable_retention_filter_message("orders", &"no time in 'x'"),
+            "Failed to delete from table 'orders' (Cayenne): the filter of the table's retention period cannot be evaluated, so no rows were deleted. This is a bug; report it at https://github.com/spiceai/spiceai/issues. Cause: no time in 'x'"
+        );
+        let cause = || datafusion_common::DataFusionError::Execution("no time in 'x'".to_string());
+        assert_eq!(
+            Error::UnevaluableRetentionFilter {
+                table: "orders".to_string(),
+                source: cause(),
+            }
+            .to_string(),
+            unevaluable_retention_filter_message("orders", &cause())
+        );
     }
 }
