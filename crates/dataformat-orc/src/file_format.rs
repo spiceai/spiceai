@@ -542,11 +542,11 @@ mod tests {
         );
     }
 
-    /// Reads the schema of an ORC tail whose footer is `payload`, one compressed chunk.
+    /// Reads the schema of an ORC tail whose footer is `chunks`, each compressed.
     /// `compression` is the `PostScript`'s compression kind.
     async fn infer_compressed_footer(
         compression: u8,
-        payload: &[u8],
+        chunks: &[&[u8]],
     ) -> datafusion::error::Result<SchemaRef> {
         fn varint(mut value: usize) -> Vec<u8> {
             let mut out = Vec::new();
@@ -558,10 +558,13 @@ mod tests {
             out
         }
 
-        // A 3-byte little-endian chunk header of `length << 1`, low bit clear.
-        let header = u32::try_from(payload.len() << 1).expect("chunk header");
-        let mut bytes = header.to_le_bytes()[..3].to_vec();
-        bytes.extend_from_slice(payload);
+        let mut bytes = Vec::new();
+        for chunk in chunks {
+            // A 3-byte little-endian chunk header of `length << 1`, low bit clear.
+            let header = u32::try_from(chunk.len() << 1).expect("chunk header");
+            bytes.extend_from_slice(&header.to_le_bytes()[..3]);
+            bytes.extend_from_slice(chunk);
+        }
 
         // PostScript: footerLength, compression, compressionBlockSize = 128 MiB,
         // metadataLength = 0.
@@ -587,7 +590,7 @@ mod tests {
             .expect("deflate footer");
         let deflated = encoder.finish().expect("finish deflate");
 
-        let err = infer_compressed_footer(1, &deflated)
+        let err = infer_compressed_footer(1, &[&deflated])
             .await
             .expect_err("a footer that inflates past the metadata bound must fail");
 
@@ -647,7 +650,7 @@ mod tests {
             ("LZ4", 4, lz4),
             ("ZSTD", 5, zstd),
         ] {
-            let err = infer_compressed_footer(kind, &payload)
+            let err = infer_compressed_footer(kind, &[&payload])
                 .await
                 .expect_err("a footer that expands past the metadata bound must fail");
             if !err.to_string().contains("decompression limit") {
@@ -658,6 +661,38 @@ mod tests {
             past_the_bound.is_empty(),
             "codecs that decoded past the bound:\n{}",
             past_the_bound.join("\n")
+        );
+    }
+
+    /// The metadata bound is for the whole stream: a chunk stops at what the chunks before
+    /// it left of the bound. The second chunk here is broken past that, and under the bound.
+    #[tokio::test]
+    async fn a_chunk_stops_at_what_is_left_of_the_metadata_bound() {
+        use std::io::Write;
+
+        const MORE_THAN_HALF_THE_BOUND: usize = 40 * 1024 * 1024;
+
+        let deflate = || {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+            encoder
+                .write_all(&vec![0; MORE_THAN_HALF_THE_BOUND])
+                .expect("deflate footer");
+            encoder
+        };
+        let first = deflate().finish().expect("finish deflate");
+        let mut second = deflate();
+        second.flush().expect("flush deflate");
+        let mut second = second.get_ref().clone();
+        // Block type 3, which RFC 1951 reserves.
+        second.push(0x07);
+
+        let err = infer_compressed_footer(1, &[&first, &second])
+            .await
+            .expect_err("a footer that expands past the metadata bound must fail");
+        assert!(
+            err.to_string().contains("decompression limit"),
+            "unexpected error: {err}"
         );
     }
 

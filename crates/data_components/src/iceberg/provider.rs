@@ -634,7 +634,8 @@ mod tests {
     use datafusion::prelude::{SessionConfig, SessionContext};
     use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
     use iceberg::spec::{NestedField, PrimitiveType, Transform, Type, UnboundPartitionSpec};
-    use iceberg::{CatalogBuilder, TableCreation};
+    use iceberg::{CatalogBuilder, MetadataLocation, TableCreation};
+    use std::str::FromStr;
 
     use super::*;
 
@@ -1258,8 +1259,9 @@ mod tests {
                 batch
                     .column(0)
                     .as_primitive::<Int64Type>()
-                    .values()
-                    .to_vec()
+                    .iter()
+                    .map(|id| id.expect("an id is never NULL"))
+                    .collect::<Vec<_>>()
             })
             .collect();
         ids.sort_unstable();
@@ -1447,17 +1449,22 @@ mod tests {
         assert_eq!(file.upper_bounds(), &HashMap::new());
     }
 
+    /// Three partitions, and a join that repartitions its sides however few rows they hold.
+    fn partitioned_joins() -> SessionConfig {
+        let mut config = SessionConfig::new().with_target_partitions(3);
+        let optimizer = &mut config.options_mut().optimizer;
+        optimizer.hash_join_single_partition_threshold = 0;
+        optimizer.hash_join_single_partition_threshold_rows = 0;
+        config
+    }
+
     /// A scan partitioned by a column's own value declares that partitioning, so a join on
     /// the column repartitions only the other side. The join loses rows if the scan files
     /// them under another hash than the repartitioning does.
     #[tokio::test]
     async fn a_join_on_the_partition_column_keeps_every_row() {
         let (catalog, ident) = catalog_with_table_of(categorized(), Some((2, "category"))).await;
-        let mut config = SessionConfig::new().with_target_partitions(3);
-        let optimizer = &mut config.options_mut().optimizer;
-        optimizer.hash_join_single_partition_threshold = 0;
-        optimizer.hash_join_single_partition_threshold_rows = 0;
-        let ctx = session_over(&catalog, &ident, config).await;
+        let ctx = session_over(&catalog, &ident, partitioned_joins()).await;
         for statement in [
             "CREATE TABLE source AS SELECT nullif(value, -1) AS id, \
              arrow_cast(concat('c', value % 20), 'Utf8') AS category \
@@ -1480,5 +1487,104 @@ mod tests {
             "only the other side is repartitioned:\n{plan}"
         );
         assert_eq!(ids(&ctx, join).await, (0..100).collect::<Vec<i64>>());
+    }
+
+    /// A file of the `NULL` partition has no value to hash, so a scan that holds one does not
+    /// declare a partitioning by the column. If it did, each partition with such a file would
+    /// return its own `NULL` group.
+    #[tokio::test]
+    async fn null_partition_files_form_one_group() {
+        let (catalog, ident) = catalog_with_table_of(categorized(), Some((2, "category"))).await;
+        let config = SessionConfig::new().with_target_partitions(3);
+        let ctx = session_over(&catalog, &ident, config).await;
+        for id in 0..8 {
+            sql(&ctx, &format!("INSERT INTO t VALUES ({id}, NULL)"))
+                .await
+                .expect("the insert commits");
+        }
+
+        let groups = sql(
+            &ctx,
+            "SELECT category, count(*) AS n FROM t GROUP BY category",
+        )
+        .await
+        .expect("the groups are counted");
+        assert_eq!(
+            groups,
+            [
+                "+----------+---+",
+                "| category | n |",
+                "+----------+---+",
+                "|          | 8 |",
+                "+----------+---+",
+            ]
+            .join("\n")
+        );
+    }
+
+    /// A file written under an earlier partition spec carries that spec's values, so a scan
+    /// of a table with more than one spec declares no partitioning by the current one. If it
+    /// did, a join on the current partition column would look for the rows by the value of
+    /// the earlier one.
+    #[tokio::test]
+    async fn a_join_keeps_every_row_of_a_table_whose_partition_spec_changed() {
+        let mut fields = categorized();
+        fields.push(NestedField::optional(
+            3,
+            "region",
+            Type::Primitive(PrimitiveType::String),
+        ));
+        let (catalog, ident) = catalog_with_table_of(fields, Some((2, "category"))).await;
+        let ctx = session_over(&catalog, &ident, partitioned_joins()).await;
+        for statement in [
+            "CREATE TABLE source AS SELECT nullif(value, -1) AS id, \
+             arrow_cast(concat('c', value % 20), 'Utf8') AS category, \
+             arrow_cast(concat('r', value % 20), 'Utf8') AS region \
+             FROM generate_series(0, 99)",
+            "INSERT INTO t SELECT * FROM source",
+            "CREATE TABLE other AS SELECT arrow_cast(concat('r', value), 'Utf8') AS region \
+             FROM generate_series(0, 19)",
+        ] {
+            sql(&ctx, statement).await.expect("the tables fill");
+        }
+
+        let table = catalog.load_table(&ident).await.expect("table loads");
+        let location = table.metadata_location().expect("a metadata file");
+        let by_region = UnboundPartitionSpec::builder()
+            .add_partition_field(3, "region", Transform::Identity)
+            .expect("the partition column exists")
+            .build();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(Some(location.to_string()))
+            .add_default_partition_spec(by_region)
+            .expect("the spec is added")
+            .build()
+            .expect("the metadata builds")
+            .metadata;
+        let location = MetadataLocation::from_str(location)
+            .expect("the location parses")
+            .with_next_version();
+        metadata
+            .write_to(table.file_io(), &location)
+            .await
+            .expect("the metadata is written");
+        let changed = TableIdent::new(ident.namespace().clone(), "changed".to_string());
+        catalog
+            .register_table(&changed, location.to_string())
+            .await
+            .expect("the table registers");
+        ctx.register_table("changed", Arc::new(provider_for(&catalog, &changed).await))
+            .expect("provider registers");
+
+        assert_eq!(
+            ids(
+                &ctx,
+                "SELECT changed.id FROM changed JOIN other ON changed.region = other.region"
+            )
+            .await,
+            (0..100).collect::<Vec<i64>>()
+        );
     }
 }

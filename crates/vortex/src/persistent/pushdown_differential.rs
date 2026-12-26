@@ -82,6 +82,7 @@ const FILTERS: &[&str] = &[
     "f NOT IN (-0.0)",
     // A zero inside a dictionary scalar.
     "f IN (arrow_cast(0.0, 'Dictionary(Int32, Float64)'), arrow_cast(1.5, 'Dictionary(Int32, Float64)'))",
+    "f NOT IN (arrow_cast(-0.0, 'Dictionary(Int32, Float64)'), arrow_cast(1.5, 'Dictionary(Int32, Float64)'))",
     "f IS NOT DISTINCT FROM -0.0",
     "f IS NOT DISTINCT FROM CAST('NaN' AS DOUBLE)",
     "f IS DISTINCT FROM 0.0",
@@ -275,6 +276,7 @@ async fn the_differential_filters_reach_the_vortex_scan() -> anyhow::Result<()> 
         "f = CAST('NaN' AS DOUBLE)",
         "f IN (0.0, 1.5)",
         "f IN (arrow_cast(0.0, 'Dictionary(Int32, Float64)'), arrow_cast(1.5, 'Dictionary(Int32, Float64)'))",
+        "f NOT IN (arrow_cast(-0.0, 'Dictionary(Int32, Float64)'), arrow_cast(1.5, 'Dictionary(Int32, Float64)'))",
         "h = arrow_cast(0.0, 'Float32')",
         "h = arrow_cast(-0.0, 'Float32')",
         "h <> arrow_cast(0.0, 'Float32')",
