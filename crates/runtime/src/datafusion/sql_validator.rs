@@ -186,18 +186,6 @@ fn validate_ddl_operation(
     ddl: &DdlStatement,
     df: &Arc<DataFusion>,
 ) -> Result<TreeNodeRecursion, DataFusionError> {
-    // Catalogs come from the Spicepod. These statements name a whole catalog, so no
-    // catalog's `access` setting can allow them.
-    if matches!(
-        ddl,
-        DdlStatement::CreateExternalCatalog(_) | DdlStatement::DropCatalog(_)
-    ) {
-        return plan_err!(
-            "DDL operation '{}' is not allowed. Add or remove catalogs in the `catalogs` section of the Spicepod instead.",
-            ddl.name()
-        );
-    }
-
     // Extract the catalog name from the DDL statement's table reference
     let catalog_name = match ddl {
         DdlStatement::CreateExternalTable(create) => create.name.catalog().map(String::from),
@@ -224,10 +212,16 @@ fn validate_ddl_operation(
                 datafusion::common::SchemaReference::Bare { .. } => None,
             }
         }
+        // Catalogs come from the Spicepod. These statements name a whole catalog, so no
+        // catalog's `access` setting can allow them.
+        DdlStatement::CreateExternalCatalog(_) | DdlStatement::DropCatalog(_) => {
+            return plan_err!(
+                "DDL operation '{}' is not allowed. Add or remove catalogs in the `catalogs` section of the Spicepod instead.",
+                ddl.name()
+            );
+        }
         // Catalog-level operations - use the catalog name directly
         DdlStatement::CreateCatalog(_)
-        | DdlStatement::CreateExternalCatalog(_)
-        | DdlStatement::DropCatalog(_)
         | DdlStatement::CreateIndex(_)
         | DdlStatement::CreateFunction(_)
         | DdlStatement::DropFunction(_) => None,
