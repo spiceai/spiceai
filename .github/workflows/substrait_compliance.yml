@@ -93,6 +93,8 @@ jobs:
       - name: Set up spiceio
         if: runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true'
         id: setup-spiceio
+        # Only the compiler cache needs spiceio: without it the job builds uncached.
+        continue-on-error: true
         uses: spiceai/spiceio/.github/actions/setup@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc # spiceio#49 merge on trunk (same action tree as orphaned dd13a600); v0.11.0 assets; no gh; strips Authorization on cross-host redirect
         with:
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
@@ -103,6 +105,10 @@ jobs:
           immutable-objects: "true"
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
+
+      - name: Warn that the compiler cache is off
+        if: steps.setup-spiceio.outcome == 'failure'
+        run: echo "::warning::spiceio did not start, so this job builds without the compiler cache. The log of the step 'Set up spiceio' has the reason."
 
       - name: Set up sccache
         uses: $/.github/actions/setup-sccache
