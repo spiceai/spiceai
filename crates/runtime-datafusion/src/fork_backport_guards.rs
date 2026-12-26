@@ -3414,7 +3414,7 @@ mod sorted_leaf {
     }
 }
 
-/// spiceai/datafusion#128. A filter, a join, or the bounds of a grouped column panicked over a
+/// spiceai/datafusion#121. A filter, a join, or the bounds of a grouped column panicked over a
 /// source that reports statistics for fewer columns than it has.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_source_without_column_statistics_can_be_filtered_joined_and_grouped() {
@@ -5052,6 +5052,10 @@ async fn a_join_of_tables_with_other_metadata_can_swap_its_inputs() {
             Some("the small table"),
             "the inputs are swapped: {sql}"
         );
+        assert!(
+            !plan.schema().metadata().contains_key("description"),
+            "neither input's value is kept: {sql}"
+        );
     }
 }
 
@@ -5139,8 +5143,8 @@ fn a_query_whose_runtime_shuts_down_returns_an_error() {
     assert!(error.to_string().contains("cancelled"), "{error}");
 }
 
-/// A memory pool that another operator shares. Once the pool is full, that operator takes
-/// every byte that is freed.
+/// A memory pool that another operator shares. When the pool first refuses a request, that
+/// operator takes what is left of it, and then every byte that is freed.
 mod contended_pool {
     use std::sync::Mutex;
 
