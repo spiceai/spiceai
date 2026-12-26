@@ -21,6 +21,8 @@ limitations under the License.
 //! struct via the traits in [`context`]; runtime-side code implements those
 //! traits and passes trait objects into this crate.
 
+#[cfg(test)]
+mod ballista_fork_guards;
 pub mod cluster_state;
 pub mod context;
 pub mod control_stream_client;
