@@ -6431,12 +6431,7 @@ mod tests {
             let state = SessionContext::new().state();
 
             let plan = provider
-                .scan(
-                    &state,
-                    Some(&[0]),
-                    &[refused, accepted.clone()],
-                    Some(5),
-                )
+                .scan(&state, Some(&[0]), &[refused, accepted.clone()], Some(5))
                 .await
                 .expect("plan the scan with a refused filter");
             let rendered = displayable(plan.as_ref()).indent(true).to_string();
