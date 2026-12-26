@@ -23,7 +23,7 @@ limitations under the License.
 //! string that names neither the model that failed nor anything to change. The modelled
 //! `AccessDeniedException` reads better but still names no model and no Spice parameter.
 
-use aws_sdk_bedrockruntime::error::ProvideErrorMetadata;
+use aws_sdk_bedrockruntime::error::{ProvideErrorMetadata, SdkError};
 use snafu::Snafu;
 
 /// The model name to report when the request never carried one.
@@ -264,11 +264,44 @@ where
     }
 }
 
+/// Box the failure of a request AWS gave no usable answer to, which the SDK renders as only
+/// `dispatch failure`. The message reaches clients, so it has the operating system's reason and
+/// not the endpoint; the source has the rest.
+pub(crate) fn explain_no_answer<E, R>(
+    err: SdkError<E, R>,
+    model_id: &str,
+    operation: Operation,
+) -> Box<dyn std::error::Error + Send + Sync>
+where
+    E: std::error::Error + Send + Sync + 'static,
+    R: std::fmt::Debug + Send + Sync + 'static,
+{
+    let timed_out = matches!(err, SdkError::TimeoutError(_));
+    let reason = std::iter::successors(std::error::Error::source(&err), |&e| e.source())
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .last()
+        .map(|e| collapse_whitespace(&e.to_string()))
+        .or_else(|| timed_out.then(|| "timed out".to_string()));
+    let mut detail = "no answer from Amazon Bedrock".to_string();
+    if let Some(reason) = reason {
+        detail.push_str(&format!(" ({reason})"));
+    }
+    Box::new(BedrockAuthError {
+        model_id: model_id.to_string(),
+        detail,
+        remedy: "Check `aws_region`, the AWS credentials, and that the runtime can reach the \
+                 Bedrock Runtime endpoint of that Region over HTTPS."
+            .to_string(),
+        docs_url: operation.docs_url(),
+        source: Box::new(err),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ACCESS_DENIED_CODES, CREDENTIALS_REJECTED_CODES, NOT_SUBSCRIBED_CODES, Operation,
-        SIGNATURE_REJECTED_CODES, UNKNOWN_MODEL, explain,
+        SIGNATURE_REJECTED_CODES, SdkError, UNKNOWN_MODEL, explain, explain_no_answer,
     };
     use aws_sdk_bedrockruntime::error::ErrorMetadata;
     use aws_sdk_bedrockruntime::operation::{
@@ -812,6 +845,23 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn no_answer_says_why_and_what_to_check() {
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let cases: [(SdkError<InvokeModelError, ()>, &str); 2] = [
+            (SdkError::timeout_error(refused), "connection refused"),
+            (SdkError::timeout_error("no data"), "timed out"),
+        ];
+        for (err, reason) in cases {
+            assert_eq!(
+                explain_no_answer(err, MODEL, Operation::Embeddings).to_string(),
+                format!(
+                    "Failed to call Bedrock model 'amazon.titan-embed-text-v2:0': no answer from Amazon Bedrock ({reason}). Check `aws_region`, the AWS credentials, and that the runtime can reach the Bedrock Runtime endpoint of that Region over HTTPS. See: https://spiceai.org/docs/components/embeddings/bedrock"
+                )
+            );
         }
     }
 }

@@ -37,11 +37,15 @@ fn bedrock_credential_params() -> Vec<(&'static str, &'static str)> {
 
 #[cfg(feature = "bedrock")]
 pub(crate) mod embeddings {
-    use super::super::embedding::{EmbeddingTestCase, run_embedding_tests};
+    use super::super::embedding::{
+        EmbeddingTestCase, run_beta_functionality_criteria_test, run_embedding_tests,
+    };
+    use crate::utils::test_request_context;
     use async_openai::types::embeddings::EmbeddingInput;
     use serde_json::Value;
     use spicepod::component::embeddings::Embeddings;
     use std::collections::HashMap;
+    use std::time::Duration;
 
     // Test data for Bedrock embeddings
     const TEST_TEXT: &str = "The food was delicious and the waiter...";
@@ -150,6 +154,24 @@ pub(crate) mod embeddings {
             params.insert(key.to_string(), Value::String(value.to_string()));
         }
         params
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "extended_tests"),
+        ignore = "Extended test - run with --features extended_tests"
+    )]
+    async fn bedrock_test_embeddings_beta_requirements() {
+        let mut model = create_titan_v2_embedding();
+        model.name = "bedrock-embeddings".to_string();
+        test_request_context()
+            .scope(run_beta_functionality_criteria_test(
+                model,
+                Duration::from_secs(30),
+                None,
+            ))
+            .await
+            .expect("Titan V2 should meet the Beta requirements");
     }
 
     #[tokio::test]
