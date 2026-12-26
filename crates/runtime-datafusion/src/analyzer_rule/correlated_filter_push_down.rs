@@ -55,7 +55,7 @@ use datafusion_federation::{
 ///
 /// This is `datafusion_federation::sql::federation_analyzer_rule()` with its
 /// filter pushdown wrapped in [`CorrelatedFilterPushDown`] and
-/// [`DefaultCallClauses`] first; keep the remaining rules in step with that function.
+/// `DefaultCallClauses` first; keep the remaining rules in step with that function.
 #[must_use]
 pub fn federation_analyzer_rule() -> FederationAnalyzerRule {
     FederationAnalyzerRule::new().with_optimizer(Optimizer::with_rules(vec![
