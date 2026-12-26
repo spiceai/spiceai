@@ -1,0 +1,62 @@
+# Known failing: the columns of `mssql:<database>.<schema>.<table>` are looked up
+# in the database the dataset connects to, not in the one `from` names. The
+# table is not found, or takes the columns of a table with its name.
+name: mssql-other-database
+duration: 50s
+description: >
+  A dataset whose `from` names another database of the same Microsoft SQL
+  Server than `mssql_database` serves that database's table, also when the
+  connected database has a table with the same name.
+
+sources:
+  mssql:
+    kind: docker
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    ports: [1433]
+    env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: '1StrongPwd!!' }
+    ready: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q 'SELECT 1'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mssql-other-database
+  datasets:
+    - from: mssql:"${sources.mssql.namespace}_b".dbo.shared
+      name: shared
+      params: &params
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: sa
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+    - from: mssql:"${sources.mssql.namespace}_b".dbo.only_b
+      name: only_b
+      params: *params
+
+steps:
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -I <<'SQL'
+        CREATE DATABASE [${sources.mssql.namespace}];
+        CREATE DATABASE [${sources.mssql.namespace}_b];
+        GO
+        USE [${sources.mssql.namespace}_b];
+        CREATE TABLE shared (id INT, in_b INT);
+        INSERT INTO shared VALUES (1, 2);
+        CREATE TABLE only_b (id INT);
+        INSERT INTO only_b VALUES (3);
+        GO
+        USE [${sources.mssql.namespace}];
+        CREATE TABLE shared (id INT, in_a INT);
+        INSERT INTO shared VALUES (7, 8);
+        GO
+        SQL
+  - start: { ready: false }
+  - query: SELECT * FROM shared
+    expect: { rows: [['1', '2']] }
+    eventually: 20s
+  - query: SELECT * FROM only_b
+    expect: { rows: [['3']] }
+    eventually: 20s
