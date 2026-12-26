@@ -64,7 +64,7 @@
 #                        this host has needed since.
 #   RECLAIM_FREE_GIB     Free space (GiB) at or above which build output and
 #                        superseded CodeQL bundles are left alone entirely
-#                        (default: 100), overridden by --free-gib. See
+#                        (default: 150), overridden by --free-gib. See
 #                        `reclaim_stale_build_output` and
 #                        `reclaim_superseded_codeql`.
 #   RECLAIM_INVENTORY_PATH_TIMEOUT
@@ -97,17 +97,29 @@ readonly DEFAULT_MAX_AGE_DAYS=7
 # still have resolved.
 readonly CODEQL_VERSIONS_KEPT=2
 
-# Free space at or above which a host's build output is left alone entirely.
+# Free space at or above which a host's build output and superseded CodeQL
+# versions are left alone entirely.
 #
-# Taken from the spread #12794 measured across one pool at one moment: 536 and
-# 163 GiB on the healthy hosts, 26 then 1 GiB and 5 GiB on the two that broke.
-# A floor between those populations reclaims where it matters and touches
-# nothing where it does not -- which is the point, because a pruned cache is not
-# free. Sign-offs on this pool run 2-5 hours against a 353-minute step budget,
-# and a budget expiry publishes `signoff=failure`, disqualifying the commit as
-# if the branch were broken. Trading that risk for space a host already has
-# would be a bad trade in both directions.
-readonly DEFAULT_FREE_GIB=100
+# 150 GiB is the floor a sweep uses when nothing overrides it. On 25 Dec 2026
+# the scheduled sweep whose floor was 100 GiB found
+# spiceai-macos-macmini-runner-04-01 at 103 GiB free and
+# spiceai-macos-macmini-runner-06-01 at 108 GiB free, logged that each host
+# was at or above the 100 GiB floor, and reclaimed 0 GiB on both
+# (https://github.com/spiceai/spiceai/actions/runs/51787026643). A later
+# sweep with the floor at 150 GiB took runner-04 from 106 GiB to 172 GiB and
+# runner-01 from 140 GiB to 156 GiB, and left a host already at 157 GiB
+# untouched (https://github.com/spiceai/spiceai/actions/runs/51824588862).
+# A sign-off on runner-06 that started at 110 GiB finished
+# (https://github.com/spiceai/spiceai/actions/runs/51740464254), so 150 sits
+# above the band the 100 GiB floor skipped.
+#
+# The cost is that more hosts lose build output older than 7 days and
+# superseded CodeQL versions. A pruned target directory is a colder
+# incremental build, and a colder sign-off runs against a step budget whose
+# expiry publishes `signoff=failure`. The 7-day age rule and the newest-two
+# CodeQL rule stay, so a warm cache and the versions a current job needs are
+# kept. A host at or above 150 GiB still keeps both.
+readonly DEFAULT_FREE_GIB=150
 
 # Inventory bounds. A walk of a cargo target directory can take minutes; a
 # host whose volume is already in trouble cannot spend the job's whole

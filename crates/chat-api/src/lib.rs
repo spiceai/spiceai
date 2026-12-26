@@ -87,6 +87,26 @@ pub enum Error {
     ))]
     LocalTokenizerNotFound { expected_path: String },
 
+    /// A `file:` model names no weights: its folder and its `files` hold none. The weights can
+    /// still arrive, for example on a volume filled after Spice starts, so it is not a
+    /// configuration error, and the load is retried.
+    #[snafu(display(
+        "Found no model weights at '{path}'. Point `from` at a `.gguf` or `.safetensors` file, or at a folder that holds one. See: https://spiceai.org/docs/components/models/filesystem"
+    ))]
+    LocalWeightsNotFound { path: String },
+
+    /// The weights of a `file:` model need another file, and neither its folder nor its `files`
+    /// hold one. Retried, as [`Error::LocalWeightsNotFound`] is.
+    #[snafu(display(
+        "The model weights '{weights}' need a `{file}`, and the model has none. Put `{file}` beside the weights and point `from` at their folder, or list it in the model's `files`. See: https://spiceai.org/docs/components/models/filesystem"
+    ))]
+    LocalModelFileNotProvided { weights: String, file: &'static str },
+
+    #[snafu(display(
+        "The model weights '{weights}' are in the GGML format, which Spice cannot run. Use a GGUF or safetensors version of the model. See: https://spiceai.org/docs/components/models/filesystem"
+    ))]
+    GgmlWeights { weights: String },
+
     #[snafu(display(
         "Failed to load the model. An error occurred: {source} Report a bug on GitHub: https://github.com/spiceai/spiceai/issues"
     ))]
@@ -242,6 +262,7 @@ impl Error {
             Self::LocalModelNotFound { .. }
             | Self::LocalModelConfigNotFound { .. }
             | Self::LocalTokenizerNotFound { .. }
+            | Self::GgmlWeights { .. }
             | Self::UnsupportedModelType { .. }
             | Self::UnsupportedArchitecture { .. }
             | Self::ModelNotProvided { .. }
@@ -264,6 +285,8 @@ impl Error {
                 .downcast_ref::<Self>()
                 .is_some_and(Self::is_configuration_error),
             Self::HealthCheckError { .. }
+            | Self::LocalWeightsNotFound { .. }
+            | Self::LocalModelFileNotProvided { .. }
             | Self::FailedToRunModel { .. }
             | Self::ModelNotFound { .. }
             | Self::FailedToLoadTokenizer { .. }
