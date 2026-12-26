@@ -390,6 +390,7 @@ fn sse_response(events: messages_api::MessageStream, span: Span) -> Response {
             }
             Some(Err(error)) => {
                 tracing::error!(target: "task_history", parent: &state.span, "{error}");
+                tracing::info!(target: "task_history", parent: &state.span, captured_output = %state.output);
                 state.ended = true;
                 Event::default()
                     .event("error")
