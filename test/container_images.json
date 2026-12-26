@@ -35,7 +35,7 @@
     "mcr.microsoft.com/azure-storage/azurite:3.35.0": "sha256:647c63a91102a9d8e8000aab803436e1fc85fbb285e7ce830a82ee5d6661cf37",
     "mcr.microsoft.com/azure-storage/azurite:3.38.0": "sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec",
     "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-EN20261123": "sha256:c274ac17c19a5f74dbadbc99f259bc49a8640a03f6789f54d7f76cbfc33ff6b6",
-    "mcr.microsoft.com/mssql/server:2022-CU28-ubuntu-22.04": "sha256:4525e3efac9f3e241cb003bb2ff2a82818b502f37e12049d788b1a9fa7e13b7f",
+    "mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04": "sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff",
     "quay.io/debezium/server:3.1": "sha256:a32f21106c122bb818865af5791b348fc1ca1967e8b294410c104fea887e9e8f"
   }
 }
