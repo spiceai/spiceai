@@ -748,10 +748,8 @@ impl ObjectNativeCatalog {
         // The folder is always a new one: the path may be a dropped dataset's,
         // read before the drop, whose log other instances may still follow.
         let mut options = options;
-        options.base_path = self.in_new_folder(&name, options.base_path);
-        let folder = self
-            .folder_named_by(&name, &options.base_path)
-            .unwrap_or_else(|| new_dataset_folder(&name));
+        let folder = new_dataset_folder(&name);
+        options.base_path = self.in_folder(&folder, options.base_path)?;
         let mut domain = Domain::create_with_config(
             Arc::clone(&self.store),
             self.datasets.clone().join(folder.as_str()),
@@ -2210,22 +2208,21 @@ impl ObjectNativeCatalog {
     pub fn datasets_prefix(&self) -> &Path {
         &self.datasets
     }
-    /// `base_path` with the folder it names for dataset `name`
-    /// ([`Self::folder_named_by`]) replaced by a new one, or `base_path` as given
-    /// when it names none.
-    fn in_new_folder(&self, name: &str, base_path: String) -> String {
-        if self.folder_named_by(name, &base_path).is_none() {
-            return base_path;
-        }
-        let key = self
-            .datasets
-            .clone()
-            .join(new_dataset_folder(name).as_str())
-            .join("data");
-        url::Url::parse(&base_path)
-            .ok()
-            .and_then(|url| url_of_object_key(&url, &key))
-            .map_or(base_path, |url| url.to_string())
+    /// The data path of dataset folder `folder` when `base_path` is in the
+    /// dataset folders of this catalog's location, or `base_path` as given when
+    /// it is not.
+    /// # Errors
+    /// Returns an error when the URL cannot name another path.
+    fn in_folder(&self, folder: &str, base_path: String) -> CatalogResult<String> {
+        let Some(url) = url::Url::parse(&base_path).ok().filter(|url| {
+            object_key_of_url(url).is_ok_and(|key| key.prefix_matches(&self.datasets))
+        }) else {
+            return Ok(base_path);
+        };
+        let key = self.datasets.clone().join(folder).join("data");
+        url_of_object_key(&url, &key)
+            .map(|url| url.to_string())
+            .ok_or_else(|| invalid(format!("the data path '{base_path}' is not an object URL")))
     }
 
     /// The folder `base_path` names for a new dataset `name`, when it is a data path
@@ -2414,6 +2411,15 @@ mod tests {
         }
 
         async fn open(&self, identity: &'static str) -> super::ObjectNativeCatalog {
+            self.open_with_grace(identity, std::time::Duration::from_millis(100))
+                .await
+        }
+
+        async fn open_with_grace(
+            &self,
+            identity: &'static str,
+            dropped_grace: std::time::Duration,
+        ) -> super::ObjectNativeCatalog {
             super::ObjectNativeCatalog::open_or_create_at_with_config(
                 Arc::clone(&self.store),
                 Path::from("state/cayenne/v1/catalog"),
@@ -2424,7 +2430,7 @@ mod tests {
                         identity: Some(identity),
                         process: Some(identity),
                     }),
-                    dropped_grace: std::time::Duration::from_millis(100),
+                    dropped_grace,
                     ..NativeCatalogConfig::default()
                 },
             )
@@ -2437,11 +2443,21 @@ mod tests {
             catalog: &super::ObjectNativeCatalog,
             path: String,
         ) -> (String, String, Path) {
+            Self::create_named(catalog, "orders", path)
+                .await
+                .expect("create orders")
+        }
+
+        async fn create_named(
+            catalog: &super::ObjectNativeCatalog,
+            name: &str,
+            path: String,
+        ) -> crate::catalog::CatalogResult<(String, String, Path)> {
             use crate::catalog::MetadataCatalog;
             let id =
                 catalog
                     .create_table(crate::metadata::CreateTableOptions {
-                        table_name: "orders".to_string(),
+                        table_name: name.to_string(),
                         schema: Arc::new(arrow_schema::Schema::new(vec![
                             arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
                         ])),
@@ -2451,16 +2467,15 @@ mod tests {
                         partition_column: None,
                         vortex_config: crate::metadata::VortexConfig::default(),
                     })
-                    .await
-                    .expect("create orders");
-            let path = catalog.get_table("orders").await.expect("orders").path;
-            let log = catalog.dataset_log("orders").expect("its log");
+                    .await?;
+            let path = catalog.get_table(name).await?.path;
+            let log = catalog.dataset_log(name).expect("its log");
             assert_eq!(
                 path,
                 format!("s3://bucket/{log}/data"),
                 "its data and its log share a folder"
             );
-            (id, path, log)
+            Ok((id, path, log))
         }
 
         fn new_path(catalog: &super::ObjectNativeCatalog) -> String {
@@ -2541,11 +2556,18 @@ mod tests {
     async fn a_create_does_not_take_a_dropped_folder_that_waits_to_be_deleted() {
         use crate::catalog::MetadataCatalog;
         let location = Recreated::new();
-        let writer = location.open("w").await;
+        let writer = location
+            .open_with_grace("w", std::time::Duration::from_secs(2))
+            .await;
         let (_, dropped, first) = Recreated::create(&writer, Recreated::new_path(&writer)).await;
         assert!(writer.drop_table("orders").await.expect("drop orders"));
-        let (_, _, second) = Recreated::create(&writer, dropped).await;
+        let (id, path, second) = Recreated::create(&writer, dropped).await;
         assert_ne!(second, first);
+        assert!(
+            !location.stored_under(&first).await.is_empty(),
+            "precondition: the dropped folder still waits to be deleted"
+        );
+        let stored = location.stored_under(&second).await;
         let started = std::time::Instant::now();
         while !location.stored_under(&first).await.is_empty() {
             assert!(
@@ -2554,7 +2576,44 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert_eq!(writer.dataset_log("orders"), Some(second));
+        assert_eq!(
+            location.stored_under(&second).await,
+            stored,
+            "the deletion took something of the new dataset's"
+        );
+        let opened = location.open("n").await;
+        let table = opened.get_table("orders").await.expect("orders");
+        assert_eq!(
+            (table.table_id, table.path, opened.dataset_log("orders")),
+            (id, path, Some(second)),
+            "(table, data path, log) as another instance opens it"
+        );
+    }
+
+    /// Whichever way a path names a folder in the location, no create puts a
+    /// log or data in that folder.
+    #[tokio::test]
+    async fn a_create_uses_no_folder_its_path_names_however_it_is_spelled() {
+        let location = Recreated::new();
+        let writer = location.open("w").await;
+        let (_, dropped, first) = Recreated::create(&writer, Recreated::new_path(&writer)).await;
+        location.drop_and_wait_until_deleted(&writer, &first).await;
+
+        for (name, path) in [
+            ("trailing_slash", format!("{dropped}/")),
+            ("other_dataset", dropped.clone()),
+            ("query", format!("{dropped}?version=1")),
+            ("no_data_folder", format!("s3://bucket/{first}")),
+        ] {
+            let created = Recreated::create_named(&writer, name, path).await;
+            let (_, _, log) = created.expect(name);
+            assert_ne!(log, first, "{name}");
+        }
+        // A URL that cannot carry another path is refused.
+        Recreated::create_named(&writer, "orders", format!("s3:{first}/data"))
+            .await
+            .expect_err("no data path");
+        assert_eq!(location.stored_under(&first).await, Vec::<Path>::new());
     }
 
     /// An instance that still follows a dropped log never finds another log at
