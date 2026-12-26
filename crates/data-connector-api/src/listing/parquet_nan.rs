@@ -491,21 +491,38 @@ fn drop_shifted_bounds(
     statistics
 }
 
-/// The cast of a time without a zone into the time zone of the table.
-///
-/// `DataFusion` moves a [`CastExpr`] between times from the column to the literal
-/// of a comparison, for rows and for bounds, and loses the shift. It leaves this
-/// expression alone, and prunes nothing by it.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct ShiftedTime(CastExpr);
+/// Whether decimals of the type `file` are rounded when they are cast to `table`.
+fn is_rounded(file: &DataType, table: &DataType) -> bool {
+    use DataType::{Decimal32, Decimal64, Decimal128, Decimal256};
+    let scale = |data_type: &DataType| match data_type {
+        Decimal32(_, scale) | Decimal64(_, scale) | Decimal128(_, scale) | Decimal256(_, scale) => {
+            Some(*scale)
+        }
+        integer if integer.is_integer() => Some(0),
+        _ => None,
+    };
+    scale(file)
+        .zip(scale(table))
+        .is_some_and(|(file, table)| file > table)
+}
 
-impl fmt::Display for ShiftedTime {
+/// A cast to the type of the table that stays on the column in a comparison.
+///
+/// `DataFusion` moves a [`CastExpr`] from the column to the literal of a
+/// comparison, for rows and for bounds. That loses the shift of a time without a
+/// zone into the time zone of the table, and the rounding of a decimal with more
+/// digits than those of the table. It leaves this expression alone, and prunes
+/// nothing by it.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct KeptCast(CastExpr);
+
+impl fmt::Display for KeptCast {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
     }
 }
 
-impl PhysicalExpr for ShiftedTime {
+impl PhysicalExpr for KeptCast {
     fn return_field(&self, input_schema: &Schema) -> Result<FieldRef> {
         self.0.return_field(input_schema)
     }
@@ -541,58 +558,60 @@ impl PhysicalExpr for ShiftedTime {
     }
 }
 
-/// Adapts expressions to a file as `inner` does, with [`ShiftedTime`] for the
-/// casts of the table's columns that shift.
+/// Adapts expressions to a file as `inner` does, with [`KeptCast`] for the
+/// casts of the table's columns that shift or round.
 #[derive(Debug)]
-struct ShiftedTimeAdapterFactory {
+struct KeptCastAdapterFactory {
     inner: Arc<dyn PhysicalExprAdapterFactory>,
 }
 
-impl PhysicalExprAdapterFactory for ShiftedTimeAdapterFactory {
+impl PhysicalExprAdapterFactory for KeptCastAdapterFactory {
     fn create(
         &self,
         logical_file_schema: SchemaRef,
         physical_file_schema: SchemaRef,
     ) -> Result<Arc<dyn PhysicalExprAdapter>> {
-        let has_no_zone = |field: &Field| matches!(field.data_type(), DataType::Timestamp(_, None));
-        let shifted: HashSet<String> = logical_file_schema
+        let kept: HashSet<String> = logical_file_schema
             .fields()
             .iter()
-            .filter(|field| is_time_of_other_zone(field.data_type()))
-            .map(|field| field.name())
-            .filter(|name| {
-                let file_field = physical_file_schema.field_with_name(name);
-                file_field.is_ok_and(has_no_zone)
+            .filter(|field| {
+                let file_field = physical_file_schema.field_with_name(field.name());
+                file_field.is_ok_and(|file_field| {
+                    let (file, table) = (file_field.data_type(), field.data_type());
+                    is_rounded(file, table)
+                        || (is_time_of_other_zone(table)
+                            && matches!(file, DataType::Timestamp(_, None)))
+                })
             })
-            .cloned()
+            .map(|field| field.name().clone())
             .collect();
         let inner = self
             .inner
             .create(logical_file_schema, physical_file_schema)?;
-        if shifted.is_empty() {
+        if kept.is_empty() {
             return Ok(inner);
         }
-        Ok(Arc::new(ShiftedTimeAdapter { inner, shifted }))
+        Ok(Arc::new(KeptCastAdapter { inner, kept }))
     }
 }
 
 #[derive(Debug)]
-struct ShiftedTimeAdapter {
+struct KeptCastAdapter {
     inner: Arc<dyn PhysicalExprAdapter>,
-    shifted: HashSet<String>,
+    kept: HashSet<String>,
 }
 
-impl PhysicalExprAdapter for ShiftedTimeAdapter {
+impl PhysicalExprAdapter for KeptCastAdapter {
     fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
         let expr = self.inner.rewrite(expr)?;
         let expr = expr.transform_up(|node| {
-            let shifts = node.downcast_ref::<CastExpr>().filter(|cast| {
+            // `inner` casts each of these columns to its type in the table.
+            let kept = node.downcast_ref::<CastExpr>().filter(|cast| {
                 let column = cast.expr().downcast_ref::<Column>();
-                column.is_some_and(|column| self.shifted.contains(column.name()))
-                    && is_time_of_other_zone(cast.cast_type())
+                column.is_some_and(|column| self.kept.contains(column.name()))
             });
-            Ok(match shifts {
-                Some(cast) => Transformed::yes(Arc::new(ShiftedTime(cast.clone())) as _),
+            Ok(match kept {
+                Some(cast) => Transformed::yes(Arc::new(KeptCast(cast.clone())) as _),
                 None => Transformed::no(node),
             })
         })?;
@@ -902,7 +921,7 @@ impl FileSource for NanSafeParquetSource {
             Arc::clone,
         );
         let mut config = base_config.clone();
-        config.expr_adapter_factory = Some(Arc::new(ShiftedTimeAdapterFactory {
+        config.expr_adapter_factory = Some(Arc::new(KeptCastAdapterFactory {
             inner: config
                 .expr_adapter_factory
                 .take()

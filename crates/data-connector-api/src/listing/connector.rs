@@ -5757,6 +5757,43 @@ mod tests {
         }
     }
 
+    /// A filter compares the decimals of the table, which has fewer digits than the
+    /// file.
+    #[tokio::test]
+    async fn listing_parquet_filters_decimals_after_they_are_rounded() {
+        use arrow::array::{ArrayRef, Decimal128Array};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (file, scale, values) in [(0, 2, [100, 200]), (1, 4, [25, 12_500])] {
+            let values = Decimal128Array::from_iter_values(values)
+                .with_precision_and_scale(12, scale)
+                .expect("decimals");
+            let batch = RecordBatch::try_from_iter([("d", Arc::new(values) as ArrayRef)]);
+            let path = dir.path().join(format!("{file}.parquet"));
+            write_sorted_parquet(&path, &batch.expect("batch"));
+        }
+        let ctx = register_listing(
+            &format!("file://{}/", dir.path().display()),
+            HashMap::from([(
+                "schema_source_path".to_string(),
+                format!("file://{}/0.parquet", dir.path().display()),
+            )]),
+        )
+        .await;
+
+        for (sql, expected) in [
+            (
+                "SELECT d FROM t ORDER BY d",
+                &["0.00", "1.00", "1.25", "2.00"][..],
+            ),
+            ("SELECT count(*) FROM t WHERE d = 0.0", &["1"]),
+            ("SELECT count(*) FROM t WHERE d > 0.0", &["3"]),
+            ("SELECT count(*) FROM t WHERE d = 1.25", &["1"]),
+        ] {
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), expected, "{sql}");
+        }
+    }
+
     /// The bounds of some row groups are not those of the file.
     #[tokio::test]
     async fn listing_parquet_does_not_use_the_bounds_of_some_row_groups() {
