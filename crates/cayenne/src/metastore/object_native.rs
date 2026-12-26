@@ -97,7 +97,8 @@ struct OpenSummary {
 }
 
 pub(crate) struct LocalTextSnapshot {
-    pub(crate) files: Vec<crate::metadata::SnapshotFile>,
+    /// Each file's physical row count, by the path its manifest row names.
+    pub(crate) row_counts: std::collections::HashMap<String, i64>,
     pub(crate) runs: Vec<crate::metadata::IndexRunRecord>,
 }
 

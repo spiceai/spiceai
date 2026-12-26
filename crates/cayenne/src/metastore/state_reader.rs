@@ -539,6 +539,22 @@ impl DatasetStateReader {
                     .collect()
             })
     }
+    /// The physical row count of each file of `snapshot`, by its manifest
+    /// path, as [`Self::get_snapshot_files`] resolves the snapshot.
+    pub(crate) fn snapshot_row_counts(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+    ) -> Vec<(String, i64)> {
+        self.rows(table_id)
+            .snapshot_manifest(snapshot_id)
+            .map_or_default(|manifest| {
+                manifest
+                    .values()
+                    .map(|file| (file.path.clone(), file.rows))
+                    .collect()
+            })
+    }
     pub(crate) async fn list_cold_tier_files(
         &self,
         table_id: &str,

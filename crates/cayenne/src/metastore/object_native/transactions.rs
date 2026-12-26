@@ -840,26 +840,27 @@ impl ObjectNativeCatalog {
             }
         });
     }
-    /// The manifest rows of each of `snapshot_ids` (a scan's current and
-    /// protected snapshots) and the table's full-text index runs, read from one
-    /// committed view of the table's log.
+    /// The manifest row count of each file of `snapshot_ids` (a scan's current
+    /// and protected snapshots) and the table's full-text runs of `index_key`,
+    /// read from one committed view of the table's log. A scan view captures
+    /// them with its files.
     pub(crate) async fn local_text_snapshot(
         &self,
         table_id: &str,
         snapshot_ids: &[&str],
+        index_key: &str,
     ) -> CatalogResult<super::LocalTextSnapshot> {
         let reader = self.for_table(table_id).read().await?;
-        if !reader.state.tables.contains_key(table_id) {
-            return Err(crate::catalog::CatalogError::TableNotFound {
-                table_name: table_id.to_owned(),
-            });
-        }
         Ok(super::LocalTextSnapshot {
-            files: snapshot_ids
+            row_counts: snapshot_ids
                 .iter()
-                .flat_map(|snapshot_id| reader.get_snapshot_files(table_id, snapshot_id))
+                .flat_map(|snapshot_id| reader.snapshot_row_counts(table_id, snapshot_id))
                 .collect(),
-            runs: reader.list_index_runs(table_id),
+            runs: reader
+                .list_index_runs(table_id)
+                .into_iter()
+                .filter(|run| run.index_key == index_key)
+                .collect(),
         })
     }
 
