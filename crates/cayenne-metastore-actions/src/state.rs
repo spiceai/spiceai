@@ -913,12 +913,18 @@ impl DatasetState {
         resolved: &[Action],
     ) -> Result<()> {
         let mut forgets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut retires: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for action in actions.iter().chain(resolved) {
-            if let Some(Kind::ForgetRetired(a)) = &action.kind {
-                forgets
+            match &action.kind {
+                Some(Kind::ForgetRetired(a)) => forgets
                     .entry(a.table_id.as_str())
                     .or_default()
-                    .extend(a.keys.iter().map(String::as_str));
+                    .extend(a.keys.iter().map(String::as_str)),
+                Some(Kind::RetireFiles(a)) => retires
+                    .entry(a.table_id.as_str())
+                    .or_default()
+                    .extend(a.keys.iter().map(String::as_str)),
+                _ => {}
             }
         }
         if forgets.is_empty() {
@@ -944,9 +950,12 @@ impl DatasetState {
             else {
                 continue;
             };
+            let retired_here = retires.get(table_id);
             let keys: BTreeSet<&str> = keys
                 .into_iter()
-                .filter(|key| table.retired.contains(*key))
+                .filter(|key| {
+                    table.retired.contains(*key) || retired_here.is_some_and(|r| r.contains(key))
+                })
                 .collect();
             let dropped = table.forgotten_with(&keys);
             // A delta the record sets is not in the state yet: it names a key
