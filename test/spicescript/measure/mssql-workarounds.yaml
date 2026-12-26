@@ -1,0 +1,58 @@
+name: mssql-workarounds
+duration: 40s
+description: >
+  `DATETIME` and `CHAR` columns of Microsoft SQL Server are served with the
+  values SQL Server holds.
+
+sources:
+  mssql:
+    kind: docker
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    ports: [1433]
+    env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: '1StrongPwd!!' }
+    ready: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q 'SELECT 1'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mssql-workarounds
+  datasets:
+    - from: mssql:v
+      name: v
+      params:
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: sa
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+    - from: mssql:exact
+      name: exact
+      params:
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: sa
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+
+steps:
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -I <<'SQL'
+        CREATE DATABASE [${sources.mssql.namespace}];
+        GO
+        USE [${sources.mssql.namespace}];
+        CREATE TABLE v (id INT PRIMARY KEY, c8 CHAR(20) COLLATE Latin1_General_100_CI_AS_SC_UTF8, m MONEY);
+        INSERT INTO v VALUES (1, 'plain', 922337203685477.5807), (2, NULL, 1.5);
+        GO
+        CREATE VIEW exact AS SELECT id, CAST(m AS DECIMAL(19, 4)) AS m FROM v;
+        GO
+        SQL
+  - start: {}
+  - query: SELECT id FROM v WHERE rtrim(c8) = 'plain'
+    expect: { rows: [['1']] }
+  - query: SELECT id, CAST(m AS VARCHAR) AS m FROM exact ORDER BY id
+    expect: { rows: [['1', '922337203685477.5807'], ['2', '1.5000']] }
