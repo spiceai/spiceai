@@ -1,0 +1,109 @@
+version: v1
+kind: Spicepod
+name: mssql-federated
+
+definitions:
+  - &mssql_params
+    mssql_host: ${secrets:MSSQL_HOST}
+    mssql_username: ${secrets:MSSQL_USER}
+    mssql_password: ${secrets:MSSQL_PASSWORD}
+    mssql_database: ${secrets:MSSQL_TPCDS_DB}
+    mssql_encrypt: false
+    mssql_trust_server_certificate: true
+
+datasets:
+  - from: mssql:call_center
+    name: call_center
+    params: *mssql_params
+
+  - from: mssql:catalog_page
+    name: catalog_page
+    params: *mssql_params
+
+  - from: mssql:catalog_returns
+    name: catalog_returns
+    params: *mssql_params
+
+  - from: mssql:catalog_sales
+    name: catalog_sales
+    params: *mssql_params
+
+  - from: mssql:customer
+    name: customer
+    params: *mssql_params
+
+  - from: mssql:customer_address
+    name: customer_address
+    params: *mssql_params
+
+  - from: mssql:customer_demographics
+    name: customer_demographics
+    params: *mssql_params
+
+  - from: mssql:date_dim
+    name: date_dim
+    params: *mssql_params
+
+  - from: mssql:household_demographics
+    name: household_demographics
+    params: *mssql_params
+
+  - from: mssql:income_band
+    name: income_band
+    params: *mssql_params
+
+  - from: mssql:inventory
+    name: inventory
+    params: *mssql_params
+
+  - from: mssql:item
+    name: item
+    params: *mssql_params
+
+  - from: mssql:promotion
+    name: promotion
+    params: *mssql_params
+
+  - from: mssql:reason
+    name: reason
+    params: *mssql_params
+
+  - from: mssql:ship_mode
+    name: ship_mode
+    params: *mssql_params
+
+  - from: mssql:store
+    name: store
+    params: *mssql_params
+
+  - from: mssql:store_returns
+    name: store_returns
+    params: *mssql_params
+
+  - from: mssql:store_sales
+    name: store_sales
+    params: *mssql_params
+
+  - from: mssql:time_dim
+    name: time_dim
+    params: *mssql_params
+
+  - from: mssql:warehouse
+    name: warehouse
+    params: *mssql_params
+
+  - from: mssql:web_page
+    name: web_page
+    params: *mssql_params
+
+  - from: mssql:web_returns
+    name: web_returns
+    params: *mssql_params
+
+  - from: mssql:web_sales
+    name: web_sales
+    params: *mssql_params
+
+  - from: mssql:web_site
+    name: web_site
+    params: *mssql_params
