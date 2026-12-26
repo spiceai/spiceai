@@ -38,6 +38,7 @@ use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 use datafusion_datasource::file_sink_config::FileSinkConfig;
 use datafusion_datasource::sink::DataSinkExec;
 use datafusion_datasource::source::DataSourceExec;
+use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_expr::dml::InsertOp;
 use datafusion_physical_expr::LexRequirement;
@@ -70,8 +71,11 @@ use vortex::file::Footer;
 use vortex::file::MAX_POSTSCRIPT_SIZE;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VORTEX_FILE_EXTENSION;
+use vortex::file::VortexFile;
 use vortex::file::WriteStrategyBuilder;
+use vortex::io::InstrumentedReadAt;
 use vortex::layout::LayoutStrategy;
+use vortex::metrics::{DefaultMetricsRegistry, Label, MetricsRegistry};
 use vortex::scalar::Scalar;
 use vortex::scalar::ScalarValue as VortexScalarValue;
 use vortex::session::VortexSession;
@@ -81,7 +85,7 @@ use super::access_plan::VortexRuntimeAccessPlanProvider;
 use super::cache::CachedVortexMetadata;
 use super::cache::cache_footer;
 use super::encode_lease::EncodeLease;
-use super::reader::object_store_reader;
+use super::reader::{DefaultVortexReaderFactory, VortexReaderFactory as _, object_store_reader};
 use super::segment_cache;
 use super::segment_cache::SharedSegmentCache;
 use super::sink::{FileWriterConfig, ShardSpec, VortexSink};
@@ -779,6 +783,38 @@ impl VortexFormat {
     #[must_use]
     pub fn session(&self) -> &VortexSession {
         &self.session
+    }
+
+    /// Opens `object`, one of this format's files in `store`, as a scan opens it: at its
+    /// recorded size (no `HEAD`), from the footer `runtime_env` caches for it, and through
+    /// this format's segment cache. `object_store_url` must be the URL that scans of `store`
+    /// use, so that the two share cached footers and segments.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be opened.
+    pub async fn open_file(
+        &self,
+        runtime_env: &RuntimeEnv,
+        store: &Arc<dyn ObjectStore>,
+        object_store_url: &ObjectStoreUrl,
+        object: &ObjectMeta,
+    ) -> DFResult<VortexFile> {
+        let reader = DefaultVortexReaderFactory::new(Arc::clone(store), self.expected_etags)
+            .create_reader(object, &self.session)?;
+        let metrics: Arc<dyn MetricsRegistry> = Arc::new(DefaultMetricsRegistry::default());
+        let reader =
+            InstrumentedReadAt::new_with_labels(reader, metrics.as_ref(), Vec::<Label>::new());
+        super::opener::open_vortex_file(
+            &self.session,
+            reader,
+            &PartitionedFile::from(object.clone()),
+            &metrics,
+            Vec::new(),
+            self.segment_cache.as_ref(),
+            &Arc::from(object_store_url.as_str()),
+            Some(&runtime_env.cache_manager.get_file_metadata_cache()),
+        )
+        .await
     }
 
     /// `statistics` of the file `object`, adjusted by this format's access plan

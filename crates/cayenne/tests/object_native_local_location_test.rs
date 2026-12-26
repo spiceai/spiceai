@@ -875,28 +875,30 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
         let offset = usize::try_from(offset).expect("test offset");
         u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("u64 word"))
     };
-    assert_eq!(word(header.files[0].row_lengths.start), 12);
+    assert_eq!(word(header.files[0].row_lengths_bytes.start), 12);
     assert_eq!(
         header
             .terms
             .iter()
-            .map(|entry| entry.term)
+            .map(|entry| entry.term.as_str())
             .collect::<Vec<_>>(),
         vec!["blue", "red"],
     );
     let posting = &header.terms[1].listings[0];
-    let offset = posting.bytes.start;
-    let positions = word(offset + 16);
+    let slice = |range: &std::ops::Range<u64>| {
+        let start = usize::try_from(range.start).expect("test offset");
+        let end = usize::try_from(range.end).expect("test offset");
+        bytes[start..end].to_vec()
+    };
+    // One posting: row 0 and frequency 2 (stored minus one), then positions 0 and 2 (stored
+    // as the gap 2 - 0 - 1).
     assert_eq!(
         (
             posting.file_id,
-            posting.bytes.end - offset,
-            word(offset),
-            word(offset + 8),
-            word(positions),
-            word(positions + 8)
+            slice(&posting.rows_bytes),
+            slice(&posting.positions_bytes)
         ),
-        (0, 24, 0, 2, 0, 2)
+        (0, vec![1, 0, 1], vec![0, 1])
     );
 
     store.fail_while(Op::Create, |path: &Path| {
@@ -1070,7 +1072,8 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     assert_eq!(replacement.row_count, 1);
     assert!(header.terms.is_empty(), "NULL produces no postings");
     assert_eq!(
-        &bytes[usize::try_from(header.files[0].row_lengths.start).expect("row length offset")..],
+        &bytes[usize::try_from(header.files[0].row_lengths_bytes.start)
+            .expect("row length offset")..],
         &0_u64.to_le_bytes()
     );
 
@@ -1568,4 +1571,225 @@ async fn a_text_query_and_a_scan_agree_on_expired_rows_for_every_time_column_typ
             "{time_type}: files whose times are read: {opened:#?}"
         );
     }
+}
+
+/// The native `text_match` applies row filters on table columns exactly, so `DataFusion` pushes
+/// a `LIMIT` into its scan. Other filters are left to `DataFusion`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_match_applies_exact_filters_and_limits() {
+    use arrow::array::AsArray;
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+    use datafusion::logical_expr::{TableProviderFilterPushDown, col, lit};
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let name = "notes";
+    let data_url = format!(
+        "{root}/{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let mut options = placed_options(name, &data_url, false, SettingsChangeAction::default());
+    options.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+        .create(options)
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register table");
+    // Three appends: three data files, each with its own run.
+    for sql in [
+        "INSERT INTO notes VALUES (1, 'red apple'), (2, 'blue sky'), (3, 'red car')",
+        "INSERT INTO notes VALUES (4, 'red sun'), (5, 'green leaf'), (6, 'red rose')",
+        "INSERT INTO notes VALUES (7, 'red wine'), (8, NULL), (9, 'red brick')",
+    ] {
+        ctx.sql(sql)
+            .await
+            .expect("plan insert")
+            .collect()
+            .await
+            .expect("insert");
+    }
+
+    let matches = table.local_text_match("red").expect("native text match");
+    let row_filter = col("id").gt(lit(3_i64));
+    let random_filter = datafusion::functions::math::expr_fn::random().lt(lit(2.0));
+    assert_eq!(
+        matches
+            .supports_filters_pushdown(&[&row_filter, &random_filter])
+            .expect("filter support"),
+        vec![
+            TableProviderFilterPushDown::Exact,
+            TableProviderFilterPushDown::Unsupported
+        ],
+    );
+    ctx.register_table("red_notes", matches)
+        .expect("register matches");
+    let ids = |sql: &'static str| {
+        let ctx = &ctx;
+        async move {
+            let mut ids: Vec<i64> = ctx
+                .sql(sql)
+                .await
+                .expect("plan query")
+                .collect()
+                .await
+                .expect("run query")
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+    };
+    assert_eq!(
+        ids("SELECT id FROM red_notes").await,
+        vec![1, 3, 4, 6, 7, 9]
+    );
+    assert_eq!(
+        ids("SELECT id FROM red_notes WHERE id > 3").await,
+        vec![4, 6, 7, 9]
+    );
+    // A qualified column loses its table qualifier before the scan evaluates it.
+    assert_eq!(
+        ids("SELECT id FROM red_notes WHERE red_notes.id > 3").await,
+        vec![4, 6, 7, 9]
+    );
+    assert_eq!(
+        ids("SELECT id FROM red_notes WHERE id > 3 AND random() < 2.0").await,
+        vec![4, 6, 7, 9]
+    );
+    let limited = ids("SELECT id FROM red_notes WHERE id > 3 LIMIT 2").await;
+    assert_eq!(limited.len(), 2);
+    assert!(
+        limited.iter().all(|id| [4, 6, 7, 9].contains(id)),
+        "{limited:?}"
+    );
+    let count = ctx
+        .sql("SELECT count(*) FROM red_notes WHERE id > 3")
+        .await
+        .expect("plan count")
+        .collect()
+        .await
+        .expect("run count");
+    assert_eq!(
+        count[0]
+            .column(0)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0),
+        4
+    );
+    let count = ctx
+        .sql("SELECT count(*) FROM red_notes")
+        .await
+        .expect("plan count")
+        .collect()
+        .await
+        .expect("run count");
+    assert_eq!(
+        count[0]
+            .column(0)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0),
+        6
+    );
+
+    // A TopK above the match: its dynamic filter may skip rows early, never the top ones.
+    // The ids are unique, so the rows at the LIMIT cut-off are exact.
+    let top = |sql: &'static str| {
+        let ctx = &ctx;
+        async move {
+            ctx.sql(sql)
+                .await
+                .expect("plan query")
+                .collect()
+                .await
+                .expect("run query")
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect::<Vec<i64>>()
+        }
+    };
+    let set = |sql: &'static str| {
+        let ctx = &ctx;
+        async move {
+            ctx.sql(sql)
+                .await
+                .expect("plan setting")
+                .collect()
+                .await
+                .expect("apply setting");
+        }
+    };
+    assert_eq!(
+        top("SELECT id FROM red_notes ORDER BY id DESC LIMIT 2").await,
+        vec![9, 7]
+    );
+    assert_eq!(
+        top("SELECT id FROM red_notes WHERE id < 7 ORDER BY id LIMIT 3").await,
+        vec![1, 3, 4]
+    );
+    let plan = ctx
+        .sql("EXPLAIN SELECT id FROM red_notes ORDER BY id DESC LIMIT 2")
+        .await
+        .expect("plan explain")
+        .collect()
+        .await
+        .expect("run explain");
+    let plan = arrow::util::pretty::pretty_format_batches(&plan)
+        .expect("format plan")
+        .to_string();
+    // The TopK's dynamic filter reaches the match, and every file has column statistics.
+    assert!(
+        plan.contains("NativeMatchExec") && plan.contains("pushed=1"),
+        "{plan}"
+    );
+    assert!(plan.contains("with_statistics=3"), "{plan}");
+
+    // One partition reads the three files one after another, so the TopK's threshold
+    // tightens while the scan runs. The results equal those without the dynamic filter.
+    set("SET datafusion.execution.target_partitions = 1").await;
+    let queries = [
+        "SELECT id FROM red_notes ORDER BY id DESC LIMIT 2",
+        "SELECT id FROM red_notes ORDER BY id LIMIT 2",
+        "SELECT id FROM red_notes WHERE id > 2 ORDER BY id DESC LIMIT 3",
+    ];
+    let mut pushed = Vec::new();
+    for sql in queries {
+        pushed.push(top(sql).await);
+    }
+    set("SET datafusion.optimizer.enable_topk_dynamic_filter_pushdown = false").await;
+    for (sql, with_pushdown) in queries.into_iter().zip(&pushed) {
+        assert_eq!(&top(sql).await, with_pushdown, "{sql}");
+    }
+    assert_eq!(pushed, [vec![9, 7], vec![1, 3], vec![9, 7, 6]]);
+    set("SET datafusion.optimizer.enable_topk_dynamic_filter_pushdown = true").await;
 }

@@ -21,24 +21,54 @@ const BODY: FullTextColumn<'_> = FullTextColumn {
     analyzer: "test-analyzer-v1",
 };
 
-// Independent v1 fixture for three rows: [NULL, "fox red xx fox"] in a.vortex,
-// and ["red"] in b.vortex. The analyzer drops "xx" and preserves its position.
+// A fixture written by hand from the format in the crate documentation, not by the
+// encoder. Three rows: [NULL, "fox red xx fox"] in a.vortex and ["red reds"] in b.vortex.
+// The analyzer drops "xx" and keeps its position. "reds" is front-coded against "red", and
+// every listing is one partial (varint) block.
 fn fixture() -> Vec<u8> {
     let words =
         |values: &[u64]| -> Vec<u8> { values.iter().flat_map(|word| word.to_le_bytes()).collect() };
     [
-        &words(&[1, 206, 2, 8])[..],
+        // Prefix: encoding 1, header_bytes 77.
+        &words(&[1, 77])[..],
+        // Sizes: rows_bytes 12, positions_bytes 5.
+        &[12, 5],
+        // Files: 2, then (path, row count).
+        &[2, 8],
         b"a.vortex",
-        &words(&[2, 310, 8]),
+        &[2, 8],
         b"b.vortex",
-        &words(&[1, 326, 2, 3]),
+        &[1],
+        // Dictionary index: 3 terms, 1 block, 28 block bytes; block 0 starts with "fox" at
+        // offset 0 of the blocks, ROWS and POSITIONS.
+        &[3, 1, 28, 3],
         b"fox",
-        &words(&[1, 0, 206, 24, 3]),
+        &[0, 0, 0],
+        // "fox": shared 0, suffix "fox", 1 listing: file 0, rows 3 bytes, positions 2 bytes.
+        &[0, 3],
+        b"fox",
+        &[1, 0, 3, 2],
+        // "red": shared 0, suffix "red", 2 listings: file 0 (3, 1), file 0 + 1 (3, 1).
+        &[0, 3],
         b"red",
-        &words(&[2, 0, 230, 24, 1, 254, 24]),
-        &words(&[1, 2, 278, 1, 1, 294, 0, 1, 302]),
-        &words(&[0, 3, 1, 0]),
-        &words(&[0, 14, 3]),
+        &[2, 0, 3, 1, 1, 3, 1],
+        // "reds": shared 3 ("red"), suffix "s", 1 listing: file 1 (3, 1).
+        &[3, 1],
+        b"s",
+        &[1, 1, 3, 1],
+        // ROWS, at 77. Each slice: count 1, no skip table, then (row gap, frequency - 1).
+        // fox/a: row 1, frequency 2. red/a: row 1, frequency 1. red/b and reds/b: row 0.
+        &[1, 1, 1],
+        &[1, 1, 0],
+        &[1, 0, 0],
+        &[1, 0, 0],
+        // POSITIONS, at 89. fox/a: 0 and 3 (gap 3 - 0 - 1 = 2). red/a: 1. red/b: 0. reds/b: 1.
+        &[0, 2],
+        &[1],
+        &[0],
+        &[1],
+        // Row lengths, at 94: a.vortex 0 and 14, b.vortex 8.
+        &words(&[0, 14, 8]),
     ]
     .concat()
 }
@@ -74,18 +104,24 @@ fn encoding_matches_v1_fixture() {
     let file_b = IndexedFile {
         name: "b.vortex",
         rows: &[IndexedRow {
-            byte_len: 3,
-            tokens: &[Token {
-                term: "red",
-                position: 0,
-            }],
+            byte_len: 8,
+            tokens: &[
+                Token {
+                    term: "red",
+                    position: 0,
+                },
+                Token {
+                    term: "reds",
+                    position: 1,
+                },
+            ],
         }],
     };
     let run = encode_run(&[file_b, file_a]).expect("encode input files");
     let expected = fixture();
     assert_eq!(run.bytes, expected);
     assert_eq!(run.row_count, 3);
-    assert_eq!(run.bytes.len() as u64, 334);
+    assert_eq!(run.bytes.len() as u64, 118);
     let digest = blake3::hash(&expected).to_hex();
     assert_eq!(run.run_name(), format!("{digest}.fts"));
     let key = BODY.index_key();
@@ -117,61 +153,80 @@ fn encoding_matches_v1_fixture() {
 #[test]
 fn header_decodes_from_an_object_store_prefix() {
     let bytes = fixture();
-    assert_eq!(Header::byte_len(&bytes[..16], 334), Ok(206));
-    let header = Header::decode(&bytes[..206], 334).expect("decode header only");
+    assert_eq!(Header::byte_len(&bytes[..16], 118), Ok(77));
+    let header = Header::decode(&bytes[..77], 118).expect("decode header only");
     assert_eq!(
         header
             .files
             .iter()
-            .map(|file| (file.name, file.row_count, file.row_lengths.clone()))
+            .map(|file| (file.name, file.row_count, file.row_lengths_bytes.clone()))
             .collect::<Vec<_>>(),
-        [("a.vortex", 2, 310..326), ("b.vortex", 1, 326..334)]
+        [("a.vortex", 2, 94..110), ("b.vortex", 1, 110..118)]
     );
     assert_eq!(
         header
             .terms
             .iter()
-            .map(|entry| entry.term)
+            .map(|entry| entry.term.as_str())
             .collect::<Vec<_>>(),
-        ["fox", "red"]
+        ["fox", "red", "reds"]
     );
     assert_eq!(
         header
             .terms
             .iter()
             .flat_map(|entry| &entry.listings)
-            .map(|list| (list.file_id, list.bytes.clone()))
+            .map(|list| (
+                list.file_id,
+                list.rows_bytes.clone(),
+                list.positions_bytes.clone()
+            ))
             .collect::<Vec<_>>(),
-        [(0, 206..230), (0, 230..254), (1, 254..278)]
+        [
+            (0, 77..80, 89..91),
+            (0, 80..83, 91..92),
+            (1, 83..86, 92..93),
+            (1, 86..89, 93..94)
+        ]
     );
-    assert_eq!(header.positions, 278..310);
+    assert_eq!(header.rows_bytes, 77..89);
+    assert_eq!(header.positions_bytes, 89..94);
 }
 
 #[test]
 fn malformed_headers_fail_before_requesting_body_ranges() {
-    let mut bytes = fixture();
+    let invalid = |reason| Some(Error::InvalidRun { reason });
+    let bytes = fixture();
     assert_eq!(
-        Header::decode(&bytes[..205], 334).err(),
-        Some(Error::InvalidRun {
-            reason: "truncated header"
-        })
+        Header::decode(&bytes[..76], 118).err(),
+        invalid("truncated header")
     );
-    bytes[0] = 2;
+    let corrupt = |index: usize, value: u8| {
+        let mut bytes = fixture();
+        bytes[index] = value;
+        Header::decode(&bytes, 118).err()
+    };
     assert_eq!(
-        Header::decode(&bytes, 334).err(),
+        corrupt(0, 2),
         Some(Error::UnsupportedEncoding { encoding: 2 })
     );
-    bytes[0] = 1;
-    bytes[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
-    assert_eq!(Header::decode(&bytes, 334).err(), Some(Error::SizeOverflow));
-    bytes[40..48].copy_from_slice(&2_u64.to_le_bytes());
-    bytes[123..131].copy_from_slice(&205_u64.to_le_bytes());
+    // a.vortex with 3 rows puts the row lengths past the end of the run.
     assert_eq!(
-        Header::decode(&bytes, 334).err(),
-        Some(Error::InvalidRun {
-            reason: "invalid posting list"
-        })
+        corrupt(28, 3),
+        invalid("row lengths must end at the end of the run")
     );
+    // The index names ROWS offset 1 for the first block.
+    assert_eq!(
+        corrupt(47, 1),
+        invalid("dictionary index disagrees with its blocks")
+    );
+    // The second "red" listing repeats file 0.
+    assert_eq!(
+        corrupt(67, 0),
+        invalid("unknown or out-of-order posting file ID")
+    );
+    // "reds" shares 4 bytes with the 3-byte "red".
+    assert_eq!(corrupt(70, 4), invalid("invalid shared term prefix"));
 }
 
 #[test]
@@ -192,10 +247,11 @@ fn file_without_tokens_still_has_one_length_per_row() {
     .expect("encode file with no tokens");
     let header = Header::decode(&run.bytes, run.bytes.len() as u64).expect("decode header");
     assert_eq!(header.terms.len(), 0);
-    assert_eq!(header.positions, 64..64);
-    assert_eq!(header.files[0].row_lengths, 64..80);
+    assert_eq!(header.rows_bytes, 32..32);
+    assert_eq!(header.positions_bytes, 32..32);
+    assert_eq!(header.files[0].row_lengths_bytes, 32..48);
     assert_eq!(
-        &run.bytes[64..80],
+        &run.bytes[32..48],
         &[0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]
     );
 }
@@ -224,5 +280,168 @@ fn rejects_repeated_positions_for_a_term_in_one_row() {
         Some(Error::InvalidRun {
             reason: "positions for a row and term must increase"
         })
+    );
+}
+
+#[test]
+fn separate_file_builders_encode_like_one_build() {
+    let mut a = FileBuilder::default();
+    a.end_row(0).expect("null row");
+    for (term, position) in [("fox", 0), ("red", 1), ("fox", 3)] {
+        a.add_token(term, position).expect("add token");
+    }
+    a.end_row(14).expect("end row");
+    let mut b = FileBuilder::default();
+    b.add_token("red", 0).expect("add token");
+    b.add_token("reds", 1).expect("add token");
+    b.end_row(8).expect("end row");
+    assert_eq!(a.row_count(), 2);
+
+    let run = encode_files([("b.vortex", &b), ("a.vortex", &a)]).expect("encode");
+    assert_eq!(run.bytes, fixture());
+    assert_eq!(run.row_count, 3);
+    // The builders are only read, so a retried publication can encode them again.
+    let again = encode_files([("a.vortex", &a), ("b.vortex", &b)]).expect("encode again");
+    assert_eq!(again.bytes, run.bytes);
+    assert_eq!(
+        encode_files([("a.vortex", &a), ("a.vortex", &b)]).err(),
+        Some(Error::InvalidRun {
+            reason: "duplicate data file"
+        })
+    );
+}
+
+#[test]
+fn dictionary_blocks_split_across_merged_files() {
+    // More terms than one dictionary block, spread over two files, with shared terms.
+    let mut a = FileBuilder::default();
+    let mut b = FileBuilder::default();
+    let mut one = RunBuilder::default();
+    one.start_file("a.vortex").expect("start a");
+    for index in 0..40_u64 {
+        let term = format!("t{index:02}");
+        a.add_token(&term, 0).expect("add token");
+        a.end_row(3).expect("end row");
+        one.add_token(&term, 0).expect("add token");
+        one.end_row(3).expect("end row");
+    }
+    one.start_file("b.vortex").expect("start b");
+    for index in (20..70_u64).step_by(2) {
+        let term = format!("t{index:02}");
+        b.add_token(&term, 0).expect("add token");
+        b.add_token(&term, 2).expect("add token");
+        b.end_row(5).expect("end row");
+        one.add_token(&term, 0).expect("add token");
+        one.add_token(&term, 2).expect("add token");
+        one.end_row(5).expect("end row");
+    }
+    let merged = encode_files([("b.vortex", &b), ("a.vortex", &a)]).expect("encode");
+    assert_eq!(merged.bytes, one.finish().expect("encode one").bytes);
+    let header = Header::decode(&merged.bytes, merged.bytes.len() as u64).expect("decode");
+    assert_eq!(header.terms.len(), 55);
+    assert_eq!(
+        header
+            .terms
+            .iter()
+            .find(|entry| entry.term == "t30")
+            .map(|entry| entry.listings.len()),
+        Some(2)
+    );
+}
+
+/// One file of 100 rows; row `i` has the one term `t{i:03}`, so the dictionary has four blocks.
+fn hundred_terms() -> EncodedRun {
+    let mut builder = RunBuilder::default();
+    builder.start_file("a.vortex").expect("start file");
+    for row in 0..100 {
+        builder
+            .add_token(&format!("t{row:03}"), 0)
+            .expect("add token");
+        builder.end_row(4).expect("end row");
+    }
+    builder.finish().expect("encode")
+}
+
+#[test]
+fn the_index_end_is_found_from_the_first_bytes() {
+    let run = hundred_terms();
+    let size = run.bytes.len() as u64;
+    let header_len = Header::byte_len(&run.bytes, size).expect("header size");
+    let end = RunHeader::index_end(&run.bytes, size)
+        .expect("index end")
+        .expect("whole run");
+    assert!(end < header_len, "the blocks follow the index");
+    // The bytes up to the index end are enough to find it.
+    let prefix = usize::try_from(end).expect("end");
+    assert_eq!(
+        RunHeader::index_end(&run.bytes[..prefix], size).expect("index end"),
+        Some(end)
+    );
+    // The fixed prefix alone is not.
+    assert_eq!(RunHeader::index_end(&run.bytes[..20], size), Ok(None));
+}
+
+#[test]
+fn a_run_header_decodes_without_its_blocks_and_blocks_decode_alone() {
+    let run = hundred_terms();
+    let size = run.bytes.len() as u64;
+    let end = RunHeader::index_end(&run.bytes, size)
+        .expect("index end")
+        .expect("whole run");
+    let header = RunHeader::decode(&run.bytes[..usize::try_from(end).expect("end")], size)
+        .expect("decode without blocks");
+    let dictionary = &header.dictionary;
+    assert_eq!(header.files.len(), 1);
+    assert_eq!(dictionary.term_count(), 100);
+    assert_eq!(dictionary.block_count(), 4);
+
+    // One block, decoded from its own bytes, equals the same terms of a full decode.
+    let full = Header::decode(&run.bytes, size).expect("full decode");
+    let range = dictionary.block_bytes(2);
+    let bytes = &run.bytes
+        [usize::try_from(range.start).expect("start")..usize::try_from(range.end).expect("end")];
+    let block = dictionary.decode_block(2, bytes).expect("decode block 2");
+    assert_eq!(block.len(), 32);
+    for (decoded, expected) in block.iter().zip(&full.terms[64..96]) {
+        assert_eq!(decoded.term, expected.term);
+        assert_eq!(
+            decoded.listings[0].rows_bytes,
+            expected.listings[0].rows_bytes
+        );
+        assert_eq!(
+            decoded.listings[0].positions_bytes,
+            expected.listings[0].positions_bytes
+        );
+    }
+    // A block's bytes do not decode as another block.
+    assert!(dictionary.decode_block(1, bytes).is_err());
+    assert_eq!(
+        dictionary.decode_block(9, bytes).err(),
+        Some(Error::BlockNotLoaded { block: 9 })
+    );
+}
+
+#[test]
+fn a_term_needs_one_block_and_a_range_needs_its_blocks() {
+    use std::ops::Bound;
+
+    let run = hundred_terms();
+    let header = RunHeader::decode(&run.bytes, run.bytes.len() as u64).expect("decode");
+    let dictionary = &header.dictionary;
+    assert_eq!(dictionary.block_of("t050"), Some(1));
+    assert_eq!(dictionary.block_of("t000"), Some(0));
+    // Before the first term no block can hold a term.
+    assert_eq!(dictionary.block_of("a"), None);
+    assert_eq!(dictionary.block_of("zzz"), Some(3));
+    assert_eq!(
+        dictionary.blocks_between(
+            Bound::Included(b"t030".as_slice()),
+            Bound::Excluded(b"t070".as_slice())
+        ),
+        0..3
+    );
+    assert_eq!(
+        dictionary.blocks_between(Bound::Unbounded, Bound::Unbounded),
+        0..4
     );
 }

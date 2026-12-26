@@ -62,4 +62,11 @@ pub trait VortexWriteObserver: Debug + Send + Sync + 'static {
         digest: Option<u128>,
         e_tag: Option<&str>,
     );
+
+    /// `file_path` is encoded and staged with `footer`, before the write publishes its
+    /// files. [`Self::file_written`] is called for every file only once the whole write is
+    /// done, so an observer that holds per-file state while a file is written can finish or
+    /// release that state here, file by file. Called at most once per file, on the file's
+    /// writer task; not called for a file the write abandons.
+    fn file_staged(&self, _file_path: &Path, _footer: &Footer) {}
 }

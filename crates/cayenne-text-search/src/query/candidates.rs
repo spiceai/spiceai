@@ -18,19 +18,17 @@ limitations under the License.
 //! positions read for the rows that can still match a phrase, and the final
 //! match with those phrase counts.
 
-use std::collections::BTreeMap;
-use std::ops::Range;
+use std::collections::BTreeSet;
 
 use object_store::ObjectStore;
 use object_store::path::Path;
-use snafu::{OptionExt, ResultExt};
+use snafu::OptionExt;
 
 use super::phrase_query::{phrase_count, prefix_phrase_count};
 use super::plan::{Leaf, Match, Phrase, Plan};
 use super::postings::FilePostings;
 use super::scoring::Weights;
-use super::{FormatSnafu, InvalidSnapshotSnafu, Result, invalid_payload, read_ranges};
-use crate::Input;
+use super::{InvalidSnapshotSnafu, Result};
 
 pub(super) struct Candidate {
     pub(super) row: u64,
@@ -47,47 +45,45 @@ pub(super) struct PrefixCount {
     pub(super) phrase: u64,
 }
 
-pub(super) fn possible_phrase(file: &FilePostings<'_>, row: u64, phrase: &Phrase) -> bool {
+pub(super) fn possible_phrase(file: &FilePostings, row: u64, phrase: &Phrase) -> bool {
     has_all(file, row, &phrase.terms)
 }
 
-fn has_all(file: &FilePostings<'_>, row: u64, terms: &[(usize, u64)]) -> bool {
-    terms
-        .iter()
-        .all(|&(term, _)| file.posting(row, term).is_some())
-}
-
-fn has_any(file: &FilePostings<'_>, row: u64, terms: &[usize]) -> bool {
-    terms.iter().any(|&term| file.posting(row, term).is_some())
+fn has_all(file: &FilePostings, row: u64, terms: &[(usize, u64)]) -> bool {
+    terms.iter().all(|&(term, _)| file.contains(row, term))
 }
 
 pub(super) fn possible_prefix_phrase(
-    file: &FilePostings<'_>,
+    file: &FilePostings,
     row: u64,
     plan: &Plan,
     id: usize,
 ) -> bool {
     let prefix = &plan.prefix_phrases[id];
-    has_all(file, row, &prefix.terms) && has_any(file, row, &plan.expansions[prefix.suffixes].terms)
+    has_all(file, row, &prefix.terms) && file.in_expansion(row, prefix.suffixes)
 }
 
-// Note the positions range of one term's posting for this row.
+// Note the positions block that holds one term's posting for this row.
 fn need_positions(
-    needed: &mut BTreeMap<u64, Range<u64>>,
-    file: &FilePostings<'_>,
+    needed: &mut BTreeSet<(usize, usize)>,
+    file: &FilePostings,
     row: u64,
     term: usize,
 ) -> Result<()> {
     let posting = file.posting(row, term).context(InvalidSnapshotSnafu {
         reason: "missing candidate posting",
     })?;
-    if needed
-        .insert(posting.positions.start, posting.positions.clone())
-        .is_some_and(|previous| previous != posting.positions)
-    {
-        return Err(invalid_payload("inconsistent positions ranges"));
-    }
+    needed.insert((term, posting.positions.block()));
     Ok(())
+}
+
+/// How much of each phrase a candidate check counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PhraseCounts {
+    /// Every occurrence, which BM25 needs.
+    All,
+    /// Only whether there is one, which matching needs: the check stops at the first.
+    First,
 }
 
 // Bound the number of candidate rows held while reading positions and lengths.
@@ -96,21 +92,22 @@ pub(super) const ROW_BATCH_SIZE: usize = 128;
 pub(super) async fn find_candidates(
     store: &dyn ObjectStore,
     path: &Path,
-    file: &FilePostings<'_>,
+    file: &FilePostings,
     plan: &Plan,
     rows: &[u64],
     mut cutoff: Option<(&Weights, f32)>,
+    counts: PhraseCounts,
 ) -> Result<Vec<Candidate>> {
     let mut hits = Vec::new();
     // Batch the position reads for surviving candidates rather than fetching
     // positions for every row of every term posting list.
-    let mut needed = BTreeMap::new();
+    let mut needed = BTreeSet::new();
     for &row in rows {
         tokio::task::consume_budget().await;
         let matched = plan.expr.matches(&|leaf| match leaf {
             Leaf::All => Match::Yes,
-            Leaf::Term(term) if file.posting(row, term).is_some() => Match::Yes,
-            Leaf::Expansion(id) if has_any(file, row, &plan.expansions[id].terms) => Match::Yes,
+            Leaf::Term(term) if file.contains(row, term) => Match::Yes,
+            Leaf::Expansion(id) if file.in_expansion(row, id) => Match::Yes,
             Leaf::Phrase(id) if possible_phrase(file, row, &plan.phrases[id]) => Match::Maybe,
             Leaf::PrefixPhrase(id) if possible_prefix_phrase(file, row, plan, id) => Match::Maybe,
             _ => Match::No,
@@ -161,55 +158,32 @@ pub(super) async fn find_candidates(
     if plan.phrases.is_empty() && plan.prefix_phrases.is_empty() {
         return Ok(hits);
     }
-    let ranges = needed.into_values().collect::<Vec<_>>();
-    let mut positions = BTreeMap::new();
-    let buffers = read_ranges(store, path, &ranges).await?;
-    for (range, bytes) in ranges.into_iter().zip(buffers) {
-        let mut input = Input(&bytes);
-        let mut tokens = Vec::new();
-        while !input.0.is_empty() {
-            tokio::task::consume_budget().await;
-            let token = input.word().context(FormatSnafu)?;
-            if tokens.last().is_some_and(|&last| last >= token) {
-                return Err(invalid_payload("positions out of order"));
-            }
-            tokens.push(token);
-        }
-        positions.insert(range.start, tokens);
-    }
+    let positions = file.positions(store, path, &needed).await?;
     let mut matched = Vec::new();
     for mut hit in hits {
         tokio::task::consume_budget().await;
         for phrase in &plan.phrases {
             hit.phrases
-                .push(phrase_count(file, hit.row, phrase, &positions).await?);
+                .push(phrase_count(file, hit.row, phrase, &positions, counts).await?);
         }
         for id in 0..plan.prefix_phrases.len() {
-            hit.prefix_phrases
-                .push(prefix_phrase_count(file, hit.row, plan, id, &positions)?);
+            hit.prefix_phrases.push(prefix_phrase_count(
+                file, hit.row, plan, id, &positions, counts,
+            )?);
         }
-        if plan
-            .expr
-            .matches(&|leaf| match_leaf(plan, file, &hit, leaf))
-            == Match::Yes
-        {
+        if plan.expr.matches(&|leaf| match_leaf(file, &hit, leaf)) == Match::Yes {
             matched.push(hit);
         }
     }
     Ok(matched)
 }
 
-pub(super) fn match_leaf(
-    plan: &Plan,
-    file: &FilePostings<'_>,
-    hit: &Candidate,
-    leaf: Leaf,
-) -> Match {
+pub(super) fn match_leaf(file: &FilePostings, hit: &Candidate, leaf: Leaf) -> Match {
     match leaf {
         Leaf::All => Match::Yes,
-        Leaf::Term(term) if file.posting(hit.row, term).is_some() => Match::Yes,
+        Leaf::Term(term) if file.contains(hit.row, term) => Match::Yes,
         Leaf::Phrase(id) if hit.phrases[id] > 0 => Match::Yes,
-        Leaf::Expansion(id) if has_any(file, hit.row, &plan.expansions[id].terms) => Match::Yes,
+        Leaf::Expansion(id) if file.in_expansion(hit.row, id) => Match::Yes,
         Leaf::PrefixPhrase(id) if hit.prefix_phrases[id].matched > 0 => Match::Yes,
         _ => Match::No,
     }

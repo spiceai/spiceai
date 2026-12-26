@@ -1409,6 +1409,12 @@ impl vortex_datafusion::VortexWriteObserver for FileStatsObserver {
         }
     }
 
+    fn file_staged(&self, file_path: &object_store::path::Path, footer: &vortex::file::Footer) {
+        if let Some(inner) = &self.inner {
+            inner.file_staged(file_path, footer);
+        }
+    }
+
     fn batch_written(
         &self,
         file_path: &object_store::path::Path,

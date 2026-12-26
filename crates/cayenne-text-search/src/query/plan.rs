@@ -143,6 +143,9 @@ pub(super) struct Phrase {
     pub(super) slop: u32,
 }
 
+/// A (lower, upper) byte range of dictionary terms.
+type TermRange<'a> = (Bound<&'a [u8]>, Bound<Vec<u8>>);
+
 /// Selects dictionary terms. Bounds and elements are already analyzed.
 pub(super) enum Pattern {
     Range {
@@ -150,7 +153,11 @@ pub(super) enum Pattern {
         upper: Bound<String>,
     },
     Set(Vec<String>),
-    Regex(Regex),
+    /// Every term the regex matches starts with `prefix`, its literal prefix.
+    Regex {
+        regex: Regex,
+        prefix: Vec<u8>,
+    },
     /// The first `MAX_PREFIX_EXPANSIONS` terms that start with the prefix.
     Prefix(String),
 }
@@ -183,7 +190,7 @@ impl Pattern {
                         .filter(|entry| term(entry) == element.as_str())
                 })
                 .collect(),
-            Self::Regex(regex) => entries
+            Self::Regex { regex, .. } => entries
                 .iter()
                 .filter(|entry| regex_matches(regex, term(entry)))
                 .collect(),
@@ -197,6 +204,36 @@ impl Pattern {
         }
     }
 
+    /// The term ranges this pattern selects from, as (lower, upper) byte bounds.
+    fn ranges(&self) -> Vec<TermRange<'_>> {
+        fn bound(bound: &Bound<String>) -> Bound<&[u8]> {
+            bound.as_ref().map(String::as_bytes)
+        }
+        match self {
+            Self::Range { lower, upper } => {
+                vec![(bound(lower), bound(upper).map(<[u8]>::to_vec))]
+            }
+            Self::Set(elements) => elements
+                .iter()
+                .map(|element| {
+                    let element = element.as_bytes();
+                    (Bound::Included(element), Bound::Included(element.to_vec()))
+                })
+                .collect(),
+            Self::Regex { prefix, .. } => vec![prefix_range(prefix)],
+            Self::Prefix(prefix) => vec![prefix_range(prefix.as_bytes())],
+        }
+    }
+
+    /// The dictionary blocks this pattern needs: every term it can select is in one of
+    /// them.
+    pub(super) fn blocks(&self, index: &crate::DictionaryIndex) -> Vec<std::ops::Range<usize>> {
+        self.ranges()
+            .iter()
+            .map(|(lower, upper)| index.blocks_between(*lower, upper.as_ref().map(Vec::as_slice)))
+            .collect()
+    }
+
     /// The most terms this pattern may expand to across all dictionaries.
     pub(super) fn limit(&self) -> usize {
         match self {
@@ -204,6 +241,44 @@ impl Pattern {
             _ => usize::MAX,
         }
     }
+}
+
+// The bytes from `prefix` up to the first byte string that does not start with it.
+fn prefix_range(prefix: &[u8]) -> (Bound<&[u8]>, Bound<Vec<u8>>) {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last < u8::MAX {
+            end.push(last + 1);
+            return (Bound::Included(prefix), Bound::Excluded(end));
+        }
+    }
+    (Bound::Included(prefix), Bound::Unbounded)
+}
+
+// The bytes every term that `regex` matches starts with: follow the automaton while exactly
+// one next byte can lead to a match and the term so far is not a match itself.
+fn literal_prefix(regex: &Regex) -> Vec<u8> {
+    const MAX_PREFIX: usize = 256;
+    let mut prefix = Vec::new();
+    let mut state = regex.start();
+    while prefix.len() < MAX_PREFIX && !regex.is_match(&state) {
+        let mut only = None;
+        for byte in 0..=u8::MAX {
+            let next = regex.accept(&state, byte);
+            if regex.can_match(&next) {
+                if only.is_some() {
+                    return prefix;
+                }
+                only = Some((byte, next));
+            }
+        }
+        let Some((byte, next)) = only else {
+            return prefix;
+        };
+        prefix.push(byte);
+        state = next;
+    }
+    prefix
 }
 
 // Tantivy runs the regex automaton over the whole term, so it is anchored.
@@ -256,6 +331,66 @@ impl Plan {
             Leaf::All => Match::Yes,
             _ => Match::No,
         }) == Match::Yes
+    }
+
+    /// Per term id, whether the query names the term as a leaf, not only inside a phrase or
+    /// an expansion.
+    pub(super) fn leaf_terms(&self) -> Vec<bool> {
+        fn visit(expr: &Expr, leaves: &mut [bool]) {
+            match expr {
+                Expr::Leaf(Leaf::Term(term)) => leaves[*term] = true,
+                Expr::Leaf(_) => {}
+                Expr::Boost(child, _) => visit(child, leaves),
+                Expr::Clause(children) => {
+                    for (_, child) in children {
+                        visit(child, leaves);
+                    }
+                }
+            }
+        }
+        let mut leaves = vec![false; self.terms.len()];
+        visit(&self.expr, &mut leaves);
+        leaves
+    }
+
+    /// Terms that every matching row has. A row without one of them cannot match, whatever
+    /// its other terms and positions.
+    pub(super) fn required_terms(&self) -> BTreeSet<usize> {
+        fn required(expr: &Expr, plan: &Plan) -> BTreeSet<usize> {
+            match expr {
+                Expr::Leaf(Leaf::Term(term)) => BTreeSet::from([*term]),
+                Expr::Leaf(Leaf::Phrase(id)) => plan.phrases[*id]
+                    .terms
+                    .iter()
+                    .map(|&(term, _)| term)
+                    .collect(),
+                Expr::Leaf(Leaf::PrefixPhrase(id)) => plan.prefix_phrases[*id]
+                    .terms
+                    .iter()
+                    .map(|&(term, _)| term)
+                    .collect(),
+                Expr::Leaf(Leaf::All | Leaf::Expansion(_)) => BTreeSet::new(),
+                Expr::Boost(child, _) => required(child, plan),
+                Expr::Clause(children) => {
+                    let of = |wanted: Occur| {
+                        children
+                            .iter()
+                            .filter(move |(occur, _)| *occur == wanted)
+                            .map(|(_, child)| required(child, plan))
+                    };
+                    if children.iter().any(|(occur, _)| *occur == Occur::Must) {
+                        // Every Must clause matches.
+                        of(Occur::Must).flatten().collect()
+                    } else {
+                        // At least one Should clause matches; with none, nothing is required.
+                        of(Occur::Should)
+                            .reduce(|left, right| &left & &right)
+                            .unwrap_or_default()
+                    }
+                }
+            }
+        }
+        required(&self.expr, self)
     }
 
     /// Resolve each expansion to term ids, given the terms it selected from
@@ -433,7 +568,10 @@ impl<'a> Planner<'a> {
                     return Ok(self.reject());
                 }
                 match Regex::new(&pattern) {
-                    Ok(regex) => Ok(Some(self.expansion(Pattern::Regex(regex)))),
+                    Ok(regex) => {
+                        let prefix = literal_prefix(&regex);
+                        Ok(Some(self.expansion(Pattern::Regex { regex, prefix })))
+                    }
                     Err(_) => Ok(self.reject()),
                 }
             }
@@ -574,4 +712,49 @@ fn bag_of_words(query: &str) -> UserInputAst {
         ));
     }
     UserInputAst::Clause(clauses)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Bound;
+
+    use tantivy_fst::Regex;
+
+    use super::{literal_prefix, prefix_range};
+
+    #[test]
+    fn regex_literal_prefixes() {
+        let prefix = |pattern: &str| {
+            String::from_utf8(literal_prefix(&Regex::new(pattern).expect("regex"))).expect("utf8")
+        };
+        assert_eq!(prefix("charg.*"), "charg");
+        assert_eq!(prefix("conn.*"), "conn");
+        assert_eq!(prefix("c.che"), "c");
+        assert_eq!(prefix(".*tion"), "");
+        assert_eq!(prefix("(error|errors)"), "error");
+        assert_eq!(prefix("ab?c"), "a");
+        assert_eq!(prefix("abc"), "abc");
+    }
+
+    #[test]
+    fn prefix_ranges_end_at_the_next_prefix() {
+        assert_eq!(
+            prefix_range(b"conn"),
+            (
+                Bound::Included(&b"conn"[..]),
+                Bound::Excluded(b"cono".to_vec())
+            )
+        );
+        assert_eq!(
+            prefix_range(&[b'a', u8::MAX]),
+            (
+                Bound::Included(&[b'a', u8::MAX][..]),
+                Bound::Excluded(b"b".to_vec())
+            )
+        );
+        assert_eq!(
+            prefix_range(b""),
+            (Bound::Included(&b""[..]), Bound::Unbounded)
+        );
+    }
 }
