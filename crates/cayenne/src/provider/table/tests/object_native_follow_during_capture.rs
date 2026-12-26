@@ -912,3 +912,33 @@ async fn a_refresh_while_the_renewal_is_late_loads_another_tables_commit() {
     written.refresh(&other).await.expect("refresh");
     assert_each_once(&ids(&writer).await, 40, "after the refresh");
 }
+
+/// As above, but the other table's write was only buffered when the first query
+/// during a late renewal loaded the state, and commits before the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_renewal_serves_another_tables_write_that_commits_after_it_was_buffered() {
+    let Pair {
+        writer,
+        written,
+        successor,
+        ..
+    } = writer_and_replica().await;
+    written.set_replica_view_lag(Duration::ZERO);
+    let other = Arc::new(successor.open().await);
+    let session = SessionContext::new();
+    register(&session, &other);
+    // Reserves the sequence numbers the buffered write takes one of.
+    insert(&session, 31, 40).await;
+    let ((), commit) = crate::catalog::with_same_record_commits(insert(&session, 41, 50)).await;
+    assert!(written.table_writes.suspend(), "the gate was open");
+    assert_each_once(&ids(&writer).await, 40, "before the write commits");
+    written.table_writes.set(true);
+    commit
+        .commit_pending_for(successor.catalog.as_ref(), other.table_id())
+        .await
+        .expect("commit");
+    commit.publish().await;
+    commit.run().await;
+    assert!(written.table_writes.suspend(), "the gate was open");
+    assert_each_once(&ids(&writer).await, 50, "after the write commits");
+}

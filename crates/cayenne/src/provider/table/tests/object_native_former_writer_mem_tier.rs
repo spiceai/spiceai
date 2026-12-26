@@ -45,6 +45,9 @@ enum Role {
     /// Control: the instance still writes the dataset.
     Writes,
     LateRenewal,
+    /// The renewal is late, and a refresh loads files another table of the
+    /// instance committed.
+    LateRenewalRefreshed,
     Ended,
     /// The instance stopped writing and writes again, so its dataset has a new
     /// table, and its renewal is late: this table's own writes still ended.
@@ -186,6 +189,24 @@ async fn rows_after_with_lag(durable: Durable, role: Role, lag: Duration) {
     match role {
         Role::Writes => {}
         Role::LateRenewal => assert!(table.table_writes.suspend(), "the gate was open"),
+        Role::LateRenewalRefreshed => {
+            let other = builder().open(TABLE).await.expect("open another table");
+            let writes = SessionContext::new();
+            let other = Arc::new(other);
+            writes
+                .register_table(TABLE, Arc::clone(&other) as Arc<dyn TableProvider>)
+                .expect("register the other table");
+            writes
+                .sql(&format!("INSERT INTO {TABLE} VALUES (6), (7)"))
+                .await
+                .expect("plan the insert")
+                .collect()
+                .await
+                .expect("insert");
+            assert_eq!(other.checkpoint_inlined_data().await.expect("flush"), 2);
+            assert!(table.table_writes.suspend(), "the gate was open");
+            table.refresh(&other).await.expect("refresh");
+        }
         Role::Ended => table.table_writes.set(false),
         Role::EndedThenLateRenewal => {
             table.table_writes.set(false);
@@ -210,6 +231,7 @@ async fn rows_after_with_lag(durable: Durable, role: Role, lag: Duration) {
     let expected = match role {
         Role::Ended | Role::EndedThenLateRenewal => durable_rows,
         Role::Writes | Role::LateRenewal | Role::Replayed => 5,
+        Role::LateRenewalRefreshed => 7,
     };
     let served = ids(&session).await;
     let count = i64::try_from(expected).expect("a small count");
@@ -271,4 +293,9 @@ async fn a_former_writer_serves_once_the_unsealed_rows_the_next_writer_commits()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_former_writer_never_reuses_the_view_of_its_unsealed_rows() {
     rows_after_with_lag(Durable::Unsealed, Role::Ended, Duration::from_hours(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_with_a_late_renewal_refreshes_beside_its_unsealed_rows() {
+    rows_after(Durable::Unsealed, Role::LateRenewalRefreshed).await;
 }
