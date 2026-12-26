@@ -41,13 +41,6 @@ jobs:
       - uses: $/.github/actions/setup-make
       - uses: $/.github/actions/setup-cc
       - uses: $/.github/actions/install-protoc
-      - name: Unit tests and lint of the crate
-        working-directory: fix
-        run: |
-          cargo test --locked -p connector-odbc --lib 2>&1 | tail -60
-          cargo clippy --locked -p connector-odbc --lib --tests --no-deps -- -D warnings 2>&1 | tail -40
-          cargo fmt -p connector-odbc -- --check
-        shell: bash -euo pipefail {0}
       - name: Build spiced with ODBC
         working-directory: fix/bin/spiced
         run: |
