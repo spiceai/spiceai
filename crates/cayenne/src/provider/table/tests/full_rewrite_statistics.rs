@@ -1175,3 +1175,543 @@ async fn delete_by_ranges(
         );
     }
 }
+
+/// The clock the tables' retention period of an hour reads, fixed: an hour
+/// after 2020-01-01T00:00:00Z. A scan shows a time at or after
+/// [`SHOWN_FROM_MICROS`], and a full rewrite keeps the rows a scan shows.
+const NOW_NANOS: i64 = (1_577_836_800 + 3_600) * 1_000_000_000;
+const SHOWN_FROM_MICROS: i64 = 1_577_836_800_000_000;
+/// The cutoff of the retention pass the tests run, as a pass an hour later
+/// has it.
+const PASS_CUTOFF_MICROS: i64 = SHOWN_FROM_MICROS + 3_600_000_000;
+/// A time a scan shows and that pass removes, and a time it keeps.
+const OLD_MICROS: i64 = SHOWN_FROM_MICROS + 60_000_000;
+const NEW_MICROS: i64 = SHOWN_FROM_MICROS + 86_400_000_000;
+
+/// A table in the object-native location of a store, with a retention period
+/// of an hour over its time column `t`, read at [`NOW_NANOS`].
+struct Timed {
+    name: &'static str,
+    ctx: SessionContext,
+    bucket: Arc<InMemory>,
+    provider: CayenneTableProvider,
+    catalog: Arc<dyn MetadataCatalog>,
+    location: ObjectStoreConfig,
+}
+
+impl Timed {
+    fn schema() -> SchemaRef {
+        use arrow::datatypes::TimeUnit;
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "t",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+        ]))
+    }
+
+    fn period() -> crate::TimeRetentionFilterBuilder {
+        crate::TimeRetentionFilterBuilder::try_new("t", 3600, &Self::schema())
+            .expect("retention builder")
+            .at(NOW_NANOS)
+    }
+
+    /// `keyed` gives the table a primary key, so each write is a protected
+    /// snapshot and its deletes are by key; without one, writes append to the
+    /// current snapshot and its deletes are by position. A write, and so a
+    /// full rewrite, makes one file.
+    async fn create(name: &'static str, keyed: bool) -> Self {
+        use crate::metastore::object_native::new_dataset_folder;
+        use datafusion_table_providers::util::column_reference::ColumnReference;
+
+        let ctx = SessionContext::new();
+        let bucket = Arc::new(InMemory::new());
+        let store = Arc::clone(&bucket) as Arc<dyn ObjectStore>;
+        let catalog = ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(&store),
+            ObjectStorePath::from("state/cayenne/v1/catalog"),
+            "s3://bucket/state/cayenne/v1",
+        )
+        .await
+        .expect("open the catalog");
+        catalog.init().await.expect("init the catalog");
+        let data_url = format!(
+            "s3://bucket/{}/{}/data",
+            catalog.datasets_prefix(),
+            new_dataset_folder(name)
+        );
+        ctx.runtime_env().register_object_store(
+            &url::Url::parse("s3://bucket").expect("bucket url"),
+            Arc::clone(&store),
+        );
+        let location = ObjectStoreConfig {
+            url: url::Url::parse(&data_url).expect("data url"),
+            store,
+        };
+        let catalog = Arc::new(catalog) as Arc<dyn MetadataCatalog>;
+        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .with_object_store(location.clone())
+            .with_time_retention_filter_builder(Self::period())
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Self::schema(),
+                primary_key: keyed.then(|| "id".to_owned()).into_iter().collect(),
+                on_conflict: keyed
+                    .then(|| OnConflict::Upsert(ColumnReference::new(vec!["id".to_owned()]))),
+                base_path: data_url,
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    deletion_mode: if keyed {
+                        crate::metadata::DeletionMode::Key
+                    } else {
+                        VortexConfig::default().deletion_mode
+                    },
+                    inline_max_rows: 0,
+                    compaction_background_interval_ms: 3_600_000,
+                    // No pass runs unprompted.
+                    compaction_trigger_files: 1_000,
+                    write_concurrency: Some(1),
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create the table");
+        assert!(provider.data_in_object_native_location());
+        Self {
+            name,
+            ctx,
+            bucket,
+            provider,
+            catalog,
+            location,
+        }
+    }
+
+    /// Open `store` as a new process does, with the table's period.
+    async fn reopen(
+        &self,
+        store: InMemory,
+    ) -> (
+        SessionContext,
+        Arc<dyn MetadataCatalog>,
+        CayenneTableProvider,
+    ) {
+        let store = Arc::new(store) as Arc<dyn ObjectStore>;
+        let catalog: Arc<dyn MetadataCatalog> = Arc::new(
+            ObjectNativeCatalog::open_or_create_at(
+                Arc::clone(&store),
+                ObjectStorePath::from("state/cayenne/v1/catalog"),
+                "s3://bucket/state/cayenne/v1",
+            )
+            .await
+            .expect("open the catalog again"),
+        );
+        // A runtime of its own: the bucket's URL names another store in it.
+        let ctx = SessionContext::new();
+        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .with_object_store(ObjectStoreConfig {
+                url: self.location.url.clone(),
+                store,
+            })
+            .with_time_retention_filter_builder(Self::period())
+            .open(self.name)
+            .await
+            .expect("reopen the table");
+        (ctx, catalog, provider)
+    }
+}
+
+/// One data file of `(id, time in microseconds)` rows.
+fn timed_rows(rows: &[(i64, Option<i64>)]) -> RecordBatch {
+    use arrow::array::{Int64Array, TimestampMicrosecondArray};
+    RecordBatch::try_new(
+        Timed::schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|(id, _)| *id))),
+            Arc::new(
+                TimestampMicrosecondArray::from_iter(rows.iter().map(|(_, time)| *time))
+                    .with_timezone("UTC"),
+            ),
+        ],
+    )
+    .expect("rows")
+}
+
+/// The least and the greatest time of the statistics record `catalog` holds
+/// for `provider`'s table, in microseconds.
+async fn recorded_times(
+    catalog: &Arc<dyn MetadataCatalog>,
+    provider: &CayenneTableProvider,
+) -> (Option<i64>, Option<i64>) {
+    let record = catalog
+        .get_table_statistics(&provider.table_metadata.table_id)
+        .await
+        .expect("read the statistics record")
+        .expect("the table has a statistics record");
+    let schema = provider.table_schema();
+    let decoded = crate::stats::deserialize_file_statistics(&record.statistics_blob, &schema)
+        .expect("the column statistics decode");
+    let served = crate::stats::file_statistics_to_df(&decoded, &schema, record.num_rows);
+    let bound = |value: &DFPrecision<ScalarValue>| match value.get_value() {
+        Some(ScalarValue::TimestampMicrosecond(value, _)) => *value,
+        other => panic!("a time, got {other:?}"),
+    };
+    let time = &served.column_statistics[1];
+    (bound(&time.min_value), bound(&time.max_value))
+}
+
+/// What one retention pass did: the rows it removed, the files it read and
+/// skipped (a file it takes out whole is neither), and the footers it asked.
+#[derive(Debug, PartialEq)]
+struct Pass {
+    removed: u64,
+    files_read: u64,
+    files_skipped: u64,
+    footers: crate::provider::delete::FooterLookups,
+}
+
+/// Runs the retention pass on `provider` for every time before
+/// [`PASS_CUTOFF_MICROS`], in `ctx`'s runtime.
+async fn retention_pass(ctx: &SessionContext, provider: &CayenneTableProvider) -> Pass {
+    use datafusion::logical_expr::{col, lit};
+    use datafusion::prelude::SessionConfig;
+    use util::session_state::with_time_retention_delete;
+
+    let pass = SessionContext::new_with_config_rt(
+        with_time_retention_delete(SessionConfig::new()),
+        ctx.runtime_env(),
+    );
+    let cutoff = lit(ScalarValue::TimestampMicrosecond(
+        Some(PASS_CUTOFF_MICROS),
+        Some("UTC".into()),
+    ));
+    let plan = provider
+        .delete_from(&pass.state(), vec![col("t").lt(cutoff)])
+        .await
+        .expect("plan the pass");
+    provider.take_delete_scan_files();
+    provider.take_retention_footer_lookups();
+    let removed = update_count(
+        &datafusion::physical_plan::collect(plan, pass.task_ctx())
+            .await
+            .expect("the pass"),
+    );
+    let (files_read, files_skipped) = provider.take_delete_scan_files();
+    Pass {
+        removed,
+        files_read,
+        files_skipped,
+        footers: provider.take_retention_footer_lookups(),
+    }
+}
+
+/// The ids of the rows a scan of `provider` shows, in `ctx`'s runtime.
+async fn shown_ids(ctx: &SessionContext, provider: &CayenneTableProvider) -> Vec<i64> {
+    use arrow::array::Int64Array;
+
+    let plan = provider
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .expect("scan plan");
+    let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("scan");
+    let mut ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id column is Int64")
+                .values()
+                .to_vec()
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Removes every row `provider` stores, shown or hidden by its period, and
+/// returns how many there were.
+async fn stored_rows(ctx: &SessionContext, provider: &CayenneTableProvider) -> u64 {
+    let plan = provider
+        .delete_from(
+            &ctx.state(),
+            vec![datafusion::logical_expr::col("id").is_not_null()],
+        )
+        .await
+        .expect("delete plan");
+    update_count(
+        &datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("delete every row"),
+    )
+}
+
+/// The time of id 9, the latest of all, which a delete removes before the
+/// rewrite.
+const REMOVED_MICROS: i64 = NEW_MICROS + 86_400_000_000;
+
+/// Ids 20, of a time the pass keeps, and 21, with no time: the file written
+/// beside or after the rewrite. The pass removes neither row.
+fn late_write() -> RecordBatch {
+    timed_rows(&[(20, Some(NEW_MICROS + 20)), (21, None)])
+}
+
+/// Ids 0 to 4, of times the pass removes, in two files, with id 9, which a
+/// delete then removes: the table's statistics record still holds its time.
+/// `no_time` gives id 2 no time.
+async fn seed_old_rows(table: &Timed, no_time: bool) {
+    use datafusion::logical_expr::{col, lit};
+
+    insert_batch(
+        &table.provider,
+        timed_rows(&[
+            (0, Some(OLD_MICROS)),
+            (1, Some(OLD_MICROS - 1)),
+            (2, (!no_time).then_some(OLD_MICROS - 2)),
+        ]),
+    )
+    .await;
+    insert_batch(
+        &table.provider,
+        timed_rows(&[
+            (3, Some(OLD_MICROS - 3)),
+            (4, Some(OLD_MICROS - 4)),
+            (9, Some(REMOVED_MICROS)),
+        ]),
+    )
+    .await;
+    let plan = table
+        .provider
+        .delete_from(&table.ctx.state(), vec![col("id").eq(lit(9_i64))])
+        .await
+        .expect("plan the delete");
+    let deleted = datafusion::physical_plan::collect(plan, table.ctx.task_ctx())
+        .await
+        .expect("delete id 9");
+    assert_eq!(update_count(&deleted), 1, "{}: id 9 is removed", table.name);
+    table
+        .provider
+        .flush_pending_maintenance()
+        .await
+        .expect("record the writes' statistics");
+    assert_eq!(
+        recorded_times(&table.catalog, &table.provider).await.1,
+        Some(REMOVED_MICROS),
+        "{}: precondition: the record still holds the removed row's time",
+        table.name
+    );
+}
+
+/// Copies the store when the rewrite's commit lands, then rewrites the table
+/// in full. Returns the copy.
+async fn rewrite_and_copy_at_the_commit(table: &Timed) -> InMemory {
+    let stopped = Stopped::default();
+    {
+        let bucket = Arc::clone(&table.bucket);
+        let copy = Arc::clone(&stopped);
+        *table.provider.test_post_catalog_commit_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move { *copy.lock() = Some(bucket.fork()) })
+        }));
+    }
+    let rewritten = tokio::time::timeout(
+        Duration::from_secs(60),
+        table.provider.force_full_compaction(),
+    )
+    .await
+    .expect("the rewrite ends")
+    .expect("the full compaction runs");
+    assert!(rewritten, "{}: the full compaction commits", table.name);
+    taken(&stopped)
+}
+
+/// Between a full rewrite's commit and the record that replaces the table's
+/// statistics, and after both, the retention pass removes every row of a time
+/// before its cutoff and no other. The table's record holds the time of a row that is gone, and
+/// the pass asks each file's own statistics: it reads the rewritten file and
+/// skips the file a write added during the rewrite, which holds no time
+/// before the cutoff.
+///
+/// The table has a primary key. `no_time` gives one rewritten row no time:
+/// the pass keeps that row.
+async fn the_retention_pass_between_a_full_rewrites_records(name: &'static str, no_time: bool) {
+    use crate::provider::delete::FooterLookups;
+
+    let table = Timed::create(name, true).await;
+    seed_old_rows(&table, no_time).await;
+    {
+        let provider = table.provider.clone_for_write();
+        *table.provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                insert_batch(&provider, late_write()).await;
+                provider
+                    .flush_pending_maintenance()
+                    .await
+                    .expect("record the late write's statistics");
+            })
+        }));
+    }
+    let at_the_commit = rewrite_and_copy_at_the_commit(&table).await;
+
+    let shown: Vec<i64> = if no_time {
+        vec![2, 20, 21]
+    } else {
+        vec![20, 21]
+    };
+    let pass = Pass {
+        removed: if no_time { 4 } else { 5 },
+        files_read: 1,
+        files_skipped: 1,
+        footers: FooterLookups::default(),
+    };
+
+    let (ctx, catalog, provider) = table.reopen(at_the_commit).await;
+    assert_eq!(
+        recorded_times(&catalog, &provider).await.1,
+        Some(REMOVED_MICROS),
+        "{name}: between the two records, the table's record holds the removed row's time"
+    );
+    assert_eq!(
+        retention_pass(&ctx, &provider).await,
+        pass,
+        "{name}: between the two records"
+    );
+    assert_eq!(
+        shown_ids(&ctx, &provider).await,
+        shown,
+        "{name}: between the two records"
+    );
+    assert_eq!(
+        stored_rows(&ctx, &provider).await,
+        shown.len() as u64,
+        "{name}: between the two records, the rows left stored"
+    );
+
+    table
+        .provider
+        .flush_pending_maintenance()
+        .await
+        .expect("record the statistics");
+    assert_eq!(
+        recorded_times(&table.catalog, &table.provider).await,
+        (Some(OLD_MICROS - 4), Some(NEW_MICROS + 20)),
+        "{name}: after both records, the table's record holds the rows the table holds"
+    );
+    assert_eq!(
+        retention_pass(&table.ctx, &table.provider).await,
+        pass,
+        "{name}: after both records"
+    );
+    assert_eq!(
+        shown_ids(&table.ctx, &table.provider).await,
+        shown,
+        "{name}: after both records"
+    );
+    assert_eq!(
+        stored_rows(&table.ctx, &table.provider).await,
+        shown.len() as u64,
+        "{name}: after both records, the rows left stored"
+    );
+}
+
+#[tokio::test]
+async fn the_retention_pass_between_a_full_rewrites_records_removes_the_old_rows_alone() {
+    the_retention_pass_between_a_full_rewrites_records("retention_rewrite_keyed", false).await;
+    the_retention_pass_between_a_full_rewrites_records("retention_rewrite_keyed_no_time", true)
+        .await;
+}
+
+/// The retention pass on `provider`, a table with no primary key whose full
+/// rewrite is one record, after a write whose statistics the table's record
+/// does not hold yet. The record then says that every time of the table is
+/// before the pass's cutoff. The pass takes the rewritten file out whole by that
+/// file's own statistics, or reads it when a row of it has no time, and
+/// skips the written file by its own.
+async fn the_retention_pass_before_a_writes_statistics_are_recorded(
+    ctx: &SessionContext,
+    catalog: &Arc<dyn MetadataCatalog>,
+    provider: &CayenneTableProvider,
+    no_time: bool,
+    case: &str,
+) {
+    use crate::provider::delete::FooterLookups;
+
+    let rewritten_rows = (Some(OLD_MICROS - 4), Some(OLD_MICROS));
+    assert_eq!(
+        recorded_times(catalog, provider).await,
+        rewritten_rows,
+        "{case}: after the rewrite, the table's record holds the rewritten rows alone"
+    );
+    let release = insert_with_held_statistics(provider, late_write()).await;
+    assert_eq!(
+        recorded_times(catalog, provider).await,
+        rewritten_rows,
+        "{case}: precondition: the write's statistics are not recorded"
+    );
+
+    let shown: Vec<i64> = if no_time {
+        vec![2, 20, 21]
+    } else {
+        vec![20, 21]
+    };
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(60), retention_pass(ctx, provider))
+            .await
+            .expect("the pass ends"),
+        Pass {
+            removed: if no_time { 4 } else { 5 },
+            files_read: u64::from(no_time),
+            files_skipped: 1,
+            footers: FooterLookups::default(),
+        },
+        "{case}"
+    );
+    assert_eq!(shown_ids(ctx, provider).await, shown, "{case}");
+    release.send(()).expect("the maintenance pass waits");
+    maintenance_ends(provider).await;
+    assert_eq!(
+        stored_rows(ctx, provider).await,
+        shown.len() as u64,
+        "{case}: the rows left stored"
+    );
+}
+
+async fn the_retention_pass_after_a_full_rewrite(name: &'static str, no_time: bool) {
+    let table = Timed::create(name, false).await;
+    seed_old_rows(&table, no_time).await;
+    let at_the_commit = rewrite_and_copy_at_the_commit(&table).await;
+
+    let (ctx, catalog, provider) = table.reopen(at_the_commit).await;
+    the_retention_pass_before_a_writes_statistics_are_recorded(
+        &ctx,
+        &catalog,
+        &provider,
+        no_time,
+        &format!("{name}: a new process"),
+    )
+    .await;
+    the_retention_pass_before_a_writes_statistics_are_recorded(
+        &table.ctx,
+        &table.catalog,
+        &table.provider,
+        no_time,
+        &format!("{name}: the process that rewrote"),
+    )
+    .await;
+}
+
+/// After a full rewrite the retention pass decides each file by the
+/// statistics recorded with that file, never by the table's statistics
+/// record, which lacks a write whose statistics are still queued: it removes
+/// every row of a time before its cutoff and keeps the rows of that write, in a new process
+/// opened as a stop after the rewrite's commit left the store and in the
+/// process that rewrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_retention_pass_after_a_full_rewrite_keeps_a_write_the_tables_record_lacks() {
+    the_retention_pass_after_a_full_rewrite("retention_rewrite", false).await;
+    the_retention_pass_after_a_full_rewrite("retention_rewrite_no_time", true).await;
+}
