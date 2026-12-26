@@ -756,25 +756,9 @@ impl ReciprocalRankFusion {
         )
     }
 
-    /// The query's `now()`. The fused results are planned as a query of their own,
-    /// whose `now()` would differ between two scans in one query.
-    fn query_time(state: &dyn Session) -> Expr {
-        state
-            .execution_props()
-            .query_execution_start_time
-            .and_then(|time| time.timestamp_nanos_opt())
-            .map_or_else(now, |nanos| {
-                lit(ScalarValue::TimestampNanosecond(
-                    Some(nanos),
-                    Some("+00:00".into()),
-                ))
-            })
-    }
-
     fn compute_score_expr(
         args: &ReciprocalRankFusionArgs,
         subquery_dfs: &[DataFrame],
-        query_time: Expr,
     ) -> Result<Expr> {
         // Compute base score expression with boost
         let score_expr = (0..subquery_dfs.len())
@@ -822,7 +806,7 @@ impl ReciprocalRankFusion {
         let decay_scale_secs = args.decay_scale_secs.unwrap_or(86400.0);
 
         // Lots of casting annoyances are avoided by treating everything as `long`.
-        let today_epoch = to_unixtime(vec![query_time]);
+        let today_epoch = to_unixtime(vec![now()]);
         let recency_col_epoch = to_unixtime(vec![qualified_recency_col]);
 
         Ok((score_expr
@@ -872,10 +856,9 @@ impl ReciprocalRankFusion {
         &self,
         args: &ReciprocalRankFusionArgs,
         filters: &[Expr],
-        query_time: Expr,
     ) -> Result<DataFrame> {
         let (subquery_dfs, join_key) = self.prepare_and_execute_subqueries(args, filters)?;
-        let score_expr = Self::compute_score_expr(args, &subquery_dfs, query_time)?;
+        let score_expr = Self::compute_score_expr(args, &subquery_dfs)?;
 
         // Create column expressions for final projection.
         // Only include columns that exist in *all* subquery schemas so that
@@ -1346,7 +1329,7 @@ impl TableFunctionImpl for ReciprocalRankFusion {
     fn call(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
         let rrf_args = Arc::new(ReciprocalRankFusionArgs::from_udtf_exprs(args)?);
         let serializable_args = rrf_args.to_serializable()?;
-        let schema_df = self.rerank_and_fuse_df(&rrf_args, &[], now())?;
+        let schema_df = self.rerank_and_fuse_df(&rrf_args, &[])?;
         let schema = Arc::clone(schema_df.schema().inner());
         Ok(Arc::new(
             ReciprocalRankFusion::from_ctx(&self.session_context)
@@ -1409,7 +1392,7 @@ impl TableProvider for ReciprocalRankFusion {
 
     async fn scan(
         &self,
-        state: &dyn Session,
+        _state: &dyn Session,
         projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
@@ -1419,7 +1402,7 @@ impl TableProvider for ReciprocalRankFusion {
                 "ReciprocalRankFusion has no stored args — cannot create physical plan"
             );
         };
-        let mut df = self.rerank_and_fuse_df(rrf_args, filters, Self::query_time(state))?;
+        let mut df = self.rerank_and_fuse_df(rrf_args, filters)?;
 
         // Also apply filters post-fusion as a safety net: pre-filters are
         // only injected into sub-queries whose schema contains the
@@ -1528,11 +1511,11 @@ mod tests {
     use crate::rrf::ReciprocalRankFusion;
     use crate::rrf::ReciprocalRankFusionArgs;
     use crate::rrf::{RRF_MAX_SOURCES, SIGNATURE};
-    use arrow::array::{Float64Array, StringArray, TimestampSecondArray};
+    use arrow::array::{Float64Array, StringArray};
     use arrow::record_batch::RecordBatch;
     use datafusion::arrow::datatypes::DataType;
     use datafusion::arrow::util::pretty::pretty_format_batches;
-    use datafusion::catalog::{MemTable, TableFunctionImpl, TableProvider};
+    use datafusion::catalog::MemTable;
 
     use datafusion::logical_expr::Expr;
     use datafusion::logical_expr::expr::FieldMetadata;
@@ -1544,7 +1527,6 @@ mod tests {
     use runtime_proto::rrf_nested_query::Query;
     use std::collections::BTreeMap;
     use std::sync::Arc;
-    use std::time::{Duration, UNIX_EPOCH};
 
     macro_rules! spice_named_lit {
         ($name:literal, $value:expr) => {{
@@ -1959,97 +1941,6 @@ mod tests {
         let error = ReciprocalRankFusionArgs::from_udtf_exprs(&sources)
             .expect_err("more than RRF_MAX_SOURCES search queries must be rejected");
         assert!(error.to_string().contains("supports at most"));
-    }
-
-    #[derive(Debug)]
-    struct OneHit(Arc<MemTable>);
-
-    impl TableFunctionImpl for OneHit {
-        fn volatility(&self) -> Volatility {
-            Volatility::Stable
-        }
-
-        fn call(&self, _args: &[Expr]) -> datafusion::common::Result<Arc<dyn TableProvider>> {
-            Ok(Arc::clone(&self.0) as Arc<dyn TableProvider>)
-        }
-    }
-
-    /// `rrf` is declared stable, so the recency boost of every scan in a query
-    /// must measure age from the same instant.
-    #[tokio::test]
-    async fn recency_is_measured_from_the_start_of_the_query() {
-        const ROW_TIME_SECS: u64 = 1_700_000_000;
-        let schema = Arc::new(arrow_schema::Schema::new(vec![
-            arrow_schema::Field::new("id", DataType::Utf8, false),
-            arrow_schema::Field::new(
-                "seen",
-                DataType::Timestamp(arrow_schema::TimeUnit::Second, None),
-                false,
-            ),
-            arrow_schema::Field::new("_score", DataType::Float64, false),
-        ]));
-        let hit = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(StringArray::from(vec!["A"])),
-                Arc::new(TimestampSecondArray::from(vec![
-                    i64::try_from(ROW_TIME_SECS).expect("in range"),
-                ])),
-                Arc::new(Float64Array::from(vec![0.9])),
-            ],
-        )
-        .expect("valid batch");
-        let hits = Arc::new(MemTable::try_new(schema, vec![vec![hit]]).expect("valid memtable"));
-        let ctx = Arc::new(SessionContext::new());
-        for name in ["vector_search", "text_search"] {
-            ctx.register_udtf(name, Arc::new(OneHit(Arc::clone(&hits))));
-        }
-        let provider = ReciprocalRankFusion::from_ctx(&ctx)
-            .call_with_args(datafusion::catalog::TableFunctionArgs::new(
-                &[
-                    vector_search_expr("foo", "query"),
-                    text_search_expr("foo", "query"),
-                    named_arg("join_key", "id"),
-                    named_arg("time_column", "seen"),
-                    named_arg("recency_decay", "linear"),
-                    named_arg("decay_window_secs", 100.0),
-                ],
-                &ctx.state(),
-            ))
-            .expect("rrf plans");
-
-        let score_column = provider
-            .schema()
-            .index_of(super::RRF_FUSED_SCORE_COLUMN_NAME)
-            .expect("a fused score");
-
-        // Two sources rank the row first: 2 / (60 + 1), times 1 - age / 100.
-        for (age_secs, expected) in [(0_u64, 2.0 / 61.0), (50, 1.0 / 61.0), (100, 0.0)] {
-            let mut state = ctx.state();
-            let started = UNIX_EPOCH + Duration::from_secs(ROW_TIME_SECS + age_secs);
-            state.execution_props_mut().query_execution_start_time = Some(started.into());
-            let plan = provider
-                .scan(&state, Some(&[score_column]), &[], None)
-                .await
-                .expect("rrf scans");
-            let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
-                .await
-                .expect("rrf runs");
-            let [batch] = batches.as_slice() else {
-                panic!("one row in one batch, got {batches:?}");
-            };
-            assert_eq!(batch.num_rows(), 1);
-            let score = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("a float score")
-                .value(0);
-            assert!(
-                (score - expected).abs() < 1e-12,
-                "a row {age_secs}s old at the query's start scores {expected}, got {score}"
-            );
-        }
     }
 
     /// Chunked search returns the matching chunk in `_value` (and `text_search` in `_match`),
