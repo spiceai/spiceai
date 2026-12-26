@@ -2684,6 +2684,33 @@ async fn a_filter_on_a_timestamp_cast_to_a_time_zone_counts_the_offset() {
             "{sql}"
         );
     }
+
+    // `AT TIME ZONE` is a function call, so the cast needs a case of its own. A cast to UTC
+    // adds nothing, and the column is compared as it is stored, which lets a scan skip data.
+    for (zone, bound, keeps_the_cast) in [
+        ("UTC", "2025-01-01T11:00:00Z", false),
+        ("+00:00", "2025-01-01T11:00:00Z", false),
+        ("+02:00", "2025-01-01T09:00:00Z", true),
+    ] {
+        let sql = format!(
+            "SELECT id FROM local_times \
+             WHERE arrow_cast(b, 'Timestamp(Nanosecond, Some(\"{zone}\"))') > '{bound}'"
+        );
+        assert_eq!(answer(&ctx, &sql).await, Ok(owned(&["2"])), "{sql}");
+        let plan = ctx
+            .sql(&sql)
+            .await
+            .expect("plan the query")
+            .into_optimized_plan()
+            .expect("optimize the query")
+            .display_indent()
+            .to_string();
+        assert_eq!(
+            plan.contains("CAST(local_times.b"),
+            keeps_the_cast,
+            "{plan}"
+        );
+    }
 }
 
 /// Regression test for #17939. The bounds of a file that stores local times were compared
@@ -2738,6 +2765,25 @@ async fn max_reads_a_parquet_file_that_stores_the_column_as_another_type() {
     assert_eq!(
         answer(&ctx, "SELECT max(b) FROM mixed_types").await,
         Ok(owned(&["200"]))
+    );
+}
+
+/// spiceai/datafusion#360. The bounds of a file are cast to the type of the table only if the
+/// cast keeps their order. As text, 9 is after 10.
+#[tokio::test(flavor = "multi_thread")]
+async fn max_of_text_that_a_parquet_file_stores_as_numbers_is_the_last_text() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|_| {});
+    write_parquet(
+        &ctx,
+        "SELECT CAST(b AS INT) AS b FROM (VALUES (9), (10)) AS t(b)",
+        &dir.path().join("numbers.parquet"),
+    )
+    .await;
+    create_parquet_table(&ctx, "stored_numbers(b VARCHAR)", dir.path()).await;
+    assert_eq!(
+        answer(&ctx, "SELECT max(b) FROM stored_numbers").await,
+        Ok(owned(&["9"]))
     );
 }
 
@@ -2811,6 +2857,14 @@ async fn a_correlated_aggregate_keeps_or_refuses_the_outer_rows_with_no_match() 
             "Unsupported correlated EXISTS subquery",
         ),
         (
+            "SELECT o.k, (SELECT c FROM (SELECT count(*) AS c FROM corr_inner i WHERE i.k = o.k HAVING count(*) < 2) a WHERE c > 0) FROM corr_outer o",
+            "a filter above the subquery's HAVING",
+        ),
+        (
+            "SELECT o.k FROM corr_outer o WHERE EXISTS (SELECT a.c FROM (SELECT count(*) AS c FROM corr_inner i WHERE i.k = o.k) a JOIN corr_outer p ON a.c = p.k - 1)",
+            "Physical plan does not support logical expression Exists",
+        ),
+        (
             "SELECT o.k, (SELECT count(*) FROM corr_text i WHERE CAST(i.k AS INT) = o.k) FROM corr_outer o",
             "Physical plan does not support logical expression ScalarSubquery",
         ),
@@ -2849,6 +2903,10 @@ async fn any_all_and_in_read_one_value_of_each_side() {
         (
             "SELECT o.k, o.v < ALL (SELECT 40 FROM one_value_inner i WHERE i.k = o.k HAVING count(*) = 0) FROM one_value_outer o",
             &["1,true", "2,true", "3,false"][..],
+        ),
+        (
+            "SELECT o.k, o.v > ANY (SELECT count(*) FROM one_value_inner i WHERE i.k = o.k HAVING count(*) < o.k) FROM one_value_outer o",
+            &["1,false", "2,true", "3,true"][..],
         ),
     ] {
         assert_eq!(
@@ -3533,6 +3591,46 @@ async fn a_scan_sent_to_another_process_reads_the_listed_version_of_its_file() {
     }
 }
 
+/// spiceai/datafusion#357. The version that a listing gives a file, and the pin on it, reach
+/// the process that reads the file.
+#[test]
+fn a_scan_sent_to_another_process_keeps_the_version_id_of_its_file() {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::object_store::ObjectStoreUrl;
+    use datafusion::datasource::physical_plan::{
+        FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource,
+    };
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::parquet::arrow::async_reader::ObjectVersionType;
+
+    let mut listed = PartitionedFile::new("t.parquet", 1);
+    listed.object_meta.version = Some("v7".to_string());
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+    let scan = DataSourceExec::from_data_source(
+        FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(schema)),
+        )
+        .with_file_group(FileGroup::new(vec![listed]))
+        .with_object_versioning_type(Some(ObjectVersionType::Version))
+        .build(),
+    );
+    let sent = sent_to_another_process(&spice_session(|_| {}), scan);
+    let sent = sent
+        .downcast_ref::<DataSourceExec>()
+        .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+        .expect("a file scan");
+    let file = &sent.file_groups[0].files()[0];
+    assert_eq!(file.object_meta.version.as_deref(), Some("v7"));
+    assert_eq!(
+        sent.object_versioning_type,
+        Some(ObjectVersionType::Version)
+    );
+}
+
 /// spiceai/datafusion#361. The bounds of a file that stores a column as another type than
 /// the table show the order of the files. The names here are in the reverse order of the
 /// rows, so without them `ORDER BY` returned the rows in the order of the names.
@@ -3566,13 +3664,48 @@ async fn sorted_parquet_files_that_store_another_type_are_read_in_order() {
     );
 }
 
+/// Writes the footer of a Parquet file again, with `statistics` for the first column of each
+/// row group.
+fn replace_statistics(
+    path: &Path,
+    statistics: &[datafusion::parquet::file::statistics::Statistics],
+) {
+    use datafusion::parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
+
+    let metadata = ParquetMetaDataReader::new()
+        .parse_and_finish(&std::fs::File::open(path).expect("open the file"))
+        .expect("read the footer");
+    assert_eq!(metadata.num_row_groups(), statistics.len());
+    let row_groups = metadata
+        .row_groups()
+        .iter()
+        .zip(statistics)
+        .map(|(row_group, statistics)| {
+            let column = row_group.column(0).clone().into_builder();
+            let column = column.set_statistics(statistics.clone()).build()?;
+            let row_group = row_group.clone().into_builder();
+            row_group.set_column_metadata(vec![column]).build()
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .expect("replace the statistics");
+    let metadata = metadata.into_builder().set_row_groups(row_groups).build();
+    // The file ends with the footer, its length in four bytes, and `PAR1`.
+    let mut file = std::fs::read(path).expect("read the file");
+    let (_, end) = file.split_at(file.len() - 8);
+    let length = u32::from_le_bytes(end[..4].try_into().expect("four bytes"));
+    file.truncate(file.len() - 8 - usize::try_from(length).expect("a footer length"));
+    ParquetMetaDataWriter::new(&mut file, &metadata)
+        .finish()
+        .expect("write the footer");
+    std::fs::write(path, &file).expect("write the file");
+}
+
 /// apache/datafusion#27546. A row group whose footer has no null count was read as one
 /// without NULLs, so `IS NULL` skipped it. Only a parquet-rs writer before 53.1.0 leaves
 /// out a count of zero.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parquet_file_without_null_counts_keeps_its_nulls() {
     use datafusion::parquet::arrow::ArrowWriter;
-    use datafusion::parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
     use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
     use datafusion::parquet::file::statistics::Statistics;
 
@@ -3607,42 +3740,9 @@ async fn a_parquet_file_without_null_counts_keeps_its_nulls() {
     }
     writer.close().expect("close the file");
 
-    // Write the footer again, with statistics that have no null count.
-    let metadata = ParquetMetaDataReader::new()
-        .parse_and_finish(&std::fs::File::open(&path).expect("open the file"))
-        .expect("read the footer");
-    let without_counts = metadata
-        .row_groups()
-        .iter()
-        .zip(row_groups)
-        .map(|(row_group, (_, (min, max)))| {
-            let column = row_group
-                .column(0)
-                .clone()
-                .into_builder()
-                .set_statistics(Statistics::int64(Some(min), Some(max), None, None, false))
-                .build()?;
-            row_group
-                .clone()
-                .into_builder()
-                .set_column_metadata(vec![column])
-                .build()
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .expect("replace the statistics");
-    let metadata = metadata
-        .into_builder()
-        .set_row_groups(without_counts)
-        .build();
-    // The file ends with the footer, its length in four bytes, and `PAR1`.
-    let mut file = std::fs::read(&path).expect("read the file");
-    let (_, end) = file.split_at(file.len() - 8);
-    let length = u32::from_le_bytes(end[..4].try_into().expect("four bytes"));
-    file.truncate(file.len() - 8 - usize::try_from(length).expect("a footer length"));
-    ParquetMetaDataWriter::new(&mut file, &metadata)
-        .finish()
-        .expect("write the footer");
-    std::fs::write(&path, &file).expect("write the file");
+    let without_counts = row_groups
+        .map(|(_, (min, max))| Statistics::int64(Some(min), Some(max), None, None, false));
+    replace_statistics(&path, &without_counts);
     let ctx = spice_session(|_| {});
     create_parquet_table(&ctx, "no_counts", &path).await;
     for (sql, expected) in [
@@ -4231,4 +4331,628 @@ async fn eager_aggregation_keeps_the_type_of_a_decimal_sum() {
         sorted_answer(&ctx, &eager_sum("d.name")).await,
         Ok(owned(&["n1,125.00", "n2,125.00"]))
     );
+}
+
+/// spiceai/datafusion#365. A single grouping set over an endless input that is sorted by the
+/// set was refused, because an aggregate with grouping sets ignored the order of its input.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_grouping_set_over_an_endless_sorted_input_is_planned() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let file = dir.path().join("endless.csv");
+    std::fs::write(&file, "a,b\n1,1\n1,1\n1,2\n2,1\n").expect("write the file");
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[&format!(
+            "CREATE UNBOUNDED EXTERNAL TABLE endless(a INT, b INT) STORED AS CSV \
+             WITH ORDER (a ASC, b ASC) LOCATION '{}' OPTIONS ('format.has_header' 'true')",
+            file.display()
+        )],
+    )
+    .await;
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT a, b, count(*) FROM endless GROUP BY GROUPING SETS ((a, b)) ORDER BY a, b"
+        )
+        .await,
+        Ok(owned(&["1,1,2", "1,2,1", "2,1,1"]))
+    );
+}
+
+/// spiceai/datafusion#357. `array_position` did not find a NULL among lists or structs.
+/// `DuckDB` returns the same positions.
+#[tokio::test(flavor = "multi_thread")]
+async fn array_position_finds_a_null_among_lists_and_structs() {
+    let ctx = spice_session(|_| {});
+    for (sql, expected) in [
+        (
+            "SELECT array_position([[1], NULL], arrow_cast(NULL, 'List(Int64)'))",
+            "2",
+        ),
+        (
+            "SELECT array_position([[1]], arrow_cast(NULL, 'List(Int64)'))",
+            "NULL",
+        ),
+        (
+            "SELECT array_position([named_struct('a', 1), NULL], \
+             arrow_cast(NULL, 'Struct(\"a\": Int64)'))",
+            "2",
+        ),
+        (
+            "SELECT array_position([map(['a'], [1]), NULL], m) \
+             FROM (VALUES (map(['a'], [1])), (NULL)) AS t(m) WHERE m IS NULL",
+            "2",
+        ),
+    ] {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(&[expected])), "{sql}");
+    }
+}
+
+/// spiceai/datafusion#357. A clause that reads the alias of a volatile function got its own
+/// copy of the function, so it grouped by, or tested, another value than the row shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clause_that_would_copy_a_volatile_alias_is_refused() {
+    let ctx = spice_session(|_| {});
+    run_statements(&ctx, &["CREATE TABLE copied(k INT) AS VALUES (1), (2)"]).await;
+    for (sql, refusal) in [
+        (
+            "SELECT random() AS r FROM copied GROUP BY r, r + 1",
+            "GROUP BY an expression that reads the alias of a volatile function",
+        ),
+        (
+            "SELECT (SELECT random()) AS r FROM copied GROUP BY r, r + 1",
+            "GROUP BY an expression that reads the alias of a subquery with a volatile function",
+        ),
+        (
+            "SELECT k, (SELECT random()) AS r FROM copied GROUP BY k HAVING r < 0.5",
+            "HAVING that reads the alias of a subquery with a volatile function",
+        ),
+        (
+            "SELECT k, row_number() OVER () AS n, (SELECT random()) AS r FROM copied \
+             QUALIFY r < 0.5 AND n = 1",
+            "QUALIFY that reads the alias of a subquery with a volatile function",
+        ),
+    ] {
+        let error = answer(&ctx, sql)
+            .await
+            .expect_err("the clause would read another value");
+        assert!(error.contains(refusal), "{sql}: {error}");
+    }
+}
+
+/// spiceai/datafusion#357. The bounds of a float column leave out NaN, which comes first in
+/// `DESC NULLS LAST`. A limit skipped the row group or the file that holds the NaN once it
+/// had seen the largest number.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_keeps_a_nan_that_the_parquet_bounds_leave_out() {
+    use datafusion::prelude::ParquetReadOptions;
+
+    for files in [
+        &["(CAST('NaN' AS DOUBLE)), (3), (3), (3), (2), (1)"][..],
+        &[
+            "(3), (3), (2), (1)",
+            "(CAST('NaN' AS DOUBLE)), (3), (2), (1)",
+        ][..],
+    ] {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let ctx = spice_session(|config| {
+            let execution = &mut config.options_mut().execution;
+            execution.target_partitions = 1;
+            execution.batch_size =
+                datafusion::config::ConfigNonZeroUsize::try_new(1).expect("not zero");
+        });
+        for (index, values) in files.iter().enumerate() {
+            run_statements(
+                &ctx,
+                &[&format!(
+                    "COPY (SELECT CAST(a AS DOUBLE) AS a FROM (VALUES {values}) AS t(a)) \
+                     TO '{}' STORED AS PARQUET OPTIONS ('format.max_row_group_size' '2')",
+                    dir.path().join(format!("{index}.parquet")).display()
+                )],
+            )
+            .await;
+        }
+        ctx.register_parquet(
+            "with_nan",
+            dir.path().to_str().expect("a UTF-8 path"),
+            ParquetReadOptions::default(),
+        )
+        .await
+        .expect("register the files");
+        assert_eq!(
+            answer(
+                &ctx,
+                "SELECT a FROM with_nan ORDER BY a DESC NULLS LAST LIMIT 2"
+            )
+            .await,
+            Ok(owned(&["NaN", "3.0"])),
+            "{files:?}"
+        );
+    }
+
+    // A writer that does not count NaN values leaves it unknown whether the bounds omit one.
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("no_counts.parquet");
+    let ctx = spice_session(|config| {
+        let execution = &mut config.options_mut().execution;
+        execution.target_partitions = 1;
+        execution.batch_size =
+            datafusion::config::ConfigNonZeroUsize::try_new(1).expect("not zero");
+    });
+    let copy = format!(
+        "COPY (SELECT CAST(a AS DOUBLE) AS a FROM (VALUES (3), (3), (CAST('NaN' AS DOUBLE)), (2)) AS t(a)) \
+         TO '{}' STORED AS PARQUET \
+         OPTIONS ('format.max_row_group_size' '2', 'format.statistics_enabled' 'chunk')",
+        path.display()
+    );
+    run_statements(&ctx, &[&copy]).await;
+    let bounds = |min, max| {
+        datafusion::parquet::file::statistics::Statistics::double(
+            Some(min),
+            Some(max),
+            None,
+            Some(0),
+            false,
+        )
+    };
+    replace_statistics(&path, &[bounds(3.0, 3.0), bounds(2.0, 2.0)]);
+    create_parquet_table(&ctx, "uncounted_nan", &path).await;
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT a FROM uncounted_nan ORDER BY a DESC NULLS LAST LIMIT 2"
+        )
+        .await,
+        Ok(owned(&["NaN", "3.0"]))
+    );
+}
+
+/// apache/datafusion#27118. The filter that `ORDER BY … LIMIT` passes to a scan was rewritten
+/// to the scan's columns from the inside out, so a sort key that contains another one kept
+/// old column numbers, and the scan dropped rows of the answer. Each row is a row group of
+/// its own, which lets the filter tighten before the rows of the answer are read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_over_a_sort_key_inside_another_keeps_its_rows() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let file = dir.path().join("nested_key.parquet");
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    run_statements(
+        &ctx,
+        &[&format!(
+            "COPY (SELECT CASE WHEN value < 19 THEN 100 ELSE 200 END AS g, 19 - value AS n, \
+             value AS id, value % 2 AS k FROM generate_series(0, 19)) \
+             TO '{}' STORED AS PARQUET OPTIONS ('format.max_row_group_size' '1')",
+            file.display()
+        )],
+    )
+    .await;
+    create_parquet_table(&ctx, "nested_key", &file).await;
+    for (sql, expected) in [
+        // x + id % 7 is 5 for the ids 14, 16 and 18, and at least 6 for the others.
+        (
+            "SELECT id, x FROM (SELECT n + k AS x, id FROM nested_key) t \
+             ORDER BY x + id % 7, id LIMIT 3",
+            ["14,5", "16,3", "18,1"],
+        ),
+        (
+            "SELECT n, g FROM nested_key ORDER BY g, n + g LIMIT 3",
+            ["1,100", "2,100", "3,100"],
+        ),
+    ] {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(&expected)), "{sql}");
+    }
+}
+
+/// apache/datafusion#27222. An `=` beside `IS NOT DISTINCT FROM` became a key of the same
+/// join, which has one NULL rule for all its keys, so it matched NULL with NULL.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_equality_beside_is_not_distinct_from_does_not_match_nulls() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE null_safe_l(id INT, a INT, x INT) AS VALUES \
+             (1, NULL, NULL), (2, 1, 1), (3, 1, NULL), (4, NULL, 1)",
+            "CREATE TABLE null_safe_r(k INT, b INT) AS VALUES \
+             (NULL, NULL), (1, 1), (NULL, 1), (1, NULL)",
+        ],
+    )
+    .await;
+    for sql in [
+        "SELECT l.id, r.k, r.b FROM null_safe_l l JOIN null_safe_r r \
+         ON l.a IS NOT DISTINCT FROM r.b WHERE l.x = r.k",
+        "SELECT l.id, r.k, r.b FROM null_safe_l l JOIN null_safe_r r \
+         ON l.x = r.k WHERE l.a IS NOT DISTINCT FROM r.b",
+        "SELECT id, k, b FROM (SELECT l.id, l.x, r.k, r.b FROM null_safe_l l \
+         JOIN null_safe_r r ON l.a IS NOT DISTINCT FROM r.b) WHERE x = k",
+    ] {
+        assert_eq!(
+            sorted_answer(&ctx, sql).await,
+            Ok(owned(&["2,1,1", "4,1,NULL"])),
+            "{sql}"
+        );
+    }
+}
+
+/// spiceai/datafusion#357. A filter that reads no column of the aggregate's output still
+/// removes the row that an aggregate without `GROUP BY`, or a total, has over no input.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_on_an_unrelated_subquery_stays_above_an_aggregate() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &["CREATE TABLE filtered_total(k INT) AS VALUES (1), (2)"],
+    )
+    .await;
+    for sql in [
+        "SELECT * FROM (SELECT count(*) FROM filtered_total) \
+         WHERE (SELECT max(k) FROM filtered_total) < 0",
+        "SELECT * FROM (SELECT k, count(*) FROM filtered_total GROUP BY ROLLUP (k)) \
+         WHERE (SELECT max(k) FROM filtered_total) < 0",
+    ] {
+        assert_eq!(answer(&ctx, sql).await, Ok(Vec::new()), "{sql}");
+    }
+}
+
+/// spiceai/datafusion#357. `x <> ALL (array)` read an array that holds only an empty array
+/// as empty itself, and a value that is not found beside a NULL as different from all.
+#[tokio::test(flavor = "multi_thread")]
+async fn not_equal_to_all_of_an_array_is_the_negation_of_equal_to_any() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &["CREATE TABLE ne_all(id INT, a INT[], x INT) AS VALUES \
+           (1, [1, 2], 2), (2, [1, 2], 3), (3, [1, NULL], 1), (4, [1, NULL], 3), (5, NULL, 1)"],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT id, x <> ALL (a) FROM ne_all",
+            &["1,false", "2,true", "3,false", "4,NULL", "5,NULL"][..],
+        ),
+        ("SELECT [] <> ALL ([[]])", &["false"][..]),
+    ] {
+        assert_eq!(
+            sorted_answer(&ctx, sql).await,
+            Ok(sorted(expected)),
+            "{sql}"
+        );
+    }
+}
+
+/// spiceai/datafusion#128. A named argument of a table function that is not a literal has its
+/// name on an alias around it, where Spice's table functions read it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_function_reads_the_name_of_an_argument_that_is_not_a_literal() {
+    use std::sync::{Arc, Mutex};
+
+    use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
+    use datafusion::common::{Result, plan_err};
+    use datafusion::logical_expr::Expr;
+
+    #[derive(Debug, Default)]
+    struct Names(Arc<Mutex<Vec<Option<String>>>>);
+
+    impl TableFunctionImpl for Names {
+        fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
+            let name = |arg: &Expr| {
+                let metadata = match arg {
+                    Expr::Alias(alias) => alias.metadata.as_ref(),
+                    Expr::Literal(_, metadata) => metadata.as_ref(),
+                    _ => None,
+                }?;
+                metadata.inner().get("spice.parameter_name").cloned()
+            };
+            *self.0.lock().expect("the names") = args.exprs().iter().map(name).collect();
+            plan_err!("the names are read")
+        }
+    }
+
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let ctx = spice_session(|_| {});
+    ctx.register_udtf("read_names", Arc::new(Names(Arc::clone(&names))));
+    let error = answer(
+        &ctx,
+        "SELECT * FROM read_names(some_table, labels => make_array('a', 'b'), top => 3)",
+    )
+    .await
+    .expect_err("the function returns no table");
+    assert!(error.contains("the names are read"), "{error}");
+    assert_eq!(
+        *names.lock().expect("the names"),
+        [None, Some("labels".to_string()), Some("top".to_string())]
+    );
+}
+
+/// spiceai/datafusion#128. The name of a literal argument did not reach a scalar function, and
+/// a call that leaves out an argument in the middle was refused, although the function has a
+/// `UserDefined` signature and so checks its own arguments.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scalar_function_reads_the_names_of_its_arguments() {
+    use arrow::datatypes::DataType;
+    use datafusion::common::Result;
+    use datafusion::logical_expr::{
+        ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    };
+    use datafusion::scalar::ScalarValue;
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Names(Signature);
+
+    impl ScalarUDFImpl for Names {
+        fn name(&self) -> &'static str {
+            "argument_names"
+        }
+        fn signature(&self) -> &Signature {
+            &self.0
+        }
+        fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+            Ok(types.to_vec())
+        }
+        fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Utf8)
+        }
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let name = |field: &arrow::datatypes::FieldRef| {
+                let name = field.metadata().get("spice.parameter_name");
+                name.map_or("-", String::as_str).to_string()
+            };
+            let names: Vec<String> = args.arg_fields.iter().map(name).collect();
+            Ok(ColumnarValue::Scalar(ScalarValue::from(names.join(" "))))
+        }
+    }
+
+    let signature = Signature::user_defined(Volatility::Immutable)
+        .with_parameter_names(["a", "b", "c"].map(String::from).to_vec())
+        .expect("parameter names");
+    let ctx = spice_session(|_| {});
+    ctx.register_udf(ScalarUDF::from(Names(signature)));
+    for (sql, expected) in [
+        ("SELECT argument_names(1, b => 2, c => 3)", "- b c"),
+        ("SELECT argument_names(1, c => 3)", "- c"),
+    ] {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(&[expected])), "{sql}");
+    }
+}
+
+/// spiceai/datafusion#357. `IN` over a table function that does not say whether two calls
+/// return the same rows is refused, because the rewritten comparison reads it twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_over_a_table_function_of_unknown_volatility_is_refused() {
+    use std::sync::Arc;
+
+    use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
+    use datafusion::common::Result;
+    use datafusion::datasource::MemTable;
+    use datafusion::logical_expr::Volatility;
+
+    #[derive(Debug)]
+    struct One(Option<Volatility>);
+
+    impl TableFunctionImpl for One {
+        fn volatility(&self) -> Volatility {
+            self.0.unwrap_or_else(|| Unstated.volatility())
+        }
+        fn call_with_args(&self, _: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
+            let batch = arrow::array::record_batch!(("v", Int64, [1]))?;
+            Ok(Arc::new(MemTable::try_new(
+                batch.schema(),
+                vec![vec![batch]],
+            )?))
+        }
+    }
+
+    /// Has the volatility that a table function has when it does not state one.
+    #[derive(Debug)]
+    struct Unstated;
+
+    impl TableFunctionImpl for Unstated {}
+
+    let ctx = spice_session(|_| {});
+    ctx.register_udtf("stable_one", Arc::new(One(Some(Volatility::Stable))));
+    ctx.register_udtf("unknown_one", Arc::new(One(None)));
+    assert_eq!(
+        answer(&ctx, "SELECT 1 IN (SELECT v FROM stable_one())").await,
+        Ok(owned(&["true"]))
+    );
+    let error = answer(&ctx, "SELECT 1 IN (SELECT v FROM unknown_one())")
+        .await
+        .expect_err("two calls may return other rows");
+    assert!(
+        error.contains("over a subquery with a volatile function or table function"),
+        "{error}"
+    );
+}
+
+/// spiceai/datafusion#363. The deprecated bounds of a string column compare its bytes as
+/// signed numbers, and those of an unsigned column its values, so they are not used: not to
+/// skip a row group, and not to show that the file is sorted.
+#[tokio::test(flavor = "multi_thread")]
+async fn deprecated_parquet_bounds_of_strings_and_unsigned_integers_are_not_used() {
+    use arrow::array::record_batch;
+    use datafusion::parquet::arrow::ArrowWriter;
+    use datafusion::parquet::file::metadata::SortingColumn;
+    use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use datafusion::parquet::file::statistics::Statistics;
+    use datafusion::prelude::ParquetReadOptions;
+
+    let text = |min: &str, max: &str| {
+        Statistics::byte_array(Some(min.into()), Some(max.into()), None, Some(0), true)
+    };
+    let integers = |min, max| Statistics::int32(Some(min), Some(max), None, Some(0), true);
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    for (table, row_groups, bounds, first, expected) in [
+        (
+            "old_text",
+            [
+                record_batch!(("a", Utf8, ["a", "\u{e9}"])),
+                record_batch!(("a", Utf8, ["b", "c"])),
+            ],
+            [text("\u{e9}", "a"), text("b", "c")],
+            "'a'",
+            ["a", "b", "c", "\u{e9}"],
+        ),
+        (
+            "old_unsigned",
+            [
+                record_batch!(("a", UInt32, [1, u32::MAX])),
+                record_batch!(("a", UInt32, [2, 3])),
+            ],
+            // `u32::MAX` is -1 as a signed number.
+            [integers(-1, 1), integers(2, 3)],
+            "4294967295",
+            ["1", "2", "3", "4294967295"],
+        ),
+    ] {
+        let row_groups = row_groups.map(|batch| batch.expect("build a row group"));
+        let properties = WriterProperties::builder()
+            .set_sorting_columns(Some(vec![SortingColumn {
+                column_idx: 0,
+                descending: false,
+                nulls_first: false,
+            }]))
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_offset_index_disabled(true)
+            .build();
+        let path = dir.path().join(format!("{table}.parquet"));
+        let file = std::fs::File::create(&path).expect("create the file");
+        let mut writer = ArrowWriter::try_new(file, row_groups[0].schema(), Some(properties))
+            .expect("open the writer");
+        for row_group in &row_groups {
+            writer.write(row_group).expect("write a row group");
+            writer.flush().expect("end the row group");
+        }
+        writer.close().expect("close the file");
+        replace_statistics(&path, &bounds);
+        let path = path.to_str().expect("a UTF-8 path");
+        ctx.register_parquet(table, path, ParquetReadOptions::default())
+            .await
+            .expect("register the file");
+        assert_eq!(
+            answer(&ctx, &format!("SELECT a FROM {table} ORDER BY a")).await,
+            Ok(owned(&expected)),
+            "{table}"
+        );
+        assert_eq!(
+            answer(
+                &ctx,
+                &format!("SELECT count(*) FROM {table} WHERE a = {first}")
+            )
+            .await,
+            Ok(owned(&["1"])),
+            "{table}"
+        );
+    }
+}
+
+/// spiceai/datafusion#360. A bound with more digits than the file declares was cast to the
+/// table's type without a check, and wrapped around or panicked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decimal_bound_longer_than_its_type_does_not_answer_max() {
+    use datafusion::parquet::file::statistics::Statistics;
+
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("long_bound.parquet");
+    let ctx = spice_session(|_| {});
+    write_parquet(
+        &ctx,
+        "SELECT CAST(b AS DECIMAL(16, 2)) AS b FROM (VALUES (1), (5)) AS t(b)",
+        &path,
+    )
+    .await;
+    // 19 digits, where the file declares 16.
+    let long = Statistics::int64(Some(100), Some(i64::MAX), None, Some(0), false);
+    replace_statistics(&path, &[long]);
+    create_parquet_table(&ctx, "long_bound(b DECIMAL(38, 24))", &path).await;
+    assert_eq!(
+        answer(&ctx, "SELECT CAST(max(b) AS INT) FROM long_bound").await,
+        Ok(owned(&["5"]))
+    );
+}
+
+/// spiceai/datafusion#208. A join took a metadata key that its inputs disagree on from its
+/// left input, so swapping the inputs changed the schema of the plan and failed the query.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_of_tables_with_other_metadata_can_swap_its_inputs() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use arrow::array::{Int64Array, RecordBatch};
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    for (table, rows) in [("large", 10_000), ("small", 3)] {
+        let metadata = HashMap::from([("description".to_string(), format!("the {table} table"))]);
+        let schema =
+            Schema::new(vec![Field::new("id", DataType::Int64, false)]).with_metadata(metadata);
+        let ids = Arc::new(Int64Array::from_iter_values(0..rows));
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![ids]).expect("build the rows");
+        ctx.register_batch(table, batch)
+            .expect("register the table");
+    }
+    for join in ["JOIN", "FULL JOIN"] {
+        let sql =
+            format!("SELECT count(l.id), count(s.id) FROM large l {join} small s ON l.id = s.id");
+        let expected = if join == "JOIN" { "3,3" } else { "10000,3" };
+        assert_eq!(answer(&ctx, &sql).await, Ok(owned(&[expected])), "{sql}");
+    }
+}
+
+/// spiceai/datafusion#128. A chain of `OR` was evaluated with one call inside another for each
+/// term, and a list of predicates became such a chain, so a long filter overflowed the stack
+/// of its thread and stopped the process. The thread here has the 2 MiB of a Tokio worker.
+#[test]
+fn a_long_chain_of_predicates_does_not_overflow_the_stack() {
+    use std::sync::Arc;
+
+    use arrow::array::AsArray;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
+    use datafusion::physical_expr::{PhysicalExpr, conjunction};
+
+    const TERMS: i64 = 4_000;
+
+    fn depth(expr: &Arc<dyn PhysicalExpr>) -> usize {
+        let deepest = expr.children().into_iter().map(depth).max();
+        1 + deepest.unwrap_or_default()
+    }
+
+    let term = |operator, value| {
+        let a = Arc::new(Column::new("a", 0));
+        Arc::new(BinaryExpr::new(a, operator, lit(value))) as Arc<dyn PhysicalExpr>
+    };
+    // Two levels for the comparison itself.
+    let both = conjunction((0..TERMS).map(|value| term(Operator::NotEq, value)));
+    assert_eq!(depth(&both), 2 + 12, "2^12 is the first power above 4,000");
+
+    let evaluated = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let any = (1..TERMS).fold(term(Operator::Eq, 0), |left, value| {
+                Arc::new(BinaryExpr::new(
+                    left,
+                    Operator::Or,
+                    term(Operator::Eq, value),
+                ))
+            });
+            let batch = arrow::array::record_batch!(("a", Int64, [0, TERMS - 1, TERMS]))
+                .expect("build the rows");
+            let answer = any
+                .evaluate(&batch)
+                .and_then(|answer| answer.into_array(batch.num_rows()))
+                .expect("evaluate the chain");
+            answer.as_boolean().iter().collect::<Vec<_>>()
+        })
+        .expect("start the thread")
+        .join()
+        .expect("the thread returns");
+    assert_eq!(evaluated, [Some(true), Some(true), Some(false)]);
 }

@@ -3843,6 +3843,17 @@ mod tests {
             .build()
             .expect("build");
 
+        let [day_of_year, quarter] = ["doy", "quarter"].map(|field| {
+            date_scan()
+                .project(vec![datafusion::functions::expr_fn::date_part(
+                    lit(field),
+                    col("d.d"),
+                )])
+                .expect("date field projection")
+                .build()
+                .expect("build")
+        });
+
         // Text narrowed to a date. BigQuery's DATE cast takes only a bare
         // `YYYY-MM-DD`, so an ISO instant held as text has to be parsed to an
         // instant first and then narrowed.
@@ -4261,6 +4272,18 @@ mod tests {
                 &iso_week,
                 "EXTRACT(ISOWEEK FROM",
                 "EXTRACT(WEEK FROM",
+            ),
+            (
+                "a day-of-year extraction is spelled DAYOFYEAR (fork PR #219)",
+                &day_of_year,
+                "EXTRACT(DAYOFYEAR FROM",
+                "date_part",
+            ),
+            (
+                "a quarter extraction is spelled QUARTER (fork PR #219)",
+                &quarter,
+                "EXTRACT(QUARTER FROM",
+                "date_part",
             ),
             (
                 // The plain cast is refused for every form carrying a time or a
