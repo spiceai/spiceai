@@ -669,7 +669,7 @@
             }
           },
           "400": {
-            "description": "The request has more than 2048 inputs",
+            "description": "The request has more than 2048 inputs, or input that the model, or every target of a route, cannot take",
             "content": {
               "text/plain": {
                 "schema": {
@@ -689,6 +689,17 @@
                 "example": {
                   "error": "model not found"
                 }
+              }
+            }
+          },
+          "429": {
+            "description": "The model's provider, or every target of a route, refused the request with a rate limit",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "Embedding rate limit exceeded. All models in model router 'embed' failed: 'local' Embedding rate limit exceeded. Rate limit reached."
               }
             }
           },
@@ -3005,7 +3016,7 @@
           "Workers"
         ],
         "summary": "List Workers",
-        "description": "Returns a list of all registered workers in the runtime. Workers are configurable processing units that can perform tasks like load balancing between models or implementing fallback strategies.",
+        "description": "Lists workers that run SQL or send prompts to chat models and routes.",
         "operationId": "get_workers",
         "parameters": [
           {
@@ -3030,14 +3041,14 @@
                   "object": "list",
                   "data": [
                     {
-                      "name": "round-robin",
-                      "description": "Distributes requests between foo and bar models in a round-robin fashion.\n",
+                      "name": "daily-report",
+                      "description": "Send a daily prompt to the chat model.",
                       "is_llm": true
                     },
                     {
-                      "name": "fallback",
-                      "description": "Attempts bar first, then foo, then baz if previous models fail.\n",
-                      "is_llm": true
+                      "name": "refresh-sales",
+                      "description": "Run a SQL query.",
+                      "is_llm": false
                     }
                   ]
                 }
@@ -3046,7 +3057,7 @@
                 "schema": {
                   "type": "string"
                 },
-                "example": "\nname,description,type,is_llm\nround-robin,\"Distributes requests between foo and bar models in a round-robin fashion.\",load_balance,true\nfallback,\"Attempts bar first, then foo, then baz if previous models fail.\",load_balance,true\n"
+                "example": "\nname,description,is_llm,status\ndaily-report,Send a daily prompt to the chat model.,true,\nrefresh-sales,Run a SQL query.,false,\n"
               }
             }
           },
@@ -11589,6 +11600,17 @@
               }
             ]
           },
+          "route": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ModelRouteInfo",
+                "description": "For a model that routes each request to one of its targets: how it picks a target, and\nits targets. Absent for a model that is not a route."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "status": {
             "oneOf": [
               {
@@ -11674,6 +11696,60 @@
           "status": {
             "type": "string",
             "description": "`ready`, `initializing`, `error`, or `missing` when no executor reports holding the rank."
+          }
+        }
+      },
+      "ModelRouteInfo": {
+        "type": "object",
+        "description": "How a route picks a target, and its targets.",
+        "required": [
+          "strategy",
+          "targets"
+        ],
+        "properties": {
+          "strategy": {
+            "type": "string",
+            "description": "The selection strategy is `fallback`, `weighted`, `round_robin` or `lowest_latency`."
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelRouteTarget"
+            },
+            "description": "The route's targets, in the order the Spicepod lists them."
+          }
+        }
+      },
+      "ModelRouteTarget": {
+        "type": "object",
+        "description": "One model a route sends requests to.",
+        "required": [
+          "model"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "The name of the target model."
+          },
+          "status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/String",
+                "description": "The status of the target model. Present only when `status=true`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "weight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The target's weight. Present for the `weighted` strategy only.",
+            "minimum": 0
           }
         }
       },
@@ -15957,7 +16033,7 @@
           },
           "is_llm": {
             "type": "boolean",
-            "description": "Whether this worker can be used as an LLM model"
+            "description": "Whether this worker sends scheduled prompts to a chat model or route"
           },
           "name": {
             "type": "string",
