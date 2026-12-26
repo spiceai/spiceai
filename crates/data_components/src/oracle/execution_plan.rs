@@ -16,7 +16,10 @@ limitations under the License.
 
 use std::{fmt, sync::Arc};
 
-use arrow::datatypes::{DataType, Field, SchemaRef};
+use arrow::{
+    array::RecordBatch,
+    datatypes::{DataType, Field, SchemaRef},
+};
 use datafusion::{
     common::TableReference,
     error::{DataFusionError, Result as DataFusionResult},
@@ -27,7 +30,7 @@ use datafusion::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
         SendableRecordBatchStream, SortOrderPushdownResult,
         execution_plan::{Boundedness, EmissionType},
-        stream::RecordBatchStreamAdapter,
+        stream::RecordBatchReceiverStream,
     },
     sql::{
         sqlparser,
@@ -42,9 +45,11 @@ pub type Result<T, E = super::Error> = std::result::Result<T, E>;
 
 use oracle::Row;
 use snafu::ResultExt;
+use tokio::sync::mpsc::Sender;
 
-use crate::oracle::{QuerySnafu, connection::OracleConnectionPool, convert::rows_to_arrow};
-use futures::{StreamExt, TryStreamExt};
+use crate::oracle::{
+    QuerySnafu, TaskJoinSnafu, connection::OracleConnectionPool, convert::rows_to_arrow,
+};
 
 #[derive(Clone)]
 pub struct OracleExecPlan {
@@ -87,9 +92,11 @@ impl OracleExecPlan {
     fn dialect() -> CustomDialect {
         CustomDialectBuilder::new()
             .with_identifier_quote_style('"')
-            // There is no 'DOUBLE' SQL type in Oracle: it can use 'FLOAT' for both single and double precision float values
-            .with_float64_ast_dtype(sqlparser::ast::DataType::Float(
-                sqlparser::ast::ExactNumberInfo::None,
+            // Oracle's `FLOAT` is a `NUMBER`: it has no NaN or infinity, and a `BINARY_FLOAT`
+            // that holds one fails the query (`ORA-03087`).
+            .with_float64_ast_dtype(sqlparser::ast::DataType::Custom(
+                sqlparser::ast::ObjectName::from(vec![sqlparser::ast::Ident::new("BINARY_DOUBLE")]),
+                vec![],
             ))
             .build()
     }
@@ -297,50 +304,63 @@ impl ExecutionPlan for OracleExecPlan {
 
         let schema = self.schema();
 
-        let fut = query_arrow(Arc::clone(&self.pool), sql, Arc::clone(&schema));
-
-        let stream = futures::stream::once(fut).try_flatten();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+        Ok(query_arrow(Arc::clone(&self.pool), sql, schema))
     }
 }
 
-async fn query_arrow(
+const BATCH_ROWS: usize = 4_000;
+
+/// Runs `sql` and reads its rows on a blocking thread: the Oracle client waits for the server
+/// synchronously, and would stop every other query on the runtime thread it ran on.
+fn query_arrow(
     pool: Arc<OracleConnectionPool>,
     sql: String,
-    projected_schema: SchemaRef,
-) -> DataFusionResult<SendableRecordBatchStream> {
-    let schema = Arc::clone(&projected_schema);
+    schema: SchemaRef,
+) -> SendableRecordBatchStream {
+    let mut stream = RecordBatchReceiverStream::builder(Arc::clone(&schema), 2);
+    let batches = stream.tx();
+    stream.spawn(async move {
+        let conn = pool.get_owned().await.map_err(to_datafusion_err)?;
+        tokio::task::spawn_blocking(move || send_rows(&conn, &sql, &schema, &batches))
+            .await
+            .context(TaskJoinSnafu)
+            .map_err(to_datafusion_err)?
+    });
+    stream.build()
+}
 
-    let conn = pool.get().await.map_err(to_datafusion_err)?;
-
-    let stmt = conn
-        .statement(&sql)
+fn send_rows(
+    conn: &oracle::Connection,
+    sql: &str,
+    schema: &SchemaRef,
+    batches: &Sender<DataFusionResult<RecordBatch>>,
+) -> DataFusionResult<()> {
+    let mut rows = conn
+        .statement(sql)
         //TODO: make size configurable; https://github.com/spiceai/spiceai/issues/6447
         .fetch_array_size(100_000)
         .build()
         .context(QuerySnafu)
-        .map_err(to_datafusion_err)?;
-
-    let query_res = stmt
+        .map_err(to_datafusion_err)?
         .into_result_set(&[])
         .context(QuerySnafu)
         .map_err(to_datafusion_err)?;
 
-    let stream = futures::stream::iter(query_res).chunks(4_000).boxed();
-
-    let stream = stream.map(move |rows| {
-        let rows: Vec<Row> = rows
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
+    loop {
+        let chunk: Vec<Row> = rows
+            .by_ref()
+            .take(BATCH_ROWS)
+            .collect::<Result<_, _>>()
             .map_err(to_execution_error)?;
-
-        rows_to_arrow(&rows, &schema).map_err(to_datafusion_err)
-    });
-
-    Ok(Box::pin(RecordBatchStreamAdapter::new(
-        projected_schema,
-        stream,
-    )))
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let batch = rows_to_arrow(&chunk, schema).map_err(to_datafusion_err)?;
+        if batches.blocking_send(Ok(batch)).is_err() {
+            // The query was cancelled, or its limit was reached.
+            return Ok(());
+        }
+    }
 }
 
 /// The expression that reads a column.
