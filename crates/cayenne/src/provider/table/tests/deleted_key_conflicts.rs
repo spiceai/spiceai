@@ -898,25 +898,43 @@ async fn a_delete_that_waited_for_the_write_lock_conflicts() {
             let table = Box::pin(Table::create(Rows::Files, upsert, Some(deleter))).await;
             let txn = table.begin(Read::Key(READ)).await;
             let degraded = Arc::clone(&table.provider.pk_keyset_occ_degraded);
-            let writer = table.provider.write_lock_arc().lock_owned().await;
-            let began = Instant::now();
-            // The retention check's delete marks the keys before its turn at the
-            // write lock, and is waited for. A delete that marks them inside its
-            // turn has half a second to reach the lock.
+            let lock = table.provider.write_lock_arc();
+            let writer = Arc::clone(&lock).lock_owned().await;
+            let handles = Arc::strong_count(&lock);
+            let finished = std::sync::atomic::AtomicBool::new(false);
+            let delete = async {
+                let deleted = table.delete(deleter).await;
+                finished.store(true, Ordering::Release);
+                deleted
+            };
             let indexed_again = async {
-                while !degraded.load(Ordering::Acquire)
-                    && (deleter == Deleter::Age || began.elapsed() < Duration::from_millis(500))
-                {
+                // The retention check's delete marks the keys before its turn at the
+                // write lock. A statement's row delete gives no signal before its
+                // turn: it has begun once it holds a handle on the lock.
+                while !(if deleter == Deleter::Age {
+                    degraded.load(Ordering::Acquire)
+                } else {
+                    Arc::strong_count(&lock) > handles
+                }) {
                     tokio::task::yield_now().await;
                 }
+                // The writer keeps the lock for half a second more, in which a
+                // delete that did not wait for it would finish.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let waits = !finished.load(Ordering::Acquire) && table.has(READ).await;
                 degraded.store(false, Ordering::Release);
                 drop(writer);
+                waits
             };
-            let (deleted, ()) = tokio::time::timeout(Duration::from_secs(60), async {
-                tokio::join!(table.delete(deleter), indexed_again)
+            let (deleted, waits) = tokio::time::timeout(Duration::from_secs(60), async {
+                tokio::join!(delete, indexed_again)
             })
             .await
             .unwrap_or_else(|_| panic!("{deleter:?} upsert={upsert}: the delete did not finish"));
+            assert!(
+                waits,
+                "{deleter:?} upsert={upsert}: the delete removed its row while a writer held the write lock"
+            );
             assert!(
                 deleted && !table.has(READ).await,
                 "{deleter:?} upsert={upsert}"
