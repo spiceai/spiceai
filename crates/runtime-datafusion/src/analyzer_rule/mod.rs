@@ -25,8 +25,8 @@ pub use exact_float_decimal_cast::ExactFloatLiteralDecimalCast;
 pub mod partitioned_table_scan_rewrite;
 pub use partitioned_table_scan_rewrite::*;
 
-pub mod default_call_clauses;
-pub use default_call_clauses::DefaultCallClauses;
+mod default_call_clauses;
+use default_call_clauses::DefaultCallClauses;
 
 pub mod correlated_filter_push_down;
 pub use correlated_filter_push_down::{CorrelatedFilterPushDown, federation_analyzer_rule};
