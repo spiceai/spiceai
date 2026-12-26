@@ -534,6 +534,7 @@ async fn compaction_leftovers_are_reclaimed_placed(fixture: TestFixture) -> Test
         retired_blobs.iter().all(|path| stored.contains_key(path)),
         "the retired blobs are kept inside their retention: {retired_blobs:?}"
     );
+    let retired_blob_bytes: u64 = retired_blobs.iter().map(|path| stored[path]).sum();
     let has_extension = |path: &str, wanted: &str| {
         std::path::Path::new(path)
             .extension()
@@ -606,16 +607,9 @@ async fn compaction_leftovers_are_reclaimed_placed(fixture: TestFixture) -> Test
         ),
         (
             u64::try_from(removed.len() + retired_blobs.len())?,
-            // The sweep takes sizes from the manifest entries retired data files
-            // keep; a deletion vector or a blob has none, so its bytes are not
-            // counted.
-            removed
-                .iter()
-                .filter(|(path, _)| has_extension(path, "vortex"))
-                .map(|(_, size)| size)
-                .sum::<u64>()
+            removed.values().sum::<u64>() + retired_blob_bytes
         ),
-        "the retirement sweep counts the files and blobs it deleted, and the bytes of its data files"
+        "the retirement sweep counts the files and blobs it deleted at their stored sizes"
     );
     Ok(())
 }

@@ -1855,63 +1855,22 @@ async fn a_forget_deferred_by_a_buffered_change_is_retried_after_it_commits() {
         before,
         "precondition: forgetting the replaced snapshots leaves every retired file retired"
     );
-    // Set once the change is buffered, so the second hook records only a pass
-    // that ran the first.
-    let buffered = Arc::new(AtomicBool::new(false));
-    {
-        let catalog = Arc::clone(&provider.catalog);
-        let table_id = table_id.clone();
-        let buffered = Arc::clone(&buffered);
-        *provider.test_before_forget_retired_hook.lock() = Some(Box::new(move || {
-            Box::pin(async move {
-                crate::catalog::with_deferred_commits(catalog.increment_sequence_number(&table_id))
-                    .await
-                    .expect("buffer a change to the table");
-                buffered.store(true, Ordering::Release);
-            })
-        }));
-    }
-    let after_deletes: Arc<ParkingMutex<Option<Vec<String>>>> = Arc::new(ParkingMutex::new(None));
-    {
-        let catalog = Arc::clone(&provider.catalog);
-        let table_id = table_id.clone();
-        let after_deletes = Arc::clone(&after_deletes);
-        let buffered = Arc::clone(&buffered);
-        *provider.test_after_retired_deletes_hook.lock() = Some(Box::new(move || {
-            Box::pin(async move {
-                if !buffered.load(Ordering::Acquire) {
-                    return;
-                }
-                catalog
-                    .commit_pending()
-                    .await
-                    .expect("commit the buffered change");
-                *after_deletes.lock() = catalog
-                    .retired_files(&table_id)
-                    .await
-                    .expect("read the retirement record");
-            })
-        }));
-    }
+    let DeferringHooks {
+        after_deletes,
+        finished,
+    } = install_deferring_hooks(&provider, &table_id);
 
     // Ending the retention hastens that follow-up, which runs the pass.
     provider.elapse_data_file_retention();
     let deadline = Instant::now() + Duration::from_secs(30);
-    while provider.test_before_forget_retired_hook.lock().is_some()
-        || provider.test_after_retired_deletes_hook.lock().is_some()
-    {
+    while !finished.load(Ordering::Acquire) {
         assert!(
             Instant::now() < deadline,
-            "precondition: the follow-up sweep deleted retired files and reached its forget within 30s"
+            "precondition: within 30s the follow-up sweep buffered a change, deleted retired files, and committed the change"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     drop(settled);
-    assert!(
-        provider.test_before_forget_retired_hook.lock().is_none()
-            && provider.test_after_retired_deletes_hook.lock().is_none(),
-        "precondition: the sweep deleted retired files and reached its forget"
-    );
     assert_eq!(
         after_deletes.lock().clone(),
         Some(before.clone()),
@@ -1930,6 +1889,65 @@ async fn a_forget_deferred_by_a_buffered_change_is_retried_after_it_commits() {
             left.len()
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// What the deferring hooks report: the retirement record the second hook read
+/// after the deletes, and whether it has read it.
+struct DeferringHooks {
+    after_deletes: Arc<ParkingMutex<Option<Vec<String>>>>,
+    finished: Arc<AtomicBool>,
+}
+
+/// Hooks that make the next sweep pass that deletes retired files defer its
+/// forget: the first buffers a change that retires nothing just before the
+/// forget, and the second commits it after the deletes and reads the
+/// retirement record. Returns that record and a flag set once it is read: a
+/// hook leaves its slot before it runs.
+fn install_deferring_hooks(provider: &CayenneTableProvider, table_id: &str) -> DeferringHooks {
+    // Set once the change is buffered, so the second hook records only a pass
+    // that ran the first.
+    let buffered = Arc::new(AtomicBool::new(false));
+    {
+        let catalog = Arc::clone(&provider.catalog);
+        let table_id = table_id.to_string();
+        let buffered = Arc::clone(&buffered);
+        *provider.test_before_forget_retired_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                crate::catalog::with_deferred_commits(catalog.increment_sequence_number(&table_id))
+                    .await
+                    .expect("buffer a change to the table");
+                buffered.store(true, Ordering::Release);
+            })
+        }));
+    }
+    let after_deletes: Arc<ParkingMutex<Option<Vec<String>>>> = Arc::new(ParkingMutex::new(None));
+    let finished = Arc::new(AtomicBool::new(false));
+    {
+        let catalog = Arc::clone(&provider.catalog);
+        let table_id = table_id.to_string();
+        let after_deletes = Arc::clone(&after_deletes);
+        let finished = Arc::clone(&finished);
+        *provider.test_after_retired_deletes_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                if !buffered.load(Ordering::Acquire) {
+                    return;
+                }
+                catalog
+                    .commit_pending()
+                    .await
+                    .expect("commit the buffered change");
+                *after_deletes.lock() = catalog
+                    .retired_files(&table_id)
+                    .await
+                    .expect("read the retirement record");
+                finished.store(true, Ordering::Release);
+            })
+        }));
+    }
+    DeferringHooks {
+        after_deletes,
+        finished,
     }
 }
 
