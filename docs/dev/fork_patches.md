@@ -1433,7 +1433,7 @@ They are not equal in consequence; this is the order to close them in.
     arrives. The fork's decode tests guard it there; a guard here needs a TDS
     endpoint that declares more than it sends.
 
-    `arrow-rs`'s JSON reader still truncates a fraction in a date, time or duration
+15. `arrow-rs`'s JSON reader still truncates a fraction in a date, time or duration
     column (spiceai/arrow-rs#40): without that, a dataset with such a value fails to load. A guard
     reads `38.30` into a `Time32(Second)` column and checks for `38`, beside the integer test in `crates/dataformat-json/src/file_format.rs`.
 
