@@ -145,13 +145,179 @@ impl ReadDeadline {
         now >= current_at_boot_ns.saturating_add(retention)
     }
 
-    fn error(&self) -> DataFusionError {
-        DataFusionError::External(Box::new(
-            crate::dataset_storage::QueryReadError::OutlivedFiles {
-                dataset: self.dataset.to_string(),
-                retention: self.retention,
-            },
-        ))
+    /// Whether a scan of the files `guard` names must stop now.
+    pub(crate) fn passed_for(&self, guard: &SnapshotScanRef) -> bool {
+        self.passed(guard.current_at_boot_ns())
+    }
+
+    fn outlived(&self) -> crate::dataset_storage::QueryReadError {
+        crate::dataset_storage::QueryReadError::OutlivedFiles {
+            dataset: self.dataset.to_string(),
+            retention: self.retention,
+        }
+    }
+
+    pub(crate) fn error(&self) -> DataFusionError {
+        DataFusionError::External(Box::new(self.outlived()))
+    }
+
+    /// `inner` for the reads of a scan of the files `guard` names: a read
+    /// that would start past this deadline fails instead, as
+    /// [`ReadDeadlineStream`] stops, and so does a read that fails after it.
+    pub(crate) fn limit_store(
+        &self,
+        inner: Arc<dyn object_store::ObjectStore>,
+        guard: Arc<SnapshotScanRef>,
+    ) -> Arc<dyn object_store::ObjectStore> {
+        Arc::new(ReadDeadlineStore {
+            inner,
+            guard,
+            deadline: self.clone(),
+        })
+    }
+}
+
+/// See [`ReadDeadline::limit_store`].
+#[derive(Debug)]
+struct ReadDeadlineStore {
+    inner: Arc<dyn object_store::ObjectStore>,
+    guard: Arc<SnapshotScanRef>,
+    deadline: ReadDeadline,
+}
+
+impl ReadDeadlineStore {
+    fn outlived(deadline: &ReadDeadline) -> object_store::Error {
+        object_store::Error::Generic {
+            store: "cayenne",
+            source: Box::new(deadline.outlived()),
+        }
+    }
+
+    fn check(&self) -> object_store::Result<()> {
+        if self.deadline.passed_for(&self.guard) {
+            return Err(Self::outlived(&self.deadline));
+        }
+        Ok(())
+    }
+
+    fn after(&self, error: object_store::Error) -> object_store::Error {
+        if self.deadline.passed_for(&self.guard) {
+            Self::outlived(&self.deadline)
+        } else {
+            error
+        }
+    }
+}
+
+impl std::fmt::Display for ReadDeadlineStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ReadDeadlineStore({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for ReadDeadlineStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.check()?;
+        let object_store::GetResult {
+            payload,
+            meta,
+            range,
+            attributes,
+        } = self
+            .inner
+            .get_opts(location, options)
+            .await
+            .map_err(|error| self.after(error))?;
+        let payload = match payload {
+            object_store::GetResultPayload::Stream(stream) => {
+                let guard = Arc::clone(&self.guard);
+                let deadline = self.deadline.clone();
+                object_store::GetResultPayload::Stream(
+                    stream
+                        .map(move |chunk| {
+                            if deadline.passed_for(&guard) {
+                                return Err(Self::outlived(&deadline));
+                            }
+                            chunk
+                        })
+                        .boxed(),
+                )
+            }
+            other => other,
+        };
+        Ok(object_store::GetResult {
+            payload,
+            meta,
+            range,
+            attributes,
+        })
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &object_store::path::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        self.check()?;
+        self.inner
+            .get_ranges(location, ranges)
+            .await
+            .map_err(|error| self.after(error))
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
     }
 }
 
@@ -170,7 +336,7 @@ struct ReadDeadlineStream {
 
 impl ReadDeadlineStream {
     fn passed(&self) -> bool {
-        self.deadline.passed(self.guard.current_at_boot_ns())
+        self.deadline.passed_for(&self.guard)
     }
 }
 

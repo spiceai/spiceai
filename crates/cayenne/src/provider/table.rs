@@ -2456,6 +2456,10 @@ struct RawScanInput {
     read_schema: SchemaRef,
     /// Canonical stored schema captured with the scan, before view conversion.
     file_statistics_schema: SchemaRef,
+    /// The native full-text runs and the manifest row counts of the files
+    /// above, read under the same fence from the same catalog state; `None`
+    /// for a table without a native text index.
+    text_index: Option<Arc<native_fts_demo::CapturedTextIndex>>,
 }
 
 impl RawScanInput {
@@ -2486,6 +2490,7 @@ impl RawScanInput {
                 .lookup_index
                 .as_ref()
                 .map(|index| Arc::as_ptr(index).addr()),
+            text_runs: self.text_index.as_ref().map(|index| index.runs_key()),
         }
     }
 }
@@ -2650,6 +2655,10 @@ struct ScanViewKey {
     /// A background build publishing for the same snapshot must mint a new
     /// view, or cached views would keep scanning without it.
     lookup_index_ptr: Option<usize>,
+    /// The native full-text runs captured with the files. A view is served
+    /// only for the runs it holds, so a confirmation of its files never
+    /// extends its deadline over a run the catalog no longer names.
+    text_runs: Option<native_fts_demo::TextRunsKey>,
 }
 
 /// A scan-ready, internally-consistent view of the table: a [`RawScanInput`]
@@ -47855,6 +47864,17 @@ impl CayenneTableProvider {
         self.reload_from_catalog().await.map(|_| ())
     }
 
+    /// The read deadline of a query planned now: limited while the table
+    /// serves another instance's writes (see [`crate::provider::scan::ReadDeadline`]).
+    fn query_read_deadline(&self) -> Option<crate::provider::scan::ReadDeadline> {
+        self.serves_from_writer().then(|| {
+            crate::provider::scan::ReadDeadline::new(
+                crate::metastore_layout::data_file_retention(),
+                Arc::from(self.table_metadata.table_name.as_str()),
+            )
+        })
+    }
+
     /// Whether this table serves another instance's writes: its data is in an
     /// object-native location and it may not write it (a replica, or a table
     /// whose instance stopped writing the dataset since it opened). Its scan
@@ -53020,6 +53040,9 @@ impl CayenneTableProvider {
         // `table_schema` (which a concurrent `evolve_schema_live` could swap mid-plan).
         let file_statistics_schema = self.table_schema();
         let read_schema = self.read_schema();
+        let text_index = self
+            .capture_text_index(&current_snapshot_id, &protected_map)
+            .await?;
 
         // Pin the snapshot dirs this scan reads (the captured current snapshot + all
         // protected snapshots) against concurrent-compaction GC for the FULL scan
@@ -53058,6 +53081,7 @@ impl CayenneTableProvider {
             scan_guard,
             read_schema,
             file_statistics_schema,
+            text_index,
         })
     }
 
@@ -66070,12 +66094,7 @@ impl CayenneTableProvider {
         // are reused until a write replaces them, and its sweep is its own.
         // Decided for this scan alone: the view may be cached across a change
         // of role, and a scan planned earlier keeps the deadline it got.
-        let read_deadline = self.serves_from_writer().then(|| {
-            crate::provider::scan::ReadDeadline::new(
-                crate::metastore_layout::data_file_retention(),
-                Arc::from(self.table_metadata.table_name.as_str()),
-            )
-        });
+        let read_deadline = self.query_read_deadline();
         let captured_schema = Arc::clone(&scan_view.raw.read_schema);
         #[cfg(test)]
         {
