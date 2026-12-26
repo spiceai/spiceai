@@ -61012,7 +61012,8 @@ impl CayenneTableProvider {
         let Some(shown) = shown else {
             return Ok(None);
         };
-        crate::provider::delete::ShownFilter::plan(shown, |shown| {
+        let types = DFSchema::try_from(self.table_schema().as_ref().clone())?;
+        crate::provider::delete::ShownFilter::plan(shown, &types, |shown| {
             let coerced = self.coerce_filters_for_inlined_delete(std::slice::from_ref(shown))?;
             Ok(self
                 .build_physical_filters_for_inlined_delete(&coerced)?
@@ -105111,6 +105112,90 @@ mod tests {
             "the replaced version is asked with its file's rows, which are asked twice"
         );
         assert_eq!(stored_ids(&catalog, name, &ctx).await, Vec::<i64>::new());
+    }
+
+    /// A `DELETE` statement asks whether a scan shows the rows of a file twice
+    /// when one of them has a time that cannot be read, whatever text type the
+    /// time column has, and of no halves of the rows.
+    ///
+    /// Each table holds one file of ids 1 to 64, each after the cutoff but id
+    /// 6, before it, id 10, with no time, and id 38, whose text is no time.
+    /// The cutoff is 2020-01-01T00:00:00Z.
+    #[tokio::test]
+    async fn a_delete_statement_asks_twice_of_a_file_with_a_time_that_cannot_be_read() {
+        use crate::provider::delete::ShownFilterAsks;
+        use arrow::array::StringArray;
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::{col, lit};
+        use util::session_state::with_statement_delete;
+
+        const CUTOFF_SECONDS: i64 = 1_577_836_800;
+        let texts: Vec<Option<&str>> = (1..=64)
+            .map(|id| match id {
+                6 => Some("2019-12-31T23:59:59Z"),
+                10 => None,
+                38 => Some("not-a-date"),
+                _ => Some("2020-01-01T00:00:01Z"),
+            })
+            .collect();
+        for time in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let ctx = SessionContext::new();
+            let statement =
+                SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+            let name = format!("unreadable_among_{time:?}").to_lowercase();
+            let (provider, catalog, _dir) = create_table_with_a_fixed_cutoff_in(
+                &name,
+                time.clone(),
+                None,
+                (CUTOFF_SECONDS + 3600) * 1_000_000_000,
+                ctx.runtime_env(),
+                VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    inline_max_buffer_bytes: 0,
+                    compaction_background_interval_ms: 3_600_000,
+                    ..VortexConfig::default()
+                },
+                FixedCutoffKey::None,
+            )
+            .await;
+            let times = arrow::compute::cast(&StringArray::from(texts.clone()), &time)
+                .expect("times of the type");
+            insert_time_files(&provider, &[(1, times)]).await;
+            assert_eq!(
+                stored_ids(&catalog, &name, &ctx).await,
+                (1..=64).collect::<Vec<_>>(),
+                "{name}"
+            );
+
+            provider.take_delete_shown_filter_asks();
+            let plan = provider
+                .delete_from(&statement.state(), vec![col("id").gt(lit(0_i64))])
+                .await
+                .expect("delete plan");
+            let counted = update_count(
+                &collect(plan, statement.task_ctx())
+                    .await
+                    .expect("a time that cannot be read fails no DELETE"),
+            );
+            assert_eq!(
+                counted, 63,
+                "{name}: every row but the one before the cutoff"
+            );
+            assert_eq!(
+                provider.take_delete_shown_filter_asks(),
+                ShownFilterAsks {
+                    evaluations: 2,
+                    rows: 64
+                },
+                "{name}: the rows of the file are asked twice"
+            );
+            assert_eq!(
+                stored_ids(&catalog, &name, &ctx).await,
+                Vec::<i64>::new(),
+                "{name}"
+            );
+        }
     }
 
     /// Inserts each `(first id, times)` as one data file of consecutive ids.

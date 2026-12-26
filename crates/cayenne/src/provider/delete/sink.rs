@@ -220,7 +220,8 @@ impl ShownRows {
         let Some(filter) = filter else {
             return Ok(None);
         };
-        let filter = ShownFilter::plan(filter, |filter| {
+        let types = DFSchema::try_from(Arc::clone(schema))?;
+        let filter = ShownFilter::plan(filter, &types, |filter| {
             CayenneDeletionSink::build_physical_filters(std::slice::from_ref(filter), schema)
                 .map(|mut planned| planned.pop())
         })?;
@@ -259,6 +260,16 @@ impl ShownRows {
 /// the filter answers FALSE for does not count, whatever a cast cannot read,
 /// nor does a row it answers NULL for with every value read, as a scan's
 /// filter drops it.
+///
+/// It is built for the filter of a retention period: one cast, the time
+/// column's, read by comparisons under `AND` and `OR`. For a filter whose
+/// casts are all read through comparisons, `AND`, `OR` and `NOT` it never
+/// counts fewer rows than some reading of the unreadable values shows. With
+/// casts on two columns it can count a row that no reading shows (a row with
+/// no time beside another column's unreadable value). A filter that reads a
+/// cast any other way is asked itself, row by row where it fails
+/// ([`every_cast_is_read_through_comparisons`]). A cast from one text type to
+/// another parses nothing and is no cast in any of this.
 pub(crate) struct ShownFilter {
     filter: Arc<dyn PhysicalExpr>,
     /// For a filter with casts, [`counted_where_a_cast_fails`] of it.
@@ -267,9 +278,11 @@ pub(crate) struct ShownFilter {
 
 impl ShownFilter {
     /// `filter` as `plan` plans an expression against the rows the filter is
-    /// asked of; `None` when `plan` plans it to nothing.
+    /// asked of, whose columns have the types of `schema`; `None` when `plan`
+    /// plans it to nothing.
     pub(crate) fn plan<E>(
         filter: &Expr,
+        schema: &DFSchema,
         plan: impl Fn(&Expr) -> Result<Option<Arc<dyn PhysicalExpr>>, E>,
     ) -> Result<Option<Self>, E> {
         let Some(planned) = plan(filter)? else {
@@ -277,7 +290,7 @@ impl ShownFilter {
         };
         Ok(Some(Self {
             filter: planned,
-            where_a_cast_fails: counted_where_a_cast_fails(filter)
+            where_a_cast_fails: counted_where_a_cast_fails(filter, schema)
                 .and_then(|counted| plan(&counted).ok().flatten()),
         }))
     }
@@ -291,6 +304,10 @@ impl ShownFilter {
     /// that form is no cast's, and it is asked of each half of the rows
     /// ([`rows_asked_in_halves`]). A row's answer is the same on each path,
     /// so it does not depend on the rows beside it.
+    ///
+    /// A filter with no such form (it has no cast, or reads a cast through
+    /// something other than a comparison) is asked itself, of halves of the
+    /// rows: a row it fails on alone counts.
     pub(crate) fn counts(
         &self,
         rows: &arrow::record_batch::RecordBatch,
@@ -313,7 +330,8 @@ impl ShownFilter {
 
 /// For a `filter` with casts, an expression that fails on no cast and is TRUE
 /// for the rows a delete counts ([`ShownFilter`]). `None` for a filter with no
-/// cast.
+/// cast, and for one that reads a cast through anything but comparisons
+/// ([`every_cast_is_read_through_comparisons`]).
 ///
 /// Each cast answers NULL where it fails. A row counts when the filter is then
 /// TRUE, or is NULL beside a cast that failed on the row. Where the filter is
@@ -321,15 +339,25 @@ impl ShownFilter {
 /// (`FALSE AND ...`), and it stands. A filter that fails with its casts
 /// evaluated agrees with this form wherever it does not fail: a comparison a
 /// scan skips never changes an answer.
-fn counted_where_a_cast_fails(filter: &Expr) -> Option<Expr> {
+///
+/// A cast from one text type to another ([`reads_text_as_text`]) stays a
+/// cast and is no failure of a row. Should one fail, this form fails as a
+/// whole, and is asked of halves of the rows as for any other failure of it.
+fn counted_where_a_cast_fails(filter: &Expr, schema: &DFSchema) -> Option<Expr> {
     use datafusion_common::tree_node::Transformed;
     use datafusion_expr::expr::{Cast, TryCast};
 
+    if !every_cast_is_read_through_comparisons(filter, true, schema) {
+        return None;
+    }
     let mut fails: Vec<Expr> = Vec::new();
     let lenient = filter
         .clone()
         .transform_up(|expr| {
             Ok(match expr {
+                Expr::Cast(cast) if reads_text_as_text(&cast, schema) => {
+                    Transformed::no(Expr::Cast(cast))
+                }
                 Expr::Cast(Cast { expr, field }) => {
                     let read = Expr::TryCast(TryCast {
                         expr: expr.clone(),
@@ -345,6 +373,76 @@ fn counted_where_a_cast_fails(filter: &Expr) -> Option<Expr> {
         .data;
     let fails = fails.into_iter().reduce(Expr::or)?;
     Some(lenient.clone().is_true().or(lenient.is_null().and(fails)))
+}
+
+/// Whether `cast` reads one text type (`Utf8`, `LargeUtf8`, `Utf8View`) as
+/// another, with `schema` giving the columns' types. Such a cast parses
+/// nothing, so it cannot read a value wrongly. Type coercion writes one around
+/// a text column that a function takes as another text type.
+fn reads_text_as_text(cast: &datafusion_expr::expr::Cast, schema: &DFSchema) -> bool {
+    use arrow_schema::DataType;
+    use datafusion_expr::ExprSchemable;
+
+    let is_text = |data_type: &DataType| {
+        matches!(
+            data_type,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    };
+    is_text(cast.field.data_type()) && cast.expr.get_type(schema).is_ok_and(|read| is_text(&read))
+}
+
+/// Whether every cast of `expr` reaches its root through comparisons, `AND`,
+/// `OR` and `NOT` alone, but a cast from one text type to another
+/// ([`reads_text_as_text`]), which may be anywhere. `through_comparisons` says
+/// that `expr` itself does.
+///
+/// [`counted_where_a_cast_fails`] lets a cast answer NULL where it fails.
+/// Through these nodes a NULL is a value not known: they answer TRUE or FALSE
+/// only where every reading of it gives that answer. A node of any other kind
+/// may answer for the NULL itself (`IS NOT NULL`, `COALESCE`, `IS DISTINCT
+/// FROM`, a `CASE`, a function), which would turn a failure into an answer: a
+/// time that cannot be read would count as a row with no time does.
+fn every_cast_is_read_through_comparisons(
+    expr: &Expr,
+    through_comparisons: bool,
+    schema: &DFSchema,
+) -> bool {
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion_expr::{BinaryExpr, Operator};
+
+    if let Expr::Cast(cast) = expr
+        && !through_comparisons
+        && !reads_text_as_text(cast, schema)
+    {
+        return false;
+    }
+    let children_through_comparisons = through_comparisons
+        && match expr {
+            Expr::BinaryExpr(BinaryExpr { op, .. }) => matches!(
+                op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::And
+                    | Operator::Or
+            ),
+            Expr::Not(_) => true,
+            _ => false,
+        };
+    let mut holds = true;
+    let visited = expr.apply_children(|child| {
+        holds = every_cast_is_read_through_comparisons(child, children_through_comparisons, schema);
+        Ok(if holds {
+            TreeNodeRecursion::Continue
+        } else {
+            TreeNodeRecursion::Stop
+        })
+    });
+    visited.is_ok() && holds
 }
 
 /// For each row of `rows`, whether `filter` is TRUE for it, or fails when asked
@@ -2548,12 +2646,15 @@ mod tests {
     use std::ops::Div;
 
     use arrow::array::{Array, AsArray};
-    use datafusion::logical_expr::{Expr, cast, col, lit};
+    use datafusion::logical_expr::{Expr, cast, col, lit, not};
     use datafusion::prelude::SessionContext;
     use datafusion_common::{DFSchema, ScalarValue};
     use datafusion_physical_expr::PhysicalExpr;
 
-    use super::{ShownFilter, rows_asked_in_halves};
+    use super::{
+        ShownFilter, ShownFilterAsks, ShownRows, TypeCoercionRewriter, counted_where_a_cast_fails,
+        reads_text_as_text, rows_asked_in_halves,
+    };
 
     /// 2020-01-01T00:00:00Z.
     const CUTOFF_NANOS: i64 = 1_577_836_800_000_000_000;
@@ -2579,7 +2680,8 @@ mod tests {
     }
 
     fn shown_filter(schema: &Arc<Schema>, filter: &Expr) -> ShownFilter {
-        ShownFilter::plan(filter, |filter| {
+        let types = DFSchema::try_from(Arc::clone(schema)).expect("schema");
+        ShownFilter::plan(filter, &types, |filter| {
             Ok::<_, datafusion_common::DataFusionError>(Some(planned(schema, filter)))
         })
         .expect("plan the filter")
@@ -2950,5 +3052,666 @@ mod tests {
         );
         assert_eq!(evaluations.load(Ordering::Relaxed), 2);
         counted(&filter, &batch);
+    }
+
+    /// The filter's casts, as timestamps or numbers, for the tests of filters
+    /// that read a cast through something other than a comparison.
+    fn time_read() -> Expr {
+        cast(col("time"), DataType::Timestamp(TimeUnit::Nanosecond, None))
+    }
+
+    fn timestamp(nanos: i64) -> Expr {
+        lit(ScalarValue::TimestampNanosecond(Some(nanos), None))
+    }
+
+    /// A filter that reads a cast through anything but a comparison is asked
+    /// itself, row by row where it fails: a time that cannot be read fails it
+    /// and counts. Read as the NULL of a row with no time, that time would be
+    /// answered for, and the row would not count.
+    ///
+    /// The rows are a time after the cutoff, one before it, no time, and a
+    /// time that cannot be read.
+    #[test]
+    fn a_shown_filter_that_reads_a_cast_through_no_comparison_counts_a_row_it_fails_on() {
+        use datafusion::functions::core::expr_fn::coalesce;
+        use datafusion::logical_expr::{Operator, binary_expr, when};
+
+        /// 1999-01-01T00:00:00Z.
+        const BEFORE_NANOS: i64 = 915_148_800_000_000_000;
+        let batch = rows(&[
+            Some("2021-06-01T00:00:00"),
+            Some("2019-06-01T00:00:00"),
+            None,
+            Some("not-a-date"),
+        ]);
+        let schema = batch.schema();
+        let cutoff = || timestamp(CUTOFF_NANOS);
+        // (the filter, the rows it counts)
+        let cases = [
+            (time_read().is_not_null(), [true, true, false, true]),
+            (time_read().is_null(), [false, false, true, true]),
+            // As the simplifier every filter of a table goes through writes a
+            // `COALESCE`: a `CASE`. A `COALESCE` is planned in no other form.
+            (
+                util::expr::simplify_expr(
+                    coalesce(vec![time_read(), timestamp(BEFORE_NANOS)]).gt_eq(cutoff()),
+                    &schema,
+                )
+                .expect("simplify"),
+                [true, false, false, true],
+            ),
+            (
+                binary_expr(time_read(), Operator::IsDistinctFrom, cutoff()),
+                [true, true, true, true],
+            ),
+            (
+                binary_expr(time_read(), Operator::IsNotDistinctFrom, cutoff()),
+                [false, false, false, true],
+            ),
+            (
+                when(time_read().gt_eq(cutoff()), lit(true))
+                    .otherwise(lit(false))
+                    .expect("a CASE"),
+                [true, false, false, true],
+            ),
+            (
+                time_read().gt_eq(cutoff()).is_not_true(),
+                [false, true, true, true],
+            ),
+            (
+                is_2020_or_later(col("time")).or(time_read().is_null()),
+                [true, false, true, true],
+            ),
+        ];
+        let mut counted_fewer = Vec::new();
+        for (filter, shown) in &cases {
+            let planned_filter = shown_filter(&schema, filter);
+            let counts = counted(&planned_filter, &batch);
+            assert_eq!(
+                counted_one_by_one(&planned(&schema, filter), &batch),
+                BooleanArray::from(shown.to_vec()),
+                "`{filter}` asked of each row alone"
+            );
+            if counts != BooleanArray::from(shown.to_vec()) {
+                counted_fewer.push(format!("`{filter}` counts {counts:?}, not {shown:?}"));
+            }
+        }
+        assert!(counted_fewer.is_empty(), "{counted_fewer:#?}");
+        let types = DFSchema::try_from(Arc::clone(&schema)).expect("schema");
+        let not_simplified = coalesce(vec![time_read(), timestamp(BEFORE_NANOS)]).gt_eq(cutoff());
+        for filter in cases
+            .iter()
+            .map(|(filter, _)| filter)
+            .chain([&not_simplified])
+        {
+            assert!(
+                counted_where_a_cast_fails(filter, &types).is_none(),
+                "`{filter}` has no form whose casts answer NULL"
+            );
+        }
+    }
+
+    /// A cast from one text type to another is no cast a NULL test must not
+    /// read: it parses nothing. A filter with such a test keeps the form whose
+    /// casts answer NULL, and the same test of a cast that parses does not.
+    ///
+    /// The rows are a time after the cutoff, a time that cannot be read, and
+    /// the same two with no `other` value.
+    #[test]
+    fn a_shown_filter_that_tests_a_cast_of_text_to_text_for_null_is_asked_twice() {
+        let batch = rows_with(
+            &[
+                Some("2021-06-01T00:00:00"),
+                Some("not-a-date"),
+                Some("2021-06-01T00:00:00"),
+                Some("not-a-date"),
+            ],
+            &[Some("7"), Some("7"), None, None],
+        );
+        let schema = batch.schema();
+        let types = DFSchema::try_from(Arc::clone(&schema)).expect("schema");
+        let has_other = |read_as: DataType| cast(col("other"), read_as).is_not_null();
+        // The time counts where it is in 2020 or later, or cannot be read, and
+        // `other` has a value: FALSE for a row with none, whatever its time.
+        let shown = BooleanArray::from(vec![true, true, false, false]);
+
+        for text in [DataType::LargeUtf8, DataType::Utf8View, DataType::Utf8] {
+            let filter = has_other(text.clone()).and(is_2020_or_later(col("time")));
+            let form = counted_where_a_cast_fails(&filter, &types)
+                .unwrap_or_else(|| panic!("`{filter}` keeps the form whose casts answer NULL"))
+                .to_string();
+            assert!(
+                form.contains(&format!("CAST(other AS {text}) IS NOT NULL"))
+                    && !form.contains("TRY_CAST(other")
+                    && form.contains("TRY_CAST(time AS Timestamp(ns))"),
+                "the cast of text to text stays a cast, and the time's does not: `{form}`"
+            );
+            let planned_filter = shown_filter(&schema, &filter);
+            assert_eq!(counted(&planned_filter, &batch), shown, "`{filter}`");
+            let evaluations = AtomicU64::new(0);
+            planned_filter.counts(&batch, &evaluations);
+            assert_eq!(evaluations.load(Ordering::Relaxed), 2, "`{filter}`");
+        }
+
+        // Every `other` value here is a number, so the cast that parses it
+        // fails on no row and the filter counts the same rows.
+        let filter = has_other(DataType::Int64).and(is_2020_or_later(col("time")));
+        assert!(
+            counted_where_a_cast_fails(&filter, &types).is_none(),
+            "`{filter}` tests a cast that parses for NULL"
+        );
+        let planned_filter = shown_filter(&schema, &filter);
+        assert_eq!(counted(&planned_filter, &batch), shown, "`{filter}`");
+        let evaluations = AtomicU64::new(0);
+        planned_filter.counts(&batch, &evaluations);
+        assert!(
+            evaluations.load(Ordering::Relaxed) > 2,
+            "`{filter}` is asked of halves of the rows"
+        );
+    }
+
+    /// A filter that reads its cast through a comparison, `AND`, `OR` or `NOT`
+    /// keeps the form whose casts answer NULL, so a batch with a time that
+    /// cannot be read is asked twice. That time fails the filter, and its row
+    /// counts.
+    ///
+    /// The rows are a time after the cutoff, one before it, no time, and a
+    /// time that cannot be read; `other` is `a` in each.
+    #[test]
+    fn a_shown_filter_that_reads_a_cast_through_comparisons_is_asked_twice() {
+        let batch = rows_with(
+            &[
+                Some("2021-06-01T00:00:00"),
+                Some("1999-01-01T00:00:00"),
+                None,
+                Some("not-a-date"),
+            ],
+            &[Some("a"); 4],
+        );
+        let schema = batch.schema();
+        let types = DFSchema::try_from(Arc::clone(&schema)).expect("schema");
+        let cutoff = || timestamp(CUTOFF_NANOS);
+        let cases = [
+            (time_read().eq(cutoff()), [false, false, false, true]),
+            (time_read().not_eq(cutoff()), [true, true, false, true]),
+            (time_read().lt(cutoff()), [false, true, false, true]),
+            (time_read().lt_eq(cutoff()), [false, true, false, true]),
+            (time_read().gt(cutoff()), [true, false, false, true]),
+            (time_read().gt_eq(cutoff()), [true, false, false, true]),
+            (
+                time_read().gt_eq(cutoff()).and(col("other").eq(lit("a"))),
+                [true, false, false, true],
+            ),
+            (
+                time_read().gt_eq(cutoff()).or(col("other").eq(lit("b"))),
+                [true, false, false, true],
+            ),
+            (not(time_read().gt_eq(cutoff())), [false, true, false, true]),
+        ];
+        for (filter, shown) in cases {
+            assert!(
+                counted_where_a_cast_fails(&filter, &types).is_some(),
+                "`{filter}` keeps the form whose casts answer NULL"
+            );
+            let planned_filter = shown_filter(&schema, &filter);
+            assert_eq!(
+                counted(&planned_filter, &batch),
+                BooleanArray::from(shown.to_vec()),
+                "`{filter}`"
+            );
+            let evaluations = AtomicU64::new(0);
+            planned_filter.counts(&batch, &evaluations);
+            assert_eq!(evaluations.load(Ordering::Relaxed), 2, "`{filter}`");
+        }
+    }
+
+    /// Asked of a row alone, a filter answers by the order of its halves: with
+    /// the cast first it fails on a time that cannot be read, and with a half
+    /// that is FALSE for the row first it never reads the time. A delete's
+    /// count does not turn on that order: such a row counts in neither.
+    ///
+    /// The filter is `time` in 2020 or later AND `other` is `a`.
+    #[test]
+    fn a_shown_filter_counts_the_same_rows_whichever_half_of_an_and_is_first() {
+        const AFTER: Option<&str> = Some("2021-06-01T00:00:00");
+        const UNREADABLE: Option<&str> = Some("not-a-date");
+        let batch = rows_with(
+            &[UNREADABLE, UNREADABLE, AFTER, AFTER, None],
+            &[Some("b"), Some("a"), Some("a"), Some("b"), Some("a")],
+        );
+        let schema = batch.schema();
+        let is_a = || col("other").eq(lit("a"));
+        let cast_first = is_2020_or_later(col("time")).and(is_a());
+        let cast_last = is_a().and(is_2020_or_later(col("time")));
+
+        assert_eq!(
+            counted_one_by_one(&planned(&schema, &cast_first), &batch),
+            BooleanArray::from(vec![true, true, true, false, false]),
+            "asked alone with the cast first, the filter fails on both times that cannot be read"
+        );
+        assert_eq!(
+            counted_one_by_one(&planned(&schema, &cast_last), &batch),
+            BooleanArray::from(vec![false, true, true, false, false]),
+            "asked alone with the cast last, the filter is FALSE for the first row"
+        );
+        for filter in [cast_first, cast_last] {
+            assert_eq!(
+                counted(&shown_filter(&schema, &filter), &batch),
+                BooleanArray::from(vec![false, true, true, false, false]),
+                "`{filter}`"
+            );
+        }
+    }
+
+    /// A delete never counts fewer rows than some reading of the values a cast
+    /// cannot read shows, whatever the filter. A filter that reads a cast
+    /// through anything but comparisons, `AND`, `OR` and `NOT` counts exactly
+    /// the rows it is TRUE for or fails on when asked of each alone.
+    ///
+    /// The filters are drawn from comparisons of two casts with literals,
+    /// NULL tests of the columns, `AND`, `OR` and `NOT`, and, for half of
+    /// them, NULL tests, `COALESCE`, `IS DISTINCT FROM` and `CASE` over a
+    /// cast. The rows some reading shows come from the filter itself, asked
+    /// of the rows with each unreadable value replaced by a value on each
+    /// side of every literal: it shares no code with the form whose casts
+    /// answer NULL.
+    #[test]
+    fn a_shown_filter_never_counts_fewer_rows_than_some_reading_shows() {
+        use datafusion::functions::core::expr_fn::coalesce;
+        use datafusion::logical_expr::{Operator, binary_expr, when};
+
+        const SEED: u64 = 0x0005_eedc_0de1_5542;
+        const ROWS: usize = 96;
+        const FILTERS: usize = 400;
+        /// 2030-01-01T00:00:00Z.
+        const LATER_NANOS: i64 = 1_893_456_000_000_000_000;
+        const TIMES: [Option<&str>; 8] = [
+            Some("1999-05-01T12:00:00"),
+            Some("2020-01-01T00:00:00"),
+            Some("2025-05-01T12:00:00"),
+            Some("2030-01-01T00:00:00"),
+            Some("2031-05-01T12:00:00"),
+            None,
+            Some("not-a-date"),
+            Some("2020-02-30T00:00:00"),
+        ];
+        const OTHERS: [Option<&str>; 6] =
+            [Some("3"), Some("5"), Some("7"), None, Some("x"), Some("")];
+        // What a value that cannot be read may stand for: a value below, at
+        // and above each literal the filters compare with.
+        const TIME_READINGS: [&str; 5] = [
+            "1999-05-01T12:00:00",
+            "2020-01-01T00:00:00",
+            "2025-05-01T12:00:00",
+            "2030-01-01T00:00:00",
+            "2031-05-01T12:00:00",
+        ];
+        const OTHER_READINGS: [&str; 3] = ["3", "5", "7"];
+
+        struct Random(u64);
+        impl Random {
+            fn below(&mut self, bound: usize) -> usize {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut mixed = self.0;
+                mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                usize::try_from((mixed ^ (mixed >> 31)) >> 33).expect("31 bits") % bound
+            }
+        }
+        fn other_read() -> Expr {
+            cast(col("other"), DataType::Int64)
+        }
+        fn compared(read: Expr, literal: Expr, random: &mut Random) -> Expr {
+            match random.below(4) {
+                0 => read.gt_eq(literal),
+                1 => read.lt(literal),
+                2 => read.eq(literal),
+                _ => read.not_eq(literal),
+            }
+        }
+        /// A comparison of one of the two casts with a literal.
+        fn comparison(random: &mut Random) -> Expr {
+            if random.below(3) == 0 {
+                compared(other_read(), lit(5_i64), random)
+            } else {
+                let literal = [CUTOFF_NANOS, LATER_NANOS][random.below(2)];
+                compared(time_read(), timestamp(literal), random)
+            }
+        }
+        /// A filter of `depth` levels; `tests_null` allows the nodes that
+        /// answer for a NULL.
+        fn filter(random: &mut Random, depth: usize, tests_null: bool) -> Expr {
+            if depth == 0 {
+                return match random.below(if tests_null { 12 } else { 6 }) {
+                    0..=2 => comparison(random),
+                    3 => col("time").is_null(),
+                    4 => col("other").is_not_null(),
+                    5 => col("id").lt(lit(40_i64)),
+                    6 => time_read().is_not_null(),
+                    7 => other_read().is_null(),
+                    // As the simplifier writes a `COALESCE`: a `CASE`.
+                    8 => util::expr::simplify_expr(
+                        coalesce(vec![time_read(), timestamp(LATER_NANOS)])
+                            .lt(timestamp(CUTOFF_NANOS)),
+                        &rows(&[]).schema(),
+                    )
+                    .expect("simplify"),
+                    9 => binary_expr(
+                        time_read(),
+                        [Operator::IsDistinctFrom, Operator::IsNotDistinctFrom][random.below(2)],
+                        timestamp(CUTOFF_NANOS),
+                    ),
+                    10 => when(comparison(random), lit(true))
+                        .otherwise(lit(false))
+                        .expect("a CASE"),
+                    _ => comparison(random).is_not_true(),
+                };
+            }
+            match random.below(if tests_null { 5 } else { 4 }) {
+                0 => {
+                    filter(random, depth - 1, tests_null).and(filter(random, depth - 1, tests_null))
+                }
+                1 => {
+                    filter(random, depth - 1, tests_null).or(filter(random, depth - 1, tests_null))
+                }
+                2 => not(filter(random, depth - 1, tests_null)),
+                3 => filter(random, depth - 1, tests_null),
+                _ => filter(random, depth - 1, tests_null).is_not_false(),
+            }
+        }
+
+        println!("seed {SEED:#x}");
+        let mut random = Random(SEED);
+        // Every pair of a time and another value is in the first rows.
+        let kinds: Vec<(usize, usize)> = (0..ROWS)
+            .map(|row| {
+                if row < TIMES.len() * OTHERS.len() {
+                    (row / OTHERS.len(), row % OTHERS.len())
+                } else {
+                    (random.below(TIMES.len()), random.below(OTHERS.len()))
+                }
+            })
+            .collect();
+        let times: Vec<Option<&str>> = kinds.iter().map(|(time, _)| TIMES[*time]).collect();
+        let others: Vec<Option<&str>> = kinds.iter().map(|(_, other)| OTHERS[*other]).collect();
+        let batch = rows_with(&times, &others);
+        let schema = batch.schema();
+        let types = DFSchema::try_from(Arc::clone(&schema)).expect("schema");
+        // The rows with each value that cannot be read replaced by a reading.
+        let read_as: Vec<RecordBatch> = TIME_READINGS
+            .iter()
+            .flat_map(|time_reading| {
+                let times: Vec<Option<&str>> = kinds
+                    .iter()
+                    .map(|(time, _)| {
+                        if *time >= 6 {
+                            Some(*time_reading)
+                        } else {
+                            TIMES[*time]
+                        }
+                    })
+                    .collect();
+                let kinds = &kinds;
+                OTHER_READINGS.iter().map(move |other_reading| {
+                    let others: Vec<Option<&str>> = kinds
+                        .iter()
+                        .map(|(_, other)| {
+                            if *other >= 4 {
+                                Some(*other_reading)
+                            } else {
+                                OTHERS[*other]
+                            }
+                        })
+                        .collect();
+                    rows_with(&times, &others)
+                })
+            })
+            .collect();
+
+        // A cast fails on the values taken to be unreadable, and on no other.
+        for (read, unreadable) in [(time_read(), 6), (other_read(), 4)] {
+            let read = planned(&schema, &read.is_null());
+            for (row, kind) in kinds.iter().enumerate() {
+                let kind = if unreadable == 6 { kind.0 } else { kind.1 };
+                assert_eq!(
+                    read.evaluate(&batch.slice(row, 1)).is_err(),
+                    kind >= unreadable,
+                    "row {row}: {:?}, {:?}",
+                    times[row],
+                    others[row]
+                );
+            }
+        }
+
+        // (filters, rows counted, rows counted that no reading shows, rows not
+        // counted that the filter fails on when asked alone)
+        let mut asked_itself = (0_usize, 0_usize);
+        let mut asked_with_null_casts = (0_usize, 0_usize, 0_usize, 0_usize);
+        for number in 0..FILTERS {
+            let depth = 1 + random.below(3);
+            let filter = filter(&mut random, depth, number % 2 == 1);
+            let case = format!("seed {SEED:#x}, filter {number} `{filter}`");
+            let strict = planned(&schema, &filter);
+            let alone = counted_one_by_one(&strict, &batch);
+            let mut some_reading = vec![false; ROWS];
+            for read in &read_as {
+                let answers = strict
+                    .evaluate(read)
+                    .and_then(|answers| answers.into_array(ROWS))
+                    .unwrap_or_else(|error| panic!("{case}: every value is read: {error}"));
+                let answers = answers.as_boolean();
+                for (row, shown) in some_reading.iter_mut().enumerate() {
+                    *shown |= answers.is_valid(row) && answers.value(row);
+                }
+            }
+            let counts = shown_filter(&schema, &filter).counts(&batch, &AtomicU64::new(0));
+            let asks_itself = counted_where_a_cast_fails(&filter, &types).is_none();
+            for row in 0..ROWS {
+                let values = (times[row], others[row]);
+                assert!(
+                    alone.value(row) || !some_reading[row],
+                    "{case}, row {row} {values:?}: a reading shows a row the filter, asked of it \
+                     alone, neither is TRUE for nor fails on"
+                );
+                assert!(
+                    counts.value(row) || !some_reading[row],
+                    "{case}, row {row} {values:?}: a reading shows the row and it is not counted"
+                );
+                if asks_itself {
+                    assert_eq!(
+                        counts.value(row),
+                        alone.value(row),
+                        "{case}, row {row} {values:?}: not as the filter asked of the row alone"
+                    );
+                } else {
+                    asked_with_null_casts.2 += usize::from(counts.value(row) && !some_reading[row]);
+                    asked_with_null_casts.3 += usize::from(!counts.value(row) && alone.value(row));
+                }
+            }
+            if asks_itself {
+                asked_itself.0 += 1;
+                asked_itself.1 += counts.true_count();
+            } else {
+                asked_with_null_casts.0 += 1;
+                asked_with_null_casts.1 += counts.true_count();
+            }
+        }
+        println!(
+            "{} filters asked themselves counted {} rows; {} filters asked with casts that answer \
+             NULL counted {} rows, {} of them rows no reading shows, and did not count {} rows \
+             they fail on when asked alone",
+            asked_itself.0,
+            asked_itself.1,
+            asked_with_null_casts.0,
+            asked_with_null_casts.1,
+            asked_with_null_casts.2,
+            asked_with_null_casts.3
+        );
+        assert!(
+            asked_itself.0 >= FILTERS / 8 && asked_with_null_casts.0 >= FILTERS / 8,
+            "seed {SEED:#x}: both kinds of filter are drawn"
+        );
+        assert!(
+            asked_itself.1 > 0 && asked_with_null_casts.1 > 0,
+            "seed {SEED:#x}: both kinds count rows"
+        );
+        assert!(
+            asked_with_null_casts.2 > 0,
+            "seed {SEED:#x}: the run holds a row counted for a value that cannot be read beside \
+             a NULL"
+        );
+    }
+
+    /// The filter of a retention period, for every kind of time column, as a
+    /// table hands it to a delete: simplified, then coerced to the table's
+    /// types. Where it holds a cast that can fail it keeps the form whose
+    /// casts answer NULL, so a delete asks it twice of rows one of which has a
+    /// time that cannot be read, and of no halves of them.
+    ///
+    /// Each kind has 64 rows after the cutoff, but id 5 before it, id 9 with
+    /// no time and, for text and for a date in days, id 37 with a time that
+    /// cannot be read: a text that is no time, or a date past the nanoseconds
+    /// a timestamp counts.
+    #[test]
+    fn the_filter_of_a_retention_period_is_asked_twice_where_a_time_cannot_be_read() {
+        use datafusion_common::tree_node::TreeNode;
+
+        /// Seconds from 1970 to a year after the cutoff, and to a year before it.
+        const AFTER: i64 = CUTOFF_NANOS / 1_000_000_000 + 365 * 86_400;
+        const BEFORE: i64 = CUTOFF_NANOS / 1_000_000_000 - 365 * 86_400;
+        type Times = (ScalarValue, ScalarValue, Option<ScalarValue>);
+        let seconds = Some(1_000_000_000_u128);
+        let count = |count: i64| ScalarValue::Int64(Some(count));
+        let counts = |per_second: i64| -> Times {
+            (count(AFTER * per_second), count(BEFORE * per_second), None)
+        };
+        let texts = || -> Times {
+            let text = |text: &str| ScalarValue::Utf8(Some(text.to_string()));
+            (
+                text("2021-01-01T00:00:00Z"),
+                text("2019-01-01T00:00:00Z"),
+                Some(text("not-a-date")),
+            )
+        };
+        // (the column's type, the nanoseconds in a unit of an epoch column, a
+        // time after the cutoff, one before it and one that cannot be read)
+        let kinds: Vec<(DataType, Option<u128>, Times)> = vec![
+            (
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                None,
+                counts(1_000_000),
+            ),
+            (
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                None,
+                counts(1_000_000_000),
+            ),
+            (DataType::Timestamp(TimeUnit::Second, None), None, counts(1)),
+            (
+                DataType::Timestamp(TimeUnit::Millisecond, Some("+02:00".into())),
+                None,
+                counts(1_000),
+            ),
+            (DataType::Int64, seconds, counts(1)),
+            (DataType::Int64, Some(1_000_000), counts(1_000)),
+            (DataType::Int32, seconds, counts(1)),
+            (DataType::UInt64, seconds, counts(1)),
+            (DataType::Float64, seconds, counts(1)),
+            (DataType::Utf8, None, texts()),
+            (DataType::LargeUtf8, None, texts()),
+            (DataType::Utf8View, None, texts()),
+            // 9999-12-31, in days.
+            (
+                DataType::Date32,
+                None,
+                (
+                    count(AFTER / 86_400),
+                    count(BEFORE / 86_400),
+                    Some(count(2_932_896)),
+                ),
+            ),
+            (DataType::Date64, None, counts(1_000)),
+        ];
+        // The kinds whose filter holds a cast that can fail.
+        let parsed = [
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::Date32,
+            DataType::Date64,
+        ];
+        for (time, scale, (after, before, unreadable)) in kinds {
+            let kind = format!("{time:?} {scale:?}");
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("time", time.clone(), true),
+            ]));
+            let value = |value: &ScalarValue| value.cast_to(&time).expect("a value of the type");
+            let times = ScalarValue::iter_to_array((0..64).map(|id| match (id, &unreadable) {
+                (5, _) => value(&before),
+                (9, _) => ScalarValue::try_from(&time).expect("no time"),
+                (37, Some(unreadable)) => value(unreadable),
+                _ => value(&after),
+            }))
+            .expect("times");
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from_iter_values(0..64)), times],
+            )
+            .expect("rows");
+
+            // As a table builds its filter, and as a delete coerces it.
+            let keep = crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                "time", 3600, &schema, scale,
+            )
+            .expect("retention builder")
+            .at(CUTOFF_NANOS + 3_600_000_000_000)
+            .keep_filter();
+            let keep = util::expr::simplify_expr(keep, &schema).expect("simplify");
+            let types = DFSchema::try_from(Arc::clone(&schema)).expect("schema");
+            let keep = keep
+                .rewrite(&mut TypeCoercionRewriter::new(&types))
+                .expect("coerce")
+                .data;
+
+            let shown = ShownRows::plan(Some(&keep), &schema)
+                .expect("plan")
+                .expect("a filter");
+            let counts = shown.of(&batch);
+            let not_counted: Vec<usize> = (0..64).filter(|row| !counts.value(*row)).collect();
+            assert_eq!(
+                not_counted,
+                vec![5],
+                "{kind}: every row counts but the one before the cutoff"
+            );
+            assert_eq!(
+                counts,
+                counted_one_by_one(&planned(&schema, &keep), &batch),
+                "{kind}"
+            );
+            assert_eq!(
+                shown.asks(),
+                ShownFilterAsks {
+                    evaluations: if unreadable.is_some() { 2 } else { 1 },
+                    rows: 64
+                },
+                "{kind}: `{keep}`"
+            );
+            let parses = keep
+                .exists(|expr| {
+                    Ok(matches!(expr, Expr::Cast(cast) if !reads_text_as_text(cast, &types)))
+                })
+                .expect("walk");
+            assert_eq!(
+                parses,
+                parsed.contains(&time),
+                "{kind}: the filter holds a cast that can fail: `{keep}`"
+            );
+            assert_eq!(
+                counted_where_a_cast_fails(&keep, &types).is_some(),
+                parses,
+                "{kind}: `{keep}`"
+            );
+        }
     }
 }
