@@ -208,14 +208,12 @@ impl Table {
             catalog,
             _dir: dir,
         };
-        let rows_of: Vec<(i64, i64)> = (0..KEYS)
+        // A delete by age drops whole files, so its row gets a file of its own.
+        let (alone, together): (Vec<_>, Vec<_>) = (0..KEYS)
             .map(|id| match deleter {
                 Some(Deleter::Retention | Deleter::Age) if id == READ => (id, EXPIRED),
                 _ => (id, 9),
             })
-            .collect();
-        let (alone, together): (Vec<_>, Vec<_>) = rows_of
-            .into_iter()
             .partition(|(id, _)| deleter == Some(Deleter::Age) && *id == READ);
         table.write(&together).await;
         if !alone.is_empty() {
