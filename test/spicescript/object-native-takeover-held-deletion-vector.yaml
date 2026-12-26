@@ -64,16 +64,21 @@ defaults:
   expect: { oracle: src }
 
 steps:
-  # While /tmp/hold exists the proxy holds one upload of a deletion vector at a
-  # time. If a commit of `events` that A sends meanwhile succeeds, it writes
-  # /tmp/forced and never lets the upload go. After 3s without one it lets the
-  # upload through and holds the next.
+  # While /tmp/hold exists the proxy holds one deletion vector's upload at a
+  # time. Once a commit of `events` that A sent during the hold succeeds, it
+  # writes /tmp/forced and never lets that upload go. Such a commit usually is
+  # the statistics record of the write before, about a second after it. After 2s
+  # without one the proxy lets the upload through, waits for the changes queued
+  # behind it, and tries again. Only a vector of an inline write counts, so one
+  # over 21000 bytes, about 1000 keys, is not held.
   - source-exec:
       cut: >-
         printf '%s\n'
-        'import asyncio, os, sys'
-        'holding = False'
-        'committed = asyncio.Event()'
+        'import asyncio, os, random, sys, time'
+        'hold = None'
+        'resume_at = 0'
+        'random.seed(17026)'
+        'def log(*a): print(*a, file=sys.stderr, flush=True)'
         'async def message(r):'
         '    head = await r.readuntil(b"\r\n\r\n")'
         '    n, chunked = 0, False'
@@ -86,7 +91,12 @@ steps:
         '    while chunked:'
         '        line = await r.readline()'
         '        size = int(line.split(b";")[0], 16)'
-        '        w.write(line + await r.readexactly(size + 2))'
+        '        w.write(line)'
+        '        if size: w.write(await r.readexactly(size + 2))'
+        '        while not size:'
+        '            line = await r.readline()'
+        '            w.write(line)'
+        '            if line in (b"\r\n", b""): break'
         '        await w.drain()'
         '        chunked = size > 0'
         '    while n > 0:'
@@ -96,27 +106,35 @@ steps:
         '        await w.drain()'
         '        n -= len(d)'
         '    await w.drain()'
-        'async def hold():'
-        '    global holding'
-        '    holding = True'
-        '    committed.clear()'
+        'async def hold_upload(path, n):'
+        '    global hold, resume_at'
+        '    hold = mine = asyncio.Event()'
+        '    mine.at = time.monotonic()'
+        '    log("hold", n, path)'
         '    try:'
-        '        await asyncio.wait_for(committed.wait(), 3)'
+        '        await asyncio.wait_for(mine.wait(), 2)'
         '    except asyncio.TimeoutError:'
-        '        holding = False'
+        '        log("release")'
+        '        hold, resume_at = None, time.monotonic() + random.uniform(1, 3)'
         '        return'
+        '    log("forced")'
         '    open("/tmp/forced", "w").close()'
         '    await asyncio.sleep(3600)'
         'async def handle(r, w):'
-        '    ur, uw = await asyncio.open_connection(sys.argv[1], int(sys.argv[2]))'
+        '    uw = None'
         '    try:'
         '        while True:'
         '            head, n, chunked = await message(r)'
+        '            now = time.monotonic()'
         '            method, path, _ = head.split(b"\r\n")[0].split(b" ", 2)'
         '            path = path.split(b"?")[0].decode()'
-        '            commit = method == b"PUT" and "/datasets/events" in path and path.endswith("/head") and holding'
-        '            if method == b"PUT" and "/deletions/" in path and not holding and os.path.exists("/tmp/hold"):'
-        '                await hold()'
+        '            commit = method == b"PUT" and "/datasets/events" in path and path.endswith("/head")'
+        '            during = hold if commit and hold and now - hold.at > 0.2 else None'
+        '            if method == b"PUT" and "/deletions/" in path:'
+        '                log("vector", n)'
+        '                if hold is None and now > resume_at and n <= 21000 and os.path.exists("/tmp/hold"):'
+        '                    await hold_upload(path, n)'
+        '            ur, uw = await asyncio.open_connection(sys.argv[1], int(sys.argv[2]))'
         '            uw.write(head)'
         '            await body(r, uw, n, chunked)'
         '            while True:'
@@ -126,24 +144,26 @@ steps:
         '                if status >= 200: break'
         '            if method == b"HEAD" or status in (204, 304): rn, rchunked = 0, False'
         '            await body(ur, w, rn, rchunked)'
-        '            if commit and holding and status == 200: committed.set()'
+        '            uw.close()'
+        '            if commit: log("commit", status, bool(during))'
+        '            if during and during is hold and status == 200: during.set()'
         '    except (asyncio.IncompleteReadError, EOFError, ConnectionError): pass'
         '    finally:'
         '        w.close()'
-        '        uw.close()'
+        '        if uw: uw.close()'
         'async def main():'
         '    server = await asyncio.start_server(handle, "0.0.0.0", 9000, limit=1 << 20)'
         '    await server.serve_forever()'
         'asyncio.run(main())' > /tmp/forward.py &&
-        nohup python3 /tmp/forward.py ${sources.lake.container_ip} 9000 > /tmp/forward.log 2>&1 < /dev/null &
-        for i in $(seq 50); do nc -z 127.0.0.1 9000 && exit 0; sleep 0.1; done; cat /tmp/forward.log; exit 1
+        nohup python3 /tmp/forward.py ${sources.lake.container_ip} 9000 > /proc/1/fd/1 2>&1 < /dev/null &
+        for i in $(seq 50); do nc -z 127.0.0.1 9000 && exit 0; sleep 0.1; done; exit 1
     only: a
 
   - source-exec:
       src: |
         CREATE TABLE events (id bigint PRIMARY KEY, v bigint NOT NULL);
         ALTER TABLE events REPLICA IDENTITY FULL;
-        INSERT INTO events SELECT i, i FROM generate_series(1, 20000) AS i;
+        INSERT INTO events SELECT i, i FROM generate_series(1, 200000) AS i;
     only: a
   - source-exec:
       dbz: >-
@@ -185,14 +205,17 @@ steps:
             params:
               kafka_bootstrap_servers: 127.0.0.1:${sources.kafka.port.19092}
               kafka_security_protocol: plaintext
-              batch_max_size: '200'
+              # An inline write holds at most 1024 rows: the first load's batches
+              # exceed that and are stored in files, and each update below is a
+              # batch of its own.
+              batch_max_size: '10000'
+              batch_max_duration: 100ms
             acceleration:
               enabled: true
               engine: cayenne
               mode: file
               refresh_mode: changes
               primary_key: id
-              params: { cayenne_cdc_mem_tier_min_flush_bytes: '0' }
     only: a
   - query: SELECT count(*) AS n, sum(v) AS total FROM events
     eventually: 120s
@@ -205,14 +228,20 @@ steps:
 
   # Each update replaces about 670 rows held in files: few enough to be stored
   # inline (at most 1024), and enough that their deletion vector is an object
-  # rather than part of the commit record (over 4 KiB).
+  # rather than part of the commit record (over 4 KiB). No key repeats for
+  # two minutes, since a key whose row is already inline needs no vector.
   - background:
       id: writes
       every: 400ms
       source-exec:
-        src: UPDATE events SET v = v + 1 WHERE id % 30 = ${round} % 30
+        src: UPDATE events SET v = v + 1 WHERE id % 300 = ${round} % 300
     only: a
-  - sleep: 3s
+  - query: SELECT count(*) > 0 AS updated FROM events WHERE v <> id
+    expect: { rows: [[true]] }
+    eventually: 60s
+    only: a
+  - assert-status: { dataset: events, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
     only: a
   - source-exec: { cut: touch /tmp/hold }
     only: a
@@ -233,7 +262,7 @@ steps:
   - assert-log: { contains: "Dataset 'events' \\(cayenne\\) is now written by this instance" }
     eventually: 120s
     only: b
-  - query: SELECT id, v FROM events ORDER BY id, v
+  - query: SELECT id, v FROM events ORDER BY id
     comparison: exact
     eventually: 120s
     only: b
