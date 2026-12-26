@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 use reqwest::Response;
+use serde::Deserialize;
 use snafu::Snafu;
 
 #[derive(Debug, Snafu)]
@@ -26,7 +27,7 @@ pub enum Error {
     #[snafu(display("JSON serialization/deserialization failed: {source}"))]
     JsonError { source: serde_json::Error },
 
-    #[snafu(display("API error: {message}"))]
+    #[snafu(display("{message}"))]
     ApiError { message: String, status_code: u16 },
 
     #[snafu(display("Model not found: {model}"))]
@@ -44,12 +45,40 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub(super) async fn handle_unsuccessful_response(response: Response) -> Error {
-    let status_code = response.status().as_u16();
-    let error_body = response.text().await.unwrap_or_default();
+/// The body of a refusal, which a stream can also carry as an event:
+/// `{"error": {"code": 429, "message": "...", "status": "RESOURCE_EXHAUSTED"}}`.
+#[derive(Deserialize)]
+struct ErrorBody {
+    error: ErrorDetail,
+}
 
-    Error::ApiError {
-        message: format!("API request failed with status {status_code}: {error_body}"),
-        status_code,
-    }
+#[derive(Deserialize)]
+struct ErrorDetail {
+    #[serde(default)]
+    code: Option<u16>,
+    message: String,
+}
+
+pub(super) async fn handle_unsuccessful_response(response: Response) -> Error {
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    refusal(status.as_u16(), &body).unwrap_or_else(|| Error::ApiError {
+        message: match body.trim() {
+            "" => format!("HTTP {status}"),
+            text => format!("HTTP {status}: {text}"),
+        },
+        status_code: status.as_u16(),
+    })
+}
+
+/// The error in `body`, or `None` when it holds none in Google's shape. `status` is used when the
+/// error does not name its own.
+pub(super) fn refusal(status: u16, body: &str) -> Option<Error> {
+    let ErrorBody { error } = serde_json::from_str(body)
+        .or_else(|_| serde_json::from_str::<[ErrorBody; 1]>(body).map(|[error]| error))
+        .ok()?;
+    Some(Error::ApiError {
+        message: error.message,
+        status_code: error.code.unwrap_or(status),
+    })
 }

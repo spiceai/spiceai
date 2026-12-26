@@ -31,6 +31,9 @@ use async_openai::{
 use cache::{CacheProvider, result::embeddings::CachedEmbeddingResult};
 use google_genai::types::UsageMetadata;
 
+use reqwest::StatusCode;
+
+use crate::error_body::error_type;
 use crate::google::embed::EmbedGoogle;
 
 #[derive(Debug)]
@@ -109,21 +112,44 @@ pub fn to_completion_usage(usage_metadata: &UsageMetadata) -> CompletionUsage {
             None
         };
 
+    // Google counts cached and audio tokens in `promptTokenCount` and `candidatesTokenCount`, and
+    // the tokens of tool results and thoughts apart from both.
     CompletionUsage {
-        prompt_tokens: usage_metadata.prompt_token_count
-            + prompt_tokens_details.as_ref().map_or(0, |c| {
-                c.audio_tokens.unwrap_or_default() + c.cached_tokens.unwrap_or_default()
-            }),
-        completion_tokens: usage_metadata.candidates_token_count.unwrap_or_default()
-            + completion_tokens_details.as_ref().map_or(0, |c| {
-                c.accepted_prediction_tokens.unwrap_or_default()
-                    + c.audio_tokens.unwrap_or_default()
-                    + c.reasoning_tokens.unwrap_or_default()
-                    + c.rejected_prediction_tokens.unwrap_or_default()
-            }),
+        prompt_tokens: usage_metadata.prompt_token_count.saturating_add(
+            usage_metadata
+                .tool_use_prompt_token_count
+                .unwrap_or_default(),
+        ),
+        completion_tokens: usage_metadata
+            .candidates_token_count
+            .unwrap_or_default()
+            .saturating_add(usage_metadata.thoughts_token_count.unwrap_or_default()),
         total_tokens: usage_metadata.total_token_count,
         prompt_tokens_details,
         completion_tokens_details,
+    }
+}
+
+/// The error a caller gets for a request that Vertex AI refused or did not answer.
+pub(super) fn openai_error(error: google_genai::Error) -> OpenAIError {
+    match error {
+        google_genai::Error::ApiError {
+            message,
+            status_code,
+        } => OpenAIError::ApiError(ApiError {
+            message,
+            r#type: StatusCode::from_u16(status_code)
+                .ok()
+                .map(|status| error_type(status).to_string()),
+            param: None,
+            code: None,
+        }),
+        // The address holds the project's ID, which a client of this runtime may not know.
+        google_genai::Error::HttpError { source } => OpenAIError::Reqwest(source.without_url()),
+        google_genai::Error::JsonError { source } => {
+            OpenAIError::JSONDeserialize(source, String::new())
+        }
+        other => openai_api_error(other.to_string()),
     }
 }
 

@@ -14,10 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use google_genai::{
-    generate::GenerateContentRequest,
-    types::{CachedContent, Content},
-};
+use google_genai::{generate::GenerateContentRequest, types::Content};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Example: Using cached content for optimized repeated queries\n");
@@ -25,9 +22,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("To use cached content, you must first create a cache using the");
     println!("cachedContents.create endpoint (not shown in this example).\n");
 
-    let cached_content = CachedContent {
-        name: Some("cachedContents/your-cache-id".to_string()),
-    };
+    let cached_content =
+        "projects/your-project/locations/us-central1/cachedContents/your-cache-id".to_string();
 
     let request = GenerateContentRequest::new(vec![Content::user(
         "Based on the cached context, what are the key points?",
