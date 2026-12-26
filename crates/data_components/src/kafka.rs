@@ -633,7 +633,7 @@ impl OpenChangeStream {
     fn new(consumer: &'static KafkaConsumer) -> Result<Self> {
         consumer
             .open_change_streams
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |open| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |open| {
                 (open != Self::CLOSED).then(|| open + 1)
             })
             .map(|_| Self(consumer))
