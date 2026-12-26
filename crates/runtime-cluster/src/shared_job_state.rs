@@ -1587,23 +1587,38 @@ mod tests {
     /// Guards for patches Spice carries on `spiceai/datafusion-ballista` (see
     /// `docs/dev/fork_patches.md`).
     mod ballista_fork {
+        use std::path::Path;
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
 
         use arrow::array::{ArrayRef, RecordBatch, StringArray};
+        use arrow_flight::flight_service_server::FlightServiceServer;
         use arrow_schema::{ArrowError, DataType, Field, Schema};
         use ballista_core::error::BallistaError;
         use ballista_core::execution_plans::ShuffleReaderExec;
         use ballista_core::extension::{SessionConfigExt, SessionConfigHelperExt};
         use ballista_core::serde::BallistaCodec;
         use ballista_core::serde::protobuf::{
-            ExecutorRegistration, FailedTask, FetchPartitionError, PollWorkParams,
-            failed_task::FailedReason, scheduler_grpc_server::SchedulerGrpc,
+            ExecutorRegistration, FailedTask, FetchPartitionError, JobStatus, PollWorkParams,
+            ShuffleWritePartition, SuccessfulJob, SuccessfulTask, TaskStatus,
+            failed_task::FailedReason,
+            job_status::Status,
+            scheduler_grpc_client::SchedulerGrpcClient,
+            scheduler_grpc_server::{SchedulerGrpc, SchedulerGrpcServer},
+            task_status,
         };
         use ballista_core::serde::scheduler::{
             ExecutorEndpoint, ExecutorOperatingSystemSpecification, ExecutorSpecification,
             PartitionId, PartitionLocation, PartitionStats,
         };
-        use ballista_scheduler::cluster::BallistaCluster;
+        use ballista_executor::{
+            execution_loop, executor::Executor, flight_service::BallistaFlightService,
+            health::ExecutorHealth,
+        };
+        use ballista_scheduler::cluster::{
+            BallistaCluster, JobState, memory::InMemoryClusterState,
+        };
         use ballista_scheduler::config::SchedulerConfig;
         use ballista_scheduler::metrics::NoopMetricsCollector;
         use ballista_scheduler::planner::{DefaultDistributedPlanner, DistributedPlanner};
@@ -1620,6 +1635,142 @@ mod tests {
         };
         use datafusion::prelude::{SessionConfig, SessionContext};
         use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        use object_store::{ObjectStore, memory::InMemory};
+        use tokio::time::{sleep, timeout};
+
+        use super::{JobId, running_graph, test_state_on};
+        use crate::metrics_collector::tests::run_test_in_own_process;
+
+        type Scheduler = SchedulerServer<LogicalPlanNode, PhysicalPlanNode>;
+
+        /// A scheduler whose executors ask for their tasks, as Spice's do.
+        async fn scheduler(cluster: BallistaCluster) -> Scheduler {
+            let config = SchedulerConfig {
+                scheduling_policy: ballista_core::config::TaskSchedulingPolicy::PullStaged,
+                ..Default::default()
+            };
+            let mut scheduler = SchedulerServer::new(
+                "localhost:50050".to_string(),
+                cluster,
+                BallistaCodec::default(),
+                Arc::new(config),
+                Arc::new(NoopMetricsCollector::default()),
+            );
+            scheduler.init().await.expect("the scheduler starts");
+            scheduler
+        }
+
+        /// A scheduler with no jobs that keeps its state in memory.
+        async fn scheduler_in_memory() -> Scheduler {
+            let config = SchedulerConfig::default();
+            let cluster = BallistaCluster::new_from_config(&config).await;
+            scheduler(cluster.expect("cluster")).await
+        }
+
+        /// A scheduler that has taken over job `j`: its only stage has succeeded, and
+        /// nothing has told the scheduler that the job is complete. From then on its
+        /// job store takes `save_time` for each write.
+        async fn scheduler_with_a_finished_job(save_time: Duration) -> Scheduler {
+            let slow = Arc::new(ThrottledStore::new(
+                InMemory::new(),
+                ThrottleConfig::default(),
+            ));
+            let store: Arc<dyn ObjectStore> = Arc::clone(&slow) as _;
+            let (submitter, job) = (test_state_on(Arc::clone(&store)), JobId::new("j"));
+            submitter.accept_job(&job, "test", 0).expect("accept");
+            submitter
+                .submit_job(job.clone(), &running_graph(&submitter, "s"), None)
+                .await
+                .expect("submit");
+
+            let cluster = Arc::new(InMemoryClusterState::default());
+            let cluster = BallistaCluster::new(cluster, Arc::new(test_state_on(store)));
+            let scheduler = scheduler(cluster).await;
+            assert!(scheduler.recover_job(&job).await.expect("recover"));
+            slow.config_mut(|config| config.wait_put_per_call = save_time);
+            scheduler
+        }
+
+        /// A poll of an executor that, like Spice's, sends no operating-system details.
+        fn poll() -> tonic::Request<PollWorkParams> {
+            tonic::Request::new(PollWorkParams {
+                metadata: Some(executor_registration()),
+                num_free_vcores: 8,
+                task_status: vec![],
+            })
+        }
+
+        fn executor_registration() -> ExecutorRegistration {
+            ExecutorRegistration {
+                id: "executor-1".to_string(),
+                host: Some("localhost".to_string()),
+                specification: Some(ExecutorSpecification::default().with_vcores(8).into()),
+                os_info: None,
+                ballista_protocol_version: ballista_core::BALLISTA_PROTOCOL_VERSION,
+                ..Default::default()
+            }
+        }
+
+        /// Serves shuffle files as an executor does, and returns the port.
+        fn serve_shuffle_files() -> u16 {
+            let address = "127.0.0.1:0".parse().expect("address");
+            let incoming = tonic::transport::server::TcpIncoming::bind(address).expect("bind");
+            let port = incoming.local_addr().expect("local address").port();
+            let service = FlightServiceServer::new(BallistaFlightService::new());
+            let server = tonic::transport::Server::builder().add_service(service);
+            tokio::spawn(server.serve_with_incoming(incoming));
+            port
+        }
+
+        /// Reads, as a later stage does, the shuffle file at `path`, which `executor-1`
+        /// wrote with `num_rows` rows and serves on `port`.
+        async fn read_shuffle_file(
+            path: &Path,
+            num_rows: Option<u64>,
+            port: u16,
+            planned: DataType,
+            config: SessionConfig,
+        ) -> datafusion::error::Result<Vec<RecordBatch>> {
+            let location = PartitionLocation {
+                map_partition_id: 0,
+                partition_id: PartitionId {
+                    job_id: "job".into(),
+                    stage_id: 1,
+                    partition_id: 0,
+                },
+                executor_meta: Arc::new(ExecutorEndpoint {
+                    id: "executor-1".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port,
+                }),
+                partition_stats: PartitionStats::new(num_rows, None, None),
+                path: path.to_string_lossy().into_owned(),
+                file_id: None,
+                is_sort_shuffle: false,
+            };
+            let schema = Schema::new(vec![Field::new("s", planned, true)]);
+            let one = Partitioning::UnknownPartitioning(1);
+            let reader =
+                ShuffleReaderExec::try_new(1, vec![vec![location]], Arc::new(schema), one)?;
+            let config = config.set_str("ballista.client.io_retry_wait_time_ms", "0");
+            let context = TaskContext::default().with_session_config(config);
+            collect(reader.execute(0, Arc::new(context))?).await
+        }
+
+        /// Writes a shuffle file of two small batches, and returns their rows as one.
+        fn write_shuffle_file(path: &Path) -> RecordBatch {
+            let values: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None, Some("b")]));
+            let batch = RecordBatch::try_from_iter([("s", values)]).expect("batch");
+            let file = std::fs::File::create(path).expect("create");
+            let mut writer =
+                arrow_ipc::writer::StreamWriter::try_new(file, &batch.schema()).expect("writer");
+            for part in [batch.slice(0, 1), batch.slice(1, 2)] {
+                writer.write(&part).expect("write");
+            }
+            writer.finish().expect("finish");
+            batch
+        }
 
         /// An executor cannot decode the expression of a scalar subquery that stage
         /// splitting has parted from its `ScalarSubqueryExec`, so a distributed session
@@ -1694,43 +1845,76 @@ mod tests {
         async fn a_shuffle_file_can_hold_another_string_type_than_planned() {
             let dir = tempfile::tempdir().expect("dir");
             let path = dir.path().join("data.arrow");
-            let values: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None, Some("b")]));
-            let batch = RecordBatch::try_from_iter([("s", values)]).expect("batch");
-            let file = std::fs::File::create(&path).expect("create");
-            let mut writer =
-                arrow_ipc::writer::StreamWriter::try_new(file, &batch.schema()).expect("writer");
-            for part in [batch.slice(0, 1), batch.slice(1, 2)] {
-                writer.write(&part).expect("write");
-            }
-            writer.finish().expect("finish");
+            let written = write_shuffle_file(&path);
+            let config = SessionConfig::new_with_ballista();
+            let rows = read_shuffle_file(&path, Some(3), 1, DataType::LargeUtf8, config).await;
+            assert_eq!(rows.expect("the file is read"), [written]);
+        }
 
-            let location = PartitionLocation {
-                map_partition_id: 0,
-                partition_id: PartitionId {
-                    job_id: "job".into(),
-                    stage_id: 1,
-                    partition_id: 0,
-                },
-                executor_meta: Arc::new(ExecutorEndpoint {
-                    id: "executor-1".to_string(),
-                    host: "127.0.0.1".to_string(),
-                    port: 1,
-                }),
-                partition_stats: PartitionStats::default(),
-                path: path.to_string_lossy().into_owned(),
-                file_id: None,
-                is_sort_shuffle: false,
+        /// A map task writes no file for a partition it has no rows for.
+        #[tokio::test]
+        async fn a_missing_file_is_an_empty_partition_unless_it_had_rows() {
+            let dir = tempfile::tempdir().expect("dir");
+            let (missing, port) = (dir.path().join("missing.arrow"), serve_shuffle_files());
+            let read = async |path: &Path, num_rows| {
+                let config = SessionConfig::new_with_ballista();
+                read_shuffle_file(path, num_rows, port, DataType::Utf8, config).await
             };
-            let planned = Schema::new(vec![Field::new("s", DataType::LargeUtf8, true)]);
-            let one = Partitioning::UnknownPartitioning(1);
-            let reader =
-                ShuffleReaderExec::try_new(1, vec![vec![location]], Arc::new(planned), one)
-                    .expect("reader");
-            let context =
-                TaskContext::default().with_session_config(SessionConfig::new_with_ballista());
-            let stream = reader.execute(0, Arc::new(context)).expect("execute");
-            let rows = collect(stream).await.expect("the file is read");
-            assert_eq!(rows, [batch]);
+
+            for num_rows in [Some(0), None] {
+                let rows = read(&missing, num_rows).await;
+                assert_eq!(rows.expect("an empty partition"), [], "{num_rows:?}");
+            }
+            // A partition kept in memory is there even without rows.
+            for (path, num_rows) in [(&*missing, 5), (Path::new("memory://job/1/0"), 0)] {
+                let lost = read(path, Some(num_rows)).await;
+                assert!(matches!(
+                    BallistaError::from(lost.expect_err("the partition is lost")),
+                    BallistaError::FetchFailed(executor, 1, 0, _) if executor == "executor-1"
+                ));
+            }
+        }
+
+        /// A fetch that cannot connect tries again on a new connection.
+        #[tokio::test]
+        async fn a_fetch_is_retried_on_a_new_connection() {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("data.arrow");
+            let written = write_shuffle_file(&path);
+            let attempts = AtomicUsize::new(0);
+            let config = SessionConfig::new_with_ballista()
+                .with_ballista_shuffle_reader_force_remote_read(true)
+                .with_ballista_override_create_grpc_client_endpoint(Arc::new(move |endpoint| {
+                    match attempts.fetch_add(1, Ordering::Relaxed) {
+                        0 => Err("connection reset by peer".into()),
+                        _ => Ok(endpoint),
+                    }
+                }));
+
+            let port = serve_shuffle_files();
+            let rows = read_shuffle_file(&path, Some(3), port, DataType::Utf8, config).await;
+            assert_eq!(rows.expect("the retry succeeds"), [written]);
+        }
+
+        /// With TLS on, a fetch dials `https` and passes the endpoint through the override
+        /// that gives it the node's certificate.
+        #[tokio::test]
+        async fn a_fetch_uses_the_clusters_tls_settings() {
+            let (dialled, attempts) = std::sync::mpsc::channel();
+            let config = SessionConfig::new_with_ballista()
+                .with_ballista_use_tls(true)
+                .with_ballista_shuffle_reader_force_remote_read(true)
+                .with_ballista_override_create_grpc_client_endpoint(Arc::new(move |endpoint| {
+                    dialled.send(endpoint.uri().to_string())?;
+                    Err("refused by the test".into())
+                }));
+
+            let path = Path::new("data.arrow");
+            let result = read_shuffle_file(path, Some(1), 1, DataType::Utf8, config).await;
+            result.expect_err("the test refuses every connection");
+            let mut dialled: Vec<_> = attempts.try_iter().collect();
+            dialled.dedup();
+            assert_eq!(dialled, ["https://127.0.0.1:1/"]);
         }
 
         /// The scheduler reruns the map stage only when it is told which fetch failed, and
@@ -1768,34 +1952,8 @@ mod tests {
         /// Spice's executors send none, and register with their first poll.
         #[tokio::test]
         async fn an_executor_without_operating_system_details_registers() {
-            let config = SchedulerConfig {
-                scheduling_policy: ballista_core::config::TaskSchedulingPolicy::PullStaged,
-                ..Default::default()
-            };
-            let cluster = BallistaCluster::new_from_config(&config)
-                .await
-                .expect("cluster");
-            let mut scheduler = SchedulerServer::<LogicalPlanNode, PhysicalPlanNode>::new(
-                "localhost:50050".to_string(),
-                cluster,
-                BallistaCodec::default(),
-                Arc::new(config),
-                Arc::new(NoopMetricsCollector::default()),
-            );
-            scheduler.init().await.expect("the scheduler starts");
-            let poll = PollWorkParams {
-                metadata: Some(ExecutorRegistration {
-                    id: "executor-1".to_string(),
-                    host: Some("localhost".to_string()),
-                    specification: Some(ExecutorSpecification::default().with_vcores(8).into()),
-                    os_info: None,
-                    ballista_protocol_version: ballista_core::BALLISTA_PROTOCOL_VERSION,
-                    ..Default::default()
-                }),
-                num_free_vcores: 8,
-                task_status: vec![],
-            };
-            let polled = scheduler.poll_work(tonic::Request::new(poll)).await;
+            let scheduler = scheduler_in_memory().await;
+            let polled = scheduler.poll_work(poll()).await;
             polled.expect("the poll is accepted");
 
             let executors = &scheduler.state.executor_manager;
@@ -1804,6 +1962,197 @@ mod tests {
                 registered.expect("the executor registered").os_info,
                 ExecutorOperatingSystemSpecification::default()
             );
+        }
+
+        /// The scheduler's event loop waits for each save, so a store that never
+        /// answers must not hold it up.
+        #[tokio::test(start_paused = true)]
+        async fn a_save_that_stalls_is_given_up() {
+            let scheduler = scheduler_with_a_finished_job(Duration::from_hours(24)).await;
+
+            let job = JobId::new("j");
+            let save = scheduler.state.task_manager.update_job(&job);
+            timeout(Duration::from_secs(60), save)
+                .await
+                .expect("the save is given up within a minute")
+                .expect("the job goes on");
+        }
+
+        /// Task updates need the job's graph while it is saved, and a later save must
+        /// not start before an earlier one ends.
+        #[tokio::test(start_paused = true)]
+        async fn a_save_is_awaited_and_leaves_the_graph_unlocked() {
+            let scheduler = scheduler_with_a_finished_job(Duration::from_secs(2)).await;
+
+            let (tasks, job) = (scheduler.state.task_manager.clone(), JobId::new("j"));
+            let graph = Arc::clone(&tasks.get_running_job_cache()[&job].execution_graph);
+            let save = tokio::spawn(async move { tasks.update_job(&job).await });
+            sleep(Duration::from_secs(1)).await;
+
+            assert!(!save.is_finished(), "the save was not awaited");
+            assert!(
+                graph.try_write().is_ok(),
+                "the graph is locked while it is saved"
+            );
+            save.await.expect("join").expect("the job goes on");
+        }
+
+        /// Only the scheduler's sweep finds a job whose completion event was lost. The
+        /// job must then read as successful at all times: an older status, read while
+        /// the final one is saved, times out the query's client.
+        #[tokio::test(start_paused = true)]
+        async fn a_finished_job_is_closed_and_never_reads_as_running() {
+            let scheduler = scheduler_with_a_finished_job(Duration::from_secs(2)).await;
+
+            let (tasks, job) = (&scheduler.state.task_manager, JobId::new("j"));
+            let graph = Arc::clone(&tasks.get_running_job_cache()[&job].execution_graph);
+            let done = Status::Successful(SuccessfulJob::default());
+            graph.write().await.update_status(JobStatus {
+                job_id: "j".to_string(),
+                job_name: "test".to_string(),
+                status: Some(done),
+            });
+
+            for _ in 0..120 {
+                assert!(
+                    graph.try_write().is_ok(),
+                    "the graph is locked while it is saved"
+                );
+                let status = tasks.get_job_status(&job).await.expect("read the status");
+                let status = status.expect("the job is known").status;
+                assert!(matches!(status, Some(Status::Successful(_))), "{status:?}");
+                sleep(Duration::from_millis(500)).await;
+            }
+            assert_eq!(tasks.running_job_number(), 0, "the job was never closed");
+            let holders = Arc::strong_count(&graph);
+            assert_eq!(holders, 1, "the scheduler still holds the closed job");
+        }
+
+        /// Executors only poll, so nothing but the scheduler's sweep makes a stage
+        /// runnable when the event that its input is complete was lost.
+        #[tokio::test(start_paused = true)]
+        async fn a_stage_whose_revival_was_lost_is_revived() {
+            let scheduler = scheduler_in_memory().await;
+            let config = SessionConfig::new_with_ballista().with_target_partitions(2);
+            let ctx = SessionContext::new_with_config(config);
+            let plan = ctx
+                .sql("SELECT k, count(*) FROM (VALUES (1), (2)) t(k) GROUP BY k")
+                .await
+                .expect("the query plans");
+            let job = scheduler
+                .submit_job("", Arc::new(ctx), plan.logical_plan(), None)
+                .await
+                .expect("submit");
+            sleep(Duration::from_millis(1)).await;
+
+            let polled = scheduler.poll_work(poll()).await.expect("poll");
+            let [task] = &polled.into_inner().tasks[..] else {
+                panic!("one executor runs the first stage as one task");
+            };
+            let done = SuccessfulTask {
+                executor_id: "executor-1".to_string(),
+                partitions: [0, 1]
+                    .map(|partition_id| ShuffleWritePartition {
+                        partition_id,
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                ..Default::default()
+            };
+            let done = TaskStatus {
+                task_id: task.task_id,
+                job_id: task.job_id.clone(),
+                stage_id: task.stage_id,
+                status: Some(task_status::Status::Successful(done)),
+                ..Default::default()
+            };
+            let state = &scheduler.state;
+            let executor = state.executor_manager.get_executor_metadata("executor-1");
+            let executor = executor.await.expect("the executor registered");
+            let graph =
+                Arc::clone(&state.task_manager.get_running_job_cache()[&job].execution_graph);
+            // Applied to the graph alone: the events it returns are lost.
+            let events = graph
+                .write()
+                .await
+                .update_task_status(&executor, vec![done], 1, 1)
+                .expect("the graph takes the status");
+            assert!(!events.is_empty());
+            assert_eq!(graph.read().await.available_tasks(), 0);
+
+            sleep(Duration::from_secs(60)).await;
+            assert!(graph.read().await.available_tasks() > 0);
+        }
+
+        /// The scheduler learns that a task ended from the executor's next poll. A query
+        /// must end although the polls after its only task fail.
+        #[tokio::test]
+        async fn a_task_status_is_sent_again_after_failed_polls() {
+            // A poll loop makes its runtime the one that all shuffle fetches of the
+            // process connect on.
+            let test = "shared_job_state::tests::ballista_fork::a_task_status_is_sent_again_after_failed_polls";
+            if !run_test_in_own_process(test) {
+                return;
+            }
+            let scheduler = scheduler_in_memory().await;
+            let ctx = SessionContext::new_with_config(SessionConfig::new_with_ballista());
+            let plan = ctx.sql("SELECT 1").await.expect("the query plans");
+            let job = scheduler
+                .submit_job("", Arc::new(ctx), plan.logical_plan(), None)
+                .await
+                .expect("submit");
+            let tasks = &scheduler.state.task_manager;
+            let work_dir = tempfile::tempdir().expect("dir");
+            let executor = Executor::new_basic(
+                executor_registration(),
+                &work_dir.path().to_string_lossy(),
+                Arc::new(|_| Ok(Arc::default())),
+                Arc::new(SessionConfig::new_with_ballista),
+                1,
+            );
+            let test = async {
+                while tasks.total_pending_tasks().await == 0 {
+                    sleep(Duration::from_millis(1)).await;
+                }
+                // The first poll gets the task. The next five fail, over about a second.
+                let polls = AtomicUsize::new(0);
+                let client =
+                    SchedulerGrpcClient::new(tonic::service::interceptor::InterceptedService::new(
+                        SchedulerGrpcServer::new(scheduler.clone()),
+                        move |request| match polls.fetch_add(1, Ordering::Relaxed) {
+                            1..=5 => Err(tonic::Status::unavailable("the scheduler is down")),
+                            _ => Ok(request),
+                        },
+                    ));
+                let codec = BallistaCodec::<LogicalPlanNode, PhysicalPlanNode>::default();
+                let health = ExecutorHealth::new();
+                let poll_loop = execution_loop::poll_loop(
+                    client,
+                    Arc::new(executor),
+                    codec,
+                    None,
+                    None,
+                    None,
+                    health,
+                );
+                let done = async {
+                    loop {
+                        let status = tasks.get_job_status(&job).await.expect("read the status");
+                        match status.expect("the job is known").status {
+                            Some(Status::Successful(_)) => break,
+                            Some(Status::Failed(failed)) => panic!("{failed:?}"),
+                            _ => sleep(Duration::from_millis(10)).await,
+                        }
+                    }
+                };
+                tokio::select! {
+                    ended = poll_loop => panic!("the poll loop ended: {ended:?}"),
+                    () = done => {}
+                }
+            };
+            timeout(Duration::from_secs(30), test)
+                .await
+                .expect("the query ends");
         }
     }
 }
