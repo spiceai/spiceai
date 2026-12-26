@@ -21,7 +21,7 @@ use std::{
 };
 
 use crate::embeddings::{
-    Embed, Error, FailedToCreateEmbeddingSnafu, FailedToInstantiateEmbeddingModelSnafu, Result,
+    Embed, Error, FailedToCreateEmbeddingSnafu, Result,
     candle::util::link_files_into_tmp_dir_blocking, encode_embedding,
 };
 use async_openai::types::embeddings::{
