@@ -265,12 +265,14 @@ steps:
   - query: SELECT "Id", s FROM big WHERE s > repeat('prefix-', 20) || '009998' AND s <= repeat('prefix-', 20) || '010002'
     expect: { oracle: src }
   - query: SELECT "Id", f FROM big WHERE f > 14990
+    comparison: exact
     expect: { oracle: src }
   - query: SELECT "Id" FROM big WHERE isnan(f)
     expect: { oracle: src }
   - query: SELECT "Id" FROM big WHERE f IS NULL
     expect: { oracle: src }
   - query: SELECT "Id", f FROM big WHERE f = 0
+    comparison: exact
     expect: { oracle: src }
   - query: >-
       SELECT count(*) AS n, min(ub) AS min_ub, max(ub) AS max_ub, min(ui) AS min_ui, max(ui) AS max_ui,
