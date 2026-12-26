@@ -89,7 +89,7 @@ impl Placed {
         Self {
             name,
             bucket,
-            data_url,
+            data_url: provider.table_path_str().to_string(),
             provider,
         }
     }

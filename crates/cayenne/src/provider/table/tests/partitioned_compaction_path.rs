@@ -162,12 +162,11 @@ async fn keyed_table_of(
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let native = open_catalog(&bucket).await;
     native.init().await.expect("init the catalog");
-    let data_prefix = format!(
-        "{}/{}/data",
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
         native.datasets_prefix(),
         new_dataset_folder(name)
     );
-    let data_url = format!("s3://bucket/{data_prefix}");
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
     let ctx = SessionContext::new();
     let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
@@ -206,6 +205,11 @@ async fn keyed_table_of(
         })
         .await
         .expect("create the table");
+    let data_url = provider.table_path_str().to_string();
+    let data_prefix = data_url
+        .strip_prefix("s3://bucket/")
+        .expect("the data url is in the bucket")
+        .to_string();
     Table {
         name: name.to_string(),
         provider,

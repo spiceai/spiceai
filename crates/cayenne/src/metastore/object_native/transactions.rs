@@ -799,21 +799,15 @@ impl ObjectNativeCatalog {
         let prefix = self.datasets.clone().join(folder);
         let grace = self.config.dropped_grace;
         let name = name.to_string();
-        let folder = folder.to_string();
         let ddl = Arc::clone(&self.ddl);
-        let dropping = Arc::clone(&self.dropping);
-        dropping.lock().insert(folder.clone());
         tokio::spawn(async move {
             tokio::time::sleep(grace).await;
             let grace = grace.min(std::time::Duration::from_secs(1));
             while readers.iter().any(TableDeletionHolds::held) {
                 tokio::time::sleep(grace.max(std::time::Duration::from_millis(100))).await;
             }
-            // Under the DDL lock, so no create can take the folder while it goes.
+            // One deletion at a time, and none beside a create or a drop.
             let _ddl = ddl.lock().await;
-            if !dropping.lock().remove(&folder) {
-                return;
-            }
             match delete_dropped_folder(&store, &data_store, &prefix).await {
                 Ok((files, bytes)) => {
                     crate::provider::maintenance_metrics::track_reclaimed(

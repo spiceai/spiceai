@@ -569,6 +569,16 @@ fn crash_catalog_config() -> NativeCatalogConfig {
 }
 
 impl Location {
+    /// Reads the data path `table` was created at.
+    fn created(&mut self, table: &CayenneTableProvider) {
+        self.data_url = table.table_path_str().to_string();
+        self.data_prefix = self
+            .data_url
+            .strip_prefix("s3://bucket/")
+            .expect("the data url is in the bucket")
+            .to_string();
+    }
+
     fn builder(
         &self,
         store: Arc<dyn ObjectStore>,
@@ -624,7 +634,7 @@ impl Location {
             catalog.datasets_prefix(),
             new_dataset_folder(NAME)
         );
-        let location = Self {
+        let mut location = Self {
             bottom,
             data_url: format!("s3://bucket/{data_prefix}"),
             data_prefix,
@@ -647,6 +657,7 @@ impl Location {
                 .await
                 .expect("create the table"),
         );
+        location.created(&table);
         for &id in inline_keys {
             insert(&table, &ctx, rows_batch(&[id], 0)).await;
         }
@@ -1894,7 +1905,7 @@ async fn an_appended_burst_read_while_its_record_is_buffered_is_visible_once_ack
         catalog.datasets_prefix(),
         new_dataset_folder(NAME)
     );
-    let location = Location {
+    let mut location = Location {
         bottom,
         data_url: format!("s3://bucket/{data_prefix}"),
         data_prefix,
@@ -1915,6 +1926,7 @@ async fn an_appended_burst_read_while_its_record_is_buffered_is_visible_once_ack
             .await
             .expect("create the table"),
     );
+    location.created(&table);
     ctx.register_table(NAME, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register");
     insert(&table, &ctx, rows_batch(&FILE_KEYS.collect::<Vec<_>>(), 0)).await;

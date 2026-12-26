@@ -2036,6 +2036,27 @@ the cascade is not required).
   deletes a folder that no name refers to once its marker is older than an
   hour, comparing the marker's store time with the registry head's
   `LastModified`, so no machine's clock is involved.
+- A folder holds one log ever. A create mints the folder it uses, whatever data
+  path its caller gives, because that path may have been read before a drop. So a
+  replica that still follows a dropped log never finds another at its path.
+  Nor does a log take a table again once its dataset is dropped: a create on an
+  opened log commits only while the log's state still holds the dataset. An
+  instance that opened the log before another one dropped it then forgets the log,
+  and opens the dataset's new one or creates it in a new folder. A registered log
+  without its dataset is one whose drop stopped before it unregistered the name:
+  the next create marks the folder and unregisters the name first. An unregistration
+  commits only while the registry still names the folder that was dropped. A
+  dropped folder that the instance dropping it does not delete is deleted by a later
+  open. The `dataset-drop` run drops and creates a dataset on two instances while its
+  log and the registry move between them and drops stop halfway: no deletion removes
+  the dataset, and the registry names the log that holds it. Its controls let a
+  dropped log take the table again (`dataset-drop-takes-a-table-again`: the deletion
+  removes it) and unregister the name whatever folder it names
+  (`dataset-drop-unregisters-any-folder`: the new dataset loses its name). A drop that
+  finds no dataset on the log an instance has open drops the one the registry names,
+  so a load that starts over starts empty; its control
+  (`dataset-drop-misses-the-new-dataset`) reports that there is none. An open that
+  finds a registered log missing unregisters the name under the same check.
 
 **Orphans.**
 

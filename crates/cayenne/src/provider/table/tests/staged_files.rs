@@ -272,7 +272,7 @@ impl Fixture {
         );
         Self {
             bucket,
-            data_url,
+            data_url: provider.table_path_str().to_string(),
             name,
             key,
             provider,
