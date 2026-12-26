@@ -7607,8 +7607,8 @@ mod tests {
     }
 
     /// Files of old writers have only the deprecated bounds, which compare as
-    /// signed. Those of strings, unsigned integers and booleans prune nothing and
-    /// answer no `max`; signed integers still prune.
+    /// signed. Those of strings and unsigned integers prune nothing and answer
+    /// no `max`; signed integers and booleans still prune.
     #[tokio::test]
     async fn listing_parquet_does_not_use_deprecated_unsigned_bounds() {
         use arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray, UInt32Array};
@@ -7706,7 +7706,7 @@ mod tests {
                 ("s = 'a'", matched),
                 ("u = 1", matched),
                 ("id = 1", "1"),
-                ("b AND id % 2 = 1", matched),
+                ("b AND id % 2 = 1", "1"),
             ] {
                 let plan = plan_of(&ctx, &format!("SELECT id FROM t WHERE {filter}")).await;
                 let (rows, metric) =
