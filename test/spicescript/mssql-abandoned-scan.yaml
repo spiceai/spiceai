@@ -22,7 +22,7 @@ spicepod:
   datasets:
     - from: mssql:big
       name: big
-      params: &params
+      params:
         mssql_host: ${sources.mssql.host}
         mssql_port: '${sources.mssql.port.1433}'
         mssql_database: ${sources.mssql.namespace}
@@ -30,9 +30,6 @@ spicepod:
         mssql_password: '1StrongPwd!!'
         mssql_encrypt: 'false'
         mssql_trust_server_certificate: 'true'
-    - from: mssql:small
-      name: small
-      params: *params
 
 steps:
   - source-exec:
@@ -41,8 +38,6 @@ steps:
         CREATE DATABASE [${sources.mssql.namespace}];
         GO
         USE [${sources.mssql.namespace}];
-        CREATE TABLE small (id INT);
-        INSERT INTO small VALUES (7);
         CREATE TABLE big (id INT PRIMARY KEY, n INT NOT NULL);
         INSERT INTO big SELECT TOP 2000000 ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 0
           FROM sys.all_objects a CROSS JOIN sys.all_objects b;
@@ -63,26 +58,26 @@ steps:
   - query: SELECT id % 2 AS odd FROM big WHERE id % 2 = 1 LIMIT 1
     expect: { rows: [['1']] }
 
-  # As many queries as the pool has connections, and one more.
-  - query: SELECT id FROM small
-    expect: { rows: [['7']] }
-  - query: SELECT id FROM small
-    expect: { rows: [['7']] }
-  - query: SELECT id FROM small
-    expect: { rows: [['7']] }
-  - query: SELECT id FROM small
-    expect: { rows: [['7']] }
-  - query: SELECT id FROM small
-    expect: { rows: [['7']] }
-  - query: SELECT id FROM small
-    expect: { rows: [['7']] }
-  - query: SELECT id FROM small
-    expect: { rows: [['7']] }
-  - query: SELECT id FROM small
-    expect: { rows: [['7']] }
-  - query: SELECT id FROM small
-    expect: { rows: [['7']] }
-  - query: SELECT id FROM small
-    expect: { rows: [['7']] }
-  - query: SELECT id FROM small
-    expect: { rows: [['7']] }
+  # As many queries as the dataset's pool has connections, and one more. Row 1 is not locked.
+  - query: SELECT id FROM big WHERE id = 1
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM big WHERE id = 1
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM big WHERE id = 1
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM big WHERE id = 1
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM big WHERE id = 1
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM big WHERE id = 1
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM big WHERE id = 1
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM big WHERE id = 1
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM big WHERE id = 1
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM big WHERE id = 1
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM big WHERE id = 1
+    expect: { rows: [['1']] }
