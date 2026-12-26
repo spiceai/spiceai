@@ -27,7 +27,7 @@ use arrow::datatypes::DataType;
 use arrow_tools::schema_evolution::is_widening_cast;
 use datafusion::{
     common::DFSchema,
-    logical_expr::{Expr, ExprSchemable as _, expr::WindowFunctionDefinition},
+    logical_expr::{Expr, ExprSchemable as _, Operator, expr::WindowFunctionDefinition},
     scalar::ScalarValue,
 };
 use datafusion_table_providers::util::supported_functions::{ExpressionSupport, FunctionSupport};
@@ -165,7 +165,8 @@ fn duckdb_function_support() -> FunctionSupport {
 
 /// Whether `DuckDB` evaluates this non-function expression node the way
 /// `DataFusion` does: neither the casts or decimal `/` the dialect refuses
-/// ([`crate::dialect::duckdb_can_evaluate_expression`]) nor a decimal `avg`.
+/// ([`crate::dialect::duckdb_can_evaluate_expression`]), a decimal `avg`, nor
+/// `x <> ALL (array)`.
 ///
 /// `DuckDB`'s `avg` over a `DECIMAL` answers a `DOUBLE`, which carries about
 /// 16 significant digits and rounds, where `DataFusion` divides the exact
@@ -179,6 +180,22 @@ fn duckdb_function_support() -> FunctionSupport {
 pub fn duckdb_can_evaluate_expression(expr: &Expr, schema: Option<&DFSchema>) -> bool {
     crate::dialect::duckdb_can_evaluate_expression(expr, schema)
         && !aggregates_a_decimal(expr, schema, &["avg"])
+        && !is_not_equal_all(expr)
+}
+
+/// Whether `expr` is a planned `x <> ALL (array)`: a `CASE` that tests the array for empty and
+/// ends in `NOT array_eq_any(array, x)`. `DuckDB` would evaluate `x` too, and can answer it
+/// differently.
+fn is_not_equal_all(expr: &Expr) -> bool {
+    let calls = |expr: &Expr, name: &str| matches!(expr, Expr::ScalarFunction(call) if call.func.name() == name);
+    let Expr::Case(case) = expr else {
+        return false;
+    };
+    matches!(case.else_expr.as_deref(), Some(Expr::Not(negated)) if calls(negated, "array_eq_any"))
+        && case.when_then_expr.iter().any(|(when, _)| {
+            matches!(when.as_ref(), Expr::BinaryExpr(test)
+                if test.op == Operator::Eq && calls(&test.left, "array_length"))
+        })
 }
 
 /// Whether `expr` is a call of one of the aggregates `names`, plain or as a
@@ -1314,6 +1331,57 @@ mod tests {
                     pushes(&plan_aggregating(allowed.clone()), &support),
                     "{allowed} must keep its {route} pushdown"
                 );
+            }
+        }
+    }
+
+    /// `x <> ALL (array)` stays local with whatever computes `x`, which `DuckDB` can answer
+    /// differently. `x = ANY (array)` and its negation keep their pushdown.
+    #[tokio::test]
+    async fn duckdb_keeps_not_equal_all_over_an_array_local() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.sql("CREATE TABLE arrs (id INT, x INT, a INT[], n INT[] NOT NULL)")
+            .await
+            .expect("the table plans")
+            .collect()
+            .await
+            .expect("the table is created");
+        for (route, support) in [
+            ("duckdb", deny_spice_functions_for_duckdb_table_providers()),
+            (
+                "ducklake",
+                deny_spice_functions_for_duckdb_dialect_without_carve_out(),
+            ),
+        ] {
+            for (predicate, sent) in [
+                ("x <> ALL (a)", false),
+                ("NOT (x <> ALL (a))", false),
+                ("x <> ALL (n)", false),
+                (
+                    "(CASE WHEN (id ^ x) = 5 THEN x ELSE id END) <> ALL (a)",
+                    false,
+                ),
+                ("x = ANY (a)", true),
+                ("NOT (x = ANY (a))", true),
+                (
+                    "CASE WHEN id = 0 THEN true ELSE NOT (x = ANY (a)) END",
+                    true,
+                ),
+            ] {
+                for sql in [
+                    format!("SELECT {predicate} AS r FROM arrs"),
+                    format!("SELECT id FROM arrs WHERE {predicate}"),
+                ] {
+                    let plan = ctx
+                        .sql(&sql)
+                        .await
+                        .expect("the query plans")
+                        .into_unoptimized_plan();
+                    let optimized = ctx.state().optimize(&plan).expect("the plan optimizes");
+                    for plan in [plan, optimized] {
+                        assert_eq!(pushes(&plan, &support), sent, "{route}: {sql}\n{plan}");
+                    }
+                }
             }
         }
     }
