@@ -134,6 +134,7 @@ mod tests {
         left.note([1, 2].into_iter());
         let second = left.begin();
         left.note([2].into_iter());
+        assert!(left.has_open_transaction());
         assert!(left.key_since(&first, 1) && !left.key_since(&second, 1));
         assert!(left.key_since(&first, 2) && left.key_since(&second, 2));
         drop(first);
