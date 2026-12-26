@@ -984,6 +984,23 @@ fn cayenne_scan_input(plan: &Arc<dyn ExecutionPlan>) -> Option<&CayenneAccelerat
         return Some(cayenne_scan);
     }
 
+    // A projection that selects columns under their own names, as planning
+    // leaves to trim the scan's output, changes no value. The fold reads the
+    // statistics of the aggregate's input through it.
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        let selects_own_columns = projection.expr().iter().all(|projected| {
+            projected
+                .expr
+                .downcast_ref::<Column>()
+                .is_some_and(|column| column.name() == projected.alias)
+        });
+        return if selects_own_columns {
+            cayenne_scan_input(projection.input())
+        } else {
+            None
+        };
+    }
+
     if !plan.is::<RepartitionExec>()
         && !plan.is::<datafusion_physical_plan::coalesce_batches::CoalesceBatchesExec>()
         && !plan.is::<SchemaCastScanExec>()

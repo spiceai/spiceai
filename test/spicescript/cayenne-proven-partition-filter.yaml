@@ -101,6 +101,13 @@ steps:
     omits: ['DataSourceExec: file_groups']
     only: object-native
   - query: SELECT count(*) AS n FROM acct WHERE region IN ('r1', 'r5')
+  # Planning trims the scan's output with a projection that selects each column
+  # under its own name; the fold reads through it.
+  - explain: SELECT count(*) AS n, count(region) AS nr, sum(v) AS s, min(v) AS lo, max(v) AS hi FROM acct
+    contains: [MaintainedAggregateExec]
+    omits: ['DataSourceExec: file_groups']
+    only: object-native
+  - query: SELECT count(*) AS n, count(region) AS nr, sum(v) AS s, min(v) AS lo, max(v) AS hi FROM acct
   # Not proven on the NULL file nor on files of other regions: kept.
   - explain: SELECT count(*) AS n FROM acct WHERE region IN ('r0') OR region IS NULL
     contains: ['region@']
