@@ -30,8 +30,11 @@ use arrow::record_batch::RecordBatch;
 use arrow::util::pretty::pretty_format_batches;
 use cayenne::CayenneTableProvider;
 use cayenne::MetadataCatalog;
+use cayenne::maintained_aggregate::{
+    MaintainedAggregateExpr, MaintainedAggregateFunction, MaintainedAggregateSpec,
+};
 use cayenne::metadata::{CreateTableOptions, VortexConfig};
-use cayenne::optimizer_rules::CayenneStatsAggregateRewriter;
+use cayenne::optimizer_rules::{CayenneMaintainedAggregateRewriter, CayenneStatsAggregateRewriter};
 use cayenne::proven_conjuncts::with_proven_conjunct_removal;
 use cayenne::provider::partition_key::PartitionKeyField;
 use datafusion::datasource::{MemTable, TableProvider};
@@ -520,6 +523,16 @@ async fn a_partition_with_deleted_rows_answers_without_them() -> TestResult {
                 answer(&oracle, &sql).await?,
                 "{sql}"
             );
+            // A file with deleted rows lists inexact counts, which prove
+            // nothing, so only the partition without deletes drops its filter.
+            if filter == "region = 'r3'" {
+                let plan = physical_plan(&ctx, &sql).await?;
+                let scans = file_scans(&plan);
+                assert!(!scans.is_empty(), "{sql}\n{plan}");
+                for scan in scans {
+                    assert!(!reads_region(scan), "{sql}\n{plan}");
+                }
+            }
         }
     }
     Ok(())
@@ -583,7 +596,9 @@ async fn a_filter_on_an_added_column_stays() -> TestResult {
             "{sql}"
         );
         let plan = physical_plan(&ctx, &sql).await?;
-        for scan in file_scans(&plan) {
+        let scans = file_scans(&plan);
+        assert!(!scans.is_empty(), "{sql}\n{plan}");
+        for scan in scans {
             assert!(
                 scan.contains("w@"),
                 "the filter on `w` stays\n{sql}\n{plan}"
@@ -608,7 +623,9 @@ async fn a_plan_answers_for_the_files_it_listed() -> TestResult {
     let sql = format!("SELECT id, v FROM {TABLE} WHERE region IN ('r1', 'r3') ORDER BY id");
     let early = ctx.sql(&sql).await?.create_physical_plan().await?;
     let shown = displayable(early.as_ref()).indent(true).to_string();
-    for scan in file_scans(&shown) {
+    let scans = file_scans(&shown);
+    assert!(!scans.is_empty(), "{sql}\n{shown}");
+    for scan in scans {
         assert!(!reads_region(scan), "{sql}\n{shown}");
     }
 
@@ -632,4 +649,79 @@ async fn a_plan_answers_for_the_files_it_listed() -> TestResult {
         "{sql}"
     );
     Ok(())
+}
+
+/// A maintained aggregate over the whole table answers only a scan of every
+/// live row. A scan that lists the files of one partition and drops the proven
+/// filter still reads only that partition, so the view must not answer it.
+#[tokio::test]
+async fn a_whole_table_maintained_aggregate_does_not_answer_a_listed_partition() -> TestResult {
+    let fixture = common::TestFixture::new(common::BackendType::ObjectNative).await?;
+    let ctx = session(true);
+    let (table, batches) = filed_table(&fixture, &ctx, in_region).await?;
+    drop(table);
+    ctx.deregister_table(TABLE)?;
+
+    let whole_table = MaintainedAggregateSpec {
+        group_by: vec!["region".to_string()],
+        aggregates: vec![
+            MaintainedAggregateExpr {
+                function: MaintainedAggregateFunction::Sum,
+                column: Some("v".to_string()),
+            },
+            MaintainedAggregateExpr {
+                function: MaintainedAggregateFunction::Count,
+                column: None,
+            },
+        ],
+        filter: None,
+    };
+    let catalog: Arc<dyn MetadataCatalog> = Arc::clone(&fixture.catalog) as _;
+    let reopened = fixture
+        .data_store
+        .open_with(catalog, ctx.runtime_env(), TABLE, |builder| {
+            builder
+                .with_partition_key(key())
+                .with_maintained_aggregates(vec![whole_table])
+        })
+        .await?;
+    let maintained = maintained_session();
+    maintained.register_table(TABLE, Arc::new(reopened) as Arc<dyn TableProvider>)?;
+    let oracle = oracle(schema(), batches)?;
+
+    // The view answers the unfiltered query, so it is fresh and the rewrite runs.
+    let whole = format!(
+        "SELECT region, SUM(v) AS s, COUNT(*) AS c FROM {TABLE} GROUP BY region ORDER BY region"
+    );
+    let plan = physical_plan(&maintained, &whole).await?;
+    assert!(plan.contains("MaintainedAggregateExec"), "{whole}\n{plan}");
+    assert_eq!(
+        answer(&maintained, &whole).await?,
+        answer(&oracle, &whole).await?,
+        "{whole}"
+    );
+
+    for filter in PROVEN {
+        let sql = format!(
+            "SELECT region, SUM(v) AS s, COUNT(*) AS c FROM {TABLE} WHERE {filter} GROUP BY region ORDER BY region"
+        );
+        assert_eq!(
+            answer(&maintained, &sql).await?,
+            answer(&oracle, &sql).await?,
+            "{sql}\n{}",
+            physical_plan(&maintained, &sql).await?
+        );
+    }
+    Ok(())
+}
+
+/// The session of [`session`] with the maintained-aggregate rewrite after the
+/// rule under test, as the accelerator orders them.
+fn maintained_session() -> SessionContext {
+    let builder = SessionStateBuilder::new()
+        .with_config(SessionConfig::new())
+        .with_default_features();
+    let builder = with_proven_conjunct_removal(builder)
+        .with_physical_optimizer_rule(Arc::new(CayenneMaintainedAggregateRewriter::new()));
+    SessionContext::new_with_state(builder.build())
 }

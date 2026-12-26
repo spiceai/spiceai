@@ -81,6 +81,11 @@ pub struct VortexSource {
     /// Subset of predicates that can be pushed down into Vortex scan operations.
     /// These are expressions that Vortex can efficiently evaluate during scanning.
     pub(crate) vortex_predicate: Option<PhysicalExprRef>,
+    /// Conjuncts taken out of both predicates because every file this source
+    /// reads was proven to satisfy them for every row (see
+    /// [`Self::without_conjuncts`]). The scan no longer evaluates them, but its
+    /// rows are still restricted by them.
+    proven_conjuncts: Vec<PhysicalExprRef>,
     pub(crate) batch_size: Option<usize>,
     df_metrics: ExecutionPlanMetricsSet,
     /// Shared layout readers, the source only lives as long as one scan.
@@ -187,6 +192,7 @@ impl VortexSource {
             projection,
             full_predicate: None,
             vortex_predicate: None,
+            proven_conjuncts: Vec::new(),
             batch_size: None,
             df_metrics: ExecutionPlanMetricsSet::default(),
             layout_readers: Arc::new(DashMap::default()),
@@ -372,9 +378,28 @@ impl VortexSource {
             (!kept.is_empty()).then(|| conjunction(kept))
         };
         let mut source = self.clone();
+        let pushed = self
+            .full_predicate
+            .as_ref()
+            .map_or_else(Vec::new, split_conjunction);
+        source.proven_conjuncts.extend(
+            conjuncts
+                .iter()
+                .filter(|removed| pushed.contains(removed))
+                .map(Arc::clone),
+        );
         source.full_predicate = keep(self.full_predicate.as_ref());
         source.vortex_predicate = keep(self.vortex_predicate.as_ref());
         source
+    }
+
+    /// The conjuncts [`Self::without_conjuncts`] took out of this source. Every
+    /// row it produces satisfies them, though it no longer evaluates them: a
+    /// caller reasoning about which of the table's rows this scan stands for
+    /// must read them as it reads [`FileSource::filter`].
+    #[must_use]
+    pub fn proven_conjuncts(&self) -> &[PhysicalExprRef] {
+        &self.proven_conjuncts
     }
 
     /// For each of `files`, whether the statistics it was listed with

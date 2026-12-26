@@ -919,10 +919,12 @@ impl PhysicalOptimizerRule for CayenneStatsAggregateRewriter {
             };
 
             // Soundness guard #1: whole-file statistics describe the unfiltered
-            // file. A scan carrying a pushed-down predicate (or dynamic join
+            // file. A scan evaluating a pushed-down predicate (or dynamic join
             // filter) returns a row subset whose aggregate the footer cannot
-            // answer, so decline and leave the real scan+aggregate in place.
-            if scan.has_pushed_filter() {
+            // answer, so decline and leave the real scan+aggregate in place. A
+            // scan restricted only by conjuncts its listed files prove reads
+            // every row of those files, and its statistics are theirs.
+            if scan.has_row_filter() {
                 return Ok(Transformed::no(node));
             }
 
