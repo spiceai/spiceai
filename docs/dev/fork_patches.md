@@ -475,8 +475,8 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | Parquet pruning: the bounds of a float column are not used for a row group or page that counts a NaN. For a column that a dynamic filter reads, they are used only where the file counts zero NaN values, and the bounds of a whole file never (`bounds_leave_out_nan` in `datasource-parquet/src/metadata.rs`, `PruningPredicate::dynamic_filter_columns`; `615d4437c`, spiceai/datafusion#357) | Float bounds leave out NaN, which `DESC NULLS LAST` puts first: `ORDER BY a DESC NULLS LAST LIMIT 2` skips the row group, page or file that holds the NaN once it has seen the largest number | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_limit_keeps_a_nan_that_the_parquet_bounds_leave_out`; in the fork, `test_limit_keeps_nan_that_the_bounds_leave_out` |
 | Unparser: the SQL names only the tables and aliases its `FROM` holds; a qualifier that nothing in it binds is removed (`remove_dangling_qualifier` in `unparser/rewrite.rs`; `f000e3335`, spiceai/datafusion#128). The #246 row above keeps the qualifiers this must not remove | A column keeps the name of a table that the statement reads through a derived table or not at all, and the source rejects the query (`missing FROM-clause entry for table`) | silent (query failure) | `crates/data_components/src/federation.rs::tests::a_column_of_a_limited_scan_names_no_table_out_of_scope` |
 | An expression that already has an alias is renamed, not given a second alias (`Expr::alias*` in `expr/src/expr.rs`; `c703d72e1`, spiceai/datafusion#128) | `EXPLAIN` shows two aliases, as in `count(Int64(1)) AS count(*) AS count` (apache/datafusion#14895), and code that looks through one alias finds a second one below it. No query is known to answer differently | silent (plan text) | **GAP** — no guard here yet |
-| A function takes arguments by name with `name => value`, and the name reaches Spice's functions as `spice.parameter_name` metadata: on the literal, or on an alias around any other argument of a table function (`sql/src/expr/function.rs`, `sql/src/relation/mod.rs`; `cc4b31c6a`, `f5c18292d`, spiceai/datafusion#128) | `rerank(docs, query => 'battery', limit => 3)` and every other search call with a named argument fails to plan (`Unsupported function argument type`). For a scalar function only the metadata is lost, so `ai_if(x, 'c', on_error => 'null')` reads `'null'` as the model's name | silent (query failure / wrong option) | `crates/runtime-search/src/rerank.rs::tests::rerank_bare_table_ordering_and_limit` for a table function's literals and `crates/runtime-datafusion/src/fork_backport_guards.rs::a_table_function_reads_the_name_of_an_argument_that_is_not_a_literal` for its other arguments; **GAP** for a scalar function's literals, see [Open gaps](#open-gaps) |
-| A call with named arguments can leave out an optional parameter in the middle, if the function has a `UserDefined` signature (`resolve_arguments_for_signature` in `expr/src/arguments.rs`; `c0da56a1f`, spiceai/datafusion#128, narrowed in #357). Any other function refuses such a call, which has a row of its own below | `ai_if(x, 'c', on_error => 'null')`, which leaves out `model`, fails to plan with `Missing required parameter 'model'` | silent (query failure) | `crates/runtime-decide/tests/decisions.rs::named_options_are_never_confused` |
+| A function takes arguments by name with `name => value`, and the name reaches Spice's functions as `spice.parameter_name` metadata: on the literal, or on an alias around any other argument of a table function (`sql/src/expr/function.rs`, `sql/src/relation/mod.rs`; `cc4b31c6a`, `f5c18292d`, spiceai/datafusion#128) | `rerank(docs, query => 'battery', limit => 3)` and every other search call with a named argument fails to plan (`Unsupported function argument type`). For a scalar function only the metadata is lost, so `ai_if(x, 'c', on_error => 'null')` reads `'null'` as the model's name | silent (query failure / wrong option) | `crates/runtime-search/src/rerank.rs::tests::rerank_bare_table_ordering_and_limit` for a table function's literals and `crates/runtime-datafusion/src/fork_backport_guards.rs::a_table_function_reads_the_name_of_an_argument_that_is_not_a_literal` for its other arguments, and `::a_scalar_function_reads_the_names_of_its_arguments` for a scalar function |
+| A call with named arguments can leave out an optional parameter in the middle, if the function has a `UserDefined` signature (`resolve_arguments_for_signature` in `expr/src/arguments.rs`; `c0da56a1f`, spiceai/datafusion#128, narrowed in #357). Any other function refuses such a call, which has a row of its own below | `ai_if(x, 'c', on_error => 'null')`, which leaves out `model`, fails to plan with `Missing required parameter 'model'` | silent (query failure) | `crates/runtime-decide/tests/decisions.rs::named_options_are_never_confused` for an async function and `crates/runtime-datafusion/src/fork_backport_guards.rs::a_scalar_function_reads_the_names_of_its_arguments` for any other |
 | A plan node whose input has no statistics for a column treats them as unknown (`FilterExec`, the bounds of `AggregateExec`'s group columns, `estimate_join_cardinality`, the null counts of join keys, `verify_sort_integrity`; `65880c7c2`, spiceai/datafusion#128, and `bf2b63c37`) | Planning a filter, aggregate or join over a provider that reports fewer column statistics than columns panics with an index out of bounds | silent (panic) | **GAP** — no guard here yet |
 | A long chain of `OR` is evaluated in a loop, and a list of predicates is joined into a balanced tree (`physical-expr/src/expressions/binary.rs`, `physical-expr/src/utils/mod.rs`, `pruning/src/pruning_predicate.rs`; `3af75aa45`, spiceai/datafusion#128). From `56.0.0`, a chain of `AND` goes through upstream's `for_each_conjunct`, which recurses once per term on the left, so only the balanced tree keeps it shallow | A filter with thousands of terms, such as a long `IN` list or a generated `OR`, recurses once per term and can overflow a worker thread's stack, which stops `spiced` | silent (stack overflow) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_long_chain_of_predicates_does_not_overflow_the_stack` |
 | Unparser: a filter kept above a scan that applied it only in part names its columns by the alias in scope (`cdccd2533`, fork PR #149) | For `FROM orders o`, the `WHERE` names `orders.id`, which the source rejects because only `o` is in scope | silent (query failure) | `crates/data_components/src/federation.rs::tests::a_filter_kept_above_an_aliased_scan_names_the_alias` |
@@ -1301,7 +1301,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**155 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**154 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1348,8 +1348,8 @@ They are not equal in consequence; this is the order to close them in.
       count is unknown, which changes estimates and what a scan can skip, and not the rows. A guard writes a
       file whose footer names such a writer and reads the null count from the statistics of the scan.
     - an encoded plan keeps every option of a Vortex scan, and a scan whose format is not compiled in is an
-      error (#357). No crate here turns on the `vortex` feature of `datafusion-proto`, so a guard belongs
-      with the change that does.
+      error (#357). No crate here turns on the `vortex` feature of `datafusion-proto`, so a guard for the
+      options belongs with the change that does. A guard for the error decodes a hand-written plan of such a scan.
 
    The DuckDB spelling of `^` and of the regex operators (#357) needs no guard while Spice does not use its
    hook: a guard belongs with the change that does.
@@ -1491,18 +1491,15 @@ They are not equal in consequence; this is the order to close them in.
       derived table. The unit tests pass without the patch; a guard needs the plan the federation
       analyzer builds. `connector-adbc`'s `bigquery_federates_a_recursive_cte_and_its_remote_join`
       renders such a plan, but has not been seen failing without the patch, so it is not counted as one.
-20. `datafusion` planning and execution patches whose loss fails a query or stops `spiced`, four rows:
-    - the name of a literal argument reaches a scalar function. Without that,
-      `ai_if(x, 'c', on_error => 'null')` can read `'null'` as the model's name.
-      `crates/runtime-decide/tests/decisions.rs::named_options_are_never_confused` makes such calls, but still
-      passes with the name of a literal left out. A guard needs a scalar function that returns the name it is given.
+20. `datafusion` planning and execution patches whose loss fails a query or stops `spiced`, three rows:
     - a column with no statistics is treated as unknown: without that, planning a filter, aggregate
       or join over it panics. A guard needs a provider that reports no column statistics.
     - a cancelled task is an error: without that, a query cancelled as the runtime shuts down panics.
       Spice's own call is compile-guarded; a guard for DataFusion's needs a `collect` whose runtime is
       dropped.
     - a sort hands its memory to its merge and spill writer without freeing it (#366). A guard needs a sort
-      that spills while another consumer of the pool takes every byte that is freed.
+      that spills while another consumer of the pool takes every byte that is freed. The final merge of a
+      spilled sort also leaves memory for the other partitions, which needs a sort of several partitions.
 21. `vortex` one-shot result channels on the single-runtime path and for segment reads, two rows —
     a cancelled query can crash `spiced`, the hazard `crates/cayenne/tests/vortex_task_cancellation.rs`
     guards for tasks spawned on Tokio. That test reaches neither: Spice does not use the
