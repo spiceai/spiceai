@@ -102,8 +102,8 @@ limitations under the License.
 //! `otlp_staging_queue_rows` and `otlp_staging_queue_bytes`. Lanes past the
 //! first open only with the load, so the lanes active under a steady load
 //! show how much of the dataset's staging it uses, and a queue that grows
-//! while every turn is held shows that the writer's commits, not staging,
-//! bound it.
+//! while every turn is held shows that the dataset's [`IN_FLIGHT`] batches,
+//! staging or committing, bound it.
 //!
 //! An export whose exporter stopped waiting while it was queued is dropped: the
 //! exporter was never told it is stored, and may send it again.
