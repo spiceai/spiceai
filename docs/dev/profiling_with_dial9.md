@@ -24,6 +24,7 @@ DIAL9_ENABLED=true \
 DIAL9_RUNTIME_NAME=main \
 DIAL9_TRACE_DIR=/var/tmp/dial9 \
 DIAL9_MAX_DISK_USAGE_MB=4096 \
+DIAL9_GC_DEAD_NAMESPACES=false \
 target/dial9/release/spiced
 ```
 
@@ -33,6 +34,7 @@ target/dial9/release/spiced
 | --- | --- | --- |
 | `DIAL9_ENABLED` | `false` | Records only when `true`. |
 | `DIAL9_TRACE_DIR` | `/tmp/dial9-traces` | Each process writes to its own `<boot id>` subdirectory. |
+| `DIAL9_GC_DEAD_NAMESPACES` | `true` | At startup, deletes the traces that exited processes left in the trace directory. Set `false` to keep earlier runs. |
 | `DIAL9_MAX_DISK_USAGE_MB` | `1024` | Oldest segments are deleted beyond this. A busy `spiced` writes about 1 MB/s, so size it for the run. |
 | `DIAL9_RUNTIME_NAME` | none | Names the main runtime. Without it, the analyzer shows `<unmapped>`. |
 | `DIAL9_CPU_PROFILE_ENABLED` | `true` on Linux | Samples stacks, which shows what ran inside a long poll. Not available elsewhere. |
