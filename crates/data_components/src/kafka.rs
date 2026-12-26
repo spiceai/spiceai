@@ -57,7 +57,7 @@ pub use rdkafka;
 // the local buffer, eliminating per-tombstone seek overhead.
 const TOMBSTONE_SCAN_WINDOW: i64 = 100;
 
-// How often a closing consumer is checked for having left its group.
+// How often a closing consumer is checked for its last commits, and for having left its group.
 const CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 // Brief pause before polling again after a transient consumption error, in the
@@ -618,6 +618,26 @@ pub struct KafkaConsumer {
     subscribe_pending: std::sync::atomic::AtomicBool,
     /// How many change streams read this consumer (see [`OpenChangeStream`]).
     open_change_streams: std::sync::atomic::AtomicUsize,
+    /// How many acknowledgements of this consumer's messages have not ended (see
+    /// [`PendingCommit`]).
+    pending_commits: std::sync::atomic::AtomicUsize,
+}
+
+/// Held by each [`MessageBatchCommitter`], so that a closing consumer waits for the
+/// acknowledgements that outlast its change streams.
+struct PendingCommit(&'static KafkaConsumer);
+
+impl PendingCommit {
+    fn new(consumer: &'static KafkaConsumer) -> Self {
+        consumer.pending_commits.fetch_add(1, Ordering::AcqRel);
+        Self(consumer)
+    }
+}
+
+impl Drop for PendingCommit {
+    fn drop(&mut self) {
+        self.0.pending_commits.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Held by each change stream of a consumer. A consumer that is read by a change stream
@@ -945,6 +965,12 @@ impl KafkaConsumer {
             rd_kafka_consumer_close_queue, rd_kafka_consumer_closed, rd_kafka_error_code,
             rd_kafka_error_destroy, rd_kafka_queue_destroy, rd_kafka_queue_get_consumer,
         };
+
+        while self.open_change_streams.load(Ordering::Acquire) == 0
+            && self.pending_commits.load(Ordering::Acquire) > 0
+        {
+            tokio::time::sleep(CLOSE_POLL_INTERVAL).await;
+        }
 
         // Another change stream was opened since the one whose end registered this, or
         // the consumer is closed already.
@@ -1376,6 +1402,7 @@ impl KafkaConsumer {
             topic: OnceLock::new(),
             subscribe_pending: std::sync::atomic::AtomicBool::new(false),
             open_change_streams: std::sync::atomic::AtomicUsize::new(0),
+            pending_commits: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -1682,6 +1709,7 @@ pub struct MessageBatchCommitter {
     consumer: &'static KafkaConsumer,
     offsets: Vec<KafkaOffset>,
     offset_commit_hook: Option<Arc<dyn KafkaOffsetCommitHook>>,
+    _pending: PendingCommit,
 }
 
 impl MessageBatchCommitter {
@@ -1699,6 +1727,7 @@ impl MessageBatchCommitter {
             consumer,
             offsets,
             offset_commit_hook: None,
+            _pending: PendingCommit::new(consumer),
         }
     }
 
@@ -1719,6 +1748,7 @@ impl MessageBatchCommitter {
             consumer,
             offsets,
             offset_commit_hook: None,
+            _pending: PendingCommit::new(consumer),
         }
     }
 
@@ -1737,6 +1767,7 @@ impl MessageBatchCommitter {
             consumer,
             offsets,
             offset_commit_hook: None,
+            _pending: PendingCommit::new(consumer),
         }
     }
 
@@ -3123,6 +3154,76 @@ mod tests {
         }
     }
 
+    /// The offset the broker holds for `group` on the one partition of `t`.
+    async fn committed_offset(
+        cluster: &rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
+        group: &str,
+    ) -> Vec<(i32, Offset)> {
+        let reader: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", cluster.bootstrap_servers())
+            .set("group.id", group)
+            .create()
+            .expect("consumer");
+        let committed = tokio::task::spawn_blocking(move || {
+            reader.committed_offsets(assignment(&[0]), Duration::from_secs(10))
+        })
+        .await
+        .expect("reader task")
+        .expect("committed offsets");
+        offsets(&committed)
+    }
+
+    /// Reports that a commit has started, and holds it until it is released.
+    struct HeldCommit {
+        started: tokio::sync::Notify,
+        released: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl KafkaOffsetCommitHook for HeldCommit {
+        async fn commit_offsets(
+            &self,
+            _offsets: &[KafkaOffset],
+        ) -> std::result::Result<(), CommitError> {
+            self.started.notify_one();
+            self.released.notified().await;
+            Ok(())
+        }
+    }
+
+    /// A commit can outlast its change stream. The consumer stays in its group until that
+    /// commit has reached the broker.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_waits_for_a_commit_that_is_still_running() {
+        let cluster = cluster_holding_one_message();
+        let hook = Arc::new(HeldCommit {
+            started: tokio::sync::Notify::new(),
+            released: tokio::sync::Notify::new(),
+        });
+        let kafka = Kafka::new(id_schema(), consumer_subscribed_to_t(&cluster))
+            .with_batching((1, Duration::from_secs(1)))
+            .with_offset_commit_hook(Arc::clone(&hook) as Arc<dyn KafkaOffsetCommitHook>);
+        let mut stream = kafka.stream_changes();
+        let last = next_envelope(&mut stream).await;
+        let commit = tokio::spawn(last.commit());
+        hook.started.notified().await;
+        drop(stream);
+
+        let closing = tokio::spawn(cdc::close_ended_sources(Duration::from_secs(10)));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!closing.is_finished(), "the commit has not ended");
+        assert!(!has_left_its_group(kafka.consumer));
+
+        hook.released.notify_one();
+        commit.await.expect("commit task").expect("commit");
+        assert_eq!(closing.await.expect("closing task"), 0);
+        assert!(has_left_its_group(kafka.consumer));
+        assert_eq!(
+            committed_offset(&cluster, kafka.consumer.group_id()).await,
+            vec![(0, Offset::Offset(1))]
+        );
+    }
+
     /// At shutdown, a consumer whose change stream has ended finishes the commit made
     /// just before, so what a dataset acknowledged on its way out is what its group
     /// resumes from, and leaves its group. One whose stream is open, of another runtime
@@ -3147,18 +3248,8 @@ mod tests {
         assert_eq!(cdc::close_ended_sources(Duration::from_secs(10)).await, 0);
 
         assert!(has_left_its_group(ended.consumer));
-        let reader: BaseConsumer = ClientConfig::new()
-            .set("bootstrap.servers", cluster.bootstrap_servers())
-            .set("group.id", ended.consumer.group_id())
-            .create()
-            .expect("consumer");
-        let committed = tokio::task::spawn_blocking(move || {
-            reader.committed_offsets(assignment(&[0]), Duration::from_secs(10))
-        })
-        .await
-        .expect("reader task")
-        .expect("committed offsets");
-        assert_eq!(offsets(&committed), vec![(0, Offset::Offset(1))]);
+        let committed = committed_offset(&cluster, ended.consumer.group_id()).await;
+        assert_eq!(committed, vec![(0, Offset::Offset(1))]);
 
         let refused = ended.stream_changes().next().await;
         assert!(
