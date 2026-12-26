@@ -183,19 +183,32 @@ pub fn duckdb_can_evaluate_expression(expr: &Expr, schema: Option<&DFSchema>) ->
         && !is_not_equal_all(expr)
 }
 
-/// Whether `expr` is a planned `x <> ALL (array)`: a `CASE` that tests the array for empty and
-/// ends in `NOT array_eq_any(array, x)`. `DuckDB` would evaluate `x` too, and can answer it
-/// differently.
+/// Whether `expr` is a planned `x <> ALL (array)`: a `CASE` that answers true for an empty
+/// `array` and ends in `NOT array_eq_any(array, x)`. `DuckDB` would evaluate `x` too, and can
+/// answer it differently.
 fn is_not_equal_all(expr: &Expr) -> bool {
-    let calls = |expr: &Expr, name: &str| matches!(expr, Expr::ScalarFunction(call) if call.func.name() == name);
+    fn array_of<'a>(expr: &'a Expr, name: &str) -> Option<&'a Expr> {
+        match expr {
+            Expr::ScalarFunction(call) if call.func.name() == name => call.args.first(),
+            _ => None,
+        }
+    }
     let Expr::Case(case) = expr else {
         return false;
     };
-    matches!(case.else_expr.as_deref(), Some(Expr::Not(negated)) if calls(negated, "array_eq_any"))
-        && case.when_then_expr.iter().any(|(when, _)| {
-            matches!(when.as_ref(), Expr::BinaryExpr(test)
-                if test.op == Operator::Eq && calls(&test.left, "array_length"))
-        })
+    let Some(Expr::Not(negated)) = case.else_expr.as_deref() else {
+        return false;
+    };
+    let Some(array) = array_of(negated, "array_eq_any") else {
+        return false;
+    };
+    case.when_then_expr.iter().any(|(when, then)| {
+        matches!(then.as_ref(), Expr::Literal(ScalarValue::Boolean(Some(true)), _))
+            && matches!(when.as_ref(), Expr::BinaryExpr(test)
+                if test.op == Operator::Eq
+                    && array_of(&test.left, "array_length") == Some(array)
+                    && matches!(test.right.as_ref(), Expr::Literal(ScalarValue::UInt64(Some(0)), _)))
+    })
 }
 
 /// Whether `expr` is a call of one of the aggregates `names`, plain or as a
@@ -1361,8 +1374,15 @@ mod tests {
                     "(CASE WHEN (id ^ x) = 5 THEN x ELSE id END) <> ALL (a)",
                     false,
                 ),
+                ("x <> ALL (ARRAY[id, x])", false),
+                ("(id ^ x) <> ALL (ARRAY[id, x])", false),
+                ("x = ANY (ARRAY[id, x])", true),
                 ("x = ANY (a)", true),
                 ("NOT (x = ANY (a))", true),
+                (
+                    "CASE WHEN array_length(a) = array_length(n) THEN false ELSE NOT (x = ANY (n)) END",
+                    true,
+                ),
                 (
                     "CASE WHEN id = 0 THEN true ELSE NOT (x = ANY (a)) END",
                     true,
