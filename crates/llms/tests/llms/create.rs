@@ -179,13 +179,13 @@ pub(crate) async fn create_anthropic(
 /// `gpt-4o-mini`) of the resource at `AZURE_OPENAI_ENDPOINT`. It authenticates with Microsoft
 /// Entra workload identity federation when `AZURE_OPENAI_CLIENT_ID` is set, as in CI, through the
 /// same function a `spiced` Azure model uses; otherwise with `AZURE_OPENAI_API_KEY`.
-pub(crate) async fn create_azure() -> Result<Arc<dyn Chat>, anyhow::Error> {
+async fn azure(
+    api_version: &str,
+) -> Result<(Arc<dyn Chat>, Arc<dyn llms::responses::Responses>), anyhow::Error> {
     let endpoint =
         env_nonempty("AZURE_OPENAI_ENDPOINT").context("AZURE_OPENAI_ENDPOINT is not set")?;
     let deployment =
         env_nonempty("AZURE_OPENAI_DEPLOYMENT").unwrap_or_else(|| "gpt-4o-mini".to_string());
-    let api_version =
-        env_nonempty("AZURE_OPENAI_API_VERSION").unwrap_or_else(|| "2024-10-21".to_string());
 
     if let Some(client_id) = env_nonempty("AZURE_OPENAI_CLIENT_ID") {
         let tenant_id =
@@ -196,7 +196,7 @@ pub(crate) async fn create_azure() -> Result<Arc<dyn Chat>, anyhow::Error> {
             federated_token_audience: None,
             federated_token_file: None,
             endpoint: Some(&endpoint),
-            api_version: Some(&api_version),
+            api_version: Some(api_version),
             deployment_name: Some(&deployment),
         };
         let client = llms::workload_identity::azure_federated_client(
@@ -212,20 +212,34 @@ pub(crate) async fn create_azure() -> Result<Arc<dyn Chat>, anyhow::Error> {
         .await
         .map_err(|error| anyhow::anyhow!("{}", error.into_llm_error()))?
         .context("the Azure federation params configure no client")?;
-        return Ok(Arc::new(client));
+        let client = Arc::new(client);
+        return Ok((Arc::clone(&client) as _, client));
     }
 
     let api_key = env_nonempty("AZURE_OPENAI_API_KEY").context(
         "Set `AZURE_OPENAI_CLIENT_ID` and `AZURE_OPENAI_TENANT_ID` for workload identity federation, or `AZURE_OPENAI_API_KEY`",
     )?;
-    Ok(Arc::new(llms::openai::new_azure_client(
+    let client = Arc::new(llms::openai::new_azure_client(
         deployment.clone(),
         Some(&endpoint),
-        Some(&api_version),
+        Some(api_version),
         Some(&deployment),
         None,
         Some(&api_key),
-    )?))
+    )?);
+    Ok((Arc::clone(&client) as _, client))
+}
+
+pub(crate) async fn create_azure() -> Result<Arc<dyn Chat>, anyhow::Error> {
+    let api_version =
+        env_nonempty("AZURE_OPENAI_API_VERSION").unwrap_or_else(|| "2024-10-21".to_string());
+    Ok(azure(&api_version).await?.0)
+}
+
+/// The same deployment through the Responses API, which Azure serves from `2025-03-01-preview`.
+pub(crate) async fn create_azure_responses()
+-> Result<Arc<dyn llms::responses::Responses>, anyhow::Error> {
+    Ok(azure("2025-04-01-preview").await?.1)
 }
 
 pub(crate) async fn create_hf(model_id: &str) -> Result<Arc<dyn Chat>, ChatError> {

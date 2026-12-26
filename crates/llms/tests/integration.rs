@@ -104,7 +104,9 @@ fn init_tracing(default_level: Option<&str>) -> tracing::subscriber::DefaultGuar
     let filter = match (default_level, std::env::var("SPICED_LOG").ok()) {
         (_, Some(log)) => EnvFilter::new(log),
         (Some(level), None) => EnvFilter::new(level),
-        _ => EnvFilter::new("llms=TRACE,DEBUG"),
+        // Not DEBUG for every crate: the HTTP crates then log each provider's hostname, and CI
+        // keeps the Azure one in a secret.
+        _ => EnvFilter::new("llms=TRACE,INFO"),
     };
 
     let subscriber = tracing_subscriber::FmtSubscriber::builder()
