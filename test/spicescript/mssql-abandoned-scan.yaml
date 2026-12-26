@@ -1,0 +1,65 @@
+name: mssql-abandoned-scan
+duration: 60s
+description: >
+  A query over Microsoft SQL Server that stops reading early, as a `LIMIT`
+  over a filter Spice evaluates does, leaves no connection behind that makes
+  a later query wait for the rest of its rows.
+
+sources:
+  mssql:
+    kind: docker
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    ports: [1433]
+    env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: '1StrongPwd!!' }
+    ready: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q 'SELECT 1'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mssql-abandoned-scan
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: mssql:big
+      name: big
+      params:
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: sa
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+
+steps:
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b <<'SQL'
+        CREATE DATABASE [${sources.mssql.namespace}];
+        GO
+        USE [${sources.mssql.namespace}];
+        CREATE TABLE big (id INT PRIMARY KEY, n INT NOT NULL);
+        INSERT INTO big SELECT TOP 2000000 ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 0
+          FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+        GO
+        SQL
+  - start: {}
+
+  # Another session holds a lock on a late row, so a scan of `big` sends most of its rows and
+  # then nothing more.
+  - source-exec:
+      mssql: |
+        nohup /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -d '${sources.mssql.namespace}' -Q "BEGIN TRAN; UPDATE big SET n = 1 WHERE id = 1900000; WAITFOR DELAY '00:10:00'" >/dev/null 2>&1 &
+        for i in $(seq 30); do
+          /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -d '${sources.mssql.namespace}' -Q "SET LOCK_TIMEOUT 500; SELECT n FROM big WHERE id = 1900000" | grep -q 'Msg 1222' && exit 0
+          sleep 1
+        done
+        exit 1
+  - query: SELECT id % 2 AS odd FROM big WHERE id % 2 = 1 LIMIT 1
+    expect: { rows: [['1']] }
+
+  # Row 1 is not locked.
+  - query: SELECT id FROM big WHERE id = 1
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM big WHERE id = 1
+    expect: { rows: [['1']] }

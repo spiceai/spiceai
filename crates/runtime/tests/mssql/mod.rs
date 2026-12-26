@@ -15,8 +15,10 @@ limitations under the License.
 */
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::{MSSQL_ROOT_PASSWORD, make_mssql_dataset, start_mssql_docker_container};
+use data_components::mssql::SqlServerTableProvider;
 use data_components::mssql::connection_manager::SqlServerConnectionManager;
 
 use util::{RetryError, fibonacci_backoff::FibonacciBackoffBuilder, retry};
@@ -33,16 +35,19 @@ use tracing::instrument;
 
 const MSSQL_DOCKER_CONTAINER: &str = "runtime-integration-test-types-mssql";
 
-#[instrument]
-async fn init_mssql_db(port: u16) -> Result<(), anyhow::Error> {
+fn server_config(port: u16) -> tiberius::Config {
     let mut config = tiberius::Config::new();
     config.host("localhost");
     config.port(port);
     config.trust_cert();
     config.encryption(tiberius::EncryptionLevel::Off);
     config.authentication(tiberius::AuthMethod::sql_server("sa", MSSQL_ROOT_PASSWORD));
+    config
+}
 
-    let manager = SqlServerConnectionManager::create(config).await?;
+#[instrument]
+async fn init_mssql_db(port: u16) -> Result<(), anyhow::Error> {
+    let manager = SqlServerConnectionManager::create(server_config(port)).await?;
     let mut connection = manager.get().await?;
 
     let _ = connection.execute("DROP TABLE IF EXISTS test", &[]).await?;
@@ -292,18 +297,21 @@ const MSSQL_FILTERS_DOCKER_CONTAINER: &str = "runtime-integration-test-filters-m
 /// case-insensitive, pad-space collation compares differently from `DataFusion`, and `czech`
 /// uses a collation that reads `ch` as one letter.
 async fn init_filter_tables(port: u16) -> Result<(), anyhow::Error> {
-    let mut config = tiberius::Config::new();
-    config.host("localhost");
-    config.port(port);
-    config.trust_cert();
-    config.encryption(tiberius::EncryptionLevel::Off);
-    config.authentication(tiberius::AuthMethod::sql_server("sa", MSSQL_ROOT_PASSWORD));
-    let manager = SqlServerConnectionManager::create(config).await?;
+    let manager = SqlServerConnectionManager::create(server_config(port)).await?;
     let mut connection = manager.get().await?;
     for statement in [
         "DROP TABLE IF EXISTS people",
         "DROP TABLE IF EXISTS words",
         "DROP TABLE IF EXISTS czech",
+        "DROP TABLE IF EXISTS big",
+        "DROP TABLE IF EXISTS padded",
+        "DROP TABLE IF EXISTS altered",
+        "CREATE TABLE altered (id INT)",
+        "CREATE TABLE padded (c NCHAR(4))",
+        "INSERT INTO padded VALUES (N'ab')",
+        "CREATE TABLE big (id INT PRIMARY KEY, n INT NOT NULL)",
+        "INSERT INTO big SELECT TOP 2000000 ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 0 \
+         FROM sys.all_objects a CROSS JOIN sys.all_objects b",
         "CREATE TABLE people (id INT PRIMARY KEY, [user] NVARCHAR(50), [my col] INT, [order] INT, created DATE, r REAL)",
         "INSERT INTO people VALUES (1, 'alice', 10, 1, '2024-01-01', 0.1), (2, 'bob', 20, 2, '2024-01-02', 0.2), \
          (3, 'carol', 30, 3, '2024-01-03', 0.3), (4, 'dbo', 40, 4, '2024-01-04', 0.4)",
@@ -315,6 +323,107 @@ async fn init_filter_tables(port: u16) -> Result<(), anyhow::Error> {
     ] {
         let _ = connection.execute(statement, &[]).await?;
     }
+    Ok(())
+}
+
+/// The column's type changes while the dataset is loaded, and with it whether its spaces are data.
+async fn only_char_padding_is_trimmed(rt: &Runtime, port: u16) -> Result<(), String> {
+    assert_eq!(query_column(rt, "SELECT c FROM padded").await?, ["ab"]);
+
+    let pool = SqlServerConnectionManager::create(server_config(port))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut connection = pool.get().await.map_err(|e| e.to_string())?;
+    for statement in [
+        "ALTER TABLE padded ALTER COLUMN c NVARCHAR(4)",
+        "UPDATE padded SET c = N'ab  '",
+    ] {
+        connection
+            .execute(statement, &[])
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    // Another query than the first, whose result is cached.
+    let got = query_column(rt, "SELECT c FROM padded WHERE c IS NOT NULL").await?;
+    assert_eq!(got, ["ab  "]);
+    Ok(())
+}
+
+/// A `LIMIT` over a filter Spice evaluates stops reading `big` early. An open transaction locks one
+/// of its last rows, so a connection that still had to read the rest of the scan would wait forever.
+async fn abandoned_scan_does_not_delay_later_queries(
+    rt: &Runtime,
+    port: u16,
+) -> Result<(), String> {
+    let pool = SqlServerConnectionManager::create(server_config(port))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut locker = pool.get().await.map_err(|e| e.to_string())?;
+    locker
+        .simple_query("BEGIN TRAN; UPDATE big SET n = 1 WHERE id = 1900000")
+        .await
+        .map_err(|e| e.to_string())?
+        .into_results()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let got = query_column(rt, "SELECT id % 2 FROM big WHERE id % 2 = 1 LIMIT 1").await?;
+    assert_eq!(got, ["1"]);
+    // Row 1 is not locked.
+    let got = query_column(rt, "SELECT id FROM big WHERE id = 1").await?;
+    assert_eq!(got, ["1"]);
+    Ok(())
+}
+
+/// An open `ALTER TABLE` makes SQL Server hold back the table's columns, so the query for them is
+/// cancelled with its response unread. The pool must not hand that connection out again.
+async fn cancelled_column_lookup_does_not_delay_the_pool(port: u16) -> Result<(), String> {
+    let create = || SqlServerConnectionManager::create(server_config(port));
+    let control = create().await.map_err(|e| e.to_string())?;
+    let mut locker = control.get().await.map_err(|e| e.to_string())?;
+    let row = locker
+        .simple_query("BEGIN TRAN; ALTER TABLE altered ADD n INT; SELECT CAST(@@SPID AS INT)")
+        .await
+        .map_err(|e| e.to_string())?
+        .into_row()
+        .await
+        .map_err(|e| e.to_string())?;
+    let locker_session = row.and_then(|row| row.get::<i32, _>(0));
+    let locker_session = locker_session.ok_or("no session id")?;
+
+    let pool = Arc::new(create().await.map_err(|e| e.to_string())?);
+    let lookup = tokio::spawn({
+        let pool = Arc::clone(&pool);
+        async move { SqlServerTableProvider::new(pool, &"dbo.altered".into()).await }
+    });
+    let mut observer = control.get().await.map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let blocked = observer
+                .query(
+                    "SELECT session_id FROM sys.dm_exec_requests WHERE blocking_session_id = @P1",
+                    &[&locker_session],
+                )
+                .await
+                .map_err(|e| e.to_string())?
+                .into_row()
+                .await
+                .map_err(|e| e.to_string())?;
+            if blocked.is_some() {
+                return Ok::<_, String>(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| "the lookup never waited for the open transaction".to_string())??;
+    lookup.abort();
+    assert!(lookup.await.is_err_and(|e| e.is_cancelled()));
+
+    tokio::time::timeout(Duration::from_secs(10), pool.get())
+        .await
+        .map_err(|_| "the pool waits for the cancelled lookup".to_string())?
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -368,6 +477,8 @@ async fn mssql_filters_return_the_rows_their_condition_selects() -> Result<(), S
                 .with_dataset(make_mssql_dataset("people", "people", port))
                 .with_dataset(make_mssql_dataset("words", "words", port))
                 .with_dataset(make_mssql_dataset("czech", "czech", port))
+                .with_dataset(make_mssql_dataset("big", "big", port))
+                .with_dataset(make_mssql_dataset("padded", "padded", port))
                 .build();
             configure_test_datafusion();
             let rt = Runtime::builder().with_app(app).build().await;
@@ -426,11 +537,31 @@ async fn mssql_filters_return_the_rows_their_condition_selects() -> Result<(), S
                     "SELECT id FROM words WHERE id < 7 ORDER BY s NULLS FIRST LIMIT 2",
                     &["2", "5"],
                 ),
+                // A filter on a constant column is true or false for a whole branch.
+                (
+                    "SELECT id FROM (SELECT id, 'p' AS k FROM people UNION ALL SELECT id, 'w' AS k FROM words) u \
+                     WHERE k = 'p' AND id < 3 ORDER BY id",
+                    &["1", "2"],
+                ),
+                (
+                    "SELECT id FROM (SELECT id, 1 AS k FROM people UNION ALL SELECT id, 2 AS k FROM words) u \
+                     WHERE k = 1 OR id > 10 ORDER BY id",
+                    &["1", "2", "3", "4", "11"],
+                ),
+                (
+                    "SELECT id FROM (SELECT id, 'p' AS k FROM people UNION ALL SELECT id, 'w' AS k FROM words) u \
+                     WHERE k = 'none'",
+                    &[],
+                ),
             ];
             for (sql, expected) in cases {
                 let got = query_column(&rt, sql).await?;
                 assert_eq!(got, *expected, "{sql}");
             }
+
+            only_char_padding_is_trimmed(&rt, port).await?;
+            abandoned_scan_does_not_delay_later_queries(&rt, port).await?;
+            cancelled_column_lookup_does_not_delay_the_pool(port).await?;
 
             running_container.cleanup().await;
             Ok(())

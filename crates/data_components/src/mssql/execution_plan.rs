@@ -30,14 +30,13 @@ use datafusion::{
         execution_plan::{Boundedness, EmissionType},
         stream::RecordBatchStreamAdapter,
     },
-    sql::unparser::Unparser,
 };
 use futures::StreamExt;
 use snafu::ResultExt;
 
 use super::{
     connection_manager::SqlServerConnectionPool,
-    dialect::{MsSqlDialect, quote_identifier, quote_table_reference},
+    dialect::{filter_to_sql, quote_identifier, quote_table_reference},
     is_text_type,
 };
 
@@ -114,19 +113,13 @@ impl SqlServerExecPlan {
             None => String::new(),
         };
 
-        let dialect = MsSqlDialect::new();
-
         let where_expr = if self.filters.is_empty() {
             String::new()
         } else {
             let filter_expr = self
                 .filters
                 .iter()
-                .map(|f| {
-                    Unparser::new(&dialect)
-                        .expr_to_sql(f)
-                        .map(|e| format!("({e})"))
-                })
+                .map(|f| filter_to_sql(f).map(|sql| format!("({sql})")))
                 .collect::<DataFusionResult<Vec<String>>>()?
                 .join(" AND ");
             format!("WHERE {filter_expr}")
@@ -355,11 +348,11 @@ fn query_arrow(
 
     let stream = try_stream! {
         let mut conn = pool.get().await.boxed().context(ConnectionPoolSnafu).map_err(to_datafusion_err)?;
+        conn.start_response();
         let query_res = conn
             .simple_query(sql)
             .await
-            .boxed()
-            .context(ConnectionPoolSnafu)
+            .context(QuerySnafu)
             .map_err(to_datafusion_err)?
             .into_row_stream();
 
@@ -375,6 +368,8 @@ fn query_arrow(
             yield rows_to_arrow(&rows, &schema)
                 .map_err(to_datafusion_err)?;
         }
+        drop(chunked_stream);
+        conn.finish_response();
     };
 
     Box::pin(RecordBatchStreamAdapter::new(

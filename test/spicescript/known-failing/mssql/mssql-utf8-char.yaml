@@ -1,0 +1,46 @@
+# Known failing: SQL Server sends a `CHAR` in a UTF-8 collation as an `NVARCHAR`,
+# so Spice cannot tell its padding from data and keeps it.
+name: mssql-utf8-char
+duration: 40s
+description: >
+  A `CHAR` column in a UTF-8 collation of Microsoft SQL Server is served
+  without its padding, as other `CHAR` columns are.
+
+sources:
+  mssql:
+    kind: docker
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    ports: [1433]
+    env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: '1StrongPwd!!' }
+    ready: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q 'SELECT 1'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mssql-utf8-char
+  datasets:
+    - from: mssql:v
+      name: v
+      params:
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: sa
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+
+steps:
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -I <<'SQL'
+        CREATE DATABASE [${sources.mssql.namespace}];
+        GO
+        USE [${sources.mssql.namespace}];
+        CREATE TABLE v (id INT PRIMARY KEY, c8 CHAR(20) COLLATE Latin1_General_100_CI_AS_SC_UTF8);
+        INSERT INTO v VALUES (1, 'plain'), (2, NULL);
+        GO
+        SQL
+  - start: {}
+  - query: SELECT id FROM v WHERE c8 = 'plain'
+    expect: { rows: [['1']] }
