@@ -11,7 +11,8 @@ description: >
   client with its status and message, streamed or not, and so does an error it sends in
   the middle of a streamed answer. A model with a wrong key, or
   one the central runtime does not serve, does not load, and names why. After the
-  central runtime is killed a request fails with a message that names the model, and once it is back the next one
+  central runtime is killed a request to any API fails with a message that names the model and not
+  the endpoint's address, and once it is back the next one
   succeeds without a restart of the application's runtime. A mock server stands in
   only for the provider behind the central runtime.
 
@@ -216,6 +217,61 @@ steps:
       status: 500
       json:
         - { pointer: /error, equals: "Failed to run model 'm': Spice could not reach the model's endpoint. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models" }
+  # Every other API says the same, and none names the endpoint's address.
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json }
+      body: '{"model": "m", "max_tokens": 9, "messages": [{"role": "user", "content": "down"}]}'
+    expect:
+      status: 500
+      json:
+        - { pointer: /error/message, equals: "Failed to run model 'm': Spice could not reach the model's endpoint. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models" }
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json }
+      body: '{"model": "m", "max_tokens": 9, "stream": true, "messages": [{"role": "user", "content": "down"}]}'
+    expect:
+      status: 500
+      json:
+        - { pointer: /error/message, equals: "Failed to run model 'm': Spice could not reach the model's endpoint. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models" }
+  - http:
+      method: POST
+      path: /v1beta/models/m:generateContent
+      headers: { content-type: application/json }
+      body: '{"contents": [{"role": "user", "parts": [{"text": "down"}]}]}'
+    expect:
+      status: 503
+      json:
+        - { pointer: /error/message, equals: "Failed to run model 'm': Spice could not reach the model's endpoint. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models" }
+  - http:
+      method: POST
+      path: /v1/nsql
+      headers: { content-type: application/json }
+      body: '{"model": "m", "query": "How many orders are there?"}'
+    expect:
+      status: 500
+      body-contains: "Failed to run model 'm': Spice could not reach the model's endpoint. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"
+      body-lacks: '127\.0\.0\.1'
+  - http:
+      method: POST
+      path: /v1/decisions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "input": "hi", "questions": [{"type": "predicate", "name": "greeting", "instructions": "Is it a greeting?"}]}'
+    expect:
+      status: 503
+      json:
+        - { pointer: /error/message, equals: "Failed to run model 'm': Spice could not reach the model's endpoint. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models" }
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: application/json }
+      body: '{"sql": "SELECT ai(''hi'', ''m'') AS a"}'
+    expect:
+      status: 400
+      body-contains: "Failed to run model 'm': Spice could not reach the model's endpoint. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"
+      body-lacks: '127\.0\.0\.1'
   - start: { ready: false }
     on: upstream
   - http:

@@ -51,7 +51,7 @@ use async_openai::types::chat::{
     ResponseFormat, ResponseFormatJsonSchema,
 };
 use async_trait::async_trait;
-use chat_api::{ApiErrorKind, Chat};
+use chat_api::{ApiErrorKind, Chat, endpoint_failure_message};
 use evaluate_api::{
     Answer, Error, Evaluate, EvaluateRequest, EvaluateResponse, Question, Result, Usage,
     check_answers,
@@ -376,6 +376,7 @@ impl Evaluate for ChatEvaluator {
 /// The kind is read by [`ApiErrorKind::of`], the same reading `/v1/chat/completions`
 /// takes of the same failure.
 fn chat_error(model: &str, error: OpenAIError) -> Error {
+    let endpoint_failure = endpoint_failure_message(model, &error);
     let model = model.to_string();
     match error {
         OpenAIError::InvalidArgument(message) => Error::InvalidRequest { model, message },
@@ -411,11 +412,11 @@ fn chat_error(model: &str, error: OpenAIError) -> Error {
         },
         OpenAIError::Reqwest(e) => Error::ServiceUnavailable {
             model,
-            message: e.to_string(),
+            message: endpoint_failure.unwrap_or_else(|| e.to_string()),
         },
         other => Error::ModelCallFailed {
             model,
-            source: Box::new(other),
+            source: endpoint_failure.map_or_else(|| Box::new(other) as _, Into::into),
         },
     }
 }
@@ -954,6 +955,26 @@ mod tests {
         // The reply answers only the other questions, so it parses in one attempt only
         // when the one-option choice was not asked.
         assert_eq!(chat.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_answer_is_not_quoted() {
+        let chat = ScriptedChat::new([Err(OpenAIError::JSONDeserialize(
+            serde_json::from_str::<serde_json::Value>("<html>").expect_err("invalid JSON"),
+            "<html>".to_string(),
+        ))]);
+        let evaluator = evaluator(&chat);
+        let error = evaluator
+            .evaluate(request())
+            .await
+            .expect_err("provider error");
+        assert!(matches!(error, Error::ModelCallFailed { .. }), "{error:?}");
+        assert!(
+            error.to_string().ends_with(
+                "the model's endpoint sent a response that Spice could not read. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"
+            ),
+            "{error}"
+        );
     }
 
     #[tokio::test]

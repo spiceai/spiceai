@@ -167,6 +167,7 @@ impl Translator {
 struct State {
     chunks: ChatCompletionResponseStream,
     translator: Option<Translator>,
+    model: String,
 }
 
 /// `chunks`, a chat completion's stream, as a stream of Gemini responses of `model`. An error
@@ -177,7 +178,8 @@ pub fn response_stream(
 ) -> GenerateContentStream {
     let state = State {
         chunks,
-        translator: Some(Translator::new(model, response_id())),
+        translator: Some(Translator::new(model.clone(), response_id())),
+        model,
     };
     Box::pin(futures::stream::unfold(state, |mut state| async move {
         loop {
@@ -190,7 +192,7 @@ pub fn response_stream(
                 }
                 Some(Err(error)) => {
                     state.translator = None;
-                    return Some((Err(gemini_error(error)), state));
+                    return Some((Err(gemini_error(&state.model, error)), state));
                 }
                 None => {
                     let last = state.translator.take()?.end();

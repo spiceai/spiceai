@@ -357,6 +357,29 @@ impl ApiErrorKind {
     }
 }
 
+/// What a client is told when `model`'s endpoint gave no answer to pass on, or `None` when
+/// `error` is not such a failure.
+///
+/// The error's own text can name the endpoint's address or quote its response, which a client
+/// of this runtime may not know, so the message leaves it out. `runtime.task_history` has it.
+#[must_use]
+pub fn endpoint_failure_message(model: &str, error: &OpenAIError) -> Option<String> {
+    let cause = match error {
+        OpenAIError::Reqwest(e) if e.is_timeout() => "the model's endpoint did not answer in time",
+        OpenAIError::Reqwest(e) if e.is_connect() => "Spice could not reach the model's endpoint",
+        OpenAIError::Reqwest(_) => {
+            "the connection to the model's endpoint failed before its answer was complete"
+        }
+        OpenAIError::JSONDeserialize(..) => {
+            "the model's endpoint sent a response that Spice could not read"
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "Failed to run model '{model}': {cause}. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"
+    ))
+}
+
 #[derive(Default)]
 pub struct QueryGenerationContext {
     pub failed_attempts: Vec<FailedAttempt>,

@@ -20,7 +20,7 @@ use async_openai::error::OpenAIError;
 use async_openai::types::chat::{
     ChatCompletionMessageToolCalls, CompletionUsage, CreateChatCompletionResponse, FinishReason,
 };
-use chat_api::ApiErrorKind;
+use chat_api::{ApiErrorKind, endpoint_failure_message};
 use messages_api::types::{ContentBlock, Message, StopReason, ThinkingDisplay, Usage};
 use messages_api::{ErrorType, MessagesError};
 use rand::distr::Alphanumeric;
@@ -207,9 +207,9 @@ pub fn message(
     })
 }
 
-/// `error`, a chat completion's error, as a Messages API error of the same kind.
+/// `error`, a chat completion's error from `model`, as a Messages API error of the same kind.
 #[must_use]
-pub fn messages_error(error: OpenAIError) -> MessagesError {
+pub fn messages_error(model: &str, error: OpenAIError) -> MessagesError {
     match error {
         OpenAIError::InvalidArgument(message) => MessagesError::invalid_request(message),
         OpenAIError::ApiError(api_error) => {
@@ -225,6 +225,8 @@ pub fn messages_error(error: OpenAIError) -> MessagesError {
             };
             MessagesError::new(error_type, api_error.message)
         }
-        other => MessagesError::api(other.to_string()),
+        other => MessagesError::api(
+            endpoint_failure_message(model, &other).unwrap_or_else(|| other.to_string()),
+        ),
     }
 }

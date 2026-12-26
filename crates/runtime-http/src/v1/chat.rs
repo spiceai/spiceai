@@ -43,7 +43,7 @@ use axum::{
 use event_stream::get_event_stream;
 use futures::StreamExt;
 use http::HeaderValue;
-use llms::chat::{ApiErrorKind, Chat};
+use llms::chat::{ApiErrorKind, Chat, endpoint_failure_message};
 use model_capabilities::{Capability, CapabilityStore, Refusal, require};
 use runtime::model::LLMChatCompletionsModelStore;
 use runtime::status::RuntimeStatus;
@@ -507,34 +507,15 @@ pub fn openai_error_to_response(model: &str, e: OpenAIError) -> Response {
         }
         e => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": unanswered_message(model, &e) })),
+            Json(serde_json::json!({
+                "error": endpoint_failure_message(model, &e).unwrap_or_else(|| {
+                    "An internal server error occurred while processing the chat completion."
+                        .to_string()
+                })
+            })),
         )
             .into_response(),
     }
-}
-
-/// What a client is told when a model's endpoint gave no answer to pass on.
-///
-/// The runtime log has the whole error. It can name the endpoint's address, which a client of
-/// this runtime may not know, so the message leaves the error's own text out.
-fn unanswered_message(model: &str, e: &OpenAIError) -> String {
-    let cause = match e {
-        OpenAIError::Reqwest(e) if e.is_timeout() => "the model's endpoint did not answer in time",
-        OpenAIError::Reqwest(e) if e.is_connect() => "Spice could not reach the model's endpoint",
-        OpenAIError::Reqwest(_) => {
-            "the connection to the model's endpoint failed before its answer was complete"
-        }
-        OpenAIError::JSONDeserialize(..) => {
-            "the model's endpoint sent a response that Spice could not read"
-        }
-        _ => {
-            return "An internal server error occurred while processing the chat completion."
-                .to_string();
-        }
-    };
-    format!(
-        "Failed to run model '{model}': {cause}. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"
-    )
 }
 
 #[cfg(test)]

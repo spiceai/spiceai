@@ -428,6 +428,7 @@ fn event_value(event: &StreamEvent) -> Result<Value, MessagesError> {
 struct State {
     chunks: ChatCompletionResponseStream,
     translator: Option<Translator>,
+    model: String,
     queue: VecDeque<Result<Value, MessagesError>>,
 }
 
@@ -446,7 +447,8 @@ pub fn message_stream(
 ) -> MessageStream {
     let state = State {
         chunks,
-        translator: Some(Translator::new(model, thinking)),
+        translator: Some(Translator::new(model.clone(), thinking)),
+        model,
         queue: VecDeque::new(),
     };
     Box::pin(futures::stream::unfold(state, |mut state| async move {
@@ -465,7 +467,9 @@ pub fn message_stream(
                 },
                 Some(Err(error)) => {
                     state.translator = None;
-                    state.queue.push_back(Err(messages_error(error)));
+                    state
+                        .queue
+                        .push_back(Err(messages_error(&state.model, error)));
                 }
                 None => match state.translator.take().map(Translator::end) {
                     Some(Ok(events)) => state.queue(&events),
