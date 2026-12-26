@@ -59057,6 +59057,13 @@ impl CayenneTableProvider {
         drop(owned_guard);
         let staged = self.encode_inline_flush(&capture).await;
         let guard = self.write_lock_arc().lock_owned().await;
+        // The instance that writes now flushes these rows.
+        if self.only_follows() {
+            if let Ok(staged) = staged {
+                self.discard_staged_inline_flush(staged).await;
+            }
+            return Ok(InlineFlushOutcome::default());
+        }
         let staged = staged?;
         let still_holds = match self
             .inline_flush_capture_still_holds(&capture, &staged)
@@ -59087,6 +59094,11 @@ impl CayenneTableProvider {
     /// Step 1 of [`Self::flush_inline_corpus`]: the rows to flush and the entries
     /// that hold them, read under `write_lock`.
     async fn capture_inline_flush(&self) -> Result<InlineFlushCaptured> {
+        // Another instance moves the rows now. The shared catalog may be ahead of
+        // the state this table adopted, so its row counts must not come from there.
+        if self.only_follows() {
+            return Err(self.stopped_writing().into());
+        }
         self.ensure_publication_outcome_known()?;
         // The view this captures is what readers see. A write whose publish
         // waits for its commit has buffered entries readers do not see yet:

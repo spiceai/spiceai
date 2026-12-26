@@ -508,11 +508,19 @@ async fn a_writers_scan_after_its_lease_is_lost_leaves_the_adopted_state_whole()
     assert_each_once(&served, 30, "the query behind it");
 }
 
-/// A checkpoint the writer had queued runs once its table has adopted the state
-/// after a takeover, and the shared state has moved on to a flush. It leaves
-/// the table's count of buffered rows as adopted.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_former_writers_queued_checkpoint_leaves_the_adopted_state_whole() {
+/// How far a former writer's checkpoint was when the takeover came.
+#[derive(Clone, Copy, PartialEq)]
+enum Checkpoint {
+    Queued,
+    Encoding,
+    /// Part of another write, such as a delete.
+    OfAWrite,
+}
+
+/// Every row is served once if a checkpoint of the former writer ends after the
+/// query's table has adopted the state after a takeover, and the shared state
+/// has moved on to a flush. It ends without an error, except as part of a write.
+async fn serves_every_row_once_past(checkpoint: Checkpoint) {
     let Pair {
         writer,
         written,
@@ -520,7 +528,22 @@ async fn a_former_writers_queued_checkpoint_leaves_the_adopted_state_whole() {
         ..
     } = writer_and_replica().await;
     written.set_replica_view_lag(Duration::ZERO);
+    let running = if checkpoint == Checkpoint::Encoding {
+        let mut hold = written.hold_inline_flush_encode().await;
+        let table = Arc::clone(&written);
+        let flush = tokio::spawn(async move {
+            let guard = table.write_lock_arc().lock_owned().await;
+            table
+                .flush_inline_corpus(InlineFlushLocking::Owned(guard))
+                .await
+        });
+        hold.wait_until_reached().await.expect("the flush encodes");
+        Some((hold, flush))
+    } else {
+        None
+    };
     let table = Arc::clone(&written);
+    let (ended, end) = tokio::sync::oneshot::channel();
     *written.test_pre_scan_view_admission_hook.lock() = Some(Box::new(move || {
         Box::pin(async move {
             let follow = || async {
@@ -538,19 +561,41 @@ async fn a_former_writers_queued_checkpoint_leaves_the_adopted_state_whole() {
                 .expect("adopt the state after the takeover");
             assert_eq!(next.checkpoint_inlined_data().await.expect("flush"), 30);
             follow().await;
-            let queued = table.write_lock_arc().lock_owned().await;
-            table
-                .checkpoint_inlined_data_if_memtable_pressure_exceeded(queued)
-                .await
-                .expect("the queued checkpoint ends");
+            let guard = table.write_lock_arc();
+            let result = if let Some((hold, flush)) = running {
+                drop(hold);
+                flush.await.expect("the flush ends").map(|_| ())
+            } else if checkpoint == Checkpoint::Queued {
+                table
+                    .checkpoint_inlined_data_if_memtable_pressure_exceeded(guard.lock_owned().await)
+                    .await
+                    .map(|_| ())
+            } else {
+                let _guard = guard.lock().await;
+                table.checkpoint_inlined_data().await.map(|_| ())
+            };
+            let _ = ended.send(result.is_ok());
         })
     }));
     assert!(written.table_writes.suspend(), "the gate was open");
-    assert_each_once(&ids(&writer).await, 30, "after the queued checkpoint");
-    assert!(
-        written.test_pre_scan_view_admission_hook.lock().is_none(),
-        "the takeover ran"
-    );
+    assert_each_once(&ids(&writer).await, 30, "after the checkpoint");
+    let ended_well = end.await.expect("the takeover ran");
+    assert_eq!(ended_well, checkpoint != Checkpoint::OfAWrite);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_former_writers_queued_checkpoint_leaves_the_adopted_state_whole() {
+    serves_every_row_once_past(Checkpoint::Queued).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_former_writers_running_flush_leaves_the_adopted_state_whole() {
+    serves_every_row_once_past(Checkpoint::Encoding).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_former_writers_write_leaves_the_adopted_state_whole() {
+    serves_every_row_once_past(Checkpoint::OfAWrite).await;
 }
 
 /// The table as a change batch keeps it for the queries that must not read
