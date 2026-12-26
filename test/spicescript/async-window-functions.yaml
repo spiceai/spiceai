@@ -1,0 +1,63 @@
+name: async-window-functions
+duration: 20s
+description: An async query on a cluster returns the same window values as a synchronous one.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: async-window-functions
+  datasets:
+    - from: 'file://${sources.lake.path}/t/'
+      name: t
+      params: { file_format: parquet }
+
+defaults:
+  cluster: { executors: 1 }
+
+steps:
+  # t has the ids 1 to 40.
+  - generate:
+      lake:
+        table: t
+        rows: 40
+        seed: 21
+        primary-key: id
+        format: parquet
+        files: 1
+        columns:
+          - { name: id, sequence: 1 }
+  - start: {}
+
+  # FILTER
+  - query: SELECT id, count(*) FILTER (WHERE id > 38) OVER (ORDER BY id) AS r FROM t ORDER BY id DESC LIMIT 1
+    expect: { rows: [['40', '2']] }
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT id, count(*) FILTER (WHERE id > 38) OVER (ORDER BY id) AS r FROM t ORDER BY id DESC LIMIT 1"}' }
+    expect: { status: 202 }
+    capture: { filter: /query_id }
+
+  # IGNORE NULLS
+  - query: SELECT id, lag(CASE WHEN id = 4 THEN id END) IGNORE NULLS OVER (ORDER BY id) AS r FROM t ORDER BY id DESC LIMIT 1
+    expect: { rows: [['40', '4']] }
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT id, lag(CASE WHEN id = 4 THEN id END) IGNORE NULLS OVER (ORDER BY id) AS r FROM t ORDER BY id DESC LIMIT 1"}' }
+    expect: { status: 202 }
+    capture: { ignore_nulls: /query_id }
+
+  # Two windows in opposite orders
+  - query: SELECT id, lead(m) OVER (ORDER BY id DESC) AS r FROM (SELECT id, max(id) OVER (ORDER BY id) AS m FROM t) ORDER BY id LIMIT 1 OFFSET 1
+    expect: { rows: [['2', '1']] }
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT id, lead(m) OVER (ORDER BY id DESC) AS r FROM (SELECT id, max(id) OVER (ORDER BY id) AS m FROM t) ORDER BY id LIMIT 1 OFFSET 1"}' }
+    expect: { status: 202 }
+    capture: { opposite: /query_id }
+
+  - http: { method: GET, path: '/v1/queries/${captured.filter}/results' }
+    expect: { status: 200, json: [{ pointer: /data_array, type: array, length: 1 }, { pointer: /data_array/0/id, equals: 40 }, { pointer: /data_array/0/r, equals: 2 }] }
+    eventually: 5s
+  - http: { method: GET, path: '/v1/queries/${captured.ignore_nulls}/results' }
+    expect: { status: 200, json: [{ pointer: /data_array, type: array, length: 1 }, { pointer: /data_array/0/id, equals: 40 }, { pointer: /data_array/0/r, equals: 4 }] }
+    eventually: 5s
+  - http: { method: GET, path: '/v1/queries/${captured.opposite}/results' }
+    expect: { status: 200, json: [{ pointer: /data_array, type: array, length: 1 }, { pointer: /data_array/0/id, equals: 2 }, { pointer: /data_array/0/r, equals: 1 }] }
+    eventually: 5s

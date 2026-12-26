@@ -118,7 +118,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `23fb8e4b7423d6c1ef0f4f944f50178f2ed6c824` | `spiceai-55` |
+| [datafusion](#datafusion) | `b843fa8c49406aadeae3376a6131936cc0ec04c1` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d16a4c825c011b1e4bb96f997a2f1cf27e8faa64` | `spiceai-55` |
@@ -362,12 +362,21 @@ aggregation admit floats by the total order, for `min`, `max` and `DISTINCT` ove
 #361, which contains #360, keeps the statistics of a Parquet file that stores a column as another type only
 where a cast keeps the order, backports apache/datafusion#26280, apache/datafusion#25228,
 apache/datafusion#25242 and apache/datafusion#27546 for files with NULL or without bounds or null counts, and
-counts the offset of a time zone in a comparison; and #363 backports apache/datafusion#27163, which keeps the
+counts the offset of a time zone in a comparison; #363 backports apache/datafusion#27163, which keeps the
 declared order of a Parquet file only where its row groups prove it, and apache/datafusion#24525, which does
-not use the deprecated bounds of strings and binary values, and extends the latter to unsigned integers. Of
-these only #361 changes a manifest: it adds
+not use the deprecated bounds of strings and binary values, and extends the latter to unsigned integers;
+#365 adds up the rows that nested windows read ahead under a limit, with a part of apache/datafusion#26773,
+and lets an aggregate with one grouping set over an unbounded ordered input use its order; #366 backports
+upstream's changes that let a sort hand its memory to the merge, so that it spills where it failed before; #369 backports
+apache/datafusion#27207, which keeps the `FILTER`, the `IGNORE NULLS` and the direction of a window in a
+serialized plan; #373 backports apache/datafusion#27118, which keeps the columns of the filter that a TopK
+pushes into a scan; #374 backports apache/datafusion#27222 and, adapted, apache/datafusion#27066, which
+keep the conditions of inner joins and their NULL semantics; #376 keeps the declared order of the groups when
+an aggregate over a bounded input spills; #380 backports apache/datafusion#27597 and apache/datafusion#27620, which keep
+the sort keys behind a column that is not unique; and #382 puts the arguments of a call of a table
+function into its plan and the hash of the plan. Of these only #361 changes a manifest: it adds
 `datafusion-expr-common` to `datafusion-datasource-parquet`. The pin is the merge commit of the last of them
-(`23fb8e4b7423d6c1ef0f4f944f50178f2ed6c824`).
+(`b843fa8c49406aadeae3376a6131936cc0ec04c1`).
 Outside the six files #298 resolved by hand, every Spice patch's diff against `55.3.0` is line for line
 its diff against `55.2.0`. Of those six, #251 keeps its empty-file rule beside upstream's null-partition
 statistics (apache/datafusion#26310), and #277's ordered *partial* path is replaced by upstream's
@@ -603,6 +612,14 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | Unparser: a `CASE` whose operand or `ELSE` cannot be written as SQL is an error (`546f1b3e5`, #15538) | The operand or the `ELSE` is left out without an error, so `CASE x WHEN 1 …` reaches the source as `CASE WHEN 1 …` and a missing `ELSE` gives NULL | silent (wrong data) | `crates/data_components/src/federation.rs::tests::a_case_with_an_operand_or_else_that_has_no_sql_form_is_refused` |
 | Unparser: an `EXISTS`-style join whose inner side computes a volatile value is refused (`dd3ff4475`, `5bed62aae`, fork PR #271), and an aggregate, window or higher-order function counts as volatile when its signature says so (`Expr::is_volatile_node` in `expr/src/expr.rs`; `184497ab5`) | The source can run the inner side again for every outer row, so `c < ANY (SELECT random() FROM t)` compares each row with other values | silent (wrong data) | `test/spicescript/unparse-projected-exists.yaml`, steps with `random()`; `crates/data_components/src/federation.rs::tests::an_exists_over_a_volatile_function_that_is_not_scalar_is_refused` for the other kinds of function |
 | BigQuery dialect: `date_part` of `doy`, `week` and `quarter` renders as `EXTRACT` with `DAYOFYEAR`, `ISOWEEK` and `QUARTER` (`bigquery_date_part_to_sql` in `unparser/dialect.rs`; `d5ba18b80`, spiceai/datafusion#219) | The call reaches BigQuery as `date_part(…)`, which it does not have. BigQuery's own `WEEK` starts on Sunday, so the plain name would give another week number with no error | silent (query failure) | `crates/runtime-datafusion/src/dialect/bigquery.rs::tests::the_wrapper_forwards_every_bigquery_specific_rendering` for `week`; `doy` and `quarter` are **GAP** — see [Open gaps](#open-gaps) |
+| Under a limit, the rows that nested windows read ahead add up, and a reversed `LAG` or `LEAD` reads ahead as the other one does (`limit_pushdown_past_window.rs` in `physical-optimizer`, `WindowUDFImpl::reversed_limit_effect` in `expr`); an aggregate with one grouping set over an unbounded ordered input still uses its order (`aggregates/mod.rs` in `physical-plan`; part of apache/datafusion#26773 and fixes of our own, spiceai/datafusion#365) | A window over a window whose frames reach following rows returns wrong values in the last rows of a `LIMIT` (#18024) | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_limit_over_nested_windows_keeps_the_rows_that_all_frames_reach`; `test/spicescript/limit-window-aggregate-semantics.yaml`, step on a window over a window; in the fork, `window_limits.slt` and `grouping.slt` |
+| A sort moves the memory of its runs to the merge and to the spill writer without freeing it (`MemoryPool::transfer` and `MergeMemoryPool` in `execution/src/memory_pool`, `sorts` in `physical-plan`), and semi, anti and mark sort-merge joins emit completed output early (`bitwise_stream.rs`); backports of apache/datafusion#23619, #23802, #24585, #24740, #23990, #25107, #25643, #26215, #25406, #25372, #25820, #26366, #26242, #27097, #26930, #26264, #28037, #28316, #28298, #28563 and #24685 (spiceai/datafusion#366) | A sort fails with `Resources exhausted` where it should spill, because another consumer takes the memory in between (#16222); such a join collects its output outside the memory limit | build, and silent for the joins | `cargo check`: the memory pools of `runtime`, `util` and `cayenne` override `MemoryPool::transfer`. **GAP** for the joins, and for a re-cut that keeps the method and drops the behaviour |
+| A window in a serialized plan keeps its `FILTER`, its `IGNORE NULLS` and that the planner reversed it (`PhysicalWindowExprNode` in `proto-models`, `windows/proto.rs` in `physical-plan`, `physical_plan/to_proto.rs` and `from_proto.rs` in `proto`; backport of apache/datafusion#27207, spiceai/datafusion#369) | An async query on a cluster returns the value without the `FILTER`, a `NULL` that `IGNORE NULLS` skips, or `LEAD` for `LAG` (#18050) | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_window_keeps_its_modifiers_in_a_serialized_plan`; `test/spicescript/async-window-functions.yaml`; in the fork, `function_calls.rs` |
+| The filter that a TopK pushes into a scan is rewritten from the outermost expression, so a sort key that contains another keeps the scan's columns (`remap_children` in `physical-expr/src/expressions/dynamic_filters/mod.rs`; backport of apache/datafusion#27118, spiceai/datafusion#373) | `ORDER BY ... LIMIT` over Parquet drops rows of the answer, or fails with `Invalid comparison operation`, when one sort key contains another (#18112) | silent (wrong data / query failure) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_top_k_whose_sort_key_contains_another_reads_the_right_columns`; in the fork, `dynamic_filter_pushdown_config.slt` |
+| An `=` does not become a key of a join that matches NULL with NULL, and inner joins that are rebuilt keep each condition and its NULL semantics (`extract_equijoin_predicate.rs` and `eliminate_cross_join.rs` in `optimizer`; backport of apache/datafusion#27222 and, adapted, of apache/datafusion#27066, spiceai/datafusion#374) | An `=` above a join on `IS NOT DISTINCT FROM` matches NULL with NULL (#18114); inner joins of three tables lose a condition or stop matching NULL with NULL (#18115) | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::rebuilt_inner_joins_keep_each_condition_and_its_null_semantics`; `test/spicescript/ordering-window-join-semantics.yaml`, the last four queries; in the fork, `joins.slt` and `join_is_not_distinct_from.slt` |
+| A `GROUP BY` that spills merges its groups in the order that the plan declares, and an aggregate that can spill declares no order by an expression over its keys, so the plan sorts, also if nothing spills; over an unbounded input it still declares that order, and a spill can break it (`spill_ordering` and `compute_properties` in `physical-plan/src/aggregates/mod.rs`, `sort_pushdown.rs` in `physical-optimizer`; spiceai/datafusion#376) | `ORDER BY ... LIMIT` over a `GROUP BY` of sorted input returns rows of later groups when the `GROUP BY` spills (#18046, #18069) | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::groups_that_spill_keep_the_order_that_the_plan_declares`; in the fork, `ordered_aggregate_spill.slt` |
+| A projection keeps the unique columns of its input at their new positions, and a `UNIQUE` constraint with a nullable column does not make rows unique for an order (`equivalence/properties/mod.rs` in `physical-expr`, `functional_dependencies.rs` in `common`; backport of apache/datafusion#27597 and apache/datafusion#27620, spiceai/datafusion#380) | An outer `ORDER BY` over a subquery with `GROUP BY` and `LIMIT` is ignored, and with an outer `LIMIT` the wrong rows come back (#18231) | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::sort_keys_behind_a_column_that_is_not_unique_are_kept`; in the fork, `order.slt` |
+| The plan has the arguments of a call of a table function: the scan of a call that uses no column of another table is named after its arguments, with a hash of them where their text can stand for others, and `TableFunctionApply` compares and hashes all arguments (`call_arguments`). Two calls that differ only in the type of a literal inside a subquery can still share a cache entry (`table_function_scan_name` in `sql/src/relation/mod.rs`, `sql/src/relation/join.rs`, `expr/src/table_function.rs`; spiceai/datafusion#382) | The SQL results cache, whose key is a hash of the plan, answers `LATERAL generate_series(1, 3)` with the rows of `(1, 2)`, and the same for nested arguments and for a constant argument of a call that uses a column of another table (#18329) | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::calls_of_a_table_function_with_other_arguments_have_other_plans`; `test/spicescript/results-cache-table-functions.yaml`; in the fork, `user_defined_table_functions.rs` and `table_functions.slt` |
 
 ## arrow-rs
 
@@ -1399,7 +1416,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**149 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**150 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1584,7 +1601,7 @@ They are not equal in consequence; this is the order to close them in.
 
     None of these guards exists yet. Except for the recursive CTE, each would be a new case in
     `crates/data_components/src/federation.rs`, beside the unparser guards there.
-16. `datafusion` planning and execution patches whose loss fails a query or stops `spiced`, six rows:
+16. `datafusion` planning and execution patches whose loss fails a query or stops `spiced`, seven rows:
     - function arguments given by name, and an optional one left out in the middle, two rows:
       `ai_if(x, 'c', on_error => 'null')` fails to plan, or reads `'null'` as the model's name.
       `crates/runtime-decide/tests/decisions.rs::named_options_are_never_confused` checks both, but
@@ -1599,6 +1616,10 @@ They are not equal in consequence; this is the order to close them in.
       dropped.
     - a join drops a schema metadata key its inputs disagree on: without that, swapping the inputs
       fails the optimizer's schema check. A guard needs two inputs with conflicting metadata and a swap.
+    - a sort hands its memory to the merge and the spill writer (spiceai/datafusion#366). The compiler
+      sees a lost `MemoryPool::transfer`, but not a sort that stops using it. A guard needs a sort near
+      its memory limit beside a consumer that takes what the sort frees. The early output of semi, anti
+      and mark sort-merge joins needs a memory measurement around such a join.
 17. `vortex` one-shot result channels on the single-runtime path and for segment reads, two rows —
     a cancelled query can crash `spiced`, the hazard `crates/cayenne/tests/vortex_task_cancellation.rs`
     guards for tasks spawned on Tokio. That test reaches neither: Spice does not use the
