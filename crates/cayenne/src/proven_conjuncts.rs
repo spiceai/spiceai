@@ -246,6 +246,19 @@ fn narrowed(
             .data()?;
         remapped.push(ProjectionExpr::new(expr, projected.alias.clone()));
     }
+    // A projection that passes the narrowed input through unchanged would only
+    // stand between the operators above and the scan.
+    let identity = remapped.len() == pushed.schema().fields().len()
+        && remapped.iter().enumerate().all(|(at, projected)| {
+            projected
+                .expr
+                .downcast_ref::<Column>()
+                .is_some_and(|column| column.index() == at)
+        })
+        && pushed.schema() == projection.schema();
+    if identity {
+        return Ok(Some(pushed));
+    }
     let result = ProjectionExec::try_new_with_schema_metadata(
         remapped,
         pushed,
