@@ -2623,7 +2623,7 @@ mod tests {
         }
         .encode_to_vec();
         let decoded = crate::proto::IndexRun::decode(old.as_slice()).expect("old layout decodes");
-        assert!(decoded.covers.is_empty());
+        assert_eq!(decoded.covers, Vec::<String>::new());
 
         let mut state = DatasetState::default();
         state.apply(&one(create_at("t"))).expect("create");

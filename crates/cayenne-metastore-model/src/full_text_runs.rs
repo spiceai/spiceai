@@ -300,7 +300,7 @@ impl Model for Protocol {
             store: A,
             registered: A,
             old_layout: true,
-            ..fresh.clone()
+            ..fresh
         };
         vec![fresh, old_layout]
     }
