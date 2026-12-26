@@ -193,11 +193,12 @@ impl Rewrite {
     }
 }
 
-/// Two files of rows that do not compress, large enough for a small-file pass.
+/// Four files of rows that do not compress: each of them small, and together
+/// enough for a small-file pass.
 async fn insert_filler(provider: &CayenneTableProvider) {
-    for file in 0..2 {
-        let start = FILLER + file * 20_000;
-        let rows: Vec<(i64, i64)> = (start..start + 20_000)
+    for file in 0..4 {
+        let start = FILLER + file * 10_000;
+        let rows: Vec<(i64, i64)> = (start..start + 10_000)
             .map(|id| (id, id.wrapping_mul(0x1E37_79B9_7F4A_7C15).rotate_left(29)))
             .collect();
         insert(provider, &rows).await;
