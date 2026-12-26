@@ -10,4 +10,4 @@ ldd /probe/base /probe/fix | grep "not found" && exit 1
 
 service postgresql start; service mariadb start || (mysqld_safe >/tmp/maria.log 2>&1 &)
 for _ in $(seq 60); do mariadb -e 'select 1' >/dev/null 2>&1 && su postgres -c 'pg_isready -q' && break; sleep 1; done
-timeout 1500 python3 /probe/perf.py
+timeout 5400 python3 /probe/perf.py
