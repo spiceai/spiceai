@@ -11333,13 +11333,18 @@ mod text_runs {
                 .init()
                 .await
                 .expect("init the replica's catalog");
-            let replica =
-                CayenneTableProviderBuilder::new(Arc::new(replica_catalog), ctx.runtime_env())
-                    .with_object_store(Fixture::store_config(&bucket, &data_url))
-                    .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
-                    .open(name)
-                    .await
-                    .expect("open the replica's table");
+            // A runtime of its own, as another instance has: the replica's
+            // uploads then go through its own store, which a non-writer gates.
+            let replica_ctx = SessionContext::new();
+            let replica = CayenneTableProviderBuilder::new(
+                Arc::new(replica_catalog),
+                replica_ctx.runtime_env(),
+            )
+            .with_object_store(Fixture::store_config(&bucket, &data_url))
+            .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+            .open(name)
+            .await
+            .expect("open the replica's table");
             assert!(
                 replica.serves_from_writer(),
                 "precondition: the replica does not write the table"
