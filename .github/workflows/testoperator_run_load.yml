@@ -291,3 +291,7 @@ jobs:
           MONGODB_HOST: ${{ vars.TEST_MONGODB_HOST }}
           MONGODB_PASSWORD: ${{ secrets.TEST_MONGODB_PASSWORD }}
           SPICEAI_BENCHMARK_METRICS_KEY: ${{ secrets.SPICEAI_BENCHMARK_METRICS_KEY }}
+
+      - name: Remove the SQL Server TPC-DS container
+        if: ${{ always() && contains(github.event.inputs.spicepod_path, 'mssql') && github.event.inputs.query_set == 'tpcds' }}
+        run: docker rm -f mssql-tpcds

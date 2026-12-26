@@ -773,6 +773,10 @@ jobs:
           SCYLLADB_KEYSPACE: ${{ contains(github.event.inputs.spicepod_path, 'scylladb') && 'tpch_sf1' || '' }}
           CHBENCH_PG_HOST: 127.0.0.1
 
+      - name: Remove the SQL Server TPC-DS container
+        if: ${{ always() && contains(github.event.inputs.spicepod_path, 'mssql') && github.event.inputs.query_set == 'tpcds' }}
+        run: docker rm -f mssql-tpcds
+
       # The `-vnext` configs keep their `runtime.state` under
       # `s3://benchmarks/cayenne-object-native-state/<run id>-<attempt>/` (testoperator resolves both) in the
       # shared `benchmarks` bucket, so this drops exactly this run's objects, never those of a run
