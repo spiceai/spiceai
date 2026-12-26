@@ -2217,34 +2217,30 @@ async fn files_grouped_by_partition_are_not_regrouped_by_statistics() {
     );
 }
 
-/// spiceai/datafusion#361, a backport of apache/datafusion#25228. A row group of
-/// only `NaN` has no minimum and maximum, and the file was given those of its
-/// other row groups.
+/// apache/datafusion#25228. When a row group had no minimum and maximum, the file was given
+/// those of its other row groups. The smallest and largest rows are in the group without them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_row_group_without_bounds_leaves_the_bounds_of_the_file_unknown() {
+    use datafusion::parquet::file::statistics::Statistics;
+
     let dir = tempfile::tempdir().expect("temporary directory");
     let path = dir.path().join("t.parquet");
     let ctx = spice_session(|_| {});
-    run_statements(
-        &ctx,
-        &[
-            &format!(
-                "COPY (SELECT b FROM (VALUES (1, 1.0::DOUBLE), (2, 2.0::DOUBLE), \
-                 (3, 'NaN'::DOUBLE), (4, 'NaN'::DOUBLE)) v(i, b) ORDER BY i) TO '{}' \
-                 STORED AS PARQUET OPTIONS ('format.max_row_group_size' '2')",
-                path.display()
-            ),
-            &format!(
-                "CREATE EXTERNAL TABLE no_bounds STORED AS PARQUET LOCATION '{}'",
-                path.display()
-            ),
-        ],
-    )
-    .await;
-    assert_eq!(
-        answer(&ctx, "SELECT max(b) FROM no_bounds").await,
-        Ok(owned(&["NaN"]))
+    let copy = format!(
+        "COPY (SELECT b FROM (VALUES (1, 10), (2, 20), (3, 5), (4, 200)) v(i, b) ORDER BY i) \
+         TO '{}' STORED AS PARQUET OPTIONS ('format.max_row_group_size' '2')",
+        path.display()
     );
+    run_statements(&ctx, &[&copy]).await;
+    let bounds = |min, max| Statistics::int64(min, max, None, Some(0), false);
+    replace_statistics(&path, &[bounds(Some(10), Some(20)), bounds(None, None)]);
+    create_parquet_table(&ctx, "no_bounds", &path).await;
+    for (sql, expected) in [
+        ("SELECT min(b) FROM no_bounds", "5"),
+        ("SELECT max(b) FROM no_bounds", "200"),
+    ] {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(&[expected])), "{sql}");
+    }
 }
 
 /// spiceai/datafusion#360 and spiceai/datafusion#361. The bounds of a file that
