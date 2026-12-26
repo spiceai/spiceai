@@ -1,0 +1,243 @@
+name: object-native-takeover-held-deletion-vector
+duration: 65s
+description: >
+  Two instances share one state location over a Debezium source. The writer is
+  killed while the deletion vector of an update is still uploading and another
+  commit of the same table has already landed. The instance that takes over
+  serves exactly PostgreSQL's rows, one per key (#17026, fixed by #17501).
+
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs }
+  # Instance A alone reaches the state location through this container, which
+  # runs the proxy of the first step.
+  cut:
+    kind: docker
+    image: docker.io/library/python:3.12-alpine
+    ports: [9000]
+    command: [sleep, infinity]
+    ready: 'true'
+  # One topic per run, which both instances read. Three listeners: Debezium,
+  # in a container, reaches the broker as host.docker.internal; spiced, on the
+  # host, as 127.0.0.1; rpk, in the broker's container, as 127.0.0.1:9093.
+  kafka:
+    kind: docker
+    shared: true
+    image: docker.redpanda.com/redpandadata/redpanda:v26.1.6
+    ports: [9092, 19092]
+    command: [redpanda, start, --smp, '1', --overprovisioned, --node-id, '0', --mode, dev-container,
+      --kafka-addr, 'internal://0.0.0.0:9092,external://0.0.0.0:19092,local://127.0.0.1:9093',
+      --advertise-kafka-addr, 'internal://host.docker.internal:${port.9092},external://127.0.0.1:${port.19092},local://127.0.0.1:9093']
+    ready: rpk cluster health | grep -E 'Healthy:.+true'
+  # Debezium Server publishing PostgreSQL's changes to Kafka.
+  dbz:
+    kind: docker
+    image: quay.io/debezium/server:3.1
+    host-network: true
+    command: [sleep, infinity]
+    ready: 'true'
+
+variants:
+  a:
+    spicepod: { runtime: { state: { params: { s3_endpoint: 'http://127.0.0.1:${sources.cut.port.9000}' } } } }
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-takeover-held-deletion-vector
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  # While /tmp/hold exists the proxy holds one upload of a deletion vector at a
+  # time. If a commit of `events` that A sends meanwhile succeeds, it writes
+  # /tmp/forced and never lets the upload go. After 3s without one it lets the
+  # upload through and holds the next.
+  - source-exec:
+      cut: >-
+        printf '%s\n'
+        'import asyncio, os, sys'
+        'holding = False'
+        'committed = asyncio.Event()'
+        'async def message(r):'
+        '    head = await r.readuntil(b"\r\n\r\n")'
+        '    n, chunked = 0, False'
+        '    for h in head.split(b"\r\n")[1:]:'
+        '        k, _, v = h.partition(b":")'
+        '        if k.lower() == b"content-length": n = int(v)'
+        '        if k.lower() == b"transfer-encoding": chunked = b"chunked" in v.lower()'
+        '    return head, n, chunked'
+        'async def body(r, w, n, chunked):'
+        '    while chunked:'
+        '        line = await r.readline()'
+        '        size = int(line.split(b";")[0], 16)'
+        '        w.write(line + await r.readexactly(size + 2))'
+        '        await w.drain()'
+        '        chunked = size > 0'
+        '    while n > 0:'
+        '        d = await r.read(min(n, 65536))'
+        '        if not d: raise EOFError'
+        '        w.write(d)'
+        '        await w.drain()'
+        '        n -= len(d)'
+        '    await w.drain()'
+        'async def hold():'
+        '    global holding'
+        '    holding = True'
+        '    committed.clear()'
+        '    try:'
+        '        await asyncio.wait_for(committed.wait(), 3)'
+        '    except asyncio.TimeoutError:'
+        '        holding = False'
+        '        return'
+        '    open("/tmp/forced", "w").close()'
+        '    await asyncio.sleep(3600)'
+        'async def handle(r, w):'
+        '    ur, uw = await asyncio.open_connection(sys.argv[1], int(sys.argv[2]))'
+        '    try:'
+        '        while True:'
+        '            head, n, chunked = await message(r)'
+        '            method, path, _ = head.split(b"\r\n")[0].split(b" ", 2)'
+        '            path = path.split(b"?")[0].decode()'
+        '            commit = method == b"PUT" and "/datasets/events" in path and path.endswith("/head") and holding'
+        '            if method == b"PUT" and "/deletions/" in path and not holding and os.path.exists("/tmp/hold"):'
+        '                await hold()'
+        '            uw.write(head)'
+        '            await body(r, uw, n, chunked)'
+        '            while True:'
+        '                rhead, rn, rchunked = await message(ur)'
+        '                w.write(rhead)'
+        '                status = int(rhead.split(b" ", 2)[1])'
+        '                if status >= 200: break'
+        '            if method == b"HEAD" or status in (204, 304): rn, rchunked = 0, False'
+        '            await body(ur, w, rn, rchunked)'
+        '            if commit and holding and status == 200: committed.set()'
+        '    except (asyncio.IncompleteReadError, EOFError, ConnectionError): pass'
+        '    finally:'
+        '        w.close()'
+        '        uw.close()'
+        'async def main():'
+        '    server = await asyncio.start_server(handle, "0.0.0.0", 9000, limit=1 << 20)'
+        '    await server.serve_forever()'
+        'asyncio.run(main())' > /tmp/forward.py &&
+        nohup python3 /tmp/forward.py ${sources.lake.container_ip} 9000 > /tmp/forward.log 2>&1 < /dev/null &
+        for i in $(seq 50); do nc -z 127.0.0.1 9000 && exit 0; sleep 0.1; done; cat /tmp/forward.log; exit 1
+    only: a
+
+  - source-exec:
+      src: |
+        CREATE TABLE events (id bigint PRIMARY KEY, v bigint NOT NULL);
+        ALTER TABLE events REPLICA IDENTITY FULL;
+        INSERT INTO events SELECT i, i FROM generate_series(1, 20000) AS i;
+    only: a
+  - source-exec:
+      dbz: >-
+        mkdir -p /tmp/${sources.src.namespace};
+        cd /debezium;
+        DEBEZIUM_SINK_TYPE=kafka
+        DEBEZIUM_SINK_KAFKA_PRODUCER_BOOTSTRAP_SERVERS=${sources.dbz.host_from_container}:${sources.kafka.port.9092}
+        DEBEZIUM_SINK_KAFKA_PRODUCER_KEY_SERIALIZER=org.apache.kafka.common.serialization.StringSerializer
+        DEBEZIUM_SINK_KAFKA_PRODUCER_VALUE_SERIALIZER=org.apache.kafka.common.serialization.StringSerializer
+        DEBEZIUM_SOURCE_CONNECTOR_CLASS=io.debezium.connector.postgresql.PostgresConnector
+        DEBEZIUM_SOURCE_OFFSET_STORAGE_FILE_FILENAME=/tmp/${sources.src.namespace}/offsets.dat
+        DEBEZIUM_SOURCE_OFFSET_FLUSH_INTERVAL_MS=0
+        DEBEZIUM_SOURCE_DATABASE_HOSTNAME=${sources.dbz.host_from_container}
+        DEBEZIUM_SOURCE_DATABASE_PORT=${sources.src.params.pg_port}
+        DEBEZIUM_SOURCE_DATABASE_USER=${sources.src.params.pg_user}
+        DEBEZIUM_SOURCE_DATABASE_PASSWORD=${sources.src.params.pg_pass}
+        DEBEZIUM_SOURCE_DATABASE_DBNAME=${sources.src.params.pg_db}
+        DEBEZIUM_SOURCE_TOPIC_PREFIX=${sources.src.namespace}
+        DEBEZIUM_SOURCE_TABLE_INCLUDE_LIST=public.events
+        DEBEZIUM_SOURCE_PLUGIN_NAME=pgoutput
+        DEBEZIUM_SOURCE_SLOT_NAME=dbz_${sources.src.namespace}
+        DEBEZIUM_SOURCE_PUBLICATION_NAME=dbz_${sources.src.namespace}
+        DEBEZIUM_FORMAT_VALUE=json
+        DEBEZIUM_FORMAT_KEY=json
+        QUARKUS_HTTP_PORT=${instance.port}
+        QUARKUS_LOG_FILE_ENABLE=false
+        nohup /debezium/run.sh > /proc/1/fd/1 2>&1 < /dev/null &
+    only: a
+  - source-query: { kafka: "rpk topic list -X brokers=127.0.0.1:9093 | awk '{ print $1 }' | grep -cxE '${sources.src.namespace}[.]public[.]events' || true" }
+    expect: { rows: [['1']] }
+    eventually: 90s
+    only: a
+  - start:
+      patch:
+        spicepod:
+          datasets: &debezium
+          - from: debezium:${sources.src.namespace}.public.events
+            name: events
+            params:
+              kafka_bootstrap_servers: 127.0.0.1:${sources.kafka.port.19092}
+              kafka_security_protocol: plaintext
+              batch_max_size: '200'
+            acceleration:
+              enabled: true
+              engine: cayenne
+              mode: file
+              refresh_mode: changes
+              primary_key: id
+              params: { cayenne_cdc_mem_tier_min_flush_bytes: '0' }
+    only: a
+  - query: SELECT count(*) AS n, sum(v) AS total FROM events
+    eventually: 120s
+    only: a
+  - start: { patch: { spicepod: { datasets: *debezium } } }
+    only: b
+  - query: SELECT count(*) AS n, sum(v) AS total FROM events
+    eventually: 120s
+    only: b
+
+  # Each update replaces about 670 rows held in files: few enough to be stored
+  # inline (at most 1024), and enough that their deletion vector is an object
+  # rather than part of the commit record (over 4 KiB).
+  - background:
+      id: writes
+      every: 400ms
+      source-exec:
+        src: UPDATE events SET v = v + 1 WHERE id % 30 = ${round} % 30
+    only: a
+  - sleep: 3s
+    only: a
+  - source-exec: { cut: touch /tmp/hold }
+    only: a
+  - source-query: { cut: 'test -e /tmp/forced && echo yes || echo no' }
+    expect: { rows: [['yes']] }
+    eventually: 120s
+    only: a
+  - kill-spiced: {}
+    only: a
+  - stop-background: writes
+    only: a
+
+  - source-exec:
+      src: |
+        UPDATE events SET v = -v WHERE id % 5 = 0;
+        DELETE FROM events WHERE id % 17 = 0;
+    only: b
+  - assert-log: { contains: "Dataset 'events' \\(cayenne\\) is now written by this instance" }
+    eventually: 120s
+    only: b
+  - query: SELECT id, v FROM events ORDER BY id, v
+    comparison: exact
+    eventually: 120s
+    only: b
+  - query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events
+    comparison: exact
+    eventually: 10s
+    only: b
