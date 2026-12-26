@@ -268,7 +268,8 @@ pub fn close_at_shutdown(close: impl Future<Output = ()> + Send + 'static) {
 }
 
 /// Close every source registered with [`close_at_shutdown`], and wait up to `timeout`
-/// for them. Returns how many had not closed by then.
+/// for them. Returns how many had not closed by then: they stay registered, because another
+/// runtime in the process may own them and have more time.
 pub async fn close_ended_sources(timeout: Duration) -> usize {
     let mut closing: futures::stream::FuturesUnordered<_> =
         std::mem::take(&mut *CLOSE_AT_SHUTDOWN.lock())
@@ -278,7 +279,9 @@ pub async fn close_ended_sources(timeout: Duration) -> usize {
         while futures::StreamExt::next(&mut closing).await.is_some() {}
     })
     .await;
-    closing.len()
+    let unclosed = closing.len();
+    CLOSE_AT_SHUTDOWN.lock().extend(closing);
+    unclosed
 }
 
 /// A stream of [`ChangeEnvelope`] items produced by a CDC connector.
@@ -3561,24 +3564,31 @@ mod close_at_shutdown_tests {
     use super::*;
 
     #[tokio::test]
-    async fn closes_each_ended_source_once_and_gives_up_on_one_that_hangs() {
+    async fn closes_each_ended_source_once_and_keeps_one_that_takes_longer() {
         let (sender, names) = std::sync::mpsc::channel();
         for name in ["first", "second"] {
             let sender = sender.clone();
             close_at_shutdown(async move { sender.send(name).expect("receiver is alive") });
         }
-        close_at_shutdown(std::future::pending());
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        close_at_shutdown(async move {
+            released.await.expect("released");
+            sender.send("slow").expect("receiver is alive");
+        });
         assert!(names.try_recv().is_err(), "nothing closes before shutdown");
 
         assert_eq!(
             close_ended_sources(Duration::from_secs(1)).await,
             1,
-            "gave up on the source that hangs"
+            "gave up on the slow source"
         );
         let mut closed: Vec<_> = names.try_iter().collect();
         closed.sort_unstable();
         assert_eq!(closed, ["first", "second"]);
 
+        release.send(()).expect("the slow source is still waiting");
+        assert_eq!(close_ended_sources(Duration::from_secs(1)).await, 0);
+        assert_eq!(names.try_iter().collect::<Vec<_>>(), ["slow"]);
         assert_eq!(close_ended_sources(Duration::from_secs(1)).await, 0);
         assert!(names.try_recv().is_err(), "a source is closed once");
     }

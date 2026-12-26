@@ -3209,6 +3209,11 @@ mod tests {
         hook.started.notified().await;
         drop(stream);
 
+        // Another runtime in the process shuts down first, and has less time.
+        assert_eq!(
+            cdc::close_ended_sources(Duration::from_millis(100)).await,
+            1
+        );
         let closing = tokio::spawn(cdc::close_ended_sources(Duration::from_secs(10)));
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!closing.is_finished(), "the commit has not ended");
