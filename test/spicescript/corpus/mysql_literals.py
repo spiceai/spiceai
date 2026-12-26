@@ -15,7 +15,12 @@
 """Writes mysql-literals.sql: postgres_literals.py's matrix for mysql-literals.yaml's
 MySQL table `m`, in literal forms both Spice and MySQL read the same way (bare
 numbers, quoted strings, DATE and TIMESTAMP keywords; MySQL has no NaN or
-infinities). Run: python3 mysql_literals.py > mysql-literals.sql"""
+infinities). Run: python3 mysql_literals.py > mysql-literals.sql
+
+The last section compares `s` with strings that hold a backslash. MySQL reads a
+backslash in a string literal as an escape, and Spice does not, so each of
+those queries gives MySQL its own text (`-- oracle-sql:`) that doubles every
+backslash and means the same string."""
 
 COLUMNS = {
     # column: values in ascending order, as literals; the smallest is also the
@@ -52,3 +57,48 @@ for col, values in COLUMNS.items():
     for a, b in zip(values, values[1:]):
         emit(f"SELECT id FROM m WHERE {col} IN ({a}, {b}) ORDER BY id;", col, [a, b])
         emit(f"SELECT id FROM m WHERE {col} BETWEEN {a} AND {b} ORDER BY id;", col, [a, b])
+
+
+# Strings that hold a backslash, as stored in `m.s` (rows 9 to 13).
+BACKSLASH_VALUES = ["a\\b", "\\", "a\\'b", "\\%", "\\_"]
+
+
+def spice_lit(value):
+    return "'" + value.replace("'", "''") + "'"
+
+
+def mysql_lit(value):
+    return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
+
+
+def like_pattern(value, escape):
+    """A LIKE pattern that matches exactly `value`, with `escape` as the escape character."""
+    out = value.replace(escape, escape + escape)
+    for wildcard in "%_":
+        out = out.replace(wildcard, escape + wildcard)
+    return out
+
+
+def emit_both(spice, mysql):
+    print(f"-- oracle-sql: {mysql}")
+    print(spice)
+
+
+print("\n-- s, with a backslash")
+for i, v in enumerate(BACKSLASH_VALUES):
+    other = BACKSLASH_VALUES[(i + 1) % len(BACKSLASH_VALUES)]
+    q = "SELECT id FROM m WHERE s {} ORDER BY id;"
+    emit_both(q.format(f"= {spice_lit(v)}"), q.format(f"= {mysql_lit(v)}"))
+    emit_both(q.format(f"<> {spice_lit(v)}"), q.format(f"<> {mysql_lit(v)}"))
+    emit_both(q.format(f"IN ({spice_lit(v)}, {spice_lit(other)})"),
+              q.format(f"IN ({mysql_lit(v)}, {mysql_lit(other)})"))
+    p = like_pattern(v, "\\")
+    emit_both(q.format(f"LIKE {spice_lit(p)}"), q.format(f"LIKE {mysql_lit(p)}"))
+    emit_both(q.format(f"LIKE {spice_lit(p)} ESCAPE {spice_lit(chr(92))}"),
+              q.format(f"LIKE {mysql_lit(p)} ESCAPE {mysql_lit(chr(92))}"))
+    # DataFusion refuses an escape character other than `\` before a wildcard
+    # ("LIKE does not support escape_char other than the backslash").
+    if "%" in v or "_" in v:
+        continue
+    p = like_pattern(v, "!")
+    emit_both(q.format(f"LIKE {spice_lit(p)} ESCAPE '!'"), q.format(f"LIKE {mysql_lit(p)} ESCAPE '!'"))
