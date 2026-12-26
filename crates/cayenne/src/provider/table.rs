@@ -107930,10 +107930,14 @@ mod tests {
                                 .expect("the inline rows")
                                 .1
                         }
-                        RowsKeptIn::Memory => provider
-                            .delete_mem_tier_rows(&filters, Some(&statement))
-                            .await
-                            .expect("the in-memory tier"),
+                        RowsKeptIn::Memory => {
+                            // A delete holds the table's write lock.
+                            let _write = provider.write_lock.lock().await;
+                            provider
+                                .delete_mem_tier_rows(&filters, Some(&statement))
+                                .await
+                                .expect("the in-memory tier")
+                        }
                     };
                     let warning = statement.uncounted_warning(&name);
                     let expected = if fails {
