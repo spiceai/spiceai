@@ -17,7 +17,6 @@ use arrow::array::{ArrayRef, RecordBatch};
 use arrow::compute::concat_batches;
 use arrow::row::{RowConverter, SortField};
 use arrow_schema::{DataType, FieldRef, Schema};
-use arrow_tools::record_batch::slice_memory_size;
 use datafusion::common::TableReference;
 use datafusion::common::{ParamValues, ScalarValue, metadata::ScalarAndMetadata};
 use itertools::Itertools;
@@ -40,7 +39,9 @@ use snafu::ResultExt;
 
 use super::SampleFrom;
 use super::random::MAX_RANDOM_SAMPLE_SCAN_ROWS;
-use crate::utils::{MAX_TOOL_RESULT_BYTES, collect_batches_bounded, copy_row, result_too_large};
+use crate::utils::{
+    MAX_TOOL_RESULT_BYTES, collect_batches_bounded, copied_row_size, copy_row, result_too_large,
+};
 
 // Max columns for parallel distinct sampling per tool call
 const MAX_CONCURRENT_COLUMNS_SCANS: usize = 5;
@@ -270,7 +271,7 @@ impl DistinctRows {
                 }
             }
             let copied = copy_row(batch, row)?;
-            self.retained += slice_memory_size(&copied) + key_bytes;
+            self.retained += copied_row_size(&copied) + key_bytes;
             if self.retained > MAX_TOOL_RESULT_BYTES {
                 return Err(result_too_large(
                     MAX_TOOL_RESULT_BYTES,

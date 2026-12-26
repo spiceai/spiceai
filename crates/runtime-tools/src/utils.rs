@@ -23,7 +23,6 @@ use arrow::array::{
 use arrow::compute::take_record_batch;
 use arrow_json::writer::JsonArray;
 use arrow_schema::{ArrowError, DataType};
-use arrow_tools::record_batch::slice_memory_size;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::StreamExt;
 use schemars::{JsonSchema, schema_for};
@@ -135,13 +134,19 @@ pub async fn collect_batches_bounded(
     let mut size = 0usize;
     while let Some(batch) = stream.next().await {
         let batch = batch?;
-        size = size.saturating_add(slice_memory_size(&batch));
+        size = size.saturating_add(rows_memory_size(&batch));
         if size > max_bytes {
             return Err(result_too_large(max_bytes, "Request fewer rows."));
         }
         batches.push(batch);
     }
     Ok(batches)
+}
+
+/// Memory that the rows of `batch` take. A batch sliced from a larger batch shares its buffers,
+/// and `get_array_memory_size` counts those buffers in full.
+pub(crate) fn rows_memory_size(batch: &RecordBatch) -> usize {
+    arrow_tools::record_batch::slice_memory_size(batch)
 }
 
 /// Row `row` of `batch`, copied into a batch of its own: it holds only that row's memory, not
@@ -227,6 +232,29 @@ fn compact_array(array: &ArrayRef) -> ArrayRef {
     }
 }
 
+/// Memory a row made by [`copy_row`] holds. It is [`rows_memory_size`] and the value buffers of
+/// its view columns, which that size leaves out; they belong to the row alone once it is copied.
+pub(crate) fn copied_row_size(batch: &RecordBatch) -> usize {
+    fn view_payload(data: &arrow::array::ArrayData) -> usize {
+        let own = match data.data_type() {
+            DataType::Utf8View | DataType::BinaryView => data
+                .buffers()
+                .iter()
+                .skip(1)
+                .map(arrow::buffer::Buffer::len)
+                .sum(),
+            _ => 0,
+        };
+        own + data.child_data().iter().map(view_payload).sum::<usize>()
+    }
+    rows_memory_size(batch)
+        + batch
+            .columns()
+            .iter()
+            .map(|c| view_payload(&c.to_data()))
+            .sum::<usize>()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -267,7 +295,7 @@ mod tests {
             RecordBatch::try_new(schema, vec![strings, nested, fixed]).expect("valid batch");
 
         let copied = copy_row(&batch, 3).expect("row 3 copies");
-        let size = slice_memory_size(&copied);
+        let size = copied_row_size(&copied);
         // The row's three 1 MB values, not the batch's 60 MB, and not just their 16-byte views.
         assert!((3_000_000..3_100_000).contains(&size), "{size}");
     }
@@ -318,7 +346,7 @@ mod tests {
     #[tokio::test]
     async fn collected_batches_are_bounded() {
         let batches = vec![batch(100), batch(50)];
-        let size: usize = batches.iter().map(slice_memory_size).sum();
+        let size: usize = batches.iter().map(rows_memory_size).sum();
         let collected = collect_batches_bounded(stream(batches.clone()), size)
             .await
             .expect("batches of exactly the limit are returned");

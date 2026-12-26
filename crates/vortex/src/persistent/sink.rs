@@ -2945,8 +2945,8 @@ fn batch_uncompressed_bytes(batch: &RecordBatch) -> DFResult<u64> {
     // file-roll heuristic and rolls output files far below the target size (it
     // multiplied the merge's file count under DataFusion 54, where the merge
     // read hands the writer such sliced sub-batches). `slice_memory_size`
-    // counts only what the slice references, so the estimate scales with the
-    // rows actually written.
+    // counts only the portion of each buffer the slice references, so the
+    // estimate scales with the rows actually written.
     let total = arrow_tools::record_batch::slice_memory_size(batch);
     u64::try_from(total)
         .map_err(|_| exec_datafusion_err!("RecordBatch slice size does not fit in u64: {total}"))
@@ -3398,21 +3398,13 @@ mod tests {
         Ok(())
     }
 
-    /// A slice of string views keeps its parent's value buffers. It weighs what its own
-    /// values weigh, so writing a large batch in slices does not roll a file per slice.
+    /// A slice of string views keeps all of its parent's value buffers. Counting them would
+    /// roll a file per slice.
     #[test]
-    fn a_slice_of_string_views_weighs_its_own_values() -> anyhow::Result<()> {
+    fn a_slice_of_string_views_weighs_only_its_views() -> anyhow::Result<()> {
         let values = StringViewArray::from_iter_values((0..100).map(|i| format!("{i:01000}")));
-        let batch = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new(
-                "v",
-                DataType::Utf8View,
-                false,
-            )])),
-            vec![Arc::new(values)],
-        )?;
-        // Two 16-byte views and two 1000-byte values.
-        assert_eq!(batch_uncompressed_bytes(&batch.slice(40, 2))?, 2032);
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(values) as _)])?;
+        assert_eq!(batch_uncompressed_bytes(&batch.slice(40, 2))?, 2 * 16);
         Ok(())
     }
 
