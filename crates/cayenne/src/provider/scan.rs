@@ -265,7 +265,7 @@ impl object_store::ObjectStore for ReadDeadlineStore {
                         .boxed(),
                 )
             }
-            other => other,
+            file @ object_store::GetResultPayload::File(..) => file,
         };
         Ok(object_store::GetResult {
             payload,
