@@ -1569,3 +1569,190 @@ async fn a_text_query_and_a_scan_agree_on_expired_rows_for_every_time_column_typ
         );
     }
 }
+
+/// The time column of a table with a text index and a retention period is widened while the
+/// table is open: an epoch that counts days from `Int32` to `Int64`, and text from `Utf8` to
+/// `LargeUtf8`. A text query leaves out the rows an ordinary scan hides as past the period, in
+/// the files written before the widening and in the one written after it, at once and when the
+/// table is opened again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_query_and_a_scan_agree_on_expired_rows_after_the_time_column_is_widened() {
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int64Type;
+    use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, classify};
+    use cayenne::TimeRetentionFilterBuilder;
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+
+    // The narrow and the wide type, the unix scale, an expired and a live value. The epoch
+    // counts days: day 11000 is in 2000 and day 46000 in 2095.
+    let cases = [
+        (
+            DataType::Int32,
+            DataType::Int64,
+            Some(86_400 * 1_000_000_000_u128),
+            "11000",
+            "46000",
+        ),
+        (
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            None,
+            "'2001-01-01T00:00:00Z'",
+            "'2096-01-01T00:00:00Z'",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, (narrow, wide, scale, expired, live)) in cases.into_iter().enumerate() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let location = Location::Local(directory.path().join("state"));
+        let store = location.store();
+        let native = location.open_catalog(&store).await;
+        let (_, root) = location.prefix_and_root();
+        let datasets = native.datasets_prefix().to_string();
+        let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+        let ctx = SessionContext::new();
+
+        let name = format!("w{case}");
+        let schema_with = |time: &DataType| {
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("body", DataType::Utf8, true),
+                Field::new("At", time.clone(), true),
+            ]))
+        };
+        let (narrow_schema, wide_schema) = (schema_with(&narrow), schema_with(&wide));
+        let retention = |schema: &Arc<Schema>| {
+            TimeRetentionFilterBuilder::try_new_with_unix_scale("At", 86_400, schema, scale)
+                .expect("retention on the time column")
+        };
+        let data_url = format!("{root}/{datasets}/{}/data", new_dataset_folder(&name));
+        let mut options = placed_options(&name, &data_url, false, SettingsChangeAction::default());
+        options.schema = Arc::clone(&narrow_schema);
+        // Every insert stays its own file.
+        options.vortex_config.compaction_trigger_files = 1_000;
+        let table = Arc::new(
+            crate::common::table_builder_on_store(
+                Arc::clone(&catalog),
+                ctx.runtime_env(),
+                object_store_config(&store, &data_url),
+            )
+            .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+            .with_time_retention_filter_builder(retention(&narrow_schema))
+            .create(options)
+            .await
+            .expect("create indexed table"),
+        );
+        ctx.register_table(&name, Arc::clone(&table) as Arc<dyn TableProvider>)
+            .expect("register table");
+
+        let insert = async |ctx: &SessionContext, time: &DataType, rows: &[(i64, &str)]| {
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|(id, at)| format!("({id}, 'apple', arrow_cast({at}, '{time}'))"))
+                .collect();
+            run(
+                ctx,
+                &format!("INSERT INTO {name} VALUES {}", rows.join(", ")),
+            )
+            .await;
+        };
+        for rows in [
+            vec![(1, expired), (2, live), (3, "NULL")],
+            vec![(4, expired), (5, "NULL")],
+            vec![(6, expired), (7, expired)],
+            vec![(8, live), (9, live)],
+        ] {
+            insert(&ctx, &narrow, &rows).await;
+        }
+        let SchemaEvolution::Widening(plan) = classify(
+            &narrow_schema,
+            &wide_schema,
+            &EvolutionContext {
+                constraint_columns: &[],
+            },
+        ) else {
+            panic!("{narrow} to {wide} must be a widening");
+        };
+        table
+            .evolve_schema_live(&plan)
+            .await
+            .expect("time column widened");
+        insert(&ctx, &wide, &[(10, expired), (11, live), (12, "NULL")]).await;
+        let kept = vec![2, 3, 5, 8, 9, 11, 12];
+
+        let ids = async |frame: datafusion::error::Result<datafusion::prelude::DataFrame>| {
+            let batches = frame
+                .and_then(|frame| frame.select_columns(&["id"]))
+                .map_err(|error| error.to_string())?
+                .collect()
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort_unstable();
+            Ok::<_, String>(ids)
+        };
+        let mut check =
+            async |ctx: &SessionContext, table: &Arc<cayenne::CayenneTableProvider>, when: &str| {
+                let scanned = ids(ctx.table(&name).await).await;
+                if scanned.as_ref() != Ok(&kept) {
+                    wrong.push(format!(
+                        "{narrow} to {wide}, {when}: a scan shows {scanned:?}"
+                    ));
+                }
+                let searched = match table.local_text_search("apple", None, false) {
+                    Ok(searched) => ids(ctx.read_table(searched)).await,
+                    Err(error) => Err(error.to_string()),
+                };
+                if searched.as_ref() != Ok(&kept) {
+                    wrong.push(format!(
+                        "{narrow} to {wide}, {when}: text_search shows {searched:?}"
+                    ));
+                }
+                let matched = match table.local_text_match("apple") {
+                    Ok(matched) => ids(ctx.read_table(matched)).await,
+                    Err(error) => Err(error.to_string()),
+                };
+                if matched.as_ref() != Ok(&kept) {
+                    wrong.push(format!(
+                        "{narrow} to {wide}, {when}: text_match shows {matched:?}"
+                    ));
+                }
+            };
+        check(&ctx, &table, "live").await;
+
+        // Open the table again from the location alone.
+        table.drain_in_flight_maintenance().await.expect("drain");
+        drop(table);
+        drop(ctx);
+        drop(catalog);
+        let store = location.store();
+        let catalog: Arc<dyn MetadataCatalog> = Arc::new(location.open_catalog(&store).await);
+        let ctx = SessionContext::new();
+        let table = Arc::new(
+            crate::common::table_builder_on_store(
+                Arc::clone(&catalog),
+                ctx.runtime_env(),
+                object_store_config(&store, &data_url),
+            )
+            .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+            .with_time_retention_filter_builder(retention(&wide_schema))
+            .open(&name)
+            .await
+            .expect("reopen the table"),
+        );
+        ctx.register_table(&name, Arc::clone(&table) as Arc<dyn TableProvider>)
+            .expect("register table");
+        check(&ctx, &table, "opened again").await;
+    }
+    assert!(wrong.is_empty(), "{} failures: {wrong:#?}", wrong.len());
+}
