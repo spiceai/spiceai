@@ -59,6 +59,13 @@ pub(super) fn describe(action: &Action) -> String {
             }
         }
         Action::WaitReady { .. } => "wait-ready".into(),
+        Action::PauseSpiced(None) => "pause-spiced".into(),
+        Action::PauseSpiced(Some(lock)) => format!(
+            "pause-spiced while-{} {}",
+            if lock.locked { "locked" } else { "unlocked" },
+            lock.path
+        ),
+        Action::ResumeSpiced => "resume-spiced".into(),
         Action::KillExecutor(n) => format!("kill-executor {n}"),
         Action::StartExecutors => "start-executors".into(),
         Action::AddExecutor => "add-executor".into(),
@@ -509,6 +516,22 @@ async fn run_step(
             ));
         }
         Action::WaitReady { timeout } => instance.spiced.wait_ready(*timeout).await?,
+        Action::PauseSpiced(None) => instance.spiced.pause().await?,
+        Action::PauseSpiced(Some(lock)) => {
+            let pattern = instance.sql(&lock.path)?;
+            let shown = super::locks::pause_at_lock(
+                &mut instance.spiced,
+                Path::new(&pattern),
+                lock.locked,
+                lock.timeout,
+            )
+            .await?;
+            return Ok(format!(
+                " ({:.1}s) {shown}",
+                started.elapsed().as_secs_f64()
+            ));
+        }
+        Action::ResumeSpiced => instance.spiced.resume().await?,
         Action::KillExecutor(n) => {
             let count = instance.executors.len();
             instance

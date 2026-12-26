@@ -1,0 +1,131 @@
+# Known failing (#17103): in a local-directory state location, a writer paused
+# while it holds a publication lock keeps every other instance from taking its
+# datasets over until it runs again.
+name: object-native-writer-paused-in-publication
+duration: 352s
+description: >
+  Two instances share one local-directory state location. The writer is paused
+  (SIGSTOP) at three moments of publishing a commit: holding no lock, holding
+  the lock of the dataset's head, and holding the lock that reserves the
+  dataset directory's timestamps. Whichever it is, the other instance takes
+  the dataset over once the writer's lease lapses and ingests the changes made
+  meanwhile, with the first writer still paused. Once that one runs again it
+  is fenced: the writer stays the same, and both instances match the source.
+tags: [long]
+
+sources:
+  # One database for both instances: they share its replication slot.
+  src: { kind: postgres, shared: true }
+  state: { kind: files, shared: true }
+
+matrix:
+  paused: [between_commits, holding_head, holding_timestamps]
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-writer-paused-in-publication
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: o_id
+        params:
+          # Commit each change at once: more publications to pause in.
+          cayenne_cdc_mem_tier_min_flush_bytes: '0'
+
+defaults:
+  single-node: the writer to pause is this instance; in a cluster an executor writes
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (o_id bigint PRIMARY KEY, o_ver bigint NOT NULL);
+        INSERT INTO orders SELECT i, 0 FROM generate_series(1, 1000) AS i;
+    only: a
+  - start: {}
+    only: a
+  - query: SELECT o_id, o_ver FROM orders
+    eventually: 60s
+    only: a
+  - start: {}
+    only: b
+  - query: SELECT o_id, o_ver FROM orders
+    eventually: 60s
+    only: b
+  - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: b
+
+  # Pause A, the writer, while it commits a stream of changes.
+  - background:
+      id: changes
+      source-exec: { src: 'UPDATE orders SET o_ver = o_ver + 1 WHERE o_id = 1 + (${round} % 1000)' }
+      every: 5ms
+    only: a
+  - sleep: 2s
+    only: a
+  - pause-spiced: { while-unlocked: '${sources.state.path}/cayenne/v1/datasets/orders-*/*#0' }
+    when: { paused: between_commits }
+    only: a
+  - pause-spiced: { while-locked: '${sources.state.path}/cayenne/v1/datasets/orders-*/head#0', timeout: 3m }
+    when: { paused: holding_head }
+    only: a
+  - pause-spiced: { while-locked: '${sources.state.path}/cayenne/v1/datasets/orders-*/.spice-occ-lock#0', timeout: 3m }
+    when: { paused: holding_timestamps }
+    only: a
+  - stop-background: { id: changes }
+    only: a
+  - source-exec:
+      src: INSERT INTO orders SELECT i, 0 FROM generate_series(5001, 5100) AS i
+    only: b
+
+  # The lease lapses 30 s after its last renewal, and PostgreSQL frees the
+  # paused writer's replication slot after 60 s (`wal_sender_timeout`). A plain
+  # sleep, so a cap on waits cannot end this before a takeover is due.
+  - sleep: 90s
+    only: b
+  - query: SELECT count(*) AS n FROM orders WHERE o_id BETWEEN 5001 AND 5100
+    expect: { rows: [['100']] }
+    only: b
+  - assert-status: { dataset: orders, fields: { writer: '${instances.b.id}' } }
+    only: b
+  # The lock is what stops the takeover: the ledger expects the first check to
+  # fail only for lines the second one names too, so an attempt that fails for
+  # any other cause is a different failure from the recorded one.
+  - assert-log: { lacks: ['holds its writer lease but could not take the dataset over'] }
+    only: b
+  - assert-log: { lacks: ['could not take the dataset over.*local writes remained busy'] }
+    only: b
+
+  # A runs again, fenced, and no change is lost or applied twice.
+  - resume-spiced: {}
+    only: a
+  - source-exec:
+      src: UPDATE orders SET o_ver = o_ver + 1000 WHERE o_id % 7 = 0
+    only: b
+  - query: SELECT o_id, o_ver FROM orders
+    eventually: 60s
+    only: b
+  - query: SELECT o_id, o_ver FROM orders
+    eventually: 60s
+    only: a
+  - assert-status: { dataset: orders, fields: { writer: '${instances.b.id}' } }
+    eventually: 30s
+    only: a

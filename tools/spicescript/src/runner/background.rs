@@ -104,6 +104,7 @@ pub(super) fn start_background(
     for _ in 0..spec.concurrency {
         let client = background_client(instance.spiced.api_key())?;
         let otlp = otlp.as_ref().map(Arc::clone);
+        let limit = spec.query_timeout;
         let (halt, stats, round, sql, target, endpoint, every, expect, measure, lag) = (
             Arc::clone(&halt),
             Arc::clone(&stats),
@@ -132,7 +133,7 @@ pub(super) fn start_background(
                     (Some((source, namespace)), None, None) => source.exec(namespace, &sql).await,
                     (None, None, None) => {
                         async {
-                            let body = post_sql(&client, &endpoint, &sql).await?;
+                            let body = post_sql_within(limit, &client, &endpoint, &sql).await?;
                             if let Some(expect) = &expect {
                                 check_invariant(&body, expect)?;
                             }
@@ -322,6 +323,22 @@ fn background_client(key: Option<&str>) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .default_headers(headers)
         .build()?)
+}
+
+/// [`post_sql`], failing once the whole answer has taken longer than `limit`.
+async fn post_sql_within(
+    limit: Option<Duration>,
+    client: &reqwest::Client,
+    endpoint: &str,
+    sql: &str,
+) -> Result<String> {
+    let answer = post_sql(client, endpoint, sql);
+    match limit {
+        None => answer.await,
+        Some(limit) => tokio::time::timeout(limit, answer)
+            .await
+            .map_err(|_| anyhow!("no answer within {limit:?}"))?,
+    }
 }
 
 async fn post_sql(client: &reqwest::Client, endpoint: &str, sql: &str) -> Result<String> {
@@ -785,6 +802,39 @@ fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slow answer fails under a limit it misses, though it is a right one,
+    /// and passes without a limit or under one it meets.
+    #[tokio::test]
+    async fn a_query_that_outlasts_its_limit_fails() {
+        let app = axum::Router::new().route(
+            "/v1/sql",
+            axum::routing::post(|| async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                "[]"
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let endpoint = format!("http://{}/v1/sql", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = background_client(None).expect("client");
+        let limited = |limit| post_sql_within(limit, &client, &endpoint, "SELECT 1");
+        assert_eq!(limited(None).await.expect("no limit"), "[]");
+        assert_eq!(
+            limited(Some(Duration::from_secs(30))).await.expect("met"),
+            "[]"
+        );
+        assert_eq!(
+            limited(Some(Duration::from_millis(50)))
+                .await
+                .expect_err("missed")
+                .to_string(),
+            "no answer within 50ms"
+        );
+        server.abort();
+    }
 
     /// A background's query presents the instance's default key, and none when it has none.
     #[tokio::test]

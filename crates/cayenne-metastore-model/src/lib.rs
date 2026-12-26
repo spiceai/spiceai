@@ -890,6 +890,62 @@ pub fn runs() -> Vec<Run> {
             failure: "",
         },
         Run {
+            name: "standby-reads-install",
+            family: "standby",
+            mode: "standby-reads-install",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-install-unchecked",
+            family: "standby",
+            mode: "standby-reads-install-unchecked",
+            bound: 0,
+            seed: None,
+            failure: "an instance's local state never goes back",
+        },
+        Run {
+            name: "standby-reads-install-recreate",
+            family: "standby",
+            mode: "standby-reads-install-recreate",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-install-recreate-any-incarnation",
+            family: "standby",
+            mode: "standby-reads-install-recreate-any-incarnation",
+            bound: 0,
+            seed: None,
+            failure: "an instance's local state never goes back",
+        },
+        Run {
+            name: "standby-reads-install-recreate-refuse-incarnation",
+            family: "standby",
+            mode: "standby-reads-install-recreate-refuse-incarnation",
+            bound: 0,
+            seed: None,
+            failure: "a takeover discards its writer only after its instance followed a later writer or a later state of the log",
+        },
+        Run {
+            name: "standby-reads-install-recreate-lease",
+            family: "standby",
+            mode: "standby-reads-install-recreate-lease",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-install-recreate-lease-compare-generation",
+            family: "standby",
+            mode: "standby-reads-install-recreate-lease-compare-generation",
+            bound: 0,
+            seed: None,
+            failure: "a takeover discards its writer only after its instance followed a later writer or a later state of the log",
+        },
+        Run {
             name: "standby-reads-response-time",
             family: "standby",
             mode: "standby-reads-response-time",
@@ -4173,8 +4229,11 @@ where
     let (finished, watch) = std::sync::mpsc::channel::<()>();
     let name = run.name;
     // Retirement composes local scans and restore points with the retention clock.
-    // Keep the complete graph's bounds while allowing its extra interleavings.
-    let timeout = if run.family == "data-files" && run.mode.contains("retire") {
+    // A log created again with its lease composes two leases with the install.
+    // Keep the complete graphs' bounds while allowing their extra interleavings.
+    let timeout = if (run.family == "data-files" && run.mode.contains("retire"))
+        || run.name == "standby-reads-install-recreate-lease"
+    {
         std::time::Duration::from_mins(30)
     } else {
         std::time::Duration::from_mins(9)

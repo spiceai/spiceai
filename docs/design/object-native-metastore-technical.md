@@ -519,6 +519,35 @@ source follows three rules:
   redelivers undeleted messages, so the new holder skips files the log already
   records.
 
+A replica keeps answering while it takes a dataset over: it opens the log as
+its writer beside the state it serves, and installs that writer in a second
+step. An attempt that waits for the store to open the log, or fails to, therefore
+holds up no query that the store can answer. Only once the writer is installed
+may queries wait, while it applies transactions across datasets that were decided
+before it took over. At the install it compares the head the replica has
+followed with the head the writer opened. In the same incarnation of the log,
+it installs the writer only if the writer's generation and commit are no lower:
+a replica that has meanwhile followed a later writer has served commits the
+writer it opened lacks, so it discards that writer, reports the takeover as
+fenced, and stays a replica. If the log was dropped and created again during
+the attempt, the two heads are in different incarnations. Neither their commits
+nor their generations can be compared: a dataset's own lease goes with its log,
+so the new log's generations start over. A replica still on the incarnation it
+followed when the attempt began has not read the new log, so it is behind the
+writer, not past it, and the writer is installed. A replica that
+has moved to another incarnation since may have served the new log, so the
+writer is discarded. Refusing on any change of incarnation instead would
+refuse every attempt of a replica that never reads the new log. Model:
+`standby-reads-install`, `standby-reads-install-recreate` and
+`standby-reads-install-recreate-lease` (the lease dropped with the log), and their
+controls `standby-reads-install-unchecked` (installing without the comparison,
+so the instance's state goes back), `standby-reads-install-recreate-any-incarnation`
+(installing whenever the incarnations differ: the same),
+`standby-reads-install-recreate-refuse-incarnation` (refusing whenever they
+differ: a needless refusal) and
+`standby-reads-install-recreate-lease-compare-generation` (comparing generations
+across incarnations: a needless refusal).
+
 The name registry is a unit of its own, never balanced, and only its holder
 registers a dataset. Instances started together with one Spicepod all load
 each dataset, and the holder creates it. So an instance that loads a dataset
@@ -1444,9 +1473,10 @@ write, the object-native placement did not show the file. The same test counted
   sequence through that table's write gate, which allows a write only while
   the instance writes at the generation the table opened at, and records the
   files only if the gate still allows the write, checked under the log. A
-  takeover by this instance holds the log while it closes the gate and drops
-  every change buffered before it, so a recorded batch saw no takeover since
-  its check. Model: `staged-stamps-gate-2-exhaust`, and its controls
+  takeover by this instance closes the gate under the log, opens the log as its
+  writer, and drops every change buffered before it in the step that installs
+  that writer. The gate stays closed in between, so nothing is recorded until
+  then, and a recorded batch saw no takeover since its check. Model: `staged-stamps-gate-2-exhaust`, and its controls
   `staged-stamps-reservation-gate-only-2-exhaust` (the gate checked only at
   the reservation), `staged-stamps-gate-unbound-2-exhaust` (the record checks
   only that the instance writes, not its generation),

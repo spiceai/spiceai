@@ -109,11 +109,26 @@ impl Domain {
     /// generation, from the committed state. Its data writes stay closed: the
     /// unit opens them once every member is taken over. Returns whether this
     /// process did not write the log before.
+    ///
+    /// A replica keeps serving reads meanwhile: the log opens as its writer
+    /// without holding the state, which reads need to follow the other
+    /// instance's commits, and a store whose writes stall would otherwise hold
+    /// them up for as long as the attempt lasts.
     pub(super) async fn take_over_at(&self, generation: u64) -> CatalogResult<bool> {
         let mut inner = self.inner.take().await;
         let was_writer = matches!(inner.head, Head::Writer(_)) && inner.stop.is_none();
         self.data_writes.set(false);
-        inner.become_writer(Some(generation)).await?;
+        if let Some(from) = inner.serving_replica_head() {
+            let open = inner.writer_open();
+            drop(inner);
+            let (writer, carried_landed) = open.run(Some(generation), None).await?;
+            inner = self.inner.take().await;
+            inner.ensure_not_overtaken(&from, &writer)?;
+            inner.install_writer(writer, carried_landed);
+            inner.resolve_decided_transactions().await?;
+        } else {
+            inner.become_writer(Some(generation)).await?;
+        }
         self.name_unit_writer();
         Ok(!was_writer)
     }
@@ -991,6 +1006,41 @@ pub(super) fn commit_time(records: &[Record]) -> Option<u64> {
 /// lists fewer than twice this many batches (`HeadLogConfig::max_listed_batches`)
 /// allows half of them, so a checkpoint that does not land never exhausts it.
 const MAX_BATCHES_BEHIND_CHECKPOINT_UPLOAD: usize = 32;
+
+/// A log to open as its writer ([`Inner::writer_open`]), apart from its state,
+/// so the state can serve reads while it opens.
+struct WriterOpen {
+    store: Arc<dyn ObjectStore>,
+    prefix: Path,
+    config: NativeCatalogConfig,
+    immediate: bool,
+    anchor: Option<Arc<str>>,
+    dataset: Arc<str>,
+}
+
+impl WriterOpen {
+    /// [`Inner::open`] at `generation`, or at the head's next: the log's
+    /// writer, and whether the history it replayed shows `carried` landed.
+    async fn run(
+        self,
+        generation: Option<u64>,
+        carried: Option<&object_store_occ::headlog::PreparedAttempt>,
+    ) -> CatalogResult<(Inner, bool)> {
+        let (writer, _, carried_landed) = Inner::open(
+            self.store,
+            self.prefix,
+            self.config,
+            self.immediate,
+            self.anchor,
+            self.dataset,
+            generation,
+            None,
+            carried,
+        )
+        .await?;
+        Ok((writer, carried_landed))
+    }
+}
 
 impl Inner {
     /// Checkpoint at the newest sealed batch once enough batches are listed. The
@@ -2634,22 +2684,28 @@ impl Inner {
     /// replays what committed. Data writes stay as they are; whoever holds the
     /// writer lease opens them.
     async fn become_writer(&mut self, generation: Option<u64>) -> CatalogResult<()> {
+        let carried = self.carried_attempt();
+        let (writer, carried_landed) = self.writer_open().run(generation, carried.as_ref()).await?;
+        self.install_writer(writer, carried_landed);
+        self.resolve_decided_transactions().await
+    }
+
+    /// What opening this log as its writer needs of it.
+    fn writer_open(&self) -> WriterOpen {
         let mut config = self.config;
         config.access = Access::Writer;
-        let carried = self.carried_attempt();
-        let (writer, _, carried_landed) = Self::open(
-            Arc::clone(&self.reader.store),
-            self.reader.prefix.clone(),
+        WriterOpen {
+            store: Arc::clone(&self.reader.store),
+            prefix: self.reader.prefix.clone(),
             config,
-            self.immediate,
-            self.reader.anchor.clone(),
-            Arc::clone(&self.dataset),
-            generation,
-            None,
-            carried.as_ref(),
-        )
-        .await?;
-        let mut writer = writer;
+            immediate: self.immediate,
+            anchor: self.reader.anchor.clone(),
+            dataset: Arc::clone(&self.dataset),
+        }
+    }
+
+    /// Go on as `writer`, this log opened as its writer. Nothing here waits.
+    fn install_writer(&mut self, mut writer: Self, carried_landed: bool) {
         writer.data_writes = self.data_writes.clone();
         writer.retake = self.retake;
         writer.revision = self.revision + 1;
@@ -2659,7 +2715,55 @@ impl Inner {
         self.drop_unconfirmed(not_writer_message(&self.dataset), carried_landed);
         self.hand_outcomes_to(&mut writer);
         *self = writer;
-        self.resolve_decided_transactions().await
+    }
+
+    /// The head this log has followed as a replica that serves reads and has
+    /// nothing of its own to settle; `None` for any other log.
+    fn serving_replica_head(&self) -> Option<object_store_occ::headlog::Head> {
+        let Head::Replica(reader) = &self.head else {
+            return None;
+        };
+        let settled = matches!(self.stop, None | Some(Stop::Replica))
+            && !self.recovering
+            && self.unresolved_attempt.is_none()
+            && self.unconfirmed.is_none()
+            && self.in_flight.is_none()
+            && self.pending.is_empty();
+        settled.then(|| reader.state().head.clone())
+    }
+
+    /// Refuse `writer`, which opened while this log went on serving reads as
+    /// the replica that had followed `from`, when the log has moved past it:
+    /// another instance took the log over since, and its commits may be in
+    /// answers this log already gave, so installing `writer` would take them
+    /// back.
+    fn ensure_not_overtaken(
+        &self,
+        from: &object_store_occ::headlog::Head,
+        writer: &Self,
+    ) -> CatalogResult<()> {
+        let current = match (self.serving_replica_head(), &writer.head) {
+            (Some(followed), Head::Writer(opened)) => {
+                let opened = &opened.state().head;
+                if followed.incarnation == opened.incarnation {
+                    followed.lease <= opened.lease && followed.commit <= opened.commit
+                } else {
+                    // The log was created again, and its generations and
+                    // commits started over, so neither compares with the
+                    // dropped log's. A replica that has not read the new one
+                    // is behind the writer, not past it.
+                    followed.incarnation == from.incarnation
+                }
+            }
+            _ => false,
+        };
+        if current {
+            Ok(())
+        } else {
+            Err(CatalogError::InvalidOperationNoSource {
+                message: fenced_message(&self.dataset),
+            })
+        }
     }
 
     /// The prepared attempt of the commit whose outcome is unknown, if it
@@ -3681,7 +3785,11 @@ mod tests {
     /// A replica whose writer handed its lease back after committing
     /// [`LATEST_VALUE`], while the replica still publishes [`REPLICA_VALUE`].
     async fn replica_ready_to_take_over() -> Instances {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        replica_ready_to_take_over_on(Arc::new(InMemory::new())).await
+    }
+
+    /// [`replica_ready_to_take_over`], with its log and leases in `store`.
+    async fn replica_ready_to_take_over_on(store: Arc<dyn ObjectStore>) -> Instances {
         let prefix = Path::from("catalog");
         let writer_units = units(&store, "writer");
         let replica_units = units(&store, "replica");
@@ -4682,6 +4790,382 @@ mod tests {
             ticks > 10_000,
             "a task beside the commit ran only {ticks} times while it applied"
         );
+    }
+
+    /// The value a read of `replica` returns after following the head, which
+    /// must not take long. [`Domain::read`] would answer from the state last
+    /// published, without the wait a takeover could cause.
+    async fn read_promptly(replica: &Domain, when: &str) -> Option<Vec<u8>> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            replica.sidecar_value(KEY),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("a read waited {when}"))
+        .expect("read the replica")
+    }
+
+    const AGAIN_VALUE: &[u8] = b"created-again";
+
+    /// Drop the log of [`replica_ready_to_take_over_on`], its leases under it
+    /// included, and create it again holding [`AGAIN_VALUE`].
+    async fn create_log_again(store: &Arc<dyn ObjectStore>) {
+        use futures::TryStreamExt;
+        use object_store::ObjectStoreExt;
+
+        let prefix = Path::from("catalog");
+        let objects: Vec<_> = store
+            .list(Some(&prefix))
+            .try_collect()
+            .await
+            .expect("list the log");
+        for object in objects {
+            store.delete(&object.location).await.expect("drop the log");
+        }
+        Domain::create_with_config(
+            Arc::clone(store),
+            prefix,
+            NativeCatalogConfig::default(),
+            true,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("create the log again")
+        .set_sidecar_value(KEY, Some(AGAIN_VALUE.to_vec()))
+        .await
+        .expect("commit to the new log");
+    }
+
+    /// What `step` gives, which must come within a bound, so that a schedule
+    /// that goes wrong fails at the step it missed instead of hanging.
+    async fn soon<T>(what: &str, step: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(30), step)
+            .await
+            .unwrap_or_else(|_| panic!("did not happen in time: {what}"))
+    }
+
+    /// A takeover whose head write the store does not answer keeps no read of
+    /// the replica waiting, and still takes the log over once it is answered.
+    #[tokio::test]
+    async fn a_replica_serves_reads_while_its_takeover_waits_for_the_store() {
+        use object_store_sim::Op;
+        use object_store_sim::fault::{Fault, FaultStore};
+
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let instances =
+            replica_ready_to_take_over_on(Arc::clone(&faults) as Arc<dyn ObjectStore>).await;
+        let replica = Arc::clone(&instances.replica);
+        faults.arm(Op::Cas, |path| path.as_ref() == "catalog/head", Fault::Hold);
+        let taking = tokio::spawn({
+            let replica = Arc::clone(&replica);
+            async move { replica.take_over_at(10).await }
+        });
+        let write = faults.wait_held(None).await;
+
+        assert_eq!(
+            read_promptly(&replica, "for the takeover's head write").await,
+            Some(LATEST_VALUE.to_vec()),
+            "the replica follows the writer's commits during its takeover"
+        );
+        assert!(!taking.is_finished(), "precondition: the takeover waits");
+
+        faults.deliver(write).await.expect("apply the head write");
+        assert_eq!(
+            read_promptly(&replica, "for the head write's answer").await,
+            Some(LATEST_VALUE.to_vec())
+        );
+        faults.answer(write).expect("answer the head write");
+        assert!(
+            taking
+                .await
+                .expect("the takeover ends")
+                .expect("take the log over"),
+            "this instance did not write the log before"
+        );
+        assert_eq!(replica.writer_generation().await, Some(10));
+        assert!(
+            !replica.data_writes.allows(),
+            "the unit, not the takeover, opens the data writes"
+        );
+        assert_eq!(
+            read_promptly(&replica, "after the takeover").await,
+            Some(LATEST_VALUE.to_vec())
+        );
+    }
+
+    /// While a takeover waits for its head write's answer, another instance
+    /// takes the log over and commits, and the replica serves that commit. The
+    /// takeover then ends as fenced: the writer it opened lacks the commit, and
+    /// reads must not go back to before it.
+    #[tokio::test]
+    async fn a_takeover_never_takes_back_a_commit_its_replica_served() {
+        use object_store_sim::Op;
+        use object_store_sim::fault::{Fault, FaultStore};
+
+        const NEWER_VALUE: &[u8] = b"later-writer";
+
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let instances = replica_ready_to_take_over_on(Arc::clone(&store)).await;
+        let replica = Arc::clone(&instances.replica);
+        faults.arm(Op::Cas, |path| path.as_ref() == "catalog/head", Fault::Hold);
+        let taking = tokio::spawn({
+            let replica = Arc::clone(&replica);
+            async move { replica.take_over_at(10).await }
+        });
+        let write = faults.wait_held(None).await;
+        faults.deliver(write).await.expect("apply the head write");
+
+        let later = Domain::open_with_config(
+            store,
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            true,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("another instance takes the log over");
+        assert_eq!(later.writer_generation().await, Some(11));
+        later
+            .set_sidecar_value(KEY, Some(NEWER_VALUE.to_vec()))
+            .await
+            .expect("the later writer commits");
+        assert_eq!(
+            read_promptly(&replica, "for the takeover").await,
+            Some(NEWER_VALUE.to_vec()),
+            "precondition: the replica served the later writer's commit"
+        );
+
+        faults.answer(write).expect("answer the head write");
+        let taken = taking.await.expect("the takeover ends");
+        assert_eq!(
+            read_promptly(&replica, "after the takeover").await,
+            Some(NEWER_VALUE.to_vec()),
+            "reads went back to before a commit the replica had served"
+        );
+        assert_eq!(
+            taken.expect_err("the takeover is fenced").to_string(),
+            format!("Invalid operation: {}", super::fenced_message("orders"))
+        );
+        assert_eq!(replica.writer_generation().await, None);
+    }
+
+    /// A log created again at the same prefix is another log. A replica that
+    /// has read only the old one is behind it, so its takeover goes ahead
+    /// rather than being refused at every attempt.
+    #[tokio::test]
+    async fn a_replica_takes_over_a_log_created_again_since_it_last_read() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let instances = replica_ready_to_take_over_on(Arc::clone(&store)).await;
+        create_log_again(&store).await;
+
+        instances
+            .replica
+            .take_over_at(10)
+            .await
+            .expect("take the new log over");
+        assert_eq!(
+            read_promptly(&instances.replica, "after the takeover").await,
+            Some(AGAIN_VALUE.to_vec())
+        );
+    }
+
+    /// The generations of a log created again start over: its writer lease went
+    /// with the dropped log. A replica that followed the dropped one at a higher
+    /// generation is still behind the new one, so its first takeover goes ahead.
+    #[tokio::test]
+    async fn a_replica_takes_over_a_log_created_again_at_a_lower_generation() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let instances = replica_ready_to_take_over_on(Arc::clone(&store)).await;
+        let replica = &instances.replica;
+        let old = Domain::open_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            true,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("open the old log");
+        old.take_over_at(20).await.expect("raise its generation");
+        old.set_sidecar_value(KEY, Some(b"generation-20".to_vec()))
+            .await
+            .expect("commit to the old log");
+        assert_eq!(
+            read_promptly(replica, "for the old log").await,
+            Some(b"generation-20".to_vec()),
+            "precondition: the replica followed the old log at generation 20"
+        );
+
+        create_log_again(&store).await;
+        let generation =
+            object_store_occ::headlog::head_generation(store.as_ref(), &Path::from("catalog"))
+                .await
+                .expect("read the new head")
+                .expect("the new log has a head")
+                + 1;
+        assert!(generation < 20, "precondition: generations started over");
+        assert!(
+            replica
+                .take_over_at(generation)
+                .await
+                .expect("take the new log over"),
+            "this instance did not write the log before"
+        );
+        assert_eq!(replica.writer_generation().await, Some(generation));
+        assert_eq!(
+            read_promptly(replica, "after the takeover").await,
+            Some(AGAIN_VALUE.to_vec())
+        );
+    }
+
+    /// While a takeover that opened the log waits to be installed, the log is
+    /// dropped and created again, and the replica serves the new one: its
+    /// cursor was behind the old log's checkpoint, so it read the log again
+    /// from the head. The takeover then ends as fenced: the writer it opened
+    /// is on the dropped log, and reads must not go back to it.
+    #[tokio::test]
+    async fn a_takeover_never_takes_back_a_log_created_again_its_replica_served() {
+        use object_store_sim::Op;
+        use object_store_sim::fault::{Fault, FaultStore};
+
+        // Requests made to it directly pass the faults: the reads held below are
+        // then only the replica's, and none of a checkpoint's collection.
+        let storage: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let faults = Arc::new(FaultStore::new(Arc::clone(&storage)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let instances = replica_ready_to_take_over_on(Arc::clone(&store)).await;
+        let replica = Arc::clone(&instances.replica);
+        let prefix = Path::from("catalog");
+
+        // A checkpoint past the replica's cursor, so its next poll asks for
+        // the log to be read again.
+        let followed = replica
+            .inner
+            .take()
+            .await
+            .serving_replica_head()
+            .expect("the replica serves reads");
+        let checkpointing = Domain::open_with_config(
+            Arc::clone(&storage),
+            prefix.clone(),
+            NativeCatalogConfig {
+                log: object_store_occ::headlog::HeadLogConfig {
+                    batch_max_records: 2,
+                    max_listed_batches: 4,
+                    ..object_store_occ::headlog::HeadLogConfig::default()
+                },
+                checkpoint_after_batches: 1,
+                ..NativeCatalogConfig::default()
+            },
+            true,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("open the log to checkpoint it");
+        let mut commits = 0u8;
+        loop {
+            let (reader, _) = Reader::open(Arc::clone(&storage), prefix.clone())
+                .await
+                .expect("read the log");
+            if reader.state().head.floor > followed.commit {
+                break;
+            }
+            commits += 1;
+            assert!(commits < 32, "no checkpoint passed the replica's cursor");
+            // Another value each time: setting the one it holds commits nothing.
+            checkpointing
+                .set_sidecar_value(KEY, Some(vec![commits]))
+                .await
+                .expect("commit to the old log");
+            // A checkpoint's upload finishes between commits.
+            tokio::task::yield_now().await;
+        }
+
+        faults.arm(Op::Cas, |path| path.as_ref() == "catalog/head", Fault::Hold);
+        let taking = tokio::spawn({
+            let replica = Arc::clone(&replica);
+            async move { replica.take_over_at(10).await }
+        });
+        let write = soon("the takeover raises the head", faults.wait_held(None)).await;
+        faults.deliver(write).await.expect("apply the head write");
+
+        let (old_log, _) = Reader::open(Arc::clone(&storage), prefix.clone())
+            .await
+            .expect("read the old log");
+        let cursor = soon(
+            "the replica is free while the takeover waits",
+            replica.inner.take(),
+        )
+        .await
+        .serving_replica_head()
+        .expect("the replica serves reads")
+        .commit;
+        assert_eq!(cursor, followed.commit, "precondition: no read moved it");
+        assert!(
+            old_log.state().head.floor > cursor,
+            "precondition: the old log's checkpoint, at commit {}, passed the replica's cursor, {cursor}",
+            old_log.state().head.floor
+        );
+
+        // The replica polls the old head, which sends it to read the log
+        // again, and the log is created again before that read.
+        faults.gate_reads(|path| path.as_ref() == "catalog/head");
+        let reading = tokio::spawn({
+            let replica = Arc::clone(&replica);
+            async move { replica.sidecar_value(KEY).await }
+        });
+        soon("the replica reads the log again", faults.wait_gated(1)).await;
+        create_log_again(&storage).await;
+        faults.open_reads();
+        assert_eq!(
+            soon("the read ends", reading)
+                .await
+                .expect("join the read")
+                .expect("read the replica"),
+            Some(AGAIN_VALUE.to_vec()),
+            "precondition: the replica served the log created again"
+        );
+        let served = soon(
+            "the replica is free while the takeover waits",
+            replica.inner.take(),
+        )
+        .await
+        .serving_replica_head()
+        .expect("the replica serves reads");
+        assert_ne!(
+            served.incarnation, followed.incarnation,
+            "precondition: the replica moved to another incarnation"
+        );
+        assert!(
+            served.lease < 10,
+            "precondition: the takeover's generation does not refuse it: {}",
+            served.lease
+        );
+        assert!(!taking.is_finished(), "precondition: the takeover waits");
+
+        faults.answer(write).expect("answer the head write");
+        let taken = soon("the takeover ends", taking)
+            .await
+            .expect("join the takeover");
+        assert_eq!(
+            read_promptly(&replica, "after the takeover").await,
+            Some(AGAIN_VALUE.to_vec()),
+            "reads went back to the dropped log after the replica had served the new one"
+        );
+        assert_eq!(
+            taken.expect_err("the takeover is fenced").to_string(),
+            format!("Invalid operation: {}", super::fenced_message("orders"))
+        );
+        assert_eq!(replica.writer_generation().await, None);
     }
 
     #[tokio::test]
