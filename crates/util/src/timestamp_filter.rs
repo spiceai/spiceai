@@ -201,6 +201,59 @@ fn bound_in_units(
     }
 }
 
+/// The nanoseconds of a day, the unit a `Date32` counts.
+const NANOS_IN_A_DAY: i128 = 86_400_000_000_000;
+/// The nanoseconds of a millisecond, the unit a `Date64` counts.
+const NANOS_IN_A_MILLISECOND: i128 = 1_000_000;
+
+/// `col op <timestamp_in_nanos>` for a `Date32` or `Date64` column, as a
+/// comparison of the column with a date of its own type. `None` for a column
+/// of any other type, and for an operator that is not `<`, `<=`, `>` or `>=`.
+///
+/// A `Date32` counts days and is the midnight UTC of its day; a `Date64`
+/// counts milliseconds. For every date a nanosecond timestamp can hold, the
+/// comparison answers as `CAST(col AS Timestamp(ns)) op <timestamp_in_nanos>`
+/// does, by the rule of [`unix_comparison`] for a bound between two units: a
+/// cutoff with a time of day keeps the days after its own. It casts nothing,
+/// so it also answers for a date before 1677 or after 2262, where that cast
+/// fails.
+#[must_use]
+pub fn date_comparison(
+    time_column: &str,
+    data_type: &DataType,
+    timestamp_in_nanos: i128,
+    op: Operator,
+) -> Option<Expr> {
+    if !matches!(
+        op,
+        Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+    ) {
+        return None;
+    }
+    let (op, date) = match data_type {
+        DataType::Date32 => {
+            let range = (i128::from(i32::MIN), i128::from(i32::MAX));
+            let (days, op) = bound_in_units(timestamp_in_nanos, NANOS_IN_A_DAY, op, false, range);
+            (op, ScalarValue::Date32(Some(i32::try_from(days).ok()?)))
+        }
+        DataType::Date64 => {
+            let range = (i128::from(i64::MIN), i128::from(i64::MAX));
+            let (milliseconds, op) =
+                bound_in_units(timestamp_in_nanos, NANOS_IN_A_MILLISECOND, op, false, range);
+            (
+                op,
+                ScalarValue::Date64(Some(i64::try_from(milliseconds).ok()?)),
+            )
+        }
+        _ => return None,
+    };
+    Some(binary_expr(
+        ident(time_column),
+        op,
+        Expr::Literal(date, None),
+    ))
+}
+
 /// The lowest and highest whole value a number column of `data_type` holds. A
 /// float column has no such limit that a time reaches.
 fn unix_value_range(data_type: &DataType) -> (i128, i128) {
@@ -2091,5 +2144,280 @@ mod tests {
             })
             .map(|value| value.map(str::to_string))
             .collect()
+    }
+
+    /// 2020-01-01T00:00:00Z, the midnight of day 18262 from 1970.
+    const MIDNIGHT_2020: i128 = 1_577_836_800_000_000_000;
+
+    fn date_literal(time_column: &str, op: Operator, date: ScalarValue) -> Expr {
+        binary_expr(ident(time_column), op, Expr::Literal(date, None))
+    }
+
+    /// [`date_comparison`] writes the bound in the column's own unit. A bound
+    /// that is a midnight is its own day for each operator; one with a time of
+    /// day is the next day for `>=` and `<` and its own day for `>` and `<=`,
+    /// and the same holds for a millisecond and a bound between two of them.
+    /// A bound before 1970 is a negative count, rounded the same way.
+    #[test]
+    fn date_comparison_writes_the_bound_as_a_date() {
+        const NINE: i128 = MIDNIGHT_2020 + 9 * 3_600_000_000_000;
+        const NOON_1969_12_31: i128 = -43_200_000_000_000;
+        for (nanos, op, days, milliseconds) in [
+            (MIDNIGHT_2020, Operator::GtEq, 18_262, 1_577_836_800_000_i64),
+            (MIDNIGHT_2020, Operator::Lt, 18_262, 1_577_836_800_000),
+            (MIDNIGHT_2020, Operator::Gt, 18_262, 1_577_836_800_000),
+            (MIDNIGHT_2020, Operator::LtEq, 18_262, 1_577_836_800_000),
+            (NINE, Operator::GtEq, 18_263, 1_577_869_200_000),
+            (NINE, Operator::Lt, 18_263, 1_577_869_200_000),
+            (NINE, Operator::Gt, 18_262, 1_577_869_200_000),
+            (NINE, Operator::LtEq, 18_262, 1_577_869_200_000),
+            (NINE + 1, Operator::GtEq, 18_263, 1_577_869_200_001),
+            (NINE + 1, Operator::Lt, 18_263, 1_577_869_200_001),
+            (NINE + 1, Operator::Gt, 18_262, 1_577_869_200_000),
+            (NINE + 1, Operator::LtEq, 18_262, 1_577_869_200_000),
+            (NOON_1969_12_31, Operator::GtEq, 0, -43_200_000),
+            (NOON_1969_12_31, Operator::Gt, -1, -43_200_000),
+            (-1, Operator::GtEq, 0, 0),
+            (-1, Operator::Lt, 0, 0),
+            (-1, Operator::Gt, -1, -1),
+            (-1, Operator::LtEq, -1, -1),
+        ] {
+            assert_eq!(
+                date_comparison("t", &DataType::Date32, nanos, op),
+                Some(date_literal("t", op, ScalarValue::Date32(Some(days)))),
+                "Date32 {op} {nanos}"
+            );
+            assert_eq!(
+                date_comparison("t", &DataType::Date64, nanos, op),
+                Some(date_literal(
+                    "t",
+                    op,
+                    ScalarValue::Date64(Some(milliseconds))
+                )),
+                "Date64 {op} {nanos}"
+            );
+        }
+    }
+
+    /// A bound no date of the type reaches has one answer for every row, and
+    /// [`date_comparison`] writes it with the first or last date of the type.
+    /// It has no form for another type of column or another operator.
+    #[test]
+    fn date_comparison_of_a_bound_no_date_reaches_and_of_other_columns() {
+        for (nanos, op, written, date) in [
+            (i128::MIN, Operator::GtEq, Operator::GtEq, i32::MIN),
+            (i128::MIN, Operator::Gt, Operator::GtEq, i32::MIN),
+            (i128::MIN, Operator::Lt, Operator::Lt, i32::MIN),
+            (i128::MIN, Operator::LtEq, Operator::Lt, i32::MIN),
+            (i128::MAX, Operator::GtEq, Operator::Gt, i32::MAX),
+            (i128::MAX, Operator::Gt, Operator::Gt, i32::MAX),
+            (i128::MAX, Operator::Lt, Operator::LtEq, i32::MAX),
+            (i128::MAX, Operator::LtEq, Operator::LtEq, i32::MAX),
+        ] {
+            assert_eq!(
+                date_comparison("t", &DataType::Date32, nanos, op),
+                Some(date_literal("t", written, ScalarValue::Date32(Some(date)))),
+                "{op} {nanos}"
+            );
+        }
+        for other in [
+            DataType::Int64,
+            DataType::Utf8,
+            DataType::Time64(TimeUnit::Nanosecond),
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+        ] {
+            assert_eq!(
+                date_comparison("t", &other, MIDNIGHT_2020, Operator::GtEq),
+                None,
+                "{other}"
+            );
+        }
+        for op in [Operator::Eq, Operator::NotEq] {
+            assert_eq!(
+                date_comparison("t", &DataType::Date32, MIDNIGHT_2020, op),
+                None,
+                "{op}"
+            );
+        }
+    }
+
+    /// What `filter` answers for each of `values`, in the unit of the date
+    /// column `data_type`: `None` where it has no answer. `Err` when it fails.
+    fn date_answers(
+        data_type: &DataType,
+        values: &[Option<i64>],
+        filter: &Expr,
+    ) -> Result<Vec<Option<bool>>, String> {
+        use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch};
+        use datafusion::arrow::compute::cast;
+        use datafusion::common::DFSchema;
+        use datafusion::logical_expr::execution_props::ExecutionProps;
+        use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
+        use datafusion::physical_expr::create_physical_expr;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("t", data_type.clone(), true)]));
+        let counts: ArrayRef = Arc::new(Int64Array::from(values.to_vec()));
+        let column = cast(&counts, data_type).expect("a count is a date");
+        assert_eq!(
+            column.null_count(),
+            values.iter().filter(|value| value.is_none()).count(),
+            "each count is a date of the type"
+        );
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column]).expect("batch");
+        let df_schema = DFSchema::try_from(Arc::clone(&schema)).expect("schema converts");
+        let physical = create_physical_expr(
+            filter,
+            &df_schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )
+        .map_err(|error| error.to_string())?;
+        let answers = physical
+            .evaluate(&batch)
+            .and_then(|value| value.into_array(batch.num_rows()))
+            .map_err(|error| error.to_string())?;
+        let answers = answers
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .expect("a filter answers with booleans");
+        Ok(answers.iter().collect())
+    }
+
+    /// A seeded sequence of numbers for the sweep of [`date_comparison`].
+    struct DateSweep(u64);
+
+    impl DateSweep {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut mixed = self.0;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            mixed ^ (mixed >> 31)
+        }
+    }
+
+    /// [`date_comparison`] answers for each date as the calendar does, and so
+    /// as `CAST(col AS Timestamp(ns)) op bound` does for each date that cast
+    /// can read: row for row, for both types of date and the four operators,
+    /// over bounds that are a midnight, a whole millisecond or neither, before
+    /// and after 1970, and before 1677 and after 2262, where the bound of the
+    /// cast form is held at the first or last timestamp.
+    ///
+    /// The calendar's answer is whole-number arithmetic: the date in
+    /// nanoseconds compared with the bound. The dates are those each side of
+    /// the bound, the first and last a timestamp holds and their neighbours,
+    /// dates centuries outside, the ends of the type, and no date.
+    #[test]
+    fn date_comparison_answers_as_the_cast_does_wherever_the_cast_answers() {
+        const SEED: u64 = 0x0001_5542_da7e;
+        const DAY: i128 = 86_400_000_000_000;
+        const MILLISECOND: i128 = 1_000_000;
+        let first_timestamp = i128::from(i64::MIN);
+        let last_timestamp = i128::from(i64::MAX);
+
+        let mut sweep = DateSweep(SEED);
+        let mut bounds = vec![
+            MIDNIGHT_2020,
+            MIDNIGHT_2020 + 9 * 3_600_000_000_000 + 1,
+            0,
+            -1,
+            -43_200_000_000_000,
+            first_timestamp,
+            last_timestamp,
+            first_timestamp - 1000 * DAY - 7,
+            last_timestamp + 1000 * DAY + 7,
+        ];
+        for draw in 0..48 {
+            // A bound from 1000 days before the first timestamp to 1000 days
+            // after the last, then held to a midnight or a millisecond for a
+            // third of the draws each.
+            let span = last_timestamp - first_timestamp + 2000 * DAY;
+            let wide = (i128::from(sweep.next()) << 8) | i128::from(sweep.next() >> 56);
+            let bound = first_timestamp - 1000 * DAY + wide % span;
+            bounds.push(match draw % 3 {
+                0 => bound - bound.rem_euclid(DAY),
+                1 => bound - bound.rem_euclid(MILLISECOND),
+                _ => bound,
+            });
+        }
+
+        let (mut inside, mut outside) = (0_usize, 0_usize);
+        for (data_type, unit, lowest, highest) in [
+            (
+                DataType::Date32,
+                DAY,
+                i128::from(i32::MIN),
+                i128::from(i32::MAX),
+            ),
+            (
+                DataType::Date64,
+                MILLISECOND,
+                i128::from(i64::MIN),
+                i128::from(i64::MAX),
+            ),
+        ] {
+            let last_read = last_timestamp.div_euclid(unit);
+            let first_read = -last_read;
+            let in_a_day = DAY / unit;
+            for &bound in &bounds {
+                let at = bound.div_euclid(unit);
+                let day = bound.div_euclid(DAY) * in_a_day;
+                let mut counts: Vec<i128> = vec![0, lowest, highest];
+                counts.extend((-2..=2).map(|step| at + step));
+                counts.extend((-1..=1).map(|step| day + step * in_a_day));
+                counts.extend([first_read - 1, first_read, last_read, last_read + 1]);
+                counts.extend([-135_140 * in_a_day, 2_932_896 * in_a_day]);
+                let values: Vec<Option<i64>> = counts
+                    .into_iter()
+                    .filter(|count| (lowest..=highest).contains(count))
+                    .map(|count| Some(i64::try_from(count).expect("a date of the type")))
+                    .chain(std::iter::once(None))
+                    .collect();
+                for op in [Operator::Lt, Operator::LtEq, Operator::Gt, Operator::GtEq] {
+                    let case = format!("seed {SEED:#x}: {data_type} {op} {bound}");
+                    let calendar: Vec<Option<bool>> = values
+                        .iter()
+                        .map(|value| {
+                            value.map(|value| {
+                                let nanos = i128::from(value) * unit;
+                                match op {
+                                    Operator::Lt => nanos < bound,
+                                    Operator::LtEq => nanos <= bound,
+                                    Operator::Gt => nanos > bound,
+                                    _ => nanos >= bound,
+                                }
+                            })
+                        })
+                        .collect();
+                    let dated = date_comparison("t", &data_type, bound, op)
+                        .unwrap_or_else(|| panic!("{case}: a date has a comparison"));
+                    assert_eq!(
+                        date_answers(&data_type, &values, &dated),
+                        Ok(calendar.clone()),
+                        "{case}: {dated} over {values:?}"
+                    );
+                    let cast_form = instant_comparison("t", bound, op);
+                    for (value, expected) in values.iter().zip(&calendar) {
+                        let read = value.is_none_or(|value| {
+                            (first_read..=last_read).contains(&i128::from(value))
+                        });
+                        if !read {
+                            outside += 1;
+                            continue;
+                        }
+                        inside += 1;
+                        assert_eq!(
+                            date_answers(&data_type, &[*value], &cast_form),
+                            Ok(vec![*expected]),
+                            "{case}: {cast_form} of {value:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            inside > 4_000 && outside > 2_000,
+            "seed {SEED:#x}: {inside} dates a timestamp holds and {outside} it does not"
+        );
     }
 }

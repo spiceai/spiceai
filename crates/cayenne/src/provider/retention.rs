@@ -27,7 +27,9 @@ use datafusion::logical_expr::utils::{
 use datafusion::logical_expr::{BinaryExpr, Expr, Operator, binary_expr, lit};
 use datafusion_common::ScalarValue;
 use snafu::prelude::*;
-use util::timestamp_filter::{TimestampFilterConvert, data_type_to_timestamp_format};
+use util::timestamp_filter::{
+    TimestampFilterConvert, data_type_to_timestamp_format, date_comparison,
+};
 
 /// Errors from [`TimeRetentionFilterBuilder`] construction.
 #[derive(Debug, Snafu)]
@@ -70,6 +72,8 @@ pub struct TimeRetentionFilterBuilder {
     retention_seconds: u64,
     /// Name of the time column used for retention filtering.
     column_name: String,
+    /// The type of the time column.
+    time_type: arrow_schema::DataType,
     /// The time the cutoff is counted back from, in place of the clock.
     #[cfg(test)]
     now_nanos: Option<i64>,
@@ -121,6 +125,7 @@ impl TimeRetentionFilterBuilder {
         Ok(Self {
             converter,
             retention_seconds,
+            time_type: field.data_type().clone(),
             column_name: time_column,
             #[cfg(test)]
             now_nanos: None,
@@ -153,12 +158,22 @@ impl TimeRetentionFilterBuilder {
     /// three-valued logic, so the read path would permanently hide rows retention
     /// never reclaims — violating the documented contract that NULL-timestamp rows
     /// are retained (`crates/runtime/src/accelerated_table/retention.rs`).
+    ///
+    /// A `Date32` or `Date64` column is compared with a date of its own type
+    /// ([`date_comparison`]), so the filter casts nothing: it has an answer
+    /// for a date no nanosecond timestamp holds, and the statistics of a file
+    /// are compared as they are stored.
     #[must_use]
     pub fn keep_filter(&self) -> Expr {
         let cutoff_nanos = self.cutoff_nanos();
-        self.converter
-            .convert(cutoff_nanos, Operator::GtEq)
-            .or(datafusion::logical_expr::ident(&self.column_name).is_null())
+        date_comparison(
+            &self.column_name,
+            &self.time_type,
+            cutoff_nanos,
+            Operator::GtEq,
+        )
+        .unwrap_or_else(|| self.converter.convert(cutoff_nanos, Operator::GtEq))
+        .or(datafusion::logical_expr::ident(&self.column_name).is_null())
     }
 
     /// Compute the cutoff timestamp in nanoseconds: `now() - retention_seconds`,
@@ -515,6 +530,34 @@ mod tests {
             .iter()
             .collect();
         assert_eq!(hidden, [Some(true), Some(false), Some(false), Some(true)]);
+    }
+
+    /// The keep filter of a date column compares the column with a date and
+    /// casts nothing. The cutoff is 2020-01-01T09:00:00Z: a `Date32` is kept
+    /// from 2020-01-02 on, day 18263 from 1970, and a `Date64` from the
+    /// millisecond of the cutoff on.
+    #[test]
+    fn keep_filter_of_a_date_column_compares_it_with_a_date() {
+        const CUTOFF_SECONDS: i64 = 1_577_836_800 + 9 * 3600;
+        for (time, cutoff) in [
+            (DataType::Date32, ScalarValue::Date32(Some(18_263))),
+            (
+                DataType::Date64,
+                ScalarValue::Date64(Some(CUTOFF_SECONDS * 1000)),
+            ),
+        ] {
+            let schema = Arc::new(Schema::new(vec![Field::new("t", time.clone(), true)]));
+            let builder = TimeRetentionFilterBuilder::try_new("t", 3600, &schema)
+                .expect("a date is a time column")
+                .at((CUTOFF_SECONDS + 3600) * 1_000_000_000);
+            assert_eq!(
+                builder.keep_filter(),
+                col("t")
+                    .gt_eq(Expr::Literal(cutoff, None))
+                    .or(col("t").is_null()),
+                "{time}"
+            );
+        }
     }
 
     #[test]

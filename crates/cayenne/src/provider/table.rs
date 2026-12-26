@@ -105210,18 +105210,16 @@ mod tests {
 
     /// A `DELETE` statement counts a row whose date is past the nanoseconds a
     /// timestamp counts, and removes it, whichever type of date the time
-    /// column has: the filter of the period fails on the row, so the row is
-    /// not known to be hidden.
+    /// column has: the filter of the period compares the date with a date, so
+    /// it shows the row, as a scan does.
     ///
     /// Each table holds one file of ids 1 to 64, each after the cutoff but id
     /// 6, before it, id 10, with no time, id 37, 2262-04-11, the last day a
     /// timestamp counts, id 38, the day after it, and id 39, 9999-12-31. The
     /// cutoff is 2020-01-01T00:00:00Z.
     ///
-    /// The filter of a `Date32` is asked twice of rows it fails on. The
-    /// filter of a `Date64` is asked itself, of halves of the rows down to the
-    /// row it fails on: the `TRY_CAST` of the cast it holds is not NULL where
-    /// the cast fails.
+    /// The filter fails on no row, so it is asked once of the rows each
+    /// statement matches.
     #[tokio::test]
     async fn a_delete_statement_counts_a_date_past_the_range_of_a_timestamp() {
         use crate::provider::delete::ShownFilterAsks;
@@ -105243,14 +105241,7 @@ mod tests {
                 _ => Some(CUTOFF_SECONDS / 86_400 + 1),
             })
             .collect();
-        // (the type, its units in a day, the askings of the row of 9999 alone,
-        // the askings of the 63 rows left: for a `Date64` the 63 rows and no
-        // row, then each half of the 63, 32, 16, 8, 4 and 2 rows that hold
-        // id 38)
-        for (time, in_a_day, askings_of_one, askings_of_the_rest) in [
-            (DataType::Date32, 1, 2, 2),
-            (DataType::Date64, 86_400_000, 1, 14),
-        ] {
+        for (time, in_a_day) in [(DataType::Date32, 1), (DataType::Date64, 86_400_000)] {
             let ctx = SessionContext::new();
             let statement =
                 SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
@@ -105283,6 +105274,11 @@ mod tests {
                 (1..=64).collect::<Vec<_>>(),
                 "{name}"
             );
+            assert_eq!(
+                scan_ids(&provider).await,
+                (1..=64).filter(|id| *id != 6).collect::<Vec<_>>(),
+                "{name}: a scan shows each row but the one before the cutoff"
+            );
 
             provider.take_delete_shown_filter_asks();
             let plan = provider
@@ -105298,7 +105294,7 @@ mod tests {
             assert_eq!(
                 provider.take_delete_shown_filter_asks(),
                 ShownFilterAsks {
-                    evaluations: askings_of_one,
+                    evaluations: 1,
                     rows: 1
                 },
                 "{name}: the row of 9999-12-31"
@@ -105325,7 +105321,7 @@ mod tests {
             assert_eq!(
                 provider.take_delete_shown_filter_asks(),
                 ShownFilterAsks {
-                    evaluations: askings_of_the_rest,
+                    evaluations: 1,
                     rows: 63
                 },
                 "{name}: the rows left, with 2262-04-12 among them"
@@ -105613,6 +105609,278 @@ mod tests {
                 "{name}: the stored rows"
             );
         }
+    }
+
+    /// A scan and a `DELETE` statement agree on a date no nanosecond timestamp
+    /// holds, whichever type of date the time column has and whether the row
+    /// is in a data file or inline: the filter of the period compares a date
+    /// with a date, so it answers for each of them and fails on none.
+    ///
+    /// The cutoff is 2020-01-01T00:00:00Z. 1600-01-01 and 1800-01-01 are
+    /// before it and hidden; 2262-04-12, the day after the last a timestamp
+    /// counts, 9999-12-31 and the day after the cutoff are shown.
+    #[tokio::test]
+    async fn a_scan_and_a_delete_statement_agree_on_a_date_no_timestamp_holds() {
+        use arrow::array::Int64Array;
+        use datafusion_expr::{col, lit};
+
+        const CUTOFF_SECONDS: i64 = 1_577_836_800;
+        /// 1600-01-01 and 1800-01-01, in days from 1970.
+        const IN_1600: i64 = -135_140;
+        const IN_1800: i64 = -62_091;
+        /// 2262-04-12 and 9999-12-31.
+        const PAST_THE_LAST: i64 = 106_752;
+        const IN_9999: i64 = 2_932_896;
+        let live = CUTOFF_SECONDS / 86_400 + 1;
+        // (the days of ids 1, 2 and so on, in one write; the ids a scan shows)
+        let cases: [(Vec<i64>, Vec<i64>); 7] = [
+            (vec![IN_1600, IN_1800], vec![]),
+            (vec![IN_1600], vec![]),
+            (vec![IN_1600, live], vec![2]),
+            (vec![IN_1800, live], vec![2]),
+            (vec![PAST_THE_LAST, IN_9999, IN_1800], vec![1, 2]),
+            (vec![IN_9999], vec![1]),
+            (vec![IN_1600, IN_9999], vec![2]),
+        ];
+        for (case, (days, shown)) in cases.iter().enumerate() {
+            for (time, in_a_day) in [(DataType::Date32, 1), (DataType::Date64, 86_400_000)] {
+                for inline in [false, true] {
+                    let ctx = SessionContext::new();
+                    let name =
+                        format!("no_timestamp_holds_{case}_{time:?}_{inline}").to_lowercase();
+                    let (provider, catalog, _dir) = create_table_with_a_fixed_cutoff_in(
+                        &name,
+                        time.clone(),
+                        None,
+                        (CUTOFF_SECONDS + 3600) * 1_000_000_000,
+                        ctx.runtime_env(),
+                        rows_inline_or_in_files(inline),
+                        FixedCutoffKey::None,
+                    )
+                    .await;
+                    let counts: Vec<i64> = days.iter().map(|day| day * in_a_day).collect();
+                    let times = arrow::compute::cast(&Int64Array::from(counts), &time)
+                        .expect("times of the type");
+                    insert_time_files(&provider, &[(1, times)]).await;
+                    assert_eq!(
+                        stored_ids(&catalog, &name, &ctx).await,
+                        (1..).take(days.len()).collect::<Vec<i64>>(),
+                        "{name}: stored"
+                    );
+                    assert_eq!(&scan_ids(&provider).await, shown, "{name}: a scan");
+                    assert_eq!(
+                        statement_delete_count(&provider, col("id").gt(lit(0_i64))).await,
+                        u64::try_from(shown.len()).expect("a count"),
+                        "{name}: the statement counts the rows the scan showed"
+                    );
+                    assert_eq!(
+                        scan_ids(&provider).await,
+                        Vec::<i64>::new(),
+                        "{name}: a scan after"
+                    );
+                    assert_eq!(
+                        stored_ids(&catalog, &name, &ctx).await,
+                        Vec::<i64>::new(),
+                        "{name}: every row is removed"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A `Date64` is kept from the first millisecond at or after a cutoff
+    /// with a time of day: the filter of the period compares the column with
+    /// that millisecond, which is no whole day, in a data file, where the
+    /// scan gives the filter to the file's reader, and inline. A stored
+    /// `Date64` that is no whole day is compared by its millisecond too.
+    ///
+    /// Ids 1 to 3 are the millisecond before the first kept, that one and the
+    /// one after; ids 4 and 5 the midnights before and after the cutoff; ids
+    /// 6 and 7 a millisecond after the first and before the second; id 8 has
+    /// no time.
+    #[tokio::test]
+    async fn a_date64_is_kept_from_the_first_millisecond_at_or_after_the_cutoff() {
+        use arrow::array::Int64Array;
+        use datafusion_expr::{col, lit};
+
+        /// 2020-01-01T09:30:00.123456789Z.
+        const CUTOFF_NANOS: i64 = 1_577_871_000_123_456_789;
+        /// The first millisecond at or after it.
+        const FIRST_KEPT: i64 = 1_577_871_000_124;
+        /// The milliseconds of a day, and 2020-01-01 in days from 1970.
+        const DAY: i64 = 86_400_000;
+        const CUTOFF_DAY: i64 = 18_262;
+        let times = [
+            Some(FIRST_KEPT - 1),
+            Some(FIRST_KEPT),
+            Some(FIRST_KEPT + 1),
+            Some(CUTOFF_DAY * DAY),
+            Some((CUTOFF_DAY + 1) * DAY),
+            Some(CUTOFF_DAY * DAY + 1),
+            Some((CUTOFF_DAY + 1) * DAY - 1),
+            None,
+        ];
+        for inline in [false, true] {
+            let ctx = SessionContext::new();
+            let name = format!("date64_to_the_millisecond_{inline}");
+            let (provider, catalog, _dir) = create_table_with_a_fixed_cutoff_in(
+                &name,
+                DataType::Date64,
+                None,
+                CUTOFF_NANOS + 3_600_000_000_000,
+                ctx.runtime_env(),
+                rows_inline_or_in_files(inline),
+                FixedCutoffKey::None,
+            )
+            .await;
+            let times = arrow::compute::cast(&Int64Array::from(times.to_vec()), &DataType::Date64)
+                .expect("milliseconds are a Date64");
+            insert_time_files(&provider, &[(1, times)]).await;
+            assert_eq!(
+                stored_ids(&catalog, &name, &ctx).await,
+                (1..=8).collect::<Vec<_>>(),
+                "{name}: stored"
+            );
+            assert_eq!(
+                scan_ids(&provider).await,
+                vec![2, 3, 5, 7, 8],
+                "{name}: a scan"
+            );
+            assert_eq!(
+                statement_delete_count(&provider, col("id").eq(lit(1_i64))).await,
+                0,
+                "{name}: the millisecond before the first kept"
+            );
+            assert_eq!(
+                statement_delete_count(&provider, col("id").eq(lit(2_i64))).await,
+                1,
+                "{name}: the first millisecond kept"
+            );
+            assert_eq!(
+                statement_delete_count(&provider, col("id").gt(lit(0_i64))).await,
+                4,
+                "{name}: ids 3, 5, 7 and 8"
+            );
+            assert_eq!(
+                stored_ids(&catalog, &name, &ctx).await,
+                Vec::<i64>::new(),
+                "{name}: every row is removed"
+            );
+        }
+    }
+
+    /// A `DELETE` statement on a table whose time column is a date counts,
+    /// file by file, the rows a scan shows: the rows after the cutoff and the
+    /// rows with no time.
+    ///
+    /// The cutoff is 2020-01-01T00:00:00Z. The first file is before it, the
+    /// second after it, the third has two rows each side, the fourth is after
+    /// it but for a row with no time, and the fifth before it but for such a
+    /// row.
+    #[tokio::test]
+    async fn a_delete_statement_counts_the_rows_of_each_file_of_dates_a_scan_shows() {
+        use arrow::array::Int64Array;
+        use datafusion_expr::{col, lit};
+
+        const CUTOFF_SECONDS: i64 = 1_577_836_800;
+        let before = Some(CUTOFF_SECONDS / 86_400 - 30);
+        let after = Some(CUTOFF_SECONDS / 86_400 + 1);
+        // (the first id of the file, the days of its rows)
+        let files: [(i64, Vec<Option<i64>>); 5] = [
+            (1, vec![before, before, before]),
+            (4, vec![after, after, after]),
+            (7, vec![before, before, after, after]),
+            (11, vec![after, after, None]),
+            (14, vec![before, before, None]),
+        ];
+        for (time, in_a_day) in [(DataType::Date32, 1), (DataType::Date64, 86_400_000)] {
+            let ctx = SessionContext::new();
+            let name = format!("files_of_{time:?}").to_lowercase();
+            let (provider, catalog, _dir) = create_table_with_a_fixed_cutoff_in(
+                &name,
+                time.clone(),
+                None,
+                (CUTOFF_SECONDS + 3600) * 1_000_000_000,
+                ctx.runtime_env(),
+                rows_inline_or_in_files(false),
+                FixedCutoffKey::None,
+            )
+            .await;
+            let files: Vec<(i64, arrow::array::ArrayRef)> = files
+                .iter()
+                .map(|(first, days)| {
+                    let counts: Vec<Option<i64>> = days
+                        .iter()
+                        .map(|day| day.map(|day| day * in_a_day))
+                        .collect();
+                    let times = arrow::compute::cast(&Int64Array::from(counts), &time)
+                        .expect("times of the type");
+                    (*first, times)
+                })
+                .collect();
+            insert_time_files(&provider, &files).await;
+            assert_eq!(
+                stored_ids(&catalog, &name, &ctx).await,
+                (1..=16).collect::<Vec<_>>(),
+                "{name}: stored"
+            );
+            assert_eq!(
+                scan_ids(&provider).await,
+                vec![4, 5, 6, 9, 10, 11, 12, 13, 16],
+                "{name}: a scan"
+            );
+
+            assert_eq!(
+                statement_delete_count(&provider, col("id").gt(lit(0_i64))).await,
+                9,
+                "{name}: the rows the scan showed"
+            );
+            assert_eq!(
+                stored_ids(&catalog, &name, &ctx).await,
+                Vec::<i64>::new(),
+                "{name}: every row is removed"
+            );
+        }
+    }
+
+    /// The configuration of a table that keeps the rows of a small write
+    /// inline, or writes each as a data file, and compacts neither meanwhile.
+    fn rows_inline_or_in_files(inline: bool) -> VortexConfig {
+        if inline {
+            VortexConfig {
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            }
+        } else {
+            VortexConfig {
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                inline_max_buffer_bytes: 0,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            }
+        }
+    }
+
+    /// What a `DELETE` statement of the rows `filter` holds for counts.
+    async fn statement_delete_count(
+        provider: &CayenneTableProvider,
+        filter: datafusion_expr::Expr,
+    ) -> u64 {
+        use datafusion::prelude::SessionConfig;
+        use util::session_state::with_statement_delete;
+
+        let statement =
+            SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+        let plan = provider
+            .delete_from(&statement.state(), vec![filter])
+            .await
+            .expect("delete plan");
+        update_count(
+            &collect(plan, statement.task_ctx())
+                .await
+                .expect("the delete runs"),
+        )
     }
 
     /// Inserts each `(first id, times)` as one data file of consecutive ids.

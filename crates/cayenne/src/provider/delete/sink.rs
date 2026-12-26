@@ -4154,14 +4154,14 @@ mod tests {
     /// types. Where it holds a cast that can fail, and whose `TRY_CAST` is
     /// NULL where it does, it keeps the form whose casts answer NULL, so a
     /// delete asks it twice of rows one of which has a time that cannot be
-    /// read, and of no halves of them. The cast that reads a `Date64` is not
-    /// one: its filter is asked itself, of halves of the rows, down to the row
-    /// it fails on.
+    /// read, and of no halves of them. The filter of a date holds no cast: it
+    /// compares the date with a date, fails on no row and is asked once.
     ///
     /// Each kind has 64 rows after the cutoff, but id 5 before it, id 9 with
-    /// no time and, for a text and for a date, id 37 with a time that cannot
-    /// be read: a text that is no time, or 2262-04-12, the first day past the
-    /// nanoseconds a timestamp counts. From id 33 they have the last times the
+    /// no time and, for a text and for a date, id 37: a text that is no time,
+    /// which cannot be read, or 2262-04-12, the first day past the
+    /// nanoseconds a timestamp counts, which the filter of a date reads as
+    /// any other day. From id 33 they have the last times the
     /// filter reads: 2262-04-11 for a date and, for a text, whose filter
     /// compares microseconds, that day's last nanosecond, the day after it,
     /// and 9999-12-31.
@@ -4242,15 +4242,8 @@ mod tests {
             (DataType::Date32, None, days(1)),
             (DataType::Date64, None, days(86_400_000)),
         ];
-        // The kinds whose filter holds a cast that can fail, the last of them
-        // with a `TRY_CAST` that is not NULL where the cast fails.
-        let parsed = [
-            DataType::Utf8,
-            DataType::LargeUtf8,
-            DataType::Utf8View,
-            DataType::Date32,
-            DataType::Date64,
-        ];
+        // The kinds whose filter holds a cast that can fail.
+        let parsed = [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View];
         for (time, scale, (after, before, unreadable, last)) in kinds {
             let kind = format!("{time:?} {scale:?}");
             let schema = Arc::new(Schema::new(vec![
@@ -4302,13 +4295,9 @@ mod tests {
                 counted_one_by_one(&planned(&schema, &keep), &batch),
                 "{kind}"
             );
-            let evaluations = match (&unreadable, &time) {
-                (None, _) => 1,
-                // The 64 rows and no row, then each half of the 64, 32, 16, 8,
-                // 4 and 2 rows that hold row 37.
-                (Some(_), DataType::Date64) => 14,
-                (Some(_), _) => 2,
-            };
+            // The filter of a text fails on row 37 and is asked once more, in
+            // the form whose casts answer NULL.
+            let evaluations = if parsed.contains(&time) { 2 } else { 1 };
             assert_eq!(
                 shown.asks(),
                 ShownFilterAsks {
@@ -4329,7 +4318,7 @@ mod tests {
             );
             assert_eq!(
                 counted_where_a_cast_fails(&keep, &types).is_some(),
-                can_fail && time != DataType::Date64,
+                can_fail,
                 "{kind}: `{keep}`"
             );
         }
