@@ -1531,18 +1531,15 @@ async fn file(
 ) -> Result<Arc<dyn Chat>, LlmError> {
     let model_weights = component.find_all_file_path(ModelFileType::Weights);
     if model_weights.is_empty() {
-        return Err(LlmError::FailedToLoadModel {
-            source: "No 'weights_path' parameter provided".into(),
+        return Err(LlmError::LocalWeightsNotFound {
+            path: component.get_model_id().unwrap_or_default(),
         });
     }
 
     llms::chat::reject_unsafe_weight_formats(
         model_weights.as_slice(),
         params.trust_pickle.is_trusted(),
-    )
-    .map_err(|source| LlmError::FailedToLoadModel {
-        source: Box::new(source),
-    })?;
+    )?;
 
     let tokenizer_path = component.find_any_file_path(ModelFileType::Tokenizer);
     let tokenizer_config_path = component.find_any_file_path(ModelFileType::TokenizerConfig);
