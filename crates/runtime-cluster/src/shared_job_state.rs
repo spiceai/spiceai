@@ -1754,7 +1754,10 @@ mod tests {
                 ShuffleReaderExec::try_new(1, vec![vec![location]], Arc::new(schema), one)?;
             let config = config.set_str("ballista.client.io_retry_wait_time_ms", "0");
             let context = TaskContext::default().with_session_config(config);
-            collect(reader.execute(0, Arc::new(context))?).await
+            let rows = collect(reader.execute(0, Arc::new(context))?);
+            timeout(Duration::from_secs(30), rows)
+                .await
+                .expect("the read ends")
         }
 
         /// Writes a shuffle file of two small batches, and returns their rows as one.
@@ -1865,7 +1868,8 @@ mod tests {
                 assert_eq!(rows.expect("an empty partition"), [], "{num_rows:?}");
             }
             // A partition kept in memory is there even without rows.
-            for (path, num_rows) in [(&*missing, 5), (Path::new("memory://job/1/0"), 0)] {
+            let in_memory = format!("memory://{}/1/0", uuid::Uuid::new_v4());
+            for (path, num_rows) in [(&*missing, 5), (Path::new(&in_memory), 0)] {
                 let lost = read(path, Some(num_rows)).await;
                 assert!(matches!(
                     BallistaError::from(lost.expect_err("the partition is lost")),
@@ -2041,7 +2045,7 @@ mod tests {
         }
 
         /// The scheduler learns that a task ended from the executor's next poll. A query
-        /// must end although the polls after its only task fail.
+        /// must end although the poll that first says so fails.
         #[tokio::test]
         async fn a_task_status_is_sent_again_after_failed_polls() {
             // A poll loop makes its runtime the one that all shuffle fetches of the
@@ -2066,18 +2070,29 @@ mod tests {
                 Arc::new(SessionConfig::new_with_ballista),
                 1,
             );
+            let vcores = Arc::new(tokio::sync::Semaphore::new(8));
             let test = async {
                 while tasks.total_pending_tasks().await == 0 {
                     sleep(Duration::from_millis(1)).await;
                 }
-                // The first poll gets the task. The next five fail, over about a second.
-                let polls = AtomicUsize::new(0);
+                // The first poll gets the task. The next ones fail until the task has ended.
+                // It gives its vcore back only after it has handed its status to the poll
+                // loop, so the last poll that fails carries the status.
+                let (mut polls, mut polls_after_end) = (0, 0);
+                let (free, output) = (Arc::clone(&vcores), work_dir.path().to_path_buf());
                 let client =
                     SchedulerGrpcClient::new(tonic::service::interceptor::InterceptedService::new(
                         SchedulerGrpcServer::new(scheduler.clone()),
-                        move |request| match polls.fetch_add(1, Ordering::Relaxed) {
-                            1..=5 => Err(tonic::Status::unavailable("the scheduler is down")),
-                            _ => Ok(request),
+                        move |request| {
+                            polls += 1;
+                            let mut files = std::fs::read_dir(&output)?;
+                            if files.next().is_some() && free.available_permits() == 8 {
+                                polls_after_end += 1;
+                            }
+                            if polls == 1 || polls_after_end > 2 {
+                                return Ok(request);
+                            }
+                            Err(tonic::Status::unavailable("the scheduler is down"))
                         },
                     ));
                 let codec = BallistaCodec::<LogicalPlanNode, PhysicalPlanNode>::default();
@@ -2088,7 +2103,7 @@ mod tests {
                     codec,
                     None,
                     None,
-                    None,
+                    Some(vcores),
                     health,
                 );
                 let done = async {
