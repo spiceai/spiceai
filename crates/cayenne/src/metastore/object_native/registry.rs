@@ -743,8 +743,8 @@ impl ObjectNativeCatalog {
             return Ok(id);
         }
         // A dataset whose data files go in the location names its folder in its
-        // table path (`<datasets>/<folder>/data`, see [`new_dataset_folder`]), so the
-        // files and the log share one folder and a drop reclaims both.
+        // table path (`<datasets>/<folder>/data`), so the files and the log share one
+        // folder and a drop reclaims both.
         // The folder is always a new one: the path may be a dropped dataset's,
         // read before the drop, whose log other instances may still follow.
         let mut options = options;
@@ -1388,8 +1388,9 @@ fn location_anchor(location: &str, prefix: &Path) -> Option<Arc<str>> {
 }
 
 /// A new folder for dataset `name`: its slug and a fresh `UUIDv7`. A caller that
-/// puts the dataset's data files in the location mints the folder first, so the
-/// table path it creates the dataset with (`<datasets>/<folder>/data`) names it.
+/// puts the dataset's data files in the location names one in the table path it
+/// creates the dataset with (`<datasets>/<folder>/data`). The create puts the
+/// dataset in a folder of its own instead, so the caller reads the path back.
 #[must_use]
 pub fn new_dataset_folder(name: &str) -> String {
     format!("{}-{}", slug(name), uuid::Uuid::now_v7())
@@ -2399,15 +2400,6 @@ mod tests {
         }
 
         async fn open(&self, identity: &'static str) -> super::ObjectNativeCatalog {
-            self.open_with_grace(identity, std::time::Duration::from_millis(100))
-                .await
-        }
-
-        async fn open_with_grace(
-            &self,
-            identity: &'static str,
-            dropped_grace: std::time::Duration,
-        ) -> super::ObjectNativeCatalog {
             super::ObjectNativeCatalog::open_or_create_at_with_config(
                 Arc::clone(&self.store),
                 Path::from("state/cayenne/v1/catalog"),
@@ -2418,7 +2410,7 @@ mod tests {
                         identity: Some(identity),
                         process: Some(identity),
                     }),
-                    dropped_grace,
+                    dropped_grace: std::time::Duration::from_millis(100),
                     ..NativeCatalogConfig::default()
                 },
             )
@@ -2547,10 +2539,12 @@ mod tests {
     async fn a_create_does_not_take_a_dropped_folder_that_waits_to_be_deleted() {
         use crate::catalog::MetadataCatalog;
         let location = Recreated::new();
-        let writer = location
-            .open_with_grace("w", std::time::Duration::from_secs(2))
-            .await;
-        let (_, dropped, first) = Recreated::create(&writer, Recreated::new_path(&writer)).await;
+        let writer = location.open("w").await;
+        let (first_id, dropped, first) =
+            Recreated::create(&writer, Recreated::new_path(&writer)).await;
+        let deletions = Arc::new(tokio::sync::RwLock::new(()));
+        writer.register_deletion_holds(&first_id, super::TableDeletionHolds::new(&deletions));
+        let hold = deletions.read().await;
         assert!(writer.drop_table("orders").await.expect("drop orders"));
         let (id, path, second) = Recreated::create(&writer, dropped).await;
         assert_ne!(second, first);
@@ -2559,6 +2553,7 @@ mod tests {
             "precondition: the dropped folder still waits to be deleted"
         );
         let stored = location.stored_under(&second).await;
+        drop(hold);
         let started = std::time::Instant::now();
         while !location.stored_under(&first).await.is_empty() {
             assert!(
@@ -2601,9 +2596,13 @@ mod tests {
             assert_ne!(log, first, "{name}");
         }
         // A URL that cannot carry another path is refused.
-        Recreated::create_named(&writer, "orders", format!("s3:{first}/data"))
+        let refused = Recreated::create_named(&writer, "orders", format!("s3:{first}/data"))
             .await
             .expect_err("no data path");
+        assert!(
+            refused.to_string().contains("is not an object URL"),
+            "{refused}"
+        );
         assert_eq!(location.stored_under(&first).await, Vec::<Path>::new());
     }
 
@@ -2674,10 +2673,13 @@ mod tests {
             .await
             .map(|table| table.table_id);
         eprintln!("the replica of the dropped log finds: {found:?}, created again as {second_id}");
-        assert!(
-            followed.is_err() && found.is_err(),
-            "a replica of the dropped log answered: {followed:?}, {found:?}"
-        );
+        for answer in [followed.map(drop), found.map(drop)] {
+            let error = format!("{:?}", answer.expect_err("the dropped log answered"));
+            assert!(
+                error.contains("NotFound") && error.contains(first.as_ref()),
+                "not the dropped log's missing object: {error}"
+            );
+        }
         assert_eq!(
             location.stored_under(&first).await,
             Vec::<Path>::new(),

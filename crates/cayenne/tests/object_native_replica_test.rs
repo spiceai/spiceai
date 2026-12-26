@@ -3676,8 +3676,11 @@ async fn select_after_a_dataset_is_created_again(lag: Option<std::time::Duration
         "nothing is stored where the replica still looks"
     );
     for read in [read, again] {
-        let error = read.expect_err("the old replica answers with rows");
-        eprintln!("the error: {error}");
+        let error = format!("{:?}", read.expect_err("the old replica answers with rows"));
+        assert!(
+            error.contains("NotFound") && error.contains(first_log.as_ref()),
+            "not the dropped log's missing object: {error}"
+        );
     }
 }
 
