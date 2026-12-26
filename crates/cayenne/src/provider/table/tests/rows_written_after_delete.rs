@@ -193,15 +193,16 @@ impl Rewrite {
     }
 }
 
-/// Four files of rows that do not compress: each of them small, and together
-/// enough for a small-file pass.
+/// Files of rows that do not compress: one that is too large for a small-file
+/// pass to pick, and four that are small and together enough for one.
 async fn insert_filler(provider: &CayenneTableProvider) {
-    for file in 0..4 {
-        let start = FILLER + file * 10_000;
-        let rows: Vec<(i64, i64)> = (start..start + 10_000)
+    let mut start = FILLER;
+    for rows in [40_000, 10_000, 10_000, 10_000, 10_000] {
+        let rows: Vec<(i64, i64)> = (start..start + rows)
             .map(|id| (id, id.wrapping_mul(0x1E37_79B9_7F4A_7C15).rotate_left(29)))
             .collect();
         insert(provider, &rows).await;
+        start += 40_000;
     }
 }
 
@@ -233,6 +234,10 @@ async fn write_delete_and_write_again(object_native: bool, mode: DeletionMode, r
         if rewrite_before {
             rewrites += usize::from(rewrite.run(&table).await);
             assert_eq!(read(&table).await, left, "{what}: rewritten before {value}");
+            if rewrite == Rewrite::SmallFiles && mode == DeletionMode::Key {
+                let path = table.last_small_file_compact_path();
+                assert_eq!(path, LastSmallFileCompactPath::Subset, "{what}");
+            }
         }
 
         insert(&table, &[(0, value)]).await;

@@ -27113,9 +27113,9 @@ impl CayenneTableProvider {
     /// delete-only tombstone but no in-memory entry. Without a reinsert record,
     /// reopen's `load_deletion_vectors_all` reloads that durable tombstone as a
     /// delete no re-insert follows. So when the table has ANY durable delete
-    /// file, record EVERY flushed PK (the flush is the latest sequence, so the
-    /// record is newer than any durable delete of the key; a never-deleted PK's
-    /// record is inert — no matching delete vector). With no durable delete
+    /// file, record EVERY flushed PK (the record is newer than a durable delete
+    /// from before the flush's sequence; a never-deleted PK's record is inert —
+    /// no matching delete vector). With no durable delete
     /// file there is nothing to reload, so only the PKs a live in-memory
     /// tombstone hides are recorded, and delete-free tables keep the
     /// metadata-only-publish fast path.
