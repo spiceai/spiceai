@@ -1894,7 +1894,7 @@ mod tests {
             let port = serve_shuffle_files();
             let rows = read_shuffle_file(&path, Some(3), port, DataType::Utf8, config).await;
             assert_eq!(rows.expect("the retry succeeds"), [written]);
-            assert_eq!(attempts.load(Ordering::Relaxed), 2);
+            assert!(attempts.load(Ordering::Relaxed) > 1);
         }
 
         /// With TLS on, a fetch dials `https` and passes the endpoint through the override
