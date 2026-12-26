@@ -799,8 +799,9 @@ when the protection is dropped; each departure keeps its delta under a new
 generation, and the sweep times and forgets a snapshot by snapshot and
 generation.
 The sweep forgets a replaced snapshot strictly after T on its own timer, with
-the snapshots that resolve through it, and a forgotten retired file leaves
-every delta. A restart loses the timers.
+the snapshots that resolve through it. A separate file pass, on its own timers,
+forgets a retired file strictly after T, with every kept snapshot whose delta
+names it and those resolving through them. A restart loses the timers.
 
 The oracle is each snapshot's manifest when a record replaced it, recorded by
 that record and never derived from a delta. A query of a snapshot protected
@@ -813,6 +814,7 @@ that one file from what the current snapshot's queries captured.
 |---|---|
 | A query resolves its snapshot's manifest exactly within T | In every state, every query started at most T ago resolves its snapshot: a replaced or protected-again one to exactly its manifest when it was replaced, and every one to every entry it captured that no in-place change has touched since. A query is dropped once T has passed, and the running queries are kept sorted, so the order they started in is not state |
 | Every kept replaced snapshot resolves | No delta's chain reaches a forgotten snapshot |
+| Every kept replaced snapshot resolves to the manifest it had when replaced | In every state, every kept replaced snapshot resolves to exactly the oracle recorded when it was replaced |
 | A live file's range covers its commit sequences | Every file of a live snapshot carries a range that contains its own sequences (an append's `seq`, a merge's inputs' range) |
 
 Bounds: three files, four snapshots, three ticks with T = 2, one in-place
@@ -823,7 +825,12 @@ them: `snapshot-deltas` has two queries and one restart, and
 again. A restart only clears the sweep's timers, which delays a forget; a
 revival keeps the snapshot under a new generation, which restarts its timer;
 neither shortens the other's wait. The controls, which fail fast, have two
-queries, one restart and one revival.
+queries, one restart and one revival. With three ticks and T = 2, only what a
+pass observed at tick 0 can be forgotten, so each run has one forget epoch and
+nothing happens after it. `snapshot-deltas-file-forget-keeps-snapshot` fails
+only the kept-manifest property, not the query property: no query within T
+reads the snapshot left without its file. The route by which production read
+one, memory naming a snapshot older than T, is not modeled.
 `snapshot-deltas` holds exhaustively (72,521,203 unique states, about 76
 seconds), and so does `snapshot-deltas-revival` (61,880,401 unique states,
 about 65 seconds). Controls:

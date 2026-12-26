@@ -154,7 +154,7 @@ pub struct State {
     origin: BTreeMap<u8, (u8, u8)>,
     /// The oracle: each replaced snapshot's manifest when it was replaced,
     /// recorded by the record that replaced it, never derived from a delta,
-    /// and kept while a query holds the snapshot.
+    /// and kept while the state keeps the snapshot or a query holds it.
     finals: BTreeMap<u8, Manifest>,
     /// Running queries, sorted: the snapshot each captured, its manifest
     /// then, and the tick it started. A query reads until T has passed since

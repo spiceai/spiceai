@@ -175,8 +175,10 @@ pub struct TableState {
     /// record and not after it. A file a record carries stays live and is never
     /// retired. A sweep deletes a retired file only after that record, then
     /// forgets it (`ForgetRetired`), and no record may make a retired key live
-    /// again. A retired data file keeps its entry until it is forgotten, so a
-    /// scan that captured it before the record still reads it.
+    /// again. A retired data file keeps its entry while a kept replaced
+    /// snapshot names it, so a scan that captured it before the record still
+    /// reads it; forgetting a retired file also forgets the replaced snapshots
+    /// that name it, which can take the entries of other files still retired.
     pub retired: SharedSet<String>,
     /// Keys of the data files whose rows are in no published NDV sketch: what
     /// a writer that opens the table sketches again, since the sketches merged
@@ -3150,12 +3152,12 @@ mod tests {
         assert_eq!(retired(&state, "t"), [] as [&str; 0]);
     }
 
-    /// `ForgetRetired` removes exactly its keys from the retired set, with the
-    /// entries that name them; another retired file keeps its entry in the
-    /// replaced snapshot's delta, and a live file keeps its row, even one whose
+    /// `ForgetRetired` removes exactly its keys from the retired set, and
+    /// forgets the replaced snapshot that names one of them, whose other
+    /// retired file stays retired; a live file keeps its row, even one whose
     /// key a forget lists.
     #[test]
-    fn forget_drops_rows_of_its_keys_only() {
+    fn forget_removes_its_keys_and_the_snapshots_naming_them() {
         let mut state = DatasetState::default();
         state.apply(&one(create_at("t"))).expect("create");
         state

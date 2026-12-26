@@ -20,7 +20,8 @@ limitations under the License.
 //! A query captures a live snapshot and may resolve its manifest (each file's
 //! entry and the commit-sequence range the snapshot tags it with) for up to the
 //! retention T. So the state keeps a snapshot a record replaces until the sweep
-//! forgets it (`ForgetSnapshots`). A compaction carries most files into its new
+//! forgets it (`ForgetSnapshots`), or forgets a retired file it names
+//! (`ForgetRetired`), with the snapshots resolving through it. A compaction carries most files into its new
 //! snapshot and stamps one merged range on all of them, so a replaced snapshot
 //! differs from its successor mostly in one range: the state keeps it as a
 //! [`SnapshotDelta`] instead of a full manifest.

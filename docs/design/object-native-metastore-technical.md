@@ -2074,8 +2074,9 @@ their own (decision D2). The sweeps run in the writer's process.
   sweep commits it after deleting them, in one record with the removal of their
   entries and statistics. `apply` does not check that the files are gone; the
   sweep's order does.
-- A retired file keeps its entry until it is forgotten, so a scan that captured
-  it just before the commit still reads it.
+- A retired file keeps its entry while a kept replaced snapshot names it, so a
+  scan that captured it just before the commit still reads it. Forgetting the
+  file forgets those snapshots (see the replaced snapshots below).
 
 **The retention.**
 
@@ -2233,7 +2234,10 @@ nothing ever forgot a replaced snapshot's entries for files still live.
   file was retired, more than T ago. `apply` refuses a record that forgets a
   file of a snapshot the same record changes or makes live, and the writer
   commits the forget only while no change to the table is buffered, so the
-  forget is never joined to one. A replaced
+  forget is never joined to one. The rule applies when a log is replayed; a
+  checkpoint written by a build without it already states the snapshot
+  without the file, and nothing can tell. No release has that format: 2.5.0
+  is the first stable object-native one. A replaced
   snapshot keeps its own entries (the files only it names) without their
   recorded statistics, which were most of a checkpoint's bytes: the files it
   shares with its successor resolve with the successor's. A scan plans on a
