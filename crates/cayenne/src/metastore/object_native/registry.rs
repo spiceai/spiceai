@@ -749,7 +749,9 @@ impl ObjectNativeCatalog {
         // read before the drop, whose log other instances may still follow.
         let mut options = options;
         let folder = new_dataset_folder(&name);
-        options.base_path = self.in_folder(&folder, options.base_path)?;
+        if let Some(path) = self.in_folder(&folder, &options.base_path)? {
+            options.base_path = path;
+        }
         let mut domain = Domain::create_with_config(
             Arc::clone(&self.store),
             self.datasets.clone().join(folder.as_str()),
@@ -882,12 +884,10 @@ impl ObjectNativeCatalog {
     }
 
     /// The table path dataset `name` opens at, for a create that asked for
-    /// `base_path`. A caller that found the dataset unregistered minted a folder of
-    /// its own for it ([`new_dataset_folder`]). When another instance registered the
-    /// dataset between that lookup and this create, the minted folder is a proposal
-    /// that lost: the folder is not part of the dataset's definition, so the dataset
-    /// opens in the folder its log is in, as a lookup after the other create would
-    /// have found. That is the stored table's path, or, when its table is gone (a
+    /// `base_path`. The folder a path in this location names is not part of the
+    /// dataset's definition: a create puts the dataset in a folder of its own
+    /// ([`Self::in_folder`]). So the dataset opens in the folder its log is in, as
+    /// a lookup after that create would have found. That is the stored table's path, or, when its table is gone (a
     /// drop between the two), the same data path in the log's folder, so the files
     /// and the log still share one folder. Any other path is returned as given, so
     /// a data location the Spicepod moved is still compared as a setting.
@@ -897,28 +897,18 @@ impl ObjectNativeCatalog {
         domain: &Domain,
         base_path: String,
     ) -> CatalogResult<String> {
-        let Some(minted) = self.folder_named_by(name, &base_path) else {
-            return Ok(base_path);
-        };
-        if minted == domain.folder || domain.folder.is_empty() || !self.holds_data_at(&base_path) {
+        if domain.folder.is_empty() {
             return Ok(base_path);
         }
+        let Some(own) = self.in_folder(&domain.folder, &base_path)? else {
+            return Ok(base_path);
+        };
         match domain.get_table(name).await {
-            Ok(stored) if self.folder_named_by(name, &stored.path).is_some() => Ok(stored.path),
-            Ok(_) => Ok(base_path),
-            Err(CatalogError::TableNotFound { .. }) => {
-                // Built from the key, as the minted path was recognized, so any
-                // spelling of the location reads the log folder's data path.
-                let key = self
-                    .datasets
-                    .clone()
-                    .join(domain.folder.as_str())
-                    .join("data");
-                Ok(url::Url::parse(&base_path)
-                    .ok()
-                    .and_then(|url| url_of_object_key(&url, &key))
-                    .map_or(base_path, |url| url.to_string()))
+            Ok(stored) if self.in_folder(&domain.folder, &stored.path)?.is_some() => {
+                Ok(stored.path)
             }
+            Ok(_) => Ok(base_path),
+            Err(CatalogError::TableNotFound { .. }) => Ok(own),
             Err(error) => Err(error),
         }
     }
@@ -2209,35 +2199,27 @@ impl ObjectNativeCatalog {
         &self.datasets
     }
     /// The data path of dataset folder `folder` when `base_path` is in the
-    /// dataset folders of this catalog's location, or `base_path` as given when
-    /// it is not.
+    /// dataset folders of this catalog's location, `None` when it is not.
     /// # Errors
     /// Returns an error when the URL cannot name another path.
-    fn in_folder(&self, folder: &str, base_path: String) -> CatalogResult<String> {
-        let Some(url) = url::Url::parse(&base_path).ok().filter(|url| {
-            object_key_of_url(url).is_ok_and(|key| key.prefix_matches(&self.datasets))
+    fn in_folder(&self, folder: &str, base_path: &str) -> CatalogResult<Option<String>> {
+        let Some((url, key)) = url::Url::parse(base_path).ok().and_then(|url| {
+            let key = object_key_of_url(&url).ok()?;
+            key.prefix_matches(&self.datasets).then_some((url, key))
         }) else {
-            return Ok(base_path);
+            return Ok(None);
         };
+        let url_of = |key: &Path| {
+            url_of_object_key(&url, key)
+                .ok_or_else(|| invalid(format!("the data path '{base_path}' is not an object URL")))
+        };
+        if !under_anchor(self.anchor.as_deref(), &url_of(&key)?) {
+            return Ok(None);
+        }
         let key = self.datasets.clone().join(folder).join("data");
-        url_of_object_key(&url, &key)
-            .map(|url| url.to_string())
-            .ok_or_else(|| invalid(format!("the data path '{base_path}' is not an object URL")))
+        Ok(Some(url_of(&key)?.to_string()))
     }
 
-    /// The folder `base_path` names for a new dataset `name`, when it is a data path
-    /// `…/<datasets>/<folder>/data` in this catalog's location whose folder is one
-    /// [`new_dataset_folder`] makes for `name`.
-    pub(super) fn folder_named_by(&self, name: &str, base_path: &str) -> Option<String> {
-        let key = object_key_of_url(&url::Url::parse(base_path).ok()?).ok()?;
-        let rest = key
-            .as_ref()
-            .strip_prefix(self.datasets.as_ref())?
-            .strip_prefix('/')?;
-        let folder = rest.strip_suffix("/data")?;
-        let uuid = folder.strip_prefix(&format!("{}-", slug(name)))?;
-        (!folder.contains('/') && uuid::Uuid::parse_str(uuid).is_ok()).then(|| folder.to_string())
-    }
     /// Commit, on `dataset`'s log, a change its state refuses: the path a bug in
     /// this catalog's own checks would take. For tests of what a refused change
     /// does to the dataset.
@@ -2297,6 +2279,17 @@ impl ObjectNativeCatalog {
     }
 }
 
+/// Whether `canonical`, encoded from its key, is under the location URL `anchor`;
+/// always so for a catalog that has none.
+fn under_anchor(anchor: Option<&str>, canonical: &url::Url) -> bool {
+    anchor.is_none_or(|anchor| {
+        canonical
+            .as_str()
+            .strip_prefix(anchor)
+            .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 /// The key of `url`, a table's data path, in the store of the location whose
 /// dataset folders are under `datasets`, for a catalog opened at `anchor`, when
 /// it is a dataset folder's data there
@@ -2310,13 +2303,8 @@ pub(crate) fn dataset_data_key(
     // Opened at a location URL: the data must be under that URL, not under
     // the same key prefix of another bucket. Both are compared as encoded
     // from their keys.
-    if let Some(anchor) = anchor
-        && !url_of_object_key(url, &key).is_some_and(|canonical| {
-            canonical
-                .as_str()
-                .strip_prefix(anchor)
-                .is_some_and(|rest| rest.starts_with('/'))
-        })
+    if anchor.is_some()
+        && !url_of_object_key(url, &key).is_some_and(|canonical| under_anchor(anchor, &canonical))
     {
         return None;
     }
@@ -2438,6 +2426,22 @@ mod tests {
             .expect("open the catalog")
         }
 
+        fn options(name: &str, path: String) -> crate::metadata::CreateTableOptions {
+            crate::metadata::CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                    "id",
+                    arrow_schema::DataType::Int64,
+                    false,
+                )])),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: path,
+                partition_column: None,
+                vortex_config: crate::metadata::VortexConfig::default(),
+            }
+        }
+
         /// Create `orders` at `path`, and return its table's id, path and log.
         async fn create(
             catalog: &super::ObjectNativeCatalog,
@@ -2454,20 +2458,7 @@ mod tests {
             path: String,
         ) -> crate::catalog::CatalogResult<(String, String, Path)> {
             use crate::catalog::MetadataCatalog;
-            let id =
-                catalog
-                    .create_table(crate::metadata::CreateTableOptions {
-                        table_name: name.to_string(),
-                        schema: Arc::new(arrow_schema::Schema::new(vec![
-                            arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
-                        ])),
-                        primary_key: Vec::new(),
-                        on_conflict: None,
-                        base_path: path,
-                        partition_column: None,
-                        vortex_config: crate::metadata::VortexConfig::default(),
-                    })
-                    .await?;
+            let id = catalog.create_table(Self::options(name, path)).await?;
             let path = catalog.get_table(name).await?.path;
             let log = catalog.dataset_log(name).expect("its log");
             assert_eq!(
@@ -2614,6 +2605,47 @@ mod tests {
             .await
             .expect_err("no data path");
         assert_eq!(location.stored_under(&first).await, Vec::<Path>::new());
+    }
+
+    /// A path in another bucket is that dataset's own location, whatever its key,
+    /// so a create keeps it.
+    #[tokio::test]
+    async fn a_create_keeps_a_data_path_in_another_bucket() {
+        use crate::catalog::MetadataCatalog;
+        let writer = Recreated::new().open("w").await;
+        let path = "s3://other-bucket/state/cayenne/v1/datasets/orders/data";
+        writer
+            .create_table(Recreated::options("orders", path.to_string()))
+            .await
+            .expect("create orders");
+        assert_eq!(writer.get_table("orders").await.expect("orders").path, path);
+    }
+
+    /// The same create again, here or on another instance, finds the dataset the
+    /// first one made, though its data path names another folder.
+    #[tokio::test]
+    async fn a_repeated_create_finds_the_dataset_whatever_folder_its_path_names() {
+        use crate::catalog::MetadataCatalog;
+        let location = Recreated::new();
+        let writer = location.open("w").await;
+        let path = format!("s3://bucket/{}/orders/data", writer.datasets_prefix());
+        let options = || {
+            let mut options = Recreated::options("orders", path.clone());
+            options.vortex_config.settings_change = crate::metadata::SettingsChangeAction::Rebuild;
+            options
+        };
+        let id = writer.create_table(options()).await.expect("create orders");
+        let stored = writer.get_table("orders").await.expect("orders").path;
+        let other = location.open("n").await;
+        for (instance, catalog) in [("the same instance", &writer), ("another", &other)] {
+            let again = catalog
+                .create_table(options())
+                .await
+                .unwrap_or_else(|error| panic!("create again on {instance}: {error}"));
+            assert_eq!(again, id, "{instance}");
+            let table = catalog.get_table("orders").await.expect("orders");
+            assert_eq!(table.path, stored, "{instance}");
+        }
     }
 
     /// An instance that still follows a dropped log never finds another log at
