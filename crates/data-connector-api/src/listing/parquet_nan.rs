@@ -34,7 +34,7 @@ use bytes::Bytes;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
-    ColumnStatistics, Result, Statistics, internal_datafusion_err, stats::Precision,
+    ColumnStatistics, Result, ScalarValue, Statistics, internal_datafusion_err, stats::Precision,
 };
 use datafusion::config::{ConfigOptions, TableParquetOptions};
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
@@ -391,6 +391,44 @@ fn drop_bounds_in_another_order(
         }
     }
     statistics
+}
+
+/// Drop every min/max that is `NULL`, as it says nothing about the values.
+///
+/// `DataFusion` keeps the declared order of several files in one partition if
+/// their bounds do not overlap, and two `NULL` bounds pass that check.
+fn drop_null_bounds(mut statistics: Statistics) -> Statistics {
+    for column in &mut statistics.column_statistics {
+        for bound in [&mut column.min_value, &mut column.max_value] {
+            if bound.get_value().is_some_and(ScalarValue::is_null) {
+                *bound = Precision::Absent;
+            }
+        }
+    }
+    statistics
+}
+
+/// `ordering` up to the first column without bounds, the leading one aside.
+///
+/// `DataFusion` drops the whole order of several files in one partition if the
+/// bounds of one of its columns are unknown. An order by a time and a string is
+/// kept as one by the time. An order that begins with such a column still holds
+/// for a file that is alone in its partition.
+fn known_ordering(ordering: LexOrdering, statistics: &Statistics) -> Option<LexOrdering> {
+    let has_bounds = |sort: &PhysicalSortExpr| {
+        sort.expr
+            .downcast_ref::<Column>()
+            .and_then(|column| statistics.column_statistics.get(column.index()))
+            .is_some_and(|column| {
+                column.min_value.get_value().is_some() && column.max_value.get_value().is_some()
+            })
+    };
+    let columns = ordering.into_iter().enumerate();
+    LexOrdering::new(
+        columns
+            .take_while(|(index, sort)| *index == 0 || has_bounds(sort))
+            .map(|(_, sort)| sort),
+    )
 }
 
 /// `metadata` without the statistics, column index and bloom filter of every
@@ -828,6 +866,8 @@ impl FileFormat for NanSafeParquetFormat {
             &table_schema,
         );
         let statistics = drop_bounds_in_another_order(statistics, &table_schema, &footer);
+        let statistics = drop_null_bounds(statistics);
+        let ordering = ordering.and_then(|ordering| known_ordering(ordering, &statistics));
         Ok(FileMeta::new(statistics).with_ordering(ordering))
     }
 
@@ -864,7 +904,6 @@ impl FileFormat for NanSafeParquetFormat {
 mod tests {
     use super::*;
     use arrow_schema::Field;
-    use datafusion::common::ScalarValue;
 
     fn exact_i64(value: i64) -> Precision<ScalarValue> {
         Precision::Exact(ScalarValue::Int64(Some(value)))

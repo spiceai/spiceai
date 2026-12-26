@@ -5454,6 +5454,123 @@ mod tests {
         }
     }
 
+    /// Write `batch` as a Parquet file that declares an order by all its columns.
+    fn write_sorted_parquet(path: &std::path::Path, batch: &RecordBatch) {
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::metadata::SortingColumn;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let order = (0..batch.num_columns()).map(|column| SortingColumn {
+            column_idx: i32::try_from(column).expect("column index"),
+            descending: false,
+            nulls_first: false,
+        });
+        let properties = WriterProperties::builder()
+            .set_sorting_columns(Some(order.collect()))
+            .build();
+        let file = std::fs::File::create(path).expect("create file");
+        let mut writer =
+            ArrowWriter::try_new(file, batch.schema(), Some(properties)).expect("writer");
+        writer.write(batch).expect("write parquet");
+        writer.close().expect("close parquet");
+    }
+
+    /// Files that are each sorted are not one sorted stream if they overlap.
+    /// The columns are nullable: `DataFusion` rejects `NULL` bounds of others.
+    #[tokio::test]
+    async fn listing_parquet_sorts_overlapping_files_that_are_each_sorted() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+
+        let strings = StringArray::from(vec!["1", "3", "2", "3"]);
+        let cast = |to: &DataType| arrow::compute::cast(&strings, to).expect("cast the values");
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        for values in [
+            Arc::new(strings.clone()) as ArrayRef,
+            cast(&DataType::LargeUtf8),
+            cast(&DataType::Binary),
+            cast(&dictionary),
+            Arc::new(Int64Array::from(vec![1, 3, 2, 3])),
+        ] {
+            let data_type = values.data_type();
+            let batch =
+                RecordBatch::try_from_iter_with_nullable([("v", Arc::clone(&values), true)])
+                    .expect("batch");
+            let dir = tempfile::tempdir().expect("tempdir");
+            for file in 0..2 {
+                let path = dir.path().join(format!("{file}.parquet"));
+                write_sorted_parquet(&path, &batch.slice(file * 2, 2));
+            }
+
+            let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+            ctx.sql("SET datafusion.execution.target_partitions = 1")
+                .await
+                .expect("set target_partitions");
+            let sorted = "SELECT CAST(v AS VARCHAR) FROM (SELECT v FROM t ORDER BY v LIMIT 3)";
+            for (sql, expected) in [
+                (sorted, &["1", "2", "3"][..]),
+                (
+                    "SELECT count(*) FROM t GROUP BY v ORDER BY v LIMIT 2",
+                    &["1", "1"],
+                ),
+                (
+                    "SELECT max(n) FROM (SELECT count(*) AS n FROM t GROUP BY v)",
+                    &["2"],
+                ),
+                ("SELECT count(*) FROM (SELECT DISTINCT v FROM t)", &["3"]),
+            ] {
+                assert_eq!(
+                    cells(&pretty_rows(&ctx, sql).await),
+                    expected,
+                    "{sql}, {data_type}"
+                );
+            }
+        }
+    }
+
+    /// Files sorted by a time and a string that follow each other by the time
+    /// need no sort by it. The string has no usable bounds, so an order by both
+    /// is not proven.
+    #[tokio::test]
+    async fn listing_parquet_keeps_the_order_before_a_string() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            (
+                "ts",
+                Arc::new(Int64Array::from(vec![1, 2, 2, 3])) as ArrayRef,
+                true,
+            ),
+            (
+                "name",
+                Arc::new(StringArray::from(vec!["d", "c", "a", "b"])) as ArrayRef,
+                true,
+            ),
+        ])
+        .expect("batch");
+        let dir = tempfile::tempdir().expect("tempdir");
+        for file in 0..2 {
+            let path = dir.path().join(format!("{file}.parquet"));
+            write_sorted_parquet(&path, &batch.slice(file * 2, 2));
+        }
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        ctx.sql("SET datafusion.execution.target_partitions = 1")
+            .await
+            .expect("set target_partitions");
+
+        for (sql, sorts, expected) in [
+            ("SELECT ts FROM t ORDER BY ts", false, ["1", "2", "2", "3"]),
+            (
+                "SELECT name FROM t ORDER BY ts, name",
+                true,
+                ["d", "a", "c", "b"],
+            ),
+        ] {
+            let plan = pretty_rows(&ctx, &format!("EXPLAIN {sql}")).await;
+            assert_eq!(plan.contains("SortExec"), sorts, "{sql}: {plan}");
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), expected, "{sql}");
+        }
+    }
+
     /// Files of old writers have only the deprecated bounds, which compare as
     /// signed. Those of strings and unsigned integers prune nothing and answer
     /// no `max`; signed integers and booleans still prune.
