@@ -1353,6 +1353,12 @@ mod tests {
         let [batch] = batches.as_slice() else {
             panic!("one row reads as one batch, got {batches:?}");
         };
+        assert!(
+            batch
+                .columns()
+                .iter()
+                .all(|column| column.null_count() == 0)
+        );
         assert_eq!(
             batch.column(0).as_primitive::<Time32SecondType>().values(),
             &[38]

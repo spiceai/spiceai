@@ -1598,7 +1598,7 @@ mod tests {
         assert_eq!(ids(&ctx, join).await, (0..100).collect::<Vec<i64>>());
     }
 
-    /// A scan of several files is several partitions, so the work on their rows is spread
+    /// A scan of several files is several partitions, so the work on their rows can be spread
     /// over cores.
     #[tokio::test]
     async fn a_scan_of_several_files_has_several_partitions() {
