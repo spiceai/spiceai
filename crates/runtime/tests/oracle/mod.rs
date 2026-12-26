@@ -221,8 +221,9 @@ async fn init_oracle_db(port: u16) -> Result<(), anyhow::Error> {
         client.execute(statement, &[])?;
     }
 
-    // The most columns an Oracle table can have by default, types that Spice cannot read, and views
-    // that take Oracle 3 seconds, and 300 seconds for the row with ID 1, to answer.
+    // The most columns an Oracle table can have by default, types that Spice cannot read, a view
+    // that takes Oracle 3 seconds to answer, and one that keeps it busy without end for the row with
+    // ID 1. That one counts rows, because Oracle does not stop its own SLEEP when interrupted.
     for statement in [
         "BEGIN EXECUTE IMMEDIATE 'DROP TABLE WIDE'; EXCEPTION WHEN OTHERS THEN \
          IF SQLCODE != -942 THEN RAISE; END IF; END;",
@@ -237,9 +238,11 @@ async fn init_oracle_db(port: u16) -> Result<(), anyhow::Error> {
          IF SQLCODE != -942 THEN RAISE; END IF; END;",
         "CREATE TABLE UNSUPPORTED_TYPES (ID NUMBER(18), YM INTERVAL YEAR TO MONTH, DS INTERVAL DAY TO SECOND, UR UROWID, F BFILE, NAME VARCHAR2(10))",
         "INSERT INTO UNSUPPORTED_TYPES VALUES (1, INTERVAL '1' YEAR, INTERVAL '1' DAY, NULL, NULL, 'kept')",
-        "CREATE OR REPLACE FUNCTION SLOW_NUMBER(SECONDS NUMBER) RETURN NUMBER IS BEGIN DBMS_SESSION.SLEEP(SECONDS); RETURN 1; END;",
-        "CREATE OR REPLACE VIEW SLOW_VIEW AS SELECT SLOW_NUMBER(3) AS ID FROM DUAL",
-        "CREATE OR REPLACE VIEW ENDLESS_VIEW AS SELECT ID, CASE WHEN ID = 1 THEN SLOW_NUMBER(300) ELSE 7 END AS N \
+        "CREATE OR REPLACE FUNCTION SLOW_NUMBER RETURN NUMBER IS BEGIN DBMS_SESSION.SLEEP(3); RETURN 1; END;",
+        "CREATE OR REPLACE VIEW SLOW_VIEW AS SELECT SLOW_NUMBER() AS ID FROM DUAL",
+        "CREATE OR REPLACE FUNCTION ENDLESS_COUNT RETURN NUMBER IS N NUMBER; BEGIN \
+         SELECT COUNT(*) INTO N FROM ALL_OBJECTS A, ALL_OBJECTS B, ALL_OBJECTS C, ALL_OBJECTS D; RETURN N; END;",
+        "CREATE OR REPLACE VIEW ENDLESS_VIEW AS SELECT ID, CASE WHEN ID = 1 THEN ENDLESS_COUNT() ELSE 7 END AS N \
          FROM (SELECT CAST(LEVEL - 1 AS NUMBER(9)) AS ID FROM DUAL CONNECT BY LEVEL <= 2)",
     ] {
         client.execute(statement, &[])?;
@@ -600,7 +603,7 @@ async fn slow_query_failure(rt: &Runtime) -> Option<String> {
 }
 
 /// Cancelled queries give their connections back at once. There are as many as the dataset's pool
-/// has connections, each would keep its own for 300 seconds, and a query waits 30 seconds for one.
+/// has connections, each would keep its own without end, and a query waits 30 seconds for one.
 async fn cancelled_query_failure(rt: &Runtime) -> Option<String> {
     let endless = futures::future::join_all((0..10).map(|_| {
         query_to_table(
