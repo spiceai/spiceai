@@ -221,8 +221,10 @@ impl<C: Config + Send + Sync + Clone> Openai<C> {
         req: CreateChatCompletionRequest,
     ) -> Result<ChatCompletionResponseStream, OpenAIError> {
         let outer_model = req.model.clone();
-        let inner_req =
-            responses_adapter::responses_request_from_chat_completion_request(req, &self.model)?;
+        let inner_req = responses_adapter::responses_request_from_chat_completion_request(
+            req,
+            self.responses_model(),
+        )?;
 
         let permit = self
             .rate_controller
@@ -242,8 +244,10 @@ impl<C: Config + Send + Sync + Clone> Openai<C> {
         req: CreateChatCompletionRequest,
     ) -> Result<CreateChatCompletionResponse, OpenAIError> {
         let outer_model = req.model.clone();
-        let inner_req =
-            responses_adapter::responses_request_from_chat_completion_request(req, &self.model)?;
+        let inner_req = responses_adapter::responses_request_from_chat_completion_request(
+            req,
+            self.responses_model(),
+        )?;
 
         let permit = self
             .rate_controller

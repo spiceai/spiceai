@@ -24,6 +24,7 @@ pub mod llms;
 // Credential-free tests that run in `make nextest`; `llms` calls live provider
 // APIs and runs in `integration_llms.yml`.
 mod anthropic_stream_errors;
+mod azure_openai;
 mod bedrock_nova_reasoning;
 #[cfg(feature = "local_embed")]
 mod embeddinggemma2;
@@ -104,7 +105,9 @@ fn init_tracing(default_level: Option<&str>) -> tracing::subscriber::DefaultGuar
     let filter = match (default_level, std::env::var("SPICED_LOG").ok()) {
         (_, Some(log)) => EnvFilter::new(log),
         (Some(level), None) => EnvFilter::new(level),
-        _ => EnvFilter::new("llms=TRACE,DEBUG"),
+        // Not DEBUG for every crate: the HTTP crates then log each provider's hostname, and CI
+        // keeps the Azure one in a secret.
+        _ => EnvFilter::new("llms=TRACE,INFO"),
     };
 
     let subscriber = tracing_subscriber::FmtSubscriber::builder()
