@@ -8896,6 +8896,10 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
     mod writer_change_reload {
         use super::*;
         use crate::datafusion::WriterRoleChange;
+        use crate::init::dataset_initialization::tests::{
+            FlakyInitAccelerator, Takeover, TakeoverAt,
+        };
+        use data_connector_api::accelerated::RegisteredAcceleratedTable;
         use std::sync::atomic::AtomicBool;
 
         /// Serves ids 1 to 3. While `unreadable`, its acceleration cannot be
@@ -8905,6 +8909,8 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         struct Reopening {
             unreadable: AtomicBool,
             setups: AtomicUsize,
+            /// Told of each table that is built and not registered yet.
+            takeover: Option<Arc<Takeover>>,
         }
 
         struct ReopeningConnectorFactory {
@@ -8975,6 +8981,17 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                             message: "the log is reading its state back".to_string(),
                         },
                     }));
+                }
+                Ok(())
+            }
+
+            async fn on_accelerated_table_registration(
+                &self,
+                _dataset: &DatasetSpec,
+                _accelerated_table: &mut dyn RegisteredAcceleratedTable,
+            ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                if let Some(takeover) = &self.reopening.takeover {
+                    takeover.registering().await;
                 }
                 Ok(())
             }
@@ -9206,6 +9223,130 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             expect_orders(&runtime).await;
 
             runtime.status.mark_shutdown();
+        }
+
+        /// Loads `orders` accelerated in a shared location while this instance
+        /// takes it over `at` some point of the first open. The engine takes no
+        /// write from a table opened before that, so the dataset must be opened
+        /// once more, and no more often, to load its rows. A request for that
+        /// before the first table is registered would end its load instead.
+        async fn a_dataset_taken_over_while_it_opens_is_opened_again(at: TakeoverAt) {
+            let takeover = Takeover::new(at);
+            // The registry is shared by every test of the process.
+            let connector = format!("taken_over_{at:?}").to_lowercase();
+            register_connector_factory(
+                &connector,
+                Arc::new(ReopeningConnectorFactory {
+                    reopening: Arc::new(Reopening {
+                        takeover: Some(Arc::clone(&takeover)),
+                        ..Reopening::default()
+                    }),
+                }),
+            )
+            .await;
+            let directory = tempfile::tempdir().expect("state location");
+            let mut dataset = spicepod_dataset(&format!("{connector}:any"), "orders");
+            dataset.acceleration = Some(spicepod::acceleration::Acceleration {
+                enabled: true,
+                engine: Some("cayenne".into()),
+                mode: Some(spicepod::acceleration::Mode::File),
+                ..spicepod::acceleration::Acceleration::default()
+            });
+            let mut app = app::AppBuilder::new("writer_change_reload")
+                .with_dataset(dataset)
+                .build();
+            app.runtime
+                .params
+                .insert("cayenne_vnext".into(), "enabled".into());
+            app.runtime.state = Some(spicepod::component::runtime::RuntimeState {
+                location: url::Url::from_directory_path(directory.path())
+                    .expect("state URL")
+                    .to_string(),
+                params: None,
+            });
+            let runtime = Arc::new(crate::Runtime::builder().with_app(app).build().await);
+            runtime
+                .accelerator_engine_registry
+                .register_accelerator_engine(
+                    Engine::Cayenne,
+                    Arc::new(
+                        FlakyInitAccelerator::new(Arc::new(
+                            accelerator_cayenne::CayenneAccelerator::new(),
+                        ))
+                        .with_takeover(Arc::clone(&takeover)),
+                    ),
+                )
+                .await;
+            tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                Arc::downgrade(&runtime),
+                runtime
+                    .df
+                    .take_writer_role_changes()
+                    .expect("nothing else handles the changes of writer"),
+            ));
+            Arc::clone(&runtime).set_components_initializing().await;
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                Arc::clone(&runtime).load_datasets(),
+            )
+            .await
+            .expect("the first load must end");
+
+            let one_replaced = [(false, false), (true, true)];
+            let loaded =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    if takeover.opened() == one_replaced && ids(&runtime).await == Ok(vec![1, 2, 3])
+                    {
+                        return true;
+                    }
+                    pass_a_retry().await;
+                    false
+                })
+                .await;
+            assert!(
+                loaded,
+                "orders must load: {:?}, tables opened, with whether each takes writes and runs maintenance: {:?}",
+                ids(&runtime).await,
+                takeover.opened()
+            );
+
+            let reopened = runtime.df.capture_table_instance(&orders()).await;
+            for _ in 0..3 {
+                pass_a_retry().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(
+                takeover.opened(),
+                one_replaced,
+                "the table opened after the takeover must stay"
+            );
+            assert!(runtime.df.table_instance_is_current(&reopened).await);
+            assert_eq!(
+                status_of_orders(&runtime),
+                Some(status::ComponentStatus::Ready)
+            );
+
+            runtime.status.mark_shutdown();
+        }
+
+        #[tokio::test]
+        async fn a_takeover_while_a_dataset_opens_opens_it_again() {
+            a_dataset_taken_over_while_it_opens_is_opened_again(TakeoverAt::DuringOpen).await;
+        }
+
+        #[tokio::test]
+        async fn a_takeover_right_after_a_dataset_opened_opens_it_again() {
+            a_dataset_taken_over_while_it_opens_is_opened_again(TakeoverAt::BeforeRoleIsRead).await;
+        }
+
+        #[tokio::test]
+        async fn a_takeover_once_the_role_was_read_opens_the_dataset_again() {
+            a_dataset_taken_over_while_it_opens_is_opened_again(TakeoverAt::AfterRoleIsRead).await;
+        }
+
+        #[tokio::test]
+        async fn a_takeover_while_a_dataset_is_registered_opens_it_again() {
+            a_dataset_taken_over_while_it_opens_is_opened_again(TakeoverAt::WhileRegistering).await;
         }
 
         /// A failure no retry clears falls back to a full reload, which reports

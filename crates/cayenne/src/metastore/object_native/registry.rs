@@ -25,6 +25,7 @@ use crate::{
     dataset_storage::{object_key_of_url, url_of_object_key},
     definition::{DatasetDefinition, DefinitionRecord},
     metadata::CreateTableOptions,
+    metastore::state_reader::DatasetStateReader,
 };
 use cayenne_metastore_actions::proto;
 use futures::{StreamExt, TryStreamExt};
@@ -606,6 +607,15 @@ impl ObjectNativeCatalog {
             .held(table_id)
             .into_iter()
             .collect()
+    }
+
+    /// The state reads of the table see now. A commit puts another in its
+    /// place and leaves this one as it is.
+    pub(crate) async fn current_state(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Arc<DatasetStateReader>> {
+        self.for_table(table_id).read().await
     }
 
     pub(super) fn for_table(&self, table_id: &str) -> Arc<Domain> {

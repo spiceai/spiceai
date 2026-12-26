@@ -319,7 +319,7 @@ async fn runtime_with_cors(models: Vec<Model>, cors: &CorsConfig) -> Router {
     runtime_with_options(models, Vec::new(), cors, None).await
 }
 
-/// A runtime serving `models` and the router `workers` over them.
+/// A runtime serving `models` and scheduled jobs.
 pub(super) async fn runtime_with_workers(models: Vec<Model>, workers: Vec<Worker>) -> Router {
     runtime_with_options(models, workers, &CorsConfig::default(), None).await
 }

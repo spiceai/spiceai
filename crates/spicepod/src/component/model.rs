@@ -19,6 +19,7 @@ use std::{collections::HashMap, fmt::Display, path::Path, sync::LazyLock};
 
 use crate::metric::Metrics;
 
+use super::route::ModelRoute;
 use super::{Nameable, WithDependsOn};
 #[cfg(feature = "schemars")]
 use schemars::JsonSchema;
@@ -29,6 +30,8 @@ use serde_json::Value;
 #[cfg_attr(feature = "schemars", derive(JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Model {
+    /// Where the model comes from, such as `openai:gpt-5-mini`. Set this or `route`, not both.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub from: String,
     pub name: String,
 
@@ -54,6 +57,11 @@ pub struct Model {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<Metrics>,
+
+    /// Makes the model a route over other models of the Spicepod. Set this or `from`, not both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(with = "ModelRoute"))]
+    pub route: Option<ModelRoute>,
 }
 
 impl Nameable for Model {
@@ -74,6 +82,7 @@ impl WithDependsOn<Model> for Model {
             datasets: self.datasets.clone(),
             depends_on: depends_on.to_vec(),
             metrics: self.metrics.clone(),
+            route: self.route.clone(),
         }
     }
 }
@@ -295,6 +304,7 @@ impl Model {
             datasets: Vec::default(),
             depends_on: Vec::default(),
             metrics: None,
+            route: None,
         }
     }
 
