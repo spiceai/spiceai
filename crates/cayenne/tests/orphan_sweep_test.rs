@@ -1175,6 +1175,40 @@ async fn a_flat_orphan_is_reclaimed_after_the_floor_and_live_and_retired_keys_ar
     assert_eq!(placed.count().await.expect("count"), (3200, 3200));
 }
 
+/// An orphan sweep run now waits for a deletion in progress, such as a
+/// retired-file sweep still deleting, and then runs, instead of skipping its
+/// pass the way a scheduled sweep does.
+#[tokio::test]
+async fn an_orphan_sweep_run_now_waits_for_a_deletion_in_progress() {
+    let rig = Rig::new();
+    let placed = rig.place(rig.catalog().await, "orders", None).await;
+    placed.insert(1, 1000).await.expect("append");
+    let dir = table_dir(&placed).await;
+    let orphan = format!("{dir}/{}_00000.vortex", uuid::Uuid::now_v7().simple());
+    plant(&rig, &orphan).await;
+    tokio::time::sleep(FLOOR + Duration::from_millis(200)).await;
+    // A commit after the floor, so the store's clock dates the orphan older.
+    placed.insert(1001, 1100).await.expect("append");
+
+    let hold = placed.table.hold_file_deletions().await;
+    let mut sweep = std::pin::pin!(placed.table.sweep_orphan_files_now());
+    let while_held = tokio::time::timeout(Duration::from_secs(1), &mut sweep).await;
+    assert!(
+        while_held.is_err(),
+        "the sweep waits while deletions are held: {while_held:?}"
+    );
+    drop(hold);
+    let swept = tokio::time::timeout(Duration::from_secs(15), sweep)
+        .await
+        .expect("the sweep runs once the deletions are released")
+        .expect("sweep");
+    assert_eq!(
+        (swept.skipped, swept.retired),
+        (None, vec![orphan[dir.len() + 1..].to_string()]),
+        "the sweep runs once the deletions are released, and retires the orphan"
+    );
+}
+
 /// The sweep reads the store's clock from the dataset's head and writes
 /// nothing: no `_store_clock` object is put, and none is stored.
 #[tokio::test]

@@ -35006,7 +35006,9 @@ impl CayenneTableProvider {
         std::time::Duration::from_millis(self.orphan_age_floor_ms.load(Ordering::Acquire))
     }
 
-    /// Run the orphan sweep now, after any scheduled one finishes.
+    /// Run the orphan sweep now, after any scheduled one finishes and once no
+    /// other sweep is deleting the table's files, instead of skipping its pass
+    /// as a scheduled sweep does.
     ///
     /// # Errors
     ///
@@ -35016,7 +35018,8 @@ impl CayenneTableProvider {
     pub async fn sweep_orphan_files_now(&self) -> Result<super::orphan_sweep::OrphanSweep> {
         let floor = self.orphan_age_floor();
         let _running = self.orphan_sweep_running.lock().await;
-        self.run_orphan_sweep(floor).await
+        let claim = Arc::clone(&self.file_deletion_fence).write_owned().await;
+        self.run_orphan_sweep(floor, Some(claim)).await
     }
 
     /// Wait for a scheduled orphan sweep to finish, such as the one an open of
@@ -35030,8 +35033,9 @@ impl CayenneTableProvider {
     async fn run_orphan_sweep(
         &self,
         floor: std::time::Duration,
+        claim: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
     ) -> Result<super::orphan_sweep::OrphanSweep> {
-        let result = self.sweep_orphan_files(floor).await;
+        let result = self.sweep_orphan_files(floor, claim).await;
         let outcome = match &result {
             Ok(report) if report.skipped.is_some() => None,
             // Retiring returns no space itself: the retirement sweep deletes the
@@ -35056,7 +35060,9 @@ impl CayenneTableProvider {
     /// `floor`: retire, in one commit, what a listing of the table finds that no
     /// snapshot names, no write of this process holds, and the store dates older
     /// than the floor; the retirement sweep deletes it after the retention.
-    /// Nothing listed is ever adopted. The caller holds `orphan_sweep_running`.
+    /// Nothing listed is ever adopted. The caller holds `orphan_sweep_running`,
+    /// and passes the deletion claim it waited for, or `None` to try for one and
+    /// skip the pass while another sweep holds it.
     ///
     /// # Errors
     ///
@@ -35065,6 +35071,7 @@ impl CayenneTableProvider {
     async fn sweep_orphan_files(
         &self,
         floor: std::time::Duration,
+        claim: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
     ) -> Result<super::orphan_sweep::OrphanSweep> {
         use super::orphan_sweep::{OrphanSweep, Placement, older_than_floor, placement};
 
@@ -35090,7 +35097,11 @@ impl CayenneTableProvider {
             report.skipped = Some("a transaction across datasets is prepared on the table");
             return Ok(report);
         }
-        let Some(_deleting) = self.claim_file_deletions() else {
+        let claim = match claim {
+            Some(claim) => self.maintenance_still_admitted().then_some(claim),
+            None => self.claim_file_deletions(),
+        };
+        let Some(_deleting) = claim else {
             report.skipped = Some("another sweep is deleting the table's files");
             return Ok(report);
         };
@@ -35871,7 +35882,7 @@ impl CayenneTableProvider {
         let table = self.clone_for_write();
         tokio::spawn(async move {
             let _running = running;
-            if let Err(error) = table.run_orphan_sweep(floor).await {
+            if let Err(error) = table.run_orphan_sweep(floor, None).await {
                 tracing::debug!(
                     table = table.table_name(),
                     %error,
