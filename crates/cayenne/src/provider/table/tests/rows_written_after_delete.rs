@@ -21,7 +21,9 @@ limitations under the License.
 
 use super::*;
 use crate::metadata::{DeletionMode, ObjectStoreConfig, PkConflictDetection};
-use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+use crate::metastore::object_native::{
+    Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
+};
 use crate::provider::transaction::CayenneTransaction;
 use datafusion_table_providers::util::column_reference::ColumnReference;
 use object_store::memory::InMemory;
@@ -75,13 +77,17 @@ impl Location {
         }
     }
 
-    async fn builder(&self) -> (CayenneTableProviderBuilder, String) {
+    async fn builder(&self, access: Access) -> (CayenneTableProviderBuilder, String) {
         let ctx = SessionContext::new();
         let (catalog, base_path, store) = if self.object_native {
-            let catalog = ObjectNativeCatalog::open_or_create_at(
+            let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
                 Arc::clone(&self.bucket),
                 ObjectStorePath::from("state/cayenne/v1/catalog"),
                 "s3://bucket/state/cayenne/v1",
+                NativeCatalogConfig {
+                    access,
+                    ..NativeCatalogConfig::default()
+                },
             )
             .await
             .expect("open the object-native catalog");
@@ -113,7 +119,7 @@ impl Location {
     }
 
     async fn create(&self, on_conflict: Option<OnConflict>) -> CayenneTableProvider {
-        let (builder, base_path) = self.builder().await;
+        let (builder, base_path) = self.builder(Access::Writer).await;
         let table = builder
             .create(CreateTableOptions {
                 table_name: TABLE.to_string(),
@@ -130,8 +136,17 @@ impl Location {
     }
 
     async fn open(&self) -> CayenneTableProvider {
-        let (builder, _) = self.builder().await;
+        let (builder, _) = self.builder(Access::Writer).await;
         without_own_passes(builder.open(TABLE).await.expect("open the table"))
+    }
+
+    /// The table on a second server, which reads what the first one writes.
+    async fn open_follower(&self) -> CayenneTableProvider {
+        let (builder, _) = self.builder(Access::Replica).await;
+        let follower = builder.open(TABLE).await.expect("open the follower");
+        assert!(follower.serves_from_writer(), "the follower does not write");
+        follower.set_replica_view_lag(Duration::ZERO);
+        follower
     }
 }
 
@@ -156,13 +171,44 @@ async fn insert(provider: &CayenneTableProvider, rows: &[(i64, i64)]) {
     insert_batch(provider, id_value_batch(schema(), &ids, &values)).await;
 }
 
-async fn delete(provider: &CayenneTableProvider, id: i64) {
-    let ctx = SessionContext::new();
-    let plan = provider
-        .delete_from(&ctx.state(), vec![col("id").eq(lit_i64(id))])
-        .await
-        .expect("plan the delete");
-    collect(plan, ctx.task_ctx()).await.expect("delete");
+/// Who deletes a key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DeletedBy {
+    Client,
+    /// The source, whose deletes take a path of their own where the table has
+    /// one for its deletion mode.
+    Source,
+}
+
+impl DeletedBy {
+    async fn delete(self, provider: &CayenneTableProvider, id: i64) {
+        let filter = match self {
+            Self::Client => col("id").eq(lit_i64(id)),
+            Self::Source => col("id").in_list(vec![lit_i64(id)], false),
+        };
+        if self == Self::Source
+            && provider
+                .delete_from_cdc_fast(std::slice::from_ref(&filter))
+                .await
+                .expect("delete from the source")
+                .is_some()
+        {
+            return;
+        }
+        let ctx = SessionContext::new();
+        let plan = provider
+            .delete_from(&ctx.state(), vec![filter])
+            .await
+            .expect("plan the delete");
+        collect(plan, ctx.task_ctx()).await.expect("delete");
+    }
+}
+
+/// Which server reads the rows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ReadBy {
+    Writer,
+    Follower,
 }
 
 /// What moves rows into other files between two steps.
@@ -206,10 +252,25 @@ async fn insert_filler(provider: &CayenneTableProvider) {
     }
 }
 
-/// Deletes and writes of single keys, each key in a file of its own, with
-/// `rewrite` in between.
-async fn write_delete_and_write_again(object_native: bool, mode: DeletionMode, rewrite: Rewrite) {
-    let what = format!("object-native {object_native}, {mode:?}, {rewrite:?}");
+#[derive(Clone, Copy, Debug)]
+struct Case {
+    object_native: bool,
+    mode: DeletionMode,
+    rewrite: Rewrite,
+    deleted_by: DeletedBy,
+    read_by: ReadBy,
+}
+
+/// Deletes and writes of single keys, each key in a file of its own, with a
+/// rewrite in between.
+async fn write_delete_and_write_again(case: Case) {
+    let Case {
+        object_native,
+        mode,
+        rewrite,
+        deleted_by,
+        read_by,
+    } = case;
     let config = VortexConfig {
         inline_max_rows: 0,
         deletion_mode: mode,
@@ -218,62 +279,95 @@ async fn write_delete_and_write_again(object_native: bool, mode: DeletionMode, r
     };
     let location = Location::new(object_native, rewrite == Rewrite::Datalake, config);
     let mut table = location.create(None).await;
+    let follower = match read_by {
+        ReadBy::Writer => None,
+        ReadBy::Follower => Some(location.open_follower().await),
+    };
     if rewrite == Rewrite::SmallFiles {
         insert_filler(&table).await;
     }
     for id in 0..3 {
         insert(&table, &[(id, 1)]).await;
     }
-    assert_eq!(read(&table).await, [(0, 1), (1, 1), (2, 1)], "{what}");
+    let rows = read(follower.as_ref().unwrap_or(&table)).await;
+    assert_eq!(rows, [(0, 1), (1, 1), (2, 1)], "{case:?}");
 
     let mut rewrites = 0;
     for (value, rewrite_before) in [(2, true), (3, false)] {
-        delete(&table, 0).await;
+        deleted_by.delete(&table, 0).await;
         let left = [(1, 1), (2, 1)];
-        assert_eq!(read(&table).await, left, "{what}: deleted before {value}");
+        let rows = read(follower.as_ref().unwrap_or(&table)).await;
+        assert_eq!(rows, left, "{case:?}: deleted before {value}");
         if rewrite_before {
             rewrites += usize::from(rewrite.run(&table).await);
-            assert_eq!(read(&table).await, left, "{what}: rewritten before {value}");
+            let rows = read(follower.as_ref().unwrap_or(&table)).await;
+            assert_eq!(rows, left, "{case:?}: rewritten before {value}");
             if rewrite == Rewrite::SmallFiles && mode == DeletionMode::Key {
                 let path = table.last_small_file_compact_path();
-                assert_eq!(path, LastSmallFileCompactPath::Subset, "{what}");
+                assert_eq!(path, LastSmallFileCompactPath::Subset, "{case:?}");
             }
         }
 
         insert(&table, &[(0, value)]).await;
         let back = [(0, value), (1, 1), (2, 1)];
-        assert_eq!(read(&table).await, back, "{what}: written again");
+        let rows = read(follower.as_ref().unwrap_or(&table)).await;
+        assert_eq!(rows, back, "{case:?}: written again");
         rewrites += usize::from(rewrite.run(&table).await);
-        assert_eq!(read(&table).await, back, "{what}: rewritten");
+        let rows = read(follower.as_ref().unwrap_or(&table)).await;
+        assert_eq!(rows, back, "{case:?}: rewritten");
         drop(table);
         table = location.open().await;
-        assert_eq!(read(&table).await, back, "{what}: opened again");
+        let rows = read(follower.as_ref().unwrap_or(&table)).await;
+        assert_eq!(rows, back, "{case:?}: opened again");
     }
 
-    delete(&table, 0).await;
-    delete(&table, 1).await;
+    deleted_by.delete(&table, 0).await;
+    deleted_by.delete(&table, 1).await;
     insert(&table, &[(0, 4), (3, 4)]).await;
     let among_others = [(0, 4), (2, 1), (3, 4)];
-    assert_eq!(read(&table).await, among_others, "{what}: with a new key");
+    let rows = read(follower.as_ref().unwrap_or(&table)).await;
+    assert_eq!(rows, among_others, "{case:?}: with a new key");
     rewrites += usize::from(rewrite.run(&table).await);
     drop(table);
     let table = location.open().await;
-    assert_eq!(read(&table).await, among_others, "{what}: at the end");
-    assert_eq!(rewrites > 0, rewrite != Rewrite::None, "{what}: {rewrites}");
+    let rows = read(follower.as_ref().unwrap_or(&table)).await;
+    assert_eq!(rows, among_others, "{case:?}: at the end");
+    assert_eq!(rewrites > 0, rewrite != Rewrite::None, "{case:?}");
 }
 
 /// [`write_delete_and_write_again`] on each catalog and in each deletion mode.
 /// Only a table with a local catalog that does not delete by position moves
-/// rows to the datalake here.
-async fn a_deleted_key_that_is_written_again_is_read(rewrite: Rewrite) {
-    let tables = [false, true]
-        .into_iter()
-        .flat_map(|object_native| MODES.map(|mode| (object_native, mode)))
-        .filter(|(object_native, mode)| {
-            rewrite != Rewrite::Datalake || (!object_native && *mode != DeletionMode::Position)
+/// rows to the datalake here, and only one with an object-native catalog has a
+/// follower.
+async fn a_deleted_key_that_is_written_again_is_read_by(
+    read_by: ReadBy,
+    deleted_by: DeletedBy,
+    rewrites: &[Rewrite],
+) {
+    let cases = rewrites.iter().flat_map(|rewrite| {
+        [false, true].into_iter().flat_map(move |object_native| {
+            MODES.map(|mode| Case {
+                object_native,
+                mode,
+                rewrite: *rewrite,
+                deleted_by,
+                read_by,
+            })
         })
-        .map(|(object_native, mode)| write_delete_and_write_again(object_native, mode, rewrite));
+    });
+    let tables = cases
+        .filter(|case| {
+            case.rewrite != Rewrite::Datalake
+                || (!case.object_native && case.mode != DeletionMode::Position)
+        })
+        .filter(|case| case.read_by == ReadBy::Writer || case.object_native)
+        .map(write_delete_and_write_again);
     futures::future::join_all(tables).await;
+}
+
+async fn a_deleted_key_that_is_written_again_is_read(rewrite: Rewrite) {
+    a_deleted_key_that_is_written_again_is_read_by(ReadBy::Writer, DeletedBy::Client, &[rewrite])
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -299,6 +393,28 @@ async fn a_deleted_key_that_is_written_again_is_read_with_full_compactions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deleted_key_that_is_written_again_is_read_with_moves_to_the_datalake() {
     a_deleted_key_that_is_written_again_is_read(Rewrite::Datalake).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_the_source_deleted_and_that_is_written_again_is_read() {
+    a_deleted_key_that_is_written_again_is_read_by(
+        ReadBy::Writer,
+        DeletedBy::Source,
+        &[Rewrite::None, Rewrite::ProtectedSnapshots, Rewrite::Full],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_key_that_is_written_again_is_read_by_a_server_that_follows() {
+    for deleted_by in [DeletedBy::Client, DeletedBy::Source] {
+        a_deleted_key_that_is_written_again_is_read_by(
+            ReadBy::Follower,
+            deleted_by,
+            &[Rewrite::None, Rewrite::ProtectedSnapshots, Rewrite::Full],
+        )
+        .await;
+    }
 }
 
 /// Commit `rows` in a transaction, which writes them to a file of their own.
