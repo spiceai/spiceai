@@ -88,6 +88,7 @@ fn main() -> Result<(), String> {
                 "window-storage-7-exhaust",
                 "concurrent-floor-aligned-6-exhaust",
                 "unknown-outcome-wait-2-exhaust",
+                "unknown-outcome-lease-2-exhaust",
                 "retention",
                 "retention-deadline",
                 "window-txn-0-exhaust",

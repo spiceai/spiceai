@@ -107,6 +107,13 @@ impl PreparedAttempt {
         &self.attempt_id
     }
 
+    /// The commit the head was at when this attempt was prepared: it lands as
+    /// the next one, or not at all.
+    #[must_use]
+    pub fn base_commit(&self) -> u64 {
+        self.base_commit
+    }
+
     fn expected(&self) -> Expected {
         Expected::Version(UpdateVersion {
             e_tag: self.e_tag.clone(),

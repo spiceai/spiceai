@@ -139,6 +139,24 @@ impl Instance {
         lease: Duration,
         uploads: Option<Arc<RecordedUploads>>,
     ) -> Self {
+        Self::start_with_config(
+            objects,
+            identity,
+            lease,
+            uploads,
+            NativeCatalogConfig::default(),
+        )
+        .await
+    }
+
+    /// As [`Self::start_with_uploads`], with `config` for all but the access.
+    async fn start_with_config(
+        objects: &Arc<dyn ObjectStore>,
+        identity: &'static str,
+        lease: Duration,
+        uploads: Option<Arc<RecordedUploads>>,
+        config: NativeCatalogConfig,
+    ) -> Self {
         let requests = Arc::new(FaultStore::new(Arc::clone(objects)));
         let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
         let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
@@ -151,7 +169,7 @@ impl Instance {
                     identity: Some(identity),
                     process: Some(unique_process()),
                 }),
-                ..NativeCatalogConfig::default()
+                ..config
             },
         )
         .await
@@ -6766,4 +6784,185 @@ async fn two_live_processes_of_one_identity_log_one_error_naming_the_state_locat
         errors[0]
     );
     drop((first, second));
+}
+
+/// `config` with few, short retries, so a commit whose outcome is unknown
+/// reaches its recovery quickly, and a write that waits for the recovery
+/// however long a test holds it back.
+fn quick_retries() -> NativeCatalogConfig {
+    NativeCatalogConfig {
+        publish_attempts: 2,
+        retry_delay: Duration::from_millis(10),
+        ..NativeCatalogConfig::default()
+    }
+}
+
+/// `instance` writes ids 11 to 20 to its table of ids 1 to 10, and the answer
+/// to its commit is lost while the commit is still on its way, with the head
+/// unreadable while `head_down`. Returns the write and the held commit, once
+/// the dataset reads its state back.
+async fn lose_a_commit_in_flight(
+    instance: &Arc<Instance>,
+    head: &Path,
+    head_down: &Arc<std::sync::atomic::AtomicBool>,
+) -> (tokio::task::JoinHandle<datafusion::error::Result<()>>, u64) {
+    let of_head = head.clone();
+    instance
+        .requests
+        .arm(Op::Cas, move |path: &Path| path == &of_head, Fault::Stall);
+    let writer = Arc::clone(instance);
+    let write = tokio::spawn(async move { writer.insert(11, 20).await });
+    let late = instance.requests.wait_held(None).await;
+    head_down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (of_head, down) = (head.clone(), Arc::clone(head_down));
+    instance.requests.fail_while(Op::Get, move |path: &Path| {
+        path == &of_head && down.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    instance
+        .requests
+        .drop_response(late)
+        .expect("lose the answer");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !instance.native.is_reading_back(TABLE) {
+        assert!(Instant::now() < deadline, "the commit's outcome is unknown");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    (write, late)
+}
+
+/// A loses the answer to a commit and then its lease. B holds the lease but
+/// has not moved the head yet, so the commit can still land: A must not answer
+/// that it is absent. It then lands, and both instances serve its rows once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_demoted_writer_waits_to_learn_an_unknown_commit_until_its_successor_fences_it() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a =
+        Arc::new(Instance::start_with_config(&objects, "a", LEASE, None, quick_retries()).await);
+    let data_url = a.create().await;
+    a.insert(1, 10).await.expect("A writes");
+    let b = Instance::start_with_config(&objects, "b", LEASE, None, quick_retries()).await;
+    b.open_table(&data_url).await;
+    let head = a.native.dataset_log(TABLE).expect("a log").join("head");
+
+    let of_head = head.clone();
+    b.requests
+        .arm(Op::Cas, move |path: &Path| path == &of_head, Fault::Hold);
+    let head_down = Arc::default();
+    let (write, late) = lose_a_commit_in_flight(&a, &head, &head_down).await;
+    for op in [Op::Get, Op::GetConditional, Op::Head, Op::Put, Op::Cas] {
+        a.requests
+            .fail_while(op, |path: &Path| path.as_ref().contains("/leases/"));
+    }
+    // B's first write to the head is its takeover, once A's lease lapsed.
+    let takeover = b.requests.wait_held(None).await;
+    a.requests.clear_rules();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while a.named_writer().as_deref() != Some("b") {
+        assert!(Instant::now() < deadline, "A never saw B hold the lease");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Several renewals and read-back retries, each of which reads the head.
+    tokio::time::sleep(LEASE).await;
+    assert!(
+        !write.is_finished(),
+        "A's write learned an outcome while its commit could still land"
+    );
+    assert!(a.native.is_reading_back(TABLE));
+
+    a.requests.deliver(late).await.expect("the commit lands");
+    // The head moved, so this takeover fails and B's next one replays it.
+    b.requests
+        .deliver(takeover)
+        .await
+        .expect_err("B's takeover expects the head before the commit");
+    b.requests.respond(takeover).expect("answer B's takeover");
+    let outcome = tokio::time::timeout(Duration::from_secs(15), write)
+        .await
+        .expect("the write returns")
+        .expect("the write's task");
+    // A no longer writes the dataset, so it cannot acknowledge the write, and
+    // must not refuse it as if its rows had not been saved.
+    let error = outcome.expect_err("A cannot acknowledge the write");
+    assert!(error.to_string().contains("is unknown"), "{error}");
+    b.insert_once_writer(&data_url, 21, 30).await;
+    assert_eq!(b.count_and_sum().await, expected(1..=30));
+    a.open_table(&data_url).await;
+    assert_eq!(a.count_and_sum().await, expected(1..=30));
+}
+
+/// A writer that shuts down with a commit whose outcome is unknown, and whose
+/// lease could not take the log over again, settles the commit before it goes:
+/// it can no longer land afterwards, when no other instance may be there to
+/// refuse it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_leaves_no_unknown_commit_that_can_still_land() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // Renewed at 20 s at the earliest, but for the renewal the unknown outcome
+    // asks for.
+    let lease = Duration::from_mins(1);
+    let a =
+        Arc::new(Instance::start_with_config(&objects, "a", lease, None, quick_retries()).await);
+    a.create().await;
+    a.insert(1, 10).await.expect("A writes");
+    let head = a.native.dataset_log(TABLE).expect("a log").join("head");
+    let before = a.head_generation(&objects).await;
+
+    for op in [Op::Get, Op::GetConditional, Op::Head, Op::Put, Op::Cas] {
+        a.requests
+            .fail_while(op, |path: &Path| path.as_ref().contains("/leases/"));
+    }
+    let head_down: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    let (write, late) = lose_a_commit_in_flight(&a, &head, &head_down).await;
+    head_down.store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(a.native.is_reading_back(TABLE), "nothing took the log over");
+    assert_eq!(a.head_generation(&objects).await, before);
+
+    a.catalog.shutdown().await.expect("A shuts down");
+    a.requests
+        .deliver(late)
+        .await
+        .expect_err("the commit can no longer land");
+    let outcome = tokio::time::timeout(Duration::from_secs(15), write)
+        .await
+        .expect("the write returns")
+        .expect("the write's task")
+        .expect_err("the write did not commit");
+    assert!(outcome.to_string().contains("is unknown"), "{outcome}");
+}
+
+/// A log handed over while its location does not answer, with a commit whose
+/// outcome is unknown and no other instance to take it over, settles the commit
+/// once the location answers: it does not refuse queries for good, and the
+/// commit can no longer land after its write learned the outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_log_handed_over_while_unreachable_settles_its_unknown_commit() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let lease = Duration::from_mins(1);
+    let a =
+        Arc::new(Instance::start_with_config(&objects, "a", lease, None, quick_retries()).await);
+    a.create().await;
+    a.insert(1, 10).await.expect("A writes");
+    let head = a.native.dataset_log(TABLE).expect("a log").join("head");
+    let before = a.head_generation(&objects).await;
+
+    let head_down = Arc::default();
+    let (write, late) = lose_a_commit_in_flight(&a, &head, &head_down).await;
+    a.native.release_writer_leases().await;
+    assert!(!write.is_finished(), "the commit can still land");
+    assert_eq!(a.head_generation(&objects).await, before);
+
+    head_down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let error = tokio::time::timeout(Duration::from_secs(15), write)
+        .await
+        .expect("the write learns its outcome once the location answers")
+        .expect("the write's task")
+        .expect_err("the write did not commit");
+    assert!(error.to_string().contains("is unknown"), "{error}");
+    a.requests
+        .deliver(late)
+        .await
+        .expect_err("the commit can no longer land");
+    assert!(!a.native.is_reading_back(TABLE), "A serves the log again");
+    assert_eq!(a.head_generation(&objects).await, before + 1);
 }

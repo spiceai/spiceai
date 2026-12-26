@@ -146,7 +146,7 @@ const CURRENT_DEFECTS: [&str; 2] = [
 /// (including the data-file replay),
 /// and the runs `crates/cayenne`'s mem-tier replay names directly. A test keeps
 /// this list equal to the runs those files name.
-const REPLAYED_AGAINST_CODE: [&str; 55] = [
+const REPLAYED_AGAINST_CODE: [&str; 59] = [
     "commits-restart-no-persist-before-send",
     "commits-restart-turnover",
     "data-files",
@@ -196,6 +196,10 @@ const REPLAYED_AGAINST_CODE: [&str; 55] = [
     "transactions-txn-no-matching-0-exhaust",
     "transactions-txn-no-prepared-check-1-exhaust",
     "transactions-txn-no-reservation-0-exhaust",
+    "unknown-outcome-lease-2-exhaust",
+    "unknown-outcome-lease-early-read-2-exhaust",
+    "unknown-outcome-lease-no-bump-2-exhaust",
+    "unknown-outcome-lease-stale-takeover-2-exhaust",
     "unknown-outcome-no-fence-2-exhaust",
     "unknown-outcome-stale-read-2-exhaust",
     "unknown-outcome-wait-2-exhaust",
@@ -2503,6 +2507,38 @@ pub fn runs() -> Vec<Run> {
             bound: 2,
             seed: None,
             failure: "unknown commit never lands after the log resumes",
+        },
+        Run {
+            name: "unknown-outcome-lease-2-exhaust",
+            family: "unknown-outcome",
+            mode: "lease",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "unknown-outcome-lease-early-read-2-exhaust",
+            family: "unknown-outcome",
+            mode: "lease-early-read",
+            bound: 2,
+            seed: None,
+            failure: "commit read back as absent never lands",
+        },
+        Run {
+            name: "unknown-outcome-lease-no-bump-2-exhaust",
+            family: "unknown-outcome",
+            mode: "lease-no-bump",
+            bound: 2,
+            seed: None,
+            failure: "unknown commit never lands after the log resumes",
+        },
+        Run {
+            name: "unknown-outcome-lease-stale-takeover-2-exhaust",
+            family: "unknown-outcome",
+            mode: "lease-stale-takeover",
+            bound: 2,
+            seed: None,
+            failure: "reloaded table serves exactly what committed",
         },
         // A replaced snapshot kept as a delta from its successor (#17333).
         Run {

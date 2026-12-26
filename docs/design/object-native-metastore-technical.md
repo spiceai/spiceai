@@ -374,13 +374,28 @@ a **new attempt** has a fresh id and may carry re-planned bytes.
   replayed; any other finding, the head still at version V included, reopens
   the log, taking it over at a new generation so that a copy of the attempt
   still in flight fails its condition, and replays what committed. Under a
-  writer lease, the log follows what committed and the lease takes it over
-  again at a new generation, which settles the attempt the same way. Catalog
-  reads on that node wait for the resolution meanwhile, for up to a minute
-  (`READ_BACK_WAIT`), and the write learns its outcome from it (see
-  *Consistency* in the direction document). Model:
-  `unknown-outcome-wait-2-exhaust`; resuming without moving the head lets a
-  copy still in flight land afterwards: `unknown-outcome-no-fence-2-exhaust`.
+  writer lease, the dataset asks its lease to renew as soon as the head can be
+  read, and that renewal takes every dataset of the lease over at a new
+  generation, which settles the attempt the same way. The state read before
+  that takeover settles nothing: a copy of the attempt can still land, so the
+  dataset serves none of it. An instance that loses the lease meanwhile serves
+  the committed state only once that state shows the attempt landed, or the
+  head has moved off version V. One that hands the lease over or shuts down
+  moves the head to its next generation itself, since no other instance may be
+  there to: before it releases the lease, or once the location answers. It
+  writes nothing at that generation, and moves the head only from the
+  generation it wrote it at, so it never fences a later writer. A next writer
+  whose lease was granted the same generation takes a later one at its next
+  renewal. Catalog reads on that node wait for the
+  resolution meanwhile, for up to a minute (`READ_BACK_WAIT`), and the write
+  learns its outcome from it (see *Consistency* in the direction document).
+  Model: `unknown-outcome-wait-2-exhaust`, and `unknown-outcome-lease-2-exhaust`
+  under a lease; resuming without moving the head lets a copy still in flight
+  land afterwards: `unknown-outcome-no-fence-2-exhaust` and
+  `unknown-outcome-lease-no-bump-2-exhaust`; a write that reads the state from
+  before the takeover finds its commit absent, and the commit then lands:
+  `unknown-outcome-lease-early-read-2-exhaust`; a takeover that goes on from
+  that state misses the commit: `unknown-outcome-lease-stale-takeover-2-exhaust`.
 - **Evidence expires at the horizon.** Checkpoints keep each accepted attempt
   id with the store time of the batch that first carried it, and drop ids
   older than the evidence horizon, which bounds their size. Past it, resolution

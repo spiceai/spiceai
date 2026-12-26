@@ -245,6 +245,14 @@ through a real table on an object-native location over a fault store.
     EXHAUST=1 WALK=42:20:40 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome.jsonl target/release/cayenne-metastore-model run unknown-outcome-wait-2-exhaust
     EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome-stale-read.jsonl target/release/cayenne-metastore-model run unknown-outcome-stale-read-2-exhaust
     EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome-no-fence.jsonl target/release/cayenne-metastore-model run unknown-outcome-no-fence-2-exhaust
+    EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome-lease.jsonl target/release/cayenne-metastore-model run unknown-outcome-lease-2-exhaust
+    EXHAUST=1 WALK=42:20:40 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome-lease.jsonl target/release/cayenne-metastore-model run unknown-outcome-lease-2-exhaust
+    EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome-lease-early-read.jsonl target/release/cayenne-metastore-model run unknown-outcome-lease-early-read-2-exhaust
+    EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome-lease-no-bump.jsonl target/release/cayenne-metastore-model run unknown-outcome-lease-no-bump-2-exhaust
+    EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/unknown-outcome-lease-stale-takeover.jsonl target/release/cayenne-metastore-model run unknown-outcome-lease-stale-takeover-2-exhaust
+
+The `lease` traces run on a table written under a writer lease, whose renewals
+are held from the lost commit until `TakeOver`.
 
 Mapping:
 
@@ -252,7 +260,7 @@ Mapping:
   batch it plans; it must equal the model's.
 - `Commit`: `INSERT` of the planned batch's ten ids.
 - `CommitLostLanded`: the insert starts, its data commit's head write (the one
-  naming `.vortex` files) is held, head reads start failing, the held write is
+  naming a new `.vortex` file) is held, head reads start failing, the held write is
   delivered and its response dropped. The step ends once the dataset reads its
   state back; the insert keeps waiting to learn its outcome.
 - `CommitLostInFlight`: as above, without delivering the held write.
@@ -260,7 +268,13 @@ Mapping:
   condition), or never is.
 - `Recover`: the faults are cleared, and the step ends once the dataset no
   longer reads its state back.
-- `Learn`: the waiting insert returns.
+- `Learn`: the waiting insert returns: without an error only if its commit
+  landed, and otherwise saying that its outcome is unknown.
+- `ReadBack`: the faults are cleared, and the step ends once the log has asked
+  its lease to renew.
+- `TakeOver`: the renewal goes on, and the step ends once the head is at a new
+  generation and the dataset no longer reads its state back.
+- `Reload`: the table is opened again from the catalog.
 
 After every step the table must answer exactly the rows the design published,
 or, while a write waits to learn its outcome, the rows the design publishes
@@ -268,4 +282,6 @@ once it learns; during a read-back a query may also wait. A control's FAIL
 witness must break its property in the control, while the real table keeps the
 design's guarantees: in `stale-read` the control's write learns its outcome
 during the read-back, where the real write is still waiting; in `no-fence` the
-late copy fails its condition and the table holds each batch once.
+late copy fails its condition and the table holds each batch once; in
+`lease-early-read` the real write is still waiting for the takeover where the
+control's learns that its commit is absent.

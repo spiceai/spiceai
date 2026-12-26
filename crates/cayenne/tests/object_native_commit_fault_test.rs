@@ -2118,7 +2118,9 @@ mod data_path {
     use arrow::array::Int64Array;
     use cayenne::MetadataCatalog;
     use cayenne::metadata::{CreateTableOptions, ObjectStoreConfig, VortexConfig};
-    use cayenne::metastore::object_native::{NativeCatalogConfig, new_dataset_folder};
+    use cayenne::metastore::object_native::{
+        Access, LeaseSettings, NativeCatalogConfig, new_dataset_folder,
+    };
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::TableProvider;
     use datafusion::prelude::SessionContext;
@@ -4114,6 +4116,9 @@ mod data_path {
                 "Drop" => Action::Drop,
                 "Recover" => Action::Recover,
                 "Learn" => Action::Learn,
+                "ReadBack" => Action::ReadBack,
+                "TakeOver" => Action::TakeOver,
+                "Reload" => Action::Reload,
                 other => panic!("an action the replay does not map: {other}"),
             }
         }
@@ -4156,25 +4161,53 @@ mod data_path {
                 .collect())
         }
 
-        /// The head write that carries a data commit: its record names the new
-        /// data files.
-        fn carries_data(
+        /// The names of the data files `bytes` names.
+        fn data_files(bytes: &[u8]) -> std::collections::BTreeSet<Vec<u8>> {
+            const EXTENSION: &[u8] = b".vortex";
+            bytes
+                .windows(EXTENSION.len())
+                .enumerate()
+                .filter(|(_, window)| *window == EXTENSION)
+                .map(|(end, _)| {
+                    let stem = bytes[..end]
+                        .iter()
+                        .rev()
+                        .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
+                        .count();
+                    bytes[end - stem..end].to_vec()
+                })
+                .collect()
+        }
+
+        /// The head write that carries the next data commit: it names a data
+        /// file no head named before. The head repeats its recent records, and
+        /// a table opened again commits a change of its own before its first
+        /// data commit, so naming a file is not enough.
+        fn carries_new_data(
             head: &Path,
+            known: std::collections::BTreeSet<Vec<u8>>,
         ) -> impl Fn(&Path, &object_store::PutPayload) -> bool + Send + Sync + 'static {
             let head = head.clone();
             move |path, payload| {
-                path == &head
-                    && payload
-                        .iter()
-                        .flat_map(|bytes| bytes.windows(b".vortex".len()))
-                        .any(|window| window == b".vortex")
+                path == &head && !data_files(&bytes::Bytes::from(payload.clone())).is_subset(&known)
             }
+        }
+
+        /// Longer than a trace takes, so the only renewal after the first is
+        /// the one an unknown outcome asks for.
+        const LEASE: std::time::Duration = std::time::Duration::from_mins(2);
+
+        fn is_lease(path: &Path) -> bool {
+            path.as_ref().contains("/leases/")
         }
 
         struct Real {
             faults: Arc<FaultStore>,
             native: Arc<ObjectNativeCatalog>,
             placed: Placed,
+            /// Whether the dataset is written under a writer lease, whose
+            /// takeover follows the read-back.
+            leased: bool,
             head: Path,
             held: Option<u64>,
             /// The last request held, so the next hold waits for a newer one.
@@ -4185,15 +4218,36 @@ mod data_path {
         }
 
         impl Real {
-            async fn new() -> Self {
+            async fn new(leased: bool) -> Self {
                 let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
                 let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
-                let native = Arc::new(catalog(&store).await);
+                let mut config = fast();
+                if leased {
+                    config.access = Access::Leased(LeaseSettings {
+                        duration: LEASE,
+                        identity: Some("a"),
+                        process: Some("a-1"),
+                    });
+                    // A query waits at most 2 s in a check; a write waits for
+                    // the takeover however long the trace holds it back.
+                    config.read_back_wait = std::time::Duration::from_secs(20);
+                }
+                let native = ObjectNativeCatalog::open_or_create_at_with_config(
+                    Arc::clone(&store),
+                    Path::from(CATALOG),
+                    LOCATION,
+                    config,
+                )
+                .await
+                .expect("open the catalog");
+                native.init().await.expect("init");
+                let native = Arc::new(native);
                 let shared: Arc<dyn MetadataCatalog> =
                     Arc::clone(&native) as Arc<dyn MetadataCatalog>;
                 let placed = place(&store, &shared, "orders", true, None).await;
                 let head = dataset_head(&native, "orders");
                 Self {
+                    leased,
                     faults,
                     native,
                     placed,
@@ -4219,8 +4273,20 @@ mod data_path {
             /// then fail every read of the head, so the commit's outcome cannot
             /// be learned. Returns the held request.
             async fn hold_commit(&mut self, batch: u8) -> u64 {
+                if self.leased {
+                    // The takeover waits for `TakeOver`.
+                    self.faults.gate_reads(is_lease);
+                }
+                let known = self
+                    .faults
+                    .log()
+                    .into_iter()
+                    .filter(|request| request.path == self.head)
+                    .filter_map(|request| request.payload)
+                    .flat_map(|payload| data_files(&bytes::Bytes::from(payload)))
+                    .collect();
                 self.faults
-                    .arm_put(Op::Cas, carries_data(&self.head), Fault::Stall);
+                    .arm_put(Op::Cas, carries_new_data(&self.head, known), Fault::Stall);
                 let ctx = self.placed.ctx.clone();
                 let first = i64::from(batch) * ROWS_PER_BATCH + 1;
                 self.pending = Some(tokio::spawn(async move {
@@ -4251,19 +4317,29 @@ mod data_path {
                 Ok(())
             }
 
+            async fn head_generation(&self) -> u64 {
+                let log = self.native.dataset_log("orders").expect("a dataset log");
+                object_store_occ::headlog::head_generation(self.faults.as_ref(), &log)
+                    .await
+                    .expect("read the head")
+                    .expect("a head")
+            }
+
             fn fail_head_reads(&self) {
                 let head = self.head.clone();
                 self.faults
                     .fail_while(Op::Get, move |path: &Path| path == &head);
             }
 
-            /// Drive `action`, with `planned` the batch the model planned and
-            /// `lands` whether the model has a delivered copy land.
+            /// Drive `action`, with `planned` the batch the model planned,
+            /// `lands` whether the model has a delivered copy land, and
+            /// `landed` whether a write that learns its outcome committed.
             async fn drive(
                 &mut self,
                 action: &Action,
                 planned: Option<u8>,
                 lands: bool,
+                landed: bool,
             ) -> Result<(), String> {
                 match action {
                     Action::Plan => {
@@ -4343,11 +4419,56 @@ mod data_path {
                         // discards one that did not. The rows checked next say
                         // which it took.
                         let pending = self.pending.take().expect("a pending write");
-                        let _outcome =
+                        let outcome =
                             tokio::time::timeout(std::time::Duration::from_secs(30), pending)
                                 .await
                                 .map_err(|_| "the write did not learn its outcome within 30 s")?
                                 .expect("the write task");
+                        // An acknowledged write is stored. One that is not
+                        // says its outcome is unknown, whether or not it is.
+                        let honest = match &outcome {
+                            Ok(()) => landed,
+                            Err(error) => error.to_string().contains("is unknown"),
+                        };
+                        if !honest {
+                            return Err(format!(
+                                "the write reports {outcome:?}, and the model has its commit {}",
+                                if landed { "landed" } else { "absent" }
+                            ));
+                        }
+                    }
+                    Action::ReadBack => {
+                        self.faults.clear_rules();
+                        // The log asks its lease to renew once it has read the
+                        // head, and the renewal is held at the lease.
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            self.faults.wait_gated(1),
+                        )
+                        .await
+                        .map_err(|_| "no renewal was asked for within 15 s")?;
+                    }
+                    Action::TakeOver => {
+                        let before = self.head_generation().await;
+                        self.faults.open_reads();
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(15);
+                        while self.native.is_reading_back("orders")
+                            || self.head_generation().await == before
+                        {
+                            if std::time::Instant::now() > deadline {
+                                return Err("the lease did not take the log over in 15 s".into());
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    }
+                    Action::Reload => {
+                        let store: Arc<dyn ObjectStore> =
+                            Arc::clone(&self.faults) as Arc<dyn ObjectStore>;
+                        let shared: Arc<dyn MetadataCatalog> =
+                            Arc::clone(&self.native) as Arc<dyn MetadataCatalog>;
+                        let data_url = self.placed.data_url.clone();
+                        self.placed = place(&store, &shared, "orders", false, Some(data_url)).await;
                     }
                 }
                 Ok(())
@@ -4369,7 +4490,7 @@ mod data_path {
                     tokio::time::timeout(std::time::Duration::from_secs(2), ids(&self.placed.ctx))
                         .await;
                 match answer {
-                    Err(_) if state.reading_back() => Ok(()),
+                    Err(_) if state.reading_back() || state.awaits_takeover() => Ok(()),
                     Err(_) => Err("a query waited with no read-back in progress".into()),
                     Ok(Err(error)) => Err(format!("the query failed: {error}")),
                     Ok(Ok(ids)) if allowed.contains(&ids) => Ok(()),
@@ -4388,10 +4509,11 @@ mod data_path {
         /// Replay `trace` through a real table and the design, and through
         /// `control` when it is a control's witness.
         async fn replay(trace: &Trace, control: Option<&Protocol>) -> Result<(), String> {
-            let design = Protocol::new("wait", BATCHES);
+            let leased = trace.run.starts_with("unknown-outcome-lease");
+            let design = Protocol::new(if leased { "lease" } else { "wait" }, BATCHES);
             let mut state = design.init();
             let mut controlled = control.map(Protocol::init);
-            let mut real = Real::new().await;
+            let mut real = Real::new(leased).await;
             for (i, name) in trace.actions.iter().enumerate() {
                 let action = action(name);
                 if let (Some(model), Some(at)) = (control, controlled.as_ref()) {
@@ -4407,7 +4529,9 @@ mod data_path {
                     if control.is_none() {
                         return Err(format!("step {i} {name}: the design does not enable it"));
                     }
-                    if !(matches!(action, Action::Learn) && state.reading_back()) {
+                    if !(matches!(action, Action::Learn)
+                        && (state.reading_back() || state.awaits_takeover()))
+                    {
                         return Err(format!(
                             "step {i} {name}: a control step the replay cannot drive"
                         ));
@@ -4425,7 +4549,8 @@ mod data_path {
                     return Ok(());
                 };
                 let lands = next.log().len() > state.log().len();
-                real.drive(&action, next.planned().or(state.planned()), lands)
+                let landed = next.published().len() > state.published().len();
+                real.drive(&action, next.planned().or(state.planned()), lands, landed)
                     .await
                     .map_err(|error| format!("step {i} {name}: {error}"))?;
                 state = next;
@@ -4438,12 +4563,23 @@ mod data_path {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn the_design_traces_replay_through_a_real_table() {
-            let traces = traces(include_str!("traces/unknown-outcome.jsonl"));
-            assert!(!traces.is_empty(), "the trace file holds traces");
-            for trace in &traces {
-                assert_eq!(trace.run, "unknown-outcome-wait-2-exhaust");
-                if let Err(error) = replay(trace, None).await {
-                    panic!("{} {:?}: {error}", trace.kind, trace.actions);
+            for (run, text) in [
+                (
+                    "unknown-outcome-wait-2-exhaust",
+                    include_str!("traces/unknown-outcome.jsonl"),
+                ),
+                (
+                    "unknown-outcome-lease-2-exhaust",
+                    include_str!("traces/unknown-outcome-lease.jsonl"),
+                ),
+            ] {
+                let traces = traces(text);
+                assert!(!traces.is_empty(), "the trace file holds traces");
+                for trace in &traces {
+                    assert_eq!(trace.run, run);
+                    if let Err(error) = replay(trace, None).await {
+                        panic!("{} {:?}: {error}", trace.kind, trace.actions);
+                    }
                 }
             }
         }
@@ -4458,6 +4594,18 @@ mod data_path {
                 (
                     "no-fence",
                     include_str!("traces/unknown-outcome-no-fence.jsonl"),
+                ),
+                (
+                    "lease-early-read",
+                    include_str!("traces/unknown-outcome-lease-early-read.jsonl"),
+                ),
+                (
+                    "lease-no-bump",
+                    include_str!("traces/unknown-outcome-lease-no-bump.jsonl"),
+                ),
+                (
+                    "lease-stale-takeover",
+                    include_str!("traces/unknown-outcome-lease-stale-takeover.jsonl"),
                 ),
             ] {
                 let control = Protocol::new(mode, BATCHES);

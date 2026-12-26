@@ -20,6 +20,21 @@
 //! can learn its outcome from that state; `no-fence` resumes a log whose commit
 //! did not land without moving the head. Each must find the failure its
 //! safeguard prevents.
+//!
+//! Under a writer lease the recovery takes two steps. `ReadBack` is the
+//! location answering again, which asks the lease to take the log over;
+//! `TakeOver`, by this instance or the one the lease passed to, raises the
+//! head's generation and goes on from what committed. Between them a copy still
+//! in flight can land, so the log answers no catalog read: the write learns
+//! its outcome only after the takeover. The table that was open when the commit
+//! was lost writes nothing more: `Reload` replaces it with one opened from the
+//! state the log serves.
+//!
+//! Lease modes: `lease` is the design. `lease-early-read` serves what the log
+//! read back before the takeover, so a write can find its commit absent that
+//! lands afterwards. `lease-no-bump` takes the log over without moving the
+//! head, and `lease-stale-takeover` goes on from the state read back before the
+//! takeover instead of replaying the log. Each control must find its failure.
 
 use stateright::{Model, Property};
 
@@ -64,6 +79,22 @@ pub struct State {
     observed: bool,
     fenced: bool,
     late_copy_fenced: bool,
+    /// Under a lease: the location answers again, and the takeover has not
+    /// happened yet.
+    awaits_takeover: bool,
+    /// Under a lease: the open table predates the recovery, so it writes
+    /// nothing until `Reload` replaces it.
+    superseded: bool,
+    /// Under a lease: the version the pending write's commit expects, which
+    /// tells one attempt at a batch from a later one.
+    pending_expects: Option<u8>,
+    /// The last commit whose write read it back as absent: its batch and the
+    /// version it expects.
+    absent: Option<(u8, u8)>,
+    /// A commit read back as absent is in the log all the same.
+    absent_landed: bool,
+    /// Witness: a copy landed between the read-back and the takeover.
+    landed_between: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +116,15 @@ pub enum Action {
     /// The pending write learns its outcome from the catalog and publishes its
     /// rows if its commit is there.
     Learn,
+    /// Under a lease: the location answers again, and the log asks its lease to
+    /// take it over.
+    ReadBack,
+    /// Under a lease: the lease's holder takes the log over at a new
+    /// generation.
+    TakeOver,
+    /// Under a lease: the dataset's table is opened again from the state the
+    /// log serves, and the refresh starts over from it.
+    Reload,
 }
 
 impl Protocol {
@@ -97,6 +137,9 @@ impl Protocol {
     }
     fn mode(&self, name: &str) -> bool {
         self.mode == name
+    }
+    fn leased(&self) -> bool {
+        self.mode.starts_with("lease")
     }
     /// The initial state, for a replay.
     #[must_use]
@@ -121,6 +164,8 @@ impl Protocol {
         match name {
             NEVER_TWICE => Some(never_twice(state)),
             NEVER_REVIVED => Some(!state.revived),
+            NEVER_ABSENT => Some(!state.absent_landed),
+            SERVES_COMMITTED => Some(serves_committed(state)),
             _ => None,
         }
     }
@@ -128,6 +173,17 @@ impl Protocol {
 
 const NEVER_TWICE: &str = "logical write never applied twice";
 const NEVER_REVIVED: &str = "unknown commit never lands after the log resumes";
+const NEVER_ABSENT: &str = "commit read back as absent never lands";
+const SERVES_COMMITTED: &str = "reloaded table serves exactly what committed";
+
+/// Once the takeover is done and the table reloaded, queries answer the log.
+fn serves_committed(state: &State) -> bool {
+    state.unknown.is_some()
+        || state.awaits_takeover
+        || state.superseded
+        || state.pending.is_some()
+        || state.published == state.log
+}
 
 fn never_twice(state: &State) -> bool {
     let mut seen = state.log.clone();
@@ -159,6 +215,12 @@ impl State {
     pub fn write_pending(&self) -> bool {
         self.pending.is_some()
     }
+    /// Whether the log waits for its lease's takeover, answering no catalog
+    /// read.
+    #[must_use]
+    pub fn awaits_takeover(&self) -> bool {
+        self.awaits_takeover
+    }
     /// The batch the refresh planned and has not committed yet.
     #[must_use]
     pub fn planned(&self) -> Option<u8> {
@@ -185,6 +247,12 @@ impl Model for Protocol {
             observed: false,
             fenced: false,
             late_copy_fenced: false,
+            awaits_takeover: false,
+            superseded: false,
+            pending_expects: None,
+            absent: None,
+            absent_landed: false,
+            landed_between: false,
         }]
     }
 
@@ -193,7 +261,12 @@ impl Model for Protocol {
         if state.planned.is_none() && state.pending.is_none() && refresh_left {
             actions.push(Action::Plan);
         }
-        if state.planned.is_some() && state.unknown.is_none() && state.pending.is_none() {
+        if state.planned.is_some()
+            && state.unknown.is_none()
+            && state.pending.is_none()
+            && !state.awaits_takeover
+            && !state.superseded
+        {
             actions.push(Action::Commit);
             if state.losses < self.bound {
                 actions.extend([Action::CommitLostLanded, Action::CommitLostInFlight]);
@@ -203,11 +276,31 @@ impl Model for Protocol {
             actions.extend([Action::Deliver, Action::Drop]);
         }
         if state.unknown.is_some() {
-            actions.push(Action::Recover);
+            actions.push(if self.leased() {
+                Action::ReadBack
+            } else {
+                Action::Recover
+            });
+        }
+        if state.awaits_takeover {
+            actions.push(Action::TakeOver);
+        }
+        // The write in progress holds the old table until it returns.
+        if state.superseded
+            && !state.awaits_takeover
+            && state.unknown.is_none()
+            && state.pending.is_none()
+        {
+            actions.push(Action::Reload);
         }
         // A catalog read waits for the recovery, unless the control lets it
-        // answer the state from before the unknown commit.
-        if state.pending.is_some() && (state.unknown.is_none() || self.mode("stale-read")) {
+        // answer the state from before the unknown commit. Under a lease it
+        // waits for the takeover, unless the control answers what was read
+        // back before it.
+        if state.pending.is_some()
+            && (state.unknown.is_none() || self.mode("stale-read"))
+            && (!state.awaits_takeover || self.mode("lease-early-read"))
+        {
             actions.push(Action::Learn);
         }
     }
@@ -230,6 +323,7 @@ impl Model for Protocol {
                 let batch = state.planned.take()?;
                 state.losses += 1;
                 state.pending = Some(batch);
+                state.pending_expects = self.leased().then_some(state.version);
                 state.unknown = Some((batch, state.version));
                 state.log.push(batch);
                 state.version += 1;
@@ -238,6 +332,7 @@ impl Model for Protocol {
                 let batch = state.planned.take()?;
                 state.losses += 1;
                 state.pending = Some(batch);
+                state.pending_expects = self.leased().then_some(state.version);
                 state.unknown = Some((batch, state.version));
                 state.in_flight = Some((batch, state.version));
             }
@@ -246,8 +341,13 @@ impl Model for Protocol {
                 if state.version == expects {
                     state.log.push(batch);
                     state.version += 1;
-                    if state.unknown.is_none() {
+                    if state.awaits_takeover {
+                        state.landed_between = true;
+                    } else if state.unknown.is_none() {
                         state.revived = true;
+                    }
+                    if state.absent == Some((batch, expects)) {
+                        state.absent_landed = true;
                     }
                 } else {
                     state.late_copy_fenced = true;
@@ -273,25 +373,48 @@ impl Model for Protocol {
             }
             Action::Learn => {
                 let batch = state.pending.take()?;
+                let expects = state.pending_expects.take();
                 // The catalog state the read answers: what committed once the
                 // log has recovered, or, in `stale-read`, the state from before
                 // the unknown commit while it recovers.
                 if state.resolved.contains(&batch) {
                     state.published.clone_from(&state.resolved);
+                } else if let Some(expects) = expects {
+                    state.absent = Some((batch, expects));
+                    state.absent_landed |= state.log.contains(&batch);
                 }
+            }
+            Action::ReadBack => {
+                state.unknown = None;
+                state.awaits_takeover = true;
+                state.superseded = true;
+                state.resolved.clone_from(&state.log);
+            }
+            Action::TakeOver => {
+                state.awaits_takeover = false;
+                if !self.mode("lease-no-bump") {
+                    state.version += 1;
+                    state.fenced |= state
+                        .pending
+                        .is_some_and(|batch| !state.log.contains(&batch));
+                }
+                if !self.mode("lease-stale-takeover") {
+                    state.resolved.clone_from(&state.log);
+                }
+            }
+            Action::Reload => {
+                state.published.clone_from(&state.resolved);
+                state.planned = None;
+                state.superseded = false;
             }
         }
         Some(state)
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
-        vec![
+        let mut properties = vec![
             Property::always(NEVER_TWICE, |_, s: &State| never_twice(s)),
             Property::always(NEVER_REVIVED, |_, s: &State| !s.revived),
-            Property::sometimes(
-                "landed unknown commit resumes from the head",
-                |_, s: &State| s.observed,
-            ),
             Property::sometimes("unlanded unknown commit is fenced", |_, s: &State| s.fenced),
             Property::sometimes("late copy refused after the takeover", |_, s: &State| {
                 s.late_copy_fenced
@@ -299,6 +422,22 @@ impl Model for Protocol {
             Property::sometimes("every batch committed once", |model: &Self, s: &State| {
                 s.published.len() == usize::from(model.bound) && s.unknown.is_none()
             }),
-        ]
+        ];
+        if self.leased() {
+            properties.extend([
+                Property::always(NEVER_ABSENT, |_, s: &State| !s.absent_landed),
+                Property::always(SERVES_COMMITTED, |_, s: &State| serves_committed(s)),
+                Property::sometimes(
+                    "late copy lands between the read-back and the takeover",
+                    |_, s: &State| s.landed_between,
+                ),
+            ]);
+        } else {
+            properties.push(Property::sometimes(
+                "landed unknown commit resumes from the head",
+                |_, s: &State| s.observed,
+            ));
+        }
+        properties
     }
 }

@@ -244,6 +244,8 @@ struct Inner {
     /// A background task is resolving [`Stop::Unresolved`] or reloading after
     /// [`Stop::Fenced`].
     recovering: bool,
+    /// What moves the head past a commit whose outcome is unknown.
+    settles: Settles,
     /// The commit whose outcome left the log [`Stop::Unresolved`], when its
     /// prepared attempt is known: recovery resolves it from the head, which
     /// takes one read once the store answers, before reopening the log.
@@ -468,13 +470,15 @@ pub(crate) const READ_BACK_WAIT: std::time::Duration = std::time::Duration::from
 
 /// How a writer takes its log over again after a commit whose outcome is
 /// unknown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 enum Retake {
     /// It reopens the log itself, at the head's next generation.
     Reopen,
     /// Its unit's writer lease takes every member over again, at a new lease
-    /// generation; the log follows what committed until then.
-    ByLease,
+    /// generation. Notifying this makes the unit renew, and take over, at once.
+    /// The log keeps reading its state back until then: before the takeover
+    /// moves the head, the unknown commit can still land.
+    ByLease(Arc<tokio::sync::Notify>),
 }
 
 /// Why a log accepts no change.
@@ -494,6 +498,20 @@ enum Stop {
     /// This instance reads the log as a replica: it serves the committed state
     /// and follows the writer's commits, and accepts no change itself.
     Replica,
+}
+
+/// What moves the head past a commit whose outcome is unknown, after which the
+/// commit can no longer land and the history tells whether it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settles {
+    /// The background recovery, or whichever instance took the log over.
+    Recovery,
+    /// The takeover this log asked its writer lease for, which replaces its
+    /// state.
+    Takeover,
+    /// This instance handed the log over before it could: it moves the head
+    /// itself unless another instance has, since none may be there to.
+    HandedOver,
 }
 
 /// How a log's owner is named in what it reports.

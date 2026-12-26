@@ -114,7 +114,11 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   unknown: the write publishes them once it has read back that its commit
   landed (model: `unknown-outcome-wait-2-exhaust`; a write that reads back the
   earlier state applies a landed batch twice:
-  `unknown-outcome-stale-read-2-exhaust`).
+  `unknown-outcome-stale-read-2-exhaust`). Under a writer lease the resolution
+  ends with the lease's takeover, not with the first read of the committed
+  state, since the commit can land until then (model:
+  `unknown-outcome-lease-2-exhaust`; reading that state earlier finds a commit
+  absent that then lands: `unknown-outcome-lease-early-read-2-exhaust`).
 - **Read-your-writes can be provided, and so can weaker levels.** A node that
   confirms the latest head before it serves sees every write acknowledged
   before the query started, wherever it was made; replicas do this with a zero
