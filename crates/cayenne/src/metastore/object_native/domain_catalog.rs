@@ -1848,6 +1848,34 @@ impl Domain {
             .collect()
     }
 
+    /// Files that committed state permits background lookup-index persistence
+    /// to cover. A write still publishing has no file here, so its runs wait
+    /// for a later sync while every committed file's runs are persisted; a
+    /// stopped log defers them all.
+    ///
+    /// Read from the state readers share, not the buffered one: a buffered
+    /// change can still be dropped, and a run over its files would then name
+    /// files no commit holds.
+    pub(super) async fn committed_lookup_files(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<std::collections::HashSet<String>>> {
+        let inner = self.inner.take().await;
+        if inner.stop.is_some() {
+            return Ok(None);
+        }
+        // A table created by a change still buffered has no committed file.
+        let Some(table) = inner.readers_state().state.tables.get(table_id) else {
+            return Ok(Some(std::collections::HashSet::new()));
+        };
+        Ok(Some(
+            Self::readable_file_names(table, &std::collections::HashSet::new())
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        ))
+    }
+
     /// Register lookup-index run `run`, which covers the data files `files`,
     /// unless one of them is gone or its file is retired: such a run's name is
     /// one whose file may be deleted, so registering it could name a file a

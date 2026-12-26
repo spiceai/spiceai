@@ -148,6 +148,7 @@ members = [
     "tools/warm-tier-bench",
     "tools/otelpublisher/",
     "tools/otlp-logs-bench",
+    "tools/otlp-metrics-bench",
     "tools/spicepodschema/",
     "tools/spiceschema",
     "tools/spicepod-validator",

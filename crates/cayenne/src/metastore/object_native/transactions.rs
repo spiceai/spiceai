@@ -873,6 +873,20 @@ impl ObjectNativeCatalog {
             .iter()
             .any(|(_, footprint)| footprint.iter().any(|table| table == table_id))
     }
+    /// Names of files committed state allows background lookup runs to cover.
+    /// Returns `None` while the log is stopped.
+    ///
+    /// # Errors
+    /// Returns an error if the table cannot be read.
+    pub(crate) async fn committed_lookup_files(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<std::collections::HashSet<String>>> {
+        self.for_table(table_id)
+            .committed_lookup_files(table_id)
+            .await
+    }
+
     /// Register a lookup-index run over the data files `files`, persisted at
     /// `run_key` (relative to the table's directory), unless one of them is
     /// gone or the file is retired. `in_flight` names the files this

@@ -209,6 +209,26 @@ fn the_filter_is_rebuilt_for_new_or_retired_keys_not_repeated_ones() {
     assert_eq!(found, 1);
 }
 
+/// Memory set aside for the runs when they are published covers the larger filter
+/// a later rebuild makes, so rebuilding never takes more than was set aside.
+#[test]
+fn reported_bytes_cover_a_rebuilt_filter() {
+    let index = TieredIndex::new(encoder());
+    let mut admitted = 0;
+    for (file, keys) in [("a", 0..1_000), ("b", 1_000..9_000), ("c", 9_000..9_100)] {
+        let run = run_of(file, &keys.collect::<Vec<i64>>());
+        admitted += run.published_heap_bytes();
+        index.publish(vec![run], &[]);
+        assert!(index.view().run_heap_bytes() <= admitted);
+    }
+    let reported = index.view().run_heap_bytes();
+    let filter = index.layers.load().filter.filter.memory_usage_bytes();
+    assert!(index.rebuild_overfull_filter());
+    let rebuilt = index.layers.load().filter.filter.memory_usage_bytes();
+    assert!(rebuilt > filter, "fixture: the rebuilt filter is larger");
+    assert_eq!(index.view().run_heap_bytes(), reported);
+}
+
 /// How many candidate rows the index returns for each of `keys`.
 fn candidate_counts(index: &TieredIndex, keys: &[i64]) -> Vec<usize> {
     let view = index.view();
@@ -2620,4 +2640,31 @@ fn a_run_files_start_with_an_impossible_name_length_is_refused() {
         Err(crate::persist::Error::Corrupt),
         "a name longer than any object key is corrupt"
     );
+}
+
+/// A caller's budget stops enumeration inside a repeated-key posting list.
+#[test]
+fn candidate_visitor_can_stop_and_resume_with_a_new_probe() {
+    let index = TieredIndex::new(encoder());
+    let mut builder = RunBuilder::new(encoder());
+    builder
+        .add_batch("repeated.vortex", 0, &column(&[7; 128]))
+        .expect("batch");
+    let run = builder.finish().expect("run");
+    index.publish(vec![run], &[]);
+    let view = index.view();
+    let mut visited = Vec::new();
+    let result = view.try_candidates(&encoded(7), |candidate| {
+        visited.push(candidate.position);
+        if visited.len() == 3 {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    });
+    assert!(result.is_break());
+    assert_eq!(visited, vec![0, 1, 2]);
+    let mut all = Vec::new();
+    view.candidates(&encoded(7), |candidate| all.push(candidate.position));
+    assert_eq!(all, (0..128).collect::<Vec<_>>());
 }

@@ -1858,6 +1858,22 @@ fn uses_small_write_refresh_profile(
     refresh_write_profile(source, acceleration).uses_cdc_tier()
 }
 
+/// Whether gated SQL transactions stage writes on `source`: its writes go to
+/// the acceleration alone (`write_mode: acceleration`, or a sink source), or
+/// through durable write-back. Only those datasets take Cayenne's automatic
+/// primary-key index, through which their writes validate keys, so no other
+/// dataset pays for one.
+fn stages_transactional_writes(source: &dyn AccelerationSource, durable_write_back: bool) -> bool {
+    durable_write_back
+        || (source.allows_write()
+            && (source
+                .connector_name()
+                .is_some_and(runtime_acceleration::acceleration::is_sink_connector)
+                || source.acceleration().is_some_and(|acceleration| {
+                    acceleration.write_mode == spicepod_acceleration::WriteMode::Acceleration
+                })))
+}
+
 /// Whether the resolved `on_conflict` performs an upsert (replace existing rows
 /// on a primary-key conflict) versus do-nothing. This is the heavy-update CDC
 /// signal the keyset auto-derivation keys off: upsert tables can size the keyset
@@ -4112,6 +4128,9 @@ impl CayenneAccelerator {
             .with_replica_view_lag(changes_scan_view_lag(freshness_goal_secs))
             .with_secondary_indexes(secondary_index_columns(source))
             .with_schema_indexes(&schema);
+        if stages_transactional_writes(source, durable_write_back) {
+            builder = builder.with_automatic_primary_key_index();
+        }
         if let Some(index) = native_text {
             builder = builder.with_full_text_write(index);
         }

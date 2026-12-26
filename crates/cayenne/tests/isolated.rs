@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod common;
 
 mod footer_cache_hit_counter_test;
+mod indexed_upsert_memory_test;
 mod inline_cache_gauge_test;
 mod inline_refresh_copy_test;
 mod lookup_index_memory_test;

@@ -870,6 +870,10 @@ pub struct ExplainStep {
     pub contains: Vec<String>,
     /// Substrings the plan must not contain.
     pub omits: Vec<String>,
+    /// `eventually` retries the check until it holds, for a plan that changes
+    /// as background work (an index build) finishes; `consistently` requires it
+    /// to hold throughout.
+    pub timing: Timing,
 }
 
 /// `sample-objects`: the object count and bytes under a prefix of a files or
@@ -2546,6 +2550,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 analyze: opts.bool("analyze")?,
                 contains,
                 omits,
+                timing: opts.timing("`explain`")?,
             })
         }
         "assert-status" => {

@@ -28,7 +28,7 @@ use arrow::array::RecordBatch;
 use crate::compare;
 use crate::script::{Defaults, Expect, ExplainStep, QueryStep, Script, Timing};
 
-use super::{Instance, POLL, Sources, at_place, max_wait, namespace, one_line};
+use super::{Instance, POLL, Sources, at_place, max_wait, namespace, one_line, settled};
 
 /// The SQL each federated scan in an `EXPLAIN` sends to its source: the last
 /// SQL a `VirtualExecutionPlan` line shows (its rewrites follow `base_sql`).
@@ -53,8 +53,20 @@ pub(super) fn sent_sql(plan: &str) -> Vec<String> {
         .collect()
 }
 
-/// Checks the text of a query's plan.
+/// Checks the text of a query's plan, retrying it as the step's timing says.
 pub(super) async fn explain(instance: &mut Instance, step: &ExplainStep) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        let attempt = explain_attempt(instance, step).await;
+        if let Some(outcome) = settled(step.timing, started, attempt) {
+            return outcome;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// One check of a query's plan.
+async fn explain_attempt(instance: &mut Instance, step: &ExplainStep) -> Result<()> {
     let keyword = if step.analyze {
         "EXPLAIN ANALYZE"
     } else {

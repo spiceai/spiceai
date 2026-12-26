@@ -1,0 +1,228 @@
+name: cayenne-transaction-upgrade
+duration: 20s
+description: >
+  Accelerator-only Cayenne upsert datasets written by the last release keep
+  serving and taking gated transactional upserts on the binary under test,
+  which indexes a single non-nullable primary key automatically. Three
+  existing tables are covered: one with no index, one with an index on
+  another column, and one keyed by a string. After the upgrade a point lookup
+  uses the primary-key index, which covers every file the release wrote.
+  Upserts over keys the release wrote, deletes and re-inserts, a SIGKILL and a
+  graceful restart all leave every table equal to PostgreSQL holding the same
+  rows. `txn` and `txn_s` use key deletes, so their upserts validate keys
+  through the index; `txn_idx` keeps the default deletion mode. Runs on the
+  SQLite metastore, the object-native metastore on local storage, and the
+  object-native metastore in an S3-compatible store.
+
+from: 2.4.x
+
+sources:
+  src: { kind: postgres }
+  # The state location of the object-native-s3 variant.
+  lake: { kind: rustfs }
+
+# The line each staged upsert batch validated through the primary-key index
+# logs is at TRACE.
+variants:
+  sqlite:
+    env: { SPICED_LOG: 'info,cayenne::provider::table::indexed_upsert=trace' }
+  object-native:
+    env: { SPICED_LOG: 'info,cayenne::provider::table::indexed_upsert=trace' }
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+  object-native-s3:
+    env: { SPICED_LOG: 'info,cayenne::provider::table::indexed_upsert=trace' }
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state:
+          location: s3://${sources.lake.bucket}/state/
+          params:
+            s3_endpoint: ${sources.lake.endpoint}
+            s3_region: us-east-1
+            s3_auth: key
+            s3_key: ${sources.lake.key}
+            s3_secret: ${sources.lake.secret}
+            allow_http: 'true'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-transaction-upgrade
+  datasets:
+    - from: postgres:public.txn
+      name: txn
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_check_interval: 1h
+        write_mode: acceleration
+        primary_key: id
+        on_conflict: { id: upsert }
+        # Key deletes, so staged upserts validate through the index on every
+        # variant: `auto` keeps a small table on local disk on position deletes,
+        # which validate against the keyset (as `txn_idx` does).
+        params: { cayenne_deletion_mode: key }
+    - from: postgres:public.txn_idx
+      name: txn_idx
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_check_interval: 1h
+        write_mode: acceleration
+        primary_key: id
+        on_conflict: { id: upsert }
+        indexes: { v: enabled }
+    - from: postgres:public.txn_s
+      name: txn_s
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_check_interval: 1h
+        write_mode: acceleration
+        primary_key: k
+        on_conflict: { k: upsert }
+        params: { cayenne_deletion_mode: key }
+
+    # A refreshed upsert dataset takes no transactional writes, so it keeps no
+    # automatic index.
+    - from: postgres:public.txn
+      name: refreshed
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_check_interval: 1h
+        primary_key: id
+        on_conflict: { id: upsert }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE txn (id bigint PRIMARY KEY, v bigint NOT NULL);
+        INSERT INTO txn SELECT g, g FROM generate_series(1, 3000) g;
+        CREATE TABLE txn_idx (id bigint PRIMARY KEY, v bigint NOT NULL);
+        INSERT INTO txn_idx SELECT g, g % 7 FROM generate_series(1, 3000) g;
+        CREATE TABLE txn_s (k text PRIMARY KEY, v bigint NOT NULL);
+        INSERT INTO txn_s SELECT 'key-' || g, g FROM generate_series(1, 3000) g;
+  - start: {}
+  - query: SELECT * FROM txn
+  - query: SELECT * FROM txn_idx
+  - query: SELECT * FROM txn_s
+
+  # The release writes updates and new keys, in a transaction and alone.
+  - spice-exec: "BEGIN; INSERT INTO txn (id, v) VALUES (1, -1), (2, -2), (3001, -3001); COMMIT;"
+  - spice-exec: "INSERT INTO txn_idx (id, v) VALUES (1, 100), (3001, 101)"
+  - spice-exec: "BEGIN; INSERT INTO txn_s (k, v) VALUES ('key-1', -1), ('', 0), ('key-3001', -3001); COMMIT;"
+  - source-exec:
+      src: |
+        INSERT INTO txn VALUES (1, -1), (2, -2), (3001, -3001) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;
+        INSERT INTO txn_idx VALUES (1, 100), (3001, 101) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;
+        INSERT INTO txn_s VALUES ('key-1', -1), ('', 0), ('key-3001', -3001) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v;
+  - query: SELECT * FROM txn
+  - query: SELECT * FROM txn_idx
+  - query: SELECT * FROM txn_s
+
+  # Up on the binary under test, over the same data.
+  - stop: {}
+  - upgrade: {}
+  - query: SELECT * FROM txn
+  - query: SELECT * FROM txn_idx
+  - query: SELECT * FROM txn_s
+  # The automatic primary-key index backfills the release's files in the
+  # background; the explicit index on `v` keeps its catch-up.
+  - explain: SELECT id, v FROM txn WHERE id = 1234
+    contains: ['lookup_index=id', 'uncovered_files=0']
+    eventually: 60s
+  - explain: SELECT id, v FROM txn_idx WHERE id = 1234
+    contains: ['lookup_index=id', 'uncovered_files=0']
+    eventually: 60s
+  - explain: SELECT id, v FROM txn_idx WHERE v = 3
+    contains: ['lookup_index=v', 'uncovered_files=0']
+    eventually: 60s
+  - explain: SELECT k, v FROM txn_s WHERE k = 'key-1234'
+    contains: ['lookup_index=k', 'uncovered_files=0']
+    eventually: 60s
+  - explain: SELECT id, v FROM refreshed WHERE id = 1234
+    omits: ['lookup_index=']
+  - refresh: refreshed
+  - query: SELECT id, v FROM refreshed WHERE id IN (1, 1234, 3001)
+    oracle-sql: SELECT id, v FROM txn WHERE id IN (1, 1234, 3001)
+
+  # Upserts on the binary under test over seed keys, the release's keys and
+  # new keys.
+  - spice-exec: "BEGIN; INSERT INTO txn (id, v) VALUES (1, 11), (3001, 13001), (5, 15), (4000, 14000); COMMIT;"
+  - spice-exec: "BEGIN; INSERT INTO txn_idx (id, v) VALUES (1, 200), (3001, 201), (6, 3), (4000, 3); COMMIT;"
+  - spice-exec: "BEGIN; INSERT INTO txn_s (k, v) VALUES ('key-1', 11), ('', 1), ('key-3001', 13001), ('key-5', 15), ('KEY-5', 16), ('key-4000', 14000); COMMIT;"
+  - source-exec:
+      src: |
+        INSERT INTO txn VALUES (1, 11), (3001, 13001), (5, 15), (4000, 14000) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;
+        INSERT INTO txn_idx VALUES (1, 200), (3001, 201), (6, 3), (4000, 3) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;
+        INSERT INTO txn_s VALUES ('key-1', 11), ('', 1), ('key-3001', 13001), ('key-5', 15), ('KEY-5', 16), ('key-4000', 14000) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v;
+  - query: SELECT * FROM txn
+  - query: SELECT * FROM txn_idx
+  - query: SELECT * FROM txn_s
+  # Those upserts validated their keys through the primary-key index.
+  - assert-log:
+      contains:
+        - "'txn': validated \\d+ upsert keys through the primary-key index"
+        - "'txn_s': validated \\d+ upsert keys through the primary-key index"
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM txn
+  - query: SELECT count(*) AS n, count(DISTINCT k) AS ks FROM txn_s
+  - query: SELECT id, v FROM txn_idx WHERE v = 3
+
+  # A deleted key comes back through a transaction, then is upserted again.
+  - spice-exec: DELETE FROM txn WHERE id IN (2, 3001)
+  - spice-exec: DELETE FROM txn_s WHERE k = 'key-5'
+  - spice-exec: "BEGIN; INSERT INTO txn (id, v) VALUES (2, 22); COMMIT;"
+  - spice-exec: "BEGIN; INSERT INTO txn (id, v) VALUES (2, 23), (3001, 23001); COMMIT;"
+  - spice-exec: "BEGIN; INSERT INTO txn_s (k, v) VALUES ('key-5', 25); COMMIT;"
+  - spice-exec: "BEGIN; INSERT INTO txn_s (k, v) VALUES ('key-5', 26); COMMIT;"
+  - source-exec:
+      src: |
+        UPDATE txn SET v = 23 WHERE id = 2;
+        UPDATE txn SET v = 23001 WHERE id = 3001;
+        UPDATE txn_s SET v = 26 WHERE k = 'key-5';
+  - query: SELECT * FROM txn
+  - query: SELECT * FROM txn_s
+
+  # Killed and restarted, then stopped and restarted: every acknowledged
+  # transaction is there, and more upserts land on the recovered tables.
+  - restart: { kill: KILL }
+  - query: SELECT * FROM txn
+  - query: SELECT * FROM txn_idx
+  - query: SELECT * FROM txn_s
+  - spice-exec: "BEGIN; INSERT INTO txn (id, v) VALUES (1, 31), (4001, 34001); COMMIT;"
+  - spice-exec: "BEGIN; INSERT INTO txn_idx (id, v) VALUES (6, 4), (4001, 4); COMMIT;"
+  - spice-exec: "BEGIN; INSERT INTO txn_s (k, v) VALUES ('key-1', 31), ('key-4001', 34001); COMMIT;"
+  - source-exec:
+      src: |
+        INSERT INTO txn VALUES (1, 31), (4001, 34001) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;
+        INSERT INTO txn_idx VALUES (6, 4), (4001, 4) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;
+        INSERT INTO txn_s VALUES ('key-1', 31), ('key-4001', 34001) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v;
+  - restart: {}
+  - query: SELECT * FROM txn
+  - query: SELECT * FROM txn_idx
+  - query: SELECT * FROM txn_s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM txn_idx
+  - query: SELECT id, v FROM txn WHERE id IN (1, 2, 3001, 4001, 9999)
+  - query: SELECT k, v FROM txn_s WHERE k IN ('key-1', '', 'key-5', 'KEY-5', 'missing')

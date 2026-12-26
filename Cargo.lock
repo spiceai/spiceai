@@ -15004,6 +15004,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "otlp-metrics-bench"
+version = "2.5.0-unstable"
+dependencies = [
+ "anyhow",
+ "clap",
+ "opentelemetry-proto 0.32.0",
+ "reqwest 0.13.4",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
 name = "otlp-profiles"
 version = "2.5.0-unstable"
 dependencies = [

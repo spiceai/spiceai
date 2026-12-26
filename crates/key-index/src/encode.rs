@@ -401,8 +401,10 @@ impl KeyEncoder {
     }
 
     /// Whether distinct keys always have distinct [words](Self::key_word).
-    #[cfg(test)]
-    pub(crate) fn exact_words(&self) -> bool {
+    /// This does not make
+    /// candidate rows live; the caller must still apply snapshot visibility.
+    #[must_use]
+    pub fn exact_words(&self) -> bool {
         matches!(self.words, WordRule::Exact(_))
     }
 

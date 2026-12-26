@@ -246,6 +246,28 @@ impl Drop for FinalKeyWriteGuard {
     }
 }
 
+/// Releases an already recorded snapshot hold when its owner finishes or is
+/// cancelled. This does not delete files or acquire a reference-counted hold.
+pub(crate) struct SnapshotFilesGuard {
+    files: Arc<UncommittedFiles>,
+    snapshot_id: String,
+}
+
+impl SnapshotFilesGuard {
+    pub(crate) fn new(files: Arc<UncommittedFiles>, snapshot_id: &str) -> Self {
+        Self {
+            files,
+            snapshot_id: snapshot_id.to_string(),
+        }
+    }
+}
+
+impl Drop for SnapshotFilesGuard {
+    fn drop(&mut self) {
+        self.files.forget(&self.snapshot_id);
+    }
+}
+
 impl UncommittedFiles {
     /// Records `name` (`size` bytes, with what its writer learned about it) as
     /// written into `snapshot_id`, or into the write at final keys whose key

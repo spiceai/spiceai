@@ -90,6 +90,7 @@ mod fold_listing_cache_test;
 mod hour_key_planning_bench;
 mod in_list_null_semantics_test;
 mod incremental_stats_test;
+mod indexed_upsert_test;
 mod ingest_fsync_regression_test;
 mod inline_flush_concurrency_test;
 mod inline_flush_latency_bench;

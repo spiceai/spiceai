@@ -28,6 +28,7 @@ use super::pk_index::{
 };
 use super::pk_validation::null_primary_key_message;
 use super::table::DeletionRequestSource;
+use super::table::indexed_upsert::PreparedIndexedBatch;
 use crate::metadata::InlinedData;
 
 use arrow::record_batch::RecordBatch;
@@ -1510,15 +1511,23 @@ pub(crate) struct OnConflictContext<'a> {
     pub(crate) repeats_resolved_after_write: bool,
 }
 
+pub(crate) enum ValidationIndex {
+    Cached(CachedPkIndex),
+    Indexed(Arc<super::table::indexed_upsert::IndexedUpsertValidation>),
+}
+
 pub(crate) struct OnConflictValidationStream {
     pub(crate) table: CayenneTableProvider,
     pub(crate) inner: SendableRecordBatchStream,
     schema: SchemaRef,
     pub(crate) pk_indices: Vec<usize>,
-    pub(crate) converter: RowConverter,
+    pub(crate) converter: Arc<RowConverter>,
     pub(crate) on_conflict: OnConflict,
     pub(crate) upsert_options: UpsertOptions,
-    existing_keys: Option<CachedPkIndex>,
+    existing_keys: Option<ValidationIndex>,
+    pending_probe: Option<
+        futures::future::BoxFuture<'static, datafusion_common::Result<PreparedIndexedBatch>>,
+    >,
     pub(crate) incoming_keys: HashSet<u128, PrehashedBuildHasher>,
     pub(crate) kept_keys: PkDigestSet,
     pub(crate) delete_specs: HashMap<Arc<str>, Vec<u64>>,
@@ -1543,6 +1552,9 @@ pub(crate) struct OnConflictValidationStream {
     pk_checkout: Option<PkCheckoutGuard>,
     /// See [`OnConflictContext::repeats_resolved_after_write`].
     repeats_resolved_after_write: bool,
+    /// The table's Bloom filter, checked out with `pk_checkout` and set aside while
+    /// the primary-key index answers. It answers if the index stops.
+    unused_bloom: Option<CachedPkIndex>,
     finalized: bool,
 }
 
@@ -1556,7 +1568,7 @@ impl OnConflictValidationStream {
         inner: SendableRecordBatchStream,
         pk_indices: Vec<usize>,
         converter: RowConverter,
-        existing_keys: CachedPkIndex,
+        existing_keys: ValidationIndex,
         on_conflict: OnConflict,
         post_validation: Arc<ParkingMutex<Option<PostValidationState>>>,
         pk_checkout: Option<PkCheckoutGuard>,
@@ -1568,9 +1580,10 @@ impl OnConflictValidationStream {
             inner,
             schema,
             pk_indices,
-            converter,
+            converter: Arc::new(converter),
             on_conflict,
             upsert_options,
+            pending_probe: None,
             existing_keys: Some(existing_keys),
             incoming_keys: HashSet::with_capacity_and_hasher(1024, PrehashedBuildHasher),
             kept_keys: PkDigestSet::with_capacity(1024),
@@ -1583,6 +1596,7 @@ impl OnConflictValidationStream {
             post_validation,
             pk_checkout,
             repeats_resolved_after_write: false,
+            unused_bloom: None,
             finalized: false,
         }
     }
@@ -1594,9 +1608,17 @@ impl OnConflictValidationStream {
         self
     }
 
+    /// Keep the table's checked-out Bloom filter for when the primary-key index
+    /// stops answering.
+    pub(crate) fn with_unused_bloom(mut self, bloom: Option<CachedPkIndex>) -> Self {
+        self.unused_bloom = bloom;
+        self
+    }
+
     fn process_batch(
         &mut self,
         batch: RecordBatch,
+        prepared: Option<&CachedPkIndex>,
     ) -> datafusion_common::Result<Option<RecordBatch>> {
         if batch.num_rows() == 0 {
             return Ok(None);
@@ -1608,8 +1630,16 @@ impl OnConflictValidationStream {
                 self.table.table_name()
             ))
         })?;
-        let existing = match existing_index {
-            CachedPkIndex::Exact(keyset) => PkExistenceRef::Exact(keyset),
+        let keys = match (prepared, existing_index) {
+            (Some(keys), _) | (None, ValidationIndex::Cached(keys)) => keys,
+            (None, ValidationIndex::Indexed(_)) => {
+                return Err(datafusion_common::internal_datafusion_err!(
+                    "Indexed validation batch was not prepared"
+                ));
+            }
+        };
+        let existing = match keys {
+            CachedPkIndex::Exact(keys) => PkExistenceRef::Exact(keys),
             CachedPkIndex::Bloom(bloom) => PkExistenceRef::Bloom(bloom),
         };
 
@@ -1619,8 +1649,9 @@ impl OnConflictValidationStream {
         let pending = if self.pk_checkout.is_some() {
             self.table.pending_pk_existence()
         } else {
-            // Off-lock staging validates against a private keyset it just built —
-            // it holds no checkout, so the log is another writer's business.
+            // Off-lock staging validates against the index or a private keyset it
+            // just built — it holds no checkout, so the log is another writer's
+            // business.
             None
         };
 
@@ -1680,13 +1711,33 @@ impl OnConflictValidationStream {
         Ok(filtered_batch)
     }
 
-    fn store_existing_keyset(&mut self) {
+    /// Restores what was checked out of the shared cache. `succeeded` is whether the
+    /// write's rows were all validated.
+    fn store_existing_keyset(&mut self, succeeded: bool) {
         let existing_keys = self.existing_keys.take();
+        let unused_bloom = self.unused_bloom.take();
         // Off-lock staging validates against a private keyset and must never publish
         // it to the shared cache (see `pk_checkout`). With no window there is nothing
         // to restore into and nothing to close — drop the keyset instead.
-        if let (Some(existing_keys), Some(checkout)) = (existing_keys, self.pk_checkout.take()) {
-            self.table.store_cached_pk_index(existing_keys, checkout);
+        let Some(checkout) = self.pk_checkout.take() else {
+            return;
+        };
+        let restored = match existing_keys {
+            Some(ValidationIndex::Cached(existing_keys)) => Some(existing_keys),
+            // The index answered for every row, so the filter only repeats it, and
+            // holds memory that indexes and other tables' keysets can use. While
+            // memory is short the index may not answer the next write, and
+            // rebuilding the filter reads the whole table, so it is kept.
+            Some(ValidationIndex::Indexed(_))
+                if succeeded && !self.table.lookup_index_refused_memory() =>
+            {
+                None
+            }
+            _ => unused_bloom,
+        };
+        // With nothing to restore, dropping the checkout closes its window.
+        if let Some(restored) = restored {
+            self.table.store_cached_pk_index(restored, checkout);
         }
     }
 
@@ -1695,7 +1746,7 @@ impl OnConflictValidationStream {
             return;
         }
 
-        self.store_existing_keyset();
+        self.store_existing_keyset(true);
         let post_validation = PostValidationState {
             on_conflict_deletions: OnConflictDeletions {
                 delete_specs: std::mem::take(&mut self.delete_specs),
@@ -1716,7 +1767,7 @@ impl OnConflictValidationStream {
             return;
         }
 
-        self.store_existing_keyset();
+        self.store_existing_keyset(false);
         self.finalized = true;
     }
 }
@@ -1733,24 +1784,62 @@ impl futures::Stream for OnConflictValidationStream {
         }
 
         loop {
-            match this.inner.as_mut().poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
-                    this.finish_success();
-                    return Poll::Ready(None);
-                }
-                Poll::Ready(Some(Err(err))) => {
-                    this.finish_after_error();
-                    return Poll::Ready(Some(Err(err)));
-                }
-                Poll::Ready(Some(Ok(batch))) => match this.process_batch(batch) {
-                    Ok(Some(filtered_batch)) => return Poll::Ready(Some(Ok(filtered_batch))),
-                    Ok(None) => {}
-                    Err(err) => {
-                        this.finish_after_error();
-                        return Poll::Ready(Some(Err(err)));
+            let processed = if let Some(probe) = this.pending_probe.as_mut() {
+                let result = match probe.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(result) => result,
+                };
+                this.pending_probe = None;
+                match result {
+                    Ok(PreparedIndexedBatch::Indexed {
+                        batch,
+                        keys,
+                        reservation: _reservation,
+                    }) => this.process_batch(batch, Some(&keys)),
+                    // Resource pressure chooses the ordinary validator for the
+                    // rest of this stream.
+                    Ok(PreparedIndexedBatch::Declined { batch, rebuilt }) => {
+                        this.existing_keys = rebuilt
+                            .or_else(|| this.unused_bloom.take())
+                            .map(ValidationIndex::Cached);
+                        this.process_batch(batch, None)
                     }
-                },
+                    Err(error) => Err(error),
+                }
+            } else {
+                match this.inner.as_mut().poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => {
+                        this.finish_success();
+                        return Poll::Ready(None);
+                    }
+                    Poll::Ready(Some(Err(error))) => Err(error),
+                    Poll::Ready(Some(Ok(batch))) => {
+                        if batch.num_rows() != 0
+                            && let Some(ValidationIndex::Indexed(index)) = &this.existing_keys
+                        {
+                            let index = Arc::clone(index);
+                            let converter = Arc::clone(&this.converter);
+                            let table = this.table.clone_for_write_operations();
+                            let rebuild = this.unused_bloom.is_none();
+                            this.pending_probe = Some(Box::pin(async move {
+                                table
+                                    .prepare_indexed_upsert_batch(index, batch, converter, rebuild)
+                                    .await
+                            }));
+                            continue;
+                        }
+                        this.process_batch(batch, None)
+                    }
+                }
+            };
+            match processed {
+                Ok(Some(batch)) => return Poll::Ready(Some(Ok(batch))),
+                Ok(None) => {}
+                Err(error) => {
+                    this.finish_after_error();
+                    return Poll::Ready(Some(Err(error)));
+                }
             }
         }
     }

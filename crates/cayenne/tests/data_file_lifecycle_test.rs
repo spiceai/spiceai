@@ -533,6 +533,9 @@ struct Location {
     /// Whether the table's small deletion vectors are carried inline; tests of
     /// deletion-vector objects write every one as an object.
     deletion_vectors: InlineDeletionVectors,
+    /// Whether the table indexes its primary key automatically, as a dataset
+    /// that takes transactional writes does.
+    primary_key_index: bool,
 }
 
 /// One process: its store stack, catalog, table and session.
@@ -623,6 +626,7 @@ impl Location {
                 data_url: format!("s3://bucket/{data_prefix}"),
                 data_prefix,
                 deletion_vectors: InlineDeletionVectors::default(),
+                primary_key_index: false,
             },
             catalog,
             instance,
@@ -645,7 +649,7 @@ impl Location {
         name: &str,
         config: &VortexConfig,
     ) -> CayenneTableProviderBuilder {
-        crate::common::table_builder_on_store(
+        let builder = crate::common::table_builder_on_store(
             catalog,
             ctx.runtime_env(),
             ObjectStoreConfig {
@@ -654,7 +658,12 @@ impl Location {
             },
         )
         .with_context(CayenneContext::new(config, ctx.runtime_env(), name))
-        .with_inline_deletion_vectors(self.deletion_vectors)
+        .with_inline_deletion_vectors(self.deletion_vectors);
+        if self.primary_key_index {
+            builder.with_automatic_primary_key_index()
+        } else {
+            builder
+        }
     }
 
     /// Create `name` in a new location; `keyed` upserts on `id`.
@@ -719,9 +728,33 @@ impl Location {
         catalog_config: NativeCatalogConfig,
         deletion_vectors: InlineDeletionVectors,
     ) -> (Self, Process) {
+        Self::create_indexed(
+            name,
+            keys,
+            config,
+            vortex,
+            catalog_config,
+            deletion_vectors,
+            false,
+        )
+        .await
+    }
+
+    /// [`Self::create_with_deletion_vectors`], with the primary key indexed
+    /// automatically when `primary_key_index`.
+    async fn create_indexed(
+        name: &str,
+        keys: Keys,
+        config: SessionConfig,
+        vortex: &VortexConfig,
+        catalog_config: NativeCatalogConfig,
+        deletion_vectors: InlineDeletionVectors,
+        primary_key_index: bool,
+    ) -> (Self, Process) {
         let (mut location, catalog, instance, faults) =
             Self::new_with_catalog_config(name, catalog_config).await;
         location.deletion_vectors = deletion_vectors;
+        location.primary_key_index = primary_key_index;
         let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
         let ctx = session(config);
         let table = Arc::new(
@@ -3061,4 +3094,214 @@ async fn a_kill_at_any_storage_request_of_an_insert_after_a_key_delete_is_all_or
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kill_at_any_storage_request_of_an_inline_checkpoint_loses_nothing() {
     kill_at_every_request(Step::InlineCheckpoint).await;
+}
+
+/// An index-upload failure precedes publication: the overwrite's files are
+/// removed at once rather than left to the orphan sweep, the handle refuses to
+/// publish, and the table keeps its rows for a later overwrite.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_overwrite_index_upload_removes_its_files() {
+    let (location, process) = Location::create_indexed(
+        "orders",
+        Keys::Upsert,
+        SessionConfig::new(),
+        &parked(),
+        NativeCatalogConfig::default(),
+        InlineDeletionVectors::Never,
+        true,
+    )
+    .await;
+    common::insert_batch(&process.table, batch(0..KEYS, |id| id))
+        .await
+        .expect("load");
+    drop(process.table.persist_lookup_index_for_snapshot().await);
+    let committed = location.data_files().await;
+    let overwrite = |sign: i64| -> datafusion::execution::SendableRecordBatchStream {
+        Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                schema(),
+                stream::iter([Ok(batch(0..KEYS, move |id| sign * id))]),
+            ),
+        )
+    };
+    let prepared = process
+        .table
+        .begin_overwrite(overwrite(-1), 1)
+        .await
+        .expect("prepare");
+    assert!(
+        location
+            .data_files()
+            .await
+            .keys()
+            .any(|path| !committed.contains_key(path)),
+        "the prepared overwrite must have written data files"
+    );
+    process.faults.arm(
+        Op::Put,
+        |path: &Path| {
+            path.as_ref().contains("/_lookup_index/")
+                && std::path::Path::new(path.as_ref())
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("run"))
+        },
+        object_store_sim::fault::Fault::Fail,
+    );
+    prepared
+        .apply_owned_txn()
+        .await
+        .expect_err("refuse one run upload");
+    assert_eq!(
+        location.data_files().await,
+        committed,
+        "the abandoned overwrite's data files must be removed at once"
+    );
+    prepared
+        .apply_owned_txn()
+        .await
+        .expect_err("an abandoned overwrite must not publish");
+    drop(prepared);
+    assert_eq!(
+        process.rows("orders").await,
+        (0..KEYS).map(|id| (id, id)).collect::<Vec<_>>()
+    );
+    let prepared = process
+        .table
+        .begin_overwrite(overwrite(-2), 1)
+        .await
+        .expect("prepare again");
+    prepared.apply_owned_txn().await.expect("commit");
+    prepared.finish().await.expect("publish");
+    assert_eq!(
+        process.rows("orders").await,
+        (0..KEYS).map(|id| (id, -2 * id)).collect::<Vec<_>>()
+    );
+}
+
+/// A prepared overwrite publishes once: a second call after its commit is
+/// refused, commits nothing, and leaves the first commit to publish.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prepared_overwrite_publishes_once() {
+    let (_location, process) = Location::create_indexed(
+        "orders",
+        Keys::Upsert,
+        SessionConfig::new(),
+        &parked(),
+        NativeCatalogConfig::default(),
+        InlineDeletionVectors::Never,
+        true,
+    )
+    .await;
+    common::insert_batch(&process.table, batch(0..KEYS, |id| id))
+        .await
+        .expect("load");
+    let prepared = process
+        .table
+        .begin_overwrite(
+            Box::pin(
+                datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                    schema(),
+                    stream::iter([Ok(batch(0..KEYS, |id| -id))]),
+                ),
+            ),
+            1,
+        )
+        .await
+        .expect("prepare");
+    prepared.apply_owned_txn().await.expect("commit");
+    let refused = prepared
+        .apply_owned_txn()
+        .await
+        .expect_err("a second publication of one handle must be refused");
+    assert!(
+        refused.to_string().contains("already started publishing"),
+        "unexpected refusal: {refused}"
+    );
+    prepared.finish().await.expect("publish");
+    assert_eq!(
+        process.rows("orders").await,
+        (0..KEYS).map(|id| (id, -id)).collect::<Vec<_>>()
+    );
+}
+
+/// A prepared overwrite dropped without publishing, as a cancelled caller
+/// does, releases its files to the orphan sweep instead of holding them for
+/// the life of the process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_prepared_overwrite_releases_its_deletion_vectors() {
+    let config = VortexConfig {
+        deletion_mode: DeletionMode::Position,
+        ..parked()
+    };
+    let (location, process) = Location::create_indexed(
+        "orders",
+        Keys::Upsert,
+        SessionConfig::new(),
+        &config,
+        NativeCatalogConfig::default(),
+        InlineDeletionVectors::Never,
+        true,
+    )
+    .await;
+    common::insert_batch(&process.table, batch(0..KEYS, |id| id))
+        .await
+        .expect("load");
+    drop(process.table.persist_lookup_index_for_snapshot().await);
+    let before = location.probe.objects(&location.data_prefix).await;
+    let input: datafusion::execution::SendableRecordBatchStream = Box::pin(
+        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+            schema(),
+            stream::iter([
+                Ok(batch(0..KEYS, |id| -id)),
+                Ok(batch(0..KEYS, |id| -2 * id)),
+            ]),
+        ),
+    );
+    let prepared = process
+        .table
+        .begin_overwrite(input, 1)
+        .await
+        .expect("prepare");
+    let vectors = location
+        .probe
+        .objects(&location.data_prefix)
+        .await
+        .into_keys()
+        .filter(|path| !before.contains_key(path) && has_extension(path, "arrow"))
+        .collect::<Vec<_>>();
+    assert!(
+        !vectors.is_empty(),
+        "fixture must stage physical deletion vectors"
+    );
+    drop(prepared);
+    process.table.set_orphan_age_floor(Duration::ZERO);
+    let before_clock_advance = process
+        .table
+        .sweep_orphan_files_now()
+        .await
+        .expect("initial orphan sweep");
+    eprintln!("orphan sweep before advancing the store clock: {before_clock_advance:?}");
+    // The sweep uses the committed head's store timestamp. A later acknowledged
+    // write makes the abandoned files old enough without altering their holds.
+    common::insert_batch(&process.table, batch(0..1, |id| id))
+        .await
+        .expect("advance the durable store clock with an unchanged row");
+    let report = process
+        .table
+        .sweep_orphan_files_now()
+        .await
+        .expect("orphan sweep");
+    assert_eq!(report.skipped, None);
+    process.table.reclaim_retired_snapshots_now().await;
+    let after = location.probe.objects(&location.data_prefix).await;
+    for path in vectors {
+        assert!(
+            !after.contains_key(&path),
+            "discarded overwrite left deletion vector {path}; sweep: {report:?}"
+        );
+    }
+    assert_eq!(
+        process.rows("orders").await,
+        (0..KEYS).map(|id| (id, id)).collect::<Vec<_>>()
+    );
 }
