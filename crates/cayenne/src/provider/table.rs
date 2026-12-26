@@ -106036,6 +106036,283 @@ mod tests {
         assert!(wrong.is_empty(), "{} of 9 tables: {wrong:#?}", wrong.len());
     }
 
+    /// The time column of a table with a retention period is widened while the
+    /// table is open. From the first statement after the widening a scan shows,
+    /// and a `DELETE` statement counts, the rows they show and count once the
+    /// table is opened again.
+    ///
+    /// The cutoff is 2020-01-01T09:30:00Z. Before the widening the table takes
+    /// id 1 (thirty days before the cutoff), id 2 (thirty days after it) and
+    /// id 3 (no time), which a data file stores as the narrow type. After it
+    /// the table takes ids 4, 5 and 6 the same way and id 7, two hours after
+    /// the cutoff, as the wide type. A scan reads the rows of both types and
+    /// shows ids 2, 3, 5, 6 and 7: the filter of the wide type keeps the rows of
+    /// the file that stores the narrow one, and id 7, a `Date64` of the cutoff's
+    /// day, is one no bound in whole days keeps.
+    ///
+    /// A timestamp's unit is widened too; its filter holds no unit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scan_and_a_delete_statement_agree_after_the_time_column_is_widened() {
+        use arrow::array::{
+            ArrayRef, Date32Array, Date64Array, Int32Array, Int64Array, StringArray,
+            TimestampMillisecondArray, TimestampSecondArray,
+        };
+        use arrow::datatypes::TimeUnit;
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::{col, lit};
+        use util::session_state::with_statement_delete;
+
+        const CUTOFF_SECONDS: i64 = 1_577_871_000;
+        const THIRTY_DAYS: i64 = 30 * 86_400;
+
+        /// `seconds` of the unix epoch as a column of `time`.
+        fn times(time: &DataType, seconds: &[Option<i64>]) -> ArrayRef {
+            let scaled = |by: i64| -> Vec<Option<i64>> {
+                seconds.iter().map(|s| s.map(|s| s * by)).collect()
+            };
+            match time {
+                DataType::Date32 => Arc::new(Date32Array::from(
+                    seconds
+                        .iter()
+                        .map(|s| s.map(|s| i32::try_from(s.div_euclid(86_400)).expect("a day")))
+                        .collect::<Vec<_>>(),
+                )),
+                DataType::Date64 => Arc::new(Date64Array::from(scaled(1_000))),
+                DataType::Timestamp(TimeUnit::Second, None) => {
+                    Arc::new(TimestampSecondArray::from(scaled(1)))
+                }
+                DataType::Timestamp(TimeUnit::Millisecond, None) => {
+                    Arc::new(TimestampMillisecondArray::from(scaled(1_000)))
+                }
+                DataType::Int32 => Arc::new(Int32Array::from(
+                    seconds
+                        .iter()
+                        .map(|s| s.map(|s| i32::try_from(s).expect("fits")))
+                        .collect::<Vec<_>>(),
+                )),
+                DataType::Int64 => Arc::new(Int64Array::from(scaled(1))),
+                text => arrow::compute::cast(
+                    &StringArray::from(
+                        seconds
+                            .iter()
+                            .map(|s| {
+                                s.map(|s| {
+                                    chrono::DateTime::from_timestamp(s, 0)
+                                        .expect("a time")
+                                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                                })
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                    text,
+                )
+                .expect("texts of the type"),
+            }
+        }
+
+        /// The data files `plan` reads.
+        fn files_read(plan: &Arc<dyn ExecutionPlan>, files: &mut Vec<String>) {
+            if let Some(config) = plan
+                .downcast_ref::<datafusion_datasource::source::DataSourceExec>()
+                .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+            {
+                files.extend(
+                    config
+                        .file_groups
+                        .iter()
+                        .flat_map(|group| group.iter().map(|file| file.path().to_string())),
+                );
+            }
+            for child in plan.children() {
+                files_read(child, files);
+            }
+        }
+
+        /// The data files a scan of `provider` reads, and the ids it shows.
+        async fn shown(
+            provider: &CayenneTableProvider,
+        ) -> std::result::Result<(usize, Vec<i64>), String> {
+            let ctx = SessionContext::new();
+            let plan = provider
+                .scan(&ctx.state(), None, &[], None)
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut files = Vec::new();
+            files_read(&plan, &mut files);
+            let batches = collect(plan, ctx.task_ctx())
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut ids = Vec::new();
+            for batch in &batches {
+                let column = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column is Int64");
+                ids.extend(column.values().iter().copied());
+            }
+            ids.sort_unstable();
+            Ok((files.len(), ids))
+        }
+
+        /// What a `DELETE` statement of every row of `provider` counts.
+        async fn counted(provider: &CayenneTableProvider) -> std::result::Result<u64, String> {
+            let statement =
+                SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+            let plan = provider
+                .delete_from(&statement.state(), vec![col("id").gt(lit(0_i64))])
+                .await
+                .map_err(|error| error.to_string())?;
+            collect(plan, statement.task_ctx())
+                .await
+                .map(|batches| update_count(&batches))
+                .map_err(|error| error.to_string())
+        }
+
+        let now_nanos = (CUTOFF_SECONDS + 3600) * 1_000_000_000;
+        let widenings: [(&str, DataType, DataType, Option<u128>); 5] = [
+            ("date32_to_date64", DataType::Date32, DataType::Date64, None),
+            (
+                "utf8_to_large_utf8",
+                DataType::Utf8,
+                DataType::LargeUtf8,
+                None,
+            ),
+            (
+                "utf8_to_utf8_view",
+                DataType::Utf8,
+                DataType::Utf8View,
+                None,
+            ),
+            (
+                "int32_to_int64_seconds",
+                DataType::Int32,
+                DataType::Int64,
+                Some(1_000_000_000),
+            ),
+            (
+                "timestamp_s_to_ms",
+                DataType::Timestamp(TimeUnit::Second, None),
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                None,
+            ),
+        ];
+        let mut cases = 0;
+        let mut wrong = Vec::new();
+        for (widening, narrow, wide, scale) in widenings {
+            for key in [FixedCutoffKey::None, FixedCutoffKey::Upsert] {
+                for inline in [false, true] {
+                    for reopened in [false, true] {
+                        cases += 1;
+                        let name = format!("widened_{widening}_{key:?}_{inline}_{reopened}")
+                            .to_lowercase();
+                        let ctx = SessionContext::new();
+                        let (provider, catalog, _dir) = create_table_with_a_fixed_cutoff_in(
+                            &name,
+                            narrow.clone(),
+                            scale,
+                            now_nanos,
+                            ctx.runtime_env(),
+                            rows_inline_or_in_files(inline),
+                            key,
+                        )
+                        .await;
+                        let narrow_schema = Arc::clone(&provider.table_metadata.schema);
+                        let wide_schema = Arc::new(Schema::new(vec![
+                            Field::new("id", DataType::Int64, false),
+                            Field::new("t", wide.clone(), true),
+                        ]));
+                        let before = Some(CUTOFF_SECONDS - THIRTY_DAYS);
+                        let after = Some(CUTOFF_SECONDS + THIRTY_DAYS);
+                        insert_batch(
+                            &provider,
+                            RecordBatch::try_new(
+                                Arc::clone(&narrow_schema),
+                                vec![
+                                    Arc::new(Int64Array::from(vec![1, 2, 3])),
+                                    times(&narrow, &[before, after, None]),
+                                ],
+                            )
+                            .expect("rows of the narrow type"),
+                        )
+                        .await;
+                        let SchemaEvolution::Widening(plan) = classify(
+                            &narrow_schema,
+                            &wide_schema,
+                            &EvolutionContext {
+                                constraint_columns: &provider.table_metadata.primary_key,
+                            },
+                        ) else {
+                            panic!("{name}: {narrow} to {wide} must be a widening");
+                        };
+                        provider
+                            .evolve_schema_live(&plan)
+                            .await
+                            .expect("time column widened");
+                        insert_batch(
+                            &provider,
+                            RecordBatch::try_new(
+                                Arc::clone(&wide_schema),
+                                vec![
+                                    Arc::new(Int64Array::from(vec![4, 5, 6, 7])),
+                                    times(
+                                        &wide,
+                                        &[before, after, None, Some(CUTOFF_SECONDS + 7200)],
+                                    ),
+                                ],
+                            )
+                            .expect("rows of the wide type"),
+                        )
+                        .await;
+                        let provider = if reopened {
+                            drop(provider);
+                            CayenneTableProviderBuilder::new(
+                                Arc::clone(&catalog),
+                                ctx.runtime_env(),
+                            )
+                            .with_time_retention_filter_builder(
+                                crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                                    "t",
+                                    3600,
+                                    &wide_schema,
+                                    scale,
+                                )
+                                .expect("retention builder")
+                                .at(now_nanos),
+                            )
+                            .open(&name)
+                            .await
+                            .expect("opened again")
+                        } else {
+                            provider
+                        };
+
+                        // The rows of the narrow type are in a data file by now:
+                        // the widening wrote the inline rows out. Those of the
+                        // wide type are in a second file, or inline.
+                        let scan = shown(&provider).await;
+                        let files = if inline { 1 } else { 2 };
+                        if scan != Ok((files, vec![2, 3, 5, 6, 7])) {
+                            wrong.push(format!(
+                                "{name}: a scan reads and shows {scan:?}, not {files} files and [2, 3, 5, 6, 7]"
+                            ));
+                        }
+                        let count = counted(&provider).await;
+                        if count != Ok(5) {
+                            wrong.push(format!("{name}: a DELETE of every row counts {count:?}"));
+                        }
+                        let stored = stored_ids(&catalog, &name, &ctx).await;
+                        if !stored.is_empty() {
+                            wrong.push(format!("{name}: the DELETE left {stored:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 40);
+        assert!(wrong.is_empty(), "{} failures: {wrong:#?}", wrong.len());
+    }
+
     /// Inserts each `(first id, times)` as one data file of consecutive ids.
     async fn insert_time_files(
         provider: &CayenneTableProvider,
