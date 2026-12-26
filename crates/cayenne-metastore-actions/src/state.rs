@@ -949,7 +949,27 @@ impl DatasetState {
                 .filter(|key| table.retired.contains(*key))
                 .collect();
             let dropped = table.forgotten_with(&keys);
-            if let Some(snapshot) = changed.iter().find(|s| dropped.contains(*s)) {
+            // A delta the record sets is not in the state yet: it names a key
+            // itself, or resolves through a snapshot the forget drops.
+            let set_delta = actions
+                .iter()
+                .chain(resolved)
+                .find_map(|action| match &action.kind {
+                    Some(Kind::SetSnapshotDelta(d))
+                        if d.table_id == table_id
+                            && (dropped.contains(d.successor.as_str())
+                                || d.own.iter().any(|e| keys.contains(e.path.as_str()))) =>
+                    {
+                        Some(d.snapshot_id.as_str())
+                    }
+                    _ => None,
+                });
+            if let Some(snapshot) = set_delta.or_else(|| {
+                changed
+                    .iter()
+                    .find(|s| dropped.contains(*s))
+                    .map(AsRef::as_ref)
+            }) {
                 return GuardSnafu {
                     action: "ForgetRetired",
                     table_id: table_id.to_string(),
