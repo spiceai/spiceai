@@ -1,5 +1,6 @@
 name: object-native-takeover-held-deletion-vector
-duration: 65s
+duration: 104s
+tags: [long]
 description: >
   Two instances share one state location over a Debezium source. The writer is
   killed while the deletion vector of an update is still uploading and another
@@ -132,7 +133,7 @@ steps:
         '            during = hold if commit and hold and now - hold.at > 0.2 else None'
         '            if method == b"PUT" and "/deletions/" in path:'
         '                log("vector", n)'
-        '                if hold is None and now > resume_at and n <= 21000 and os.path.exists("/tmp/hold"):'
+        '                if hold is None and now > resume_at and not chunked and n <= 21000 and os.path.exists("/tmp/hold"):'
         '                    await hold_upload(path, n)'
         '            ur, uw = await asyncio.open_connection(sys.argv[1], int(sys.argv[2]))'
         '            uw.write(head)'
@@ -206,8 +207,8 @@ steps:
               kafka_bootstrap_servers: 127.0.0.1:${sources.kafka.port.19092}
               kafka_security_protocol: plaintext
               # An inline write holds at most 1024 rows: the first load's batches
-              # exceed that and are stored in files, and each update below is a
-              # batch of its own.
+              # exceed that and are stored in files, and each update below is
+              # normally a batch of its own.
               batch_max_size: '10000'
               batch_max_duration: 100ms
             acceleration:
@@ -249,6 +250,8 @@ steps:
     expect: { rows: [['yes']] }
     eventually: 120s
     only: a
+  - assert-log: { lacks: "Dataset 'events' \\(cayenne\\) is now written by this instance" }
+    only: b
   - kill-spiced: {}
     only: a
   - stop-background: writes
@@ -269,4 +272,11 @@ steps:
   - query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events
     comparison: exact
     eventually: 10s
+    only: b
+  # The state B saved, not only what it held in memory.
+  - restart: {}
+    only: b
+  - query: SELECT id, v FROM events ORDER BY id
+    comparison: exact
+    eventually: 60s
     only: b
