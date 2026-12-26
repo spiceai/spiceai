@@ -13551,9 +13551,12 @@ impl CayenneTableProvider {
         }
         match self.claim_file_deletions() {
             Some(deleting) => {
-                let next_due = self.sweep_retired_files().await;
+                let (next_due, forget_deferred) = self.sweep_retired_files().await;
                 drop(deleting);
                 self.follow_up_next_replaced_snapshot(next_due);
+                if forget_deferred {
+                    self.follow_up_retired_snapshot_dirs(Self::SNAPSHOT_CLEANUP_GRACE);
+                }
             }
             None => self.follow_up_replaced_snapshots(Self::SNAPSHOT_CLEANUP_GRACE),
         }
@@ -13947,9 +13950,14 @@ impl CayenneTableProvider {
             };
             let table = self.clone_for_write();
             tokio::spawn(async move {
-                let next_due = table.sweep_retired_files().await;
+                let (next_due, forget_deferred) = table.sweep_retired_files().await;
                 drop(deleting);
                 table.follow_up_next_replaced_snapshot(next_due);
+                // Armed after the claim is released, so the follow-up cannot
+                // find this sweep still holding it.
+                if forget_deferred {
+                    table.follow_up_retired_snapshot_dirs(Self::SNAPSHOT_CLEANUP_GRACE);
+                }
             });
             return;
         }
@@ -16063,15 +16071,17 @@ impl CayenneTableProvider {
     ///
     /// Returns when the next replaced snapshot comes due, as
     /// [`Self::forget_replaced_snapshots`] does.
-    async fn sweep_retired_files(&self) -> Option<Instant> {
-        self.delete_retired_files().await;
+    async fn sweep_retired_files(&self) -> (Option<Instant>, bool) {
+        let forget_deferred = self.delete_retired_files().await;
         // After the deletes: the sizes they report come from the entries
         // replaced snapshots keep for the files they retired.
-        self.forget_replaced_snapshots().await
+        (self.forget_replaced_snapshots().await, forget_deferred)
     }
 
-    /// The deleting half of [`Self::sweep_retired_files`].
-    async fn delete_retired_files(&self) {
+    /// The deleting half of [`Self::sweep_retired_files`]. Returns whether a
+    /// forget of files it deleted was deferred, so the caller arms another
+    /// sweep once it releases the deletion claim.
+    async fn delete_retired_files(&self) -> bool {
         let table_name = self.table_metadata.table_name.as_str();
         let table_id = self.table_metadata.table_id.as_str();
         let (keys, at_commit) = match self.retired_files_at().await {
@@ -16086,7 +16096,7 @@ impl CayenneTableProvider {
                     MaintenanceOutcome::DeclinedNotDue,
                 );
                 self.follow_up_retired_snapshot_dirs(Self::SNAPSHOT_CLEANUP_GRACE);
-                return;
+                return false;
             }
             Err(error) => {
                 tracing::warn!(
@@ -16099,7 +16109,7 @@ impl CayenneTableProvider {
                     MaintenanceOp::RetiredDirSweep,
                     MaintenanceOutcome::Failed,
                 );
-                return;
+                return false;
             }
         };
         self.observe_retired_files(&keys, at_commit).await;
@@ -16109,7 +16119,7 @@ impl CayenneTableProvider {
                 MaintenanceOp::RetiredDirSweep,
                 MaintenanceOutcome::NoOp,
             );
-            return;
+            return false;
         }
         let now = Instant::now();
         let flat = self.data_in_object_native_location();
@@ -16162,7 +16172,7 @@ impl CayenneTableProvider {
                 MaintenanceOp::RetiredDirSweep,
                 MaintenanceOutcome::DeclinedNotDue,
             );
-            return;
+            return false;
         }
         let (table_root, store) = match (
             self.snapshot_root_key_prefix(),
@@ -16171,7 +16181,7 @@ impl CayenneTableProvider {
             (Ok(root), Ok(config)) => (root, Arc::clone(&config.store)),
             (Err(error), _) | (_, Err(error)) => {
                 tracing::warn!(target: "cayenne::compaction", table = table_name, %error, "Retired-file sweep skipped");
-                return;
+                return false;
             }
         };
         // Sizes for the reclaim metric, from the entries retired files keep
@@ -16193,6 +16203,7 @@ impl CayenneTableProvider {
         // Objects the orphan sweep retired count under its own operation.
         let mut orphans_reclaimed = RetiredDirReclaim::default();
         let mut failed = 0_u64;
+        let mut forget_deferred = false;
         for batch in due.chunks(crate::dataset_storage::DELETE_BATCH) {
             let allowed;
             let batch = if self.table_writes.allows() {
@@ -16265,7 +16276,7 @@ impl CayenneTableProvider {
                 // A transaction reserves the table, or a change to it is not
                 // committed yet: the files are gone, and a later pass forgets
                 // them.
-                Ok(false) => self.follow_up_retired_snapshot_dirs(Self::SNAPSHOT_CLEANUP_GRACE),
+                Ok(false) => forget_deferred = true,
                 Err(error) => {
                     failed = failed.saturating_add(1);
                     tracing::warn!(
@@ -16304,6 +16315,7 @@ impl CayenneTableProvider {
                 0,
             );
         }
+        forget_deferred
     }
 
     /// Test-only: end the retention of every retired file this process has
