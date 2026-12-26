@@ -3667,7 +3667,16 @@ async fn select_after_a_dataset_is_created_again(lag: Option<std::time::Duration
         assert!(started.elapsed() < WITHIN, "the dropped folder is deleted");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let _ = select("once the folder is deleted").await;
+    match select("once the folder is deleted").await {
+        Ok(rows) => assert_eq!(rows, old, "the replica answers with other rows"),
+        Err(error) => {
+            let error = format!("{error:?}");
+            assert!(
+                error.contains("NotFound") && error.contains(first_log.as_ref()),
+                "not the dropped log's missing object: {error}"
+            );
+        }
+    }
 
     let second = writer
         .builder(&objects, &dropped)

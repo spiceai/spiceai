@@ -806,6 +806,7 @@ impl ObjectNativeCatalog {
             while readers.iter().any(TableDeletionHolds::held) {
                 tokio::time::sleep(grace.max(std::time::Duration::from_millis(100))).await;
             }
+            // One deletion at a time, and none beside a create or a drop.
             let _ddl = ddl.lock().await;
             match delete_dropped_folder(&store, &data_store, &prefix).await {
                 Ok((files, bytes)) => {

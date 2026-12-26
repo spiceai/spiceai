@@ -289,6 +289,7 @@ impl MetadataCatalog for Domain {
             options,
             uuid::Uuid::now_v7().to_string(),
             uuid::Uuid::now_v7().to_string(),
+            false,
         )
         .await
     }

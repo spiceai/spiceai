@@ -2039,6 +2039,14 @@ the cascade is not required).
 - A folder holds one log ever. A create mints the folder it uses, whatever data
   path its caller gives, because that path may have been read before a drop. So a
   replica that still follows a dropped log never finds another at its path.
+  Nor does a log take a table again once its dataset is dropped: a create on an
+  opened log commits only while the log's state still holds the dataset. An
+  instance that opened the log before another one dropped it then forgets the log,
+  and opens the dataset's new one or creates it in a new folder. A registered log
+  without its dataset is one whose drop stopped before it unregistered the name:
+  the next create marks the folder and unregisters the name first. An unregistration
+  commits only while the registry still names the folder that was dropped. No model
+  step covers these rules.
 
 **Orphans.**
 
