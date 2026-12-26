@@ -2766,6 +2766,17 @@ impl Runtime {
         // Clean up DataFusion first as there could be datasets loading and accessing registries below.
         self.df.shutdown().await;
 
+        // Nothing writes to the accelerations now, so no source has more to acknowledge.
+        let unclosed = data_components::cdc::close_signalled_sources(
+            shutdown_timeout
+                .saturating_sub(start_time.elapsed())
+                .min(CLOSE_SOURCES_TIMEOUT),
+        )
+        .await;
+        if unclosed > 0 {
+            tracing::debug!("Shutdown gave up closing {unclosed} change source(s)");
+        }
+
         if let Some(engine) = &self.df.accelerator_engine {
             let in_flight = engine.in_flight_tasks();
             if in_flight > 0 {
@@ -2946,6 +2957,10 @@ pub(crate) fn log_refused_components(app: &App, previous: Option<&App>) {
         tracing::error!("{}", refused.message());
     }
 }
+
+/// How long shutdown waits for change sources to let go of what the next instance
+/// waits for. A broker that answers takes milliseconds.
+const CLOSE_SOURCES_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Hands writing of shared accelerations to other instances (`hand_over`),
 /// giving it only what remains of `shutdown_timeout` since `start`. Returns how

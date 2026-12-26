@@ -57,6 +57,9 @@ pub use rdkafka;
 // the local buffer, eliminating per-tombstone seek overhead.
 const TOMBSTONE_SCAN_WINDOW: i64 = 100;
 
+// How often a closing consumer is checked for having left its group.
+const CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 // Brief pause before polling again after a transient consumption error, in the
 // schema peek (`fetch_latest_message`) and in `next_json`. Long enough to avoid
 // a tight spin on a reconnecting broker; short enough to stay within either
@@ -613,6 +616,8 @@ pub struct KafkaConsumer {
     /// Set by [`KafkaConsumer::subscribe_on_read`] until the change stream
     /// subscribes.
     subscribe_pending: std::sync::atomic::AtomicBool,
+    /// Set once the consumer is registered to be closed at shutdown.
+    closes_at_shutdown: std::sync::atomic::AtomicBool,
 }
 
 /// How a polled offset relates to the current backward-scan window end.
@@ -758,11 +763,12 @@ impl KafkaConsumer {
     /// Construct a consumer that samples a topic's messages (to infer a schema) without
     /// joining any consumer group, as [`KafkaConsumer::fetch_latest_message`] does: it
     /// is given its partitions by [`KafkaConsumer::assign_from_beginning`] rather than
-    /// by subscribing, so it needs no permission on a group, and it commits nothing.
+    /// by subscribing, and it commits nothing. See [`Self::unjoined_group_id`] for the
+    /// group it names.
     pub fn create_for_sampling(dataset: &str, kafka_config: &KafkaConfig) -> Result<Self> {
         Self::create(
             dataset,
-            format!("spice-schema-sample-{}", uuid::Uuid::new_v4()),
+            Self::unjoined_group_id(dataset, kafka_config),
             kafka_config,
             StartOffsets::Stored(HashMap::new()),
             true,
@@ -893,6 +899,63 @@ impl KafkaConsumer {
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         subscribed
+    }
+
+    /// Leave the consumer group when the runtime shuts down, after the last offset
+    /// commit. A consumer that reads a change stream is never dropped, which is what
+    /// would otherwise make it leave.
+    fn leave_group_at_shutdown(&'static self) {
+        if !self
+            .closes_at_shutdown
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            cdc::close_at_shutdown(self.close());
+        }
+    }
+
+    /// Finish the commits in flight and leave the consumer group. The consumer reads
+    /// nothing afterwards.
+    ///
+    /// The steps of [`BaseConsumer`]'s `Drop`, for a consumer that is still borrowed.
+    async fn close(&self) {
+        use rdkafka::bindings::{
+            rd_kafka_consumer_close_queue, rd_kafka_consumer_closed, rd_kafka_error_code,
+            rd_kafka_error_destroy, rd_kafka_queue_destroy, rd_kafka_queue_get_consumer,
+        };
+
+        let refused = {
+            let client = self.consumer.client().native_ptr();
+            // SAFETY: `client` is valid for as long as `self`. The queue reference and
+            // the error, if there is one, are owned here and destroyed once each. A
+            // null queue is refused by the close, and a null error reads as no error;
+            // destroying either does nothing.
+            unsafe {
+                let queue = rd_kafka_queue_get_consumer(client);
+                let error = rd_kafka_consumer_close_queue(client, queue);
+                let code = rd_kafka_error_code(error);
+                rd_kafka_error_destroy(error);
+                if !queue.is_null() {
+                    rd_kafka_queue_destroy(queue);
+                }
+                code
+            }
+        };
+        if refused != RDKafkaRespErr::RD_KAFKA_RESP_ERR_NO_ERROR {
+            tracing::debug!(
+                "Failed to close the Kafka consumer of dataset '{}', so the broker removes it from consumer group '{}' only after its session timeout: {}",
+                self.consumer.context().dataset,
+                self.group_id,
+                RDKafkaErrorCode::from(refused)
+            );
+            return;
+        }
+        // Giving up the partitions takes a rebalance, which polling the stream serves.
+        // The end of the close is not an event the stream yields.
+        let mut stream = self.consumer.stream();
+        // SAFETY: the client pointer is valid for as long as `self`.
+        while unsafe { rd_kafka_consumer_closed(self.consumer.client().native_ptr()) } == 0 {
+            let _ = tokio::time::timeout(CLOSE_POLL_INTERVAL, stream.next()).await;
+        }
     }
 
     /// Receive a JSON message from the Kafka topic.
@@ -1274,6 +1337,7 @@ impl KafkaConsumer {
             metrics,
             topic: OnceLock::new(),
             subscribe_pending: std::sync::atomic::AtomicBool::new(false),
+            closes_at_shutdown: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1423,7 +1487,7 @@ impl KafkaConsumer {
         timeout: Duration,
     ) -> Result<Option<(Option<K>, V)>> {
         let deadline = Instant::now() + timeout;
-        let temp_group_id = format!("spice-schema-peek-{}", uuid::Uuid::new_v4());
+        let temp_group_id = Self::unjoined_group_id(dataset, kafka_config);
         let mut peek_config = kafka_config.clone();
         peek_config.metrics_store = None; // Avoid skewing real consumer metrics
         // `fetch_metadata`/`fetch_watermarks` are synchronous librdkafka calls
@@ -1526,6 +1590,17 @@ impl KafkaConsumer {
         }
 
         Ok(best_message.map(|(k, v, _)| (k, v)))
+    }
+
+    /// The group a consumer that is assigned its partitions names in `group.id`.
+    /// librdkafka looks up the coordinator of that group even though the consumer never
+    /// joins it, and the broker refuses the lookup without permission on the group, so
+    /// it is one the dataset needs permission on anyway.
+    fn unjoined_group_id(dataset: &str, kafka_config: &KafkaConfig) -> String {
+        kafka_config
+            .consumer_group_id
+            .clone()
+            .unwrap_or_else(|| Self::generate_group_id(dataset))
     }
 
     fn generate_group_id(dataset: &str) -> String {
@@ -2254,6 +2329,7 @@ where
                     cdc::StreamError::Kafka(e),
                 )]));
             }
+            consumer.leave_group_at_shutdown();
             let mut catch_up = consumer.catch_up().await;
             let ready = catch_up.ready_signal(&schema);
             futures::StreamExt::boxed(futures::stream::iter(ready).chain(changes(catch_up)))
@@ -2976,6 +3052,100 @@ mod tests {
             (envelope.num_rows_hint(), envelope.is_dataset_ready()),
             (0, true),
             "the only message was already read, so the first envelope is the ready signal"
+        );
+    }
+
+    /// Closing a consumer finishes the commit made just before it, so what a dataset
+    /// acknowledged on its way out is what its group resumes from, and ends once the
+    /// broker has answered that the consumer left its group.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_a_consumer_finishes_its_last_commit() {
+        let cluster = cluster_holding_one_message();
+        let kafka = Kafka::new(id_schema(), consumer_subscribed_to_t(&cluster))
+            .with_batching((1, Duration::from_secs(1)));
+        let mut stream = kafka.stream_changes();
+        let envelope = next_envelope(&mut stream).await;
+        drop(stream);
+        envelope.commit().await.expect("commit the message");
+
+        tokio::time::timeout(Duration::from_secs(10), kafka.consumer.close())
+            .await
+            .expect("the consumer closes");
+
+        let reader: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", cluster.bootstrap_servers())
+            .set("group.id", kafka.consumer.group_id())
+            .create()
+            .expect("consumer");
+        let committed = tokio::task::spawn_blocking(move || {
+            reader.committed_offsets(assignment(&[0]), Duration::from_secs(10))
+        })
+        .await
+        .expect("reader task")
+        .expect("committed offsets");
+        assert_eq!(offsets(&committed), vec![(0, Offset::Offset(1))]);
+    }
+
+    /// Sampling names a group the dataset needs permission on anyway: the configured
+    /// one, or one with the prefix of the group Spice generates for the dataset.
+    #[tokio::test]
+    async fn sampling_names_the_group_of_its_dataset() {
+        let cluster = cluster_holding_one_message();
+        let mut config = mock_cluster_config(&cluster);
+        let generated = KafkaConsumer::create_for_sampling("t", &config).expect("consumer");
+        assert!(
+            generated.group_id().starts_with("spice.ai-t-"),
+            "{}",
+            generated.group_id()
+        );
+        config.consumer_group_id = Some("orders".to_string());
+        let configured = KafkaConsumer::create_for_sampling("t", &config).expect("consumer");
+        assert_eq!(configured.group_id(), "orders");
+    }
+
+    /// A consumer that samples under the group of a running one takes nothing from it:
+    /// the running consumer keeps its partition, and reads the next message.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sampling_does_not_disturb_a_running_consumer_of_the_group() {
+        let cluster = cluster_holding_one_message();
+        let mut config = mock_cluster_config(&cluster);
+        config.consumer_group_id = Some("orders".to_string());
+        let running = KafkaConsumer::create_for_dataset("t", Some("orders".to_string()), &config)
+            .expect("consumer");
+        running.subscribe("t").expect("subscribe");
+        let running = Kafka::new(id_schema(), running).with_batching((1, Duration::from_secs(1)));
+        let mut stream = running.stream_changes();
+        assert_eq!(next_envelope(&mut stream).await.num_rows_hint(), 1);
+
+        let sampler = Arc::new(KafkaConsumer::create_for_sampling("t", &config).expect("consumer"));
+        KafkaConsumer::assign_from_beginning(&sampler, "t", Duration::from_secs(10))
+            .await
+            .expect("assign");
+        let message = sampler
+            .next_json::<Value, Value>()
+            .await
+            .expect("no error")
+            .map(|message| message.value().clone());
+        assert_eq!(
+            message,
+            Some(json!({"id": 1})),
+            "the sampler reads the topic"
+        );
+        tokio::task::spawn_blocking(move || drop(sampler))
+            .await
+            .expect("drop the sampler");
+
+        produce_ids(&cluster, 2..=2);
+        assert_eq!(next_envelope(&mut stream).await.num_rows_hint(), 1);
+        assert_eq!(
+            running
+                .consumer
+                .consumer
+                .assignment()
+                .expect("assignment")
+                .count(),
+            1,
+            "the running consumer still holds the partition"
         );
     }
 
