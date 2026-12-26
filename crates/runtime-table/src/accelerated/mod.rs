@@ -2311,7 +2311,8 @@ impl AcceleratedTable {
                         result => result,
                     };
                     // A change this table could not store, while its lease
-                    // could not be confirmed, failed its change stream: the
+                    // could not be confirmed or after this instance took the
+                    // dataset over again, failed its change stream: the
                     // close returns that failure without saving what the
                     // table buffered. In the object-native location those
                     // changes settle, committed or failed, and the

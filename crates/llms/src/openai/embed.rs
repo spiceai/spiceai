@@ -19,6 +19,7 @@ use async_openai::error::{ApiError, OpenAIError, WrappedError};
 use bytes::Bytes;
 use cache::CacheProvider;
 use cache::result::embeddings::CachedEmbeddingResult;
+use chat_api::ApiErrorKind;
 use reqwest::StatusCode;
 use runtime_rate_control::RateController;
 use std::fmt::Debug;
@@ -32,8 +33,7 @@ use chunking::{
 };
 
 use crate::embeddings::{
-    Embed, Error as EmbedError, FailedToAcquireRateControllerPermitSnafu,
-    FailedToCreateEmbeddingSnafu, Result as EmbedResult,
+    Embed, Error as EmbedError, FailedToAcquireRateControllerPermitSnafu, Result as EmbedResult,
 };
 use async_openai::types::embeddings::{
     CreateEmbeddingRequest, CreateEmbeddingRequestArgs, CreateEmbeddingResponse, Embedding,
@@ -50,13 +50,6 @@ use super::{Openai, default_rate_controller};
 pub(crate) const TEXT_EMBED_3_SMALL: &str = "text-embedding-3-small";
 
 pub const DEFAULT_EMBEDDING_MODEL: &str = TEXT_EMBED_3_SMALL;
-
-/// The error code of a rate limit, which clears by itself. An account out of quota is also refused
-/// with HTTP 429, but with the code `insufficient_quota`, and waiting does not clear that.
-const RATE_LIMIT_EXCEEDED: &str = "rate_limit_exceeded";
-
-/// The error type of a request that is itself at fault.
-const INVALID_REQUEST: &str = "invalid_request_error";
 
 fn default_retry_strategy() -> FibonacciBackoff {
     FibonacciBackoffBuilder::new().max_retries(Some(10)).build()
@@ -90,14 +83,11 @@ impl<C: Config + Debug + Clone> std::fmt::Debug for OpenaiEmbed<C> {
 impl<C: Config + Clone> OpenaiEmbed<C> {
     /// An embedding model that sends its requests as `inner` does.
     ///
-    /// The retry policy ([`is_retriable_error`]) retries a refusal that `async-openai` cannot read or
-    /// that has no error code, and not one with a code it does not list. So [`read_invalid_request`]
-    /// gives a code to a refusal of the request itself, and this leaves every other error
-    /// body to `async-openai` instead of reading it as a chat model does.
+    /// Classify an invalid input before `async-openai` discards the HTTP status.
     #[must_use]
     pub fn new(mut inner: Openai<C>, rate_controller: Option<Arc<RateController>>) -> Self {
         inner.client =
-            crate::error_body::client(inner.client.config().clone(), read_invalid_request);
+            crate::error_body::client(inner.client.config().clone(), read_embedding_error);
         Self {
             inner,
             chunk_sizer: None,
@@ -162,8 +152,13 @@ impl<C: Config + Sync + Send + Debug + Clone> Embed for OpenaiEmbed<C> {
             .embeddings()
             .create(inner_req)
             .await
-            .boxed()
-            .context(FailedToCreateEmbeddingSnafu)?;
+            .map_err(|err| {
+                if is_throttling_error(&err) {
+                    EmbedError::RateLimited { source: err.into() }
+                } else {
+                    EmbedError::FailedToCreateEmbedding { source: err.into() }
+                }
+            })?;
         drop(permit);
 
         resp.model = outer_model;
@@ -330,24 +325,25 @@ fn vectors_in_input_order(data: Vec<Embedding>) -> EmbedResult<Vec<Vec<f32>>> {
     Ok(ordered.into_iter().flatten().collect())
 }
 
-/// Reads the refusal of the request itself, with the HTTP status as its `code` when it has none.
-/// `OpenAI` sends no `code` for a text over the model's context length.
-///
-/// The endpoint refuses the same request every time, so the retry policy must not repeat it. Any
-/// other refusal is left to it, because a key being rotated or a server being replaced can clear.
-/// A 400 can be one of those: some servers with the `OpenAI` API answer 400 for a key they do not
-/// accept, so a 400 counts only when the endpoint names it an invalid request.
-fn read_invalid_request(status: StatusCode, body: &[u8]) -> Option<ApiError> {
-    let is_invalid_request = match status {
-        StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY => true,
-        StatusCode::BAD_REQUEST => serde_json::from_slice::<WrappedError>(body)
-            .is_ok_and(|wrapped| wrapped.error.r#type.as_deref() == Some(INVALID_REQUEST)),
-        _ => false,
+/// Some endpoints use `invalid_request_error` without a code for input errors,
+/// key rotation and throttling alike. Only the HTTP status distinguishes them.
+fn read_embedding_error(status: StatusCode, body: &[u8]) -> Option<ApiError> {
+    let mut error = match status {
+        StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY => {
+            crate::error_body::read_refusal(status, body)?
+        }
+        StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS => {
+            let mut error = serde_json::from_slice::<WrappedError>(body).ok()?.error;
+            if error.code.is_some()
+                || ApiErrorKind::of(&error) != Some(ApiErrorKind::InvalidRequest)
+            {
+                return None;
+            }
+            error.r#type = Some(crate::error_body::error_type(status).to_string());
+            error
+        }
+        _ => return None,
     };
-    if !is_invalid_request {
-        return None;
-    }
-    let mut error = crate::error_body::read_refusal(status, body)?;
     error
         .code
         .get_or_insert_with(|| status.as_str().to_string());
@@ -358,10 +354,12 @@ fn is_retriable_error(err: &OpenAIError) -> bool {
     match err {
         OpenAIError::ApiError(api_err) => {
             // Supported error codes: https://platform.openai.com/docs/guides/error-codes/api-errors
-            matches!(
-                api_err.code.as_deref(),
-                None | Some("429" | "500" | "503" | RATE_LIMIT_EXCEEDED)
-            )
+            match ApiErrorKind::of(api_err) {
+                // A key can become valid during rotation.
+                Some(ApiErrorKind::Authentication) => api_err.code.as_deref() == Some("401"),
+                Some(kind) => kind == ApiErrorKind::RateLimited,
+                None => matches!(api_err.code.as_deref(), None | Some("429" | "500" | "503")),
+            }
         }
         OpenAIError::JSONDeserialize(..) => true,
         OpenAIError::Reqwest(request) => {
@@ -388,7 +386,10 @@ fn is_throttling_error(err: &OpenAIError) -> bool {
     match err {
         OpenAIError::ApiError(api_err) => {
             // Supported error codes: https://platform.openai.com/docs/guides/error-codes/api-errors
-            matches!(api_err.code.as_deref(), Some("429" | RATE_LIMIT_EXCEEDED))
+            match ApiErrorKind::of(api_err) {
+                Some(kind) => kind == ApiErrorKind::RateLimited,
+                None => matches!(api_err.code.as_deref(), Some("429")),
+            }
         }
         OpenAIError::Reqwest(request) => {
             matches!(request.status(), Some(StatusCode::TOO_MANY_REQUESTS))
@@ -514,6 +515,116 @@ mod tests {
         let quota = refusal("insufficient_quota");
         assert!(!is_retriable_error(&quota));
         assert!(!is_throttling_error(&quota));
+    }
+
+    #[test]
+    fn a_codeless_invalid_request_depends_on_the_http_status() {
+        let body = br#"{"error":{"message":"refused","type":"invalid_request_error","code":null}}"#;
+        for (status, kind, retry, throttle) in [
+            (
+                StatusCode::BAD_REQUEST,
+                ApiErrorKind::InvalidRequest,
+                false,
+                false,
+            ),
+            (
+                StatusCode::UNAUTHORIZED,
+                ApiErrorKind::Authentication,
+                true,
+                false,
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                ApiErrorKind::RateLimited,
+                true,
+                true,
+            ),
+        ] {
+            let error = read_embedding_error(status, body).expect("classified response");
+            assert_eq!(error.message, "refused");
+            assert_eq!(error.code.as_deref(), Some(status.as_str()));
+            assert_eq!(ApiErrorKind::of(&error), Some(kind));
+            let error = OpenAIError::ApiError(error);
+            assert_eq!(is_retriable_error(&error), retry, "{status}");
+            assert_eq!(is_throttling_error(&error), throttle, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_quota_error_is_left_to_the_provider_even_at_http_429() {
+        let body = br#"{"error":{"message":"refused","type":"invalid_request_error","code":"insufficient_quota"}}"#;
+        assert!(read_embedding_error(StatusCode::TOO_MANY_REQUESTS, body).is_none());
+        let error = serde_json::from_slice::<WrappedError>(body)
+            .expect("quota error")
+            .error;
+        let error = OpenAIError::ApiError(error);
+        assert!(!is_retriable_error(&error));
+        assert!(!is_throttling_error(&error));
+    }
+
+    #[test]
+    fn provider_error_type_distinguishes_throttling_from_permanent_errors() {
+        for code in [None, Some("429")] {
+            for (kind, throttled) in [
+                ("rate_limit_error", true),
+                ("insufficient_quota", false),
+                ("invalid_request_error", false),
+                ("authentication_error", false),
+                ("permission_error", false),
+                ("not_found_error", false),
+            ] {
+                let error = OpenAIError::ApiError(ApiError {
+                    message: "refused".to_string(),
+                    r#type: Some(kind.to_string()),
+                    param: None,
+                    code: code.map(str::to_string),
+                });
+                assert_eq!(is_retriable_error(&error), throttled);
+                assert_eq!(is_throttling_error(&error), throttled);
+            }
+        }
+    }
+
+    #[test]
+    fn unclassified_provider_errors_keep_the_numeric_retry_policy() {
+        for (code, retriable, throttled) in [
+            (None, true, false),
+            (Some("429"), true, true),
+            (Some("500"), true, false),
+            (Some("503"), true, false),
+            (Some("400"), false, false),
+        ] {
+            let error = OpenAIError::ApiError(ApiError {
+                message: "refused".to_string(),
+                r#type: Some("unknown".to_string()),
+                param: None,
+                code: code.map(str::to_string),
+            });
+            assert_eq!(is_retriable_error(&error), retriable);
+            assert_eq!(is_throttling_error(&error), throttled);
+        }
+    }
+
+    /// The body `OpenAI` sends with HTTP 429 names the rate limit in `code`.
+    #[test]
+    fn a_rate_limit_is_throttling_and_is_retried() {
+        let rate_limited = OpenAIError::ApiError(async_openai::error::ApiError {
+            message: "Rate limit reached for text-embedding-3-small".to_string(),
+            r#type: Some("requests".to_string()),
+            param: None,
+            code: Some("rate_limit_exceeded".to_string()),
+        });
+        assert!(is_throttling_error(&rate_limited));
+        assert!(is_retriable_error(&rate_limited));
+
+        let invalid = OpenAIError::ApiError(async_openai::error::ApiError {
+            message: "This model's maximum context length is 8192 tokens".to_string(),
+            r#type: Some("invalid_request_error".to_string()),
+            param: None,
+            code: Some("context_length_exceeded".to_string()),
+        });
+        assert!(!is_throttling_error(&invalid));
+        assert!(!is_retriable_error(&invalid));
     }
 
     #[test]
