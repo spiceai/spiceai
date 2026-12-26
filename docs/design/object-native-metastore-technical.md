@@ -2045,8 +2045,14 @@ the cascade is not required).
   and opens the dataset's new one or creates it in a new folder. A registered log
   without its dataset is one whose drop stopped before it unregistered the name:
   the next create marks the folder and unregisters the name first. An unregistration
-  commits only while the registry still names the folder that was dropped. No model
-  step covers these rules.
+  commits only while the registry still names the folder that was dropped. A
+  dropped folder that the instance dropping it does not delete is deleted by a later
+  open. The `dataset-drop` run drops and creates a dataset on two instances while its
+  log and the registry move between them and drops stop halfway: no deletion removes
+  the dataset, and the registry names the log that holds it. Its controls let a
+  dropped log take the table again (`dataset-drop-takes-a-table-again`: the deletion
+  removes it) and unregister the name whatever folder it names
+  (`dataset-drop-unregisters-any-folder`: the new dataset loses its name).
 
 **Orphans.**
 

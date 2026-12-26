@@ -744,6 +744,9 @@ impl ObjectNativeCatalog {
                             table_name: name.clone(),
                         });
                     }
+                    // A dropped log still records its last definition, which no
+                    // dataset is compared with.
+                    domain.get_table(&name).await?;
                     self.serve_only_its_definition(
                         &name,
                         &domain,
@@ -783,7 +786,14 @@ impl ObjectNativeCatalog {
         if self.copy_of.is_none()
             && let Some(domain) = dropped
         {
-            self.unregister_dropped(&name, &domain).await?;
+            // Bookkeeping kept in the registry was recorded since the drop, so the
+            // create moves it to the new log.
+            if let Err(error) = self.unregister_dropped(&name, &domain, Vec::new()).await {
+                if retries > 0 && !self.registry.data_writes.allows() {
+                    return Box::pin(self.create_dataset_retrying(options, retries - 1)).await;
+                }
+                return Err(error);
+            }
             self.forget_log(&name, &domain).await;
         }
         // A dataset whose data files go in the location names its folder in its
@@ -944,9 +954,14 @@ impl ObjectNativeCatalog {
     }
 
     /// Record that the dataset `name` of `domain`'s log is dropped: mark its folder for
-    /// deletion, then unregister the dataset, unless the registry names another folder
-    /// for it by now.
-    async fn unregister_dropped(&self, name: &str, domain: &Domain) -> CatalogResult<()> {
+    /// deletion, then unregister the dataset and commit `also` with it, unless the
+    /// registry names another folder for it by now. Returns whether it did.
+    async fn unregister_dropped(
+        &self,
+        name: &str,
+        domain: &Domain,
+        also: Vec<cayenne_metastore_actions::Action>,
+    ) -> CatalogResult<bool> {
         // Written before the registry forgets the name, so a log no name
         // refers to either has this marker or was never named.
         self.store
@@ -961,21 +976,14 @@ impl ObjectNativeCatalog {
             .await
             .map_err(invalid)?;
         let mut unregister = vec![position(REGISTRY, name, None)];
-        unregister.extend(
-            self.registry
-                .positions_of(name)
-                .await
-                .into_iter()
-                .map(|((source, partition), _)| position(&source, &partition, None)),
-        );
+        unregister.extend(also);
         self.registry
             .unregister_if_named(
                 &(REGISTRY.to_string(), name.to_string()),
                 |entry| Ok(registered_folder(name, entry)? == domain.folder),
                 unregister,
             )
-            .await?;
-        Ok(())
+            .await
     }
 
     /// Stop routing dataset `name` to `domain`, a dropped log, and hand its lease back.
@@ -1116,6 +1124,13 @@ impl ObjectNativeCatalog {
     /// stopped. Values the registry holds for the name while no log has it are
     /// forgotten with them.
     pub(super) async fn drop_dataset(&self, name: &str) -> CatalogResult<bool> {
+        self.drop_dataset_retrying(name, CREATE_RETRIES).await
+    }
+
+    /// [`Self::drop_dataset`], which starts again, at most `retries` more times, when
+    /// another instance dropped the log this one routes the dataset to: it then drops
+    /// what that instance created since.
+    async fn drop_dataset_retrying(&self, name: &str, retries: u8) -> CatalogResult<bool> {
         let (domain, own) = {
             let routes = self.routes.read();
             (
@@ -1131,6 +1146,10 @@ impl ObjectNativeCatalog {
             }
             return self.registry.drop_table(name).await;
         };
+        let own = own.is_some_and(|own| Arc::ptr_eq(&own, &domain));
+        if own && !self.registry_names(name, &domain).await? {
+            return self.drop_what_replaced(name, &domain, retries).await;
+        }
         domain.reclaim_declined_lease().await;
         // A drop replaces this dataset's copy alone, under its own lease, even
         // while another dataset on its consumer keeps the consumer declined.
@@ -1149,8 +1168,18 @@ impl ObjectNativeCatalog {
             domain.end_alone().await;
         }
         let dropped = dropped?;
-        if own.is_some_and(|own| Arc::ptr_eq(&own, &domain)) {
-            self.unregister_dropped(name, &domain).await?;
+        if own {
+            let bookkeeping = self
+                .registry
+                .positions_of(name)
+                .await
+                .into_iter()
+                .map(|((source, partition), _)| position(&source, &partition, None))
+                .collect();
+            let unregistered = self.unregister_dropped(name, &domain, bookkeeping).await?;
+            if !unregistered && !dropped {
+                return self.drop_what_replaced(name, &domain, retries).await;
+            }
             {
                 let mut routes = self.routes.write();
                 routes.refresh(&domain, Vec::new());
@@ -1170,6 +1199,22 @@ impl ObjectNativeCatalog {
         let tables = domain.tables().await;
         self.routes.write().refresh(&domain, tables);
         Ok(dropped)
+    }
+
+    /// Drop the dataset another instance created as `name` after it dropped `domain`,
+    /// the log this one still routes the name to.
+    async fn drop_what_replaced(
+        &self,
+        name: &str,
+        domain: &Arc<Domain>,
+        retries: u8,
+    ) -> CatalogResult<bool> {
+        self.forget_log(name, domain).await;
+        if retries == 0 {
+            return Err(invalid(bookkeeping_changed_message(name, &self.location())));
+        }
+        self.open_new_dataset_logs(None).await?;
+        Box::pin(self.drop_dataset_retrying(name, retries - 1)).await
     }
 
     /// The runtime's bookkeeping value under `key` (a CDC position, a dataset
@@ -2796,8 +2841,19 @@ mod tests {
         for opened_before in [true, false] {
             let location = Recreated::new();
             let writer = location.open_with("w", LEASE, GRACE).await;
-            let (first_id, dropped, first) =
-                Recreated::create(&writer, Recreated::new_path(&writer)).await;
+            let proposed = Recreated::new_path(&writer);
+            let built_from = |setting: &str, value: &str| {
+                let mut options = Recreated::options("orders", proposed.clone());
+                options.vortex_config.definition = Some(Arc::new(
+                    crate::definition::DatasetDefinition::new("app").with_setting(setting, value),
+                ));
+                options
+            };
+            let first_id = writer
+                .create_table(built_from("refresh_mode", "full"))
+                .await
+                .expect("create orders");
+            let first = writer.dataset_log("orders").expect("its log");
             let early = location.open_with("o", LEASE, GRACE).await;
             let log = writer.for_name("orders");
             assert!(log.drop_table("orders").await.expect("drop the table"));
@@ -2812,7 +2868,13 @@ mod tests {
             };
             Recreated::wait_until_writes(&other).await;
 
-            let (id, path, second) = Recreated::create(&other, dropped).await;
+            // Built from another definition, as a dataset dropped to be rebuilt is.
+            let id = other
+                .create_table(built_from("refresh_mode", "append"))
+                .await
+                .expect("create orders again");
+            let path = other.get_table("orders").await.expect("orders").path;
+            let second = other.dataset_log("orders").expect("its log");
             assert_ne!(second, first, "opened before the drop: {opened_before}");
             assert_ne!(id, first_id);
             assert!(
@@ -2830,6 +2892,37 @@ mod tests {
                 "opened before the drop: {opened_before}"
             );
         }
+    }
+
+    /// An instance that still routes the dataset to its dropped log drops the dataset
+    /// another one created since, so a load that starts over starts empty.
+    #[tokio::test]
+    async fn a_drop_on_an_instance_that_routes_to_a_dropped_log_drops_the_dataset_created_again() {
+        use crate::catalog::MetadataCatalog;
+        const LEASE: std::time::Duration = std::time::Duration::from_secs(1);
+        const GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+        let location = Recreated::new();
+        let writer = location.open_with("w", LEASE, GRACE).await;
+        let (_, dropped, first) = Recreated::create(&writer, Recreated::new_path(&writer)).await;
+        let other = location.open_with("o", LEASE, GRACE).await;
+        assert!(writer.drop_table("orders").await.expect("drop orders"));
+        let (second_id, _, second) = Recreated::create(&writer, dropped.clone()).await;
+        writer.release_writer_leases().await;
+        drop(writer);
+        Recreated::wait_until_writes(&other).await;
+        assert_eq!(
+            other.dataset_log("orders"),
+            Some(first.clone()),
+            "precondition: it still routes to the dropped log"
+        );
+
+        assert!(
+            other.drop_table("orders").await.expect("drop orders"),
+            "the drop found no dataset"
+        );
+        let (third_id, _, third) = Recreated::create(&other, dropped).await;
+        assert!(third != first && third != second, "{third}");
+        assert_ne!(third_id, second_id);
     }
 
     /// An instance that still routes a partitioned dataset to its dropped log creates

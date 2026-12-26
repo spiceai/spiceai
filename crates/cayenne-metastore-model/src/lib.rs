@@ -11,6 +11,7 @@ mod concurrent;
 mod core;
 mod data_files;
 mod dataset_create;
+mod dataset_drop;
 mod dataset_lifecycle;
 mod definitions;
 mod explorer;
@@ -424,6 +425,30 @@ pub fn runs() -> Vec<Run> {
             bound: 0,
             seed: None,
             failure: "an instance fails only for a different definition",
+        },
+        Run {
+            name: "dataset-drop",
+            family: "dataset-drop",
+            mode: "dataset-drop",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "dataset-drop-takes-a-table-again",
+            family: "dataset-drop",
+            mode: "dataset-drop-takes-a-table-again",
+            bound: 0,
+            seed: None,
+            failure: "no deletion removes the dataset",
+        },
+        Run {
+            name: "dataset-drop-unregisters-any-folder",
+            family: "dataset-drop",
+            mode: "dataset-drop-unregisters-any-folder",
+            bound: 0,
+            seed: None,
+            failure: "the registry names the log that holds the dataset",
         },
         Run {
             name: "registry-create",
@@ -4492,6 +4517,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             && match run.name {
                 "dataset-lifecycle"
                 | "dataset-create"
+                | "dataset-drop"
                 | "registry-create"
                 | "definitions"
                 | "schema"
@@ -4733,6 +4759,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "dataset-lifecycle" => v.visit(dataset_lifecycle::Protocol::new(r.mode, r.bound), r, None),
         "source-positions" => v.visit(source_positions::Protocol::new(r.mode, r.bound), r, None),
         "dataset-create" => v.visit(dataset_create::Protocol::new(r.mode), r, None),
+        "dataset-drop" => v.visit(dataset_drop::Protocol::new(r.mode), r, None),
         "registry-create" => v.visit(registry_create::Protocol::new(r.mode), r, None),
         "definitions" => v.visit(definitions::Protocol::new(r.mode), r, None),
         "standby" if r.mode.contains("reads") => {

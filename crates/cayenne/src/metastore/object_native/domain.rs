@@ -475,7 +475,7 @@ impl Domain {
     }
 
     /// Commit `actions`, which unregister the dataset under `entry`, only while
-    /// `entry` still names `folder`, checked against the state the commit applies to:
+    /// `names_folder` accepts the value of `entry`, checked against the state the commit applies to:
     /// a drop that another instance finished must not unregister the dataset created
     /// since. Returns whether it committed.
     pub(super) async fn unregister_if_named(
