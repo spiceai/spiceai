@@ -1,0 +1,67 @@
+name: kafka-restart
+duration: 45s
+description: >
+  A Kafka dataset with a file acceleration is ready within seconds of a restart,
+  with the messages produced while the runtime was down, each once. A runtime
+  that stops without leaving its consumer group is not: the broker gives the
+  topic's partitions to the next one only after the 45 second session timeout.
+  Two datasets read one topic, each in its own group, one of them named.
+
+sources:
+  kafka:
+    kind: docker
+    image: docker.redpanda.com/redpandadata/redpanda:v26.1.6
+    ports: [19092]
+    command: [redpanda, start, --smp, '1', --overprovisioned, --node-id, '0', --mode, dev-container,
+      --kafka-addr, 'internal://0.0.0.0:9092,external://0.0.0.0:19092',
+      --advertise-kafka-addr, 'internal://127.0.0.1:9092,external://127.0.0.1:${port.19092}']
+    ready: rpk cluster health | grep -E 'Healthy:.+true'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: kafka-restart
+  datasets:
+    - from: kafka:t_${sources.kafka.namespace}
+      name: generated_group
+      params: &params
+        kafka_bootstrap_servers: 127.0.0.1:${sources.kafka.port.19092}
+        kafka_security_protocol: PLAINTEXT
+      acceleration: &append { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    - from: kafka:t_${sources.kafka.namespace}
+      name: named_group
+      params: { <<: *params, kafka_consumer_group_id: 'named_${sources.kafka.namespace}' }
+      acceleration: *append
+
+steps:
+  - source-exec:
+      kafka: >-
+        rpk topic create t_${sources.kafka.namespace} -p 3 &&
+        for g in $(seq 1 300); do echo "{\"id\": $g}"; done | rpk topic produce t_${sources.kafka.namespace}
+  - start: {}
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, max(id) AS last FROM generated_group
+    expect: { rows: [['300', '300', '300']] }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, max(id) AS last FROM named_group
+    expect: { rows: [['300', '300', '300']] }
+
+  - stop: {}
+  - source-exec:
+      kafka: >-
+        for g in $(seq 301 350); do echo "{\"id\": $g}"; done | rpk topic produce t_${sources.kafka.namespace}
+  - start: { ready-timeout: 25s }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, max(id) AS last FROM generated_group
+    expect: { rows: [['350', '350', '350']] }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, max(id) AS last FROM named_group
+    expect: { rows: [['350', '350', '350']] }
+
+  # Again, now that the consumers have resumed from recorded offsets.
+  - restart: { ready-timeout: 25s }
+  - source-exec:
+      kafka: >-
+        for g in $(seq 351 360); do echo "{\"id\": $g}"; done | rpk topic produce t_${sources.kafka.namespace}
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, max(id) AS last FROM generated_group
+    expect: { rows: [['360', '360', '360']] }
+    eventually: 20s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, max(id) AS last FROM named_group
+    expect: { rows: [['360', '360', '360']] }
+    eventually: 20s

@@ -1,7 +1,3 @@
-# Known failing: the consumer that samples the topic for its schema names a
-# consumer group of its own (`spice-schema-sample-<uuid>`), so a dataset whose
-# account may read only the group in `kafka_consumer_group_id` does not load
-# (GroupAuthorizationFailed).
 name: kafka-group-permission
 duration: 40s
 description: >

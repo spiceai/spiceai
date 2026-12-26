@@ -250,6 +250,49 @@ pub async fn drain_shutdown(timeout: Duration) -> usize {
     }
 }
 
+/// Closes one source: returns whether nothing is left to do, and never waits.
+type CloseStep = Box<dyn FnMut() -> bool + Send>;
+
+/// The sources whose change stream has ended, until they are closed (see
+/// [`close_at_shutdown`]).
+static CLOSE_AT_SHUTDOWN: Mutex<Vec<CloseStep>> = Mutex::new(Vec::new());
+
+/// How often [`close_ended_sources`] calls the steps that are not done.
+const CLOSE_STEP_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Call `step` when a runtime shuts down, once its accelerations have closed, until it
+/// returns `true`.
+///
+/// For a source that acknowledges what an acceleration has written, and so must
+/// outlast the last write, but holds something the next instance waits for. A Kafka
+/// consumer is the case: until it leaves its group, or the broker's session timeout
+/// removes it, the group's partitions are not given to the consumer that replaces it.
+///
+/// Call it when the source's change stream ends, not when it starts: the runtime that
+/// shuts down has ended its own streams by then, and another runtime in the process
+/// still reads the ones that are open.
+pub fn close_at_shutdown(step: impl FnMut() -> bool + Send + 'static) {
+    CLOSE_AT_SHUTDOWN.lock().push(Box::new(step));
+}
+
+/// Close every source registered with [`close_at_shutdown`], and wait up to `timeout`
+/// for them. Returns how many had not closed by then: they stay registered, because another
+/// runtime in the process may own them and have more time.
+pub async fn close_ended_sources(timeout: Duration) -> usize {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let unclosed = {
+            let mut steps = CLOSE_AT_SHUTDOWN.lock();
+            steps.retain_mut(|step| !step());
+            steps.len()
+        };
+        if unclosed == 0 || tokio::time::Instant::now() >= deadline {
+            return unclosed;
+        }
+        tokio::time::sleep(CLOSE_STEP_INTERVAL).await;
+    }
+}
+
 /// A stream of [`ChangeEnvelope`] items produced by a CDC connector.
 ///
 /// # Readiness contract
@@ -3522,6 +3565,55 @@ mod deferred_tests {
             "wrappers that rewrite `data` must keep the listing-rebuild flag"
         );
         assert_eq!(replaced.source_commit_ts_ms(), Some(1_700_000_000_000));
+    }
+}
+
+#[cfg(test)]
+mod close_at_shutdown_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn every_shutdown_closes_what_is_left_and_a_short_one_drops_nothing() {
+        let (sender, names) = std::sync::mpsc::channel();
+        for name in ["first", "second"] {
+            let sender = sender.clone();
+            close_at_shutdown(move || {
+                sender.send(name).expect("receiver is alive");
+                true
+            });
+        }
+        let released = Arc::new(AtomicBool::new(false));
+        close_at_shutdown({
+            let released = Arc::clone(&released);
+            move || {
+                let done = released.load(Ordering::Acquire);
+                if done {
+                    sender.send("slow").expect("receiver is alive");
+                }
+                done
+            }
+        });
+        assert!(names.try_recv().is_err(), "nothing closes before shutdown");
+
+        let short = async {
+            let unclosed = close_ended_sources(Duration::from_millis(100)).await;
+            released.store(true, Ordering::Release);
+            unclosed
+        };
+        let (short, long) = tokio::join!(short, close_ended_sources(Duration::from_secs(10)));
+        assert_eq!(short, 1, "gave up on the slow source");
+        assert_eq!(long, 0, "still waited for it");
+
+        assert_eq!(close_ended_sources(Duration::from_secs(1)).await, 0);
+        let mut closed: Vec<_> = names.try_iter().collect();
+        closed.sort_unstable();
+        assert_eq!(
+            closed,
+            ["first", "second", "slow"],
+            "each source is closed once"
+        );
     }
 }
 

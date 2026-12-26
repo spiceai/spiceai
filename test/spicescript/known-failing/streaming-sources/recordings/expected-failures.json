@@ -171,16 +171,6 @@
       "pattern": "Acceleration not ready; loading initial data for (created|streamed)\\d|answer differs from the expected one: RowCountMismatch \\{ expected: 3, actual: [0-2] \\}|Spice returned no rows, expected 3"
     }
   ],
-  "kafka-group-permission": [
-    {
-      "run": "kafka-group-permission",
-      "who": "default",
-      "key": "query: SELECT id, name FROM one_group",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.one_group' not found: table 'spice.public.one_group' not found",
-      "group": "streaming-sources"
-    }
-  ],
   "kafka-tombstone": [
     {
       "run": "kafka-tombstone",
