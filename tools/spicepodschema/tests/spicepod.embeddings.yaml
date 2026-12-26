@@ -45,3 +45,20 @@ embeddings:
   # ---------------------------------------------------------------------------
   - name: local_embeddings
     from: file:models/my_embeddings.gguf
+
+  # ---------------------------------------------------------------------------
+  # Route: the same model from two places, the first one first
+  # route: strategy (fallback, weighted, round_robin, lowest_latency), timeout, targets
+  # ---------------------------------------------------------------------------
+  - name: openai_embeddings_backup
+    from: openai:text-embedding-3-small
+    params:
+      openai_api_key: sk-test-backup
+      endpoint: https://backup.example.com/v1
+
+  - name: embed
+    route:
+      timeout: 5s
+      targets:
+        - model: openai_embeddings
+        - model: openai_embeddings_backup

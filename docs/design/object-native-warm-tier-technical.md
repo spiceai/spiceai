@@ -475,7 +475,7 @@ never a failed query or a wrong row.
 | Directory unwritable, locked by another warm tier in this or another process, or unreadable at open | The warm tier is disabled for the run; one WARN with the cause; reads go to the store. An unreadable slab keeps every file, so the next start opens it again |
 | Filesystem type of the directory unknown (Linux, `/proc/self/mountinfo` unreadable or silent) | The warm tier is disabled for the run, one WARN even for the default: the volume may be in memory or remote |
 | Directory unwritable or deleted while running | Entry writes fail and are counted; reads go to the store |
-| Disk full, or volume filled by another writer | The write fails and is counted, or the next check (within 5 s) lowers the watermarks and reclaims |
+| Disk full, or volume filled by another writer | The write fails and is counted, or the next check (within 5 s) lowers the watermarks and reclaims. One WARN when the capacity falls below the budget, one below half of it and one at 0; one INFO when the whole budget has been available again for 5 minutes, and only then can the WARNs repeat |
 | Slow or stuck disk | Writes are off the query path; a lookup not answered within 1 s goes to the store and counts in `cayenne_tier_errors{operation="read_timeout"}` |
 | Shared fetch stalls | The waiter gives up after 1 s and reads the store |
 | Corrupt entry | Fails its CRC, length or key check: counted, tombstoned, refetched |

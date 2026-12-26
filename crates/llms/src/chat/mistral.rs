@@ -100,6 +100,52 @@ fn to_openai_response(
         .map_err(|e| OpenAIError::InvalidArgument(format!("Failed to deserialize response: {e}")))
 }
 
+/// Why mistral.rs cannot load `weights` with the files the model has. Safetensors and the other
+/// tensor-only formats need `config.json` and `tokenizer.json`, which a GGUF file carries.
+fn unloadable(
+    weights: &Path,
+    config: Option<&Path>,
+    tokenizer: Option<&Path>,
+) -> Option<ChatError> {
+    let path = weights.to_string_lossy().to_string();
+    let not_provided = |file| {
+        Some(ChatError::LocalModelFileNotProvided {
+            weights: path.clone(),
+            file,
+        })
+    };
+    match weights.extension().and_then(|e| e.to_str()) {
+        Some("gguf") => None,
+        _ if config.is_none() => not_provided("config.json"),
+        _ if tokenizer.is_none() => not_provided("tokenizer.json"),
+        _ => None,
+    }
+}
+
+/// A mistral.rs load error with every cause: its outermost message alone can be as little as
+/// "reading checkpoint tensor inventory", without the file or the reason.
+fn failed_to_load(error: &impl std::fmt::Display) -> ChatError {
+    ChatError::FailedToLoadModel {
+        source: format!("{error:#}.").into(),
+    }
+}
+
+/// Runs `load`, with a panic in it as a load error. mistral.rs unwraps its parse of some model
+/// files, and a panic would end the task that loads the model without reporting its status.
+/// It runs in place, so cancelling the task cannot leave a load running behind the next one.
+fn catch_loader_panic<T>(load: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)).unwrap_or_else(|panic| {
+        let reason = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("no reason given");
+        Err(ChatError::FailedToLoadModel {
+            source: format!("the model loader stopped: {reason}.").into(),
+        })
+    })
+}
+
 impl MistralLlama {
     pub async fn from(
         model_weights: &[PathBuf],
@@ -154,6 +200,26 @@ impl MistralLlama {
             });
         }
 
+        let ggml = model_weights
+            .iter()
+            .any(|p| spicepod::component::model::is_ggml(p));
+        if ggml {
+            if model_weights.len() != 1 {
+                return Err(ChatError::InvalidParamValueError {
+                    param: "files".into(),
+                    message: format!(
+                        "Model '{}' needs exactly one GGML weights file. Remove the other weights from `files`.",
+                        reasoning.model_name
+                    ),
+                });
+            }
+        } else if let Some(error) = model_weights
+            .first()
+            .and_then(|weights| unloadable(weights, config, tokenizer))
+        {
+            return Err(error);
+        }
+
         let paths = Self::create_paths(
             model_weights,
             config,
@@ -166,11 +232,6 @@ impl MistralLlama {
             .map_or_default(|w| w.to_string_lossy().to_string());
         let device = Self::get_device();
 
-        let extension = model_weights
-            .first()
-            .and_then(|p| p.as_path().extension())
-            .and_then(|e| e.to_str());
-
         let paged_attn_config = match paged_attention {
             PagedAttentionMode::Disabled => {
                 tracing::info!(
@@ -182,59 +243,50 @@ impl MistralLlama {
         };
         let device_map = DeviceMapSetting::Auto(Self::text_device_map_params(context_length));
         let paged_attn_requested = paged_attn_config.is_some();
-        if model_weights
-            .iter()
-            .any(|p| spicepod::component::model::is_ggml(p))
-        {
-            if model_weights.len() != 1 {
-                return Err(ChatError::InvalidParamValueError {
-                    param: "files".into(),
-                    message: format!(
-                        "Model '{}' needs exactly one GGML weights file. Remove the other weights from `files`.",
-                        reasoning.model_name
-                    ),
-                });
-            }
+        let pipeline = if ggml {
             let template = chat_template_literal.map(str::to_owned);
-            let pipeline = tokio::task::spawn_blocking(move || {
-                Self::load_ggml_pipeline(
-                    *paths,
+            let load = move || {
+                catch_loader_panic(|| {
+                    Self::load_ggml_pipeline(
+                        *paths,
+                        &device,
+                        &model_id,
+                        template.as_deref(),
+                        device_map,
+                        paged_attn_config,
+                    )
+                })
+            };
+            // Hand off the worker but keep the load in the runtime task so cancellation
+            // cannot detach it. A current-thread runtime has no worker to hand off.
+            if tokio::runtime::Handle::current().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread
+            {
+                tokio::task::block_in_place(load)?
+            } else {
+                tokio::task::spawn_blocking(load)
+                    .await
+                    .boxed()
+                    .context(super::FailedToLoadModelSnafu)??
+            }
+        } else {
+            let load = match model_weights
+                .first()
+                .and_then(|weights| weights.extension())
+            {
+                Some(extension) if extension == "gguf" => Self::load_gguf_pipeline,
+                _ => Self::load_default_pipeline,
+            };
+            catch_loader_panic(|| {
+                load(
+                    paths,
                     &device,
                     &model_id,
-                    template.as_deref(),
+                    chat_template_literal,
                     device_map,
                     paged_attn_config,
                 )
-            })
-            .await
-            .boxed()
-            .context(super::FailedToLoadModelSnafu)??;
-            return Self::from_pipeline(
-                pipeline,
-                paged_attn_requested,
-                ring_config_path,
-                reasoning,
-            )
-            .await;
-        }
-
-        let pipeline = match extension {
-            Some("gguf") => Self::load_gguf_pipeline(
-                paths,
-                &device,
-                &model_id,
-                chat_template_literal,
-                device_map,
-                paged_attn_config,
-            )?,
-            _ => Self::load_default_pipeline(
-                paths,
-                &device,
-                &model_id,
-                chat_template_literal,
-                device_map,
-                paged_attn_config,
-            )?,
+            })?
         };
 
         Self::from_pipeline(pipeline, paged_attn_requested, ring_config_path, reasoning).await
@@ -293,7 +345,7 @@ impl MistralLlama {
             None,
         )
         .build(None) // Infer loader type
-        .map_err(|e| ChatError::FailedToLoadModel { source: e.into() })?
+        .map_err(|e| failed_to_load(&e))?
         .load_model_from_path(
             &*paths,
             &ModelDType::Auto,
@@ -303,7 +355,7 @@ impl MistralLlama {
             None,
             paged_attn_config,
         )
-        .map_err(|e| ChatError::FailedToLoadModel { source: e.into() })
+        .map_err(|e| failed_to_load(&e))
     }
 
     fn load_gguf_pipeline(
@@ -364,7 +416,7 @@ impl MistralLlama {
             None,
             paged_attn_config,
         )
-        .map_err(|e| ChatError::FailedToLoadModel { source: e.into() })
+        .map_err(|e| failed_to_load(&e))
     }
 
     /// The legacy mistral.rs GGML pipeline has no metadata for its normal KV cache.
@@ -435,7 +487,7 @@ impl MistralLlama {
                 None,
                 paged_attn_config,
             )
-            .map_err(|e| ChatError::FailedToLoadModel { source: e.into() })
+            .map_err(|e| failed_to_load(&e))
     }
 
     /// Build the mistral.rs `PagedAttention` config for a locally served model, or `None`

@@ -335,3 +335,74 @@ async fn a_literal_template_keeps_special_tokens_from_the_config() {
     // Rendering the configured BOS produces A, even though the message is B.
     replies(&model, "B", "BC").await;
 }
+
+/// Hold the tokenizer read open until a second task has run on the only worker.
+/// A synchronous engine load on that worker would prevent the task from running.
+#[cfg(unix)]
+#[test]
+fn a_pending_tokenizer_read_leaves_the_worker_available() {
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    crate::require_process_per_test("the local model loader configures the process-wide ring");
+    let dir = tempfile::tempdir().expect("model directory");
+    let weight = dir.path().join("tiny.ggml");
+    std::fs::write(&weight, weights(3)).expect("weights");
+    tokenizer(dir.path());
+    let pipe = dir.path().join("tokenizer.json");
+    let bytes = std::fs::read(&pipe).expect("tokenizer");
+    std::fs::remove_file(&pipe).expect("replace tokenizer with a pipe");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .expect("run mkfifo")
+            .success()
+    );
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let folder = dir.path().to_owned();
+    let load = runtime.spawn(async move {
+        create_local_model(
+            &[weight.display().to_string()],
+            None,
+            folder.join("tokenizer.json").to_str(),
+            folder.join("tokenizer_config.json").to_str(),
+            None,
+            None,
+            LocalModelOptions::default(),
+        )
+        .await
+    });
+
+    // Opening the write end completes only once the real loader opens the read end.
+    let (opened, reader) = mpsc::channel();
+    let writer_path = pipe.clone();
+    std::thread::spawn(move || {
+        let writer = std::fs::OpenOptions::new().write(true).open(writer_path);
+        opened.send(writer).expect("send the open pipe");
+    });
+    let mut writer = reader
+        .recv_timeout(Duration::from_secs(30))
+        .expect("loader opens the tokenizer")
+        .expect("open writer");
+    std::fs::remove_file(&pipe).expect("unlink the open pipe");
+    std::fs::write(&pipe, &bytes).expect("restore tokenizer for subsequent reads");
+
+    let (send, receive) = mpsc::channel();
+    runtime.spawn(async move { send.send(()).expect("signal worker progress") });
+    let progress = receive.recv_timeout(Duration::from_secs(2));
+    writer.write_all(&bytes).expect("supply the tokenizer");
+    drop(writer);
+    let model = runtime
+        .block_on(load)
+        .expect("loader task")
+        .expect("load GGML");
+    runtime.block_on(replies(&model, "AB", "C"));
+    assert_eq!(progress, Ok(()), "worker stalled during the tokenizer read");
+}
