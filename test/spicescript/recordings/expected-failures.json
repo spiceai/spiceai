@@ -1252,39 +1252,6 @@
   ],
   "object-native-replicas-takeover": [
     {
-      "run": "object-native-replicas-takeover[src=debezium]",
-      "who": "b",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
-      "group": "cayenne",
-      "may-pass": true,
-      "varies": true,
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
-    },
-    {
-      "run": "object-native-replicas-takeover[src=debezium]",
-      "who": "b",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events #2",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
-      "group": "cayenne",
-      "may-pass": true,
-      "varies": true,
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
-    },
-    {
-      "run": "object-native-replicas-takeover[src=debezium]",
-      "who": "a",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events #3",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
-      "group": "cayenne",
-      "may-pass": true,
-      "varies": true,
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
-    },
-    {
       "run": "object-native-replicas-takeover[src=postgres]",
       "who": "b",
       "key": "query: SELECT count(*) AS n, sum(e.v) AS total FROM events e JOIN marks m ON e.batch = m.batch JOIN acked k ON m.lsn <= k.lsn WHERE k.at = 'cut'",
