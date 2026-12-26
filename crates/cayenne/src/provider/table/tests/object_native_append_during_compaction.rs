@@ -77,6 +77,17 @@ struct Placed {
     _datalake: Option<tempfile::TempDir>,
 }
 
+/// Whether a [`Placed`] table has a retention period.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Period {
+    #[default]
+    Unbounded,
+    /// A hundred years over `v`, read as seconds since the epoch. It hides no
+    /// row, and a `DELETE` statement then counts, of the rows it removes,
+    /// those a scan shows.
+    HundredYears,
+}
+
 /// What a [`Placed`] table has besides what [`Placed::seeded`] gives it.
 #[derive(Clone, Copy, Debug, Default)]
 struct Shape {
@@ -87,10 +98,7 @@ struct Shape {
     /// a protected snapshot of its own. The seed is compacted into the current
     /// snapshot.
     upsert: bool,
-    /// A retention period of a hundred years over `v`, read as seconds since
-    /// the epoch. It hides no row, and a `DELETE` statement then counts, of
-    /// the rows it removes, those a scan shows.
-    period: bool,
+    period: Period,
     /// Keeps small writes inline. The seed is flushed into the current
     /// snapshot.
     inline: bool,
@@ -149,7 +157,7 @@ impl Placed {
             vortex_config.cold_tier_background_interval_ms = 3_600_000;
         }
         let mut builder = Self::builder(&bucket, &data_url, Arc::new(catalog), &ctx);
-        if shape.period {
+        if shape.period == Period::HundredYears {
             builder = builder.with_time_retention_filter_builder(
                 crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
                     "v",
@@ -1388,7 +1396,7 @@ async fn datalake_move_with_a_late_write(name: &'static str, late: LateWrite) {
             datalake: true,
             upsert: matches!(late, LateWrite::ResolvedAppend),
             inline: matches!(late, LateWrite::Inline),
-            period: false,
+            period: Period::Unbounded,
         },
     )
     .await;
@@ -1479,7 +1487,7 @@ async fn a_move_to_the_datalake_lands_over_a_protected_snapshot_it_read() {
             datalake: true,
             upsert: true,
             inline: false,
-            period: false,
+            period: Period::Unbounded,
         },
     )
     .await;
@@ -1575,7 +1583,7 @@ async fn a_delete_on_the_replaced_provider_is_refused_during_a_replacements_move
     delete_on_the_replaced_provider_during_a_replacements_pass(
         "replaced_delete_vs_datalake",
         ReplacementPass::Datalake,
-        false,
+        Period::Unbounded,
     )
     .await;
 }
@@ -1585,7 +1593,7 @@ async fn a_delete_on_the_replaced_provider_is_refused_during_a_replacements_rewr
     delete_on_the_replaced_provider_during_a_replacements_pass(
         "replaced_delete_vs_rewrite",
         ReplacementPass::Rewrite(ReplacementRewrite::Full),
-        false,
+        Period::Unbounded,
     )
     .await;
 }
@@ -1598,7 +1606,7 @@ async fn a_delete_statement_on_the_replaced_provider_of_a_table_with_a_period_is
     delete_on_the_replaced_provider_during_a_replacements_pass(
         "replaced_delete_statement_with_a_period",
         ReplacementPass::Rewrite(ReplacementRewrite::Full),
-        true,
+        Period::HundredYears,
     )
     .await;
 }
@@ -1608,7 +1616,7 @@ async fn a_delete_on_the_replaced_provider_is_refused_during_a_replacements_subs
     delete_on_the_replaced_provider_during_a_replacements_pass(
         "replaced_delete_vs_subset",
         ReplacementPass::Rewrite(ReplacementRewrite::Subset),
-        false,
+        Period::Unbounded,
     )
     .await;
 }
@@ -1616,7 +1624,7 @@ async fn a_delete_on_the_replaced_provider_is_refused_during_a_replacements_subs
 async fn delete_on_the_replaced_provider_during_a_replacements_pass(
     name: &'static str,
     pass: ReplacementPass,
-    period: bool,
+    period: Period,
 ) {
     let placed = Placed::seeded_with(
         name,
@@ -1648,7 +1656,7 @@ async fn delete_on_the_replaced_provider_during_a_replacements_pass(
                 let table = deleting.lock().take().expect("the DELETE runs once");
                 let filter =
                     datafusion::prelude::col("id").lt(datafusion::prelude::lit(deleted_below));
-                let result = if period {
+                let result = if period == Period::HundredYears {
                     try_delete_statement(&table, filter).await
                 } else {
                     try_delete(&table, filter).await

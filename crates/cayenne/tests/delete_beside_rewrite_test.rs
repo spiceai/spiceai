@@ -169,6 +169,9 @@ fn options(fixture: &TestFixture, name: &str, keyed: bool) -> CreateTableOptions
     }
 }
 
+/// A table being made in a fixture.
+type Made<'a> = BoxFuture<'a, TestResult<Arc<CayenneTableProvider>>>;
+
 /// How one kind of table is made and what its `DELETE` statements count.
 #[derive(Clone, Copy)]
 struct Shape {
@@ -176,20 +179,12 @@ struct Shape {
     keyed: bool,
     /// Whether scans hide the expired rows, and a statement does not count them.
     period: bool,
-    create: for<'a> fn(
-        &'a TestFixture,
-        String,
-        bool,
-    ) -> BoxFuture<'a, TestResult<Arc<CayenneTableProvider>>>,
+    create: for<'a> fn(&'a TestFixture, String, bool) -> Made<'a>,
     /// The session a `DELETE` statement runs in.
     statement: fn() -> SessionContext,
 }
 
-fn create_plain(
-    fixture: &TestFixture,
-    name: String,
-    keyed: bool,
-) -> BoxFuture<'_, TestResult<Arc<CayenneTableProvider>>> {
+fn create_plain(fixture: &TestFixture, name: String, keyed: bool) -> Made<'_> {
     Box::pin(async move {
         let catalog = Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
         let ctx = SessionContext::new();
@@ -424,7 +419,7 @@ async fn iteration(
     let statement_ctx = (shape.statement)();
     let mut model = Model::new();
     let mut next_id = 0_i64;
-    let mut seen = Seen::default();
+    let mut tally = Seen::default();
 
     let insert_file = |rng: &mut Rng, model: &mut Model, next_id: &mut i64| {
         let mut rows: Vec<(i64, Kind)> = (0..ROWS_PER_FILE)
@@ -477,16 +472,16 @@ async fn iteration(
         let beside = running_before
             || passes.running.load(Ordering::Acquire)
             || passes.committed.load(Ordering::Acquire) != committed_before;
-        seen.beside_a_pass += u64::from(beside);
-        seen.statements += 1;
+        tally.beside_a_pass += u64::from(beside);
+        tally.statements += 1;
 
         match counted {
             Ok(counted) if counted == expected => {}
-            Ok(counted) => seen.failures.push(format!(
+            Ok(counted) => tally.failures.push(format!(
                 "statement {index} {statement:?}: counted {counted}, the model says {expected} \
                  (beside a pass: {beside})"
             )),
-            Err(error) => seen.failures.push(format!(
+            Err(error) => tally.failures.push(format!(
                 "statement {index} {statement:?}: failed: {error} (beside a pass: {beside})"
             )),
         }
@@ -498,12 +493,12 @@ async fn iteration(
         // A pass that ended before this scan starts is checked by it.
         let after_a_pass = passes.ended_unchecked.load(Ordering::Acquire);
         if let Some(differs) = scan_differs(&table, &model, shape.period).await? {
-            seen.failures.push(format!(
+            tally.failures.push(format!(
                 "after statement {index} {statement:?} (after a pass: {after_a_pass}): {differs}"
             ));
         }
         if after_a_pass {
-            seen.scans_after_a_pass += 1;
+            tally.scans_after_a_pass += 1;
             passes.ended_unchecked.store(false, Ordering::Release);
         }
         tokio::time::sleep(Duration::from_millis(
@@ -514,23 +509,24 @@ async fn iteration(
 
     passes.stop.store(true, Ordering::Release);
     rewriting.await?;
-    seen.passes = passes.committed.load(Ordering::Acquire);
+    tally.passes = passes.committed.load(Ordering::Acquire);
     for error in passes.errors.lock().drain(..) {
-        seen.failures.push(format!("a pass failed: {error}"));
+        tally.failures.push(format!("a pass failed: {error}"));
     }
     // One more rewrite, with no statement beside it, must change no row either.
     table.force_full_compaction().await?;
 
     let shown = shown_by(&model, shape.period);
     if let Some(differs) = scan_differs(&table, &model, shape.period).await? {
-        seen.failures
+        tally
+            .failures
             .push(format!("after the last rewrite: {differs}"));
     }
     let every_row = || col("id").gt_eq(lit(0_i64));
     if shape.period {
         let counted = delete(&statement_ctx, &table, every_row()).await?;
         if counted != u64::try_from(shown.len())? {
-            seen.failures.push(format!(
+            tally.failures.push(format!(
                 "a statement that deletes every row counted {counted}, the model says {}",
                 shown.len()
             ));
@@ -541,11 +537,11 @@ async fn iteration(
     let stored = delete(&SessionContext::new(), &table, every_row()).await?;
     let expected = if shape.period { 0 } else { model.len() };
     if stored != u64::try_from(expected)? {
-        seen.failures.push(format!(
+        tally.failures.push(format!(
             "the rows the table stores: {stored}, the model says {expected}"
         ));
     }
-    Ok(seen)
+    Ok(tally)
 }
 
 fn seed() -> u64 {
@@ -575,13 +571,13 @@ async fn deletes_beside_rewrites(backend: BackendType, shape: Shape) -> TestResu
     let mut failed = 0_u64;
     let (mut statements, mut passes, mut beside, mut scans) = (0_u64, 0_u64, 0_u64, 0_u64);
     for number in 0..iterations {
-        let seen = match tokio::time::timeout(
+        let tally = match tokio::time::timeout(
             Duration::from_secs(120),
             iteration(&fixture, shape, seed, number),
         )
         .await
         {
-            Ok(Ok(seen)) => seen,
+            Ok(Ok(tally)) => tally,
             Ok(Err(error)) => Seen {
                 failures: vec![format!("the iteration failed: {error}")],
                 ..Seen::default()
@@ -591,13 +587,13 @@ async fn deletes_beside_rewrites(backend: BackendType, shape: Shape) -> TestResu
                 ..Seen::default()
             },
         };
-        statements += seen.statements;
-        passes += seen.passes;
-        beside += seen.beside_a_pass;
-        scans += seen.scans_after_a_pass;
-        if !seen.failures.is_empty() {
+        statements += tally.statements;
+        passes += tally.passes;
+        beside += tally.beside_a_pass;
+        scans += tally.scans_after_a_pass;
+        if !tally.failures.is_empty() {
             failed += 1;
-            for failure in &seen.failures {
+            for failure in &tally.failures {
                 eprintln!("{} seed {seed} iteration {number}: {failure}", shape.label);
             }
         }
@@ -665,17 +661,13 @@ mod period {
     //! count them.
 
     use super::{
-        Arc, BackendType, BoxFuture, CayenneTableProvider, MetadataCatalog, SessionContext, Shape,
-        TestFixture, TestResult, deletes_beside_rewrites, options, schema,
+        Arc, BackendType, Made, MetadataCatalog, SessionContext, Shape, TestFixture, TestResult,
+        deletes_beside_rewrites, options, schema,
     };
     use cayenne::TimeRetentionFilterBuilder;
     use datafusion::prelude::SessionConfig;
 
-    fn create_with_period(
-        fixture: &TestFixture,
-        name: String,
-        keyed: bool,
-    ) -> BoxFuture<'_, TestResult<Arc<CayenneTableProvider>>> {
+    fn create_with_period(fixture: &TestFixture, name: String, keyed: bool) -> Made<'_> {
         Box::pin(async move {
             let catalog = Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
             let ctx = SessionContext::new();

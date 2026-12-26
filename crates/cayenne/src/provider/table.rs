@@ -105523,7 +105523,7 @@ mod tests {
                 .await
                 .expect("delete plan");
             provider.take_delete_shown_filter_asks();
-            let (counted, rewrote) = delete_with_a_commit_between_its_captures(
+            let (counted, rewrite_ended) = delete_with_a_commit_between_its_captures(
                 &provider,
                 plan,
                 statement.task_ctx(),
@@ -105532,7 +105532,7 @@ mod tests {
             )
             .await;
             assert!(
-                rewrote.expect("the rewrite runs"),
+                rewrite_ended.expect("the rewrite runs"),
                 "{name}: precondition: the rewrite commits"
             );
             assert_eq!(

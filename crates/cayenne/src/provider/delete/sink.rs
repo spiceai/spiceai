@@ -3051,7 +3051,7 @@ mod tests {
     /// whatever rows are beside it, and however many of them cannot be read.
     #[test]
     fn the_shown_filter_of_a_text_time_counts_each_row_as_asked_alone() {
-        const SEED: u64 = 0x5eed_15_542;
+        const SEED: u64 = 0x0005_eed1_5542;
         let times = mixed_times(SEED, 300);
         let batch = rows(&times);
         let schema = batch.schema();
@@ -3768,8 +3768,10 @@ mod tests {
         const HIDDEN: bool = false;
         const SHOWN: bool = true;
         const SEED: u64 = 0x0001_5542_5eed;
+        /// Rows by key and whether a scan shows them.
+        type Rows = &'static [(i64, bool)];
         // (the rows, the keys shown, the keys staged)
-        let cases: [(&[(i64, bool)], usize, usize); 7] = [
+        let cases: [(Rows, usize, usize); 7] = [
             (&[(1, HIDDEN), (1, SHOWN)], 1, 1),
             (&[(1, SHOWN), (1, HIDDEN)], 1, 1),
             (&[(1, HIDDEN), (1, HIDDEN)], 0, 1),
@@ -4078,7 +4080,7 @@ mod tests {
             let case = format!("seed {SEED:#x}, filter {number} `{filter}`");
             let strict = planned(&schema, &filter);
             let alone = counted_one_by_one(&strict, &batch);
-            let mut some_reading = vec![false; ROWS];
+            let mut some_reading = [false; ROWS];
             for read in &read_as {
                 let answers = strict
                     .evaluate(read)
@@ -4315,19 +4317,19 @@ mod tests {
                 },
                 "{kind}: `{keep}`"
             );
-            let parses = keep
+            let can_fail = keep
                 .exists(|expr| {
                     Ok(matches!(expr, Expr::Cast(cast) if !reads_text_as_text(cast, &types)))
                 })
                 .expect("walk");
             assert_eq!(
-                parses,
+                can_fail,
                 parsed.contains(&time),
                 "{kind}: the filter holds a cast that can fail: `{keep}`"
             );
             assert_eq!(
                 counted_where_a_cast_fails(&keep, &types).is_some(),
-                parses && time != DataType::Date64,
+                can_fail && time != DataType::Date64,
                 "{kind}: `{keep}`"
             );
         }
