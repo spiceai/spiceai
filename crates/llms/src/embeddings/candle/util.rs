@@ -40,13 +40,23 @@ use tokenizers::{PostProcessor, Tokenizer, TruncationDirection};
 /// The most tokens the TEI backend runs in one batch.
 pub(crate) const MAX_BATCH_TOKENS: usize = 16384;
 
+/// The error for a model file that is damaged, or is not the kind of file its name says.
+fn unreadable(file: &str, error: &dyn std::fmt::Display) -> Error {
+    Error::FailedToInstantiateEmbeddingModel {
+        source: format!(
+            "The model's `{file}` is not valid: {error}. Replace it with the one published with the model's weights."
+        )
+        .into(),
+    }
+}
+
 pub(crate) fn load_tokenizer(model_root: &Path) -> Result<Tokenizer> {
     tracing::trace!(
         "Loading model tokenizer from {:?}",
         model_root.join("tokenizer.json")
     );
     let mut tokenizer = Tokenizer::from_file(model_root.join("tokenizer.json"))
-        .context(FailedToInstantiateEmbeddingModelSnafu)?;
+        .map_err(|e| unreadable("tokenizer.json", &e))?;
 
     // Some Sentence-Transformers tokenizers bake a fixed-length padding and truncation into `tokenizer.json`.
     // Clear both here so TEI is the single source of truth, matching upstream text-embeddings-inference.
@@ -101,13 +111,11 @@ pub(crate) async fn load_tokenization(
             .boxed()
             .context(FailedToInstantiateEmbeddingModelSnafu)?;
         tracing::trace!("Model config loaded.");
-        let kind: Kind = serde_json::from_str(&config_str)
-            .boxed()
-            .context(FailedToInstantiateEmbeddingModelSnafu)?;
+        let kind: Kind =
+            serde_json::from_str(&config_str).map_err(|e| unreadable("config.json", &e))?;
         if kind.model_type == "embedding_gemma2" {
             let config: Box<super::gemma2::Config> = serde_json::from_str(&config_str)
-                .boxed()
-                .context(FailedToInstantiateEmbeddingModelSnafu)?;
+                .map_err(|e| unreadable("config.json", &e))?;
             let max = config.max_tokens();
             let limit = match max_seq_length_overwrite {
                 Some(limit) => limit,
@@ -134,9 +142,8 @@ pub(crate) async fn load_tokenization(
                 max_tokens: limit,
             });
         }
-        let config: ModelConfig = serde_json::from_str(&config_str)
-            .boxed()
-            .context(FailedToInstantiateEmbeddingModelSnafu)?;
+        let config: ModelConfig =
+            serde_json::from_str(&config_str).map_err(|e| unreadable("config.json", &e))?;
         tracing::trace!("Model config parsed: {:?}", config);
         let position_offset = position_offset(&config);
         let max_input_length = if let Some(max_seq_length) = max_seq_length_overwrite {

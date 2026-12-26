@@ -242,8 +242,13 @@ impl TeiEmbed {
             String::new(), // Not used
         )
         .await
-        .boxed()
-        .context(FailedToInstantiateEmbeddingModelSnafu)?;
+        .map_err(|e| Error::FailedToInstantiateEmbeddingModel {
+            source: format!(
+                "Cannot run the model's weights: they are damaged, or Spice does not support their architecture (`model_type` '{}'). Replace them with the published weights, or use a supported model. Cause: {e}.",
+                config.model_type
+            )
+            .into(),
+        })?;
 
         // TODO: handle user args
         // See https://github.com/huggingface/text-embeddings-inference/blob/main/router/src/main.rs#L65-L74
