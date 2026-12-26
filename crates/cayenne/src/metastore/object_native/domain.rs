@@ -1650,12 +1650,7 @@ impl Domain {
             .positions
             .range(start..)
             .take_while(|((source, _), _)| source == key)
-            .map(|((_, name), value)| {
-                let bytes: [u8; 8] = value.as_slice().try_into().map_err(|_| {
-                    invalid(format!("counter '{name}' under '{key}' is not 8 bytes"))
-                })?;
-                Ok((name.clone(), i64::from_be_bytes(bytes)))
-            })
+            .map(|((_, name), value)| Ok((name.clone(), counter_value(key, name, value)?)))
             .collect()
     }
 
@@ -1674,12 +1669,7 @@ impl Domain {
             .state
             .positions
             .get(&(key.to_string(), name.to_string()))
-            .map(|value| {
-                let bytes: [u8; 8] = value.as_slice().try_into().map_err(|_| {
-                    invalid(format!("counter '{name}' under '{key}' is not 8 bytes"))
-                })?;
-                Ok(i64::from_be_bytes(bytes))
-            })
+            .map(|value| counter_value(key, name, value))
             .transpose()
     }
 
@@ -3196,9 +3186,17 @@ fn replica_error(dataset: &str) -> CatalogError {
     }
 }
 
+/// The count that the counter `name` under `key` stores as `value`.
+fn counter_value(key: &str, name: &str, value: &[u8]) -> CatalogResult<i64> {
+    let bytes = value
+        .try_into()
+        .map_err(|_| invalid(format!("counter '{name}' under '{key}' is not 8 bytes")))?;
+    Ok(i64::from_be_bytes(bytes))
+}
+
 /// The actions that move each named counter under `key` up to its given value,
 /// keeping the larger of the stored and given values; none for a counter
-/// already at or past it.
+/// already at or past it. A counter that does not read is refused.
 fn counter_actions(
     state: &DatasetState,
     key: &str,
@@ -3217,8 +3215,8 @@ fn counter_actions(
         let stored = state
             .positions
             .get(&(key.to_string(), name.to_string()))
-            .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
-            .map(i64::from_be_bytes);
+            .map(|value| counter_value(key, name, value))
+            .transpose()?;
         if stored.is_some_and(|stored| stored >= count) {
             continue;
         }
@@ -3945,6 +3943,42 @@ mod tests {
             last,
             "the checkpoint and the records after it replay to the writer's state"
         );
+    }
+
+    /// A counter stored at a length this build does not write is refused when it
+    /// is advanced, as when it is read, and stays as it was.
+    #[tokio::test]
+    async fn a_counter_of_unknown_length_is_not_overwritten() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let domain = two_record_batches(&store, usize::MAX, 1024).await;
+        let later = 7_i128.to_be_bytes().to_vec();
+        domain
+            .commit_actions(vec![super::super::position(
+                KEY,
+                "slice",
+                Some(later.clone()),
+            )])
+            .await
+            .expect("store the counter");
+        domain
+            .sidecar_counter(KEY, "slice")
+            .await
+            .expect_err("reading it is refused");
+
+        let advanced = domain
+            .set_sidecar_value_and_counters(
+                KEY,
+                super::ValueChange::Keep,
+                &[("slice".to_string(), 8)],
+            )
+            .await;
+        let reader = domain.read().await.expect("the state");
+        let stored = reader
+            .state
+            .positions
+            .get(&(KEY.to_string(), "slice".to_string()));
+        assert_eq!(stored, Some(&later), "the counter stays as it was");
+        advanced.expect_err("advancing it is refused");
     }
 
     /// A log whose head can list fewer batches than the default cadence waits
