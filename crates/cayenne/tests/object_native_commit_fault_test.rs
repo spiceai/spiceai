@@ -2277,7 +2277,7 @@ mod data_path {
             let token = table.transaction_write_token().await;
             txn.register(
                 table.table_id().to_string(),
-                token,
+                token.clone(),
                 table.clone_for_write_operations(),
             );
             let ids: Vec<i64> = (first..=last).collect();

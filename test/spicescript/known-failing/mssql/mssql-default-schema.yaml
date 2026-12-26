@@ -1,0 +1,61 @@
+# Known failing: without a schema in `from`, the columns are looked up in `dbo`,
+# but the query names only the table, so SQL Server reads the one in the
+# login's default schema.
+name: mssql-default-schema
+duration: 40s
+description: >
+  A dataset whose `from` names a Microsoft SQL Server table without a schema
+  serves the `dbo` table whose columns it has, also for a login whose default
+  schema has a table with the same name.
+
+sources:
+  mssql:
+    kind: docker
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    ports: [1433]
+    env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: '1StrongPwd!!' }
+    ready: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q 'SELECT 1'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mssql-default-schema
+  datasets:
+    - from: mssql:dbo.orders
+      name: named
+      params: &params
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: ${sources.mssql.namespace}
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+    - from: mssql:orders
+      name: bare
+      params: *params
+
+steps:
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -I <<'SQL'
+        CREATE DATABASE [${sources.mssql.namespace}];
+        CREATE LOGIN [${sources.mssql.namespace}] WITH PASSWORD = '1StrongPwd!!';
+        GO
+        USE [${sources.mssql.namespace}];
+        GO
+        CREATE SCHEMA sales;
+        GO
+        CREATE USER [${sources.mssql.namespace}] WITH DEFAULT_SCHEMA = sales;
+        ALTER ROLE db_datareader ADD MEMBER [${sources.mssql.namespace}];
+        CREATE TABLE dbo.orders (id INT);
+        INSERT INTO dbo.orders VALUES (1);
+        CREATE TABLE sales.orders (id INT);
+        INSERT INTO sales.orders VALUES (2);
+        GO
+        SQL
+  - start: {}
+  - query: SELECT id FROM named
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM bare
+    expect: { rows: [['1']] }

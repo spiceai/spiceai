@@ -1,0 +1,57 @@
+# Known failing: `DATETIME` is cut to the millisecond instead of rounded, so
+# .007 reads .006. A `CHAR` loses every trailing white-space character, not
+# only its padding, and one in a UTF-8 collation keeps its padding, so an
+# equality on it returns no rows.
+name: mssql-values
+duration: 40s
+description: >
+  `DATETIME` and `CHAR` columns of Microsoft SQL Server are served with the
+  values SQL Server holds.
+
+sources:
+  mssql:
+    kind: docker
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    ports: [1433]
+    env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: '1StrongPwd!!' }
+    ready: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q 'SELECT 1'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mssql-values
+  datasets:
+    - from: mssql:v
+      name: v
+      params:
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: sa
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+
+steps:
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -I <<'SQL'
+        CREATE DATABASE [${sources.mssql.namespace}];
+        GO
+        USE [${sources.mssql.namespace}];
+        CREATE TABLE v (id INT PRIMARY KEY, dt DATETIME, c CHAR(4),
+          c8 CHAR(20) COLLATE Latin1_General_100_CI_AS_SC_UTF8);
+        INSERT INTO v VALUES
+          (1, '2024-01-01 12:34:56.007', 'ab' + CHAR(9), 'plain'),
+          (2, '2024-01-01 12:34:56.003', 'ab', NULL);
+        GO
+        SQL
+  - start: {}
+  # SQL Server keeps a DATETIME in 1/300 s and rounds it to .000, .003 or .007.
+  # Without the `T`, the recorded failure keeps the wrong value instead of `<time>`.
+  - query: SELECT id, replace(CAST(dt AS VARCHAR), 'T', ' ') AS dt FROM v ORDER BY id
+    expect: { rows: [['1', '2024-01-01 12:34:56.007'], ['2', '2024-01-01 12:34:56.003']] }
+  - query: SELECT id, octet_length(c) AS n FROM v ORDER BY id
+    expect: { rows: [['1', '3'], ['2', '2']] }
+  - query: SELECT id FROM v WHERE c8 = 'plain'
+    expect: { rows: [['1']] }

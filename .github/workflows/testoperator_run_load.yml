@@ -218,6 +218,14 @@ jobs:
           workload-identity-provider: ${{ secrets.BIGQUERY_WIF_PROVIDER }}
           service-account: ${{ secrets.BIGQUERY_SERVICE_ACCOUNT }}
 
+      - name: Setup SQL Server TPC-DS
+        if: ${{ contains(github.event.inputs.spicepod_path, 'mssql') && github.event.inputs.query_set == 'tpcds' }}
+        uses: $/.github/actions/setup-mssql-tpcds
+        with:
+          scale-factor: ${{ github.event.inputs.scale_factor }}
+          database: tpcds_sf${{ steps.set_spicepod_path.outputs.fixture_scale }}
+          sa-password: S3cretP@ssw0rd
+
       # Short-lived AWS credentials, kept out of the job's environment and passed to the step below.
       - name: Assume the Databricks Delta role
         id: aws-databricks-delta
@@ -264,6 +272,10 @@ jobs:
           SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
           SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_PASSWORD }}
           SNOWFLAKE_USERNAME: ${{ secrets.SNOWFLAKE_USERNAME }}
+          MSSQL_HOST: localhost
+          MSSQL_USER: sa
+          MSSQL_PASSWORD: S3cretP@ssw0rd
+          MSSQL_TPCDS_DB: tpcds_sf${{ steps.set_spicepod_path.outputs.fixture_scale }}
           MYSQL_HOST: ${{ vars.TEST_MYSQL_HOST }}
           MYSQL_TCP_PORT: 3306
           MYSQL_USER: ${{ secrets.TEST_MYSQL_USERNAME }}
@@ -279,3 +291,7 @@ jobs:
           MONGODB_HOST: ${{ vars.TEST_MONGODB_HOST }}
           MONGODB_PASSWORD: ${{ secrets.TEST_MONGODB_PASSWORD }}
           SPICEAI_BENCHMARK_METRICS_KEY: ${{ secrets.SPICEAI_BENCHMARK_METRICS_KEY }}
+
+      - name: Remove the SQL Server TPC-DS container
+        if: ${{ always() && contains(github.event.inputs.spicepod_path, 'mssql') && github.event.inputs.query_set == 'tpcds' }}
+        run: docker rm -f mssql-tpcds

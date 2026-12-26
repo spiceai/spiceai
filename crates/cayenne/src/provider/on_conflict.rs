@@ -907,6 +907,15 @@ impl InlineAwareDeletionSink {
         };
 
         if !inline_rewrite.is_empty() || prepared_file_delete.is_some() {
+            match &prepared_file_delete {
+                Some(prepared) if inline_rewrite.is_empty() => {
+                    self.table.note_tombstoned_keys(prepared)?;
+                }
+                // The keys of rewritten inline rows are not known.
+                _ => {
+                    self.table.left_keys().note_unknown();
+                }
+            }
             let delete_files = prepared_file_delete
                 .as_ref()
                 .map_or_else(Vec::new, |prepared| prepared.delete_files().to_vec());
@@ -1065,13 +1074,9 @@ impl InlineAwareDeletionSink {
             // the clear and avoid the O(live-rows) `load_existing_pk_index` rebuild
             // the next insert batch would pay. `DoNothing` tables need exactness
             // (a stale entry would wrongly drop a new row) and keep the full clear.
-            if self.table.upsert_bloom_eligible() {
-                // Upsert stale-superset keyset: retained deleted keys keep their
-                // pre-delete per-key OCC stamps — degrade to the per-table
-                // fallback until rebuild (see the twin site in
-                // `PkKeysetInvalidatingDeletionSink::delete_from`).
-                self.table.mark_pk_keyset_occ_degraded();
-            } else {
+            // A transaction does not need it either: it learns of the delete from
+            // `LeftKeys`.
+            if !self.table.upsert_bloom_eligible() {
                 self.table.clear_cached_pk_keyset();
             }
         }
