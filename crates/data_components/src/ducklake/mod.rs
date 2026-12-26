@@ -166,8 +166,17 @@ fn local_metadata_file(metadata_path: &str) -> Option<PathBuf> {
     };
     let path = if let Some(at) = after(path, "file").filter(|&at| path[at..].starts_with('/')) {
         let rest = &path[at..];
-        let rest = rest.strip_prefix("//").unwrap_or(rest);
-        rest.strip_prefix("localhost").unwrap_or(rest)
+        match rest.strip_prefix("//") {
+            // `DuckDB` refuses a URL that names another host.
+            Some(url) => {
+                let path = url.strip_prefix("localhost").unwrap_or(url);
+                if !path.starts_with('/') {
+                    return None;
+                }
+                path
+            }
+            None => rest,
+        }
     } else {
         let names_another_database = path.split_once(':').is_some_and(|(prefix, _)| {
             // One letter is a Windows drive.
@@ -806,6 +815,10 @@ mod tests {
             "file:m.ducklake",
             "sqlite:m",
             "duckdb:s3://bucket/m.ducklake",
+            "file://server/m.ducklake",
+            "file://localhost.example/m.ducklake",
+            "file://m.ducklake",
+            "duckdb:file://server/m.ducklake",
         ] {
             assert_eq!(local_metadata_file(metadata), None, "{metadata}");
         }
