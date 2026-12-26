@@ -75,8 +75,8 @@ steps:
         - { pointer: /data/0/embedding/2, above: 0.00653497, below: 0.00693497 }
         - { pointer: /usage/prompt_tokens, equals: 4 }
         - { pointer: /usage/total_tokens, equals: 4 }
-  # The text's own token IDs, without the two the model adds.
-  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "minilm", "input": [7592, 2088]}' }
+  # The token IDs that text becomes, with the model's [CLS] and [SEP]. IDs are embedded as given.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "minilm", "input": [101, 7592, 2088, 102]}' }
     expect: *hello
 
   # Base64 of the same little-endian 32-bit floats: 1,536 bytes, so 2,048
@@ -115,7 +115,7 @@ steps:
         - { pointer: /usage/prompt_tokens, equals: 5 }
 
   # Refused, and the model still answers the next request.
-  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "minilm", "input": [7592, 999999]}' }
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "minilm", "input": [101, 999999, 102]}' }
     expect: { body-contains: "`inputs` has token ID 999999, which is not in the model's vocabulary" }
   - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "minilm", "input": "cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat"}' }
     expect: { body-contains: '`inputs` must have less than 256 tokens. Given: 302' }
