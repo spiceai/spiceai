@@ -1776,3 +1776,90 @@ async fn a_snapshot_whose_files_are_forgotten_before_it_is_no_longer_kept() {
         "expected a SnapshotNotKept query read error naming {NAME}, got: {error}"
     );
 }
+
+/// A retired-file forget the sweep defers, because a change to the table is
+/// buffered when it would commit, is retried once that change commits: with no
+/// further write and no sweep asked for, the files leave the retirement record.
+/// The change commits before the sweep's pass over replaced snapshots, which
+/// then forgets them all and leaves nothing timed that would bring a pass back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forget_deferred_by_a_buffered_change_is_retried_after_it_commits() {
+    const NAME: &str = "forget_deferred";
+    let (provider, _, _) = create_in(NAME, Keys::Keyed).await;
+    let root = write_and_warm(&provider).await;
+    merge_and_observe(&provider, &root).await;
+    let table_id = provider.table_metadata.table_id.clone();
+    let (catalog, id) = (&provider.catalog, &table_id);
+    let retired = move || async move {
+        catalog
+            .retired_files(id)
+            .await
+            .expect("read the retirement record")
+            .expect("the catalog keeps a retirement record")
+    };
+    let before = retired().await;
+    assert!(!before.is_empty(), "precondition: the merge retired files");
+
+    {
+        let catalog = Arc::clone(&provider.catalog);
+        let table_id = table_id.clone();
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        *provider.test_before_forget_retired_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                crate::catalog::with_deferred_commits(
+                    catalog.update_table_schema(&table_id, &schema),
+                )
+                .await
+                .expect("buffer a change to the table");
+            })
+        }));
+    }
+    let after_deletes: Arc<ParkingMutex<Option<Vec<String>>>> = Arc::new(ParkingMutex::new(None));
+    {
+        let catalog = Arc::clone(&provider.catalog);
+        let table_id = table_id.clone();
+        let after_deletes = Arc::clone(&after_deletes);
+        *provider.test_after_retired_deletes_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                catalog
+                    .commit_pending()
+                    .await
+                    .expect("commit the buffered change");
+                *after_deletes.lock() = catalog
+                    .retired_files(&table_id)
+                    .await
+                    .expect("read the retirement record");
+            })
+        }));
+    }
+
+    let settled = provider.hold_compaction().await;
+    provider.sweep_retired_files_now().await;
+    provider.elapse_data_file_retention();
+    provider.sweep_retired_files_now().await;
+    drop(settled);
+    assert!(
+        provider.test_before_forget_retired_hook.lock().is_none()
+            && provider.test_after_retired_deletes_hook.lock().is_none(),
+        "precondition: the sweep deleted retired files and reached its forget"
+    );
+    assert_eq!(
+        after_deletes.lock().clone(),
+        Some(before.clone()),
+        "precondition: the forget deferred, so every file is still retired after the deletes"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let left = retired().await;
+        if left.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the deferred forget was never retried: {} file(s) still retired 30s after the change committed: {left:?}",
+            left.len()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}

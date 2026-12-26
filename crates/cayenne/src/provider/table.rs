@@ -4443,6 +4443,15 @@ pub struct CayenneTableProvider {
     /// fire.
     #[cfg(test)]
     test_after_delete_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired in the retired-file sweep right before it forgets
+    /// a batch it deleted, so a test can buffer a change to the table that
+    /// makes the forget defer. Consumed on first fire.
+    #[cfg(test)]
+    test_before_forget_retired_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after the retired-file sweep's deletes and before
+    /// its pass over replaced snapshots. Consumed on first fire.
+    #[cfg(test)]
+    test_after_retired_deletes_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after a read of the inline rows has populated the
     /// shared inline cache and before it takes its result, so a test can land the
     /// store of another reader that populated it for an older generation.
@@ -16073,6 +16082,8 @@ impl CayenneTableProvider {
     /// [`Self::forget_replaced_snapshots`] does.
     async fn sweep_retired_files(&self) -> (Option<Instant>, bool) {
         let forget_deferred = self.delete_retired_files().await;
+        #[cfg(test)]
+        self.run_test_after_retired_deletes_hook().await;
         // After the deletes: the sizes they report come from the entries
         // replaced snapshots keep for the files they retired.
         (self.forget_replaced_snapshots().await, forget_deferred)
@@ -16261,6 +16272,8 @@ impl CayenneTableProvider {
                 );
                 continue;
             }
+            #[cfg(test)]
+            self.run_test_before_forget_retired_hook().await;
             match self.catalog.forget_retired_files(table_id, batch).await {
                 Ok(true) => {
                     let mut timers = self.retired_file_timers.lock();
@@ -18650,6 +18663,10 @@ impl CayenneTableProvider {
             test_after_small_file_list_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_after_delete_commit_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_before_forget_retired_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_after_retired_deletes_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_after_inline_populate_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
@@ -21873,6 +21890,10 @@ impl CayenneTableProvider {
             test_after_small_file_list_hook: Arc::clone(&self.test_after_small_file_list_hook),
             #[cfg(test)]
             test_after_delete_commit_hook: Arc::clone(&self.test_after_delete_commit_hook),
+            #[cfg(test)]
+            test_before_forget_retired_hook: Arc::clone(&self.test_before_forget_retired_hook),
+            #[cfg(test)]
+            test_after_retired_deletes_hook: Arc::clone(&self.test_after_retired_deletes_hook),
             #[cfg(test)]
             test_after_inline_populate_hook: Arc::clone(&self.test_after_inline_populate_hook),
             #[cfg(test)]
@@ -48296,6 +48317,26 @@ impl CayenneTableProvider {
     #[cfg(test)]
     async fn run_test_post_snapshot_list_hook(&self) {
         let hook = self.test_post_snapshot_list_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only hook before a retired-file forget, if
+    /// one is installed. See [`Self::test_before_forget_retired_hook`].
+    #[cfg(test)]
+    async fn run_test_before_forget_retired_hook(&self) {
+        let hook = self.test_before_forget_retired_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only hook after the retired-file deletes,
+    /// if one is installed. See [`Self::test_after_retired_deletes_hook`].
+    #[cfg(test)]
+    async fn run_test_after_retired_deletes_hook(&self) {
+        let hook = self.test_after_retired_deletes_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }
