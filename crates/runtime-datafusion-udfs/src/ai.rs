@@ -20,6 +20,7 @@ use arrow::array::{Array, ArrayRef, StringArray};
 use arrow_schema::DataType;
 #[cfg(test)]
 use async_openai::error::ApiError;
+use async_openai::error::OpenAIError;
 #[cfg(test)]
 use async_openai::types::chat::{
     ChatChoice, ChatCompletionResponseMessage, CompletionUsage, CreateChatCompletionResponse,
@@ -45,7 +46,7 @@ use runtime_status::{RuntimeStatus, unavailable_model_message};
 use tracing::{Instrument, Level};
 
 use async_trait::async_trait;
-use llms::chat::Chat;
+use llms::chat::{Chat, endpoint_failure_message};
 use model_capabilities::{Capability, CapabilityStore, require};
 use runtime_rate_control::RateController;
 
@@ -558,7 +559,12 @@ impl Ai {
                                 } else {
                                     tracing::error!("AI model error for row {}: {}", row_index, e);
                                 }
-                                Err(DataFusionError::External(e))
+                                let endpoint_failure = e
+                                    .downcast_ref::<OpenAIError>()
+                                    .and_then(|e| endpoint_failure_message(&model_name_str, e));
+                                Err(DataFusionError::External(
+                                    endpoint_failure.map_or(e, Into::into),
+                                ))
                             }
                         }
                     } else {

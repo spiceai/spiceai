@@ -21,7 +21,7 @@ use async_openai::types::chat::{
     ChatCompletionMessageToolCalls, CompletionUsage, CreateChatCompletionResponse,
     FinishReason as ChatFinishReason,
 };
-use chat_api::ApiErrorKind;
+use chat_api::{ApiErrorKind, endpoint_failure_message};
 use gemini_api::{
     Candidate, Content, FinishReason, FunctionCall, GeminiError, GeminiStatus,
     GenerateContentResponse, Part, UsageMetadata,
@@ -191,11 +191,11 @@ pub fn generate_content_response(
     ))
 }
 
-/// `error`, a chat completion's error, as a Gemini API error of the same kind. A failure to reach
+/// `error`, a chat completion's error from `model`, as a Gemini API error of the same kind. A failure to reach
 /// the provider or to read its stream is `UNAVAILABLE`, which a client may retry; any other
 /// failure of the provider is `INTERNAL`.
 #[must_use]
-pub fn gemini_error(error: OpenAIError) -> GeminiError {
+pub fn gemini_error(model: &str, error: OpenAIError) -> GeminiError {
     match error {
         OpenAIError::InvalidArgument(message) => GeminiError::invalid_argument(message),
         OpenAIError::ApiError(api_error) => {
@@ -213,8 +213,12 @@ pub fn gemini_error(error: OpenAIError) -> GeminiError {
             GeminiError::new(status, api_error.message)
         }
         error @ (OpenAIError::Reqwest(_) | OpenAIError::StreamError(_)) => {
-            GeminiError::unavailable(error.to_string())
+            GeminiError::unavailable(client_message(model, &error))
         }
-        other => GeminiError::internal(other.to_string()),
+        other => GeminiError::internal(client_message(model, &other)),
     }
+}
+
+fn client_message(model: &str, error: &OpenAIError) -> String {
+    endpoint_failure_message(model, error).unwrap_or_else(|| error.to_string())
 }
