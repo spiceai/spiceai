@@ -168,6 +168,11 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   the files covered by a data commit's run are live in that record (model:
   `index-runs`, `index-runs-register-before-files-live`). Read-back
   builds and runtime merges register their runs separately.
+- **A text search reads its view's runs.** A native full-text search reads
+  the runs and row counts its scan view captured with its files, never the
+  catalog's later state, and stops at the view's read deadline as a scan
+  does (model: `text-search-reads`, `text-search-reads-runs-at-read`,
+  `text-search-reads-no-deadline`).
 - **Acknowledgement points.** Writers buffer changes and commit only when
   something must be acknowledged: a CDC source position every ~2 s, a SQL
   `COMMIT`, or a freshness bound. Remote writes scale with acknowledgements,
