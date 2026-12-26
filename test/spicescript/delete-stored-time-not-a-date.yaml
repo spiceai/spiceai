@@ -1,0 +1,124 @@
+name: delete-stored-time-not-a-date
+duration: 6s
+description: >
+  A DELETE on a writable Cayenne acceleration with ISO 8601 text as the time
+  column and a retention period, where INSERT statements have stored rows
+  whose time is not a date ('not-a-date', '2020-02-30T00:00:00'). No query
+  can read such a table: the filter of the period fails on those rows. A
+  DELETE still removes the rows it matches, the unreadable ones among them,
+  and the table reads again. It counts a row it removes unless the period
+  hides that row: a time that cannot be read is not known to be before the
+  cutoff, as a missing one is not. The rows are of four kinds, each kind a
+  different power of two times: one row older than the period (hidden, not
+  counted), two newer, four whose time is not a date and eight with no time.
+  `every` takes one statement for all of them, with the rows in data files,
+  and `inline` the same with the rows inline in the log; `each` takes one
+  statement for each kind; `no_period`, with no retention period, counts
+  every row.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  no-key: {}
+  keyed: { datasets: { '*': { acceleration: { primary_key: id } } } }
+  # The prototype object-native Cayenne metastore.
+  no-key-object-native: { spicepod: { runtime: { params: { cayenne_vnext: enabled } } } }
+  keyed-object-native:
+    datasets: { '*': { acceleration: { primary_key: id } } }
+    spicepod: { runtime: { params: { cayenne_vnext: enabled } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: delete-stored-time-not-a-date
+  datasets:
+    - &every
+      from: postgres:public.every_src
+      name: every
+      params: ${sources.src.params}
+      access: read_write
+      time_column: ts_text
+      time_format: ISO8601
+      acceleration: &acceleration
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        # A hundred years: the rows of 2031 are inside it, the row of 1900 is not.
+        retention_period: 36500d
+        retention_check_enabled: false
+        # Every insert is a data file, not rows inline in the log.
+        params: { cayenne_inline_max_rows: '0' }
+    - { <<: *every, from: postgres:public.inline_src, name: inline, acceleration: { <<: *acceleration, params: {} } }
+    - { <<: *every, from: postgres:public.each_src, name: each }
+    - { <<: *every, from: postgres:public.no_period_src, name: no_period, acceleration: { <<: *acceleration, retention_period: null } }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE every_src (id int NOT NULL, ts_text text);
+        INSERT INTO every_src VALUES (16, '2031-05-01T12:00:00Z');
+        CREATE TABLE inline_src (LIKE every_src);
+        INSERT INTO inline_src SELECT * FROM every_src;
+        CREATE TABLE each_src (LIKE every_src);
+        INSERT INTO each_src SELECT * FROM every_src;
+        CREATE TABLE no_period_src (LIKE every_src);
+        INSERT INTO no_period_src SELECT * FROM every_src;
+  - start: {}
+  # Ids 1 to 15, the kinds in turn. Id 7 is older than the period; 3 and 11 are
+  # newer; 2, 5, 9 and 13 are not dates; the other eight have no time.
+  - query: >
+      INSERT INTO every VALUES (1, NULL), (2, 'not-a-date'), (3, '2031-05-01T10:00:00Z'), (4, NULL),
+      (5, '2020-02-30T00:00:00'), (6, NULL), (7, '1900-01-01T00:00:00Z'), (8, NULL),
+      (9, '2031-13-01T00:00:00Z'), (10, NULL), (11, '2031-05-01T11:00:00Z'), (12, NULL),
+      (13, 'yesterday'), (14, NULL), (15, NULL)
+    expect: { rows: [['15']] }
+  - query: >
+      INSERT INTO inline VALUES (1, NULL), (2, 'not-a-date'), (3, '2031-05-01T10:00:00Z'), (4, NULL),
+      (5, '2020-02-30T00:00:00'), (6, NULL), (7, '1900-01-01T00:00:00Z'), (8, NULL),
+      (9, '2031-13-01T00:00:00Z'), (10, NULL), (11, '2031-05-01T11:00:00Z'), (12, NULL),
+      (13, 'yesterday'), (14, NULL), (15, NULL)
+    expect: { rows: [['15']] }
+  - query: >
+      INSERT INTO each VALUES (1, NULL), (2, 'not-a-date'), (3, '2031-05-01T10:00:00Z'), (4, NULL),
+      (5, '2020-02-30T00:00:00'), (6, NULL), (7, '1900-01-01T00:00:00Z'), (8, NULL),
+      (9, '2031-13-01T00:00:00Z'), (10, NULL), (11, '2031-05-01T11:00:00Z'), (12, NULL),
+      (13, 'yesterday'), (14, NULL), (15, NULL)
+    expect: { rows: [['15']] }
+  - query: >
+      INSERT INTO no_period VALUES (1, NULL), (2, 'not-a-date'), (3, '2031-05-01T10:00:00Z'), (4, NULL),
+      (5, '2020-02-30T00:00:00'), (6, NULL), (7, '1900-01-01T00:00:00Z'), (8, NULL),
+      (9, '2031-13-01T00:00:00Z'), (10, NULL), (11, '2031-05-01T11:00:00Z'), (12, NULL),
+      (13, 'yesterday'), (14, NULL), (15, NULL)
+    expect: { rows: [['15']] }
+
+  # One statement for every kind: two newer rows, four that are not dates and
+  # eight with no time. The row older than the period is removed and not counted.
+  - query: DELETE FROM every WHERE id <= 15
+    expect: { rows: [['14']] }
+  - query: SELECT id FROM every ORDER BY id
+    expect: { rows: [['16']] }
+  - query: DELETE FROM inline WHERE id <= 15
+    expect: { rows: [['14']] }
+  - query: SELECT id FROM inline ORDER BY id
+    expect: { rows: [['16']] }
+
+  # One statement for each kind.
+  - query: DELETE FROM each WHERE id = 7
+    expect: { rows: [['0']] }
+  - query: DELETE FROM each WHERE id IN (3, 11)
+    expect: { rows: [['2']] }
+  - query: DELETE FROM each WHERE id IN (2, 5, 9, 13)
+    expect: { rows: [['4']] }
+  - query: DELETE FROM each WHERE id IN (1, 4, 6, 8, 10, 12, 14, 15)
+    expect: { rows: [['8']] }
+  - query: SELECT id FROM each ORDER BY id
+    expect: { rows: [['16']] }
+
+  # With no retention period every row is one a query shows.
+  - query: DELETE FROM no_period WHERE id <= 15
+    expect: { rows: [['15']] }
+  - query: SELECT id FROM no_period ORDER BY id
+    expect: { rows: [['16']] }
