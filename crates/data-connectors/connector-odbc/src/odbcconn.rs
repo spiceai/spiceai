@@ -18,12 +18,10 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::datatypes::Schema;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use arrow_odbc::OdbcReader;
 use arrow_odbc::OdbcReaderBuilder;
-use arrow_odbc::arrow_schema_from;
 use async_stream::stream;
 use async_trait::async_trait;
 use datafusion::common::TableReference;
@@ -51,6 +49,8 @@ use tokio::runtime::Handle;
 use odbc_api::Connection;
 use tokio::sync::mpsc::Sender;
 use util::shutdown_signal;
+
+use crate::schema::{is_sqlite, result_set_schema};
 
 type Result<T, E = GenericError> = std::result::Result<T, E>;
 
@@ -181,12 +181,12 @@ where
             .boxed()
             .map_err(|e| dbconnection::Error::UnableToGetSchema { source: e })?;
 
-        let odbc_schema = arrow_schema_from(&mut prepared, None, false)
+        let schema = is_sqlite(&cxn)
             .boxed()
+            .and_then(|sqlite| result_set_schema(&mut prepared, sqlite))
             .map_err(|e| dbconnection::Error::UnableToGetSchema { source: e })?;
-        let schema = Arc::new(odbc_schema_to_arrow(&odbc_schema));
 
-        Ok(schema)
+        Ok(Arc::new(schema))
     }
 
     async fn query_arrow(
@@ -229,8 +229,7 @@ where
             let cxn = handle.block_on(async { conn.lock().await });
 
             let mut prepared = cxn.prepare(&sql)?;
-            let odbc_schema = Arc::new(arrow_schema_from(&mut prepared, None, false)?);
-            let schema = Arc::new(odbc_schema_to_arrow(&odbc_schema));
+            let schema = Arc::new(result_set_schema(&mut prepared, is_sqlite(&cxn)?)?);
             blocking_channel_send(&schema_tx, Arc::clone(&schema))?;
 
             let mut statement = prepared.into_handle();
@@ -295,7 +294,7 @@ where
                 Ok::<_, GenericError>(CursorImpl::new(statement.as_stmt_ref()))
             }?;
 
-            let reader = build_odbc_reader(cursor, &odbc_schema, &secrets)?;
+            let reader = build_odbc_reader(cursor, &schema, &secrets)?;
             for batch in reader {
                 if cloned_token.is_cancelled() {
                     return Err(Error::ChannelError {
@@ -396,7 +395,7 @@ where
 
 fn build_odbc_reader<C: Cursor>(
     cursor: C,
-    schema: &Arc<arrow_odbc::arrow::datatypes::Schema>,
+    schema: &SchemaRef,
     params: &HashMap<String, SecretString>,
 ) -> Result<OdbcReader<C>, Error> {
     let mut builder = OdbcReaderBuilder::new();
@@ -431,13 +430,6 @@ fn build_odbc_reader<C: Cursor>(
     });
 
     builder.build(cursor).context(ArrowODBCSnafu)
-}
-
-// arrow-odbc is built against the workspace Arrow (its `arrow` dep resolves to the
-// patched workspace Arrow), so its schema type is already the workspace `Schema` —
-// no conversion (previously an Arrow-57 -> 58 IPC round-trip) is needed.
-fn odbc_schema_to_arrow(schema: &arrow_odbc::arrow::datatypes::Schema) -> Schema {
-    schema.clone()
 }
 
 // arrow-odbc record batches are already workspace Arrow batches (Arrow clones are

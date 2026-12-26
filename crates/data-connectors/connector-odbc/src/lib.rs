@@ -22,6 +22,7 @@ limitations under the License.
 pub mod odbc;
 pub mod odbcconn;
 pub mod odbcpool;
+mod schema;
 
 use crate::odbc::ODBCTableFactory;
 use crate::odbcconn::{ODBCDbConnectionPool, SqlCheck};
