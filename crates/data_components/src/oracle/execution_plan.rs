@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::{fmt, sync::Arc};
+use std::{fmt, sync::Arc, time::Duration};
 
 use arrow::{
     array::RecordBatch,
@@ -310,6 +310,7 @@ impl ExecutionPlan for OracleExecPlan {
 }
 
 const BATCH_ROWS: usize = 4_000;
+const INTERRUPT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Runs `sql` and reads its rows on a blocking thread: the Oracle client waits for the server
 /// synchronously, and would stop every other query on the runtime thread it ran on.
@@ -322,33 +323,97 @@ fn query_arrow(
     let batches = stream.tx();
     stream.spawn(async move {
         let conn = pool.get_owned().await.map_err(to_datafusion_err)?;
-        let in_oracle = Arc::new(Mutex::new(false));
-        let _interrupt = InterruptOnDrop {
+        let calls = Arc::new(OracleCalls::default());
+        let _cancel = CancelOnDrop {
             conn: Arc::clone(&conn),
-            in_oracle: Arc::clone(&in_oracle),
+            calls: Arc::clone(&calls),
         };
-        tokio::task::spawn_blocking(move || send_rows(&conn, &sql, &schema, &batches, &in_oracle))
-            .await
-            .context(TaskJoinSnafu)
-            .map_err(to_datafusion_err)?
+        tokio::task::spawn_blocking(move || {
+            // Dropped before `conn`, on a panic too.
+            let _leave = LeaveOnDrop(&calls);
+            send_rows(&conn, &sql, &schema, &batches, &calls)
+        })
+        .await
+        .context(TaskJoinSnafu)
+        .map_err(to_datafusion_err)?
     });
     stream.build()
 }
 
-/// Stops the call Oracle is working on when the query is cancelled, so that its connection goes back
-/// to the pool then and not when Oracle has finished.
-struct InterruptOnDrop {
-    conn: Arc<oracle::Connection>,
-    in_oracle: Arc<Mutex<bool>>,
+/// Whether the reader of a query is inside a call to Oracle, and whether the query was cancelled.
+///
+/// The reader leaves before it gives its connection back to the pool, and an interrupt is sent under
+/// the same lock, so none can reach the next query on that connection.
+#[derive(Default)]
+struct OracleCalls(Mutex<CallState>);
+
+#[derive(Default)]
+struct CallState {
+    in_oracle: bool,
+    cancelled: bool,
 }
 
-impl Drop for InterruptOnDrop {
+impl OracleCalls {
+    /// Returns `false`, and enters nothing, once the query is cancelled.
+    fn enter(&self) -> bool {
+        let mut state = self.0.lock();
+        state.in_oracle = !state.cancelled;
+        state.in_oracle
+    }
+
+    fn leave(&self) {
+        self.0.lock().in_oracle = false;
+    }
+
+    fn cancel(&self) {
+        self.0.lock().cancelled = true;
+    }
+
+    /// Runs `interrupt` if the reader is inside a call, and returns whether it was.
+    fn interrupt(&self, interrupt: impl FnOnce()) -> bool {
+        let state = self.0.lock();
+        if state.in_oracle {
+            interrupt();
+        }
+        state.in_oracle
+    }
+}
+
+struct LeaveOnDrop<'a>(&'a OracleCalls);
+
+impl Drop for LeaveOnDrop<'_> {
     fn drop(&mut self) {
-        // The reader clears the flag before it gives the connection back, and waits for this lock to
-        // do so: an interrupt cannot reach the next query on the same connection.
-        let in_oracle = self.in_oracle.lock();
-        if *in_oracle && let Err(e) = self.conn.break_execution() {
-            tracing::debug!("Failed to interrupt a cancelled Oracle query: {e}");
+        self.0.leave();
+    }
+}
+
+/// Stops the call Oracle is working on when the query is cancelled, so that its connection goes back
+/// to the pool then and not when Oracle has finished.
+struct CancelOnDrop {
+    conn: Arc<oracle::Connection>,
+    calls: Arc<OracleCalls>,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.calls.cancel();
+        if !self.calls.interrupt(|| {}) {
+            return;
+        }
+        let (conn, calls) = (Arc::clone(&self.conn), Arc::clone(&self.calls));
+        // An interrupt that arrives just before the call it is meant for has no effect, so it is
+        // repeated until the reader has left.
+        let interrupt = move || {
+            while calls.interrupt(|| {
+                if let Err(e) = conn.break_execution() {
+                    tracing::debug!("Failed to interrupt a cancelled Oracle query: {e}");
+                }
+            }) {
+                std::thread::sleep(INTERRUPT_INTERVAL);
+            }
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(interrupt);
         }
     }
 }
@@ -358,24 +423,11 @@ fn send_rows(
     sql: &str,
     schema: &SchemaRef,
     batches: &Sender<DataFusionResult<RecordBatch>>,
-    in_oracle: &Mutex<bool>,
+    calls: &OracleCalls,
 ) -> DataFusionResult<()> {
-    if batches.is_closed() {
+    if !calls.enter() {
         return Ok(());
     }
-    *in_oracle.lock() = true;
-    let result = send_batches(conn, sql, schema, batches, in_oracle);
-    *in_oracle.lock() = false;
-    result
-}
-
-fn send_batches(
-    conn: &oracle::Connection,
-    sql: &str,
-    schema: &SchemaRef,
-    batches: &Sender<DataFusionResult<RecordBatch>>,
-    in_oracle: &Mutex<bool>,
-) -> DataFusionResult<()> {
     let mut rows = conn
         .statement(sql)
         //TODO: make size configurable; https://github.com/spiceai/spiceai/issues/6447
@@ -396,13 +448,12 @@ fn send_batches(
         if chunk.is_empty() {
             return Ok(());
         }
-        *in_oracle.lock() = false;
+        calls.leave();
         let batch = rows_to_arrow(&chunk, schema).map_err(to_datafusion_err)?;
-        if batches.blocking_send(Ok(batch)).is_err() {
-            // The query was cancelled, or its limit was reached.
+        // Nobody receives the batch once the query is cancelled or its limit is reached.
+        if batches.blocking_send(Ok(batch)).is_err() || !calls.enter() {
             return Ok(());
         }
-        *in_oracle.lock() = true;
     }
 }
 
@@ -464,4 +515,36 @@ pub fn to_execution_error(
 
 fn to_datafusion_err(e: super::Error) -> datafusion::error::DataFusionError {
     datafusion::error::DataFusionError::External(Box::new(e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OracleCalls;
+
+    #[test]
+    fn a_cancelled_query_does_not_call_oracle_again() {
+        let before_the_first_call = OracleCalls::default();
+        before_the_first_call.cancel();
+        assert!(!before_the_first_call.enter());
+
+        let between_two_calls = OracleCalls::default();
+        assert!(between_two_calls.enter());
+        between_two_calls.leave();
+        between_two_calls.cancel();
+        assert!(!between_two_calls.enter());
+        assert!(!between_two_calls.interrupt(|| panic!("the reader is outside Oracle")));
+    }
+
+    #[test]
+    fn a_query_is_interrupted_until_its_reader_leaves_oracle() {
+        let calls = OracleCalls::default();
+        let mut interrupts = 0;
+        assert!(calls.enter());
+        calls.cancel();
+        assert!(calls.interrupt(|| interrupts += 1));
+        assert!(calls.interrupt(|| interrupts += 1));
+        calls.leave();
+        assert!(!calls.interrupt(|| interrupts += 1));
+        assert_eq!(interrupts, 2);
+    }
 }
