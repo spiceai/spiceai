@@ -62,7 +62,9 @@ use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
+use datafusion::common::config::TableParquetOptions;
 use datafusion::datasource::TableProvider;
+use datafusion::datasource::file_format::{FileFormat, parquet::ParquetFormat};
 use datafusion::datasource::listing::{
     ListingTable, ListingTableConfig, ListingTableConfigExt, ListingTableUrl,
 };
@@ -372,7 +374,12 @@ pub struct SpiceUrlTableFactory {
     /// The session's object-store registry. An `http://` SQL URL registers a
     /// plaintext store here without replacing one a dataset already configured.
     registry: RwLock<Option<Arc<runtime_object_store::registry::SpiceObjectStoreRegistry>>>,
+    /// The Parquet reader of datasets, which does not trust the bounds of float columns.
+    parquet_format: RwLock<Option<ParquetFormatBuilder>>,
 }
+
+/// Builds the `FileFormat` that reads Parquet files with these options.
+pub type ParquetFormatBuilder = fn(TableParquetOptions) -> Arc<dyn FileFormat>;
 
 impl Default for SpiceUrlTableFactory {
     fn default() -> Self {
@@ -387,7 +394,14 @@ impl SpiceUrlTableFactory {
         Self {
             state: RwLock::new(None),
             registry: RwLock::new(None),
+            parquet_format: RwLock::new(None),
         }
+    }
+
+    /// Read Parquet files with the format that `builder` returns. Without it, a float column
+    /// that holds `NaN` can lose rows, because the bounds in a Parquet footer leave `NaN` out.
+    pub fn with_parquet_format(&self, builder: ParquetFormatBuilder) {
+        *self.parquet_format.write() = Some(builder);
     }
 
     /// Set the session state reference for schema inference.
@@ -486,7 +500,7 @@ impl UrlTableFactory for SpiceUrlTableFactory {
         }; // Lock is dropped here
 
         // Infer options and schema from the URL
-        let config = ListingTableConfig::new(table_url)
+        let mut config = ListingTableConfig::new(table_url)
             .infer_options(&state)
             .await
             .map_err(|e| {
@@ -494,6 +508,13 @@ impl UrlTableFactory for SpiceUrlTableFactory {
                     "Failed to access URL table '{url}': {e}. Verify the path exists and credentials are configured."
                 ))
             })?;
+
+        if let Some(options) = config.options.as_mut()
+            && let Some(parquet) = options.format.downcast_ref::<ParquetFormat>()
+            && let Some(build) = *self.parquet_format.read()
+        {
+            options.format = build(parquet.options().clone());
+        }
 
         // Infer partitions from the path (e.g., year=2023/month=01/)
         let config = config
