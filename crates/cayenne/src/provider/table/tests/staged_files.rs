@@ -11280,7 +11280,6 @@ async fn a_table_behind_its_flushes_retries_a_failed_flush_from_file_batches() {
 mod text_runs {
     use super::*;
     use crate::full_text_index::FullTextWrite;
-    use crate::provider::StagedTextRuns;
 
     fn text_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -11434,15 +11433,14 @@ mod text_runs {
     }
 
     fn declared_runs(bytes: &[u8]) -> Vec<String> {
-        match StagedBatch::decode(bytes).expect("decode").text_runs {
-            StagedTextRuns::Declared(runs) => {
-                let mut names: Vec<String> =
-                    runs.runs().iter().map(|run| run.run_name.clone()).collect();
-                names.sort();
-                names
-            }
-            StagedTextRuns::Undeclared => Vec::new(),
-        }
+        let mut names: Vec<String> = StagedBatch::decode(bytes)
+            .expect("decode")
+            .text_runs
+            .into_iter()
+            .map(|run| run.run_name)
+            .collect();
+        names.sort();
+        names
     }
 
     /// A batch staged as data files on another instance declares the runs
@@ -11485,35 +11483,6 @@ mod text_runs {
             StagedCommit::AlreadyCommitted { position: 1 }
         );
         assert_eq!(table.committed_runs().await, runs);
-        assert_eq!(table.matching(&ctx, "red").await, vec![1]);
-    }
-
-    /// A batch of files without runs, as a stager of an earlier release
-    /// sends it, is refused with nothing committed by a table that indexes a
-    /// column; the same batch with its runs then commits.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_batch_without_runs_is_refused_by_a_table_that_indexes_a_column() {
-        let ctx = SessionContext::new();
-        let table = Indexed::new("staged_text_runs_missing", &ctx).await;
-        let bytes = table
-            .stage(&[(1, "red apple"), (2, "blue sky")], "s", 1)
-            .await;
-        let mut earlier = StagedBatch::decode(&bytes).expect("decode");
-        earlier.text_runs = StagedTextRuns::Undeclared;
-        let error = table
-            .commit(&earlier.encode())
-            .await
-            .expect_err("a batch without runs is refused");
-        assert!(
-            matches!(&error, Error::StagedBatchRefused { rows: 2, reason, .. }
-                if reason.contains("no full-text runs") && reason.contains("'body'")),
-            "{error}"
-        );
-        assert_eq!(table.committed_runs().await, Vec::<String>::new());
-        assert_eq!(
-            table.commit(&bytes).await.expect("commit with runs"),
-            StagedCommit::Committed { rows: 2 }
-        );
         assert_eq!(table.matching(&ctx, "red").await, vec![1]);
     }
 
