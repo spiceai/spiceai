@@ -14651,6 +14651,80 @@ mod tests {
         let _ = std::fs::remove_file(format!("{db_path}-wal"));
     }
 
+    /// Reopening a table keeps the stored settings that this build does not know,
+    /// whether or not a setting it does know changes.
+    #[tokio::test]
+    async fn reopening_keeps_settings_of_another_version() {
+        use crate::metadata::{VortexConfig, settings_of_another_version};
+
+        let (_table_root, base_path) = test_table_root();
+        let database = tempfile::tempdir().expect("a folder for the database");
+        let catalog = CayenneCatalog::new(format!(
+            "sqlite://{}",
+            database.path().join("catalog.db").display()
+        ))
+        .expect("Failed to create catalog");
+        catalog.init().await.expect("Failed to initialize catalog");
+        let options = |scan: &str| CreateTableOptions {
+            table_name: "trips".to_string(),
+            schema: id_schema(),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: base_path.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                scan_concurrency: scan.parse().expect("a scan concurrency"),
+                cluster_by: vec!["id".to_string()],
+                ..VortexConfig::default()
+            },
+        };
+        catalog
+            .create_table(options("off"))
+            .await
+            .expect("create the table");
+        let stored = async || {
+            catalog
+                .metastore
+                .query_row_helper(
+                    QueryRowParams {
+                        sql: "SELECT vortex_config_json FROM cayenne_table WHERE table_name = 'trips'",
+                        params: vec![],
+                    },
+                    |row| row.get_string(0),
+                )
+                .await
+                .expect("read the stored settings")
+        };
+        let written = settings_of_another_version::write(&stored().await);
+        catalog
+            .metastore
+            .execute_helper(ExecuteParams {
+                sql: "UPDATE cayenne_table SET vortex_config_json = ?1 WHERE table_name = 'trips'",
+                params: vec![MetastoreValue::Text(written.clone())],
+            })
+            .await
+            .expect("write another version's settings");
+
+        for _ in 0..2 {
+            catalog
+                .create_table(options("off"))
+                .await
+                .expect("reopen the table");
+            assert_eq!(stored().await, written, "nothing changed");
+        }
+        catalog
+            .create_table(options("3"))
+            .await
+            .expect("reopen the table with a changed setting");
+        settings_of_another_version::assert_kept(&stored().await, "3");
+
+        catalog
+            .record_partition_expressions("trips", Some(&["id % 2".to_string()]))
+            .await
+            .expect("record the partition expressions");
+        settings_of_another_version::assert_kept(&stored().await, "3");
+    }
+
     /// The open path against a real metastore: changed layout settings are persisted
     /// on the same table, a changed primary key is reported for a rebuild only when the
     /// caller allows one, and a kept table persists none of the requested settings.

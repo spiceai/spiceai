@@ -237,7 +237,7 @@ async fn replica_open_skips_orphan_dv_sweep() {
                         table_id: table_id.to_string(),
                         source_data_file_path: None,
                         path_is_relative: false,
-                        format: "arrow_ipc".to_string(),
+                        format: "inline".to_string(),
                         delete_count: 0,
                         file_size_bytes: 0,
                         deletion_type: DeletionType::KeyBased,

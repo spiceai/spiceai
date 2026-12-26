@@ -4141,6 +4141,90 @@ mod tests {
         assert_eq!(current(&replayed.state), current(&written.state));
     }
 
+    /// Reopening a table keeps the stored settings that this build does not know:
+    /// it writes nothing when no setting changes, and one record that still
+    /// holds them when one does.
+    #[tokio::test]
+    async fn reopening_keeps_settings_of_another_version() {
+        use crate::{
+            catalog::MetadataCatalog as _,
+            metadata::{CreateTableOptions, VortexConfig, settings_of_another_version},
+        };
+        use cayenne_metastore_actions::{Action, Kind, proto};
+        let options = |scan: &str| CreateTableOptions {
+            table_name: "orders".to_string(),
+            schema: Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                "id",
+                arrow_schema::DataType::Int64,
+                false,
+            )])),
+            primary_key: vec!["id".to_string()],
+            on_conflict: None,
+            base_path: "s3://bucket/v1/datasets/orders/data".to_string(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                scan_concurrency: scan.parse().expect("a scan concurrency"),
+                cluster_by: vec!["id".to_string()],
+                ..VortexConfig::default()
+            },
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let domain = Domain::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("create the log");
+        let id = domain
+            .create_table(options("off"))
+            .await
+            .expect("create the table");
+        // The stored settings, and how many records have set them.
+        let stored = async || {
+            let replayed = replayed_from(&store).await;
+            let set = replayed
+                .since_floor
+                .iter()
+                .flat_map(|(_, records)| records)
+                .flat_map(|record| &record.actions)
+                .filter(|action| matches!(action.kind, Some(Kind::SetConfig(_))))
+                .count();
+            let settings = replayed.state.tables[&id].vortex_config_json.clone();
+            (settings.expect("stored settings"), set)
+        };
+        let (settings, set) = stored().await;
+        assert_eq!(set, 0);
+        let written = settings_of_another_version::write(&settings);
+        domain
+            .commit_actions(vec![Action::new(Kind::SetConfig(proto::SetConfig {
+                table_id: id.clone(),
+                vortex_config_json: Some(written.clone()),
+                on_conflict_json: None,
+            }))])
+            .await
+            .expect("write another version's settings");
+
+        for _ in 0..2 {
+            domain
+                .create_table(options("off"))
+                .await
+                .expect("reopen the table");
+            assert_eq!(stored().await, (written.clone(), 1), "nothing changed");
+        }
+        domain
+            .create_table(options("3"))
+            .await
+            .expect("reopen the table with a changed setting");
+        let (rewritten, set) = stored().await;
+        assert_eq!(set, 2);
+        settings_of_another_version::assert_kept(&rewritten, "3");
+    }
+
     const ROWS_TABLE: &str = "t";
     const SLICE_POSITIONS: &str = "spice_sys_staged_batches/orders";
     const SLICE_ACTIVITY: &str = "spice_sys_staged_slice_activity/orders";
