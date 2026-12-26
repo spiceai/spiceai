@@ -77,6 +77,10 @@ pub struct TimeRetentionFilterBuilder {
     /// The time the cutoff is counted back from, in place of the clock.
     #[cfg(test)]
     now_nanos: Option<i64>,
+    /// The filter [`Self::keep_filter`] answers with, in place of the one it
+    /// builds.
+    #[cfg(test)]
+    keep: Option<Expr>,
 }
 
 impl TimeRetentionFilterBuilder {
@@ -129,6 +133,8 @@ impl TimeRetentionFilterBuilder {
             column_name: time_column,
             #[cfg(test)]
             now_nanos: None,
+            #[cfg(test)]
+            keep: None,
         })
     }
 
@@ -138,6 +144,15 @@ impl TimeRetentionFilterBuilder {
     #[must_use]
     pub(crate) fn at(mut self, now_nanos: i64) -> Self {
         self.now_nanos = Some(now_nanos);
+        self
+    }
+
+    /// Answers [`Self::keep_filter`] with `keep`, so a test can give a table
+    /// a filter that cannot be evaluated.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn answering(mut self, keep: Expr) -> Self {
+        self.keep = Some(keep);
         self
     }
 
@@ -165,6 +180,10 @@ impl TimeRetentionFilterBuilder {
     /// are compared as they are stored.
     #[must_use]
     pub fn keep_filter(&self) -> Expr {
+        #[cfg(test)]
+        if let Some(keep) = &self.keep {
+            return keep.clone();
+        }
         let cutoff_nanos = self.cutoff_nanos();
         date_comparison(
             &self.column_name,

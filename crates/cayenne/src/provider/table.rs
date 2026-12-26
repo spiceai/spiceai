@@ -57827,7 +57827,7 @@ impl CayenneTableProvider {
             }
             for batch in self.visible_mem_tier_batches(&shard, None)? {
                 rows.removed = rows.removed.saturating_add(batch.num_rows() as u64);
-                let shown = Self::shown_row_count(&batch, shown.as_ref());
+                let shown = self.shown_row_count(&batch, shown.as_ref())?;
                 rows.shown = rows.shown.saturating_add(shown as u64);
             }
         }
@@ -57996,7 +57996,7 @@ impl CayenneTableProvider {
                     match visible {
                         Some(visible) => (
                             visible.num_rows(),
-                            Self::shown_row_count(&visible, shown.as_ref()),
+                            self.shown_row_count(&visible, shown.as_ref())?,
                         ),
                         None => (0, 0),
                     }
@@ -60912,12 +60912,12 @@ impl CayenneTableProvider {
                     let (kept, removed_rows) =
                         self.remove_inlined_rows_matching(visible_batch, &physical_filters)?;
                     entry_matched_rows += removed_rows;
-                    shown_deleted_rows += Self::shown_rows_removed(
+                    shown_deleted_rows += self.shown_rows_removed(
                         &visible,
                         kept.as_ref(),
                         removed_rows,
                         shown.as_ref(),
-                    );
+                    )?;
                     if let Some(batch) = kept {
                         remaining_rows += batch.num_rows();
                         rewritten_batches.push(batch);
@@ -60950,12 +60950,12 @@ impl CayenneTableProvider {
                         ))
                     })?;
                 entry_matched_rows += removed_rows;
-                shown_deleted_rows += Self::shown_rows_removed(
+                shown_deleted_rows += self.shown_rows_removed(
                     &visible,
                     filtered_batch.as_ref(),
                     removed_rows,
                     shown.as_ref(),
-                );
+                )?;
                 if let Some(batch) = filtered_batch {
                     remaining_rows += batch.num_rows();
                     rewritten_batches.push(batch);
@@ -61005,6 +61005,12 @@ impl CayenneTableProvider {
 
     /// `shown`, a delete's shown filter, planned to be asked of rows laid out
     /// as the table's schema: inline rows and the rows of the in-memory tier.
+    ///
+    /// # Errors
+    ///
+    /// A filter that fails with no row to ask
+    /// ([`crate::provider::delete::ShownFilter::answers_for_no_row`]), before
+    /// the delete reads a row.
     fn plan_shown_filter(
         &self,
         shown: Option<&Expr>,
@@ -61013,40 +61019,68 @@ impl CayenneTableProvider {
             return Ok(None);
         };
         let types = DFSchema::try_from(self.table_schema().as_ref().clone())?;
-        crate::provider::delete::ShownFilter::plan(shown, &types, |shown| {
-            let coerced = self.coerce_filters_for_inlined_delete(std::slice::from_ref(shown))?;
-            Ok(self
-                .build_physical_filters_for_inlined_delete(&coerced)?
-                .pop())
-        })
+        let planned = crate::provider::delete::ShownFilter::plan(
+            shown,
+            &types,
+            |shown| -> datafusion_common::Result<_> {
+                let coerced =
+                    self.coerce_filters_for_inlined_delete(std::slice::from_ref(shown))?;
+                Ok(self
+                    .build_physical_filters_for_inlined_delete(&coerced)?
+                    .pop())
+            },
+        )?;
+        if let Some(planned) = &planned {
+            planned.answers_for_no_row(&self.table_schema(), self.table_name())?;
+        }
+        Ok(planned)
     }
 
     /// How many rows of `batch` a delete counts as shown by `shown`
     /// ([`crate::provider::delete::ShownFilter::counts`]): every row with no
     /// filter.
+    ///
+    /// # Errors
+    ///
+    /// A filter that fails with no row to ask.
     fn shown_row_count(
+        &self,
         batch: &RecordBatch,
         shown: Option<&crate::provider::delete::ShownFilter>,
-    ) -> usize {
+    ) -> Result<usize> {
         let Some(shown) = shown else {
-            return batch.num_rows();
+            return Ok(batch.num_rows());
         };
-        shown.counts(batch, &AtomicU64::new(0)).true_count()
+        shown
+            .counts(batch, &AtomicU64::new(0))
+            .map(|counts| counts.true_count())
+            .map_err(|source| Error::UnevaluableRetentionFilter {
+                table: self.table_name().to_string(),
+                source,
+            })
     }
 
     /// Of the `removed` rows a delete took out of `before`, leaving `after`,
     /// how many `shown` is TRUE for: all of them with no filter.
+    ///
+    /// # Errors
+    ///
+    /// A filter that fails with no row to ask.
     fn shown_rows_removed(
+        &self,
         before: &RecordBatch,
         after: Option<&RecordBatch>,
         removed: usize,
         shown: Option<&crate::provider::delete::ShownFilter>,
-    ) -> usize {
+    ) -> Result<usize> {
         if shown.is_none() || removed == 0 {
-            return removed;
+            return Ok(removed);
         }
-        let left = after.map_or(0, |after| Self::shown_row_count(after, shown));
-        Self::shown_row_count(before, shown).saturating_sub(left)
+        let left = match after {
+            Some(after) => self.shown_row_count(after, shown)?,
+            None => 0,
+        };
+        Ok(self.shown_row_count(before, shown)?.saturating_sub(left))
     }
 
     fn coerce_filters_for_inlined_delete(
@@ -105881,6 +105915,82 @@ mod tests {
                 .await
                 .expect("the delete runs"),
         )
+    }
+
+    /// A `DELETE` statement on a table whose filter of the period cannot be
+    /// evaluated, whatever the rows are, fails with an error that names the
+    /// table and the cause, and removes no row: with no key and with a key,
+    /// with the rows in a data file and inline.
+    ///
+    /// The filter compares the time with a text that is no time, read as a
+    /// timestamp by a function: it fails with no row to ask. A filter that
+    /// reads the text with a cast never reaches a delete, as simplifying it
+    /// fails.
+    #[tokio::test]
+    async fn a_delete_statement_fails_when_the_filter_of_its_period_cannot_be_evaluated() {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::TimeUnit;
+        use datafusion::functions::datetime::expr_fn::to_timestamp_nanos;
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::{col, lit};
+        use util::session_state::with_statement_delete;
+
+        const CUTOFF_SECONDS: i64 = 1_577_836_800;
+        let time = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        let mut wrong = Vec::new();
+        for key in [FixedCutoffKey::None, FixedCutoffKey::Upsert] {
+            for inline in [false, true] {
+                let ctx = SessionContext::new();
+                let name = format!("no_answer_for_no_row_{key:?}_{inline}").to_lowercase();
+                let (mut provider, catalog, _dir) = create_table_with_a_fixed_cutoff_in(
+                    &name,
+                    time.clone(),
+                    None,
+                    (CUTOFF_SECONDS + 3600) * 1_000_000_000,
+                    ctx.runtime_env(),
+                    rows_inline_or_in_files(inline),
+                    key,
+                )
+                .await;
+                let after = (CUTOFF_SECONDS + 86_400) * 1_000_000_000;
+                let times = arrow::compute::cast(&Int64Array::from(vec![after; 3]), &time)
+                    .expect("times of the type");
+                insert_time_files(&provider, &[(1, times)]).await;
+                provider.time_retention_filter_builder = provider
+                    .time_retention_filter_builder
+                    .take()
+                    .map(|builder| {
+                        builder.answering(
+                            col("t")
+                                .gt_eq(to_timestamp_nanos(vec![lit("not-a-date")]))
+                                .or(col("t").is_null()),
+                        )
+                    });
+
+                let statement =
+                    SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+                let outcome = match provider
+                    .delete_from(&statement.state(), vec![col("id").gt(lit(0_i64))])
+                    .await
+                {
+                    Ok(plan) => collect(plan, statement.task_ctx())
+                        .await
+                        .map(|batches| update_count(&batches))
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                let refused = outcome.as_ref().is_err_and(|failure| {
+                    failure.contains(&format!(
+                        "Failed to delete from table '{name}' (Cayenne): the filter of the table's retention period cannot be evaluated: "
+                    )) && failure.contains("not-a-date")
+                });
+                let stored = stored_ids(&catalog, &name, &ctx).await;
+                if !refused || stored != [1, 2, 3] {
+                    wrong.push(format!("{name}: {outcome:?}, stored {stored:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} of 4 tables: {wrong:#?}", wrong.len());
     }
 
     /// Inserts each `(first id, times)` as one data file of consecutive ids.

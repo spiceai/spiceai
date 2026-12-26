@@ -332,6 +332,17 @@ pub enum Error {
     #[snafu(display("Internal error in table '{table}': {message}"))]
     Internal { table: String, message: String },
 
+    /// The filter of a table's retention period, by which a `DELETE` counts
+    /// the rows it removes that a scan shows, fails with no row to ask: it
+    /// fails whatever the rows are, and no row's value is the cause.
+    #[snafu(display(
+        "Failed to delete from table '{table}' (Cayenne): the filter of the table's retention period cannot be evaluated: {source}"
+    ))]
+    UnevaluableRetentionFilter {
+        table: String,
+        source: datafusion_common::DataFusionError,
+    },
+
     /// The process reached its open file limit. Client connections and every other
     /// open file count against the same limit, so the message names it and keeps
     /// the operating system's error rather than blaming acceleration files alone.
