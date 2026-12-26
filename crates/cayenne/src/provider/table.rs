@@ -57798,7 +57798,10 @@ impl CayenneTableProvider {
     ///
     /// Beside the rows dropped it counts those of them `shown`, the delete's
     /// shown filter, is TRUE for: all of them with no filter.
-    pub(crate) async fn purge_mem_tier_rows(&self, shown: Option<&Expr>) -> Result<DeletedRows> {
+    pub(crate) async fn purge_mem_tier_rows(
+        &self,
+        shown: Option<&crate::provider::delete::StatementShownFilter>,
+    ) -> Result<DeletedRows> {
         if self.mem_tier.is_empty() {
             return Ok(DeletedRows::default());
         }
@@ -57912,7 +57915,7 @@ impl CayenneTableProvider {
     pub(crate) async fn delete_mem_tier_rows(
         &self,
         filters: &[Expr],
-        shown: Option<&Expr>,
+        shown: Option<&crate::provider::delete::StatementShownFilter>,
     ) -> datafusion_common::Result<DeletedRows> {
         if !self.is_memory_resident_mode() || self.mem_tier.is_empty() {
             return Ok(DeletedRows::default());
@@ -60833,7 +60836,7 @@ impl CayenneTableProvider {
     pub(crate) async fn prepare_inlined_rows_matching_filters(
         &self,
         filters: &[Expr],
-        shown: Option<&Expr>,
+        shown: Option<&crate::provider::delete::StatementShownFilter>,
     ) -> datafusion_common::Result<(InlinedDataRewrite, DeletedRows)> {
         let position_based = self.pk_deletion_strategy.is_position_based();
         let inlined_data = self
@@ -61011,17 +61014,13 @@ impl CayenneTableProvider {
     /// filter cannot be evaluated ([`Self::counted_retention_keep_filter`])
     /// the statement counts every row it removes, as with no period, and one
     /// warning names the table and the cause.
-    pub(crate) fn shown_filter_of_a_delete(&self) -> Option<Expr> {
+    pub(crate) fn shown_filter_of_a_delete(
+        &self,
+    ) -> Option<crate::provider::delete::StatementShownFilter> {
         match self.counted_retention_keep_filter() {
             Ok(filter) => filter,
-            Err(cause) => {
-                tracing::warn!(
-                    "{}",
-                    crate::provider::delete::uncounted_retention_filter_warning(
-                        self.table_name(),
-                        &cause
-                    )
-                );
+            Err(warning) => {
+                tracing::warn!("{warning}");
                 None
             }
         }
@@ -61032,26 +61031,40 @@ impl CayenneTableProvider {
     ///
     /// # Errors
     ///
-    /// A filter that cannot be written or planned for the stored schema, and
-    /// one that fails with no row to ask
+    /// The warning of a statement whose filter cannot be written or planned
+    /// for the stored schema, or fails with no row to ask
     /// ([`crate::provider::delete::ShownFilter::answers_for_no_row`]): it
     /// fails whatever the rows are, so no row has a count by it.
-    fn counted_retention_keep_filter(&self) -> datafusion_common::Result<Option<Expr>> {
-        let schema = self.table_schema();
-        let Some(filter) = self.retention_keep_filter(&schema)? else {
+    fn counted_retention_keep_filter(
+        &self,
+    ) -> std::result::Result<Option<crate::provider::delete::StatementShownFilter>, String> {
+        let warning = |cause: &dyn std::fmt::Display| {
+            crate::provider::delete::uncounted_retention_filter_warning(self.table_name(), cause)
+        };
+        let filter = self
+            .retention_keep_filter(&self.table_schema())
+            .map_err(|cause| warning(&cause))?;
+        let Some(filter) = filter else {
             return Ok(None);
         };
-        if let Some(planned) = self.plan_shown_filter(Some(&filter))? {
-            planned.answers_for_no_row(&schema)?;
+        let shown = crate::provider::delete::StatementShownFilter::new(filter);
+        if let Some(planned) = self
+            .plan_shown_filter(Some(&shown))
+            .map_err(|cause| warning(&cause))?
+        {
+            planned
+                .answers_for_no_row(&self.table_schema())
+                .map_err(|cause| warning(&cause))?;
         }
-        Ok(Some(filter))
+        Ok(Some(shown))
     }
 
     /// `shown`, a delete's shown filter, planned to be asked of rows laid out
     /// as the table's schema: inline rows and the rows of the in-memory tier.
+    /// `None` for no filter.
     fn plan_shown_filter(
         &self,
-        shown: Option<&Expr>,
+        shown: Option<&crate::provider::delete::StatementShownFilter>,
     ) -> datafusion_common::Result<Option<crate::provider::delete::ShownFilter>> {
         let Some(shown) = shown else {
             return Ok(None);
@@ -105952,7 +105965,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delete_statement_counts_the_rows_it_removes_when_the_filter_of_its_period_cannot_be_evaluated()
      {
-        use crate::provider::delete::{ShownFilterAsks, uncounted_retention_filter_warning};
+        use crate::provider::delete::ShownFilterAsks;
         use arrow::datatypes::TimeUnit;
         use datafusion::functions::datetime::expr_fn::to_timestamp_micros;
         use datafusion::prelude::SessionConfig;
@@ -106017,10 +106030,10 @@ mod tests {
                         .is_ok();
                     let warning = match provider.counted_retention_keep_filter() {
                         Ok(filter) => format!("no warning: the filter is {filter:?}"),
-                        Err(cause) => uncounted_retention_filter_warning(&name, &cause),
+                        Err(warning) => warning,
                     };
                     let warned = warning.starts_with(&format!(
-                        "Failed to evaluate the filter of the retention period of table '{name}' (Cayenne), so the number of rows this DELETE reports includes rows the retention period may hide from queries. Every row the DELETE matches is deleted."
+                        "Failed to evaluate the `retention_period` filter of table '{name}' (Cayenne), so the number of rows this DELETE reports includes rows that queries no longer return. Every row the DELETE matches is deleted."
                     )) && warning.contains("not-a-date");
                     let counted_by = provider.shown_filter_of_a_delete();
 
@@ -106070,10 +106083,185 @@ mod tests {
         assert!(wrong.is_empty(), "{} of 18 tables: {wrong:#?}", wrong.len());
     }
 
+    /// Each part of a delete (the sink of the data files, the inline rows, the
+    /// in-memory tier), given a shown filter that fails with no row to ask,
+    /// counts every row it removes and tells the statement, whose warning then
+    /// names the table and the cause. Given the filter of the period it counts
+    /// the rows a scan shows, and the statement has no warning.
+    ///
+    /// A statement asks its filter before any part runs
+    /// ([`CayenneTableProvider::shown_filter_of_a_delete`]), so each part is
+    /// driven here by itself. Ids 1 and 2 are after the cutoff, id 3 has no
+    /// time and id 4 is before the cutoff: a scan shows three of the four rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_part_of_a_delete_that_cannot_count_by_its_filter_counts_every_row_and_tells_the_statement()
+     {
+        use crate::provider::delete::{DeletedRows, StatementShownFilter};
+        use datafusion::functions::datetime::expr_fn::to_timestamp_micros;
+        use datafusion_expr::{col, lit};
+
+        let rows = [(1, Some(10)), (2, Some(20)), (3, None), (4, Some(-10))];
+        let filters = vec![col("id").gt(lit(0_i64))];
+        let mut parts = 0;
+        let mut wrong = Vec::new();
+        for fails in [true, false] {
+            for kept_in in [RowsKeptIn::Files, RowsKeptIn::Inline, RowsKeptIn::Memory] {
+                for key in [FixedCutoffKey::None, FixedCutoffKey::Upsert] {
+                    parts += 1;
+                    let ctx = SessionContext::new();
+                    let name = format!("part_{kept_in:?}_{key:?}_{fails}").to_lowercase();
+                    let (provider, _catalog, _dir) =
+                        create_table_that_keeps_rows_in(&name, kept_in, key, &ctx).await;
+                    write_rows_kept_in(&provider, kept_in, &rows).await;
+                    let filter = if fails {
+                        col("t")
+                            .gt_eq(to_timestamp_micros(vec![lit("not-a-date")]))
+                            .or(col("t").is_null())
+                    } else {
+                        provider
+                            .retention_keep_filter(&provider.table_schema())
+                            .expect("the filter of the period")
+                            .expect("a period")
+                    };
+                    let statement = StatementShownFilter::new(filter);
+                    let deleted = match kept_in {
+                        RowsKeptIn::Files => provider
+                            .build_deletion_vector_sink(&filters, None, DeletionRequestSource::User)
+                            .await
+                            .expect("the sink")
+                            .with_shown_filter(Some(statement.clone()))
+                            .prepare_delete()
+                            .await
+                            .expect("the sink prepares the delete")
+                            .expect("rows to delete")
+                            .deleted_rows(),
+                        RowsKeptIn::Inline => {
+                            provider
+                                .prepare_inlined_rows_matching_filters(&filters, Some(&statement))
+                                .await
+                                .expect("the inline rows")
+                                .1
+                        }
+                        RowsKeptIn::Memory => provider
+                            .delete_mem_tier_rows(&filters, Some(&statement))
+                            .await
+                            .expect("the in-memory tier"),
+                    };
+                    let warning = statement.uncounted_warning(&name);
+                    let expected = if fails {
+                        DeletedRows {
+                            removed: 4,
+                            shown: 4,
+                        }
+                    } else {
+                        DeletedRows {
+                            removed: 4,
+                            shown: 3,
+                        }
+                    };
+                    let warned = match &warning {
+                        Some(warning) => {
+                            fails
+                                && warning.starts_with(&format!(
+                                    "Failed to evaluate the `retention_period` filter of table '{name}' (Cayenne), so the number of rows this DELETE reports includes rows that queries no longer return. Every row the DELETE matches is deleted."
+                                ))
+                                && warning.contains("not-a-date")
+                        }
+                        None => !fails,
+                    };
+                    if deleted != expected || !warned {
+                        wrong.push(format!("{name}: {deleted:?}; warning {warning:?}"));
+                    }
+                }
+            }
+        }
+        assert_eq!(parts, 12);
+        assert!(wrong.is_empty(), "{} of 12 parts: {wrong:#?}", wrong.len());
+    }
+
+    /// The types the time column of a retention period can have, a time of
+    /// day apart.
+    fn time_column_types() -> Vec<DataType> {
+        use arrow::datatypes::TimeUnit;
+
+        let mut types = vec![
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64,
+            DataType::Float16,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Date32,
+            DataType::Date64,
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+        ];
+        for unit in [
+            TimeUnit::Second,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+            TimeUnit::Nanosecond,
+        ] {
+            types.push(DataType::Timestamp(unit, None));
+            types.push(DataType::Timestamp(unit, Some("UTC".into())));
+        }
+        types
+    }
+
+    /// A table of an id and a time column `t` of the type `time`.
+    fn schema_with_time_column(time: &DataType) -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("t", time.clone(), true),
+        ]))
+    }
+
+    /// Every widening of a time column a live schema change allows, of the
+    /// narrow types `narrow` takes: each pair of [`time_column_types`] that
+    /// `classify` makes a widening. A widening allowed later is one of them.
+    fn time_column_widenings(narrow: impl Fn(&DataType) -> bool) -> Vec<(DataType, DataType)> {
+        let types = time_column_types();
+        let mut widenings = Vec::new();
+        for from in types.iter().filter(|from| narrow(from)) {
+            for to in &types {
+                if matches!(
+                    classify(
+                        &schema_with_time_column(from),
+                        &schema_with_time_column(to),
+                        &EvolutionContext {
+                            constraint_columns: &[],
+                        },
+                    ),
+                    SchemaEvolution::Widening(_)
+                ) {
+                    widenings.push((from.clone(), to.clone()));
+                }
+            }
+        }
+        widenings
+    }
+
+    /// The seconds in one unit of an epoch column that is widened from
+    /// `narrow`: the unit in which the type holds the year 2020 exactly.
+    fn epoch_unit_seconds(narrow: &DataType) -> i64 {
+        match narrow {
+            DataType::Int8 | DataType::UInt8 | DataType::Float16 => 365 * 86_400,
+            DataType::Int16 | DataType::UInt16 | DataType::Float32 => 86_400,
+            _ => 1,
+        }
+    }
+
     /// The time column of a table with a retention period is widened while the
-    /// table is open. From the first statement after the widening a scan shows,
-    /// and a `DELETE` statement counts, the rows they show and count once the
-    /// table is opened again.
+    /// table is open, for each of `widenings`. From the first statement after
+    /// the widening a scan shows, and a `DELETE` statement counts, the rows
+    /// they show and count once the table is opened again. Returns each table
+    /// that does not, and why.
     ///
     /// The cutoff is 2020-01-01T09:30:00Z. Before the widening the table takes
     /// id 1 (thirty days before the cutoff), id 2 (thirty days after it) and
@@ -106084,14 +106272,15 @@ mod tests {
     /// the file that stores the narrow one, and id 7, a `Date64` of the cutoff's
     /// day, is one no bound in whole days keeps.
     ///
-    /// A timestamp's unit is widened too; its filter holds no unit.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_scan_and_a_delete_statement_agree_after_the_time_column_is_widened() {
+    /// An epoch column counts in a unit its narrow type holds the year 2020
+    /// in ([`epoch_unit_seconds`]): its rows are thirty units before and
+    /// after the cutoff's unit, and id 7 one unit later still.
+    async fn tables_wrong_after_their_time_column_is_widened(
+        widenings: &[(DataType, DataType)],
+    ) -> Vec<String> {
         use arrow::array::{
-            ArrayRef, Date32Array, Date64Array, Int32Array, Int64Array, StringArray,
-            TimestampMillisecondArray, TimestampSecondArray,
+            ArrayRef, Date32Array, Date64Array, Int64Array, StringArray, TimestampSecondArray,
         };
-        use arrow::datatypes::TimeUnit;
         use datafusion::prelude::SessionConfig;
         use datafusion_expr::{col, lit};
         use util::session_state::with_statement_delete;
@@ -106099,11 +106288,27 @@ mod tests {
         const CUTOFF_SECONDS: i64 = 1_577_871_000;
         const THIRTY_DAYS: i64 = 30 * 86_400;
 
-        /// `seconds` of the unix epoch as a column of `time`.
-        fn times(time: &DataType, seconds: &[Option<i64>]) -> ArrayRef {
-            let scaled = |by: i64| -> Vec<Option<i64>> {
-                seconds.iter().map(|s| s.map(|s| s * by)).collect()
-            };
+        /// Writes `batch` to a table that keeps its rows in `kept_in`.
+        async fn write(provider: &CayenneTableProvider, kept_in: RowsKeptIn, batch: RecordBatch) {
+            if kept_in == RowsKeptIn::Memory {
+                let bytes = batch.get_array_memory_size() as u64;
+                provider
+                    .write_batches_memory_mode(
+                        vec![batch],
+                        bytes,
+                        false,
+                        &crate::provider::on_conflict::OnConflictDeletions::default(),
+                    )
+                    .await
+                    .expect("rows written to memory");
+            } else {
+                insert_batch(provider, batch).await;
+            }
+        }
+
+        /// `seconds` of the unix epoch as a column of `time`, an epoch column
+        /// in units of `unit` seconds.
+        fn times(time: &DataType, seconds: &[Option<i64>], unit: i64) -> ArrayRef {
             match time {
                 DataType::Date32 => Arc::new(Date32Array::from(
                     seconds
@@ -106111,21 +106316,18 @@ mod tests {
                         .map(|s| s.map(|s| i32::try_from(s.div_euclid(86_400)).expect("a day")))
                         .collect::<Vec<_>>(),
                 )),
-                DataType::Date64 => Arc::new(Date64Array::from(scaled(1_000))),
-                DataType::Timestamp(TimeUnit::Second, None) => {
-                    Arc::new(TimestampSecondArray::from(scaled(1)))
-                }
-                DataType::Timestamp(TimeUnit::Millisecond, None) => {
-                    Arc::new(TimestampMillisecondArray::from(scaled(1_000)))
-                }
-                DataType::Int32 => Arc::new(Int32Array::from(
+                DataType::Date64 => Arc::new(Date64Array::from(
                     seconds
                         .iter()
-                        .map(|s| s.map(|s| i32::try_from(s).expect("fits")))
+                        .map(|s| s.map(|s| s * 1_000))
                         .collect::<Vec<_>>(),
                 )),
-                DataType::Int64 => Arc::new(Int64Array::from(scaled(1))),
-                text => arrow::compute::cast(
+                DataType::Timestamp(_, zone) => arrow::compute::cast(
+                    &TimestampSecondArray::from(seconds.to_vec()).with_timezone_opt(zone.clone()),
+                    time,
+                )
+                .expect("timestamps of the type"),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => arrow::compute::cast(
                     &StringArray::from(
                         seconds
                             .iter()
@@ -106138,9 +106340,37 @@ mod tests {
                             })
                             .collect::<Vec<_>>(),
                     ),
-                    text,
+                    time,
                 )
                 .expect("texts of the type"),
+                epoch => {
+                    let units = seconds
+                        .iter()
+                        .map(|s| {
+                            s.map(|s| {
+                                assert_eq!(s % unit, 0, "{s} is whole units of {unit} seconds");
+                                s / unit
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    let column = arrow::compute::cast_with_options(
+                        &Int64Array::from(units.clone()),
+                        epoch,
+                        &arrow::compute::CastOptions {
+                            safe: false,
+                            ..Default::default()
+                        },
+                    )
+                    .expect("units of the type");
+                    // The type holds each time exactly.
+                    let back = arrow::compute::cast(&column, &DataType::Int64).expect("units");
+                    assert_eq!(
+                        back.as_any().downcast_ref::<Int64Array>(),
+                        Some(&Int64Array::from(units)),
+                        "{epoch} holds the times"
+                    );
+                    column
+                }
             }
         }
 
@@ -106204,42 +106434,42 @@ mod tests {
         }
 
         let now_nanos = (CUTOFF_SECONDS + 3600) * 1_000_000_000;
-        let widenings: [(&str, DataType, DataType, Option<u128>); 5] = [
-            ("date32_to_date64", DataType::Date32, DataType::Date64, None),
-            (
-                "utf8_to_large_utf8",
-                DataType::Utf8,
-                DataType::LargeUtf8,
-                None,
-            ),
-            (
-                "utf8_to_utf8_view",
-                DataType::Utf8,
-                DataType::Utf8View,
-                None,
-            ),
-            (
-                "int32_to_int64_seconds",
-                DataType::Int32,
-                DataType::Int64,
-                Some(1_000_000_000),
-            ),
-            (
-                "timestamp_s_to_ms",
-                DataType::Timestamp(TimeUnit::Second, None),
-                DataType::Timestamp(TimeUnit::Millisecond, None),
-                None,
-            ),
-        ];
-        let mut cases = 0;
         let mut wrong = Vec::new();
-        for (widening, narrow, wide, scale) in widenings {
+        for (narrow, wide) in widenings {
+            // An epoch column counts in whole units; the others in seconds.
+            let (unit, scale) = if narrow.is_numeric() {
+                let unit = epoch_unit_seconds(narrow);
+                (
+                    unit,
+                    Some(u128::try_from(unit).expect("a unit") * 1_000_000_000),
+                )
+            } else {
+                (1, None)
+            };
+            let (before, after, later) = if unit == 1 {
+                (
+                    CUTOFF_SECONDS - THIRTY_DAYS,
+                    CUTOFF_SECONDS + THIRTY_DAYS,
+                    CUTOFF_SECONDS + 7200,
+                )
+            } else {
+                let cutoff_unit = CUTOFF_SECONDS.div_euclid(unit) * unit;
+                (
+                    cutoff_unit - 30 * unit,
+                    cutoff_unit + 30 * unit,
+                    cutoff_unit + 31 * unit,
+                )
+            };
             for key in [FixedCutoffKey::None, FixedCutoffKey::Upsert] {
-                for inline in [false, true] {
+                for kept_in in [RowsKeptIn::Files, RowsKeptIn::Inline] {
                     for reopened in [false, true] {
-                        cases += 1;
-                        let name = format!("widened_{widening}_{key:?}_{inline}_{reopened}")
-                            .to_lowercase();
+                        if kept_in == RowsKeptIn::Memory && reopened {
+                            continue;
+                        }
+                        let name =
+                            format!("widened_{narrow}_to_{wide}_{key:?}_{kept_in:?}_{reopened}")
+                                .to_lowercase()
+                                .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
                         let ctx = SessionContext::new();
                         let (provider, catalog, _dir) = create_table_with_a_fixed_cutoff_in(
                             &name,
@@ -106247,24 +106477,27 @@ mod tests {
                             scale,
                             now_nanos,
                             ctx.runtime_env(),
-                            rows_inline_or_in_files(inline),
+                            match kept_in {
+                                RowsKeptIn::Memory => VortexConfig {
+                                    memory_mode: true,
+                                    cdc_mem_tier_shards: 1,
+                                    ..VortexConfig::default()
+                                },
+                                kept_in => rows_inline_or_in_files(kept_in == RowsKeptIn::Inline),
+                            },
                             key,
                         )
                         .await;
                         let narrow_schema = Arc::clone(&provider.table_metadata.schema);
-                        let wide_schema = Arc::new(Schema::new(vec![
-                            Field::new("id", DataType::Int64, false),
-                            Field::new("t", wide.clone(), true),
-                        ]));
-                        let before = Some(CUTOFF_SECONDS - THIRTY_DAYS);
-                        let after = Some(CUTOFF_SECONDS + THIRTY_DAYS);
-                        insert_batch(
+                        let wide_schema = schema_with_time_column(wide);
+                        write(
                             &provider,
+                            kept_in,
                             RecordBatch::try_new(
                                 Arc::clone(&narrow_schema),
                                 vec![
                                     Arc::new(Int64Array::from(vec![1, 2, 3])),
-                                    times(&narrow, &[before, after, None]),
+                                    times(narrow, &[Some(before), Some(after), None], unit),
                                 ],
                             )
                             .expect("rows of the narrow type"),
@@ -106283,22 +106516,24 @@ mod tests {
                             .evolve_schema_live(&plan)
                             .await
                             .expect("time column widened");
-                        insert_batch(
+                        write(
                             &provider,
+                            kept_in,
                             RecordBatch::try_new(
                                 Arc::clone(&wide_schema),
                                 vec![
                                     Arc::new(Int64Array::from(vec![4, 5, 6, 7])),
                                     times(
-                                        &wide,
-                                        &[before, after, None, Some(CUTOFF_SECONDS + 7200)],
+                                        wide,
+                                        &[Some(before), Some(after), None, Some(later)],
+                                        unit,
                                     ),
                                 ],
                             )
                             .expect("rows of the wide type"),
                         )
                         .await;
-                        let provider = if reopened {
+                        let mut provider = if reopened {
                             drop(provider);
                             CayenneTableProviderBuilder::new(
                                 Arc::clone(&catalog),
@@ -106323,9 +106558,14 @@ mod tests {
 
                         // The rows of the narrow type are in a data file by now:
                         // the widening wrote the inline rows out. Those of the
-                        // wide type are in a second file, or inline.
+                        // wide type are in a second file, or inline. A table
+                        // that keeps its rows in memory has no data file.
                         let scan = shown(&provider).await;
-                        let files = if inline { 1 } else { 2 };
+                        let files = match kept_in {
+                            RowsKeptIn::Files => 2,
+                            RowsKeptIn::Inline => 1,
+                            RowsKeptIn::Memory => 0,
+                        };
                         if scan != Ok((files, vec![2, 3, 5, 6, 7])) {
                             wrong.push(format!(
                                 "{name}: a scan reads and shows {scan:?}, not {files} files and [2, 3, 5, 6, 7]"
@@ -106335,7 +106575,13 @@ mod tests {
                         if count != Ok(5) {
                             wrong.push(format!("{name}: a DELETE of every row counts {count:?}"));
                         }
-                        let stored = stored_ids(&catalog, &name, &ctx).await;
+                        let stored = if kept_in == RowsKeptIn::Memory {
+                            // With no period a scan shows every row the table holds.
+                            provider.time_retention_filter_builder = None;
+                            scan_ids(&provider).await
+                        } else {
+                            stored_ids(&catalog, &name, &ctx).await
+                        };
                         if !stored.is_empty() {
                             wrong.push(format!("{name}: the DELETE left {stored:?}"));
                         }
@@ -106343,8 +106589,62 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cases, 40);
-        assert!(wrong.is_empty(), "{} failures: {wrong:#?}", wrong.len());
+        wrong
+    }
+
+    /// [`tables_wrong_after_their_time_column_is_widened`] of the `widenings`
+    /// `classify` allows of the narrow types `narrow` takes: none is wrong.
+    async fn assert_scans_and_deletes_agree_after_widenings(
+        widenings: usize,
+        narrow: impl Fn(&DataType) -> bool,
+    ) {
+        let allowed = time_column_widenings(narrow);
+        assert_eq!(allowed.len(), widenings, "{allowed:?}");
+        let wrong = tables_wrong_after_their_time_column_is_widened(&allowed).await;
+        assert!(
+            wrong.is_empty(),
+            "{} failures of {} tables: {wrong:#?}",
+            wrong.len(),
+            allowed.len() * 8
+        );
+    }
+
+    /// A date, a text and a timestamp time column: `Date32` to `Date64`,
+    /// `Utf8` to `LargeUtf8` and to `Utf8View`, and a timestamp to each finer
+    /// unit but nanoseconds, with and without a zone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scan_and_a_delete_statement_agree_after_the_time_column_is_widened() {
+        assert_scans_and_deletes_agree_after_widenings(9, |narrow| !narrow.is_numeric()).await;
+    }
+
+    /// An epoch time column of one byte, widened to each wider whole number
+    /// and float.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scan_and_a_delete_statement_agree_after_an_epoch_of_one_byte_is_widened() {
+        assert_scans_and_deletes_agree_after_widenings(13, |narrow| {
+            narrow.is_numeric() && narrow.primitive_width() == Some(1)
+        })
+        .await;
+    }
+
+    /// An epoch time column of two bytes, widened to each wider whole number
+    /// and float.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scan_and_a_delete_statement_agree_after_an_epoch_of_two_bytes_is_widened() {
+        assert_scans_and_deletes_agree_after_widenings(12, |narrow| {
+            narrow.is_numeric() && narrow.primitive_width() == Some(2)
+        })
+        .await;
+    }
+
+    /// An epoch time column of four bytes or more, widened to each wider
+    /// whole number and float.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scan_and_a_delete_statement_agree_after_an_epoch_of_four_bytes_is_widened() {
+        assert_scans_and_deletes_agree_after_widenings(6, |narrow| {
+            narrow.is_numeric() && narrow.primitive_width().is_some_and(|width| width >= 4)
+        })
+        .await;
     }
 
     /// A scan keeps its rows by a filter of the type its view reads the time

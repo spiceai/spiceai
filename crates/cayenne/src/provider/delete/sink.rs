@@ -99,8 +99,8 @@ use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
 use futures::StreamExt;
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex as TokioMutex;
 
 // Position-based deletion methods implemented in sink/position_based.rs
@@ -266,8 +266,56 @@ pub(crate) fn uncounted_retention_filter_warning(
     cause: &dyn std::fmt::Display,
 ) -> String {
     format!(
-        "Failed to evaluate the filter of the retention period of table '{table}' (Cayenne), so the number of rows this DELETE reports includes rows the retention period may hide from queries. Every row the DELETE matches is deleted. This is a bug; report it at https://github.com/spiceai/spiceai/issues. Cause: {cause}"
+        "Failed to evaluate the `retention_period` filter of table '{table}' (Cayenne), so the number of rows this DELETE reports includes rows that queries no longer return. Every row the DELETE matches is deleted. This is a bug; report it at https://github.com/spiceai/spiceai/issues. Cause: {cause}"
     )
+}
+
+/// A `DELETE` statement's shown filter: the filter scans keep rows by, by
+/// which the statement counts the rows it removes, with what the statement
+/// met where a part of it could not count by it.
+///
+/// A statement removes rows from more than one place (data files, inline
+/// rows, the in-memory tier), and each plans the filter for the rows it
+/// reads. A part that asks the filter of rows it fails on, and finds that it
+/// fails with no row to ask too, counts each of those rows and says so here
+/// ([`rows_asked_in_halves`]). The statement logs [`Self::uncounted_warning`]
+/// once, whichever parts said so.
+#[derive(Debug, Clone)]
+pub(crate) struct StatementShownFilter {
+    filter: Expr,
+    /// The failure of the filter with no row to ask, as a part of the
+    /// statement first met it.
+    uncounted: Arc<OnceLock<String>>,
+}
+
+impl StatementShownFilter {
+    pub(crate) fn new(filter: Expr) -> Self {
+        Self {
+            filter,
+            uncounted: Arc::default(),
+        }
+    }
+
+    pub(crate) fn filter(&self) -> &Expr {
+        &self.filter
+    }
+
+    /// The same statement's filter written as `filter`, for a part that plans
+    /// it in another form.
+    fn written_as(&self, filter: Expr) -> Self {
+        Self {
+            filter,
+            uncounted: Arc::clone(&self.uncounted),
+        }
+    }
+
+    /// The warning the statement on `table` logs, once: `None` when every
+    /// part of it counted by the filter.
+    pub(crate) fn uncounted_warning(&self, table: &str) -> Option<String> {
+        self.uncounted
+            .get()
+            .map(|cause| uncounted_retention_filter_warning(table, cause))
+    }
 }
 
 /// A delete's shown filter ([`CayenneDeletionSink::with_shown_filter`]),
@@ -288,14 +336,17 @@ pub(crate) struct ShownFilterAsks {
 }
 
 impl ShownRows {
-    /// `filter`, already coerced to the table's types, planned against
+    /// `shown`, already coerced to the table's types, planned against
     /// `schema`, the columns a scan returns; `None` for no filter.
-    fn plan(filter: Option<&Expr>, schema: &SchemaRef) -> super::super::Result<Option<Self>> {
-        let Some(filter) = filter else {
+    fn plan(
+        shown: Option<&StatementShownFilter>,
+        schema: &SchemaRef,
+    ) -> super::super::Result<Option<Self>> {
+        let Some(shown) = shown else {
             return Ok(None);
         };
         let types = DFSchema::try_from(Arc::clone(schema))?;
-        let filter = ShownFilter::plan(filter, &types, |filter| {
+        let filter = ShownFilter::plan(shown, &types, |filter| {
             CayenneDeletionSink::build_physical_filters(std::slice::from_ref(filter), schema)
                 .map(|mut planned| planned.pop())
         })?;
@@ -327,9 +378,10 @@ impl ShownRows {
 /// removes that a scan showed.
 ///
 /// The filter only counts. It decides no row a delete removes and fails no
-/// delete. A filter that fails with no row to ask has no count for a row: a
-/// statement asks it of no row before it runs, and counts every row it removes
-/// when that fails ([`uncounted_retention_filter_warning`]).
+/// delete. A filter that fails with no row to ask has no count for a row: it
+/// is asked of no row as it is planned, the delete counts every row it
+/// removes when that fails, and the statement is told
+/// ([`StatementShownFilter::uncounted_warning`]).
 ///
 /// A time that cannot be read fails it, and such a row is not known to
 /// be hidden, as a row with no time is not. So a row counts when the filter is
@@ -354,24 +406,31 @@ pub(crate) struct ShownFilter {
     filter: Arc<dyn PhysicalExpr>,
     /// For a filter with casts, [`counted_where_a_cast_fails`] of it.
     where_a_cast_fails: Option<Arc<dyn PhysicalExpr>>,
+    /// Where the statement keeps the failure of its filter with no row to
+    /// ask ([`StatementShownFilter`]).
+    uncounted: Arc<OnceLock<String>>,
+    /// Whether the filter was asked of no row after it failed on rows.
+    asked_of_no_row: AtomicBool,
 }
 
 impl ShownFilter {
-    /// `filter` as `plan` plans an expression against the rows the filter is
-    /// asked of, whose columns have the types of `schema`; `None` when `plan`
+    /// `shown` as `plan` plans an expression against the rows the filter is
+    /// asked of, whose columns are those of `schema`; `None` when `plan`
     /// plans it to nothing.
     pub(crate) fn plan<E>(
-        filter: &Expr,
+        shown: &StatementShownFilter,
         schema: &DFSchema,
         plan: impl Fn(&Expr) -> Result<Option<Arc<dyn PhysicalExpr>>, E>,
     ) -> Result<Option<Self>, E> {
-        let Some(planned) = plan(filter)? else {
+        let Some(planned) = plan(&shown.filter)? else {
             return Ok(None);
         };
         Ok(Some(Self {
             filter: planned,
-            where_a_cast_fails: counted_where_a_cast_fails(filter, schema)
+            where_a_cast_fails: counted_where_a_cast_fails(&shown.filter, schema)
                 .and_then(|counted| plan(&counted).ok().flatten()),
+            uncounted: Arc::clone(&shown.uncounted),
+            asked_of_no_row: AtomicBool::new(false),
         }))
     }
 
@@ -410,7 +469,7 @@ impl ShownFilter {
         evaluations: &AtomicU64,
     ) -> arrow::array::BooleanArray {
         let Some(where_a_cast_fails) = &self.where_a_cast_fails else {
-            return rows_asked_in_halves(&self.filter, rows, evaluations);
+            return self.asked_in_halves(&self.filter, rows, evaluations);
         };
         evaluations.fetch_add(1, Ordering::Relaxed);
         let error = match shown_filter_answers(&self.filter, rows) {
@@ -420,7 +479,45 @@ impl ShownFilter {
         tracing::debug!(
             "A delete counts as shown the rows the filter scans keep rows by cannot answer for: {error}"
         );
-        rows_asked_in_halves(where_a_cast_fails, rows, evaluations)
+        self.tells_the_statement_of_a_failure_with_no_row(&self.filter, rows);
+        self.asked_in_halves(where_a_cast_fails, rows, evaluations)
+    }
+
+    /// [`rows_asked_in_halves`] of `form`, a form of this filter. Its failure
+    /// with no row to ask is told to the statement.
+    fn asked_in_halves(
+        &self,
+        form: &Arc<dyn PhysicalExpr>,
+        rows: &arrow::record_batch::RecordBatch,
+        evaluations: &AtomicU64,
+    ) -> arrow::array::BooleanArray {
+        let asked = rows_asked_in_halves(form, rows, evaluations);
+        if let Some(cause) = asked.failure_with_no_row {
+            self.asked_of_no_row.store(true, Ordering::Relaxed);
+            self.uncounted.get_or_init(|| cause.to_string());
+        } else if asked.failed {
+            self.tells_the_statement_of_a_failure_with_no_row(form, rows);
+        }
+        asked.shown
+    }
+
+    /// Tells the statement when `form`, a form of this filter that failed on
+    /// `rows`, fails with no row to ask too: it fails whatever the rows are,
+    /// and each row it is asked of counts.
+    ///
+    /// It is asked of no row once for each plan of the filter. That is no
+    /// asking of rows, and no count of the askings has it.
+    fn tells_the_statement_of_a_failure_with_no_row(
+        &self,
+        form: &Arc<dyn PhysicalExpr>,
+        rows: &arrow::record_batch::RecordBatch,
+    ) {
+        if self.asked_of_no_row.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if let Err(cause) = shown_filter_answers(form, &rows.slice(0, 0)) {
+            self.uncounted.get_or_init(|| cause.to_string());
+        }
     }
 }
 
@@ -578,15 +675,17 @@ fn every_cast_is_read_through_comparisons(
 ///
 /// The filter is asked of all the rows, then of each half of the rows it
 /// failed on, down to the rows it fails on alone. A filter that fails with no
-/// row to ask fails whatever the rows are, and is then TRUE for every row.
-/// `evaluations` counts each asking.
+/// row to ask fails whatever the rows are, and is then TRUE for every row:
+/// that failure is returned beside the answers. A single row it fails on is
+/// not asked of no row. `evaluations` counts each asking.
 fn rows_asked_in_halves(
     filter: &Arc<dyn PhysicalExpr>,
     rows: &arrow::record_batch::RecordBatch,
     evaluations: &AtomicU64,
-) -> arrow::array::BooleanArray {
+) -> AskedInHalves {
     let mut shown = arrow::array::BooleanBufferBuilder::new(rows.num_rows());
     let mut failed: Option<(usize, datafusion_common::DataFusionError)> = None;
+    let mut failure_with_no_row = None;
     let mut asked_of_no_row = false;
     let mut waiting = vec![rows.clone()];
     while let Some(rows) = waiting.pop() {
@@ -601,7 +700,13 @@ fn rows_asked_in_halves(
         let fails_with_no_row = !asked_of_no_row && rows.num_rows() > 1 && {
             asked_of_no_row = true;
             evaluations.fetch_add(1, Ordering::Relaxed);
-            shown_filter_answers(filter, &rows.slice(0, 0)).is_err()
+            match shown_filter_answers(filter, &rows.slice(0, 0)) {
+                Ok(_) => false,
+                Err(cause) => {
+                    failure_with_no_row = Some(cause);
+                    true
+                }
+            }
         };
         if rows.num_rows() <= 1 || fails_with_no_row {
             shown.append_n(rows.num_rows(), true);
@@ -614,12 +719,30 @@ fn rows_asked_in_halves(
             waiting.push(rows.slice(0, first));
         }
     }
-    if let Some((count, error)) = failed {
-        tracing::debug!(
-            "A delete counts {count} rows as shown, because the filter scans keep rows by fails on them: {error}"
-        );
+    let failed = match failed {
+        Some((count, error)) => {
+            tracing::debug!(
+                "A delete counts {count} rows as shown, because the filter scans keep rows by fails on them: {error}"
+            );
+            true
+        }
+        None => false,
+    };
+    AskedInHalves {
+        shown: arrow::array::BooleanArray::new(shown.finish(), None),
+        failed,
+        failure_with_no_row,
     }
-    arrow::array::BooleanArray::new(shown.finish(), None)
+}
+
+/// The answers of [`rows_asked_in_halves`], and where the filter failed.
+struct AskedInHalves {
+    /// For each row, whether the filter is TRUE for it or fails on it.
+    shown: arrow::array::BooleanArray,
+    /// Whether the filter failed on a row.
+    failed: bool,
+    /// Its failure with no row to ask, where it was asked of no row.
+    failure_with_no_row: Option<datafusion_common::DataFusionError>,
 }
 
 /// For each row of `rows`, whether `filter` is TRUE for it.
@@ -1722,7 +1845,7 @@ pub struct CayenneDeletionSink {
     /// its committed files; `None` lists the directory.
     committed_snapshot: Option<Arc<parking_lot::RwLock<String>>>,
     /// See [`Self::with_shown_filter`].
-    shown: Option<Expr>,
+    shown: Option<StatementShownFilter>,
 }
 
 /// The locks a coherent (listing, deletion index) capture holds, outer first.
@@ -1942,19 +2065,20 @@ impl CayenneDeletionSink {
     /// asked of the rows the delete's own filters matched. It selects no file
     /// and no row: the files read are those the delete's filters read.
     #[must_use]
-    pub(crate) fn with_shown_filter(mut self, shown: Option<Expr>) -> Self {
+    pub(crate) fn with_shown_filter(mut self, shown: Option<StatementShownFilter>) -> Self {
         self.shown = shown;
         self
     }
 
     /// [`Self::with_shown_filter`]'s filter with the table's types.
-    fn coerced_shown_filter(&self) -> super::super::Result<Option<Expr>> {
+    fn coerced_shown_filter(&self) -> super::super::Result<Option<StatementShownFilter>> {
         let Some(shown) = &self.shown else {
             return Ok(None);
         };
         let df_schema = DFSchema::try_from(self.schema.as_ref().clone())?;
         let mut rewriter = TypeCoercionRewriter::new(&df_schema);
-        Ok(Some(shown.clone().rewrite(&mut rewriter)?.data))
+        let coerced = shown.filter.clone().rewrite(&mut rewriter)?.data;
+        Ok(Some(shown.written_as(coerced)))
     }
 
     fn assigned_delete_sequence(
@@ -2239,7 +2363,7 @@ impl CayenneDeletionSink {
         // below; the shown filter is never pushed, so it selects no file.
         let shown_filter = self.coerced_shown_filter()?;
         let mut read_filters = coerced_filters.clone();
-        read_filters.extend(shown_filter.clone());
+        read_filters.extend(shown_filter.as_ref().map(|shown| shown.filter.clone()));
         let (scan_projection, scan_schema) = self.filtered_delete_projection(&read_filters)?;
         let physical_filters = Self::build_physical_filters(&coerced_filters, &scan_schema)?;
         let shown_rows = ShownRows::plan(shown_filter.as_ref(), &scan_schema)?;
@@ -2829,8 +2953,8 @@ mod tests {
     use datafusion_physical_expr::PhysicalExpr;
 
     use super::{
-        ShownFilter, ShownFilterAsks, ShownKeys, ShownRows, TypeCoercionRewriter,
-        counted_where_a_cast_fails, reads_text_as_text, rows_asked_in_halves,
+        ShownFilter, ShownFilterAsks, ShownKeys, ShownRows, StatementShownFilter,
+        TypeCoercionRewriter, counted_where_a_cast_fails, reads_text_as_text, rows_asked_in_halves,
         try_cast_is_null_where_it_fails,
     };
 
@@ -2859,9 +2983,11 @@ mod tests {
 
     fn shown_filter(schema: &Arc<Schema>, filter: &Expr) -> ShownFilter {
         let types = DFSchema::try_from(Arc::clone(schema)).expect("schema");
-        ShownFilter::plan(filter, &types, |filter| {
-            Ok::<_, datafusion_common::DataFusionError>(Some(planned(schema, filter)))
-        })
+        ShownFilter::plan(
+            &StatementShownFilter::new(filter.clone()),
+            &types,
+            |filter| Ok::<_, datafusion_common::DataFusionError>(Some(planned(schema, filter))),
+        )
         .expect("plan the filter")
         .expect("a filter")
     }
@@ -3006,7 +3132,7 @@ mod tests {
             let batch = rows(times);
             let filter = keeps_2020_and_later(&batch.schema(), col("time"));
             assert_eq!(
-                rows_asked_in_halves(&filter, &batch, &AtomicU64::new(0)),
+                rows_asked_in_halves(&filter, &batch, &AtomicU64::new(0)).shown,
                 BooleanArray::from(shown.to_vec()),
                 "the rows of times {times:?}, asked in halves"
             );
@@ -3027,8 +3153,16 @@ mod tests {
             let batch = rows(times);
             let filter = keeps_2020_and_later(&batch.schema(), col("time"));
             let evaluations = AtomicU64::new(0);
-            let shown = rows_asked_in_halves(&filter, &batch, &evaluations);
-            (shown.true_count(), evaluations.load(Ordering::Relaxed))
+            let asked = rows_asked_in_halves(&filter, &batch, &evaluations);
+            assert!(
+                asked.failure_with_no_row.is_none(),
+                "{:?}",
+                asked.failure_with_no_row
+            );
+            (
+                asked.shown.true_count(),
+                evaluations.load(Ordering::Relaxed),
+            )
         };
         let readable = vec![Some("2021-06-01T00:00:00"); 8];
         assert_eq!(asks(&readable), (8, 1));
@@ -3047,36 +3181,104 @@ mod tests {
     fn the_warning_of_an_uncounted_delete_names_the_table_the_count_and_the_cause() {
         assert_eq!(
             super::uncounted_retention_filter_warning("orders", &"no time in 'x'"),
-            "Failed to evaluate the filter of the retention period of table 'orders' (Cayenne), so the number of rows this DELETE reports includes rows the retention period may hide from queries. Every row the DELETE matches is deleted. This is a bug; report it at https://github.com/spiceai/spiceai/issues. Cause: no time in 'x'"
+            "Failed to evaluate the `retention_period` filter of table 'orders' (Cayenne), so the number of rows this DELETE reports includes rows that queries no longer return. Every row the DELETE matches is deleted. This is a bug; report it at https://github.com/spiceai/spiceai/issues. Cause: no time in 'x'"
         );
     }
 
-    /// A filter that fails whatever the rows are fails with no row to ask,
-    /// with its cause. A filter that fails on a row's value alone answers.
+    /// A part of a statement that counts by a filter failing whatever the rows
+    /// are counts every row it is asked of, and the statement has the warning
+    /// with the cause: one warning, however many parts and batches met it. A
+    /// filter that fails on a row's value alone gives the statement none.
     #[test]
-    fn a_shown_filter_is_asked_of_no_row() {
-        let schema = rows(&[]).schema();
-        let failure = shown_filter(&schema, &is_2020_or_later(lit("not-a-date")))
-            .answers_for_no_row(&schema)
-            .expect_err("a filter that fails whatever the rows are");
-        assert!(failure.to_string().contains("not-a-date"), "{failure}");
-        shown_filter(&schema, &is_2020_or_later(col("time")))
-            .answers_for_no_row(&schema)
+    fn a_shown_filter_that_fails_with_no_row_counts_every_row_and_the_statement_warns() {
+        let batch = rows(&[Some("not-a-date"), Some("2019-06-01T00:00:00")]);
+        let schema = batch.schema();
+        let types = DFSchema::try_from(Arc::clone(&schema)).expect("schema");
+        let plan = |statement: &StatementShownFilter| {
+            ShownFilter::plan(statement, &types, |filter| {
+                Ok::<_, datafusion_common::DataFusionError>(Some(planned(&schema, filter)))
+            })
+            .expect("plan the filter")
+            .expect("a planned filter")
+        };
+
+        let fails = StatementShownFilter::new(is_2020_or_later(lit("not-a-date")));
+        let part = plan(&fails);
+        assert!(part.answers_for_no_row(&schema).is_err());
+        assert!(fails.uncounted_warning("orders").is_none());
+        assert_eq!(
+            part.counts(&batch, &AtomicU64::new(0)),
+            BooleanArray::from(vec![true, true])
+        );
+        let warning = fails.uncounted_warning("orders").expect("a warning");
+        assert!(
+            warning.starts_with(
+                "Failed to evaluate the `retention_period` filter of table 'orders' (Cayenne), so the number of rows this DELETE reports includes rows that queries no longer return."
+            ) && warning.contains("Cause: ")
+                && warning.contains("not-a-date"),
+            "{warning}"
+        );
+        // A second part of the statement meets the same failure: one warning.
+        let second = plan(&fails.written_as(fails.filter().clone()));
+        assert_eq!(
+            second.counts(&batch, &AtomicU64::new(0)),
+            BooleanArray::from(vec![true, true])
+        );
+        assert_eq!(fails.uncounted_warning("orders"), Some(warning));
+
+        // One row alone is asked of no row too, and so is a filter with no
+        // cast, which has one form.
+        let one_row = batch.slice(1, 1);
+        let fails = StatementShownFilter::new(is_2020_or_later(lit("not-a-date")));
+        assert_eq!(
+            plan(&fails).counts(&one_row, &AtomicU64::new(0)),
+            BooleanArray::from(vec![true])
+        );
+        assert!(fails.uncounted_warning("orders").is_some());
+        let no_cast =
+            datafusion::functions::datetime::expr_fn::to_timestamp(vec![lit("not-a-date")])
+                .lt_eq(lit(ScalarValue::TimestampNanosecond(Some(0), None)));
+        for rows in [&batch, &one_row] {
+            let fails = StatementShownFilter::new(no_cast.clone());
+            assert_eq!(
+                plan(&fails).counts(rows, &AtomicU64::new(0)).true_count(),
+                rows.num_rows()
+            );
+            assert!(
+                fails
+                    .uncounted_warning("orders")
+                    .is_some_and(|warning| warning.contains("not-a-date")),
+                "{} rows",
+                rows.num_rows()
+            );
+        }
+
+        let answers = StatementShownFilter::new(is_2020_or_later(col("time")));
+        let part = plan(&answers);
+        part.answers_for_no_row(&schema)
             .expect("a filter that fails on a value alone answers for no row");
+        assert_eq!(
+            part.counts(&batch, &AtomicU64::new(0)),
+            BooleanArray::from(vec![true, false])
+        );
+        assert!(answers.uncounted_warning("orders").is_none());
     }
 
-    /// A filter that fails whatever the rows are counts every row, and is
-    /// asked of no half of them.
+    /// A filter that fails whatever the rows are counts every row, is asked
+    /// of no half of them, and its failure with no row to ask is returned.
     #[test]
     fn a_shown_filter_that_fails_with_no_row_counts_every_row() {
         let batch = rows(&[Some("2019-06-01T00:00:00"), None, Some("not-a-date"), None]);
         let filter = keeps_2020_and_later(&batch.schema(), lit("not-a-date"));
         let evaluations = AtomicU64::new(0);
-        assert_eq!(
-            rows_asked_in_halves(&filter, &batch, &evaluations),
-            BooleanArray::from(vec![true; 4])
-        );
+        let asked = rows_asked_in_halves(&filter, &batch, &evaluations);
+        assert_eq!(asked.shown, BooleanArray::from(vec![true; 4]));
+        assert!(asked.failed);
         assert_eq!(evaluations.load(Ordering::Relaxed), 2);
+        let cause = asked
+            .failure_with_no_row
+            .expect("the failure with no row to ask");
+        assert!(cause.to_string().contains("not-a-date"), "{cause}");
     }
 
     /// A filter that fails on a cast is asked twice, however many rows it
@@ -4307,7 +4509,7 @@ mod tests {
                 .expect("coerce")
                 .data;
 
-            let shown = ShownRows::plan(Some(&keep), &schema)
+            let shown = ShownRows::plan(Some(&StatementShownFilter::new(keep.clone())), &schema)
                 .expect("plan")
                 .expect("a filter");
             let counts = shown.of(&batch);

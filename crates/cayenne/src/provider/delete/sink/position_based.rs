@@ -243,7 +243,7 @@ impl<'a> TimeRetention<'a> {
             shown: sink
                 .shown
                 .as_ref()
-                .map(|shown| ShownByStatistics::new(&sink.schema, shown)),
+                .map(|shown| ShownByStatistics::new(&sink.schema, shown.filter())),
         })
     }
 
@@ -855,7 +855,7 @@ impl CayenneDeletionSink {
             "Position-based delete filter evaluated by Vortex and DataFusion"
         );
         let mut read = rest.clone();
-        read.extend(shown.clone());
+        read.extend(shown.as_ref().map(|shown| shown.filter().clone()));
         let (_, schema) = self.filtered_delete_projection(&read)?;
         let filters = Self::build_physical_filters(&rest, &schema)?;
         let shown = ShownRows::plan(shown.as_ref(), &schema)?;

@@ -762,7 +762,7 @@ impl DeletionSink for PkKeysetInvalidatingDeletionSink {
 async fn apply_mem_tier_delete(
     table: &CayenneTableProvider,
     filters: &[Expr],
-    shown: Option<&Expr>,
+    shown: Option<&super::delete::StatementShownFilter>,
 ) -> crate::provider::Result<DeletedRows> {
     if is_delete_all(filters) {
         table.purge_mem_tier_rows(shown).await
@@ -1063,6 +1063,15 @@ impl InlineAwareDeletionSink {
             } else {
                 self.table.clear_cached_pk_keyset();
             }
+        }
+
+        // A part of the delete that could not count by the filter counted
+        // every row it removed.
+        if let Some(warning) = shown
+            .as_ref()
+            .and_then(|shown| shown.uncounted_warning(&self.table.metadata().table_name))
+        {
+            tracing::warn!("{warning}");
         }
 
         Ok(deleted)
