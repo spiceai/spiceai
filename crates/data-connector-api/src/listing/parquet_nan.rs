@@ -51,10 +51,11 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
 use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
 use datafusion::parquet::arrow::async_reader::AsyncFileReader;
+use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::parquet::basic::{LogicalType, SortOrder, Type as ParquetType};
 use datafusion::parquet::errors::Result as ParquetResult;
 use datafusion::parquet::file::metadata::ParquetMetaData;
-use datafusion::parquet::schema::types::ColumnDescriptor;
+use datafusion::parquet::schema::types::{ColumnDescPtr, ColumnDescriptor};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::utils::collect_columns;
@@ -358,19 +359,38 @@ fn has_bounds_in_another_order(metadata: &ParquetMetaData, index: usize) -> bool
 /// its row groups, and not whether `NaN` comes first or last. So the order ends
 /// before the first column whose bounds are not used: a float, or a column with
 /// [`has_bounds_in_another_order`].
+///
+/// It also ends before a column that is not the only one of its name in the file,
+/// or that the table does not have. `DataFusion` takes the first of several
+/// columns, finds a nested field by its own name, and leaves out what it does not
+/// find, but the columns after it are only in order within its values.
 fn trusted_ordering(ordering: LexOrdering, footer: &ParquetMetaData) -> Option<LexOrdering> {
+    fn name(sort: &PhysicalSortExpr) -> Option<&str> {
+        sort.expr.downcast_ref::<Column>().map(Column::name)
+    }
     let leaves = footer.file_metadata().schema_descr().columns();
-    let is_untrusted = |name: &str| {
-        leaves.iter().enumerate().any(|(index, leaf)| {
-            leaf.path().parts().first().is_some_and(|root| root == name)
-                && (is_float_leaf(leaf) || has_bounds_in_another_order(footer, index))
+    let declared = footer.row_groups().first()?.sorting_columns()?;
+    let trusted: Vec<&str> = declared
+        .iter()
+        .map_while(|sorting| {
+            let index = usize::try_from(sorting.column_idx).ok()?;
+            let leaf = leaves.get(index)?;
+            let [column] = leaf.path().parts() else {
+                return None;
+            };
+            let same_name = |leaf: &&ColumnDescPtr| leaf.path().parts().first() == Some(column);
+            (leaves.iter().filter(same_name).count() == 1
+                && ordering.iter().any(|sort| name(sort) == Some(column))
+                && !is_float_leaf(leaf)
+                && !has_bounds_in_another_order(footer, index))
+            .then_some(column.as_str())
         })
-    };
-    LexOrdering::new(ordering.into_iter().take_while(|sort| {
-        sort.expr
-            .downcast_ref::<Column>()
-            .is_some_and(|column| !is_untrusted(column.name()))
-    }))
+        .collect();
+    LexOrdering::new(
+        ordering
+            .into_iter()
+            .take_while(|sort| name(sort).is_some_and(|name| trusted.contains(&name))),
+    )
 }
 
 /// Drop min/max on columns with [`has_bounds_in_another_order`].
@@ -408,27 +428,59 @@ fn drop_null_bounds(mut statistics: Statistics) -> Statistics {
     statistics
 }
 
-/// `ordering` up to the first column without bounds, the leading one aside.
+/// `ordering` up to the first column without bounds.
 ///
 /// `DataFusion` drops the whole order of several files in one partition if the
 /// bounds of one of its columns are unknown. An order by a time and a string is
 /// kept as one by the time. An order that begins with such a column still holds
-/// for a file that is alone in its partition.
-fn known_ordering(ordering: LexOrdering, statistics: &Statistics) -> Option<LexOrdering> {
-    let has_bounds = |sort: &PhysicalSortExpr| {
-        sort.expr
-            .downcast_ref::<Column>()
-            .and_then(|column| statistics.column_statistics.get(column.index()))
-            .is_some_and(|column| {
-                column.min_value.get_value().is_some() && column.max_value.get_value().is_some()
-            })
+/// for a file that is alone in its partition, unless the scan casts the column:
+/// `DataFusion` has no bounds of a column whose cast changes the order.
+fn known_ordering(
+    ordering: LexOrdering,
+    statistics: &Statistics,
+    table_schema: &Schema,
+    footer: &ParquetMetaData,
+) -> Option<LexOrdering> {
+    let has_bounds = |column: &Column| {
+        let statistics = statistics.column_statistics.get(column.index());
+        statistics.is_some_and(|column| {
+            column.min_value.get_value().is_some() && column.max_value.get_value().is_some()
+        })
+    };
+    let is_cast = |column: &Column| {
+        let file = footer.file_metadata();
+        let file_schema = parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata());
+        let table_type = table_schema.field(column.index()).data_type();
+        !file_schema.is_ok_and(|schema| {
+            schema
+                .field_with_name(column.name())
+                .is_ok_and(|field| is_same_order(field.data_type(), table_type))
+        })
     };
     let columns = ordering.into_iter().enumerate();
     LexOrdering::new(
         columns
-            .take_while(|(index, sort)| *index == 0 || has_bounds(sort))
+            .take_while(|(index, sort)| {
+                sort.expr
+                    .downcast_ref::<Column>()
+                    .is_some_and(|column| has_bounds(column) || (*index == 0 && !is_cast(column)))
+            })
             .map(|(_, sort)| sort),
     )
+}
+
+/// Whether two types hold the same values in the same order: equal ones, and the
+/// different layouts of strings and of bytes.
+fn is_same_order(left: &DataType, right: &DataType) -> bool {
+    use DataType::{Binary, BinaryView, Dictionary, LargeBinary, LargeUtf8, Utf8, Utf8View};
+    match (left, right) {
+        (Dictionary(_, value), other) | (other, Dictionary(_, value)) => {
+            is_same_order(value, other)
+        }
+        (Utf8 | LargeUtf8 | Utf8View, Utf8 | LargeUtf8 | Utf8View)
+        | (Binary | LargeBinary | BinaryView, Binary | LargeBinary | BinaryView) => true,
+        _ => left == right,
+    }
 }
 
 /// `metadata` without the statistics, column index and bloom filter of every
@@ -867,7 +919,8 @@ impl FileFormat for NanSafeParquetFormat {
         );
         let statistics = drop_bounds_in_another_order(statistics, &table_schema, &footer);
         let statistics = drop_null_bounds(statistics);
-        let ordering = ordering.and_then(|ordering| known_ordering(ordering, &statistics));
+        let ordering = ordering
+            .and_then(|ordering| known_ordering(ordering, &statistics, &table_schema, &footer));
         Ok(FileMeta::new(statistics).with_ordering(ordering))
     }
 
