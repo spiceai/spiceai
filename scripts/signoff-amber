@@ -640,7 +640,7 @@ trap drop_reservation EXIT
 #   rust-lang publishes beside it. A new toolchain needs its lines here first.
 # - protoc-36.2: the asset digests GitHub reports for the release
 #   (gh api repos/protocolbuffers/protobuf/releases/tags/v36.2).
-# - nextest-0.9.154 (.github/actions/setup-nextest's version): the .sha256
+# - nextest-0.9.154 (the cargo-nextest version in .github/ci-cache/pins.json): the .sha256
 #   files the nextest release publishes beside each archive.
 # - deb-native: what .github/actions/setup-cc installs on CI's runners
 #   (DEB_NATIVE_FOR), for an x86_64 Debian 12 box as Amber's fleet makes them
@@ -920,11 +920,11 @@ provision_tools() {
     || { echo "✗ protoc ${protoc_version} is not runnable"; return 1; }
   echo "protoc: $(protoc --version)"
 
-  # cargo-nextest, at the version CI installs (.github/actions/setup-nextest).
+  # cargo-nextest, at the version CI installs (.github/actions/setup-nextest reads it from .github/ci-cache/pins.json).
   local want_nextest
-  want_nextest=$(sed -n 's#.*get\.nexte\.st/\([0-9][0-9.]*\)/linux.*#\1#p' \
-    .github/actions/setup-nextest/action.yml 2>/dev/null | head -n 1)
-  [[ -n "$want_nextest" ]] || { echo "✗ could not read the nextest version from .github/actions/setup-nextest/action.yml"; return 1; }
+  want_nextest=$(sed -n '/"cargo-nextest"/,/}/s/.*"version": *"\([0-9][0-9.]*\)".*/\1/p' \
+    .github/ci-cache/pins.json 2>/dev/null | head -n 1)
+  [[ -n "$want_nextest" ]] || { echo "✗ could not read the cargo-nextest version from .github/ci-cache/pins.json"; return 1; }
   if ! cargo nextest --version 2>/dev/null | grep -q " ${want_nextest}\b"; then
     install_pinned "nextest-${want_nextest}" "$HOME/.local/nextest/${want_nextest}" install_tarball || return 1
     export PATH="$HOME/.local/nextest/${want_nextest}:$PATH"

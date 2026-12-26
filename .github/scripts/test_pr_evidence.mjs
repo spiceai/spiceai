@@ -766,31 +766,143 @@ test('bot_pr_evidence.sh update fails the run when the entry cannot be kept', ()
 // another's entry stale. The snapshot workflows key the branch and name the
 // evidence on the same workload string.
 test('snapshot workflows key each branch, and its evidence, on one workload', () => {
-  const read = (name) => readFileSync(fileURLToPath(new URL(`../workflows/${name}`, import.meta.url)), 'utf8');
-  const bench = read('testoperator_run_bench.yml');
-  assert.match(bench, /^\s*BASE_BRANCH="testoperator-snapshot-update\/\$\{BRANCH_ID\}-\$\{WORKLOAD_KEY\}"$/m);
-  assert.match(bench, /WORKLOAD_KEY="\$\(printf '%s' "\$\{WORKLOAD\}" \| git hash-object --stdin/);
+  const filesRead = new Set();
+  const read = (name) => {
+    filesRead.add(name);
+    return readFileSync(fileURLToPath(new URL(`../workflows/${name}`, import.meta.url)), 'utf8');
+  };
+  // The benchmark job runs in the called workflow; the caller's push-snapshots job pushes.
+  const bench = read('testoperator_run_bench_aws.yml');
+  const benchCaller = read('testoperator_run_bench.yml');
+  const benchPushAt = benchCaller.search(/^ {2}push-snapshots:$/m);
+  assert.ok(benchPushAt >= 0, 'testoperator_run_bench.yml has the push-snapshots job');
+  const benchPush = benchCaller.slice(benchPushAt);
+  assert.match(benchPush, /^\s*BASE_BRANCH="testoperator-snapshot-update\/\$\{BRANCH_ID\}-\$\{WORKLOAD_KEY\}"$/m);
+  // Run the step's own lines that build the branch name. Two refs on one branch would
+  // share one PR, whose base is only one of them, and trunk's merges by itself.
+  const naming = /^ {6}- name: Push benchmark snapshots to branch\n {8}run: \|\n((?:(?: {10}.*)?\n)*? {10}BRANCH_NAME="\$\{BASE_BRANCH\}"\n)/m.exec(benchPush);
+  assert.ok(naming, 'the push step names its branch before it uses it');
+  const branchFor = (env) => {
+    const { status, stdout, stderr } = spawnSync('bash', ['-e', '-c', `${naming[1]}printf '%s' "\${BRANCH_NAME}"`], {
+      env: {
+        PATH: process.env.PATH, GITHUB_REF: 'refs/heads/trunk', GITHUB_RUN_ID: '111', SPICED_COMMIT: FIRST,
+        WL_QUERY_SET: 'tpch', WL_SCALE_FACTOR: '1', WL_SPICEPOD: 'federated/duckdb.yaml', WL_LAYOUT: '',
+        WL_SCENARIO: '', WL_OVERRIDES: '', WL_POSTGRES_VERSION: '', ...env,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(status, 0, stderr);
+    return stdout;
+  };
+  const named = [
+    {}, { GITHUB_REF: 'refs/heads/feature' }, { GITHUB_REF: 'refs/tags/feature' }, { GITHUB_REF: 'refs/heads/release/2.5' },
+    { SPICED_COMMIT: SECOND }, { SPICED_COMMIT: '' }, { SPICED_COMMIT: '', GITHUB_RUN_ID: '222' },
+    { WL_SPICEPOD: 'federated/postgres.yaml', WL_POSTGRES_VERSION: '16' }, { WL_SPICEPOD: 'federated/postgres.yaml', WL_POSTGRES_VERSION: '17' },
+  ].map(branchFor);
+  for (const name of named) assert.match(name, /^testoperator-snapshot-update\/[0-9a-f]{12}-(?:[0-9a-f]{40}|\d+)-[0-9a-f]{12}$/);
+  assert.equal(new Set(named).size, named.length, 'each ref, pinned commit, unpinned run and workload has its own branch');
+  assert.equal(branchFor({ GITHUB_RUN_ID: '222' }), named[0], 'runs of one workload and commit on one ref share a branch');
+  // Nothing else is pushed: later the name changes only to the next branch, when the merge queue locks this one.
+  assert.deepEqual([...benchPush.matchAll(/^\s*BRANCH_NAME=(.*)$/gm)].map((match) => match[1]), ['"${BASE_BRANCH}"', '"${BASE_BRANCH}-${suffix}"']);
+  assert.deepEqual([...benchPush.matchAll(/\bpush origin (\S+)/g)].map((match) => match[1]), ['"${BRANCH_NAME}"']);
+  assert.match(benchPush, /WORKLOAD_KEY="\$\(printf '%s' "\$\{WORKLOAD\}" \| git hash-object --stdin/);
   // The snapshot job runs the helpers from a copy of this run's commit, since it
   // checks out the snapshot branch before it calls them.
-  assert.match(bench, /^\s*cp [^\n]*\.github\/scripts\/bot_pr_evidence\.sh [^\n]*\\\n[^\n]*"\$\{scripts\}\/"$/m);
-  assert.equal((bench.match(/bash "\$\{scripts\}\/bot_pr_evidence\.sh" (?:update "\$\{PR_URL\}"|section) "testoperator run bench \$\{WORKLOAD\}"/g) ?? []).length, 2);
-  const cluster = read('testoperator_run_cluster_bench.yml');
+  assert.match(benchPush, /^\s*cp [^\n]*\.github\/scripts\/bot_pr_evidence\.sh [^\n]*\\\n[^\n]*"\$\{scripts\}\/"$/m);
+  assert.equal((benchPush.match(/bash "\$\{scripts\}\/bot_pr_evidence\.sh" (?:update "\$\{PR_URL\}"|section) "testoperator run bench \$\{WORKLOAD\}"/g) ?? []).length, 2);
+  const cluster = read('testoperator_run_cluster_bench_aws.yml');
   assert.match(cluster, /^\s*BRANCH_NAME="testoperator-cluster-snapshot-update\/\$\{BRANCH_ID\}-\$\{slug\}-\$\{WORKLOAD_KEY\}"$/m);
   assert.match(cluster, /WORKLOAD="\$\{WORKLOAD\} queries=\$\{CB_SCENARIO_QUERY_FILE\}"/, 'scenario queries are part of the workload');
   assert.equal((cluster.match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator cluster bench \$\{WORKLOAD\}"/g) ?? []).length, 2);
   // Runs that share a branch run one at a time, keyed on the same inputs as the branch.
-  assert.match(bench, /^ {4}concurrency:\n {6}group: testoperator-bench-\$\{\{ github\.event\.inputs\.spiced_commit \|\| github\.run_id \}\}-\$\{\{ github\.event\.inputs\.query_set \}\}-sf\$\{\{ github\.event\.inputs\.scale_factor \}\}-\$\{\{ github\.event\.inputs\.spicepod_path \}\}-\$\{\{ github\.event\.inputs\.layout \}\}-\$\{\{ github\.event\.inputs\.scenario_query_file \}\}-\$\{\{ github\.event\.inputs\.query_overrides \}\}-\$\{\{ contains\(github\.event\.inputs\.spicepod_path, 'postgres'\) && \(github\.event\.inputs\.postgres_version \|\| '16'\) \|\| '' \}\}\n {6}cancel-in-progress: false$/m);
-  assert.match(bench, /^ {10}WL_POSTGRES_VERSION: \$\{\{ contains\(github\.event\.inputs\.spicepod_path, 'postgres'\) && \(github\.event\.inputs\.postgres_version \|\| '16'\) \|\| '' \}\}$/m, 'the PostgreSQL source version is part of the workload');
-  assert.match(bench, /WORKLOAD="\$\{WORKLOAD\} postgres=\$\{WL_POSTGRES_VERSION\}"/);
-  assert.match(cluster, /^ {4}concurrency:\n {6}group: testoperator-cluster-bench-\$\{\{ github\.event\.inputs\.custom_image_tag \|\| github\.run_id \}\}-.*scenario_query_file \}\}\n {6}cancel-in-progress: false$/m);
-  const schema = read('testoperator_run_schema.yml');
+  assert.match(bench, /^ {4}concurrency:\n {6}group: testoperator-bench-\$\{\{ github\.ref \}\}-\$\{\{ inputs\.spiced_commit \|\| github\.run_id \}\}-\$\{\{ inputs\.query_set \}\}-sf\$\{\{ inputs\.scale_factor \}\}-\$\{\{ inputs\.spicepod_path \}\}-\$\{\{ inputs\.layout \}\}-\$\{\{ inputs\.scenario_query_file \}\}-\$\{\{ inputs\.query_overrides \}\}-\$\{\{ contains\(inputs\.spicepod_path, 'postgres'\) && \(inputs\.postgres_version \|\| '16'\) \|\| '' \}\}\n {6}cancel-in-progress: false$/m);
+  assert.match(benchPush, /^ {10}WL_POSTGRES_VERSION: \$\{\{ contains\(github\.event\.inputs\.spicepod_path, 'postgres'\) && \(github\.event\.inputs\.postgres_version \|\| '16'\) \|\| '' \}\}$/m, 'the PostgreSQL source version is part of the workload');
+  assert.match(benchPush, /WORKLOAD="\$\{WORKLOAD\} postgres=\$\{WL_POSTGRES_VERSION\}"/);
+  assert.match(cluster, /^ {4}concurrency:\n {6}group: testoperator-cluster-bench-\$\{\{ inputs\.custom_image_tag \|\| github\.run_id \}\}-.*scenario_query_file \}\}\n {6}cancel-in-progress: false$/m);
+  // The push is keyed on the benchmark job's own group, read from the dispatch inputs.
+  const benchGroup = /^ {6}group: testoperator-bench-(.+)$/m.exec(bench);
+  assert.ok(benchGroup, 'testoperator_run_bench_aws.yml declares the benchmark concurrency group');
+  assert.ok(benchPush.includes(`    concurrency:\n      group: testoperator-bench-push-${benchGroup[1].replaceAll('inputs.', 'github.event.inputs.')}\n      cancel-in-progress: false\n`),
+    'push-snapshots is keyed on the same inputs as the benchmark job');
+  // An output or artifact name that differs between the two files reads as empty, and
+  // GitHub then skips push-snapshots in a green run.
+  assert.match(bench, /^ {4}outputs:\n(?: {6}#.*\n)* {6}snapshot_commit:\n {8}description: .*\n {8}value: \$\{\{ jobs\.run-bench\.outputs\.snapshot_commit \}\}$/m);
+  assert.match(bench, /^ {4}outputs:\n {6}snapshot_commit: \$\{\{ steps\.snapshot_commit\.outputs\.committed \}\}$/m);
+  assert.match(bench, /^ {8}id: snapshot_commit$/m);
+  assert.match(bench, /^ {10}echo "committed=true" >> "\$\{GITHUB_OUTPUT\}"$/m);
+  assert.match(benchPush, /^ {4}needs: run-bench\n {4}if: needs\.run-bench\.outputs\.snapshot_commit == 'true'$/m);
+  const uploaded = /uses: actions\/upload-artifact@.*\n {8}with:\n {10}name: (\S+)\n {10}path: \$\{\{ runner\.temp \}\}\/snapshots\/(\S+)$/m.exec(bench);
+  assert.ok(uploaded, 'the benchmark job uploads its snapshot bundle');
+  // A caller on another ref runs its own push-snapshots job against trunk's called
+  // workflow, so renaming either one in both files here still breaks that caller.
+  assert.deepEqual(uploaded.slice(1), ['benchmark-snapshots', 'snapshots.bundle'], 'the artifact and bundle keep the names callers on other refs read');
+  assert.ok(benchPush.includes(`          name: ${uploaded[1]}\n          path: \${{ runner.temp }}/snapshots\n`), 'push-snapshots downloads the artifact the benchmark job uploads');
+  assert.ok(benchPush.includes(`bundle="\${RUNNER_TEMP}/snapshots/${uploaded[2]}"`), 'push-snapshots reads the uploaded bundle');
+  const schema = read('testoperator_run_schema_aws.yml');
   assert.match(schema, /^\s*BRANCH_NAME="testoperator-snapshot-update\/\$\{SLUG\}-\$\{SNAPSHOT_KEY\}"$/m);
   assert.match(schema, /SNAPSHOT_KEY="\$\(printf '%s' "\$\{SNAPSHOT_INPUTS\}" \| git hash-object --stdin/);
   const schemaInputs = /^ {10}SNAPSHOT_INPUTS: (.+)$/m.exec(schema);
   assert.ok(schemaInputs, 'the schema upload step names its branch-key inputs');
   assert.ok(schema.includes(`    concurrency:\n      group: testoperator-schema-${schemaInputs[1]}\n      cancel-in-progress: false\n`),
     'the schema concurrency group is the same string the branch key hashes');
-  assert.equal((schema.match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator run schema \$\{\{ github\.event\.inputs\.spicepod_path \}\}"/g) ?? []).length, 2);
+  assert.equal((schema.match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator run schema \$\{INPUT_SPICEPOD_PATH\}"/g) ?? []).length, 2);
+  // Both evidence calls run in the one step whose env map carries the dispatch
+  // input, so neither can name the workload by an unset variable. Steps are split
+  // on the list marker, so a step without a name is a step of its own.
+  const schemaEvidence = schema.split(/^ {6}- /m).filter((step) => step.includes('bot_pr_evidence.sh update'));
+  assert.equal(schemaEvidence.length, 1, 'one schema step records evidence');
+  assert.equal((schemaEvidence[0].match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator run schema \$\{INPUT_SPICEPOD_PATH\}"/g) ?? []).length, 2,
+    'the update and section calls share the step that binds INPUT_SPICEPOD_PATH');
+  const schemaEnv = /^ {8}env:\n((?: {10}.*\n)+)/m.exec(schemaEvidence[0]);
+  assert.ok(schemaEnv, 'the schema evidence step has an env map');
+  assert.match(schemaEnv[1], /^ {10}INPUT_SPICEPOD_PATH: \$\{\{ inputs\.spicepod_path \}\}$/m,
+    'the schema evidence step binds INPUT_SPICEPOD_PATH in its env map');
+  // The same step hashes the branch key from its own env, so the key cannot fall
+  // back to an empty SNAPSHOT_INPUTS set on another step.
+  assert.ok(schemaEnv[1].includes(`          SNAPSHOT_INPUTS: ${schemaInputs[1]}\n`),
+    'the schema evidence step binds SNAPSHOT_INPUTS, the concurrency group string, in its env map');
+  assert.match(schemaEvidence[0], /^ +SNAPSHOT_KEY="\$\(printf '%s' "\$\{SNAPSHOT_INPUTS\}" \| git hash-object --stdin/m,
+    'the schema evidence step hashes the branch key itself');
+  // The dispatch workflows feed those keys. Every input a called workflow's
+  // concurrency group (and so its branch key) names is optional there, with an
+  // empty default, so a dispatch that stopped declaring or forwarding one would put
+  // every workload on one branch and one evidence entry. The inputs come from the
+  // snapshot job's own group, the one the assertions above pin.
+  for (const [callerName, callee, calleeName, groupPrefix] of [
+    ['testoperator_run_bench.yml', bench, 'testoperator_run_bench_aws.yml', 'testoperator-bench-'],
+    ['testoperator_run_cluster_bench.yml', cluster, 'testoperator_run_cluster_bench_aws.yml', 'testoperator-cluster-bench-'],
+    ['testoperator_run_schema.yml', schema, 'testoperator_run_schema_aws.yml', 'testoperator-schema-'],
+  ]) {
+    const group = new RegExp(`^ {4}concurrency:\\n {6}group: (${groupPrefix}.+)$`, 'm').exec(callee);
+    assert.ok(group, `${calleeName} declares the ${groupPrefix}… concurrency group`);
+    const keyInputs = [...new Set([...group[1].matchAll(/\binputs\.([A-Za-z0-9_-]+)/g)].map((m) => m[1]))];
+    assert.ok(keyInputs.length > 0, `${calleeName}'s concurrency group names its inputs`);
+    const caller = read(callerName);
+    const dispatch = /^ {2}workflow_dispatch:\n {4}inputs:\n((?:(?: {6}.*)?\n)+)/m.exec(caller);
+    assert.ok(dispatch, `${callerName} declares workflow_dispatch inputs`);
+    const jobsAt = caller.search(/^jobs:\s*$/m);
+    assert.ok(jobsAt >= 0, `${callerName} has jobs`);
+    const uses = new RegExp(`^ {4}uses: \\S*/\\.github/workflows/${calleeName.replaceAll('.', '\\.')}@`, 'm');
+    const calls = caller.slice(jobsAt).split(/^(?= {2}[A-Za-z0-9_-]+:\s*(?:#.*)?$)/m).filter((job) => uses.test(job));
+    assert.equal(calls.length, 1, `${callerName} calls ${calleeName} from one job`);
+    const withBlock = /^ {4}with:\n((?:(?: {6}.*)?\n)+)/m.exec(calls[0]);
+    assert.ok(withBlock, `${callerName} passes inputs to ${calleeName}`);
+    for (const name of keyInputs) {
+      assert.match(dispatch[1], new RegExp(`^ {6}${name}:\\s*$`, 'm'),
+        `${callerName} declares ${name}, part of ${calleeName}'s snapshot key, as a dispatch input`);
+      assert.match(withBlock[1], new RegExp(`^ {6}${name}: \\$\\{\\{ (?:github\\.event\\.)?inputs\\.${name} \\}\\}$`, 'm'),
+        `${callerName} forwards ${name}, part of ${calleeName}'s snapshot key`);
+    }
+  }
+  // Both triggers of the workflow that runs this test list every file read above, so
+  // a change to one half of a caller and its called workflow cannot skip the test.
+  const pathLists = [...read('attestation_script_test.yml').matchAll(/^ {4}paths:\n((?: {6}- .*\n)+)/gm)].map((match) => match[1]);
+  assert.equal(pathLists.length, 2, 'attestation_script_test.yml filters pull_request and push by path');
+  for (const list of pathLists) {
+    assert.doesNotMatch(list, /^ {6}- ['"]?!/m, 'no exclusion takes a file back out of a list');
+    const missing = [...filesRead].filter((name) => !list.includes(`- '.github/workflows/${name}'\n`));
+    assert.deepEqual(missing, [], 'attestation_script_test.yml runs on a change to every workflow this test reads');
+  }
 });
 
 await runAll();

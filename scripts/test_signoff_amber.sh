@@ -286,9 +286,9 @@ for home in "$W/home" "$W/box"; do
   HOME="$home" git config --global user.email tester@example.invalid
 done
 git clone -q "$url" "$W/repo" 2>/dev/null
-mkdir -p "$W/repo/scripts" "$W/repo/.github/actions/setup-nextest" "$W/repo/.github/actions/setup-cc"
+mkdir -p "$W/repo/scripts" "$W/repo/.github/ci-cache" "$W/repo/.github/actions/setup-cc"
 cp "$subject" "$signoff" "$W/repo/scripts/"
-echo "curl -LsSf https://get.nexte.st/${nextest_version}/linux | tar zxf -" >"$W/repo/.github/actions/setup-nextest/action.yml"
+printf '{\n  "cargo-nextest": {\n    "version": "%s"\n  }\n}\n' "$nextest_version" >"$W/repo/.github/ci-cache/pins.json"
 # setup-cc: a package every Debian system has installed, so none is unpacked.
 printf '      run: |\n        sudo apt-get install -y bash\n' >"$W/repo/.github/actions/setup-cc/action.yml"
 # A one-crate workspace, so the runner's target/ upkeep reads real cargo
@@ -337,9 +337,9 @@ done
 check "pins() has each component of the toolchain rust-toolchain.toml names ('${channel}')" \
   "$(holds [ -n "$channel" -a -z "$missing" ])" "channel '${channel}' in rust-toolchain.toml; no pin for:${missing}"
 # The runner installs the nextest CI's setup-nextest installs, read the same way.
-want_nextest=$(sed -n 's#.*get\.nexte\.st/\([0-9][0-9.]*\)/linux.*#\1#p' "$script_dir/../.github/actions/setup-nextest/action.yml" 2>/dev/null | head -n 1)
-check "pins() has the nextest .github/actions/setup-nextest installs ('${want_nextest}')" \
-  "$(holds [ -n "$want_nextest" -a "$want_nextest" = "$nextest_version" ])" "setup-nextest installs '${want_nextest}'; pins() has '${nextest_version}'"
+want_nextest=$(sed -n '/"cargo-nextest"/,/}/s/.*"version": *"\([0-9][0-9.]*\)".*/\1/p' "$script_dir/../.github/ci-cache/pins.json" 2>/dev/null | head -n 1)
+check "pins() has the nextest .github/ci-cache/pins.json pins for setup-nextest ('${want_nextest}')" \
+  "$(holds [ -n "$want_nextest" -a "$want_nextest" = "$nextest_version" ])" "pins.json pins cargo-nextest '${want_nextest}'; pins() has '${nextest_version}'"
 
 echo "driver:"
 

@@ -125,8 +125,10 @@ jobs:
       - name: Set up PDFium
         uses: $/.github/actions/setup-pdfium
 
+      # Only the compiler cache reads these, and trunk sets none up (below).
       - name: Get RustFS credentials
         id: rustfs
+        if: github.ref != 'refs/heads/trunk'
         continue-on-error: true
         uses: $/.github/actions/rustfs-credentials
         with:
@@ -135,6 +137,10 @@ jobs:
           export-env: 'false'
 
       - name: Set up sccache
+        # Not on trunk, where `integration` runs this archive with `contents: write` and the
+        # organization App token: no compiler cache, which other refs can write. The archive
+        # is then compiled from scratch, within the bound below.
+        if: github.ref != 'refs/heads/trunk'
         uses: $/.github/actions/setup-sccache
         with:
           minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
@@ -234,6 +240,12 @@ jobs:
           minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
           minio_session_token: ${{ steps.rustfs.outputs.session-token }}
 
+      # integration.yml's build stores the archive under the run's prefix; a called workflow's
+      # `github.ref` is the caller's, so this is the same prefix.
+      - name: Choose the CI store prefix
+        if: inputs.integration == 'caller' && env.HAS_RUSTFS_ACCESS == 'true'
+        uses: $/.github/actions/ci-store-prefix
+
       - name: Download the caller's test archive from local MinIO
         if: inputs.integration == 'caller' && env.HAS_RUSTFS_ACCESS == 'true'
         env:
@@ -242,7 +254,18 @@ jobs:
           set -euo pipefail
           : "${MINIO_ENDPOINT:?TEST_MINIO_ENDPOINT is required to download the integration test archive}"
           mkdir -p ./integration_tests
-          bash .github/scripts/mc_cp.sh "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/github_integration_tests.tar.zst
+          bash .github/scripts/mc_cp.sh "spice-minio/build/test_binaries/${CI_STORE_PREFIX?}${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://build/test_binaries/}" ./integration_tests/github_integration_tests.tar.zst
+
+      # Any run on trunk can write another trunk run's objects in the store, and this job's
+      # token can write the repository, so on trunk the archive runs only if integration.yml
+      # attested it for this commit.
+      - name: Verify the caller's test archive's build attestation
+        if: github.ref == 'refs/heads/trunk' && inputs.integration == 'caller'
+        uses: $/.github/actions/verify-attestation
+        with:
+          file: ./integration_tests/github_integration_tests.tar.zst
+          signer-workflow: .github/workflows/integration.yml
+          source-commit: ${{ github.sha }}
 
       - name: Download the caller's test archive
         if: inputs.integration == 'caller' && env.HAS_RUSTFS_ACCESS != 'true'
