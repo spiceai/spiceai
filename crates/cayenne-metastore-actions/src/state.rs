@@ -124,6 +124,75 @@ pub struct Partition {
     pub size: i64,
 }
 
+/// The prefix of every full-text index key; any other key is a lookup index's.
+pub const FULL_TEXT_INDEX_KEY_PREFIX: &str = "fts-";
+
+/// Whether `index_key` names a full-text index.
+#[must_use]
+pub fn is_full_text_index_key(index_key: &str) -> bool {
+    index_key.starts_with(FULL_TEXT_INDEX_KEY_PREFIX)
+}
+
+/// The data files a full-text run covers, by table-relative key: never empty,
+/// sorted and without duplicates.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RunCoverage(Arc<[String]>);
+
+impl RunCoverage {
+    /// The coverage of `keys`, or `None` when there are none.
+    #[must_use]
+    pub fn new(keys: impl IntoIterator<Item = String>) -> Option<Self> {
+        let keys: BTreeSet<String> = keys.into_iter().collect();
+        (!keys.is_empty()).then(|| Self(keys.into_iter().collect()))
+    }
+
+    /// The covered keys, sorted.
+    #[must_use]
+    pub fn keys(&self) -> &[String] {
+        &self.0
+    }
+
+    /// The covered keys as recorded in an `AddIndexRun`.
+    #[must_use]
+    pub fn to_vec(&self) -> Vec<String> {
+        self.0.to_vec()
+    }
+}
+
+/// A registered index run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexRunEntry {
+    pub rows: u64,
+    pub size: u64,
+    /// The data files a full-text run covers. `None` for a lookup run, and for
+    /// a full-text run registered before coverage was recorded until a later
+    /// `AddIndexRun` of the same run records it.
+    pub covers: Option<RunCoverage>,
+}
+
+impl IndexRunEntry {
+    /// The `AddIndexRun` that registers this run as `(index_key, run_name)`.
+    #[must_use]
+    pub fn to_proto(
+        &self,
+        table_id: &str,
+        index_key: &str,
+        run_name: &str,
+    ) -> crate::proto::IndexRun {
+        crate::proto::IndexRun {
+            table_id: table_id.to_string(),
+            index_key: index_key.to_string(),
+            run_name: run_name.to_string(),
+            rows: self.rows,
+            size: self.size,
+            covers: self
+                .covers
+                .as_ref()
+                .map_or_else(Vec::new, RunCoverage::to_vec),
+        }
+    }
+}
+
 /// Everything the SQL metastore holds for one table.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct TableState {
@@ -147,7 +216,8 @@ pub struct TableState {
     pub stats: Option<TableStats>,
     pub cold: SharedMap<String, ColdEntry>,
     pub pk_index: Option<(String, ObjRef)>,
-    pub index_runs: SharedMap<(String, String), (u64, u64)>,
+    /// Registered index runs by `(index_key, run_name)`.
+    pub index_runs: SharedMap<(String, String), IndexRunEntry>,
     pub inlined_data: SharedMap<String, Inlined>,
     pub inlined_deletes: SharedMap<String, InlinedDel>,
     pub insert_records: SharedMap<Vec<u8>, i64>,
@@ -303,6 +373,66 @@ impl TableState {
             .iter()
             .filter(move |((snapshot, _), _)| live.contains(snapshot.as_ref()))
     }
+
+    /// The names (last path segment) of the data files a scan can read, or may
+    /// once their snapshot goes live: every snapshot's manifest rows (a
+    /// compaction records its new snapshot's manifest before the snapshot goes
+    /// live), the entries replaced snapshots keep, every deletion vector, the
+    /// retired files not yet forgotten, and `in_flight`, the files a write of
+    /// the caller's process holds uncommitted. A file not among them is gone.
+    #[must_use]
+    pub fn readable_file_names<'a>(
+        &'a self,
+        in_flight: impl IntoIterator<Item = &'a str>,
+    ) -> std::collections::HashSet<&'a str> {
+        self.files
+            .keys()
+            .map(|(_, path)| file_name(path))
+            .chain(
+                self.replaced
+                    .values()
+                    .flat_map(|delta| delta.own.keys().map(|path| file_name(path))),
+            )
+            .chain(self.delete_files.values().map(|dv| file_name(&dv.path)))
+            .chain(self.retired.iter().map(|key| file_name(key)))
+            .chain(in_flight)
+            .collect()
+    }
+
+    /// The registered full-text runs of which no covered data file is in
+    /// `readable` ([`Self::readable_file_names`]), by `(index_key, run_name)`.
+    /// A run whose coverage is not recorded is never among them, and neither
+    /// is a run with one covered file still readable.
+    pub fn full_text_runs_covering_none<'a>(
+        &'a self,
+        readable: &'a std::collections::HashSet<&str>,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+        self.index_runs
+            .iter()
+            .filter(|((key, _), _)| is_full_text_index_key(key))
+            .filter_map(move |((key, name), run)| {
+                let covers = run.covers.as_ref()?;
+                covers
+                    .keys()
+                    .iter()
+                    .all(|file| !readable.contains(file_name(file)))
+                    .then_some((key.as_str(), name.as_str()))
+            })
+    }
+
+    /// The registered full-text runs whose coverage is not recorded, with
+    /// their sizes: runs registered before coverage was kept.
+    pub fn full_text_runs_without_coverage(&self) -> impl Iterator<Item = (&str, &str, u64)> {
+        self.index_runs
+            .iter()
+            .filter(|((key, _), run)| is_full_text_index_key(key) && run.covers.is_none())
+            .map(|((key, name), run)| (key.as_str(), name.as_str(), run.size))
+    }
+}
+
+/// The last segment of a table-relative key.
+fn file_name(key: &str) -> &str {
+    key.rsplit('/').next().unwrap_or(key)
 }
 
 /// The state of every table one metastore holds, plus source positions.
@@ -1223,9 +1353,20 @@ impl DatasetState {
             }
             Kind::ClearPkIndex(a) => self.table(name, &a.table_id)?.pk_index = None,
             Kind::AddIndexRun(a) => {
-                self.table(name, &a.table_id)?
-                    .index_runs
-                    .insert((a.index_key.clone(), a.run_name.clone()), (a.rows, a.size));
+                let runs = &mut self.table(name, &a.table_id)?.index_runs;
+                let id = (a.index_key.clone(), a.run_name.clone());
+                // A run's name is derived from its contents, so a registration
+                // that records no coverage keeps the coverage already recorded.
+                let covers = RunCoverage::new(a.covers.iter().cloned())
+                    .or_else(|| runs.get(&id).and_then(|run| run.covers.clone()));
+                runs.insert(
+                    id,
+                    IndexRunEntry {
+                        rows: a.rows,
+                        size: a.size,
+                        covers,
+                    },
+                );
             }
             Kind::RemoveIndexRun(a) => {
                 self.table(name, &a.table_id)?
@@ -2376,6 +2517,147 @@ mod tests {
         ))));
         assert!(refused_as(&refused, "file w is not live"), "{refused:?}");
         assert_eq!(retired(&state, "t"), ["g3/deletions/d1.arrow", "x", "z"]);
+    }
+
+    fn add_run(table_id: &str, key: &str, name: &str, covers: &[&str]) -> Action {
+        Action::new(Kind::AddIndexRun(crate::proto::IndexRun {
+            table_id: table_id.into(),
+            index_key: key.into(),
+            run_name: name.into(),
+            rows: 2,
+            size: 7,
+            covers: covers.iter().map(ToString::to_string).collect(),
+        }))
+    }
+
+    fn covering_none(state: &DatasetState, table_id: &str, in_flight: &[&str]) -> Vec<String> {
+        let table = &state.tables[table_id];
+        let readable = table.readable_file_names(in_flight.iter().copied());
+        table
+            .full_text_runs_covering_none(&readable)
+            .map(|(key, name)| format!("{key}/{name}"))
+            .collect()
+    }
+
+    /// An `AddIndexRun` written before coverage was kept decodes with none and
+    /// replays; a later registration of the same run records it, and one with
+    /// none keeps it. A run without coverage is never judged to cover nothing.
+    #[test]
+    fn a_run_registered_without_coverage_replays_and_gains_it_once() {
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct IndexRunWithoutCoverage {
+            #[prost(string, tag = "1")]
+            table_id: String,
+            #[prost(string, tag = "2")]
+            index_key: String,
+            #[prost(string, tag = "3")]
+            run_name: String,
+            #[prost(uint64, tag = "4")]
+            rows: u64,
+            #[prost(uint64, tag = "5")]
+            size: u64,
+        }
+        let old = IndexRunWithoutCoverage {
+            table_id: "t".into(),
+            index_key: "fts-v1-k".into(),
+            run_name: "r.fts".into(),
+            rows: 2,
+            size: 7,
+        }
+        .encode_to_vec();
+        let decoded = crate::proto::IndexRun::decode(old.as_slice()).expect("old layout decodes");
+        assert!(decoded.covers.is_empty());
+
+        let mut state = DatasetState::default();
+        state.apply(&one(create_at("t"))).expect("create");
+        state
+            .apply(&one(Action::new(Kind::AddIndexRun(decoded))))
+            .expect("old registration replays");
+        let id = ("fts-v1-k".to_string(), "r.fts".to_string());
+        assert_eq!(state.tables["t"].index_runs[&id].covers, None);
+        assert_eq!(
+            state.tables["t"]
+                .full_text_runs_without_coverage()
+                .collect::<Vec<_>>(),
+            [("fts-v1-k", "r.fts", 7)]
+        );
+        assert_eq!(covering_none(&state, "t", &[]), Vec::<String>::new());
+
+        state
+            .apply(&one(add_run("t", "fts-v1-k", "r.fts", &["b", "a", "a"])))
+            .expect("coverage recorded");
+        let covered = RunCoverage::new(["a".to_string(), "b".to_string()]);
+        assert_eq!(state.tables["t"].index_runs[&id].covers, covered);
+        state
+            .apply(&one(add_run("t", "fts-v1-k", "r.fts", &[])))
+            .expect("registered again without coverage");
+        assert_eq!(state.tables["t"].index_runs[&id].covers, covered);
+        assert_eq!(
+            state.tables["t"].full_text_runs_without_coverage().count(),
+            0
+        );
+        assert_eq!(RunCoverage::new(Vec::new()), None);
+    }
+
+    /// A full-text run covers nothing readable only once every covered file
+    /// is gone: a subset replace, a retired file not yet forgotten, a
+    /// protected snapshot and a file a write holds each keep it. A lookup run
+    /// is never judged here.
+    #[test]
+    fn a_full_text_run_covers_nothing_only_once_every_covered_file_is_gone() {
+        let mut state = DatasetState::default();
+        state.apply(&one(create_at("t"))).expect("create");
+        state
+            .apply(&Record {
+                committed_unix_ms: 0,
+                actions: vec![
+                    files("t", "s", &["a", "b"]),
+                    add_run("t", "fts-v1-k", "ab.fts", &["a", "b"]),
+                    add_run("t", "lookup", "ab.run", &[]),
+                ],
+            })
+            .expect("append");
+        assert_eq!(covering_none(&state, "t", &[]), Vec::<String>::new());
+
+        // A subset replace: `a` leaves, `b` stays live.
+        state
+            .apply(&Record {
+                committed_unix_ms: 0,
+                actions: vec![files("t", "c1", &["b", "c"]), set_current("t", "c1")],
+            })
+            .expect("subset replace");
+        state.apply(&one(forget("t", &["a"]))).expect("forget a");
+        assert_eq!(covering_none(&state, "t", &[]), Vec::<String>::new());
+
+        // `b` leaves too, but stays readable while it is retired.
+        state
+            .apply(&Record {
+                committed_unix_ms: 0,
+                actions: vec![files("t", "c2", &["c"]), set_current("t", "c2")],
+            })
+            .expect("replace the rest");
+        assert_eq!(retired(&state, "t"), ["b"]);
+        assert_eq!(covering_none(&state, "t", &[]), Vec::<String>::new());
+
+        // Forgotten: nothing the run covers is readable, unless a write holds it.
+        state.apply(&one(forget("t", &["b"]))).expect("forget b");
+        assert_eq!(covering_none(&state, "t", &["b"]), Vec::<String>::new());
+        assert_eq!(covering_none(&state, "t", &[]), ["fts-v1-k/ab.fts"]);
+
+        // A protected snapshot keeps its files readable.
+        let mut protected = DatasetState::default();
+        protected.apply(&one(create_at("t"))).expect("create");
+        protected
+            .apply(&Record {
+                committed_unix_ms: 0,
+                actions: vec![
+                    files("t", "g", &["p"]),
+                    set_group("t", "g"),
+                    add_run("t", "fts-v1-k", "p.fts", &["p"]),
+                ],
+            })
+            .expect("protect");
+        assert_eq!(covering_none(&protected, "t", &[]), Vec::<String>::new());
     }
 
     fn unsketched<'a>(state: &'a DatasetState, table_id: &str) -> Vec<&'a str> {

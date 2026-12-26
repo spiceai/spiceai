@@ -15,6 +15,7 @@ mod dataset_lifecycle;
 mod definitions;
 mod explorer;
 mod floors;
+mod full_text_runs;
 mod group_commit;
 mod index_runs;
 mod intent_partitioned;
@@ -3940,6 +3941,40 @@ fn additional_runs() -> Vec<Run> {
             failure,
         });
     }
+    // Full-text runs: each covers the files of one commit, and leaves the
+    // registry once none of them is readable.
+    for (name, failure) in [
+        ("full-text-runs", ""),
+        (
+            "full-text-runs-retire-one-gone",
+            "a file a scan can read has a registered run",
+        ),
+        (
+            "full-text-runs-ignores-protected",
+            "a file a scan can read has a registered run",
+        ),
+        (
+            "full-text-runs-delete-before-reclaim",
+            "a run a scan captured exists while the scan may read",
+        ),
+        (
+            "full-text-runs-orphan-ignores-in-flight",
+            "registered run's object exists",
+        ),
+        (
+            "full-text-runs-retire-unlogged",
+            "registered run's object exists",
+        ),
+    ] {
+        runs.push(Run {
+            name,
+            family: "full-text-runs",
+            mode: name,
+            bound: 0,
+            seed: None,
+            failure,
+        });
+    }
     runs
 }
 
@@ -4419,6 +4454,9 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
     // Each reuse, repack, kept-below-floor and orphan-collection witness must
     // be reached, so a safe checkpoint-packs run cannot pass by never
     // sharing or collecting anything.
+    let full_text_runs_required = run.family == "full-text-runs"
+        && run.failure.is_empty()
+        && *expectation == Expectation::Sometimes;
     let packs_required = run.family == "checkpoint-packs"
         && run.failure.is_empty()
         && *expectation == Expectation::Sometimes;
@@ -4479,6 +4517,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             && name == "cancel after staging")
         || intent_required
         || packs_required
+        || full_text_runs_required
         || added_required
         || standby_required
         || remote_retention_required
@@ -4746,6 +4785,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "reads" => v.visit(reads::Protocol::new(r.mode, r.bound), r, None),
         "data-files" => v.visit(data_files::Protocol::new(r.mode, r.bound), r, None),
         "index-runs" => v.visit(index_runs::Protocol::new(r.mode), r, None),
+        "full-text-runs" => v.visit(full_text_runs::Protocol::new(r.mode), r, None),
         "action-compatibility" => v.visit(action_compatibility::Protocol::new(r.mode), r, None),
         "checkpoint-packs" => v.visit(checkpoint_packs::Protocol::new(r.mode), r, None),
         "retention" if r.mode.contains("deadline") => {
@@ -5121,7 +5161,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 16] = [
+    const TEXT_ONLY: [&str; 17] = [
         "action-compatibility",
         "checkpoint-packs",
         "group-commit",
@@ -5131,6 +5171,7 @@ mod explorer_tests {
         "staged-files",
         "staged-stamps",
         "index-runs",
+        "full-text-runs",
         "position-deletes",
         "predicate-progress",
         "read-delivery",
@@ -5236,7 +5277,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 42, "{:?}", render.families);
+        assert_eq!(render.families.len(), 43, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

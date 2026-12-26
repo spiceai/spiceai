@@ -1773,7 +1773,7 @@ impl Domain {
         &self,
         table_id: &str,
         files: &[SnapshotFile],
-        full_text_runs: &[crate::metadata::IndexRunRecord],
+        full_text_runs: &[crate::full_text_index::FullTextRun],
         groups: &[(&str, &[(String, i64)])],
         gate: Option<&crate::catalog::DataWriteGate>,
     ) -> CatalogResult<Option<String>> {

@@ -3420,7 +3420,7 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         files: &[(String, u64)],
         sequence: Option<i64>,
-        full_text_runs: &[crate::metadata::IndexRunRecord],
+        full_text_runs: &[crate::full_text_index::FullTextRun],
         position: &SlicePosition<'_>,
     ) -> Result<()> {
         // The slice's file time commits with its files, so a retirement that

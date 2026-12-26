@@ -120,7 +120,7 @@ pub struct PreparedOverwrite {
     /// The new snapshot's manifest, for the commit to record; `None` when it is
     /// recorded already, or there is none.
     manifest: Option<Vec<SnapshotFile>>,
-    full_text_runs: Vec<crate::metadata::IndexRunRecord>,
+    full_text_runs: Vec<crate::full_text_index::FullTextRun>,
     lookup_runs: Vec<crate::metadata::IndexRunRecord>,
     /// The statistics record [`Self::apply_owned_txn`] committed with the flip
     /// (`Some(None)`: the commit left the table with no record), for

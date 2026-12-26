@@ -581,12 +581,12 @@ impl DatasetStateReader {
         self.rows(table_id)
             .index_runs
             .iter()
-            .map(|((key, name), (rows, size))| IndexRunRecord {
+            .map(|((key, name), run)| IndexRunRecord {
                 table_id: table_id.to_string(),
                 index_key: key.clone(),
                 run_name: name.clone(),
-                row_count: *rows,
-                size_bytes: *size,
+                row_count: run.rows,
+                size_bytes: run.size,
             })
             .collect()
     }

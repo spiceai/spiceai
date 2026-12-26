@@ -50,7 +50,8 @@ pub const ENCODING_V1: u64 = 1;
 const WORD: u64 = 8;
 const PREFIX_BYTES: u64 = 2 * WORD;
 const LISTING_ENTRY_BYTES: u64 = 3 * WORD;
-const INDEX_DIR: &str = "_fts_index";
+/// Directory under a table's storage root that holds its full-text runs.
+pub const INDEX_DIR: &str = "_fts_index";
 
 /// The column and analyzer that give a run's terms and positions their meaning.
 pub struct FullTextColumn<'a> {

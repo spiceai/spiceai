@@ -453,15 +453,7 @@ fn walk_table(t: &str, s: &TableState, old: Option<&TableState>, visit: &mut Vis
         old.map(|o| &o.index_runs),
         &s.index_runs,
         |(key, name)| item_key(t, 11, &[key.as_bytes(), name.as_bytes()]),
-        |(key, name), (rows, size)| {
-            Action::new(Kind::AddIndexRun(p::IndexRun {
-                table_id: table(),
-                index_key: key.clone(),
-                run_name: name.clone(),
-                rows: *rows,
-                size: *size,
-            }))
-        },
+        |(key, name), run| Action::new(Kind::AddIndexRun(run.to_proto(t, key, name))),
     );
     entries(
         visit,

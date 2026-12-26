@@ -108,14 +108,10 @@ pub fn state_as_record(s: &TableState, table_id: &str) -> Record {
             keys: s.unsketched.iter().cloned().collect(),
         })));
     }
-    for ((key, name), (rows, size)) in &s.index_runs {
-        actions.push(Action::new(Kind::AddIndexRun(p::IndexRun {
-            table_id: t(),
-            index_key: key.clone(),
-            run_name: name.clone(),
-            rows: *rows,
-            size: *size,
-        })));
+    for ((key, name), run) in &s.index_runs {
+        actions.push(Action::new(Kind::AddIndexRun(
+            run.to_proto(table_id, key, name),
+        )));
     }
     for (id, row) in &s.inlined_data {
         actions.push(Action::new(Kind::AddInlinedData(p::InlinedData {
@@ -293,8 +289,22 @@ mod tests {
             exact: true,
         });
         s.pk_index = Some(("live".into(), ObjRef::named(b"index", "blobs/index".into())));
-        s.index_runs
-            .insert(("index".into(), "run".into()), (u64::MAX, 1));
+        s.index_runs.insert(
+            ("index".into(), "run".into()),
+            crate::state::IndexRunEntry {
+                rows: u64::MAX,
+                size: 1,
+                covers: None,
+            },
+        );
+        s.index_runs.insert(
+            ("fts-v1-k".into(), "r.fts".into()),
+            crate::state::IndexRunEntry {
+                rows: 2,
+                size: 3,
+                covers: crate::state::RunCoverage::new(["a.vortex".to_string()]),
+            },
+        );
         s.inlined_data.insert(
             "inline".into(),
             Inlined {
