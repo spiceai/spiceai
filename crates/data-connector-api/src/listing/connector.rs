@@ -7008,9 +7008,17 @@ mod tests {
     }
 
     async fn register_tricky_listing(table_url: &str) -> SessionContext {
+        register_listing(table_url, HashMap::new()).await
+    }
+
+    async fn register_listing(
+        table_url: &str,
+        dataset_params: HashMap<String, String>,
+    ) -> SessionContext {
         let mut params = HashMap::new();
         params.insert("file_format".to_string(), "parquet".to_string());
-        let (connector, dataset) = setup_connector(table_url.to_string(), params);
+        let (connector, mut dataset) = setup_connector(table_url.to_string(), params);
+        dataset.params = dataset_params;
         let url = Url::parse(table_url).expect("table url");
         let (Some(file_format), extension) = connector
             .get_file_format_and_extension(&dataset)
@@ -7474,9 +7482,133 @@ mod tests {
         }
     }
 
+    /// Write `batch` as a Parquet file that declares an order by all its columns.
+    fn write_sorted_parquet(path: &std::path::Path, batch: &RecordBatch) {
+        write_parquet_sorted_by(path, batch, 0..batch.num_columns());
+    }
+
+    /// Write `batch` as a Parquet file that declares an order by `leaves`.
+    fn write_parquet_sorted_by(
+        path: &std::path::Path,
+        batch: &RecordBatch,
+        leaves: impl IntoIterator<Item = usize>,
+    ) {
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::metadata::SortingColumn;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let order = leaves.into_iter().map(|column| SortingColumn {
+            column_idx: i32::try_from(column).expect("column index"),
+            descending: false,
+            nulls_first: false,
+        });
+        let properties = WriterProperties::builder()
+            .set_sorting_columns(Some(order.collect()))
+            .build();
+        let file = std::fs::File::create(path).expect("create file");
+        let mut writer =
+            ArrowWriter::try_new(file, batch.schema(), Some(properties)).expect("writer");
+        writer.write(batch).expect("write parquet");
+        writer.close().expect("close parquet");
+    }
+
+    /// Files sorted by a time and a string that follow each other by the time
+    /// need no sort by it. The string has no usable bounds, so an order by both
+    /// is not proven.
+    #[tokio::test]
+    async fn listing_parquet_keeps_the_order_before_a_string() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            (
+                "ts",
+                Arc::new(Int64Array::from(vec![1, 2, 2, 3])) as ArrayRef,
+                true,
+            ),
+            (
+                "name",
+                Arc::new(StringArray::from(vec!["d", "c", "a", "b"])) as ArrayRef,
+                true,
+            ),
+        ])
+        .expect("batch");
+        let dir = tempfile::tempdir().expect("tempdir");
+        for file in 0..2 {
+            let path = dir.path().join(format!("{file}.parquet"));
+            write_sorted_parquet(&path, &batch.slice(file * 2, 2));
+        }
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        ctx.sql("SET datafusion.execution.target_partitions = 1")
+            .await
+            .expect("set target_partitions");
+
+        for (sql, sorts, expected) in [
+            ("SELECT ts FROM t ORDER BY ts", false, ["1", "2", "2", "3"]),
+            (
+                "SELECT name FROM t ORDER BY ts, name",
+                true,
+                ["d", "a", "c", "b"],
+            ),
+        ] {
+            let plan = pretty_rows(&ctx, &format!("EXPLAIN {sql}")).await;
+            assert_eq!(plan.contains("SortExec"), sorts, "{sql}: {plan}");
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), expected, "{sql}");
+        }
+    }
+
+    /// A file's order is not that of the table if it begins with a column that the
+    /// table does not have, a nested field, the second column of a name, or a
+    /// string that the table reads as a number.
+    #[tokio::test]
+    async fn listing_parquet_sorts_files_whose_order_is_not_that_of_the_table() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray, StructArray};
+
+        let column = |values: [i64; 2]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+        let ts = RecordBatch::try_from_iter([("ts", column([10, 9]))]).expect("batch");
+        let nested = Arc::new(StructArray::from(ts.clone())) as ArrayRef;
+        let text = Arc::new(StringArray::from(vec!["10", "9"])) as ArrayRef;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let schema_source = dir.path().join("schema.parquet");
+        write_sorted_parquet(&schema_source, &ts);
+
+        for (name, first, second, order) in [
+            (
+                "hidden",
+                ("shard", column([1, 2])),
+                Some(column([10, 9])),
+                vec![0, 1],
+            ),
+            ("nested", ("s", nested), Some(column([10, 9])), vec![0]),
+            (
+                "twice",
+                ("ts", column([10, 9])),
+                Some(column([1, 2])),
+                vec![1, 0],
+            ),
+            ("text", ("ts", text), None, vec![0]),
+        ] {
+            let columns = [Some(first), second.map(|column| ("ts", column))];
+            let batch = RecordBatch::try_from_iter(columns.into_iter().flatten()).expect("batch");
+            let files = dir.path().join(name);
+            std::fs::create_dir(&files).expect("create directory");
+            write_parquet_sorted_by(&files.join("0.parquet"), &batch, order);
+            let ctx = register_listing(
+                &format!("file://{}/", files.display()),
+                HashMap::from([(
+                    "schema_source_path".to_string(),
+                    format!("file://{}", schema_source.display()),
+                )]),
+            )
+            .await;
+
+            let rows = pretty_rows(&ctx, "SELECT ts FROM t ORDER BY ts").await;
+            assert_eq!(cells(&rows), ["9", "10"], "{name}");
+        }
+    }
+
     /// Files of old writers have only the deprecated bounds, which compare as
-    /// signed. Those of strings and unsigned integers prune nothing and answer
-    /// no `max`; signed integers and booleans still prune.
+    /// signed. Those of strings, unsigned integers and booleans prune nothing and
+    /// answer no `max`; signed integers still prune.
     #[tokio::test]
     async fn listing_parquet_does_not_use_deprecated_unsigned_bounds() {
         use arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray, UInt32Array};
@@ -7574,7 +7706,7 @@ mod tests {
                 ("s = 'a'", matched),
                 ("u = 1", matched),
                 ("id = 1", "1"),
-                ("b AND id % 2 = 1", "1"),
+                ("b AND id % 2 = 1", matched),
             ] {
                 let plan = plan_of(&ctx, &format!("SELECT id FROM t WHERE {filter}")).await;
                 let (rows, metric) =

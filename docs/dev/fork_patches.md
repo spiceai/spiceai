@@ -125,7 +125,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
 | [iceberg-rust](#iceberg-rust) | `f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad` | `spiceai-0.11.0-df-56` |
 | [llama.cpp](#llamacpp) | `ae6713cbe257c75bb191108f83a2f7aeb0d50d9e` | `spiceai-v1.3.0` |
-| [mistral.rs](#mistralrs-and-text-embeddings-inference) | `aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0` | `spiceai` |
+| [mistral.rs](#mistralrs-and-text-embeddings-inference) | `56589e63f58b703cb98c9de22211198f77bb0eac` | `spiceai` |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
 | [orc-rust](#orc-rust) | `2c18ed2ef00a4e4adc4b49e2d4840323cb83a64d` | `spiceai-0.9-arrow-60-patches` (TEMPORARY: spiceai/orc-rust#4) |
 | [reqwest-eventsource](#dependency-only-forks) | `eb11e695128ce264bf05e4220ce2311c25992c73` | `spiceai` |
@@ -1112,9 +1112,9 @@ as `aa8e8d43`, the tool-call parser, spiceai/mistral.rs#53, squash-merged as `fc
 ring collectives over RDMA, spiceai/mistral.rs#54, squash-merged as `2f58f444`, the
 DeepSeek-V4 DSML tool-call parser, spiceai/mistral.rs#55, squash-merged as
 `e40436e4`, the candle pin at `zip` 9.1, and spiceai/mistral.rs#58, squash-merged as
-`d7ddf3bb`, Mistral's `[THINK]` reasoning, and spiceai/mistral.rs#59, squash-merged as `aaf0209e`, Gemma and
-Gemma 2 tying `lm_head` to the embeddings, so `git diff v0.9.4 aaf0209e`
-is the whole fork delta. #47 built it in 32 commits. The first replays the Spice patches from the
+`d7ddf3bb`, Mistral's `[THINK]` reasoning, spiceai/mistral.rs#59, squash-merged as `aaf0209e`, Gemma and
+Gemma 2 tying `lm_head` to the embeddings, and spiceai/mistral.rs#62, commit `56589e63`, sysinfo 0.38.4,
+so `git diff v0.9.4 56589e63` is the whole fork delta. #47 built it in 32 commits. The first replays the Spice patches from the
 `v0.9.0` line: `glm-dsa`
 GGUF loading, the i-quant MoE fallback, ring tensor parallelism past two ranks,
 multi-node NCCL on the GGUF path, and the `spiceai/candle` pin. The rest add the GGUF
@@ -1153,6 +1153,7 @@ rather than by taking them. A re-cut cannot lose what the fork does not carry.
 | `mistral.rs`: GGUF `eot_token_id` and `eom_token_id` stop generation, as `eos_token_id` does | GLM-5.3-Flash's reply runs past `<|user|>` into an invented next turn until `max_tokens` | silent (wrong text) | **GAP** |
 | `mistral.rs`: a `distributed` build serves a single-node model, and a ring head keeps a second request queued while one runs | A model without `distributed_backend` never finishes loading in a `distributed` build, and a second request to a ring deadlocks every rank at the next all-reduce | load failure / hang | **GAP** |
 | `mistral.rs`: Gemma and Gemma 2 configs without `tie_word_embeddings` tie `lm_head` to the token embeddings, as Hugging Face's `GemmaConfig` and `Gemma2Config` default it (spiceai/mistral.rs#59) | `google/gemma-2-2b-it` and `google/gemma-2b-it`, whose `config.json` omits the key and which ship no `lm_head.weight`, fail to load with ``Missing required tensor(s) for replicated_linear at prefix `lm_head` `` | load failure | guarded in the fork, not here: `a_config_without_tie_word_embeddings_ties_lm_head_to_the_embeddings` in `models/gemma.rs` and `models/gemma2.rs`; here, `models::hf::huggingface_test_gemma_chat_completion` in the nightly `integration tests (models)` |
+| `mistral.rs`: sysinfo 0.38.4, whose available memory on macOS does not subtract compressed pages as 0.36.1 does (spiceai/mistral.rs#62) | On a Mac with much compressed memory no model loads on the CPU: `cannot fit … within 0 MB of usable capacity` | load failure | **GAP** — `local_model_files` in `crates/llms` fails only on such a machine |
 | `text-embeddings-inference`: Spice integration + candle re-pointing | Local embedding models fail to load | build | compile-guarded |
 | `text-embeddings-inference`: pooling/model-loading fixes | Embeddings differ from the reference implementation | silent (wrong vectors) | **GAP** |
 
@@ -1301,7 +1302,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**191 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**192 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1464,6 +1465,8 @@ They are not equal in consequence; this is the order to close them in.
    no end if lost. The fork's `test-rpc-transport` checks the setting on both ends; a guard
    here would need a peer that stops answering with its socket open, which needs root to
    simulate.
+   The same holds for `mistral.rs`'s sysinfo 0.38.4 (spiceai/mistral.rs#62): without it a model that runs on the CPU
+   of a Mac with much compressed memory fails to load, which a guard here would need such a Mac for.
 14. `orc-rust` in-codec decode allowance — losing it lets one compressed metadata
    chunk decode in full before the stream is rejected. A guard needs a memory
    measurement around one ORC open; the rejection itself is guarded.

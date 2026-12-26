@@ -1,14 +1,4 @@
 {
-  "plan-cache-parameter-types": [
-    {
-      "run": "plan-cache-parameter-types",
-      "who": "cached",
-      "key": "http: {\"body\":\"{\\\"sql\\\": \\\"SELECT arrow_typeof($1) AS kind FROM anchor WHERE id=1\\\", \\\"parameters\\\": [false]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
-      "kind": "other",
-      "signature": "json '/0/kind': expected \"Boolean\", got \"Int64\" (1 of 1 values fail); the body was:",
-      "group": "caching-http"
-    }
-  ],
   "http-caching-known": [
     {
       "run": "http-caching-known",

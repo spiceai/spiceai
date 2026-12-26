@@ -1104,6 +1104,8 @@ impl DataFusionBuilder {
         if self.url_tables_enabled {
             let url_table_factory = Arc::new(SpiceUrlTableFactory::new());
             url_table_factory.with_registry(Arc::clone(&spice_object_store_registry));
+            url_table_factory
+                .with_parquet_format(data_connector_api::listing::listing_parquet_format);
             let current_catalog_list = Arc::clone(ctx.state().catalog_list());
             let dynamic_catalog_list = Arc::new(DynamicUrlCatalogList::new(
                 current_catalog_list,
@@ -4233,6 +4235,77 @@ mod tests {
             results, expected,
             "the unrewritten plan returned a wrong count"
         );
+    }
+
+    /// The bounds in a Parquet footer leave `NaN` out, so a URL table must not answer
+    /// `max` from them, nor skip a row group or a file by them.
+    #[tokio::test]
+    async fn url_tables_keep_the_nan_rows_of_parquet_files() {
+        use arrow::array::{ArrayRef, Float64Array, RecordBatch};
+        use arrow::util::display::array_value_to_string;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use object_store::{ObjectStoreExt, memory::InMemory};
+        use runtime_object_store::ssrf::URL_TABLE_SCHEME_PREFIX;
+
+        let store = Arc::new(InMemory::new());
+        for (path, row_groups) in [
+            ("t/0.parquet", vec![vec![f64::NAN, 3.0], vec![2.0, 1.0]]),
+            ("t/1.parquet", vec![vec![4.0, 2.0]]),
+        ] {
+            let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, true)]));
+            let mut writer =
+                ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), None).expect("open a writer");
+            for row_group in row_groups {
+                let column: ArrayRef = Arc::new(Float64Array::from(row_group));
+                let batch =
+                    RecordBatch::try_new(Arc::clone(&schema), vec![column]).expect("build a batch");
+                writer.write(&batch).expect("write a row group");
+                writer.flush().expect("close the row group");
+            }
+            let bytes = writer.into_inner().expect("close the file");
+            store
+                .put(&object_store::path::Path::from(path), bytes.into())
+                .await
+                .expect("store the file");
+        }
+
+        let df = cayenne_datafusion_builder(
+            status::RuntimeStatus::new(),
+            Arc::new(AcceleratorEngineRegistry::default()),
+            tokio::runtime::Handle::current(),
+        )
+        .with_url_tables(true)
+        .build();
+        let url = url::Url::parse(&format!("{URL_TABLE_SCHEME_PREFIX}http://8.8.8.8"))
+            .expect("a valid URL");
+        df.ctx.register_object_store(&url, store);
+
+        for (query, right) in [
+            ("SELECT max(a) FROM 'http://8.8.8.8/t/'", "NaN"),
+            ("SELECT count(*) FROM 'http://8.8.8.8/t/' WHERE a > 5", "1"),
+            (
+                "SELECT a FROM 'http://8.8.8.8/t/' ORDER BY a DESC LIMIT 1",
+                "NaN",
+            ),
+        ] {
+            let batches = df
+                .ctx
+                .sql(query)
+                .await
+                .expect("plan the query")
+                .collect()
+                .await
+                .expect("run the query");
+            let rows: Vec<String> = batches
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows()).map(|row| {
+                        array_value_to_string(batch.column(0), row).expect("display a value")
+                    })
+                })
+                .collect();
+            assert_eq!(rows, [right], "{query}");
+        }
     }
 
     #[test]

@@ -465,6 +465,15 @@ impl FaultStore {
         self.shared.state.lock().held.keys().copied().collect()
     }
 
+    /// The bytes the held put `id` writes, or `None` for any other request.
+    #[must_use]
+    pub fn held_bytes(&self, id: u64) -> Option<Bytes> {
+        match &self.shared.state.lock().held.get(&id)?.request {
+            Request::Put { payload, .. } => Some(Bytes::from(payload.clone())),
+            Request::Complete(_) | Request::Delete => None,
+        }
+    }
+
     /// Wait for a newly captured request without polling the executor.
     pub async fn wait_held(&self, after: Option<u64>) -> u64 {
         loop {
