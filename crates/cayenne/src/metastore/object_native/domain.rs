@@ -4330,6 +4330,65 @@ mod tests {
         );
     }
 
+    /// A forget of retired files defers while a change to the table is
+    /// buffered, so it never joins a record that changes a snapshot it would
+    /// forget; once the change commits alone, the forget commits.
+    #[tokio::test]
+    async fn a_forget_of_retired_files_defers_while_a_change_to_the_table_is_buffered() {
+        use crate::catalog::MetadataCatalog;
+        let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
+        let prefix = Path::from("catalog");
+        let inputs = ["data/a.vortex".to_string(), "data/b.vortex".to_string()];
+        let output = [compaction_output(&table, "m")];
+        domain
+            .commit_replace_files(&table, &snapshot, &inputs, &[], output[..].into())
+            .await
+            .expect("commit the replace");
+        crate::catalog::with_deferred_commits(
+            domain.add_delete_files(vec![position_delete(&table, "c", false)]),
+        )
+        .await
+        .expect("buffer a delete on a file the compaction keeps");
+        let before = head_commit(&store, &prefix).await;
+
+        let forgot = domain
+            .forget_retired_files(&table, &inputs[..1])
+            .await
+            .expect("forget");
+        assert!(!forgot, "the forget defers while a change is buffered");
+        assert_eq!(
+            head_commit(&store, &prefix).await,
+            before,
+            "and commits nothing"
+        );
+
+        domain.commit_pending().await.expect("publish the delete");
+        assert_eq!(
+            head_commit(&store, &prefix).await,
+            before + 1,
+            "premise: the delete committed"
+        );
+        let (retired, _) = domain
+            .retired_files_at(&table)
+            .await
+            .expect("read")
+            .expect("the committed retirement");
+        assert_eq!(retired, inputs.to_vec(), "the delete committed alone");
+        assert!(
+            domain
+                .forget_retired_files(&table, &inputs[..1])
+                .await
+                .expect("forget"),
+            "with nothing buffered, the forget commits"
+        );
+        let (retired, _) = domain
+            .retired_files_at(&table)
+            .await
+            .expect("read")
+            .expect("the committed retirement");
+        assert_eq!(retired, ["data/b.vortex"]);
+    }
+
     /// A replica that follows several commits in one poll serves the commit of
     /// the last, though its revision moves by one, and the commit at which a
     /// table's retired set last changed among them.

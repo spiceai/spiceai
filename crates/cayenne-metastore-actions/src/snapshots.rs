@@ -2235,6 +2235,79 @@ mod tests {
         assert_replays(&state);
     }
 
+    /// A record that changes a replaced snapshot, or makes it live, and also
+    /// forgets a retired file that snapshot names is refused, in either order:
+    /// the forget would drop the snapshot the record changes, or keep it
+    /// without the file. A record whose other actions touch no snapshot the
+    /// forget drops applies.
+    #[test]
+    fn a_record_that_changes_a_snapshot_does_not_forget_a_file_it_names() {
+        let mut state = DatasetState::default();
+        snapshots_s0_s1_s2(&mut state, vec![entry("b", 2), entry("c", 3)]);
+        let forget = |key: &str| {
+            Action::new(Kind::ForgetRetired(p::FileKeys {
+                table_id: TABLE.into(),
+                keys: vec![key.into()],
+            }))
+        };
+        let protect = |snapshot: &str| {
+            Action::new(Kind::SetGroup(p::SetGroup {
+                table_id: TABLE.into(),
+                snapshot_id: snapshot.into(),
+                seq: 1,
+            }))
+        };
+        let refused = |actions: Vec<Action>, snapshot: &str| {
+            let mut tried = state.clone();
+            let result = tried.apply(&Record {
+                actions,
+                committed_unix_ms: 0,
+            });
+            let expected =
+                format!("snapshot {snapshot}, which the record changes, names no file it forgets");
+            assert!(
+                matches!(&result, Err(crate::ApplyError::Guard { action: "ForgetRetired", guard, .. })
+                    if *guard == expected),
+                "{result:?}"
+            );
+        };
+        // s1 names b; s0 resolves through s1.
+        refused(vec![protect("s1"), forget("b")], "s1");
+        refused(vec![forget("b"), protect("s1")], "s1");
+        refused(vec![protect("s0"), forget("b")], "s0");
+        refused(
+            vec![add("s1", vec![entry("b", 2)], true), forget("b")],
+            "s1",
+        );
+        refused(
+            vec![forget("b"), add("s0", vec![entry("e", 5)], false)],
+            "s0",
+        );
+
+        // Forgetting a drops s0 alone, so changing the current snapshot and
+        // forgetting it in one record applies.
+        let mut applied = state.clone();
+        applied
+            .apply(&Record {
+                actions: vec![add("s2", vec![entry("e", 5)], false), forget("a")],
+                committed_unix_ms: 0,
+            })
+            .expect("s2 names no forgotten file");
+        let table = &applied.tables[TABLE];
+        assert_eq!(table.snapshot_manifest("s0"), None);
+        let names_of = |snapshot: &str| -> Vec<String> {
+            applied.tables[TABLE]
+                .snapshot_manifest(snapshot)
+                .expect("resolves")
+                .into_keys()
+                .map(|p| p.to_string())
+                .collect()
+        };
+        assert_eq!(names_of("s1"), ["b", "c"]);
+        assert_eq!(names_of("s2"), ["c", "d", "e"]);
+        assert_replays(&applied);
+    }
+
     /// A state rebuilt from its checkpoint equals it.
     fn assert_replays(state: &DatasetState) {
         let root = state_as_root(state);
