@@ -1,0 +1,96 @@
+name: append-negative-epoch
+duration: 8s
+description: >
+  Times before 1970 (regression test for #15542). Append refresh with epoch
+  milliseconds as the time column over rows before 1970: negative epoch
+  values are ordinary pre-1970 times, and later rows load as they do with a
+  timestamp time column (append-time-partition.yaml). A
+  `refresh_append_overlap` window that reaches before 1970 reads a late row
+  before 1970 inside the window, for epoch milliseconds and for timestamps
+  alike. A `retention_period` that reaches before 1970 keeps the rows before
+  1970 that are inside the period.
+
+sources:
+  src: { kind: postgres }
+
+# The spicepod as written, and the same with the prototype object-native
+# Cayenne metastore (`runtime.params.cayenne_vnext`) in place of SQLite.
+variants:
+  as-written: federated
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: append-negative-epoch
+  datasets:
+    - from: postgres:public.old
+      name: old
+      params: ${sources.src.params}
+      time_column: ms
+      time_format: unix_millis
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    # One source table read by two datasets, each with its own time column and
+    # an overlap window of one hour.
+    - from: postgres:public.late
+      name: late
+      params: ${sources.src.params}
+      time_column: ms
+      time_format: unix_millis
+      acceleration: &overlap { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_append_overlap: 1h }
+    - from: postgres:public.late
+      name: late_ts
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration: *overlap
+    - from: postgres:public.kept
+      name: kept
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_check_interval: 1h
+        retention_check_enabled: true
+        retention_period: 36500d
+        retention_check_interval: 1s
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE old (id int NOT NULL, ms bigint NOT NULL);
+        INSERT INTO old VALUES (1, -136800000), (2, -133200000);
+        CREATE TABLE late (id int NOT NULL, ms bigint NOT NULL, ts timestamptz NOT NULL);
+        INSERT INTO late VALUES (1, 1000, '1970-01-01 00:00:01Z');
+        CREATE TABLE kept (id int NOT NULL, ts timestamptz NOT NULL);
+        INSERT INTO kept VALUES (1, '1900-01-01 00:00Z'), (2, '1960-06-01 00:00Z'), (3, now() - INTERVAL '1 day');
+  - start: {}
+  - query: SELECT * FROM old
+  - source-exec: { src: "INSERT INTO old VALUES (3, -129600000), (4, 1000)" }
+  - refresh: old
+  - query: SELECT * FROM old
+
+  # A late row five milliseconds before 1970, inside the one-hour overlap
+  # window of a stored maximum one second after 1970, and a new row.
+  - query: SELECT * FROM late
+  - query: SELECT * FROM late_ts
+    oracle-sql: SELECT * FROM late
+  - source-exec: { src: "INSERT INTO late VALUES (2, -5, '1969-12-31 23:59:59.995Z'), (3, 2000, '1970-01-01 00:00:02Z')" }
+  - refresh: late
+  - refresh: late_ts
+  - query: SELECT * FROM late
+  - query: SELECT * FROM late_ts
+    oracle-sql: SELECT * FROM late
+
+  # Retention of about a century keeps a row from 1960 and removes one from
+  # 1900.
+  - query: SELECT id FROM kept ORDER BY id
+    oracle-sql: SELECT id FROM kept WHERE ts >= now() - INTERVAL '36500 days' ORDER BY id
+    eventually: 30s

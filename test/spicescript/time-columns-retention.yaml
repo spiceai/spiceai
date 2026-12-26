@@ -1,10 +1,9 @@
 name: time-columns-retention
-duration: 11s
+duration: 31s
 description: >
   Time retention on Cayenne for every `time_format` it accepts: after
   loading and after a refresh brings older rows back, the acceleration keeps
-  exactly the rows inside `retention_period`. (Epoch formats are refused:
-  known-failing/append-and-retention/retention-epoch-formats.yaml.) The same instants are held in one column per
+  exactly the rows inside `retention_period`. The same instants are held in one column per
   format, and PostgreSQL answers each check over the instant the format
   represents (a date stands for its midnight).
 
@@ -12,7 +11,7 @@ sources:
   src: { kind: postgres }
 
 matrix:
-  format: [timestamptz, timestamp, iso8601, date]
+  format: [timestamptz, timestamp, unix_seconds, unix_millis, unix_nanos, iso8601, date]
 
 # The spicepod as written, and the same with the prototype object-native
 # Cayenne metastore (`runtime.params.cayenne_vnext`) in place of SQLite.

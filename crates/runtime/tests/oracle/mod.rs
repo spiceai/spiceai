@@ -179,6 +179,21 @@ async fn init_oracle_db(port: u16) -> Result<(), anyhow::Error> {
         client.execute(statement, &[])?;
     }
 
+    // Values that need every digit: a plain `NUMBER` is read at scale 20.
+    for statement in [
+        "BEGIN EXECUTE IMMEDIATE 'DROP TABLE NUMBERS'; EXCEPTION WHEN OTHERS THEN \
+         IF SQLCODE != -942 THEN RAISE; END IF; END;",
+        "CREATE TABLE NUMBERS (ID NUMBER(18) PRIMARY KEY, PLAIN NUMBER, SCALE_12 NUMBER(38, 12), HUNDREDS NUMBER(5, -2))",
+        "INSERT INTO NUMBERS VALUES (1, 1, 1, 100)",
+        "INSERT INTO NUMBERS VALUES (2, -123.45, -0.000000000001, -12300)",
+        "INSERT INTO NUMBERS VALUES (3, 123456789012345678, 12345678901234567890123456.123456789012, 9999900)",
+        "INSERT INTO NUMBERS VALUES (4, 0.00000000000000000001, 0, 0)",
+        "INSERT INTO NUMBERS VALUES (5, 2/3, 0.1, 149)",
+        "INSERT INTO NUMBERS VALUES (6, NULL, NULL, NULL)",
+    ] {
+        client.execute(statement, &[])?;
+    }
+
     // Commit
     client.execute("COMMIT", &[])?;
 
@@ -224,6 +239,7 @@ async fn oracle_test_direct_connection() -> Result<(), anyhow::Error> {
                 .with_dataset(accelerated_ds)
                 .with_dataset(make_oracle_dataset("\"test_table\"", "lower_case_table", port))
                 .with_dataset(make_oracle_dataset("\"CASE_COLUMNS\"", "case_columns", port))
+                .with_dataset(make_oracle_dataset("\"NUMBERS\"", "numbers", port))
                 .build();
 
             configure_test_datafusion();
@@ -309,7 +325,8 @@ async fn oracle_test_direct_connection() -> Result<(), anyhow::Error> {
             )
             .await?;
 
-            let failures = name_case_failures(&rt).await;
+            let mut failures = name_case_failures(&rt).await;
+            failures.extend(number_failures(&rt).await);
 
             running_container.cleanup().await;
 
@@ -387,6 +404,78 @@ async fn name_case_failures(rt: &Runtime) -> Vec<String> {
         }
     }
     failures
+}
+
+/// Reads `NUMBER` columns, and returns every query whose rows are not the values `init_oracle_db`
+/// inserted. 2/3 has more digits than the scale of 20, and rounds as Oracle's own `CAST` does.
+async fn number_failures(rt: &Runtime) -> Vec<String> {
+    let cases: [(&str, &[&str]); 4] = [
+        (
+            r#"select "ID" as id, "PLAIN"::VARCHAR as n from numbers order by "ID""#,
+            &[
+                "1 1.00000000000000000000",
+                "2 -123.45000000000000000000",
+                "3 123456789012345678.00000000000000000000",
+                "4 0.00000000000000000001",
+                "5 0.66666666666666666667",
+                "6 NULL",
+            ],
+        ),
+        (
+            r#"select "ID" as id, "SCALE_12"::VARCHAR as n from numbers order by "ID""#,
+            &[
+                "1 1.000000000000",
+                "2 -0.000000000001",
+                "3 12345678901234567890123456.123456789012",
+                "4 0.000000000000",
+                "5 0.100000000000",
+                "6 NULL",
+            ],
+        ),
+        // Oracle itself rounds 149 to 100 when it stores it in a NUMBER(5, -2).
+        (
+            r#"select "ID" as id, "HUNDREDS"::BIGINT as n from numbers order by "ID""#,
+            &["1 100", "2 -12300", "3 9999900", "4 0", "5 100", "6 NULL"],
+        ),
+        // Spice evaluates this filter itself, on the values it accelerated.
+        (
+            r#"select "ID"::BIGINT as id, "VAL_VARCHAR2" as n from test_tbl_accelerated where "ID" = 2"#,
+            &["2 stu"],
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (query, expected) in cases {
+        match id_and_value(rt, query).await {
+            Ok(actual) if actual == expected => {}
+            Ok(actual) => {
+                failures.push(format!(
+                    "{query}\nexpected {expected:?}\ngot      {actual:?}"
+                ));
+            }
+            Err(e) => failures.push(format!("{query}\nfailed: {e}")),
+        }
+    }
+    failures
+}
+
+/// The rows of a query with two columns, each row as its values separated by a space.
+async fn id_and_value(rt: &Runtime, query: &str) -> Result<Vec<String>, anyhow::Error> {
+    use arrow::util::display::{ArrayFormatter, FormatOptions};
+
+    let result = rt.datafusion().query_builder(query).build().run().await?;
+    let batches = result.data.try_collect::<Vec<_>>().await?;
+
+    let options = FormatOptions::default().with_null("NULL");
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let id = ArrayFormatter::try_new(batch.column(0), &options)?;
+        let value = ArrayFormatter::try_new(batch.column(1), &options)?;
+        for row in 0..batch.num_rows() {
+            rows.push(format!("{} {}", id.value(row), value.value(row)));
+        }
+    }
+    Ok(rows)
 }
 
 #[tokio::test]

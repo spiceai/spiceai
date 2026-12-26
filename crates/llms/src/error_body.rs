@@ -110,6 +110,25 @@ pub(crate) fn read_refusal(status: StatusCode, body: &[u8]) -> Option<ApiError> 
     Some(error)
 }
 
+/// Reads an error that an endpoint sends as an event of an answer it has begun to stream:
+///
+/// ```text
+/// OpenAI, and most gateways: data: {"error": {"message": "...", "type": "...", ...}}
+/// A Spice runtime:           data: {"type": "error", "error": {"message": "..."}}
+/// ```
+///
+/// `async-openai` reads every event as a chunk of the answer, so such an event becomes a
+/// deserialization failure that quotes it. Any other error is returned as it is.
+pub(crate) fn read_stream_error(error: OpenAIError) -> OpenAIError {
+    let OpenAIError::JSONDeserialize(_, event) = &error else {
+        return error;
+    };
+    match serde_json::from_str::<WrappedError>(event) {
+        Ok(wrapped) => OpenAIError::ApiError(wrapped.error),
+        Err(_) => error,
+    }
+}
+
 /// Wraps [`BoundedService`] and turns an error response that `read` understands into
 /// [`OpenAIError::ApiError`].
 #[derive(Clone, Debug)]

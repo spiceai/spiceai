@@ -632,9 +632,9 @@ pub struct CayenneAccelerator {
     /// PARTITIONED BY`, which belong to no accelerator.
     compaction_semaphore: Arc<tokio::sync::Semaphore>,
     /// Pins a snapshot reload hands from the replaced provider to the one the
-    /// factory creates, keyed by dataset. An entry lives only for that one
-    /// create: inserted before the factory runs, removed when the reload
-    /// completes or is dropped (`InheritedPinsEntry`).
+    /// factory creates, keyed by dataset. An entry lives only for that reload:
+    /// inserted before the factory runs, removed when the reload completes or
+    /// is dropped (`InheritedPinsEntry`).
     inherited_snapshot_dir_pins: Arc<
         parking_lot::Mutex<HashMap<datafusion::common::TableReference, cayenne::SnapshotDirPins>>,
     >,
@@ -663,9 +663,10 @@ impl CayenneAccelerator {
     /// the next table created for `source` to open over: that table takes the
     /// table over from `previous` (`cayenne`'s hand-over), which stops writing
     /// it once its running writes have ended, and keeps the snapshot
-    /// directories queries planned on `previous` still read. The entry is
-    /// removed when the create takes it or the returned guard drops. `None`
-    /// when `previous` is not a single Cayenne table.
+    /// directories queries planned on `previous` still read. The entry stays
+    /// until the returned guard drops, so a table opened again meanwhile takes
+    /// over from the one opened before it. `None` when `previous` is not a
+    /// single Cayenne table.
     fn inherit_pins_on_next_create(
         &self,
         source: &dyn AccelerationSource,
@@ -3773,10 +3774,14 @@ impl CayenneAccelerator {
 
         let retention_seconds = retention_duration.as_secs();
 
-        let builder =
-            cayenne::TimeRetentionFilterBuilder::try_new(time_column, retention_seconds, schema)
-                .boxed()
-                .context(AccelerationCreationFailedSnafu)?;
+        let builder = cayenne::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+            time_column,
+            retention_seconds,
+            schema,
+            source.unix_timestamp_scale(),
+        )
+        .boxed()
+        .context(AccelerationCreationFailedSnafu)?;
 
         tracing::debug!(
             dataset = %source.name(),
@@ -4227,7 +4232,8 @@ impl CayenneAccelerator {
         if let Some(pins) = self
             .inherited_snapshot_dir_pins
             .lock()
-            .remove(source.name())
+            .get(source.name())
+            .cloned()
         {
             builder = builder.with_snapshot_dir_pins(pins);
         }
@@ -9254,15 +9260,34 @@ mod tests {
             !replaced.is_handed_over(),
             "precondition: the registered table writes until its replacement is created"
         );
+        // Opened twice, as when this instance takes the dataset over while the
+        // first of them opens.
+        let opened_first = create("opened_first").await;
         let replacement = create("replacement").await;
         drop(hand_over);
         assert!(
             replaced.is_handed_over(),
             "the table created next took the registered table over"
         );
+        let opened_first =
+            find_concrete::<cayenne::CayenneTableProvider>(opened_first.as_ref(), LayerWalk::Write)
+                .expect("the table opened first is a Cayenne table");
+        assert!(
+            opened_first.is_handed_over(),
+            "a table opened again took over from the one opened before it"
+        );
+        let latest =
+            find_concrete::<cayenne::CayenneTableProvider>(replacement.as_ref(), LayerWalk::Write)
+                .expect("the replacement is a Cayenne table");
+        assert!(
+            latest
+                .snapshot_dir_pins()
+                .is_shared_with(&replaced.snapshot_dir_pins()),
+            "it keeps the files queries on the registered table still read"
+        );
         assert!(
             accelerator.inherited_snapshot_dir_pins.lock().is_empty(),
-            "the create took the pins, leaving none for a later create"
+            "the dropped hand-over leaves no pins for a later create"
         );
 
         let refused = insert("registered", 10..=11)

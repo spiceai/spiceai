@@ -16,28 +16,24 @@ limitations under the License.
 
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
-use async_trait::async_trait;
-use llms::chat::Chat;
-use serde_json::Value;
 use spicepod::component::worker::Worker as WorkerComponent;
 use tokio::sync::RwLock;
-use workers::RouterModel;
 
-use crate::{Result, Runtime};
+use crate::{Error, Result};
 
 pub type WorkerRegistry = Arc<RwLock<HashMap<String, Arc<dyn Worker>>>>;
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum WorkerType {
-    #[default]
-    LoadBalance,
-    Sql,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorkerScheduleParameters {
-    Sql { cron: String, sql: String },
-    Prompt { cron: String, prompt: String },
+    Sql {
+        cron: String,
+        sql: String,
+    },
+    Prompt {
+        cron: String,
+        model: String,
+        prompt: String,
+    },
 }
 
 impl WorkerScheduleParameters {
@@ -50,195 +46,113 @@ impl WorkerScheduleParameters {
     }
 }
 
-impl std::fmt::Display for WorkerType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            WorkerType::LoadBalance => write!(f, "load_balance"),
-            WorkerType::Sql => write!(f, "sql"),
+pub(crate) fn try_construct_worker(
+    worker: &WorkerComponent,
+    app: &app::App,
+) -> Result<Arc<dyn Worker>> {
+    worker
+        .validate()
+        .map_err(|message| Error::InvalidWorker { message })?;
+    let schedule = if let Some(model) = &worker.model {
+        if !app.models.iter().any(|entry| &entry.name == model) {
+            return Err(Error::InvalidWorker {
+                message: format!(
+                    "Worker '{}' cannot find model '{}'. Set model to a name in models.",
+                    worker.name.escape_debug(),
+                    model.escape_debug()
+                ),
+            });
         }
-    }
+        let prompt = worker
+            .params
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::InvalidWorker {
+                message: format!(
+                    "Worker '{}' requires a string in params.prompt.",
+                    worker.name.escape_debug()
+                ),
+            })?;
+        worker
+            .cron
+            .as_ref()
+            .map(|cron| WorkerScheduleParameters::Prompt {
+                cron: cron.clone(),
+                model: model.clone(),
+                prompt: prompt.to_owned(),
+            })
+    } else {
+        worker
+            .cron
+            .as_ref()
+            .zip(worker.sql.as_ref())
+            .map(|(cron, sql)| WorkerScheduleParameters::Sql {
+                cron: cron.clone(),
+                sql: sql.clone(),
+            })
+    };
+    Ok(Arc::new(ScheduledWorker {
+        name: worker.name.clone(),
+        description: worker.description.clone(),
+        schedule,
+    }))
 }
 
-fn infer_worker_type(worker: &WorkerComponent) -> Result<WorkerType> {
-    match (worker.load_balance.as_ref(), worker.sql.as_ref()) {
-        (Some(_), None) => Ok(WorkerType::LoadBalance),
-        (None, Some(_)) => Ok(WorkerType::Sql),
-        _ => Err(super::Error::FailedToInferWorkerType {
-            name: worker.name.clone(),
-        }),
-    }
-}
-
-pub fn try_construct_worker(worker: &WorkerComponent, rt: &Runtime) -> Result<Arc<dyn Worker>> {
-    let worker_type = infer_worker_type(worker)?;
-
-    match worker_type {
-        WorkerType::LoadBalance => {
-            let Some(load_balance) = &worker.load_balance else {
-                unreachable!("LoadBalance worker must have load_balance defined");
-            };
-
-            let schedule_parameters = match (worker.cron.clone(), worker.params.get("prompt")) {
-                (Some(cron), Some(Value::String(prompt))) => {
-                    Some(WorkerScheduleParameters::Prompt {
-                        cron,
-                        prompt: prompt.clone(),
-                    })
-                }
-                (Some(_), None) => {
-                    tracing::warn!(
-                        "Worker '{}' has a 'cron' but no prompt is specified.\nThe worker will not be scheduled to run.\nSpecify a 'prompt' parameter and try again.",
-                        worker.name
-                    );
-                    None
-                }
-                (None, Some(Value::String(_))) => {
-                    tracing::warn!(
-                        "Worker '{}' has a 'prompt' but no 'cron' is specified.\nThe worker will not be scheduled to run.\nSpecify a 'cron' parameter and try again.",
-                        worker.name
-                    );
-                    None
-                }
-                (_, Some(v)) => {
-                    tracing::warn!(
-                        "Worker '{}' has a 'prompt' but it is not a string: {v}.\nThe worker will not be scheduled to run.\nSpecify a valid 'prompt' parameter and try again.",
-                        worker.name,
-                    );
-                    None
-                }
-                (None, None) => {
-                    tracing::debug!(
-                        "Worker {} has no cron or prompt, skipping schedule creation",
-                        worker.name
-                    );
-                    None
-                }
-            };
-
-            let model = RouterModel::new(
-                worker.name.clone(),
-                load_balance.routing.as_slice(),
-                rt.completion_llms(),
-                rt.model_capabilities(),
-            );
-            Ok(Arc::new(LoadBalanceWorker::new(
-                Arc::new(model),
-                worker.description.clone(),
-                schedule_parameters,
-            )))
-        }
-        WorkerType::Sql => {
-            let Some(sql) = &worker.sql else {
-                unreachable!("SQL worker must have sql defined");
-            };
-
-            let schedule_parameters = if let Some(cron) = &worker.cron {
-                Some(WorkerScheduleParameters::Sql {
-                    cron: cron.clone(),
-                    sql: sql.clone(),
-                })
-            } else {
-                tracing::debug!(
-                    "Worker {} has no cron, skipping schedule creation",
-                    worker.name
-                );
-                None
-            };
-
-            Ok(Arc::new(SQLWorker::new(
-                worker.name.clone(),
-                worker.description.clone(),
-                schedule_parameters,
-            )))
-        }
-    }
-}
-
-#[async_trait]
 pub trait Worker: Send + Sync {
     fn name(&self) -> Cow<'_, str>;
-
     fn description(&self) -> Option<Cow<'_, str>>;
-
-    fn as_model(self: Arc<Self>) -> Option<Arc<dyn Chat>> {
-        None
-    }
-
-    fn schedule_parameters(&self) -> Option<WorkerScheduleParameters> {
-        None
-    }
+    fn schedule_parameters(&self) -> Option<&WorkerScheduleParameters>;
 }
 
-pub struct LoadBalanceWorker {
-    description: Option<String>,
-    model: Arc<RouterModel>,
-    schedule_parameters: Option<WorkerScheduleParameters>,
-}
-
-impl LoadBalanceWorker {
-    pub fn new(
-        model: Arc<RouterModel>,
-        description: Option<String>,
-        schedule_parameters: Option<WorkerScheduleParameters>,
-    ) -> Self {
-        Self {
-            description,
-            model,
-            schedule_parameters,
-        }
-    }
-}
-
-impl Worker for LoadBalanceWorker {
-    fn name(&self) -> Cow<'_, str> {
-        self.model.router_name.clone().into()
-    }
-
-    fn description(&self) -> Option<Cow<'_, str>> {
-        self.description.as_ref().map(Into::into)
-    }
-
-    fn as_model(self: Arc<Self>) -> Option<Arc<dyn Chat>> {
-        let model = Arc::clone(&self.model) as Arc<dyn Chat>;
-        Some(model)
-    }
-
-    fn schedule_parameters(&self) -> Option<WorkerScheduleParameters> {
-        self.schedule_parameters.clone()
-    }
-}
-
-pub struct SQLWorker {
+struct ScheduledWorker {
     name: String,
     description: Option<String>,
-    schedule_parameters: Option<WorkerScheduleParameters>,
+    schedule: Option<WorkerScheduleParameters>,
 }
 
-impl SQLWorker {
-    #[must_use]
-    pub fn new(
-        name: String,
-        description: Option<String>,
-        schedule_parameters: Option<WorkerScheduleParameters>,
-    ) -> Self {
-        Self {
-            name,
-            description,
-            schedule_parameters,
-        }
-    }
-}
-
-impl Worker for SQLWorker {
+impl Worker for ScheduledWorker {
     fn name(&self) -> Cow<'_, str> {
-        self.name.clone().into()
+        self.name.as_str().into()
     }
-
     fn description(&self) -> Option<Cow<'_, str>> {
-        self.description.as_ref().map(Into::into)
+        self.description.as_deref().map(Into::into)
     }
+    fn schedule_parameters(&self) -> Option<&WorkerScheduleParameters> {
+        self.schedule.as_ref()
+    }
+}
 
-    fn schedule_parameters(&self) -> Option<WorkerScheduleParameters> {
-        self.schedule_parameters.clone()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use spicepod::component::model::Model;
+
+    #[test]
+    fn scheduled_prompts_resolve_direct_models_and_routes_by_name() {
+        let app = app::AppBuilder::new("jobs")
+            .with_model(Model::new("openai:gpt-4o", "direct"))
+            .with_model(
+                serde_json::from_value(json!({"name":"chat","route":{"targets":["direct"]}}))
+                    .expect("route"),
+            )
+            .build();
+        for name in ["direct", "chat", "missing"] {
+            let cfg = serde_json::from_value(json!({"name":"report","model":name,"cron":"0 0 8 * * *","params":{"prompt":"private-marker"}})).expect("worker");
+            let result = try_construct_worker(&cfg, &app);
+            if name == "missing" {
+                let Err(error) = result else {
+                    panic!("accepted a missing model")
+                };
+                let message = error.to_string();
+                assert!(message.contains("missing") && !message.contains("private-marker"));
+            } else {
+                assert!(matches!(
+                    result.expect("worker").schedule_parameters(),
+                    Some(WorkerScheduleParameters::Prompt { model, prompt, .. })
+                        if model == name && prompt == "private-marker"
+                ));
+            }
+        }
     }
 }
