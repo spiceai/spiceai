@@ -156,6 +156,7 @@ impl SqlServerTableProvider {
         tracing::debug!("Executing schema query for dataset {table_name}: {columns_meta_query}");
 
         let mut conn = conn.get().await.boxed().context(ConnectionPoolSnafu)?;
+        conn.start_response();
 
         let mut query_res = conn
             .query(columns_meta_query, &[&table_name, &table_schema])
@@ -195,6 +196,8 @@ impl SqlServerTableProvider {
                 is_nullable == "YES",
             ));
         }
+        drop(query_res);
+        conn.finish_response();
 
         if fields.is_empty() {
             return Err(Error::SchemaRetrievalTableNotFound {

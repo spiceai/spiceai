@@ -15,8 +15,10 @@ limitations under the License.
 */
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::{MSSQL_ROOT_PASSWORD, make_mssql_dataset, start_mssql_docker_container};
+use data_components::mssql::SqlServerTableProvider;
 use data_components::mssql::connection_manager::SqlServerConnectionManager;
 
 use util::{RetryError, fibonacci_backoff::FibonacciBackoffBuilder, retry};
@@ -303,6 +305,8 @@ async fn init_filter_tables(port: u16) -> Result<(), anyhow::Error> {
         "DROP TABLE IF EXISTS czech",
         "DROP TABLE IF EXISTS big",
         "DROP TABLE IF EXISTS padded",
+        "DROP TABLE IF EXISTS altered",
+        "CREATE TABLE altered (id INT)",
         "CREATE TABLE padded (c NCHAR(4))",
         "INSERT INTO padded VALUES (N'ab')",
         "CREATE TABLE big (id INT PRIMARY KEY, n INT NOT NULL)",
@@ -368,6 +372,37 @@ async fn abandoned_scan_does_not_delay_later_queries(
     // Row 1 is not locked.
     let got = query_column(rt, "SELECT id FROM big WHERE id = 1").await?;
     assert_eq!(got, ["1"]);
+    Ok(())
+}
+
+/// An open `ALTER TABLE` makes SQL Server hold back the table's columns, so the query for them is
+/// cancelled with its response unread. The pool must not hand that connection out again.
+async fn cancelled_column_lookup_does_not_delay_the_pool(port: u16) -> Result<(), String> {
+    let create = || SqlServerConnectionManager::create(server_config(port));
+    let locks = create().await.map_err(|e| e.to_string())?;
+    let mut locker = locks.get().await.map_err(|e| e.to_string())?;
+    locker
+        .simple_query("BEGIN TRAN; ALTER TABLE altered ADD n INT")
+        .await
+        .map_err(|e| e.to_string())?
+        .into_results()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let pool = Arc::new(create().await.map_err(|e| e.to_string())?);
+    let table = "dbo.altered".into();
+    let lookup = SqlServerTableProvider::new(Arc::clone(&pool), &table);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), lookup)
+            .await
+            .is_err(),
+        "the lookup waits for the open transaction"
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), pool.get())
+        .await
+        .map_err(|_| "the pool waits for the cancelled lookup".to_string())?
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -505,6 +540,7 @@ async fn mssql_filters_return_the_rows_their_condition_selects() -> Result<(), S
 
             only_char_padding_is_trimmed(&rt, port).await?;
             abandoned_scan_does_not_delay_later_queries(&rt, port).await?;
+            cancelled_column_lookup_does_not_delay_the_pool(port).await?;
 
             running_container.cleanup().await;
             Ok(())

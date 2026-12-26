@@ -110,6 +110,7 @@ impl MssqlCatalogProvider {
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
             .context(ConnectionFailedSnafu)?;
+        conn.start_response();
 
         let mut stream = conn
             .simple_query(
@@ -129,6 +130,8 @@ impl MssqlCatalogProvider {
                 names.push(name.to_string());
             }
         }
+        drop(stream);
+        conn.finish_response();
 
         Ok(names)
     }
@@ -246,6 +249,7 @@ impl MssqlSchemaProvider {
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
             .context(ConnectionFailedSnafu)?;
+        conn.start_response();
 
         let mut stream = conn
             .query(query, &[&self.schema_name.as_str()])
@@ -260,6 +264,8 @@ impl MssqlSchemaProvider {
                 names.push(name.to_string());
             }
         }
+        drop(stream);
+        conn.finish_response();
 
         Ok(names)
     }
