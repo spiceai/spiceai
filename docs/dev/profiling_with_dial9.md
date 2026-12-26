@@ -62,4 +62,4 @@ For a timeline, run `cargo install dial9 --features cli` and `dial9 serve --loca
 ## Reading the numbers
 
 - Compare only runs of the same dial9 binary. Its flags change how Tokio and every other crate compile, so its throughput and latency do not stand for a release build's, even with recording off.
-- Running and busy time are the wall time of polls. A thread that the operating system deschedules during a poll still counts as running.
+- Running and busy time are the wall time of polls. A thread that the operating system deschedules during a poll still counts as running. A poll that calls `block_in_place` counts only until its worker moves on; the script says how many did.

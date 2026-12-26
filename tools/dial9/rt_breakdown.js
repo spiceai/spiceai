@@ -29,7 +29,9 @@ const LONG_MS = opt('--long-ms', 50);
 const longPolls = [];
 const tasks = new Map(); // runtime/task/run -> {loc, rt, id, first, last, busy, delay}
 
-const files = fs.readdirSync(dir).filter(f => /\.bin(\.gz)?$/.test(f))
+// While dial9 compresses a segment, both its .bin and its .bin.gz can exist.
+const names = fs.readdirSync(dir);
+const files = names.filter(f => /\.bin(\.gz)?$/.test(f) && !(f.endsWith('.gz') && names.includes(f.slice(0, -3))))
   .sort((a, b) => segmentIndex(a) - segmentIndex(b));
 // --every N analyzes every Nth segment (a rotating trace is one segment per
 // rotation period), so a multi-GB trace can be sampled evenly across the run.
@@ -58,61 +60,37 @@ const w2rt = new Map();
 // the time between two runs counts neither as utilization nor as task lifetime.
 const runs = [];
 let t0 = null;
+let cutShort = 0; // polls that moved off their worker, so their end was not recorded
 
 (async () => {
   let previous = null;
-  let openPolls = []; // PollStart events whose PollEnd is in the next segment
+  let pending = [];
   for (const f of picked) {
     const trace = await parseTrace(fs.readFileSync(path.join(dir, f)));
     if (trace.minTs == null) continue;
-    if (t0 == null) t0 = trace.minTs;
-    const from = t0 + FROM * 1e9, to = t0 + TO * 1e9;
     if (previous != null && segmentIndex(f) === previous + 1) {
-      runs[runs.length - 1].end = Math.max(runs[runs.length - 1].end, trace.maxTs);
+      const run = runs[runs.length - 1];
+      run.start = Math.min(run.start, trace.minTs);
+      run.end = Math.max(run.end, trace.maxTs);
+      // Workers flush at different times, so a segment can hold events older than the
+      // last ones of the segment before it. Only events older than both are complete.
+      pending = analyze(pending, trace.minTs);
     } else {
+      if (previous != null) analyze(pending, Infinity);
+      pending = [];
       runs.push({ start: trace.minTs, end: trace.maxTs });
-      openPolls = [];
     }
     previous = segmentIndex(f);
-    const run = runs.length;
-    for (const [name, ids] of trace.runtimeWorkers) for (const id of ids) w2rt.set(id, name);
-    const events = openPolls.concat(trace.events);
-    openPolls = unfinishedPolls(events);
-    const workerIds = [...new Set(events.filter(e => e.workerId != null).map(e => e.workerId))];
-    const { workerSpans } = buildWorkerSpans(events, workerIds, trace.maxTs, trace.blockInPlaceGaps);
-    for (const w of workerIds) {
-      const name = w2rt.get(w) || '<unmapped>';
-      let r = rt.get(name);
-      if (!r) { r = { workers: new Set(), busy: 0, polls: 0, delays: [], locs: new Map() }; rt.set(name, r); }
-      r.workers.add(w);
-      for (const p of workerSpans[w].polls) {
-        if (p.end < from || p.start > to) continue;
-        const d = p.end - p.start;
-        const busy = overlap(p.start, p.end, from, to);
-        r.busy += busy; r.polls++;
-        const loc = shortLoc(p.spawnLoc);
-        let L = r.locs.get(loc);
-        if (!L) { L = { busy: 0, polls: 0, maxPoll: 0, delays: [], delaySum: 0 }; r.locs.set(loc, L); }
-        L.busy += busy; L.polls++; if (d > L.maxPoll) L.maxPoll = d;
-        if ((LONG_RT === name || LONG_RT === '*') && d >= LONG_MS * 1e6) longPolls.push({ ts: (p.start - t0) / 1e9, d, loc: name + ' ' + loc, w, task: p.taskId });
-        if (p.taskId) {
-          const id = name + '/' + p.taskId;
-          const woken = p.start - (p.schedulingDelay || 0);
-          const first = Math.max(woken, from), last = Math.min(p.end, to);
-          let T = tasks.get(id + '/' + run);
-          if (!T) { T = { loc, rt: name, id, first, last, busy: 0, delay: 0 }; tasks.set(id + '/' + run, T); }
-          if (first < T.first) T.first = first;
-          if (last > T.last) T.last = last;
-          T.busy += busy; T.delay += overlap(woken, p.start, from, to);
-        }
-        if (p.schedulingDelay != null && p.start >= from) { r.delays.push(p.schedulingDelay); L.delays.push(p.schedulingDelay); L.delaySum += p.schedulingDelay; }
-      }
-    }
+    for (const [name, ids] of trace.runtimeWorkers) for (const id of ids) { w2rt.set(id, name); runtime(name).workers.add(id); }
+    pending = pending.concat(trace.events.filter(e => e.workerId != null && e.eventType <= EVENT_TYPES.WorkerUnpark));
   }
+  if (previous != null) analyze(pending, Infinity);
   if (t0 == null) fail(`the trace segments in ${dir} hold no events`);
   const lo = Math.max(0, FROM), hi = Math.min((runs[runs.length - 1].end - t0) / 1e9, TO);
   const wall = runs.reduce((sum, r) => sum + overlap(r.start, r.end, t0 + FROM * 1e9, t0 + TO * 1e9), 0);
+  if (!wall) fail(`no trace was recorded or selected between ${FROM}s and ${TO}s`);
   console.log(`trace: ${picked.length} of ${files.length} files, window ${lo.toFixed(1)}s..${hi.toFixed(1)}s`);
+  if (cutShort) console.log(`${cutShort} polls called block_in_place or lost their end event: they count only until their worker moved on`);
   console.log('\n== Per runtime ==');
   console.log('runtime'.padEnd(20), 'workers', 'util'.padStart(6), 'polls'.padStart(10), 'sched p50'.padStart(10), 'p99'.padStart(9), 'p99.9'.padStart(9), 'max'.padStart(9), '  >1ms', ' >10ms');
   const rts = [...rt.entries()].sort((a, b) => b[1].busy - a[1].busy);
@@ -142,6 +120,7 @@ let t0 = null;
     for (const l of longPolls.sort((a, b) => a.ts - b.ts)) console.log(l.ts.toFixed(2).padStart(8) + 's', fmt(l.d).padStart(9), 'w' + l.w, 'task ' + l.task, l.loc);
   }
   for (const [name, r] of rts) {
+    if (!r.locs.size) continue;
     console.log(`\n== ${name}: top spawn locations by total scheduling delay (time runnable but not running) ==`);
     console.log('busy'.padStart(9), 'polls'.padStart(9), 'max poll'.padStart(9), 'Σdelay'.padStart(9), 'delay p99'.padStart(10), 'p99.9'.padStart(9), ' location');
     const locs = [...r.locs.entries()].sort((a, b) => b[1].delaySum - a[1].delaySum).slice(0, TOP);
@@ -159,14 +138,59 @@ function segmentIndex(file) { return Number(file.split('.')[1]); }
 
 function overlap(start, end, from, to) { return Math.max(0, Math.min(end, to) - Math.max(start, from)); }
 
-function unfinishedPolls(events) {
-  const last = new Map();
+function runtime(name) {
+  if (!rt.has(name)) rt.set(name, { workers: new Set(), busy: 0, polls: 0, delays: [], locs: new Map() });
+  return rt.get(name);
+}
+
+// Add the polls that end before `cutoff` to the totals. Returns the events a later
+// segment can still complete: those from `cutoff` on, and each poll still running then.
+function analyze(events, cutoff) {
+  const run = runs[runs.length - 1];
+  if (t0 == null) t0 = run.start;
+  const from = Math.max(t0 + FROM * 1e9, run.start), to = t0 + TO * 1e9;
+  const ready = [], later = [], last = new Map();
   for (const e of events) {
-    if (e.workerId == null || e.eventType > EVENT_TYPES.WorkerUnpark) continue;
+    if (e.timestamp >= cutoff) { later.push(e); continue; }
+    ready.push(e);
     const seen = last.get(e.workerId);
     if (!seen || e.timestamp >= seen.timestamp) last.set(e.workerId, e);
   }
-  return [...last.values()].filter(e => e.eventType === EVENT_TYPES.PollStart);
+  const running = [...last.values()].filter(e => e.eventType === EVENT_TYPES.PollStart);
+  const { workerSpans } = buildWorkerSpans(ready, [...last.keys()], run.end, []);
+  for (const w of last.keys()) {
+    const name = w2rt.get(w) || '<unmapped>';
+    const r = runtime(name);
+    r.workers.add(Number(w));
+    for (const p of workerSpans[w].polls) {
+      const woken = p.start - (p.schedulingDelay || 0);
+      if (p.end <= from || woken >= to) continue;
+      const d = p.end - p.start;
+      const busy = overlap(p.start, p.end, from, to);
+      const loc = shortLoc(p.spawnLoc);
+      if (p.taskId) {
+        const id = name + '/' + p.taskId;
+        const first = Math.max(woken, from), end = Math.min(p.end, to);
+        const key = id + '/' + runs.length;
+        let T = tasks.get(key);
+        if (!T) { T = { loc, rt: name, id, first, last: end, busy: 0, delay: 0 }; tasks.set(key, T); }
+        if (first < T.first) T.first = first;
+        if (end > T.last) T.last = end;
+        T.busy += busy; T.delay += overlap(woken, p.start, from, to);
+      }
+      if (p.start >= to) continue; // only its wait falls in the window
+      if (p.openEnded) cutShort++;
+      r.busy += busy; r.polls++;
+      let L = r.locs.get(loc);
+      if (!L) { L = { busy: 0, polls: 0, maxPoll: 0, delays: [], delaySum: 0 }; r.locs.set(loc, L); }
+      L.busy += busy; L.polls++; if (d > L.maxPoll) L.maxPoll = d;
+      if ((LONG_RT === name || LONG_RT === '*') && d >= LONG_MS * 1e6) {
+        longPolls.push({ ts: (p.start - t0) / 1e9, d, loc: name + ' ' + loc + (p.openEnded ? ' (end unknown)' : ''), w, task: p.taskId });
+      }
+      if (p.schedulingDelay != null && p.start >= from) { r.delays.push(p.schedulingDelay); L.delays.push(p.schedulingDelay); L.delaySum += p.schedulingDelay; }
+    }
+  }
+  return running.concat(later);
 }
 
 function pinnedToolkit() {
