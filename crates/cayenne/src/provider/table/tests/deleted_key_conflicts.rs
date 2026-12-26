@@ -521,57 +521,68 @@ async fn a_transaction_that_read_an_absent_key_commits() {
     );
 }
 
-/// A change of the source whose record is not committed yet is done, but not
-/// visible: an index built meanwhile and a transaction that begins meanwhile see
-/// the row as it was.
+/// Rows and changes of the source that wait for their record's commit: whether
+/// the table upserts, and whether the change deletes the row or replaces it.
+const WAITING_CHANGES: [(Rows, bool, bool); 5] = [
+    (Rows::ObjectNativeInline, false, true),
+    (Rows::ObjectNativeInline, true, true),
+    (Rows::ObjectNativeInline, true, false),
+    (Rows::ObjectNativeFiles, false, true),
+    (Rows::ObjectNativeFiles, true, true),
+];
+
+impl Table {
+    /// Apply a change of the row `READ` that is not visible until
+    /// [`Self::publish`].
+    async fn change_that_waits(&self, deletes: bool) -> crate::catalog::AfterCommit {
+        let change = Box::pin(async {
+            if deletes {
+                assert!(self.delete(Deleter::Source).await);
+            } else {
+                self.write(&[(READ, 1)]).await;
+            }
+        });
+        let ((), after) = crate::catalog::with_same_record_commits(change).await;
+        assert_eq!(self.row(READ).await, [(READ, 9)], "the change is visible");
+        after
+    }
+
+    async fn publish(&self, waiting: crate::catalog::AfterCommit) {
+        let record = self.catalog.commit_pending_for(self.provider.table_id());
+        record.await.expect("commit the record");
+        Box::pin(waiting.run()).await;
+        assert_ne!(
+            self.row(READ).await,
+            [(READ, 9)],
+            "the change is not visible"
+        );
+    }
+}
+
+/// An index built while the change waits holds the row as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_transaction_that_read_a_row_a_waiting_change_replaces_conflicts() {
     let mut committed = Vec::new();
     let mut cases = 0;
-    for (rows, upsert, deletes) in [
-        (Rows::ObjectNativeInline, false, true),
-        (Rows::ObjectNativeInline, true, true),
-        (Rows::ObjectNativeInline, true, false),
-        (Rows::ObjectNativeFiles, false, true),
-        (Rows::ObjectNativeFiles, true, true),
-    ] {
-        for (begins_first, commits_first) in [(true, false), (true, true), (false, false)] {
+    for (rows, upsert, deletes) in WAITING_CHANGES {
+        for commits_first in [false, true] {
             for indexed_again in [false, true] {
-                let case = format!(
-                    "{rows:?} upsert={upsert} deletes={deletes} begins_first={begins_first} \
-                     commits_first={commits_first} indexed_again={indexed_again}"
-                );
                 let table = Box::pin(Table::create(rows, upsert, None)).await;
-                let before = table.begin(Read::Key(READ)).await;
-                let change = Box::pin(async {
-                    if deletes {
-                        assert!(table.delete(Deleter::Source).await);
-                    } else {
-                        table.write(&[(READ, 1)]).await;
-                    }
-                });
-                let ((), after) = crate::catalog::with_same_record_commits(change).await;
+                let txn = table.begin(Read::Key(READ)).await;
+                let waiting = Box::pin(table.change_that_waits(deletes)).await;
                 if indexed_again {
                     table.provider.clear_cached_pk_keyset();
+                    table.provider.warm_pk_index().await.expect("index");
                 }
-                let meanwhile = table.begin(Read::Key(READ)).await;
-                let txn = if begins_first { before } else { meanwhile };
-                let as_it_was = [(READ, 9)];
-                assert_eq!(table.row(READ).await, as_it_was, "{case}: visible");
+                if !commits_first {
+                    Box::pin(table.publish(waiting)).await;
+                }
                 cases += 1;
-                if commits_first {
-                    if Box::pin(table.commits(txn)).await {
-                        committed.push(case);
-                    }
-                    continue;
-                }
-                let table_id = table.provider.table_id();
-                let record = table.catalog.commit_pending_for(table_id).await;
-                record.expect("commit the record");
-                Box::pin(after.run()).await;
-                assert_ne!(table.row(READ).await, as_it_was, "{case}: not visible");
                 if Box::pin(table.commits(txn)).await {
-                    committed.push(case);
+                    committed.push(format!(
+                        "{rows:?} upsert={upsert} deletes={deletes} \
+                         commits_first={commits_first} indexed_again={indexed_again}"
+                    ));
                 }
             }
         }
@@ -582,6 +593,25 @@ async fn a_transaction_that_read_a_row_a_waiting_change_replaces_conflicts() {
         committed.len(),
         committed.join("\n")
     );
+}
+
+/// It reads the change, so the change is no conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_begins_once_a_waiting_change_is_visible() {
+    for (rows, upsert, deletes) in WAITING_CHANGES {
+        let case = format!("{rows:?} upsert={upsert} deletes={deletes}");
+        let table = Box::pin(Table::create(rows, upsert, None)).await;
+        table.provider.warm_pk_index().await.expect("index");
+        let waiting = Box::pin(table.change_that_waits(deletes)).await;
+        let mut begins = Box::pin(table.begin(Read::Key(READ)));
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut begins).await;
+        assert!(
+            early.is_err(),
+            "{case}: it began before the change was visible"
+        );
+        let (txn, ()) = tokio::join!(begins, Box::pin(table.publish(waiting)));
+        assert!(Box::pin(table.commits(txn)).await, "{case}: conflict");
+    }
 }
 
 /// The keys are indexed again between a delete's start and its turn at the write

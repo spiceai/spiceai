@@ -23315,7 +23315,7 @@ impl CayenneTableProvider {
             Some(CachedPkIndex::Exact(keyset))
                 if footprint_complete
                     && !self.pk_keyset_occ_degraded.load(Ordering::Acquire)
-                    && !self.has_held_publishes() =>
+                    && !self.has_unpublished_deletes() =>
             {
                 footprint.iter().any(|digest| {
                     keyset
@@ -50793,6 +50793,32 @@ impl CayenneTableProvider {
             .iter()
             .map(|(_, keys)| Arc::clone(keys))
             .collect()
+    }
+
+    /// Whether a delete waits for its record's commit: until it publishes, a
+    /// primary-key index built from the visible rows still holds its keys.
+    fn has_unpublished_deletes(&self) -> bool {
+        let holds = self.unpublished_key_deletes.lock();
+        holds
+            .iter()
+            .any(|(_, keys)| keys.kind == UnpublishedKeyDeleteKind::Delete)
+    }
+
+    /// Waits until every write that has taken its turn to publish by now has
+    /// published or been abandoned; `false` after [`STAGED_WRITE_DRAIN_TIMEOUT`].
+    /// Call it under the write lock, which writes take their turns under, and wait
+    /// without it: a write may need it again before its record commits.
+    pub(crate) fn writes_so_far_published(
+        &self,
+    ) -> impl std::future::Future<Output = bool> + Send + 'static {
+        let order = Arc::clone(&self.publish_order);
+        let next = order.next.load(Ordering::Acquire);
+        async move {
+            let mut ended = order.ended.subscribe();
+            let published = ended.wait_for(|(through, _)| *through + 1 >= next);
+            let waited = tokio::time::timeout(STAGED_WRITE_DRAIN_TIMEOUT, published).await;
+            matches!(waited, Ok(Ok(_)))
+        }
     }
 
     fn has_unpublished_key_deletes(&self) -> bool {

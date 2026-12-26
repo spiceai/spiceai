@@ -55,9 +55,10 @@ pub struct TransactionWriteToken {
     /// The table's [`CayenneTableProvider::keys_left`] at capture; see
     /// [`Self::keys_left`].
     keys_left: u64,
-    /// Whether no pipelined staging append was in flight at capture, and no write
-    /// waited for its record's commit. Both publish without drawing a sequence, so
-    /// they are covered by this bit rather than by `stage_seq`.
+    /// Whether no pipelined staging append was in flight at capture, and every
+    /// write captured was visible soon after it. A staging append's Stage-B
+    /// finalize publishes without drawing a sequence, so it is covered by this bit
+    /// rather than by `stage_seq`.
     staging_clean: bool,
 }
 
@@ -75,8 +76,8 @@ impl TransactionWriteToken {
         self.keys_left
     }
 
-    /// Whether no staging append and no write that waits for its record's commit
-    /// was in flight at capture.
+    /// Whether no staging append was in flight at capture and every write captured
+    /// was visible soon after it.
     #[must_use]
     pub fn staging_clean(&self) -> bool {
         self.staging_clean
@@ -564,16 +565,22 @@ impl CayenneTableProvider {
     /// the staged validation while making the gate verdict stale (a lost update).
     /// Holds `write_lock` only long enough to read the sequence high-water, the
     /// count of keys that left and the in-flight flags (the documented soundness
-    /// condition on `sequence_high_water`).
+    /// condition on `sequence_high_water`), then waits until the writes it captured
+    /// are visible.
     pub async fn transaction_write_token(&self) -> TransactionWriteToken {
-        let _guard = self.write_lock_arc().lock_owned().await;
+        let guard = self.write_lock_arc().lock_owned().await;
         let stage_seq = self.sequence_high_water().await;
+        let keys_left = self.keys_left();
+        let staging_clean = !self.has_inflight_staging_appends();
+        let earlier_writes = self.writes_so_far_published();
+        drop(guard);
         // A write that waits for its record's commit has its sequence and its count
-        // by now, but the transaction still reads the rows as they were.
-        let staging_clean = !self.has_inflight_staging_appends() && !self.has_held_publishes();
+        // in this token: the transaction reads once that write is visible, or it
+        // would take the rows from before the write for the ones after it.
+        let staging_clean = earlier_writes.await && staging_clean;
         TransactionWriteToken {
             stage_seq,
-            keys_left: self.keys_left(),
+            keys_left,
             staging_clean,
         }
     }
