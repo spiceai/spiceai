@@ -379,25 +379,46 @@ async fn abandoned_scan_does_not_delay_later_queries(
 /// cancelled with its response unread. The pool must not hand that connection out again.
 async fn cancelled_column_lookup_does_not_delay_the_pool(port: u16) -> Result<(), String> {
     let create = || SqlServerConnectionManager::create(server_config(port));
-    let locks = create().await.map_err(|e| e.to_string())?;
-    let mut locker = locks.get().await.map_err(|e| e.to_string())?;
-    locker
-        .simple_query("BEGIN TRAN; ALTER TABLE altered ADD n INT")
+    let control = create().await.map_err(|e| e.to_string())?;
+    let mut locker = control.get().await.map_err(|e| e.to_string())?;
+    let row = locker
+        .simple_query("BEGIN TRAN; ALTER TABLE altered ADD n INT; SELECT CAST(@@SPID AS INT)")
         .await
         .map_err(|e| e.to_string())?
-        .into_results()
+        .into_row()
         .await
         .map_err(|e| e.to_string())?;
+    let locker_session = row.and_then(|row| row.get::<i32, _>(0));
+    let locker_session = locker_session.ok_or("no session id")?;
 
     let pool = Arc::new(create().await.map_err(|e| e.to_string())?);
-    let table = "dbo.altered".into();
-    let lookup = SqlServerTableProvider::new(Arc::clone(&pool), &table);
-    assert!(
-        tokio::time::timeout(Duration::from_secs(3), lookup)
-            .await
-            .is_err(),
-        "the lookup waits for the open transaction"
-    );
+    let lookup = tokio::spawn({
+        let pool = Arc::clone(&pool);
+        async move { SqlServerTableProvider::new(pool, &"dbo.altered".into()).await }
+    });
+    let mut observer = control.get().await.map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let blocked = observer
+                .query(
+                    "SELECT session_id FROM sys.dm_exec_requests WHERE blocking_session_id = @P1",
+                    &[&locker_session],
+                )
+                .await
+                .map_err(|e| e.to_string())?
+                .into_row()
+                .await
+                .map_err(|e| e.to_string())?;
+            if blocked.is_some() {
+                return Ok::<_, String>(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| "the lookup never waited for the open transaction".to_string())??;
+    lookup.abort();
+    assert!(lookup.await.is_err_and(|e| e.is_cancelled()));
 
     tokio::time::timeout(Duration::from_secs(10), pool.get())
         .await
