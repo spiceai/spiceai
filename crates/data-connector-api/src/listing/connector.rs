@@ -36,9 +36,10 @@ use datafusion::catalog::Session;
 use datafusion::common::{Constraints, DFSchema, GetExt, Result as DFResult, ScalarValue};
 use datafusion::config::{ConfigField, TableParquetOptions};
 use datafusion::datasource::TableProvider;
+#[cfg(test)]
+use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::file_format::{
     FileFormat, csv::CsvFormat, file_compression_type::FileCompressionType, json::JsonFormat,
-    parquet::ParquetFormat,
 };
 use datafusion::datasource::listing::{
     ListingFileFilter, ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
@@ -79,6 +80,7 @@ use data_components::object::{
 use runtime_component::dataset::DatasetSpec;
 use runtime_parameters::{ExposedParamLookup, Parameters};
 
+use super::parquet_nan::listing_parquet_format;
 use super::{
     DelimitedFormat, ParsedFileExtension, detect_file_extension_from_path,
     detect_file_extension_from_url_or_path, parse_file_extension_param,
@@ -1297,9 +1299,7 @@ pub trait ListingTableConnector: DataConnector {
                 ),
             )),
             (Some("parquet"), _) | (None, Some("parquet"))=> Ok((
-                Some(Arc::new(
-                    ParquetFormat::default().with_options(self.get_table_parquet_options(dataset).await?),
-                )),
+                Some(listing_parquet_format(self.get_table_parquet_options(dataset).await?)),
                 listing_extension(
                     configured_extension.as_ref(),
                     path_extension.as_ref(),
@@ -1376,9 +1376,7 @@ pub trait ListingTableConnector: DataConnector {
                         }
                     },
                     Some("parquet") => Ok((
-                        Some(Arc::new(
-                            ParquetFormat::default().with_options(self.get_table_parquet_options(dataset).await?),
-                        )),
+                        Some(listing_parquet_format(self.get_table_parquet_options(dataset).await?)),
                         listing_extension(
                             configured_extension.as_ref(),
                             path_extension.as_ref(),
@@ -2895,6 +2893,7 @@ mod tests {
     use arrow::array::{Array, RecordBatch};
     use chrono::{TimeZone, Utc};
     use datafusion::common::TableReference;
+    use datafusion::parquet::file::statistics::Statistics as ParquetStatistics;
     use datafusion_table_providers::util::secrets::to_secret_map;
     use futures::StreamExt;
     use futures::stream::{self, BoxStream};
@@ -4919,6 +4918,1539 @@ mod tests {
         arrow::util::pretty::pretty_format_batches(&batches)
             .expect("format rows")
             .to_string()
+    }
+
+    async fn float_cell(ctx: &SessionContext, sql: &str) -> f64 {
+        use arrow::array::Float64Array;
+
+        let batches = ctx
+            .sql(sql)
+            .await
+            .expect("plan sql")
+            .collect()
+            .await
+            .expect("collect rows");
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("float column")
+            .value(0)
+    }
+
+    /// Same `id`/`f` layout as the reporter's `tricky.parquet`: NaN at 2 and 12,
+    /// +inf at 3, -inf at 4, NULL at 7 and 16.
+    fn write_tricky_parquet(path: &std::path::Path) {
+        use arrow::array::{Decimal128Array, Float64Array, Int64Array};
+        use datafusion::parquet::arrow::ArrowWriter;
+
+        let file_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("k", DataType::Int64, true),
+            Field::new("amt", DataType::Decimal128(10, 2), true),
+            Field::new("f", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&file_schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(1..=20)),
+                Arc::new(Int64Array::from_iter_values(0..20)),
+                Arc::new(
+                    Decimal128Array::from_iter_values((0..20).map(|i| i * 100))
+                        .with_precision_and_scale(10, 2)
+                        .expect("decimal scale"),
+                ),
+                Arc::new(Float64Array::from(vec![
+                    Some(1.5),
+                    Some(f64::NAN),
+                    Some(f64::INFINITY),
+                    Some(f64::NEG_INFINITY),
+                    Some(-0.0),
+                    Some(0.0),
+                    None,
+                    Some(1e308),
+                    Some(-1e-308),
+                    Some(2.5),
+                    Some(3.5),
+                    Some(f64::NAN),
+                    Some(0.1),
+                    Some(0.2),
+                    Some(0.300_000_000_000_000_04),
+                    None,
+                    Some(1.0),
+                    Some(1.0),
+                    Some(-2.5),
+                    Some(100.0),
+                ])),
+            ],
+        )
+        .expect("valid batch");
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(path).expect("create parquet"),
+            file_schema,
+            None,
+        )
+        .expect("parquet writer");
+        writer.write(&batch).expect("write parquet");
+        writer.close().expect("close parquet");
+    }
+
+    async fn register_tricky_listing(table_url: &str) -> SessionContext {
+        register_listing(table_url, HashMap::new()).await
+    }
+
+    async fn register_listing(
+        table_url: &str,
+        dataset_params: HashMap<String, String>,
+    ) -> SessionContext {
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "parquet".to_string());
+        let (connector, mut dataset) = setup_connector(table_url.to_string(), params);
+        dataset.params = dataset_params;
+        let url = Url::parse(table_url).expect("table url");
+        let (Some(file_format), extension) = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .expect("parquet listing format")
+        else {
+            panic!("expected a parquet file format");
+        };
+        assert!(
+            file_format
+                .as_ref()
+                .is::<crate::listing::parquet_nan::NanSafeParquetFormat>(),
+            "the production listing path must wrap Parquet so float stats cannot be trusted"
+        );
+        let provider = connector
+            .create_listing_table(&dataset, &url, &extension, file_format)
+            .await
+            .expect("create_listing_table production path");
+        let ctx = SessionContext::new();
+        ctx.register_table("t", provider)
+            .expect("register listing table");
+        ctx
+    }
+
+    async fn assert_tricky_float_answers(ctx: &SessionContext) {
+        let max_float = float_cell(ctx, "SELECT MAX(f) AS mx FROM t").await;
+        assert!(
+            max_float.is_nan(),
+            "MAX(f) must be NaN, not the parquet stat (inf); got {max_float}"
+        );
+        let max_non_null = float_cell(ctx, "SELECT MAX(f) AS mx FROM t WHERE f IS NOT NULL").await;
+        assert!(
+            max_non_null.is_nan(),
+            "MAX(f) WHERE f IS NOT NULL must be NaN; got {max_non_null}"
+        );
+        assert_eq!(
+            pretty_rows(
+                ctx,
+                "SELECT COUNT(*) AS n FROM t WHERE f = CAST('NaN' AS DOUBLE)"
+            )
+            .await,
+            ["+---+", "| n |", "+---+", "| 2 |", "+---+"].join("\n"),
+            "f = NaN must not prune the file"
+        );
+        assert_eq!(
+            pretty_rows(
+                ctx,
+                "SELECT id FROM t WHERE f > CAST('inf' AS DOUBLE) ORDER BY id"
+            )
+            .await,
+            ["+----+", "| id |", "+----+", "| 2  |", "| 12 |", "+----+",].join("\n"),
+            "f > inf matches NaN under DataFusion total order"
+        );
+        let min_float = float_cell(ctx, "SELECT MIN(f) AS mn FROM t").await;
+        assert!(
+            min_float.is_infinite() && min_float.is_sign_negative(),
+            "MIN(f) must stay -inf; got {min_float}"
+        );
+    }
+
+    async fn assert_non_float_max_keeps_stats_shortcut(ctx: &SessionContext) {
+        let int_max_plan = physical_plan_with_statistics(ctx, "SELECT MAX(k) FROM t").await;
+        assert!(
+            int_max_plan.contains("PlaceholderRowExec"),
+            "integer MAX must keep the stats shortcut:\n{int_max_plan}"
+        );
+        let decimal_max_plan = physical_plan_with_statistics(ctx, "SELECT MAX(amt) FROM t").await;
+        assert!(
+            decimal_max_plan.contains("PlaceholderRowExec"),
+            "decimal MAX must keep the stats shortcut:\n{decimal_max_plan}"
+        );
+        let float_max_plan = physical_plan_with_statistics(ctx, "SELECT MAX(f) FROM t").await;
+        assert!(
+            !float_max_plan.contains("PlaceholderRowExec"),
+            "float MAX must not fold parquet min/max that omitted NaN:\n{float_max_plan}"
+        );
+        assert_eq!(
+            pretty_rows(ctx, "SELECT MAX(k) AS mx FROM t").await,
+            ["+----+", "| mx |", "+----+", "| 19 |", "+----+"].join("\n")
+        );
+    }
+
+    /// Parquet writers omit `NaN` from float min/max. The listing `FileFormat`
+    /// must not answer `MAX(f)` from those stats or prune `f = NaN` / `f > inf`.
+    /// Integer and decimal `MAX` still use the statistics shortcut.
+    ///
+    /// Regression test for the federated parquet path of the same class as
+    /// spiceai/spiceai#14719.
+    #[tokio::test]
+    async fn listing_parquet_nan_stats_do_not_answer_max_or_prune() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_tricky_parquet(&dir.path().join("tricky.parquet"));
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        assert_tricky_float_answers(&ctx).await;
+        assert_non_float_max_keeps_stats_shortcut(&ctx).await;
+    }
+
+    /// Two row groups: RG0 is finite + `inf` (footer max `inf`), RG1 holds `NaN`
+    /// (footer max omits it). `TopK` `ORDER BY f DESC LIMIT 1` attaches a dynamic
+    /// `f > threshold` after RG0; `DataFusion`'s runtime `RowGroupPruner` then
+    /// evaluates that against footer min/max and can skip RG1. The listing
+    /// wrapper must not let that happen.
+    fn write_multi_rg_nan_after_inf_parquet(path: &std::path::Path) {
+        use arrow::array::{Float64Array, Int64Array};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::properties::WriterProperties;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+        use datafusion::parquet::file::statistics::Statistics as ParquetStatistics;
+
+        let file_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("f", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&file_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                    Some(4),
+                    Some(5),
+                    Some(6),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(1.0),
+                    Some(2.0),
+                    Some(f64::INFINITY),
+                    Some(f64::NAN),
+                    Some(0.5),
+                    Some(1.5),
+                ])),
+            ],
+        )
+        .expect("valid batch");
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(3))
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(path).expect("create parquet"),
+            file_schema,
+            Some(properties),
+        )
+        .expect("parquet writer");
+        writer.write(&batch).expect("write parquet");
+        writer.close().expect("close parquet");
+
+        let reader = SerializedFileReader::new(std::fs::File::open(path).expect("open parquet"))
+            .expect("read footer");
+        assert_eq!(
+            reader.num_row_groups(),
+            2,
+            "TopK row-group pruning needs NaN in a later row group"
+        );
+        let double_max = |rg: usize| -> f64 {
+            match reader.metadata().row_group(rg).column(1).statistics() {
+                Some(ParquetStatistics::Double(stats)) => {
+                    *stats.max_opt().expect("row group must publish a float max")
+                }
+                other => panic!("expected double stats on f, got {other:?}"),
+            }
+        };
+        assert!(
+            double_max(0).is_infinite() && double_max(0).is_sign_positive(),
+            "RG0 footer max must be inf so TopK's first threshold is inf"
+        );
+        let rg1_max = double_max(1);
+        assert!(
+            (rg1_max - 1.5).abs() < f64::EPSILON,
+            "RG1 footer max must omit NaN (the hole the runtime pruner would use); got {rg1_max}"
+        );
+    }
+
+    /// Regression for the Codex finding on spiceai/spiceai#15510: `pruning=false`
+    /// does not stop `DataFusion`'s runtime dynamic-filter `RowGroupPruner`.
+    #[tokio::test]
+    async fn listing_parquet_topk_dynamic_filter_does_not_skip_nan_row_group() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_multi_rg_nan_after_inf_parquet(&dir.path().join("multi_rg.parquet"));
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+
+        let topk_plan =
+            physical_plan_with_statistics(&ctx, "SELECT f FROM t ORDER BY f DESC LIMIT 1").await;
+        assert!(
+            topk_plan.contains("TopK"),
+            "the query must take the TopK path that attaches a dynamic filter:\n{topk_plan}"
+        );
+        assert!(
+            !topk_plan.contains("predicate=DynamicFilter"),
+            "float TopK must not attach a dynamic filter the runtime pruner would evaluate against footer min/max:\n{topk_plan}"
+        );
+
+        let top = float_cell(&ctx, "SELECT f FROM t ORDER BY f DESC LIMIT 1").await;
+        assert!(
+            top.is_nan(),
+            "ORDER BY f DESC LIMIT 1 must be NaN, not the inf from RG0; got {top}\nplan:\n{topk_plan}"
+        );
+
+        let max_float = float_cell(&ctx, "SELECT MAX(f) AS mx FROM t").await;
+        assert!(
+            max_float.is_nan(),
+            "MAX(f) must be NaN on the multi-row-group file; got {max_float}"
+        );
+
+        let int_topk_plan =
+            physical_plan_with_statistics(&ctx, "SELECT k FROM t ORDER BY k DESC LIMIT 1").await;
+        assert!(
+            int_topk_plan.contains("DynamicFilter"),
+            "integer TopK must still attach a dynamic filter so trusted stats can prune:\n{int_topk_plan}"
+        );
+        assert_eq!(
+            pretty_rows(&ctx, "SELECT k FROM t ORDER BY k DESC LIMIT 1").await,
+            ["+---+", "| k |", "+---+", "| 6 |", "+---+"].join("\n")
+        );
+    }
+
+    /// Four row groups of ten rows and pages of two. `id` counts the rows, `f` is
+    /// `id` but `NaN` at 35, and `tag` has a bloom filter and no odd number.
+    fn write_mixed_parquet(path: &std::path::Path) {
+        use arrow::array::{Float64Array, Int64Array, StringArray};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("f", DataType::Float64, true),
+            Field::new("tag", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..40)),
+                Arc::new(Float64Array::from_iter_values(
+                    (0..40_i32).map(|id| if id == 35 { f64::NAN } else { f64::from(id) }),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    (0..40).map(|id| format!("{:03}", id * 2)),
+                )),
+            ],
+        )
+        .expect("valid batch");
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(10))
+            .set_data_page_row_count_limit(2)
+            .set_write_batch_size(2)
+            .set_column_bloom_filter_enabled("tag".into(), true)
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(path).expect("create parquet"),
+            schema,
+            Some(properties),
+        )
+        .expect("parquet writer");
+        writer.write(&batch).expect("write parquet");
+        writer.close().expect("close parquet");
+    }
+
+    /// The rows of `plan` and the scan metric `name` after the run.
+    async fn rows_and_scan_metric(
+        plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        ctx: &SessionContext,
+        name: &str,
+    ) -> (String, String) {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
+        let batches = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx())
+            .await
+            .expect("collect rows");
+        let mut metric = None;
+        plan.apply(|node| {
+            if node
+                .as_ref()
+                .is::<datafusion::datasource::source::DataSourceExec>()
+            {
+                metric = node.metrics().and_then(|metrics| {
+                    metrics
+                        .aggregate_by_name()
+                        .iter()
+                        .find(|metric| metric.value().name() == name)
+                        .map(|metric| metric.value().to_string())
+                });
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("walk plan");
+        (
+            arrow::util::pretty::pretty_format_batches(&batches)
+                .expect("format rows")
+                .to_string(),
+            metric.unwrap_or_else(|| panic!("the scan must report {name}")),
+        )
+    }
+
+    /// The cells of a formatted table with one column.
+    fn cells(rows: &str) -> Vec<&str> {
+        rows.lines()
+            .skip(3)
+            .filter_map(|line| line.strip_prefix('|'))
+            .map(|line| line.trim_end_matches('|').trim())
+            .collect()
+    }
+
+    async fn plan_of(
+        ctx: &SessionContext,
+        sql: &str,
+    ) -> Arc<dyn datafusion::physical_plan::ExecutionPlan> {
+        ctx.sql(sql)
+            .await
+            .expect("plan sql")
+            .create_physical_plan()
+            .await
+            .expect("physical plan")
+    }
+
+    /// A float column must not cost the other columns their row group, page and
+    /// bloom filter pruning, and a filter on it must still find `NaN`.
+    #[tokio::test]
+    async fn listing_parquet_prunes_by_the_columns_that_are_not_float() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_mixed_parquet(&dir.path().join("mixed.parquet"));
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+
+        for (sql, row, metric, value) in [
+            (
+                "SELECT f FROM t WHERE id = 35",
+                Some("NaN"),
+                "row_groups_pruned_statistics",
+                "4 total → 1 matched",
+            ),
+            (
+                "SELECT f FROM t WHERE id = 35",
+                Some("NaN"),
+                "page_index_rows_pruned",
+                "10 total → 2 matched",
+            ),
+            (
+                "SELECT f FROM t WHERE tag = '033'",
+                None,
+                "row_groups_pruned_bloom_filter",
+                "1 total → 0 matched",
+            ),
+            (
+                "SELECT id FROM t WHERE f > CAST('inf' AS DOUBLE)",
+                Some("35"),
+                "row_groups_pruned_statistics",
+                "4 total → 4 matched",
+            ),
+            (
+                // The scan's own filter is `id >= 30`, which the row group matches
+                // fully. The limit must stay above the filter on `f`.
+                "SELECT id FROM t WHERE f > CAST('inf' AS DOUBLE) AND id >= 30 LIMIT 1",
+                Some("35"),
+                "row_groups_pruned_statistics",
+                "4 total → 1 matched -> 1 fully matched",
+            ),
+        ] {
+            let (rows, got) = rows_and_scan_metric(plan_of(&ctx, sql).await, &ctx, metric).await;
+            assert_eq!(cells(&rows), row.into_iter().collect::<Vec<_>>(), "{sql}");
+            assert_eq!(got, value, "{metric} of {sql}");
+        }
+    }
+
+    /// A file declares the order of the rows in each row group, not that of the
+    /// row groups, and not whether `NaN` comes first or last.
+    #[tokio::test]
+    async fn listing_parquet_does_not_use_the_declared_order_of_floats() {
+        use arrow::array::{ArrayRef, Float64Array, Int64Array};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::metadata::SortingColumn;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let (nan, inf) = (f64::NAN, f64::INFINITY);
+        let nan_in_the_first_row_group = ([1.0, 2.0, nan, 0.5, 3.0, inf], 3);
+        let nan_first_in_one_row_group = ([nan, 0.5, 1.0, 3.0, 4.0, inf], 6);
+        let queries = |expected: [[&'static str; 2]; 3]| {
+            [
+                "SELECT id FROM t WHERE f > 2.5 ORDER BY f LIMIT 2",
+                "SELECT id FROM t ORDER BY f LIMIT 2",
+                "SELECT id FROM t WHERE f > 2.5 ORDER BY id LIMIT 2",
+            ]
+            .into_iter()
+            .zip(expected)
+        };
+        let files = [
+            (
+                nan_in_the_first_row_group,
+                [["5", "6"], ["4", "1"], ["3", "5"]],
+            ),
+            (
+                nan_first_in_one_row_group,
+                [["4", "5"], ["2", "3"], ["1", "4"]],
+            ),
+        ];
+        // `id` is column 0, and in order in the whole file.
+        for (order, sorts_by_id) in [
+            (vec![1], true),
+            (vec![1, 0], true),
+            (vec![0], false),
+            (vec![0, 1], false),
+        ] {
+            for ((floats, rows_per_row_group), expected) in files {
+                let batch = RecordBatch::try_from_iter([
+                    (
+                        "id",
+                        Arc::new(Int64Array::from_iter_values(1..7)) as ArrayRef,
+                    ),
+                    (
+                        "f",
+                        Arc::new(Float64Array::from(floats.to_vec())) as ArrayRef,
+                    ),
+                ])
+                .expect("batch");
+                let sorting_columns = order.iter().map(|&column_idx| SortingColumn {
+                    column_idx,
+                    descending: false,
+                    nulls_first: false,
+                });
+                let properties = WriterProperties::builder()
+                    .set_max_row_group_row_count(Some(rows_per_row_group))
+                    .set_sorting_columns(Some(sorting_columns.collect()))
+                    .build();
+                let dir = tempfile::tempdir().expect("tempdir");
+                let file =
+                    std::fs::File::create(dir.path().join("t.parquet")).expect("create file");
+                let mut writer =
+                    ArrowWriter::try_new(file, batch.schema(), Some(properties)).expect("writer");
+                writer.write(&batch).expect("write parquet");
+                writer.close().expect("close parquet");
+
+                let ctx =
+                    register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+                ctx.sql("SET datafusion.execution.target_partitions = 1")
+                    .await
+                    .expect("set target_partitions");
+                for (sql, expected) in queries(expected) {
+                    let batches = ctx.sql(sql).await.expect("plan").collect().await;
+                    let rows =
+                        arrow::util::pretty::pretty_format_batches(&batches.expect("collect rows"))
+                            .expect("format rows")
+                            .to_string();
+                    assert_eq!(cells(&rows), expected, "{sql}, {floats:?} by {order:?}");
+                }
+                for (sql, sorts) in [
+                    ("SELECT id FROM t ORDER BY id", sorts_by_id),
+                    ("SELECT id FROM t ORDER BY id, f", true),
+                ] {
+                    let plan = plan_of(&ctx, sql).await;
+                    let plan = datafusion::physical_plan::displayable(plan.as_ref())
+                        .indent(false)
+                        .to_string();
+                    assert_eq!(plan.contains("SortExec"), sorts, "{sql}, {order:?}: {plan}");
+                }
+            }
+        }
+    }
+
+    /// Write `batch` as a Parquet file that declares an order by all its columns.
+    fn write_sorted_parquet(path: &std::path::Path, batch: &RecordBatch) {
+        write_parquet_sorted_by(path, batch, 0..batch.num_columns());
+    }
+
+    /// Write `batch` as a Parquet file that declares an order by `leaves`.
+    fn write_parquet_sorted_by(
+        path: &std::path::Path,
+        batch: &RecordBatch,
+        leaves: impl IntoIterator<Item = usize>,
+    ) {
+        write_sorted_row_groups(path, std::slice::from_ref(batch), leaves);
+    }
+
+    /// Write a Parquet file with a row group for each batch, which declares an
+    /// order by `leaves`.
+    fn write_sorted_row_groups(
+        path: &std::path::Path,
+        row_groups: &[RecordBatch],
+        leaves: impl IntoIterator<Item = usize>,
+    ) {
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::metadata::SortingColumn;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let order = leaves.into_iter().map(|column| SortingColumn {
+            column_idx: i32::try_from(column).expect("column index"),
+            descending: false,
+            nulls_first: false,
+        });
+        let properties = WriterProperties::builder()
+            .set_sorting_columns(Some(order.collect()))
+            .build();
+        let file = std::fs::File::create(path).expect("create file");
+        let mut writer =
+            ArrowWriter::try_new(file, row_groups[0].schema(), Some(properties)).expect("writer");
+        for batch in row_groups {
+            writer.write(batch).expect("write parquet");
+            writer.flush().expect("end the row group");
+        }
+        writer.close().expect("close parquet");
+    }
+
+    /// Files that are each sorted are not one sorted stream if they overlap.
+    /// The columns are nullable: `DataFusion` rejects `NULL` bounds of others.
+    #[tokio::test]
+    async fn listing_parquet_sorts_overlapping_files_that_are_each_sorted() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+
+        let strings = StringArray::from(vec!["1", "3", "2", "3"]);
+        let cast = |to: &DataType| arrow::compute::cast(&strings, to).expect("cast the values");
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        for values in [
+            Arc::new(strings.clone()) as ArrayRef,
+            cast(&DataType::LargeUtf8),
+            cast(&DataType::Binary),
+            cast(&dictionary),
+            Arc::new(Int64Array::from(vec![1, 3, 2, 3])),
+        ] {
+            let data_type = values.data_type();
+            let batch =
+                RecordBatch::try_from_iter_with_nullable([("v", Arc::clone(&values), true)])
+                    .expect("batch");
+            let dir = tempfile::tempdir().expect("tempdir");
+            for file in 0..2 {
+                let path = dir.path().join(format!("{file}.parquet"));
+                write_sorted_parquet(&path, &batch.slice(file * 2, 2));
+            }
+
+            let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+            ctx.sql("SET datafusion.execution.target_partitions = 1")
+                .await
+                .expect("set target_partitions");
+            let sorted = "SELECT CAST(v AS VARCHAR) FROM (SELECT v FROM t ORDER BY v LIMIT 3)";
+            for (sql, expected) in [
+                (sorted, &["1", "2", "3"][..]),
+                (
+                    "SELECT count(*) FROM t GROUP BY v ORDER BY v LIMIT 2",
+                    &["1", "1"],
+                ),
+                (
+                    "SELECT max(n) FROM (SELECT count(*) AS n FROM t GROUP BY v)",
+                    &["2"],
+                ),
+                ("SELECT count(*) FROM (SELECT DISTINCT v FROM t)", &["3"]),
+            ] {
+                assert_eq!(
+                    cells(&pretty_rows(&ctx, sql).await),
+                    expected,
+                    "{sql}, {data_type}"
+                );
+            }
+        }
+    }
+
+    /// Files sorted by a time and a string that follow each other by the time
+    /// need no sort by it. The string has no usable bounds, so an order by both
+    /// is not proven.
+    #[tokio::test]
+    async fn listing_parquet_keeps_the_order_before_a_string() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            (
+                "ts",
+                Arc::new(Int64Array::from(vec![1, 2, 2, 3])) as ArrayRef,
+                true,
+            ),
+            (
+                "name",
+                Arc::new(StringArray::from(vec!["d", "c", "a", "b"])) as ArrayRef,
+                true,
+            ),
+        ])
+        .expect("batch");
+        let dir = tempfile::tempdir().expect("tempdir");
+        for file in 0..2 {
+            let path = dir.path().join(format!("{file}.parquet"));
+            write_sorted_parquet(&path, &batch.slice(file * 2, 2));
+        }
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        ctx.sql("SET datafusion.execution.target_partitions = 1")
+            .await
+            .expect("set target_partitions");
+
+        for (sql, sorts, expected) in [
+            ("SELECT ts FROM t ORDER BY ts", false, ["1", "2", "2", "3"]),
+            (
+                "SELECT name FROM t ORDER BY ts, name",
+                true,
+                ["d", "a", "c", "b"],
+            ),
+        ] {
+            let plan = pretty_rows(&ctx, &format!("EXPLAIN {sql}")).await;
+            assert_eq!(plan.contains("SortExec"), sorts, "{sql}: {plan}");
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), expected, "{sql}");
+        }
+    }
+
+    /// A file's order is not that of the table if it begins with a column that the
+    /// table does not have, a nested field, the second column of a name, or a
+    /// string that the table reads as a number.
+    #[tokio::test]
+    async fn listing_parquet_sorts_files_whose_order_is_not_that_of_the_table() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray, StructArray};
+
+        let column = |values: [i64; 2]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+        let ts = RecordBatch::try_from_iter([("ts", column([10, 9]))]).expect("batch");
+        let nested = Arc::new(StructArray::from(ts.clone())) as ArrayRef;
+        let text = Arc::new(StringArray::from(vec!["10", "9"])) as ArrayRef;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let schema_source = dir.path().join("schema.parquet");
+        write_sorted_parquet(&schema_source, &ts);
+
+        for (name, first, second, order) in [
+            (
+                "hidden",
+                ("shard", column([1, 2])),
+                Some(column([10, 9])),
+                vec![0, 1],
+            ),
+            ("nested", ("s", nested), Some(column([10, 9])), vec![0]),
+            (
+                "twice",
+                ("ts", column([10, 9])),
+                Some(column([1, 2])),
+                vec![1, 0],
+            ),
+            ("text", ("ts", text), None, vec![0]),
+        ] {
+            let columns = [Some(first), second.map(|column| ("ts", column))];
+            let batch = RecordBatch::try_from_iter(columns.into_iter().flatten()).expect("batch");
+            let files = dir.path().join(name);
+            std::fs::create_dir(&files).expect("create directory");
+            write_parquet_sorted_by(&files.join("0.parquet"), &batch, order);
+            let ctx = register_listing(
+                &format!("file://{}/", files.display()),
+                HashMap::from([(
+                    "schema_source_path".to_string(),
+                    format!("file://{}", schema_source.display()),
+                )]),
+            )
+            .await;
+
+            let rows = pretty_rows(&ctx, "SELECT ts FROM t ORDER BY ts").await;
+            assert_eq!(cells(&rows), ["9", "10"], "{name}");
+        }
+    }
+
+    /// A file declares the order of the rows in a row group, not that of its row
+    /// groups, and its bounds do not show a `NULL`.
+    #[tokio::test]
+    async fn listing_parquet_sorts_files_whose_footer_does_not_prove_their_order() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+
+        let row_group = |values: &[Option<i64>]| {
+            let names = StringArray::from(vec!["a"; values.len()]);
+            RecordBatch::try_from_iter_with_nullable([
+                (
+                    "ts",
+                    Arc::new(Int64Array::from(values.to_vec())) as ArrayRef,
+                    true,
+                ),
+                ("name", Arc::new(names) as ArrayRef, true),
+            ])
+            .expect("batch")
+        };
+        for (first, second, sorts, expected) in [
+            (
+                vec![row_group(&[Some(1), Some(2)]), row_group(&[Some(2)])],
+                row_group(&[Some(2), Some(3)]),
+                false,
+                ["1", "2", "2", "2", "3"],
+            ),
+            (
+                vec![row_group(&[Some(2), Some(3)]), row_group(&[Some(1)])],
+                row_group(&[Some(3), Some(4)]),
+                true,
+                ["1", "2", "3", "3", "4"],
+            ),
+            (
+                vec![row_group(&[Some(1), Some(2), None])],
+                row_group(&[Some(2), Some(3)]),
+                true,
+                ["1", "2", "2", "3", ""],
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_sorted_row_groups(&dir.path().join("0.parquet"), &first, [0, 1]);
+            write_sorted_parquet(&dir.path().join("1.parquet"), &second);
+            let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+            ctx.sql("SET datafusion.execution.target_partitions = 1")
+                .await
+                .expect("set target_partitions");
+
+            let sql = "SELECT ts FROM t ORDER BY ts";
+            let plan = pretty_rows(&ctx, &format!("EXPLAIN {sql}")).await;
+            assert_eq!(plan.contains("SortExec"), sorts, "{plan}");
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), expected);
+        }
+    }
+
+    /// A time without a zone is a local time in a table column with a zone, so the
+    /// second file has the earlier rows although its bounds are the later ones.
+    #[tokio::test]
+    async fn listing_parquet_does_not_use_the_bounds_of_shifted_times() {
+        use arrow::array::{ArrayRef, TimestampSecondArray};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (file, zone, minutes) in [(0, Some("+01:00"), [60, 70]), (1, None, [70, 80])] {
+            let times = TimestampSecondArray::from_iter_values(minutes.map(|minute| minute * 60));
+            let times = match zone {
+                Some(zone) => times.with_timezone(zone),
+                None => times,
+            };
+            let batch = RecordBatch::try_from_iter([("ts", Arc::new(times) as ArrayRef)]);
+            let path = dir.path().join(format!("{file}.parquet"));
+            write_sorted_parquet(&path, &batch.expect("batch"));
+        }
+        let ctx = register_listing(
+            &format!("file://{}/", dir.path().display()),
+            HashMap::from([(
+                "schema_source_path".to_string(),
+                format!("file://{}/0.parquet", dir.path().display()),
+            )]),
+        )
+        .await;
+        ctx.sql("SET datafusion.execution.target_partitions = 1")
+            .await
+            .expect("set target_partitions");
+
+        for (sql, expected) in [
+            (
+                "SELECT to_unixtime(ts) / 60 FROM t ORDER BY ts",
+                &["10", "20", "60", "70"][..],
+            ),
+            ("SELECT to_unixtime(max(ts)) / 60 FROM t", &["70"]),
+            ("SELECT to_unixtime(min(ts)) / 60 FROM t", &["10"]),
+            (
+                "SELECT to_unixtime(ts) / 60 FROM t ORDER BY ts LIMIT 1",
+                &["10"],
+            ),
+            (
+                "SELECT count(*) FROM t WHERE ts < '1970-01-01T00:30:00Z'",
+                &["2"],
+            ),
+            (
+                "SELECT count(*) FROM t WHERE ts >= '1970-01-01T01:10:00Z'",
+                &["1"],
+            ),
+        ] {
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), expected, "{sql}");
+        }
+    }
+
+    /// A filter compares the decimals of the table, which has fewer digits than the
+    /// file.
+    #[tokio::test]
+    async fn listing_parquet_filters_decimals_after_they_are_rounded() {
+        use arrow::array::{ArrayRef, Decimal128Array};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (file, scale, values) in [(0, 2, [100, 200]), (1, 4, [25, 12_500])] {
+            let values = Decimal128Array::from_iter_values(values)
+                .with_precision_and_scale(12, scale)
+                .expect("decimals");
+            let batch = RecordBatch::try_from_iter([("d", Arc::new(values) as ArrayRef)]);
+            let path = dir.path().join(format!("{file}.parquet"));
+            write_sorted_parquet(&path, &batch.expect("batch"));
+        }
+        let ctx = register_listing(
+            &format!("file://{}/", dir.path().display()),
+            HashMap::from([(
+                "schema_source_path".to_string(),
+                format!("file://{}/0.parquet", dir.path().display()),
+            )]),
+        )
+        .await;
+
+        for (sql, expected) in [
+            (
+                "SELECT d FROM t ORDER BY d",
+                &["0.00", "1.00", "1.25", "2.00"][..],
+            ),
+            ("SELECT count(*) FROM t WHERE d = 0.0", &["1"]),
+            ("SELECT count(*) FROM t WHERE d > 0.0", &["3"]),
+            ("SELECT count(*) FROM t WHERE d = 1.25", &["1"]),
+        ] {
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), expected, "{sql}");
+        }
+    }
+
+    /// Replace the statistics of the first column in each row group of `file`.
+    fn replace_statistics(
+        file: &mut Vec<u8>,
+        statistics: impl Fn(usize, &ParquetStatistics) -> Option<ParquetStatistics>,
+    ) {
+        use datafusion::parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
+
+        let mut metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(file.clone()))
+            .expect("footer")
+            .into_builder();
+        let row_groups = metadata.take_row_groups().into_iter().enumerate();
+        let row_groups = row_groups.map(|(group, row_group)| {
+            let mut columns = row_group.columns().to_vec();
+            let written = columns[0].statistics().expect("statistics");
+            let replaced = statistics(group, written);
+            let column = columns[0].clone().into_builder().clear_statistics();
+            let column = match replaced {
+                Some(statistics) => column.set_statistics(statistics),
+                None => column,
+            };
+            columns[0] = column.build().expect("column");
+            let row_group = row_group.into_builder().set_column_metadata(columns);
+            row_group.build().expect("row group")
+        });
+        let metadata = metadata.set_row_groups(row_groups.collect()).build();
+        let length = file[file.len() - 8..][..4]
+            .try_into()
+            .expect("footer length");
+        file.truncate(file.len() - 8 - u32::from_le_bytes(length) as usize);
+        ParquetMetaDataWriter::new(file, &metadata)
+            .finish()
+            .expect("write footer");
+    }
+
+    /// Some writers leave out the null count of a row group without a `NULL`.
+    #[tokio::test]
+    async fn listing_parquet_keeps_the_order_of_a_file_without_null_counts() {
+        use arrow::array::{ArrayRef, Int64Array};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("0.parquet");
+        let row_groups = [[1, 2], [2, 3]].map(|values| {
+            let values = Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+            RecordBatch::try_from_iter_with_nullable([("ts", values, true)]).expect("batch")
+        });
+        write_sorted_row_groups(&path, &row_groups, [0]);
+        let mut file = std::fs::read(&path).expect("read file");
+        replace_statistics(&mut file, |group, _| {
+            let first = i64::try_from(group).expect("row group") + 1;
+            let (min, max) = (Some(first), Some(first + 1));
+            Some(ParquetStatistics::int64(min, max, None, None, false))
+        });
+        std::fs::write(&path, file).expect("write file");
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+
+        let sql = "SELECT ts FROM t ORDER BY ts";
+        let plan = pretty_rows(&ctx, &format!("EXPLAIN {sql}")).await;
+        assert!(!plan.contains("SortExec"), "{plan}");
+        assert_eq!(cells(&pretty_rows(&ctx, sql).await), ["1", "2", "2", "3"]);
+    }
+
+    /// Bounds of bytes that are cut within a character are no bounds of a text.
+    #[tokio::test]
+    async fn listing_parquet_does_not_use_bounds_cut_within_a_character() {
+        use arrow::array::{ArrayRef, BinaryArray, StringArray};
+        use datafusion::parquet::data_type::ByteArray;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = dir.path().join("files");
+        std::fs::create_dir(&files).expect("create directory");
+        for (index, groups) in [vec!["ab", "\u{e9}\u{e9}"], vec!["bc"]]
+            .into_iter()
+            .enumerate()
+        {
+            let row_groups: Vec<_> = groups
+                .iter()
+                .map(|group| {
+                    let values = group.chars().map(|value| value.to_string().into_bytes());
+                    let values = Arc::new(BinaryArray::from_iter_values(values)) as ArrayRef;
+                    RecordBatch::try_from_iter([("k", values)]).expect("batch")
+                })
+                .collect();
+            let path = files.join(format!("{index}.parquet"));
+            write_sorted_row_groups(&path, &row_groups, [0]);
+            let mut file = std::fs::read(&path).expect("read file");
+            replace_statistics(&mut file, |group, written| {
+                Some(if group == 0 {
+                    written.clone()
+                } else {
+                    let bound = |byte| Some(ByteArray::from(vec![byte]));
+                    ParquetStatistics::byte_array(bound(0xc3), bound(0xc4), None, Some(0), false)
+                })
+            });
+            std::fs::write(&path, file).expect("write file");
+        }
+        let text = Arc::new(StringArray::from(vec!["a"])) as ArrayRef;
+        let schema = dir.path().join("schema.parquet");
+        write_sorted_parquet(
+            &schema,
+            &RecordBatch::try_from_iter([("k", text)]).expect("batch"),
+        );
+        let ctx = register_listing(
+            &format!("file://{}/", files.display()),
+            HashMap::from([(
+                "schema_source_path".to_string(),
+                format!("file://{}", schema.display()),
+            )]),
+        )
+        .await;
+        ctx.sql("SET datafusion.execution.target_partitions = 1")
+            .await
+            .expect("set target_partitions");
+
+        for (sql, expected) in [
+            (
+                "SELECT k FROM t ORDER BY k",
+                &["a", "b", "b", "c", "\u{e9}", "\u{e9}"][..],
+            ),
+            ("SELECT max(k) FROM t", &["\u{e9}"]),
+        ] {
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), expected, "{sql}");
+        }
+    }
+
+    /// The bounds of some row groups are not those of the file.
+    #[tokio::test]
+    async fn listing_parquet_does_not_use_the_bounds_of_some_row_groups() {
+        use arrow::array::{ArrayRef, StringArray};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::metadata::SortingColumn;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (index, values) in [vec!["1", "2", "4"], vec!["2", "3"]]
+            .into_iter()
+            .enumerate()
+        {
+            let values = Arc::new(StringArray::from(values)) as ArrayRef;
+            let batch = RecordBatch::try_from_iter([("v", values)]).expect("batch");
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2))
+                .set_sorting_columns(Some(vec![SortingColumn {
+                    column_idx: 0,
+                    descending: false,
+                    nulls_first: false,
+                }]))
+                .build();
+            let mut file = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).expect("writer");
+            writer.write(&batch).expect("write parquet");
+            writer.close().expect("close parquet");
+
+            replace_statistics(&mut file, |group, statistics| {
+                (group == 0).then(|| statistics.clone())
+            });
+            std::fs::write(dir.path().join(format!("{index}.parquet")), file).expect("write file");
+        }
+
+        let config = datafusion::prelude::SessionConfig::new().with_target_partitions(1);
+        let ctx = SessionContext::new_with_config(config);
+        let options = ListingOptions::new(listing_parquet_format(TableParquetOptions::default()));
+        ctx.register_listing_table("t", dir.path().display().to_string(), options, None, None)
+            .await
+            .expect("register the table");
+        for (sql, expected) in [
+            ("SELECT v FROM t ORDER BY v LIMIT 3", &["1", "2", "2"][..]),
+            ("SELECT max(v) FROM t", &["4"]),
+        ] {
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), expected, "{sql}");
+        }
+    }
+
+    /// Files of old writers have only the deprecated bounds, which compare as
+    /// signed. Those of strings and unsigned integers prune nothing and answer
+    /// no `max`; signed integers and booleans still prune.
+    #[tokio::test]
+    async fn listing_parquet_does_not_use_deprecated_unsigned_bounds() {
+        use arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray, UInt32Array};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::metadata::{
+            ParquetMetaDataReader, ParquetMetaDataWriter, SortingColumn,
+        };
+        use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
+        use datafusion::parquet::file::statistics::Statistics;
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(1..5)) as ArrayRef,
+            ),
+            (
+                "s",
+                Arc::new(StringArray::from(vec!["a", "é", "b", "c"])) as ArrayRef,
+            ),
+            (
+                "u",
+                Arc::new(UInt32Array::from(vec![1, u32::MAX, 2, 3])) as ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(BooleanArray::from(vec![true, true, false, false])) as ArrayRef,
+            ),
+        ])
+        .expect("batch");
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_offset_index_disabled(true)
+            .set_sorting_columns(Some(vec![SortingColumn {
+                column_idx: 1,
+                descending: false,
+                nulls_first: false,
+            }]))
+            .build();
+        let mut file = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).expect("writer");
+        writer.write(&batch).expect("write parquet");
+        writer.close().expect("close parquet");
+
+        let mut old = file.clone();
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(file.clone()))
+            .expect("footer");
+        let strings = |min: &str, max: &str| {
+            Statistics::byte_array(Some(min.into()), Some(max.into()), None, Some(0), true)
+        };
+        let integers =
+            |min: i32, max: i32| Statistics::int32(Some(min), Some(max), None, Some(0), true);
+        let boolean = |value| Statistics::boolean(Some(value), Some(value), None, Some(0), true);
+        let row_groups = metadata
+            .row_groups()
+            .iter()
+            .zip([
+                [strings("é", "a"), integers(-1, 1), boolean(true)],
+                [strings("b", "c"), integers(2, 3), boolean(false)],
+            ])
+            .map(|(row_group, bounds)| {
+                let mut columns = row_group.columns().to_vec();
+                for (column, bounds) in columns[1..].iter_mut().zip(bounds) {
+                    *column = column
+                        .clone()
+                        .into_builder()
+                        .set_statistics(bounds)
+                        .build()
+                        .expect("column");
+                }
+                let row_group = row_group.clone().into_builder();
+                row_group
+                    .set_column_metadata(columns)
+                    .build()
+                    .expect("row group")
+            })
+            .collect();
+        let metadata = metadata.into_builder().set_row_groups(row_groups).build();
+        let length = old[old.len() - 8..][..4].try_into().expect("footer length");
+        old.truncate(old.len() - 8 - u32::from_le_bytes(length) as usize);
+        ParquetMetaDataWriter::new(&mut old, &metadata)
+            .finish()
+            .expect("write footer");
+
+        for (file, matched) in [(file, "1"), (old, "2")] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(dir.path().join("t.parquet"), file).expect("write file");
+            let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+            ctx.sql("SET datafusion.execution.target_partitions = 1")
+                .await
+                .expect("set target_partitions");
+            for (filter, matched) in [
+                ("s = 'a'", matched),
+                ("u = 1", matched),
+                ("id = 1", "1"),
+                ("b AND id % 2 = 1", "1"),
+            ] {
+                let plan = plan_of(&ctx, &format!("SELECT id FROM t WHERE {filter}")).await;
+                let (rows, metric) =
+                    rows_and_scan_metric(plan, &ctx, "row_groups_pruned_statistics").await;
+                assert_eq!(cells(&rows), ["1"], "{filter}");
+                assert_eq!(metric, format!("2 total → {matched} matched"), "{filter}");
+            }
+            let queries = [
+                ("SELECT id FROM t ORDER BY s LIMIT 1", "1"),
+                ("SELECT max(u) FROM t", "4294967295"),
+                // "é" is in the first row group, "b" in the second. Only the old
+                // file is sorted for this: the order of a file whose bounds are
+                // used counts across its row groups.
+                ("SELECT id FROM t WHERE s > 'aa' ORDER BY s LIMIT 1", "3"),
+            ];
+            let only_deprecated = matched == "2";
+            for (sql, expected) in &queries[..if only_deprecated { 3 } else { 2 }] {
+                let batches = ctx.sql(sql).await.expect("plan").collect().await;
+                let rows =
+                    arrow::util::pretty::pretty_format_batches(&batches.expect("collect rows"))
+                        .expect("format rows")
+                        .to_string();
+                assert_eq!(cells(&rows), [*expected], "{sql}");
+            }
+        }
+    }
+
+    /// The table schema comes from one file. A file that stores the same column
+    /// as `DOUBLE` has bounds without `NaN`, which reads as `true`, also when the
+    /// scan is decoded on a cluster executor.
+    #[tokio::test]
+    async fn listing_parquet_keeps_the_nan_of_a_file_with_another_column_type() {
+        use arrow::array::{ArrayRef, BooleanArray, Float64Array, Int64Array};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let write = |path: std::path::PathBuf, ids: std::ops::Range<i64>, column: ArrayRef| {
+            let ids = Arc::new(Int64Array::from_iter_values(ids)) as ArrayRef;
+            let batch = RecordBatch::try_from_iter([("id", ids), ("b", column)]).expect("batch");
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(10))
+                .set_data_page_row_count_limit(2)
+                .set_write_batch_size(2)
+                .build();
+            let file = std::fs::File::create(path).expect("create parquet");
+            let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties))
+                .expect("parquet writer");
+            writer.write(&batch).expect("write parquet");
+            writer.close().expect("close parquet");
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(
+            dir.path().join("bool.parquet"),
+            1..3,
+            Arc::new(BooleanArray::from(vec![true, false])),
+        );
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        // One partition reads the row groups in order, so the top-K filter is
+        // set before the last one.
+        ctx.sql("SET datafusion.execution.target_partitions = 1")
+            .await
+            .expect("set target_partitions");
+        // `true` in the first and in the last of four row groups, there as `NaN`.
+        write(
+            dir.path().join("double.parquet"),
+            10..50,
+            Arc::new(Float64Array::from_iter_values((10..50).map(
+                |id| match id {
+                    10 => 1.0,
+                    45 => f64::NAN,
+                    _ => 0.0,
+                },
+            ))),
+        );
+
+        for (sql, ids, metric, value) in [
+            (
+                "SELECT id FROM (SELECT id, b FROM t ORDER BY b DESC NULLS LAST LIMIT 3) ORDER BY id",
+                vec!["1", "10", "45"],
+                "row_groups_pruned_dynamic_filter",
+                "0",
+            ),
+            (
+                "SELECT id FROM t WHERE b > false ORDER BY id",
+                vec!["1", "10", "45"],
+                "row_groups_pruned_statistics",
+                "5 total → 5 matched",
+            ),
+            (
+                "SELECT id FROM t WHERE b > false AND id >= 40",
+                vec!["45"],
+                "row_groups_pruned_statistics",
+                "4 total → 1 matched",
+            ),
+            (
+                "SELECT id FROM t WHERE b > false AND id >= 44",
+                vec!["45"],
+                "page_index_rows_pruned",
+                "10 total → 6 matched",
+            ),
+        ] {
+            let plan = plan_of(&ctx, sql).await;
+            let decoded = decoded_on_an_executor(Arc::clone(&plan), &ctx);
+            for plan in [plan, decoded] {
+                let (rows, got) = rows_and_scan_metric(plan, &ctx, metric).await;
+                assert_eq!(cells(&rows), ids, "{sql}");
+                assert_eq!(got, value, "{metric} of {sql}");
+            }
+        }
+    }
+
+    /// A cluster executor must prune like the scheduler's plan does.
+    #[tokio::test]
+    async fn listing_parquet_scan_still_prunes_after_decode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_mixed_parquet(&dir.path().join("mixed.parquet"));
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        let plan = plan_of(&ctx, "SELECT f FROM t WHERE id = 35").await;
+        let decoded = decoded_on_an_executor(plan, &ctx);
+        let (rows, metric) =
+            rows_and_scan_metric(decoded, &ctx, "row_groups_pruned_statistics").await;
+        assert_eq!(cells(&rows), ["NaN"]);
+        assert_eq!(metric, "4 total → 1 matched");
+    }
+
+    /// `plan` as it is after its way to a cluster executor. The scan is a
+    /// `ParquetScan`, which the default codec reads, like an executor of any version.
+    fn decoded_on_an_executor(
+        plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        ctx: &SessionContext,
+    ) -> Arc<dyn datafusion::physical_plan::ExecutionPlan> {
+        use crate::listing::{
+            is_nan_safe_listing_parquet_scan,
+            wrap_listing_parquet_scans_to_refuse_untrusted_float_filters,
+        };
+        use datafusion_proto::physical_plan::{AsExecutionPlan, DefaultPhysicalExtensionCodec};
+        use datafusion_proto::protobuf::PhysicalPlanNode;
+
+        let codec = DefaultPhysicalExtensionCodec {};
+        let decoded = PhysicalPlanNode::try_from_physical_plan(plan, &codec)
+            .expect("encode")
+            .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
+            .expect("the default codec must read the scan");
+        let wrapped = wrap_listing_parquet_scans_to_refuse_untrusted_float_filters(decoded)
+            .expect("wrap the decoded scan");
+        assert!(is_nan_safe_listing_parquet_scan(&wrapped));
+        wrapped
+    }
+
+    /// A decoded scan must refuse float filters like the scheduler's does, and
+    /// read every row.
+    #[tokio::test]
+    async fn listing_parquet_scan_round_trips_through_physical_plan_proto() {
+        use crate::listing::is_nan_safe_listing_parquet_scan;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_multi_rg_nan_after_inf_parquet(&dir.path().join("multi_rg.parquet"));
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        let planned = ctx
+            .sql("SELECT f FROM t ORDER BY f DESC LIMIT 1")
+            .await
+            .expect("plan sql")
+            .create_physical_plan()
+            .await
+            .expect("physical plan");
+        assert!(
+            is_nan_safe_listing_parquet_scan(&planned),
+            "the scheduler plan must wrap parquet scans before encode"
+        );
+
+        // Encode before any collect. TopK mutates its DynamicFilter as it
+        // runs; serializing after that would snapshot `f > NaN` and the
+        // decoded heap would drop every row.
+        let decoded = decoded_on_an_executor(Arc::clone(&planned), &ctx);
+        let scan_tree = decoded_on_an_executor(Arc::clone(&planned), &ctx);
+        let decoded_plan = datafusion::physical_plan::displayable(decoded.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            !decoded_plan.contains("predicate=DynamicFilter"),
+            "decoded float TopK must not carry a dynamic filter on the scan:\n{decoded_plan}"
+        );
+
+        let planned_top = collect_float_cell(Arc::clone(&planned), ctx.task_ctx()).await;
+        assert!(
+            planned_top.is_nan(),
+            "the live plan must return NaN; got {planned_top}"
+        );
+        // Collect the restored TopK once. A second collect of this same tree
+        // (the scan child, or TopK again) can come back empty: the decoded
+        // `ParquetSource` shares execution state with its parent.
+        let decoded_top = collect_float_cell(Arc::clone(&decoded), ctx.task_ctx()).await;
+        assert!(
+            decoded_top.is_nan(),
+            "the restored plan must return NaN; got {decoded_top}"
+        );
+
+        let scan = scan_tree
+            .children()
+            .into_iter()
+            .find(|child| {
+                child
+                    .as_ref()
+                    .downcast_ref::<datafusion::datasource::source::DataSourceExec>()
+                    .is_some()
+            })
+            .map(Arc::clone)
+            .expect("decoded TopK must still have a DataSourceExec");
+        let scan_rows = datafusion::physical_plan::collect(scan, ctx.task_ctx())
+            .await
+            .expect("collect freshly decoded scan");
+        let scan_n: usize = scan_rows.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(
+            scan_n, 6,
+            "freshly decoded scan must read every row; batches={scan_rows:?}"
+        );
+    }
+
+    /// The scan as a v2.5.0-rc.1 scheduler sends it. Cluster executors use a
+    /// default function registry. A pushed Spice UDF on the parquet scan must
+    /// still decode via the active codec's `try_decode_udf`, not
+    /// `DefaultPhysicalExtensionCodec`.
+    #[tokio::test]
+    async fn tagged_listing_parquet_scan_with_a_spice_udf_decodes_on_executor_task_ctx() {
+        use crate::listing::parquet_nan::NAN_SAFE_LISTING_PARQUET_MAGIC;
+        use crate::listing::{
+            decode_nan_safe_listing_parquet_scan, is_nan_safe_listing_parquet_scan,
+        };
+        use datafusion::common::{Result, internal_datafusion_err};
+        use datafusion::execution::{FunctionRegistry, TaskContext};
+        use datafusion::physical_plan::ExecutionPlan;
+        use datafusion_expr::ScalarUDF;
+        use datafusion_proto::physical_plan::{
+            AsExecutionPlan, DefaultPhysicalExtensionCodec, PhysicalExtensionCodec,
+            PhysicalProtoConverterExtension,
+        };
+        use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
+        use datafusion_proto::protobuf::{PhysicalExtensionNode, PhysicalPlanNode};
+        use runtime_datafusion::udf::register_core_scalar_udfs;
+
+        struct SchedulerUdfCodec {
+            functions: SessionContext,
+        }
+
+        impl std::fmt::Debug for SchedulerUdfCodec {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("SchedulerUdfCodec").finish_non_exhaustive()
+            }
+        }
+
+        impl PhysicalExtensionCodec for SchedulerUdfCodec {
+            fn try_decode(
+                &self,
+                buf: &[u8],
+                inputs: &[Arc<dyn ExecutionPlan>],
+                ctx: &TaskContext,
+                proto_converter: &dyn PhysicalProtoConverterExtension,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                if !inputs.is_empty() {
+                    return Err(internal_datafusion_err!(
+                        "NaN-safe listing parquet scan is a leaf and must not have inputs"
+                    ));
+                }
+                decode_nan_safe_listing_parquet_scan(buf, ctx, self, proto_converter)
+            }
+
+            fn try_encode(
+                &self,
+                _node: Arc<dyn ExecutionPlan>,
+                _buf: &mut Vec<u8>,
+                _proto_converter: &dyn PhysicalProtoConverterExtension,
+            ) -> Result<()> {
+                Err(internal_datafusion_err!(
+                    "NaN-safe listing parquet scans serialize via FileSource::try_to_proto"
+                ))
+            }
+
+            fn try_decode_udf(&self, name: &str, _buf: &[u8]) -> Result<Arc<ScalarUDF>> {
+                self.functions.udf(name)
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_tricky_parquet(&dir.path().join("tricky.parquet"));
+        let scheduler = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        register_core_scalar_udfs(&scheduler);
+
+        let sql = "SELECT k FROM t WHERE bucket(10, k) = 0 ORDER BY k";
+        let planned = scheduler
+            .sql(sql)
+            .await
+            .expect("plan sql")
+            .create_physical_plan()
+            .await
+            .expect("physical plan");
+        assert!(
+            is_nan_safe_listing_parquet_scan(&planned),
+            "the scheduler plan must wrap parquet scans before encode"
+        );
+        let planned_text = datafusion::physical_plan::displayable(planned.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            planned_text.contains("bucket"),
+            "the plan must use the Spice bucket UDF:\n{planned_text}"
+        );
+        assert!(
+            planned_text.contains("predicate="),
+            "bucket must be pushed onto the parquet scan so inner ParquetScan decode sees it:\n{planned_text}"
+        );
+
+        let proto = PhysicalPlanNode::try_from_physical_plan(
+            Arc::clone(&planned),
+            &DefaultPhysicalExtensionCodec {},
+        )
+        .expect("listing parquet scan must serialize");
+        let mut payload = NAN_SAFE_LISTING_PARQUET_MAGIC.to_vec();
+        proto.try_encode(&mut payload).expect("encode");
+        let proto = PhysicalPlanNode {
+            physical_plan_type: Some(PhysicalPlanType::Extension(PhysicalExtensionNode {
+                node: payload,
+                inputs: Vec::new(),
+            })),
+        };
+
+        let executor = SessionContext::new();
+        let executor_task_ctx = executor.task_ctx();
+        assert!(
+            executor_task_ctx.udf("bucket").is_err(),
+            "executor TaskContext must not preload Spice UDFs"
+        );
+
+        let codec = SchedulerUdfCodec {
+            functions: scheduler.clone(),
+        };
+        let decoded = proto
+            .try_into_physical_plan(executor_task_ctx.as_ref(), &codec)
+            .expect("pushed Spice UDF predicate must decode on an executor TaskContext");
+        assert!(
+            is_nan_safe_listing_parquet_scan(&decoded),
+            "decode must restore the NaN-safe source"
+        );
+
+        let expected = pretty_rows(&scheduler, sql).await;
+        let decoded_batches = datafusion::physical_plan::collect(
+            Arc::clone(&decoded),
+            Arc::clone(&executor_task_ctx),
+        )
+        .await
+        .expect("execute decoded plan");
+        let got = arrow::util::pretty::pretty_format_batches(&decoded_batches)
+            .expect("format decoded rows")
+            .to_string();
+        assert_eq!(
+            got, expected,
+            "decoded executor plan must return the scheduler rows"
+        );
+    }
+
+    async fn collect_float_cell(
+        plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        task_ctx: Arc<datafusion::execution::TaskContext>,
+    ) -> f64 {
+        use arrow::array::Float64Array;
+
+        let plan_text = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string();
+        let batches = datafusion::physical_plan::collect(plan, task_ctx)
+            .await
+            .unwrap_or_else(|err| panic!("collect plan: {err}\n{plan_text}"));
+        assert!(
+            !batches.is_empty() && batches[0].num_rows() > 0,
+            "plan returned no rows:\n{plan_text}"
+        );
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("float column")
+            .value(0)
     }
 
     /// Regression test for Glue TPC-H plans that switched every `HashJoinExec`
