@@ -1,4 +1,14 @@
 {
+  "mssql-default-schema": [
+    {
+      "run": "mssql-default-schema",
+      "who": "default",
+      "key": "query: SELECT id FROM bare",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"1\\\"\", actual: \"\\\"2\\\"\" }",
+      "group": "mssql"
+    }
+  ],
   "mssql-filters": [
     {
       "run": "mssql-filters",
