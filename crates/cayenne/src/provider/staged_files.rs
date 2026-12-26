@@ -485,6 +485,69 @@ impl std::fmt::Debug for StagedRows {
     }
 }
 
+/// The full-text index runs a [`StagedBatch`] declares for its files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedTextRuns {
+    /// No runs: a batch that carries its rows or holds none, one staged by a
+    /// table that indexes no column, or one from a build that does not stage
+    /// runs. The publisher of a dataset that indexes a column refuses such a
+    /// batch of files.
+    Undeclared,
+    /// Runs the stager built over the batch's files and uploaded beside them.
+    Declared(DeclaredTextRuns),
+}
+
+/// At least one full-text run of a [`StagedBatch`]. The publisher checks
+/// that together they cover exactly the batch's files before it commits them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredTextRuns(Vec<StagedTextRun>);
+
+impl DeclaredTextRuns {
+    /// `None` for no runs: a batch without runs is [`StagedTextRuns::Undeclared`].
+    #[must_use]
+    pub fn new(runs: Vec<StagedTextRun>) -> Option<Self> {
+        (!runs.is_empty()).then_some(Self(runs))
+    }
+
+    /// The runs, in the order the stager built them.
+    #[must_use]
+    pub fn runs(&self) -> &[StagedTextRun] {
+        &self.0
+    }
+}
+
+/// One full-text run of a [`StagedBatch`], as
+/// [`crate::metadata::IndexRunRecord`] records it, without the table id:
+/// the publisher commits it under its own table's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedTextRun {
+    /// The index the run belongs to: its column and analyzer.
+    pub index_key: String,
+    /// The run's object name, the hash of its bytes.
+    pub run_name: String,
+    /// The rows of the batch's files the run covers.
+    pub row_count: u64,
+    /// The size of the run's object in bytes.
+    pub size_bytes: u64,
+}
+
+impl From<crate::metadata::IndexRunRecord> for StagedTextRun {
+    fn from(record: crate::metadata::IndexRunRecord) -> Self {
+        Self {
+            index_key: record.index_key,
+            run_name: record.run_name,
+            row_count: record.row_count,
+            size_bytes: record.size_bytes,
+        }
+    }
+}
+
+/// Runs the publisher checked against a batch's files, to commit with them.
+/// Empty for a batch that adds no file, or one of a table that indexes no
+/// column.
+#[derive(Debug, Default)]
+struct CheckedTextRuns(Vec<crate::metadata::IndexRunRecord>);
+
 /// The rows of a keyless append, written and not yet committed: as data
 /// files, or, for a small batch, as the rows themselves ([`StagedRows`]).
 /// Only [`CayenneTableProvider::commit_staged_files`] makes its rows part of
@@ -526,6 +589,8 @@ pub struct StagedBatch {
     /// The batch's rows, when it carries them in place of files: it then
     /// declares no file.
     pub inline: Option<StagedRows>,
+    /// The full-text runs over [`Self::files`].
+    pub text_runs: StagedTextRuns,
     /// The stager's hold on the files, until the batch is handed off.
     hold: Option<StagedHold>,
 }
@@ -539,6 +604,7 @@ impl std::fmt::Debug for StagedBatch {
             .field("rows", &self.rows)
             .field("written_not_before_ms", &self.written_not_before_ms)
             .field("inline", &self.inline)
+            .field("text_runs", &self.text_runs)
             .field("held", &self.hold.is_some())
             .finish_non_exhaustive()
     }
@@ -989,6 +1055,10 @@ struct QueuedBatch {
     /// arrived, outside the write lock, or why they were refused
     /// ([`CayenneTableProvider::check_staged_rows`]).
     inline: Option<Result<CheckedRows>>,
+    /// Its full-text runs as checked when it arrived, outside the write lock
+    /// ([`CayenneTableProvider::check_staged_text_runs`]), or why they were
+    /// refused.
+    text_runs: Result<CheckedTextRuns>,
     /// The batch's admission as a write of the table
     /// ([`CayenneTableProvider::admit_write`]), which the round that commits
     /// it takes and holds until it has answered every batch.
@@ -1109,6 +1179,8 @@ struct AcceptedBatch {
     discard_on_failure: bool,
     /// Its rows, when it carries them in place of files.
     inline: Option<Box<AcceptedRows>>,
+    /// The full-text runs that commit with its files.
+    text_runs: CheckedTextRuns,
     /// `None` for a batch that carries its rows: it holds no file.
     _commit_hold: Option<CommitHold>,
 }
@@ -1364,8 +1436,13 @@ impl Drop for DeclaredHold<'_> {
     }
 }
 
-/// The format of an encoded [`StagedBatch`] this build writes and reads.
+/// The format of an encoded [`StagedBatch`] without full-text runs, which
+/// every build that stages batches reads.
 const STAGED_BATCH_FORMAT: u32 = 1;
+/// The format of an encoded [`StagedBatch`] with full-text runs (tag 12). A
+/// build that reads only [`STAGED_BATCH_FORMAT`] refuses it before anything
+/// commits, rather than skip the tag and commit the files without their runs.
+const STAGED_BATCH_FORMAT_WITH_TEXT_RUNS: u32 = 2;
 
 /// A [`StagedBatch`] on the wire. Numbered fields are a contract between
 /// instances of a cluster. Tag 2 once named the snapshot the batch was staged
@@ -1380,6 +1457,8 @@ const STAGED_BATCH_FORMAT: u32 = 1;
 /// a batch that declares no file. A build that does not know the tag skips
 /// it, reads such a batch as rows declared without files, and refuses it,
 /// committing nothing: the batch's rows are counted in tag 5 as any batch's.
+/// Tag 12 carries [`StagedBatch::text_runs`], only in a record of
+/// [`STAGED_BATCH_FORMAT_WITH_TEXT_RUNS`].
 #[derive(Clone, PartialEq, Message)]
 struct StagedBatchRecord {
     #[prost(uint32, tag = "1")]
@@ -1402,6 +1481,21 @@ struct StagedBatchRecord {
     written_not_before_ms: Option<i64>,
     #[prost(message, optional, tag = "11")]
     inline: Option<StagedRowsRecord>,
+    #[prost(message, repeated, tag = "12")]
+    text_runs: Vec<StagedTextRunRecord>,
+}
+
+/// [`StagedTextRun`] on the wire.
+#[derive(Clone, PartialEq, Message)]
+struct StagedTextRunRecord {
+    #[prost(string, tag = "1")]
+    index_key: String,
+    #[prost(string, tag = "2")]
+    run_name: String,
+    #[prost(uint64, tag = "3")]
+    row_count: u64,
+    #[prost(uint64, tag = "4")]
+    size_bytes: u64,
 }
 
 /// [`StagedRows`] on the wire. `encoding` is the entry's recorded
@@ -1492,11 +1586,27 @@ impl StagedBatch {
             partition_spec,
             written_not_before_ms,
             inline,
+            text_runs,
             hold,
         } = self;
         drop(hold);
+        let (format, text_runs) = match text_runs {
+            StagedTextRuns::Undeclared => (STAGED_BATCH_FORMAT, Vec::new()),
+            StagedTextRuns::Declared(runs) => (
+                STAGED_BATCH_FORMAT_WITH_TEXT_RUNS,
+                runs.0
+                    .into_iter()
+                    .map(|run| StagedTextRunRecord {
+                        index_key: run.index_key,
+                        run_name: run.run_name,
+                        row_count: run.row_count,
+                        size_bytes: run.size_bytes,
+                    })
+                    .collect(),
+            ),
+        };
         StagedBatchRecord {
-            format: STAGED_BATCH_FORMAT,
+            format,
             write_key,
             files: files
                 .into_iter()
@@ -1545,6 +1655,7 @@ impl StagedBatch {
                 ipc_len: rows.ipc_len,
                 schema: rows.schema,
             }),
+            text_runs,
         }
         .encode_to_vec()
     }
@@ -1560,15 +1671,46 @@ impl StagedBatch {
             StagedBatchRecord::decode(bytes).map_err(|error| Error::StagedBatchUndecodable {
                 reason: format!("it is not an encoded batch: {error}"),
             })?;
-        ensure!(
-            record.format == STAGED_BATCH_FORMAT,
-            super::StagedBatchUndecodableSnafu {
-                reason: format!(
-                    "it has format {}, which this version of Spice cannot read",
-                    record.format
-                ),
-            }
+        let declared = DeclaredTextRuns::new(
+            record
+                .text_runs
+                .into_iter()
+                .map(|run| StagedTextRun {
+                    index_key: run.index_key,
+                    run_name: run.run_name,
+                    row_count: run.row_count,
+                    size_bytes: run.size_bytes,
+                })
+                .collect(),
         );
+        let text_runs = match (record.format, declared) {
+            (STAGED_BATCH_FORMAT, None) => StagedTextRuns::Undeclared,
+            (STAGED_BATCH_FORMAT_WITH_TEXT_RUNS, Some(runs)) => StagedTextRuns::Declared(runs),
+            (STAGED_BATCH_FORMAT, Some(_)) => {
+                return super::StagedBatchUndecodableSnafu {
+                    reason: format!(
+                        "it has format {STAGED_BATCH_FORMAT}, which carries no full-text runs, and declares some"
+                    ),
+                }
+                .fail();
+            }
+            (STAGED_BATCH_FORMAT_WITH_TEXT_RUNS, None) => {
+                return super::StagedBatchUndecodableSnafu {
+                    reason: format!(
+                        "it has format {STAGED_BATCH_FORMAT_WITH_TEXT_RUNS}, which carries full-text runs, and declares none"
+                    ),
+                }
+                .fail();
+            }
+            (format, _) => {
+                return super::StagedBatchUndecodableSnafu {
+                    reason: format!(
+                        "it has format {format}, which this version of Spice cannot read"
+                    ),
+                }
+                .fail();
+            }
+        };
         Ok(Self {
             id: StagedBatchId {
                 slice: record.slice,
@@ -1619,6 +1761,7 @@ impl StagedBatch {
                 ipc_len: rows.ipc_len,
                 schema: rows.schema,
             }),
+            text_runs,
             hold: None,
         })
     }
@@ -1843,6 +1986,7 @@ impl CayenneTableProvider {
                 ipc_len: ipc_len as u64,
                 schema: identity,
             }),
+            text_runs: StagedTextRuns::Undeclared,
         }))
     }
 
@@ -1953,14 +2097,14 @@ impl CayenneTableProvider {
         // A test acts here, between the snapshot read and the begin.
         #[cfg(test)]
         self.run_test_append_target_chosen_hook().await;
-        let write = target.map(|target| self.begin_staged_batch_write(&write_key, target));
-        let Some(write) = write else {
+        let Some((directory, lineage)) = target else {
             return StagedAppendUnsupportedSnafu {
                 table: self.table_name(),
                 reason: "it does not write its appends at their final keys",
             }
             .fail();
         };
+        let write = self.begin_staged_batch_write(&write_key, (directory.clone(), lineage));
         // Taken before any file is written, so the store writes every file of
         // the batch after the times it holds.
         let known = self.store_time_known();
@@ -2016,6 +2160,7 @@ impl CayenneTableProvider {
                     .fresh(self.staged_commits.store_time.now())
                     .max(known.swept),
                 inline: None,
+                text_runs: StagedTextRuns::Undeclared,
             });
         }
         // The write's observer recorded each file it closed, with its size and
@@ -2038,6 +2183,26 @@ impl CayenneTableProvider {
                 }
             })
             .collect();
+        // The runs name each file by its key in the table's directory, which
+        // is the same in every snapshot of a flat table, so they stay valid in
+        // whatever snapshot the batch commits into.
+        let held: Vec<(String, u64)> = files
+            .iter()
+            .map(|file| (file.name.clone(), file.size))
+            .collect();
+        let text_runs = match self
+            .stage_full_text_run(&write_key, &directory, &held)
+            .await
+        {
+            Ok(runs) => match DeclaredTextRuns::new(runs.into_iter().map(Into::into).collect()) {
+                Some(runs) => StagedTextRuns::Declared(runs),
+                None => StagedTextRuns::Undeclared,
+            },
+            Err(error) => {
+                self.discard_staged_files(&write_key).await;
+                return Err(error);
+            }
+        };
         let ndv_sketches = stats.to_ndv_sketches().serialize().map(bytes::Bytes::from);
         let written_not_before_ms = self.stamp_staged_files(known, &files).await;
         // The batch's hold ends the write from here.
@@ -2057,6 +2222,7 @@ impl CayenneTableProvider {
                 .map_or_default(super::partition_key::PartitionKey::spec),
             written_not_before_ms,
             inline: None,
+            text_runs,
         })
     }
 
@@ -2106,11 +2272,13 @@ impl CayenneTableProvider {
     /// [`Error::StagedAppendUnsupported`] for a table that cannot stage
     /// appends ([`Self::stage_append_files`]),
     /// [`Error::StagedBatchRefused`] for an incomplete or inconsistent batch,
-    /// or one without a valid [`StagedBatchId`],
+    /// one without a valid [`StagedBatchId`], or one whose full-text runs do
+    /// not cover exactly its files ([`Self::check_staged_text_runs`]),
     /// [`Error::StagedBatchOutOfOrder`] for a batch whose slice predecessor
     /// has not committed, [`Error::StagedBatchConflict`], with nothing
-    /// committed, for a batch whose files' statistics are for another schema
-    /// or whose files are tagged under another partition key than the
+    /// committed, for a batch whose files' statistics are for another schema,
+    /// whose files are tagged under another partition key than the
+    /// dataset's, or whose full-text runs are of another index than the
     /// dataset's (checked after a batch already committed is answered as
     /// such), and the commit's error otherwise.
     pub async fn commit_staged_files(&self, batch: StagedBatch) -> Result<StagedCommit> {
@@ -2123,6 +2291,7 @@ impl CayenneTableProvider {
             partition_spec,
             written_not_before_ms,
             inline,
+            text_runs,
             hold,
         } = batch;
         // Until the batch is checked, a stager's hold ends whenever this
@@ -2166,9 +2335,24 @@ impl CayenneTableProvider {
         // lock, so the round that commits it does not wait on the decode. A
         // refusal is answered in its round, once the batch is known not to
         // have committed.
+        let adds_files = inline.is_none() && rows > 0;
         let inline = match inline {
             Some(staged) => Some(self.check_staged_rows(staged, rows).await),
             None => None,
+        };
+        // Read before the batch queues too, for the same reason.
+        let text_runs = if adds_files {
+            self.check_staged_text_runs(text_runs, &files, rows).await
+        } else {
+            match text_runs {
+                StagedTextRuns::Undeclared => Ok(CheckedTextRuns::default()),
+                StagedTextRuns::Declared(_) => StagedBatchRefusedSnafu {
+                    table: self.table_name(),
+                    rows,
+                    reason: "it declares full-text runs but adds no data file",
+                }
+                .fail(),
+            }
         };
         let (reply, answer) = tokio::sync::oneshot::channel();
         let queued = QueuedBatch {
@@ -2184,6 +2368,7 @@ impl CayenneTableProvider {
             sizes,
             written_not_before_ms,
             inline,
+            text_runs,
             admitted: Some(admitted),
             reply,
         };
@@ -2313,6 +2498,7 @@ impl CayenneTableProvider {
                     queued.sizes.as_ref(),
                     queued.written_not_before_ms,
                     queued.inline,
+                    queued.text_runs,
                 )
                 .await;
             record_cayenne_write_phase(self.table_name(), "staged_batch_check", batch_started);
@@ -2391,6 +2577,7 @@ impl CayenneTableProvider {
         sizes: Option<&ArrivalSizes>,
         written_not_before_ms: Option<i64>,
         inline: Option<Result<CheckedRows>>,
+        text_runs: Result<CheckedTextRuns>,
     ) -> Checked {
         // Before anything is read or checked: a table that does not write the
         // dataset commits nothing, and its sender looks for the one that does.
@@ -2462,12 +2649,15 @@ impl CayenneTableProvider {
                 Err(error) => Checked::Answered(Err(error)),
             };
         }
-        // Its tags are checked once it is known not to have committed, so a
-        // resend of a committed batch is answered as one.
-        let checked = match self.check_partition_tags(partition_spec, &files, rows) {
-            Ok(()) => match self.staged_slices_retired_before().await {
-                Ok(retired_before) => {
-                    self.hold_staged_batch(
+        // Its tags and runs are checked once it is known not to have
+        // committed, so a resend of a committed batch is answered as one.
+        let checked = match self
+            .check_partition_tags(partition_spec, &files, rows)
+            .and_then(|()| text_runs)
+        {
+            Ok(text_runs) => match self.staged_slices_retired_before().await {
+                Ok(retired_before) => self
+                    .hold_staged_batch(
                         &write_key,
                         &files,
                         rows,
@@ -2478,12 +2668,12 @@ impl CayenneTableProvider {
                         retired_before,
                     )
                     .await
-                }
+                    .map(|(stats, written)| (stats, written, text_runs)),
                 Err(error) => Err(error),
             },
             Err(error) => Err(error),
         };
-        let (stats, written) = match checked {
+        let (stats, written, text_runs) = match checked {
             Ok(result) => result,
             Err(error) => {
                 if discards_on_failure(staged_here, written_not_before_ms.is_some()) {
@@ -2545,8 +2735,162 @@ impl CayenneTableProvider {
             committed_position: committed,
             discard_on_failure: discards_on_failure(staged_here, written_not_before_ms.is_some()),
             inline: None,
+            text_runs,
             _commit_hold: commit_hold,
         })
+    }
+
+    /// Check the full-text runs a batch of files declares, when the batch
+    /// arrives and before it queues for the write lock, and return them as
+    /// this table commits them. A table that indexes no column takes a batch
+    /// without runs. A table that indexes one takes a batch only with runs of
+    /// its column and analyzer whose objects the store holds at their declared
+    /// sizes and whose headers together name each of the batch's files once,
+    /// and no other, with the file's rows, so no file commits without
+    /// coverage.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StagedBatchRefused`] for a batch without runs on a table that
+    /// indexes a column, or for runs that do not cover exactly its files;
+    /// [`Error::StagedBatchConflict`] for runs of another column or analyzer
+    /// than the table's, or runs on a table that indexes none; and
+    /// [`Error::ObjectStore`] when a run cannot be read for another reason
+    /// than that it is not stored, whose outcome a resend resolves.
+    async fn check_staged_text_runs(
+        &self,
+        text_runs: StagedTextRuns,
+        files: &[StagedFile],
+        rows: u64,
+    ) -> Result<CheckedTextRuns> {
+        let table = self.table_name();
+        let refused = |reason: String| {
+            StagedBatchRefusedSnafu {
+                table,
+                rows,
+                reason,
+            }
+            .build()
+        };
+        let conflict = |reason: String| {
+            StagedBatchConflictSnafu {
+                table,
+                rows,
+                reason,
+            }
+            .build()
+        };
+        let (config, declared) = match (self.full_text_write(), text_runs) {
+            (None, StagedTextRuns::Undeclared) => return Ok(CheckedTextRuns::default()),
+            (None, StagedTextRuns::Declared(_)) => {
+                return Err(conflict(
+                    "its files have full-text runs, and the dataset indexes no column for full-text search".to_string(),
+                ));
+            }
+            (Some(config), StagedTextRuns::Undeclared) => {
+                return Err(refused(format!(
+                    "its files have no full-text runs, and the dataset indexes column '{}' for full-text search; the instance that staged them must run a version of Spice that builds them",
+                    config.column().name
+                )));
+            }
+            (Some(config), StagedTextRuns::Declared(runs)) => (config, runs),
+        };
+        let column = config.column();
+        let index_key = column.index_key();
+        let root = self
+            .data_files_prefix(&self.get_current_snapshot_id())?
+            .ok_or_else(|| refused("the dataset keeps no data files in a store".to_string()))?;
+        let store = &self.require_object_store()?.store;
+        let headers = self.full_text_run_headers();
+        let mut uncovered: std::collections::HashMap<&str, Option<i64>> = files
+            .iter()
+            .map(|file| {
+                (
+                    file.name.as_str(),
+                    file.statistics.as_ref().map(|statistics| statistics.rows),
+                )
+            })
+            .collect();
+        let mut covered_rows = 0_u64;
+        let mut checked = Vec::with_capacity(declared.runs().len());
+        for run in declared.0 {
+            if run.index_key != index_key {
+                return Err(conflict(format!(
+                    "its full-text runs are for another analysis of column '{}' than the dataset's",
+                    column.name
+                )));
+            }
+            if !is_text_run_name(&run.run_name) {
+                return Err(refused(format!(
+                    "'{}' is not the name of a full-text run",
+                    run.run_name
+                )));
+            }
+            let object = cayenne_text_search::query::RunObject {
+                path: cayenne_text_search::object_path(&root, &run.index_key, &run.run_name),
+                size_bytes: run.size_bytes,
+            };
+            let header = match headers.read(store.as_ref(), &object).await {
+                Ok(header) => header,
+                Err(cayenne_text_search::query::Error::Read { source, .. })
+                    if !matches!(source, object_store::Error::NotFound { .. }) =>
+                {
+                    return Err(Error::ObjectStore {
+                        operation: "read a staged batch's full-text run",
+                        table: table.to_string(),
+                        source,
+                    });
+                }
+                Err(error) => {
+                    return Err(refused(format!(
+                        "its full-text run '{}' cannot be used: {error}",
+                        run.run_name
+                    )));
+                }
+            };
+            let mut run_rows = 0_u64;
+            for file in header.files() {
+                let Some(file_rows) = uncovered.remove(&*file.name) else {
+                    return Err(refused(format!(
+                        "its full-text run '{}' covers '{}', which is not one of its files or is covered by another of its runs",
+                        run.run_name, file.name
+                    )));
+                };
+                if file_rows.is_some_and(|file_rows| u64::try_from(file_rows) != Ok(file.row_count))
+                {
+                    return Err(refused(format!(
+                        "its full-text run '{}' covers {} row(s) of '{}', which its statistics do not hold",
+                        run.run_name, file.row_count, file.name
+                    )));
+                }
+                run_rows = run_rows.saturating_add(file.row_count);
+            }
+            if run_rows != run.row_count {
+                return Err(refused(format!(
+                    "its full-text run '{}' declares {} row(s) and covers {run_rows}",
+                    run.run_name, run.row_count
+                )));
+            }
+            covered_rows = covered_rows.saturating_add(run_rows);
+            checked.push(crate::metadata::IndexRunRecord {
+                table_id: self.table_id().to_string(),
+                index_key: run.index_key,
+                run_name: run.run_name,
+                row_count: run.row_count,
+                size_bytes: run.size_bytes,
+            });
+        }
+        if let Some(name) = uncovered.keys().min() {
+            return Err(refused(format!(
+                "its file '{name}' is covered by none of its full-text runs"
+            )));
+        }
+        if covered_rows != rows {
+            return Err(refused(format!(
+                "its full-text runs cover {covered_rows} row(s)"
+            )));
+        }
+        Ok(CheckedTextRuns(checked))
     }
 
     /// Decode the rows a batch carries ([`StagedRows`]) and check them, when
@@ -2824,6 +3168,7 @@ impl CayenneTableProvider {
                 batches,
                 recorded: None,
             })),
+            text_runs: CheckedTextRuns::default(),
             _commit_hold: None,
         })
     }
@@ -3137,7 +3482,7 @@ impl CayenneTableProvider {
                             &current,
                             &batch.files,
                             Some(sequence),
-                            &[],
+                            &batch.text_runs.0,
                             &position,
                         )
                         .await
@@ -4428,6 +4773,12 @@ impl CayenneTableProvider {
     }
 }
 
+/// A full-text run's object name: the hex BLAKE3 hash of its bytes, then `.fts`.
+fn is_text_run_name(name: &str) -> bool {
+    name.strip_suffix(".fts")
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 /// Whether `name` is a plain data file directly in the table's directory, as
 /// a staged write closes it: one path segment, not hidden or reserved (`.` or
 /// `_` first), a `.vortex` file. Nothing else may be named by a staged batch:
@@ -4445,7 +4796,13 @@ fn is_data_file_name(name: &str) -> bool {
 mod tests {
     use prost::Message;
 
-    use super::{PartitionValuesRecord, RecordKind, StagedFileRecord, split_by_record_kind};
+    use super::{
+        DeclaredTextRuns, PartitionValuesRecord, RecordKind, STAGED_BATCH_FORMAT,
+        STAGED_BATCH_FORMAT_WITH_TEXT_RUNS, StagedBatch, StagedBatchId, StagedBatchRecord,
+        StagedFile, StagedFileRecord, StagedTextRun, StagedTextRunRecord, StagedTextRuns,
+        is_text_run_name, split_by_record_kind,
+    };
+    use crate::provider::Error;
 
     type Batch = (&'static str, u64, Option<RecordKind>);
 
@@ -4576,5 +4933,153 @@ mod tests {
             EarlierFile::decode(bytes.as_slice()).expect("older reader"),
             earlier
         );
+    }
+
+    fn batch_of_files(text_runs: StagedTextRuns) -> StagedBatch {
+        StagedBatch {
+            id: StagedBatchId {
+                slice: "s".into(),
+                number: 1,
+            },
+            write_key: "w".into(),
+            files: vec![StagedFile {
+                e_tag: None,
+                name: "a.vortex".into(),
+                size: 42,
+                statistics: None,
+                partition_values: None,
+            }],
+            rows: 3,
+            ndv_sketches: None,
+            partition_spec: Vec::new(),
+            written_not_before_ms: Some(1),
+            inline: None,
+            text_runs,
+            hold: None,
+        }
+    }
+
+    fn run() -> StagedTextRun {
+        StagedTextRun {
+            index_key: "fts-v1-key".into(),
+            run_name: format!("{}.fts", "ab".repeat(32)),
+            row_count: 3,
+            size_bytes: 120,
+        }
+    }
+
+    /// A declaration as a build that knows no full-text runs reads it: it
+    /// skips tag 12 and commits only a record of format 1.
+    #[derive(Clone, PartialEq, Message)]
+    struct EarlierBatchRecord {
+        #[prost(uint32, tag = "1")]
+        format: u32,
+        #[prost(string, tag = "3")]
+        write_key: String,
+        #[prost(uint64, tag = "5")]
+        rows: u64,
+    }
+
+    #[test]
+    fn a_declaration_with_runs_round_trips_in_a_format_an_earlier_build_refuses() {
+        let declared =
+            StagedTextRuns::Declared(DeclaredTextRuns::new(vec![run()]).expect("one run"));
+        let bytes = batch_of_files(declared.clone()).encode();
+        let decoded = StagedBatch::decode(&bytes).expect("decode the batch with runs");
+        assert_eq!(decoded.text_runs, declared);
+        assert_eq!(
+            decoded.files,
+            batch_of_files(StagedTextRuns::Undeclared).files
+        );
+        let earlier = EarlierBatchRecord::decode(bytes.as_slice()).expect("an earlier reader");
+        assert_eq!(earlier.format, STAGED_BATCH_FORMAT_WITH_TEXT_RUNS);
+        assert_ne!(
+            earlier.format, STAGED_BATCH_FORMAT,
+            "an earlier build reads only format {STAGED_BATCH_FORMAT}, so it refuses the batch"
+        );
+    }
+
+    #[test]
+    fn a_declaration_without_runs_is_the_format_every_build_reads() {
+        let bytes = batch_of_files(StagedTextRuns::Undeclared).encode();
+        let earlier = EarlierBatchRecord::decode(bytes.as_slice()).expect("an earlier reader");
+        assert_eq!(earlier.format, STAGED_BATCH_FORMAT);
+        assert_eq!(
+            StagedBatch::decode(&bytes)
+                .expect("decode the batch without runs")
+                .text_runs,
+            StagedTextRuns::Undeclared
+        );
+        // As an earlier build encodes it: no tag 12.
+        let earlier = EarlierBatchRecord {
+            format: STAGED_BATCH_FORMAT,
+            write_key: "w".into(),
+            rows: 3,
+        };
+        let decoded =
+            StagedBatch::decode(&earlier.encode_to_vec()).expect("decode an earlier declaration");
+        assert_eq!(decoded.text_runs, StagedTextRuns::Undeclared);
+        assert_eq!(decoded.rows, 3);
+    }
+
+    #[test]
+    fn a_declaration_whose_format_and_runs_disagree_is_undecodable() {
+        let record = |format: u32, text_runs: Vec<StagedTextRunRecord>| StagedBatchRecord {
+            format,
+            write_key: "w".into(),
+            rows: 3,
+            text_runs,
+            ..StagedBatchRecord::default()
+        };
+        let one = StagedTextRunRecord {
+            index_key: "fts-v1-key".into(),
+            run_name: run().run_name,
+            row_count: 3,
+            size_bytes: 120,
+        };
+        for (format, runs, expected) in [
+            (
+                STAGED_BATCH_FORMAT,
+                vec![one.clone()],
+                "carries no full-text runs, and declares some",
+            ),
+            (
+                STAGED_BATCH_FORMAT_WITH_TEXT_RUNS,
+                Vec::new(),
+                "carries full-text runs, and declares none",
+            ),
+            (
+                3,
+                Vec::new(),
+                "it has format 3, which this version of Spice cannot read",
+            ),
+        ] {
+            let error =
+                StagedBatch::decode(&record(format, runs).encode_to_vec()).expect_err("refused");
+            assert!(
+                matches!(&error, Error::StagedBatchUndecodable { reason } if reason.contains(expected)),
+                "format {format}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_runs_are_not_declared_runs() {
+        assert_eq!(DeclaredTextRuns::new(Vec::new()), None);
+    }
+
+    #[test]
+    fn a_run_name_is_a_content_hash() {
+        assert!(is_text_run_name(&run().run_name));
+        let hash = "ab".repeat(32);
+        for name in [
+            "a.fts".to_string(),
+            "../x.fts".to_string(),
+            format!("{hash}.vortex"),
+            format!("{hash}/.fts"),
+            format!("{}.fts", "zz".repeat(32)),
+        ] {
+            assert!(!is_text_run_name(&name), "{name}");
+        }
     }
 }

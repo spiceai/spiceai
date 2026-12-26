@@ -14540,6 +14540,16 @@ impl CayenneTableProvider {
         }
     }
 
+    /// The column this table's writes index for full-text search, if any.
+    pub(crate) fn full_text_write(&self) -> Option<&Arc<crate::full_text_index::FullTextWrite>> {
+        self.full_text_write.as_ref()
+    }
+
+    /// Decoded full-text run headers, shared by the tables of this context.
+    pub(crate) fn full_text_run_headers(&self) -> &cayenne_text_search::query::RunHeaderCache {
+        self.context.full_text_index().run_headers()
+    }
+
     /// Build the runs over this publication's final file keys and upload them
     /// before returning their records for the data commit. Files are grouped into
     /// runs of about `NativeTextSearchConfig::run_target_rows` rows, encoded in parallel.
