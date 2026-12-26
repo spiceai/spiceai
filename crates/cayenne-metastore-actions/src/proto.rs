@@ -27,11 +27,11 @@ limitations under the License.
 //! floating point, and a field whose zero differs from "absent" is `optional`.
 //!
 //! From 2.5.0 on, whatever changes what the rows mean, or has to last, is a new
-//! action kind, encoding value or head feature, never only a new field. A build
-//! refuses a kind, encoding or feature it does not know, but drops an unknown
-//! field without an error, and its next checkpoint (inside a [`Prepare`], the
-//! one after its [`Resolve`]) removes the field for good. [`Select`] never gets
-//! a new value: a build reads one it does not know as [`Select::Listed`].
+//! action kind, [`Select`] or encoding value, or head feature, never only a new
+//! field. A build refuses one of those it does not know (an [`InlineEncoding`]
+//! when it reads the rows). It drops an unknown field of the messages below
+//! without an error, and its next checkpoint (inside a [`Prepare`], the one
+//! after its [`Resolve`]) removes the field for good.
 
 /// A reference to an immutable object: its BLAKE3 digest, its length, and its
 /// key under its table's directory, or the object's bytes themselves.

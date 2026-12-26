@@ -486,6 +486,81 @@ mod tests {
         assert_eq!(state_as_root_pages(&state, 1), pages);
     }
 
+    /// A removal whose `Select` value this build does not know is refused, alone
+    /// and inside a [`p::Prepare`], and nothing of its record applies.
+    #[test]
+    fn an_unknown_selection_is_refused() {
+        let table_id = || "id".to_string();
+        let ids = || vec!["old".to_string()];
+        let select = 3;
+        let by_snapshot = |snapshot: &str| p::RemoveBySnapshot {
+            table_id: table_id(),
+            select,
+            snapshot_ids: vec![snapshot.to_string()],
+        };
+        let inlined = || p::RemoveInlined {
+            table_id: table_id(),
+            select,
+            ids: ids(),
+        };
+        let mut state = DatasetState::default();
+        state.tables.insert("id".into(), full_table());
+        for removal in [
+            Kind::RemoveFiles(by_snapshot("old")),
+            Kind::ForgetSnapshots(by_snapshot("gone")),
+            Kind::RemoveGroups(p::RemoveGroups {
+                table_id: table_id(),
+                select,
+                snapshot_ids: ids(),
+                ..Default::default()
+            }),
+            Kind::RemoveDeleteFiles(p::RemoveDeleteFiles {
+                table_id: table_id(),
+                select,
+                ids: ids(),
+                ..Default::default()
+            }),
+            Kind::RemoveInlinedData(inlined()),
+            Kind::RemoveInlinedDeletes(inlined()),
+            Kind::SetInlinedDeletesPublished(p::SetInlinedDeletesPublished {
+                table_id: table_id(),
+                select,
+                ids: ids(),
+                ..Default::default()
+            }),
+        ] {
+            let advance = Action::new(Kind::AdvanceSeq(p::AdvanceSeq {
+                table_id: table_id(),
+                to: 20,
+            }));
+            let removal = Action::new(removal);
+            let name = removal.name();
+            let record = Record {
+                committed_unix_ms: 0,
+                actions: vec![advance, removal],
+            };
+            let refused = Err(crate::ApplyError::UnknownSelect {
+                action: name,
+                table_id: table_id(),
+                select,
+            });
+            let mut after = state.clone();
+            assert_eq!(after.apply(&record), refused);
+            assert_eq!(after, state, "{name} applied nothing");
+
+            let prepare = Record {
+                committed_unix_ms: 0,
+                actions: vec![Action::new(Kind::Prepare(p::Prepare {
+                    txn: "txn".into(),
+                    footprint: vec![table_id()],
+                    actions: prost::Message::encode_to_vec(&record),
+                }))],
+            };
+            assert_eq!(after.apply(&prepare), refused, "in a Prepare");
+            assert_eq!(after, state, "{name} prepared nothing");
+        }
+    }
+
     /// The actions of a [`p::Prepare`] stay encoded as they were written, so an
     /// unknown field in one lasts through checkpoints until its `Resolve`. An
     /// unknown action kind is refused, inside a `Prepare` as anywhere else.
