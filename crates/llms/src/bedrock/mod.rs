@@ -26,7 +26,10 @@ pub use auth_error::BedrockAuthError;
 
 pub use list_models::BedrockModelLister;
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use aws_sdk_bedrockruntime::{
     Client,
@@ -207,8 +210,12 @@ impl BedrockClient {
     {
         let permit = self.rate_controller.acquire().await.boxed()?;
 
+        // `acquire` took the rate budget of the first attempt.
+        let retrying = AtomicBool::new(false);
         let result = retry(self.retry_strategy.clone(), || async {
-            permit.until_ready().await.boxed()?;
+            if retrying.swap(true, Ordering::Relaxed) {
+                permit.until_ready().await.boxed()?;
+            }
             make_request(Arc::clone(&self.client)).await
         })
         .await;
