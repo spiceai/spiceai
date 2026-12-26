@@ -60,7 +60,7 @@ L = {
  "integer": ("integer", ["9223372036854775807"]), "int": ("int", ["1", "3000000000"]), "smallint": ("smallint", ["70000"]), "blob_300": ("blob", ["zeroblob(300)"]), "bigint": ("bigint", ["9223372036854775807"]), "real": ("real", ["0.1"]),
  "text": ("text", ["'é漢字😀'", "''"]), "text_100k": ("text", ["replace(hex(zeroblob(50000)),'0','x')"]), "varchar_5": ("varchar(5)", ["'longer than five'"]),
  "blob": ("blob", ["x'00ff10'"]), "date": ("date", ["'2024-02-29'"]), "datetime": ("datetime", ["'2024-02-29 23:59:59.123'"]), "timestamp": ("timestamp", ["'2024-02-29 23:59:59.123'"]),
- "time": ("time", ["'23:59:59'"]), "decimal_10_2": ("decimal(10,2)", ["12.34"]), "numeric": ("numeric", ["12.34"]), "boolean": ("boolean", ["1"]), "text_in_int": ("integer", ["'abc'"]), "untyped": ("", ["1.5", "'abc'"]),
+ "timestamp_ns": ("timestamp", ["'2024-02-29 23:59:59.123456789'"]), "timestamp_9999": ("timestamp", ["'9999-12-31 00:00:00'"]), "time": ("time", ["'23:59:59'"]), "decimal_10_2": ("decimal(10,2)", ["12.34"]), "numeric": ("numeric", ["12.34"]), "boolean": ("boolean", ["1"]), "text_in_int": ("integer", ["'abc'"]), "untyped": ("", ["1.5", "'abc'"]),
 }
 pg("create type mood as enum('ok','bad')")
 DS = []
