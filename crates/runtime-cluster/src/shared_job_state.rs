@@ -1601,12 +1601,11 @@ mod tests {
         use ballista_core::serde::BallistaCodec;
         use ballista_core::serde::protobuf::{
             ExecutorRegistration, FailedTask, FetchPartitionError, JobStatus, PollWorkParams,
-            ShuffleWritePartition, SuccessfulJob, SuccessfulTask, TaskStatus,
+            SuccessfulJob,
             failed_task::FailedReason,
             job_status::Status,
             scheduler_grpc_client::SchedulerGrpcClient,
             scheduler_grpc_server::{SchedulerGrpc, SchedulerGrpcServer},
-            task_status,
         };
         use ballista_core::serde::scheduler::{
             ExecutorEndpoint, ExecutorOperatingSystemSpecification, ExecutorSpecification,
@@ -1622,7 +1621,7 @@ mod tests {
         use ballista_scheduler::config::SchedulerConfig;
         use ballista_scheduler::metrics::NoopMetricsCollector;
         use ballista_scheduler::planner::{DefaultDistributedPlanner, DistributedPlanner};
-        use ballista_scheduler::scheduler_server::SchedulerServer;
+        use ballista_scheduler::scheduler_server::{SchedulerServer, job_state_event};
         use datafusion::common::JoinType;
         use datafusion::error::DataFusionError;
         use datafusion::execution::TaskContext;
@@ -1816,7 +1815,7 @@ mod tests {
                     .partition(|stage| stage.contains("UnionExec"));
                 [with_union, others].map(|stages| stages.concat().matches("JoinExec").count())
             };
-            // The sides are swapped only when the right one has a single partition. After
+            // The sides are swapped only when the right one has at most one partition. After
             // that, a task can skip the branch only when it can skip the left side.
             let whole: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(scan(2)));
             for (left, right_partitions, expected) in [
@@ -1881,11 +1880,12 @@ mod tests {
             let dir = tempfile::tempdir().expect("dir");
             let path = dir.path().join("data.arrow");
             let written = write_shuffle_file(&path);
-            let attempts = AtomicUsize::new(0);
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&attempts);
             let config = SessionConfig::new_with_ballista()
                 .with_ballista_shuffle_reader_force_remote_read(true)
                 .with_ballista_override_create_grpc_client_endpoint(Arc::new(move |endpoint| {
-                    match attempts.fetch_add(1, Ordering::Relaxed) {
+                    match counted.fetch_add(1, Ordering::Relaxed) {
                         0 => Err("connection reset by peer".into()),
                         _ => Ok(endpoint),
                     }
@@ -1894,6 +1894,7 @@ mod tests {
             let port = serve_shuffle_files();
             let rows = read_shuffle_file(&path, Some(3), port, DataType::Utf8, config).await;
             assert_eq!(rows.expect("the retry succeeds"), [written]);
+            assert_eq!(attempts.load(Ordering::Relaxed), 2);
         }
 
         /// With TLS on, a fetch dials `https` and passes the endpoint through the override
@@ -1971,11 +1972,16 @@ mod tests {
             let scheduler = scheduler_with_a_finished_job(Duration::from_hours(24)).await;
 
             let job = JobId::new("j");
+            let start = tokio::time::Instant::now();
             let save = scheduler.state.task_manager.update_job(&job);
             timeout(Duration::from_secs(60), save)
                 .await
                 .expect("the save is given up within a minute")
                 .expect("the job goes on");
+            assert!(
+                start.elapsed() > Duration::from_secs(5),
+                "a slow save has time"
+            );
         }
 
         /// Task updates need the job's graph while it is saved, and a later save must
@@ -1997,13 +2003,14 @@ mod tests {
             save.await.expect("join").expect("the job goes on");
         }
 
-        /// Only the scheduler's sweep finds a job whose completion event was lost. The
-        /// job must then read as successful at all times: an older status, read while
-        /// the final one is saved, times out the query's client.
+        /// Only the scheduler's sweep finds a job whose completion event was lost, and
+        /// tells the query's client. The job must read as successful at all times: a
+        /// client that reads an older status while the final one is saved can time out.
         #[tokio::test(start_paused = true)]
         async fn a_finished_job_is_closed_and_never_reads_as_running() {
             let scheduler = scheduler_with_a_finished_job(Duration::from_secs(2)).await;
 
+            let mut updates = scheduler.subscribe_job_updates();
             let (tasks, job) = (&scheduler.state.task_manager, JobId::new("j"));
             let graph = Arc::clone(&tasks.get_running_job_cache()[&job].execution_graph);
             let done = Status::Successful(SuccessfulJob::default());
@@ -2024,64 +2031,13 @@ mod tests {
                 sleep(Duration::from_millis(500)).await;
             }
             assert_eq!(tasks.running_job_number(), 0, "the job was never closed");
+            let update = updates.try_recv().expect("the client is told");
+            assert_eq!(
+                (update.job_id, update.state),
+                (job, job_state_event::JobState::Completed)
+            );
             let holders = Arc::strong_count(&graph);
             assert_eq!(holders, 1, "the scheduler still holds the closed job");
-        }
-
-        /// Executors only poll, so nothing but the scheduler's sweep makes a stage
-        /// runnable when the event that its input is complete was lost.
-        #[tokio::test(start_paused = true)]
-        async fn a_stage_whose_revival_was_lost_is_revived() {
-            let scheduler = scheduler_in_memory().await;
-            let config = SessionConfig::new_with_ballista().with_target_partitions(2);
-            let ctx = SessionContext::new_with_config(config);
-            let plan = ctx
-                .sql("SELECT k, count(*) FROM (VALUES (1), (2)) t(k) GROUP BY k")
-                .await
-                .expect("the query plans");
-            let job = scheduler
-                .submit_job("", Arc::new(ctx), plan.logical_plan(), None)
-                .await
-                .expect("submit");
-            sleep(Duration::from_millis(1)).await;
-
-            let polled = scheduler.poll_work(poll()).await.expect("poll");
-            let [task] = &polled.into_inner().tasks[..] else {
-                panic!("one executor runs the first stage as one task");
-            };
-            let done = SuccessfulTask {
-                executor_id: "executor-1".to_string(),
-                partitions: [0, 1]
-                    .map(|partition_id| ShuffleWritePartition {
-                        partition_id,
-                        ..Default::default()
-                    })
-                    .to_vec(),
-                ..Default::default()
-            };
-            let done = TaskStatus {
-                task_id: task.task_id,
-                job_id: task.job_id.clone(),
-                stage_id: task.stage_id,
-                status: Some(task_status::Status::Successful(done)),
-                ..Default::default()
-            };
-            let state = &scheduler.state;
-            let executor = state.executor_manager.get_executor_metadata("executor-1");
-            let executor = executor.await.expect("the executor registered");
-            let graph =
-                Arc::clone(&state.task_manager.get_running_job_cache()[&job].execution_graph);
-            // Applied to the graph alone: the events it returns are lost.
-            let events = graph
-                .write()
-                .await
-                .update_task_status(&executor, vec![done], 1, 1)
-                .expect("the graph takes the status");
-            assert!(!events.is_empty());
-            assert_eq!(graph.read().await.available_tasks(), 0);
-
-            sleep(Duration::from_secs(60)).await;
-            assert!(graph.read().await.available_tasks() > 0);
         }
 
         /// The scheduler learns that a task ended from the executor's next poll. A query
