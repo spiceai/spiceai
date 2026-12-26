@@ -1033,9 +1033,10 @@ async fn served_rows(instance: &Instance) -> Vec<(Option<i64>, Option<i64>)> {
     .await
 }
 
-/// A replica decodes a followed append's rows into the inline view it holds,
-/// not every waiting row again, and serves the writer's rows after a flush, a
-/// delete, an overwrite, a checkpoint of the log and a change of writer.
+/// A replica decodes the entries a followed commit added or rewrote into the
+/// inline view it holds, not every waiting row again, and serves the writer's
+/// rows after a flush, a delete, an overwrite, a checkpoint of the log and a
+/// change of writer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_decodes_only_the_inline_rows_a_followed_append_added() {
     let lease = Duration::from_secs(120);
@@ -1056,10 +1057,13 @@ async fn a_replica_decodes_only_the_inline_rows_a_followed_append_added() {
     followed.set_replica_view_lag(Duration::ZERO);
 
     let mut next = 101;
-    // The first append after `step` may read every waiting row again. Each one
-    // after it adds one entry, the only one decoded.
-    let mut appends_after = async |step: &str, writer: &Instance| {
+    // `step` rewrote or added `entries` waiting entries, where that is given,
+    // and only those are decoded. Each append adds one.
+    let mut appends_after = async |step: &str, entries: Option<u64>, writer: &Instance| {
+        let before = followed.inline_entries_decoded();
         assert_eq!(served_rows(&b).await, served_rows(writer).await, "{step}");
+        let decoded = followed.inline_entries_decoded() - before;
+        assert_eq!(decoded, entries.unwrap_or(decoded), "decoded after {step}");
         for append in 0..4 {
             writer.insert(next, next + 9).await.expect("append");
             next += 10;
@@ -1070,20 +1074,17 @@ async fn a_replica_decodes_only_the_inline_rows_a_followed_append_added() {
                 "append {append} after {step}"
             );
             let decoded = followed.inline_entries_decoded() - before;
-            assert!(
-                append == 0 || decoded == 1,
-                "append {append} after {step}: the replica decoded {decoded} entries for one"
-            );
+            assert_eq!(decoded, 1, "decoded for append {append} after {step}");
         }
     };
 
-    appends_after("the open", &a).await;
+    appends_after("the open", None, &a).await;
     let flushed = written.checkpoint_inlined_data().await.expect("flush");
     assert!(flushed > 0, "the flush takes the waiting rows");
-    appends_after("a flush", &a).await;
-    for (step, id) in [
-        ("a delete of a waiting row", 145),
-        ("a delete of a flushed row", 5),
+    appends_after("a flush", Some(0), &a).await;
+    for (step, id, entries) in [
+        ("a delete of a waiting row", 145, 1),
+        ("a delete of a flushed row", 5, 0),
     ] {
         a.ctx
             .sql(&format!("DELETE FROM {TABLE} WHERE id = {id}"))
@@ -1092,19 +1093,19 @@ async fn a_replica_decodes_only_the_inline_rows_a_followed_append_added() {
             .collect()
             .await
             .expect("delete");
-        appends_after(step, &a).await;
+        appends_after(step, Some(entries), &a).await;
     }
     a.overwrite(1, 50).await.expect("overwrite");
-    appends_after("an overwrite", &a).await;
+    appends_after("an overwrite", None, &a).await;
     for id in 10_000..10_080 {
         a.insert(id, id).await.expect("a commit B does not follow");
     }
-    appends_after("a checkpoint of the log past the replica", &a).await;
+    appends_after("a checkpoint of the log past the replica", None, &a).await;
 
     a.catalog.shutdown().await.expect("A shuts down");
     let c = Instance::start(&objects, "c", lease).await;
     c.insert_once_writer(&data_url, 20_000, 20_009).await;
-    appends_after("a change of writer", &c).await;
+    appends_after("a change of writer", None, &c).await;
 }
 
 /// An entry can be committed after one with a higher sequence number. A replica
