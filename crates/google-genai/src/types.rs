@@ -17,12 +17,15 @@ limitations under the License.
 //! Type definitions for Google Generative AI API
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Content {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// Empty in a candidate that stopped before it produced anything, which Vertex AI sends
+    /// without `parts`.
+    #[serde(default)]
     pub parts: Vec<Part>,
 }
 
@@ -78,6 +81,8 @@ pub enum Part {
         #[serde(rename = "thoughtSignature", skip_serializing_if = "Option::is_none")]
         thought_signature: Option<String>,
     },
+    /// A kind of part this client does not know, kept as it was sent.
+    Other(serde_json::Value),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,7 +105,8 @@ pub struct FunctionCall {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub name: String,
-    pub args: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub args: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,10 +115,10 @@ pub struct FunctionResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub name: String,
-    pub response: HashMap<String, serde_json::Value>,
+    pub response: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -125,10 +131,10 @@ pub struct GenerationConfig {
     pub top_k: Option<i32>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub candidate_count: Option<i32>,
+    pub candidate_count: Option<u32>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<i32>,
+    pub max_output_tokens: Option<u32>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_sequences: Option<Vec<String>>,
@@ -136,14 +142,24 @@ pub struct GenerationConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_mime_type: Option<String>,
 
+    /// A JSON Schema for the answer. Needs `response_mime_type: application/json`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub response_schema: Option<Schema>,
+    pub response_json_schema: Option<serde_json::Value>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f32>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f32>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_config: Option<ThinkingConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThinkingConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -151,46 +167,6 @@ pub struct ThinkingConfig {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_budget: Option<i32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Schema {
-    #[serde(rename = "type")]
-    pub schema_type: String,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub properties: Option<HashMap<String, Schema>>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub required: Option<Vec<String>>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub items: Option<Box<Schema>>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub format: Option<String>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "enum")]
-    pub enum_values: Option<Vec<String>>,
-}
-
-impl Default for Schema {
-    fn default() -> Self {
-        Self {
-            schema_type: "string".to_string(),
-            properties: None,
-            required: None,
-            items: None,
-            description: None,
-            format: None,
-            enum_values: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,8 +181,9 @@ pub struct Tool {
 pub struct FunctionDeclaration {
     pub name: String,
     pub description: String,
+    /// The parameters as JSON Schema. The older `parameters` field takes only a subset of it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub parameters: Option<Schema>,
+    pub parameters_json_schema: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,13 +209,6 @@ pub enum FunctionCallingMode {
     Auto,
     Any,
     None,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CachedContent {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,10 +247,14 @@ pub enum HarmBlockThreshold {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
+    #[serde(default)]
     pub content: Content,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<FinishReason>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_message: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safety_ratings: Option<Vec<SafetyRating>>,
@@ -292,13 +266,15 @@ pub struct Candidate {
     pub token_count: Option<i32>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub index: Option<i32>,
+    pub index: Option<u32>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avg_logprobs: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Why a candidate stopped, from `Candidate.finishReason` in Vertex AI's
+/// [discovery document](https://aiplatform.googleapis.com/$discovery/rest?version=v1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum FinishReason {
     FinishReasonUnspecified,
@@ -307,25 +283,36 @@ pub enum FinishReason {
     Safety,
     Recitation,
     Other,
+    Blocklist,
+    ProhibitedContent,
+    Spii,
+    MalformedFunctionCall,
+    ModelArmor,
+    ImageSafety,
+    ImageProhibitedContent,
+    ImageRecitation,
+    ImageOther,
+    UnexpectedToolCall,
+    NoImage,
+    MalformedResponse,
+    Continuation,
+    TooManyToolCalls,
+    /// A reason added to the API after this list was written.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SafetyRating {
-    pub category: HarmCategory,
-    pub probability: HarmProbability,
+    /// A category or probability is kept as sent, so that one added to the API does not make the
+    /// whole answer unreadable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probability: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum HarmProbability {
-    HarmProbabilityUnspecified,
-    Negligible,
-    Low,
-    Medium,
-    High,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

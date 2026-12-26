@@ -17,27 +17,34 @@ limitations under the License.
 #![allow(clippy::missing_errors_doc)]
 
 use crate::chat::{Chat, nsql::SqlGeneration};
-use crate::google::{openai_api_error, to_completion_usage};
-use async_openai::error::OpenAIError;
+use crate::google::{openai_api_error, openai_error, to_completion_usage};
+use async_openai::error::{ApiError, OpenAIError};
 use async_openai::types::chat::{
-    ChatChoiceStream, ChatCompletionMessageToolCall, ChatCompletionRequestAssistantMessageContent,
-    ChatCompletionRequestAssistantMessageContentPart, ChatCompletionRequestMessage,
+    ChatChoice, ChatChoiceStream, ChatCompletionMessageToolCall,
+    ChatCompletionMessageToolCallChunk, ChatCompletionMessageToolCalls,
+    ChatCompletionRequestAssistantMessage, ChatCompletionRequestAssistantMessageContent,
+    ChatCompletionRequestAssistantMessageContentPart, ChatCompletionRequestDeveloperMessageContent,
+    ChatCompletionRequestDeveloperMessageContentPart, ChatCompletionRequestMessage,
     ChatCompletionRequestSystemMessageContent, ChatCompletionRequestSystemMessageContentPart,
-    ChatCompletionRequestToolMessage, ChatCompletionRequestToolMessageContent,
-    ChatCompletionRequestToolMessageContentPart, ChatCompletionRequestUserMessageContent,
-    ChatCompletionRequestUserMessageContentPart, ChatCompletionResponseMessage,
-    ChatCompletionResponseStream, ChatCompletionStreamResponseDelta, CompletionUsage,
+    ChatCompletionRequestToolMessageContent, ChatCompletionRequestToolMessageContentPart,
+    ChatCompletionRequestUserMessageContent, ChatCompletionRequestUserMessageContentPart,
+    ChatCompletionResponseMessage, ChatCompletionResponseStream, ChatCompletionStreamResponseDelta,
+    ChatCompletionToolChoiceOption, ChatCompletionTools, CompletionUsage,
     CreateChatCompletionRequest, CreateChatCompletionResponse, CreateChatCompletionStreamResponse,
-    FinishReason, FunctionCall, FunctionCallStream, FunctionType, ReasoningEffort, Role,
+    FinishReason, FunctionCall, FunctionCallStream, FunctionType, ReasoningEffort, ResponseFormat,
+    Role, StopConfiguration, ToolChoiceAllowedMode, ToolChoiceOptions,
 };
 use async_trait::async_trait;
+use chat_api::ApiErrorKind;
 use futures::Stream;
 use futures::StreamExt;
-use google_genai::generate::{GenerateContentRequest, GenerateContentResponse};
+use google_genai::generate::{GenerateContentRequest, GenerateContentResponse, PromptFeedback};
 use google_genai::types::{
-    CachedContent, Content, FunctionDeclaration, FunctionResponse, GenerationConfig, Part,
-    ThinkingConfig,
+    Blob, Candidate, Content, FinishReason as GeminiFinishReason, FunctionCallingConfig,
+    FunctionCallingMode, FunctionDeclaration, FunctionResponse, GenerationConfig, Part,
+    ThinkingConfig, Tool, ToolConfig,
 };
+use serde_json::Value;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::time::SystemTime;
@@ -58,13 +65,13 @@ impl Chat for Google {
         &self,
         req: CreateChatCompletionRequest,
     ) -> Result<ChatCompletionResponseStream, OpenAIError> {
-        let google_req = convert_to_google_request(req);
+        let google_req = convert_to_google_request(req)?;
 
         let stream = self
             .client
             .stream_generate_content(&self.model, google_req)
             .await
-            .map_err(|e| openai_api_error(e.to_string()))?;
+            .map_err(openai_error)?;
 
         Ok(Box::pin(convert_google_stream_to_openai(stream)))
     }
@@ -73,279 +80,557 @@ impl Chat for Google {
         &self,
         req: CreateChatCompletionRequest,
     ) -> Result<CreateChatCompletionResponse, OpenAIError> {
-        let google_req = convert_to_google_request(req);
+        let google_req = convert_to_google_request(req)?;
 
         let response = self
             .client
             .generate_content(&self.model, google_req)
             .await
-            .map_err(|e| openai_api_error(e.to_string()))?;
+            .map_err(openai_error)?;
 
         convert_google_response_to_openai(response, &self.model)
     }
 }
 
-fn convert_to_google_request(req: CreateChatCompletionRequest) -> GenerateContentRequest {
+/// Refuses a request that Gemini cannot be sent whole.
+fn unsupported(param: &str, message: &str) -> OpenAIError {
+    OpenAIError::ApiError(ApiError {
+        message: message.to_string(),
+        r#type: Some(ApiErrorKind::InvalidRequest.error_type().to_string()),
+        param: Some(param.to_string()),
+        code: None,
+    })
+}
+
+fn text_part(text: String) -> Part {
+    Part::Text {
+        text,
+        thought: false,
+    }
+}
+
+fn convert_to_google_request(
+    req: CreateChatCompletionRequest,
+) -> Result<GenerateContentRequest, OpenAIError> {
     let CreateChatCompletionRequest {
         messages,
         prompt_cache_key,
         reasoning_effort,
         tools,
+        tool_choice,
+        max_tokens,
+        max_completion_tokens,
+        temperature,
+        top_p,
+        n,
+        stop,
+        seed,
+        frequency_penalty,
+        presence_penalty,
+        response_format,
         ..
     } = req;
-    let mut contents = Vec::new();
 
-    for message in messages {
-        let content = match message {
-            ChatCompletionRequestMessage::User(msg) => {
-                let text = match msg.content {
-                    ChatCompletionRequestUserMessageContent::Text(t) => t,
-                    ChatCompletionRequestUserMessageContent::Array(parts) => parts
-                        .into_iter()
-                        .filter_map(|p| match p {
-                            ChatCompletionRequestUserMessageContentPart::Text(t) => Some(t.text),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                };
-                Content::user(text)
-            }
-            ChatCompletionRequestMessage::Tool(ChatCompletionRequestToolMessage {
-                content,
-                tool_call_id,
-            }) => {
-                let response = match content {
-                    ChatCompletionRequestToolMessageContent::Text(t) => t,
-                    ChatCompletionRequestToolMessageContent::Array(parts) => parts
-                        .into_iter()
-                        .map(|p| match p {
-                            ChatCompletionRequestToolMessageContentPart::Text(t) => t.text,
-                        })
-                        .collect::<String>(),
-                };
-                let response =
-                    match serde_json::from_str::<serde_json::Value>(&response).map_err(|e| {
-                        HashMap::from([(
-                            "error".to_string(),
-                            serde_json::Value::String(e.to_string()),
-                        )])
-                    }) {
-                        Ok(map) => HashMap::from([("result".to_string(), map)]),
-                        Err(err_map) => err_map,
-                    };
-                Content {
-                    role: Some("user".to_string()),
-                    parts: vec![Part::FunctionResponse {
-                        function_response: FunctionResponse {
-                            id: None,           // tool call id is not used for google genai.
-                            name: tool_call_id, // function name is stored in the tool call id.
-                            response,
-                        },
-                        thought_signature: Some(DUMMY_THOUGHT_SIGNATURE.to_string()),
-                    }],
-                }
-            }
-            ChatCompletionRequestMessage::Assistant(msg) => {
-                // TODO: match tool call.
-                let text = match msg.content {
-                    Some(ChatCompletionRequestAssistantMessageContent::Text(t)) => t,
-                    Some(ChatCompletionRequestAssistantMessageContent::Array(parts)) => parts
-                        .into_iter()
-                        .filter_map(|p| match p {
-                            ChatCompletionRequestAssistantMessageContentPart::Text(t) => {
-                                Some(t.text)
-                            }
-                            ChatCompletionRequestAssistantMessageContentPart::Refusal(_) => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    None => String::new(),
-                };
-                if let Some(tools) = msg.tool_calls {
-                    for tool_call_enum in tools {
-                        let async_openai::types::chat::ChatCompletionMessageToolCalls::Function(
-                            ChatCompletionMessageToolCall {
-                                function: FunctionCall { name, arguments },
-                                ..
-                            },
-                        ) = tool_call_enum
-                        else {
-                            continue;
-                        };
-                        contents.push(Content {
-                            role: Some("assistant".to_string()),
-                            parts: vec![Part::FunctionCall {
-                                function_call: google_genai::types::FunctionCall {
-                                    id: Some(name.clone()), // store function name in the id.
-                                    name,
-                                    args:
-                                        serde_json::from_str::<HashMap<String, serde_json::Value>>(
-                                            &arguments,
-                                        )
-                                        .unwrap_or_default(),
-                                },
-                                thought_signature: Some(DUMMY_THOUGHT_SIGNATURE.to_string()),
-                            }],
-                        });
-                    }
-                }
-                Content::model(text)
-            }
-            ChatCompletionRequestMessage::System(msg) => {
-                let text = match msg.content {
-                    ChatCompletionRequestSystemMessageContent::Text(t) => t,
-                    ChatCompletionRequestSystemMessageContent::Array(parts) => parts
-                        .into_iter()
-                        .map(|p| match p {
-                            ChatCompletionRequestSystemMessageContentPart::Text(t) => t.text,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                };
-                Content::user(text)
-            }
+    let (system, contents) = convert_messages(messages)?;
+    let mut google_req = if contents.is_empty() {
+        // Gemini needs at least one turn, so instructions sent alone are the user's turn.
+        GenerateContentRequest::new(vec![Content {
+            role: Some("user".to_string()),
+            parts: system,
+        }])
+    } else if system.is_empty() {
+        GenerateContentRequest::new(contents)
+    } else {
+        GenerateContentRequest::new(contents).with_system_instruction(Content {
+            role: None,
+            parts: system,
+        })
+    };
 
-            _ => continue,
-        };
-        contents.push(content);
-    }
-
-    let mut google_req = GenerateContentRequest::new(contents);
-
-    // Gemini returns its thinking, as thought parts, only when the request includes thoughts. A
-    // request that asks for reasoning through `reasoning_effort` includes them; an unset effort
-    // and `none` do not, so models without thinking get the request they got before.
-    if reasoning_effort.is_some_and(|effort| !matches!(effort, ReasoningEffort::None)) {
-        google_req = google_req.with_generation_config(GenerationConfig {
-            thinking_config: Some(ThinkingConfig {
+    let (response_mime_type, response_json_schema) = match response_format {
+        None | Some(ResponseFormat::Text) => (None, None),
+        Some(ResponseFormat::JsonObject) => (Some("application/json".to_string()), None),
+        Some(ResponseFormat::JsonSchema { json_schema }) => (
+            Some("application/json".to_string()),
+            Some(json_schema.schema),
+        ),
+    };
+    let generation_config = GenerationConfig {
+        temperature,
+        top_p,
+        top_k: None,
+        candidate_count: n.map(u32::from),
+        max_output_tokens: max_completion_tokens.or(max_tokens),
+        stop_sequences: stop.map(|stop| match stop {
+            StopConfiguration::String(sequence) => vec![sequence],
+            StopConfiguration::StringArray(sequences) => sequences,
+        }),
+        response_mime_type,
+        response_json_schema,
+        seed,
+        frequency_penalty,
+        presence_penalty,
+        // Gemini returns its thinking, as thought parts, only when the request includes thoughts.
+        // A request that asks for reasoning through `reasoning_effort` includes them; an unset
+        // effort and `none` do not, because a model without thinking refuses the setting.
+        thinking_config: reasoning_effort
+            .is_some_and(|effort| !matches!(effort, ReasoningEffort::None))
+            .then_some(ThinkingConfig {
                 include_thoughts: Some(true),
                 thinking_budget: None,
             }),
-            ..GenerationConfig::default()
-        });
+    };
+    if generation_config != GenerationConfig::default() {
+        google_req = google_req.with_generation_config(generation_config);
     }
 
-    // Convert tools if present
-    if let Some(prompt_cache_key) = prompt_cache_key {
-        google_req = google_req.with_cached_content(CachedContent {
-            name: Some(prompt_cache_key),
-        });
+    // OpenAI's `prompt_cache_key` is any string, and only a hint. Gemini's `cachedContent` names a
+    // resource, and a name that does not exist fails the request.
+    if let Some(name) = prompt_cache_key.filter(|key| key.contains("cachedContents/")) {
+        google_req = google_req.with_cached_content(name);
     }
 
-    if let Some(openai_tools) = tools {
-        let google_tools: Vec<google_genai::types::Tool> = openai_tools
-            .into_iter()
-            .filter_map(|tool| {
-                let async_openai::types::chat::ChatCompletionTools::Function(func_tool) = tool
-                else {
-                    return None;
-                };
-                let func_decl = FunctionDeclaration {
-                    name: func_tool.function.name,
-                    description: func_tool.function.description.unwrap_or_default(),
-                    parameters: func_tool.function.parameters.and_then(|params| {
-                        serde_json::from_value::<google_genai::types::Schema>(params).ok()
-                    }),
-                };
-                Some(google_genai::types::Tool {
-                    function_declarations: Some(vec![func_decl]),
-                })
-            })
-            .collect();
-
-        if !google_tools.is_empty() {
-            google_req = google_req.with_tools(google_tools);
+    if let Some((tool, config)) = convert_tools(tools.unwrap_or_default(), tool_choice)? {
+        google_req = google_req.with_tools(vec![tool]);
+        if let Some(config) = config {
+            google_req = google_req.with_tool_config(ToolConfig {
+                function_calling_config: Some(config),
+            });
         }
     }
 
-    google_req
+    Ok(google_req)
+}
+
+/// Splits `messages` into the system instruction's parts and the turns of the conversation.
+fn convert_messages(
+    messages: Vec<ChatCompletionRequestMessage>,
+) -> Result<(Vec<Part>, Vec<Content>), OpenAIError> {
+    let mut system = Vec::new();
+    let mut contents: Vec<Content> = Vec::new();
+    // Gemini matches a tool's result to its call by function name, which a tool message lacks.
+    let mut functions: HashMap<String, String> = HashMap::new();
+    let mut last_was_tool = false;
+
+    for message in messages {
+        let is_tool = matches!(message, ChatCompletionRequestMessage::Tool(_));
+        match message {
+            ChatCompletionRequestMessage::System(msg) => match msg.content {
+                ChatCompletionRequestSystemMessageContent::Text(text) => {
+                    system.push(text_part(text));
+                }
+                ChatCompletionRequestSystemMessageContent::Array(parts) => {
+                    system.extend(parts.into_iter().map(|part| match part {
+                        ChatCompletionRequestSystemMessageContentPart::Text(t) => text_part(t.text),
+                    }));
+                }
+            },
+            ChatCompletionRequestMessage::Developer(msg) => match msg.content {
+                ChatCompletionRequestDeveloperMessageContent::Text(text) => {
+                    system.push(text_part(text));
+                }
+                ChatCompletionRequestDeveloperMessageContent::Array(parts) => {
+                    system.extend(parts.into_iter().map(|part| match part {
+                        ChatCompletionRequestDeveloperMessageContentPart::Text(t) => {
+                            text_part(t.text)
+                        }
+                    }));
+                }
+            },
+            ChatCompletionRequestMessage::User(msg) => contents.push(Content {
+                role: Some("user".to_string()),
+                parts: match msg.content {
+                    ChatCompletionRequestUserMessageContent::Text(text) => vec![text_part(text)],
+                    ChatCompletionRequestUserMessageContent::Array(parts) => parts
+                        .into_iter()
+                        .map(convert_user_part)
+                        .collect::<Result<_, _>>()?,
+                },
+            }),
+            ChatCompletionRequestMessage::Assistant(msg) => {
+                let parts = convert_assistant_message(msg, &mut functions)?;
+                if !parts.is_empty() {
+                    contents.push(Content {
+                        role: Some("model".to_string()),
+                        parts,
+                    });
+                }
+            }
+            ChatCompletionRequestMessage::Tool(msg) => {
+                let text = match msg.content {
+                    ChatCompletionRequestToolMessageContent::Text(text) => text,
+                    ChatCompletionRequestToolMessageContent::Array(parts) => parts
+                        .into_iter()
+                        .map(|part| match part {
+                            ChatCompletionRequestToolMessageContentPart::Text(t) => t.text,
+                        })
+                        .collect(),
+                };
+                let result = serde_json::from_str(&text).unwrap_or(Value::String(text));
+                let part = Part::FunctionResponse {
+                    function_response: FunctionResponse {
+                        name: functions
+                            .get(&msg.tool_call_id)
+                            .unwrap_or(&msg.tool_call_id)
+                            .clone(),
+                        id: Some(msg.tool_call_id),
+                        response: serde_json::Map::from_iter([("result".to_string(), result)]),
+                    },
+                    thought_signature: Some(DUMMY_THOUGHT_SIGNATURE.to_string()),
+                };
+                // Gemini takes the results of one turn's calls together, in one turn.
+                match contents.last_mut() {
+                    Some(results) if last_was_tool => results.parts.push(part),
+                    _ => contents.push(Content {
+                        role: Some("user".to_string()),
+                        parts: vec![part],
+                    }),
+                }
+            }
+            ChatCompletionRequestMessage::Function(_) => {
+                return Err(unsupported(
+                    "messages",
+                    "Gemini models do not take messages with the deprecated role `function`. Send the result as a message with the role `tool`.",
+                ));
+            }
+        }
+        last_was_tool = is_tool;
+    }
+
+    Ok((system, contents))
+}
+
+fn convert_user_part(
+    part: ChatCompletionRequestUserMessageContentPart,
+) -> Result<Part, OpenAIError> {
+    match part {
+        ChatCompletionRequestUserMessageContentPart::Text(t) => Ok(text_part(t.text)),
+        ChatCompletionRequestUserMessageContentPart::ImageUrl(image) => image
+            .image_url
+            .url
+            .strip_prefix("data:")
+            .and_then(|url| url.split_once(";base64,"))
+            .map(|(mime_type, data)| Part::InlineData {
+                inline_data: Blob {
+                    mime_type: mime_type.to_string(),
+                    data: data.to_string(),
+                },
+            })
+            .ok_or_else(|| {
+                unsupported(
+                    "messages",
+                    "Gemini models take an image only as a base64 data URL. Send `image_url.url` as `data:image/png;base64,...`.",
+                )
+            }),
+        ChatCompletionRequestUserMessageContentPart::InputAudio(_)
+        | ChatCompletionRequestUserMessageContentPart::File(_) => Err(unsupported(
+            "messages",
+            "Gemini models take only `text` and `image_url` content in a user message.",
+        )),
+    }
+}
+
+/// The parts of the model's turn: its text, then its calls. Records which function each call names.
+fn convert_assistant_message(
+    msg: ChatCompletionRequestAssistantMessage,
+    functions: &mut HashMap<String, String>,
+) -> Result<Vec<Part>, OpenAIError> {
+    let texts = match msg.content {
+        None => Vec::new(),
+        Some(ChatCompletionRequestAssistantMessageContent::Text(text)) => vec![text],
+        Some(ChatCompletionRequestAssistantMessageContent::Array(parts)) => parts
+            .into_iter()
+            .map(|part| match part {
+                ChatCompletionRequestAssistantMessageContentPart::Text(t) => t.text,
+                ChatCompletionRequestAssistantMessageContentPart::Refusal(r) => r.refusal,
+            })
+            .collect(),
+    };
+    // Gemini refuses a part with empty text, which OpenAI clients send beside tool calls.
+    let mut parts: Vec<Part> = texts
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .map(text_part)
+        .collect();
+
+    for call in msg.tool_calls.unwrap_or_default() {
+        let ChatCompletionMessageToolCalls::Function(ChatCompletionMessageToolCall {
+            id,
+            function: FunctionCall { name, arguments },
+        }) = call
+        else {
+            return Err(unsupported(
+                "messages",
+                "Gemini models do not take calls of custom tools. Use tools of type `function`.",
+            ));
+        };
+        let args = if arguments.trim().is_empty() {
+            serde_json::Map::new()
+        } else {
+            serde_json::from_str(&arguments).map_err(|e| {
+                unsupported(
+                    "messages",
+                    &format!(
+                        "The arguments of the call to the tool `{name}` are not a JSON object: {e}"
+                    ),
+                )
+            })?
+        };
+        functions.insert(id.clone(), name.clone());
+        parts.push(Part::FunctionCall {
+            function_call: google_genai::types::FunctionCall {
+                id: Some(id),
+                name,
+                args,
+            },
+            thought_signature: Some(DUMMY_THOUGHT_SIGNATURE.to_string()),
+        });
+    }
+    Ok(parts)
+}
+
+/// The function declarations and which of them the model may or must call, or `None` when the
+/// request offers no tools.
+fn convert_tools(
+    tools: Vec<ChatCompletionTools>,
+    tool_choice: Option<ChatCompletionToolChoiceOption>,
+) -> Result<Option<(Tool, Option<FunctionCallingConfig>)>, OpenAIError> {
+    let mut declarations = tools
+        .into_iter()
+        .map(|tool| match tool {
+            ChatCompletionTools::Function(tool) => Ok(FunctionDeclaration {
+                name: tool.function.name,
+                description: tool.function.description.unwrap_or_default(),
+                parameters_json_schema: tool.function.parameters,
+            }),
+            ChatCompletionTools::Custom(_) => Err(unsupported(
+                "tools",
+                "Gemini models do not take custom tools. Use tools of type `function`.",
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if declarations.is_empty() {
+        return Ok(None);
+    }
+
+    let config = |mode, names| {
+        Some(FunctionCallingConfig {
+            mode: Some(mode),
+            allowed_function_names: names,
+        })
+    };
+    let config = match tool_choice {
+        None => None,
+        Some(ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::None)) => {
+            config(FunctionCallingMode::None, None)
+        }
+        Some(ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::Auto)) => {
+            config(FunctionCallingMode::Auto, None)
+        }
+        Some(ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::Required)) => {
+            config(FunctionCallingMode::Any, None)
+        }
+        Some(ChatCompletionToolChoiceOption::Function(choice)) => {
+            config(FunctionCallingMode::Any, Some(vec![choice.function.name]))
+        }
+        Some(ChatCompletionToolChoiceOption::AllowedTools(choice)) => {
+            let allowed: Vec<&str> = choice
+                .allowed_tools
+                .tools
+                .iter()
+                .filter_map(|tool| tool.pointer("/function/name")?.as_str())
+                .collect();
+            // Gemini takes a list of names only when a call is required, so the tools left out are
+            // not offered at all.
+            declarations.retain(|declaration| allowed.contains(&declaration.name.as_str()));
+            if declarations.is_empty() {
+                return Err(unsupported(
+                    "tool_choice",
+                    "`tool_choice.allowed_tools` names none of the request's tools.",
+                ));
+            }
+            match choice.allowed_tools.mode {
+                ToolChoiceAllowedMode::Auto => config(FunctionCallingMode::Auto, None),
+                ToolChoiceAllowedMode::Required => config(FunctionCallingMode::Any, None),
+            }
+        }
+        Some(ChatCompletionToolChoiceOption::Custom(_)) => {
+            return Err(unsupported(
+                "tool_choice",
+                "Gemini models do not take custom tools. Use tools of type `function`.",
+            ));
+        }
+    };
+
+    Ok(Some((
+        Tool {
+            function_declarations: Some(declarations),
+        },
+        config,
+    )))
+}
+
+/// What one candidate of a response, or of one chunk of a stream, holds.
+#[derive(Default)]
+struct Answer {
+    content: Option<String>,
+    reasoning: Option<String>,
+    tool_calls: Vec<ChatCompletionMessageToolCall>,
+}
+
+impl Answer {
+    /// Reads `content`. A call without an id of its own gets one made of `call_prefix` and its
+    /// place among the candidate's calls, of which there have been `calls_before`.
+    fn new(content: Content, call_prefix: &str, calls_before: u32) -> Self {
+        let mut answer = Self::default();
+        let mut next_call = calls_before;
+        for part in content.parts {
+            match part {
+                Part::Text { text, thought } => {
+                    let joined = if thought {
+                        &mut answer.reasoning
+                    } else {
+                        &mut answer.content
+                    };
+                    joined.get_or_insert_default().push_str(&text);
+                }
+                Part::FunctionCall { function_call, .. } => {
+                    answer.tool_calls.push(ChatCompletionMessageToolCall {
+                        id: function_call
+                            .id
+                            .filter(|id| !id.is_empty())
+                            .unwrap_or_else(|| format!("{call_prefix}_{next_call}")),
+                        function: FunctionCall {
+                            name: function_call.name,
+                            arguments: Value::Object(function_call.args).to_string(),
+                        },
+                    });
+                    next_call += 1;
+                }
+                _ => {}
+            }
+        }
+        answer.reasoning = answer.reasoning.filter(|reasoning| !reasoning.is_empty());
+        answer
+    }
+}
+
+/// The candidate's finish reason, or the error it stopped with. `called` says whether it has
+/// called a tool.
+fn finish_reason(
+    reason: Option<GeminiFinishReason>,
+    message: Option<&str>,
+    called: bool,
+) -> Result<Option<FinishReason>, OpenAIError> {
+    let Some(reason) = reason else {
+        return Ok(None);
+    };
+    Ok(Some(match reason {
+        GeminiFinishReason::MaxTokens | GeminiFinishReason::Continuation => FinishReason::Length,
+        GeminiFinishReason::Safety
+        | GeminiFinishReason::Recitation
+        | GeminiFinishReason::Blocklist
+        | GeminiFinishReason::ProhibitedContent
+        | GeminiFinishReason::Spii
+        | GeminiFinishReason::ModelArmor
+        | GeminiFinishReason::ImageSafety
+        | GeminiFinishReason::ImageProhibitedContent
+        | GeminiFinishReason::ImageRecitation => FinishReason::ContentFilter,
+        GeminiFinishReason::MalformedFunctionCall
+        | GeminiFinishReason::UnexpectedToolCall
+        | GeminiFinishReason::TooManyToolCalls
+        | GeminiFinishReason::MalformedResponse => {
+            let cause = match reason {
+                GeminiFinishReason::MalformedFunctionCall => "it wrote a malformed function call",
+                GeminiFinishReason::UnexpectedToolCall => "it called a tool it was not offered",
+                GeminiFinishReason::TooManyToolCalls => "it called too many tools in a row",
+                _ => "it wrote a malformed response",
+            };
+            let detail = message.map(|m| format!(" ({m})")).unwrap_or_default();
+            return Err(openai_api_error(format!(
+                "Gemini did not finish its answer: {cause}{detail}. Send the request again."
+            )));
+        }
+        GeminiFinishReason::Stop
+        | GeminiFinishReason::Other
+        | GeminiFinishReason::FinishReasonUnspecified
+        | GeminiFinishReason::ImageOther
+        | GeminiFinishReason::NoImage
+        | GeminiFinishReason::Unknown => {
+            if called {
+                FinishReason::ToolCalls
+            } else {
+                FinishReason::Stop
+            }
+        }
+    }))
+}
+
+/// The error for a prompt that Gemini blocked, which it answers without a candidate.
+fn blocked_prompt(feedback: Option<&PromptFeedback>) -> Option<OpenAIError> {
+    let feedback = feedback?;
+    let reason = feedback.block_reason.as_deref()?;
+    let detail = feedback
+        .block_reason_message
+        .as_deref()
+        .map(|message| format!(": {message}"))
+        .unwrap_or_default();
+    Some(OpenAIError::ApiError(ApiError {
+        message: format!("Gemini blocked the prompt ({reason}){detail}"),
+        r#type: Some(ApiErrorKind::InvalidRequest.error_type().to_string()),
+        param: Some("messages".to_string()),
+        code: Some("content_filter".to_string()),
+    }))
 }
 
 #[expect(clippy::cast_possible_truncation)]
+fn unix_seconds() -> Result<u32, OpenAIError> {
+    Ok(SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|e| OpenAIError::InvalidArgument(e.to_string()))?
+        .as_secs() as u32)
+}
+
+fn call_prefix(response_id: &str, index: u32) -> String {
+    format!("call_{response_id}_{index}")
+}
+
 fn convert_google_response_to_openai(
     response: GenerateContentResponse,
     model: &str,
 ) -> Result<CreateChatCompletionResponse, OpenAIError> {
-    use async_openai::types::chat::ChatChoice;
+    if response.candidates.is_empty()
+        && let Some(blocked) = blocked_prompt(response.prompt_feedback.as_ref())
+    {
+        return Err(blocked);
+    }
 
-    let choices = response
-        .candidates
-        .into_iter()
-        .enumerate()
-        .map(|(idx, candidate)| {
-            let mut text_parts = Vec::new();
-            let mut reasoning = String::new();
-            let mut tool_calls = Vec::new();
-
-            for part in candidate.content.parts {
-                match part {
-                    // Joined without a separator, as a client joins the streamed fragments.
-                    Part::Text {
-                        text,
-                        thought: true,
-                    } => reasoning.push_str(&text),
-                    Part::Text {
-                        text,
-                        thought: false,
-                    } => {
-                        text_parts.push(text);
-                    }
-                    Part::FunctionCall { function_call, .. } => {
-                        let args = serde_json::to_string(&function_call.args)
-                            .unwrap_or_else(|_| "{}".to_string());
-
-                        tool_calls.push(ChatCompletionMessageToolCall {
-                            id: function_call.name.clone(),
-                            function: FunctionCall {
-                                name: function_call.name,
-                                arguments: args,
-                            },
-                        });
-                    }
-                    _ => {}
-                }
-            }
-
-            let content = if text_parts.is_empty() {
-                None
-            } else {
-                Some(text_parts.join("\n"))
-            };
-
-            let tool_calls_opt = if tool_calls.is_empty() {
-                None
-            } else {
-                Some(
-                    tool_calls
-                        .into_iter()
-                        .map(async_openai::types::chat::ChatCompletionMessageToolCalls::Function)
-                        .collect(),
-                )
-            };
-
-            let finish_reason = candidate.finish_reason.map(|fr| match fr {
-                google_genai::types::FinishReason::Stop => {
-                    if tool_calls_opt.is_some() {
-                        FinishReason::ToolCalls
-                    } else {
-                        FinishReason::Stop
-                    }
-                }
-                google_genai::types::FinishReason::MaxTokens => FinishReason::Length,
-                google_genai::types::FinishReason::Safety
-                | google_genai::types::FinishReason::Recitation => FinishReason::ContentFilter,
-                google_genai::types::FinishReason::Other
-                | google_genai::types::FinishReason::FinishReasonUnspecified => FinishReason::Stop,
-            });
-
-            ChatChoice {
-                index: idx as u32,
+    let id = response
+        .response_id
+        .unwrap_or_else(|| "unknown".to_string());
+    let choices = (0..)
+        .zip(response.candidates)
+        .map(|(place, candidate)| {
+            let index = candidate.index.unwrap_or(place);
+            let answer = Answer::new(candidate.content, &call_prefix(&id, index), 0);
+            let finish_reason = finish_reason(
+                candidate.finish_reason,
+                candidate.finish_message.as_deref(),
+                !answer.tool_calls.is_empty(),
+            )?;
+            Ok(ChatChoice {
+                index,
                 message: ChatCompletionResponseMessage {
-                    reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                    reasoning_content: answer.reasoning,
                     role: Role::Assistant,
-                    content,
-                    tool_calls: tool_calls_opt,
+                    content: answer.content,
+                    tool_calls: (!answer.tool_calls.is_empty()).then(|| {
+                        answer
+                            .tool_calls
+                            .into_iter()
+                            .map(ChatCompletionMessageToolCalls::Function)
+                            .collect()
+                    }),
                     annotations: None,
                     function_call: None,
                     refusal: None,
@@ -353,20 +638,15 @@ fn convert_google_response_to_openai(
                 },
                 finish_reason,
                 logprobs: None,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_, OpenAIError>>()?;
 
     Ok(CreateChatCompletionResponse {
-        id: response
-            .response_id
-            .unwrap_or_else(|| "unknown".to_string()),
+        id,
         model: model.to_string(),
         usage: response.usage_metadata.as_ref().map(to_completion_usage),
-        created: SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(|e| OpenAIError::InvalidArgument(e.to_string()))?
-            .as_secs() as u32,
+        created: unix_seconds()?,
         choices,
         system_fingerprint: None,
         object: "chat.completion".to_string(),
@@ -374,138 +654,144 @@ fn convert_google_response_to_openai(
     })
 }
 
-#[expect(clippy::cast_possible_truncation)]
-fn convert_google_stream_response_to_openai(
-    response: GenerateContentResponse,
-) -> Result<CreateChatCompletionStreamResponse, OpenAIError> {
-    let choices = response
-        .candidates
-        .into_iter()
-        .enumerate()
-        .map(|(idx, candidate)| {
-            use async_openai::types::chat::ChatCompletionMessageToolCallChunk;
+/// What a stream's later chunks depend on from its earlier ones.
+#[derive(Default)]
+struct StreamState {
+    id: String,
+    model: String,
+    /// How many tools each candidate has called, by its index.
+    calls: HashMap<u32, u32>,
+    /// Gemini repeats the running usage in every chunk. `OpenAI` sends it once, after the answer,
+    /// and Spice counts a request and its tokens each time a chunk carries it.
+    usage: Option<CompletionUsage>,
+    failed: bool,
+}
 
-            let mut text_parts = Vec::new();
-            let mut reasoning = String::new();
-            let mut tool_calls = Vec::new();
-
-            for part in candidate.content.parts {
-                match part {
-                    Part::Text {
-                        text,
-                        thought: true,
-                    } => reasoning.push_str(&text),
-                    Part::Text {
-                        text,
-                        thought: false,
-                    } => {
-                        text_parts.push(text);
-                    }
-                    Part::FunctionCall { function_call, .. } => {
-                        let args = serde_json::to_string(&function_call.args)
-                            .unwrap_or_else(|_| "{}".to_string());
-
-                        tool_calls.push(ChatCompletionMessageToolCallChunk {
-                            index: tool_calls.len() as u32,
-                            id: Some(function_call.name.clone()),
-                            r#type: Some(FunctionType::Function),
-                            function: Some(FunctionCallStream {
-                                name: Some(function_call.name),
-                                arguments: Some(args),
-                            }),
-                        });
-                    }
-                    _ => {}
-                }
-            }
-
-            let content = if text_parts.is_empty() {
-                None
-            } else {
-                Some(text_parts.join("\n"))
-            };
-
-            let tool_calls_opt = if tool_calls.is_empty() {
-                None
-            } else {
-                Some(tool_calls)
-            };
-
-            let finish_reason = candidate.finish_reason.map(|fr| match fr {
-                google_genai::types::FinishReason::Stop => {
-                    if tool_calls_opt.is_some() {
-                        FinishReason::ToolCalls
-                    } else {
-                        FinishReason::Stop
-                    }
-                }
-                google_genai::types::FinishReason::MaxTokens => FinishReason::Length,
-                google_genai::types::FinishReason::Safety
-                | google_genai::types::FinishReason::Recitation => FinishReason::ContentFilter,
-                google_genai::types::FinishReason::Other
-                | google_genai::types::FinishReason::FinishReasonUnspecified => FinishReason::Stop,
-            });
-
-            ChatChoiceStream {
-                index: idx as u32,
-                delta: ChatCompletionStreamResponseDelta {
-                    reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
-                    role: Some(Role::Assistant),
-                    content,
-                    tool_calls: tool_calls_opt,
-                    function_call: None,
-                    refusal: None,
-                },
-                finish_reason,
-                logprobs: None,
-            }
+impl StreamState {
+    fn chunk(
+        &self,
+        choices: Vec<ChatChoiceStream>,
+        usage: Option<CompletionUsage>,
+    ) -> Result<CreateChatCompletionStreamResponse, OpenAIError> {
+        Ok(CreateChatCompletionStreamResponse {
+            id: self.id.clone(),
+            model: self.model.clone(),
+            usage,
+            created: unix_seconds()?,
+            choices,
+            system_fingerprint: None,
+            object: "chat.completion.chunk".to_string(),
+            service_tier: None,
         })
-        .collect();
+    }
 
-    let usage = response.usage_metadata.map(|usage| CompletionUsage {
-        prompt_tokens: usage.prompt_token_count,
-        completion_tokens: usage.candidates_token_count.unwrap_or(0),
-        total_tokens: usage.total_token_count,
-        prompt_tokens_details: None,
-        completion_tokens_details: None,
-    });
+    fn convert(
+        &mut self,
+        response: GenerateContentResponse,
+    ) -> Result<Vec<CreateChatCompletionStreamResponse>, OpenAIError> {
+        if response.candidates.is_empty()
+            && let Some(blocked) = blocked_prompt(response.prompt_feedback.as_ref())
+        {
+            return Err(blocked);
+        }
+        if let Some(id) = response.response_id {
+            self.id = id;
+        } else if self.id.is_empty() {
+            self.id = "unknown".to_string();
+        }
+        if let Some(model) = response.model_version {
+            self.model = model;
+        }
+        if let Some(usage) = &response.usage_metadata {
+            self.usage = Some(to_completion_usage(usage));
+        }
 
-    Ok(CreateChatCompletionStreamResponse {
-        id: response
-            .response_id
-            .unwrap_or_else(|| "unknown".to_string()),
-        model: response.model_version.unwrap_or_default(),
-        usage,
-        created: SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(|e| OpenAIError::InvalidArgument(e.to_string()))?
-            .as_secs() as u32,
-        choices,
-        system_fingerprint: None,
-        object: "chat.completion.chunk".to_string(),
-        service_tier: None,
-    })
+        let choices = (0..)
+            .zip(response.candidates)
+            .map(|(place, candidate)| self.convert_candidate(place, candidate))
+            .collect::<Result<Vec<_>, _>>()?;
+        if choices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (first, second) = split_reasoning(self.chunk(choices, None)?);
+        Ok(std::iter::once(first).chain(second).collect())
+    }
+
+    fn convert_candidate(
+        &mut self,
+        place: u32,
+        candidate: Candidate,
+    ) -> Result<ChatChoiceStream, OpenAIError> {
+        let index = candidate.index.unwrap_or(place);
+        let calls = self.calls.entry(index).or_default();
+        let answer = Answer::new(candidate.content, &call_prefix(&self.id, index), *calls);
+        let tool_calls: Vec<_> = answer
+            .tool_calls
+            .into_iter()
+            .map(|call| {
+                let chunk = ChatCompletionMessageToolCallChunk {
+                    index: *calls,
+                    id: Some(call.id),
+                    r#type: Some(FunctionType::Function),
+                    function: Some(FunctionCallStream {
+                        name: Some(call.function.name),
+                        arguments: Some(call.function.arguments),
+                    }),
+                };
+                *calls += 1;
+                chunk
+            })
+            .collect();
+        let finish_reason = finish_reason(
+            candidate.finish_reason,
+            candidate.finish_message.as_deref(),
+            *calls > 0,
+        )?;
+
+        Ok(ChatChoiceStream {
+            index,
+            delta: ChatCompletionStreamResponseDelta {
+                reasoning_content: answer.reasoning,
+                role: Some(Role::Assistant),
+                content: answer.content,
+                tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+                function_call: None,
+                refusal: None,
+            },
+            finish_reason,
+            logprobs: None,
+        })
+    }
 }
 
 fn convert_google_stream_to_openai(
     stream: Pin<Box<dyn Stream<Item = google_genai::Result<GenerateContentResponse>> + Send>>,
 ) -> impl Stream<Item = Result<CreateChatCompletionStreamResponse, OpenAIError>> {
-    stream.flat_map(|pkt| {
-        let chunk = pkt
-            .map_err(|e| openai_api_error(e.to_string()))
-            .and_then(|pkt| {
-                convert_google_stream_response_to_openai(pkt)
-                    .map_err(|e| openai_api_error(e.to_string()))
-            });
-        let (first, second) = match chunk {
-            Ok(chunk) => {
-                let (first, second) = split_reasoning(chunk);
-                (Ok(first), second.map(Ok))
-            }
-            Err(e) => (Err(e), None),
-        };
-        futures::stream::iter(std::iter::once(first).chain(second))
-    })
+    stream
+        .map(Some)
+        .chain(futures::stream::iter([None]))
+        .scan(StreamState::default(), |state, item| {
+            let chunks = match item {
+                Some(Ok(response)) => state.convert(response),
+                Some(Err(e)) => Err(openai_error(e)),
+                None if state.failed => Ok(Vec::new()),
+                None => match state.usage.take() {
+                    Some(usage) => state
+                        .chunk(Vec::new(), Some(usage))
+                        .map(|chunk| vec![chunk]),
+                    None => Ok(Vec::new()),
+                },
+            };
+            let chunks: Vec<Result<_, OpenAIError>> = match chunks {
+                Ok(chunks) => chunks.into_iter().map(Ok).collect(),
+                Err(e) => {
+                    state.failed = true;
+                    vec![Err(e)]
+                }
+            };
+            futures::future::ready(Some(futures::stream::iter(chunks)))
+        })
+        .flatten()
 }
 
 fn carries_both(choice: &ChatChoiceStream) -> bool {
@@ -561,8 +847,9 @@ mod tests {
     };
 
     #[test]
-    fn forwards_prompt_cache_key_as_cached_content() {
-        let req = CreateChatCompletionRequest {
+    fn only_the_name_of_cached_content_is_sent_as_cached_content() {
+        let name = "projects/p/locations/global/cachedContents/schema-cache";
+        let request = |key: &str| CreateChatCompletionRequest {
             messages: vec![
                 ChatCompletionRequestUserMessageArgs::default()
                     .content("What did the cached context say?")
@@ -570,20 +857,17 @@ mod tests {
                     .expect("user message should build")
                     .into(),
             ],
-            prompt_cache_key: Some("cachedContents/schema-cache".to_string()),
+            prompt_cache_key: Some(key.to_string()),
             ..CreateChatCompletionRequest::default()
         };
 
-        let google_req = convert_to_google_request(req);
-
-        assert_eq!(
-            google_req
+        let sent = |key| {
+            convert_to_google_request(request(key))
+                .expect("the request converts")
                 .cached_content
-                .expect("cached content should be set")
-                .name
-                .as_deref(),
-            Some("cachedContents/schema-cache")
-        );
+        };
+        assert_eq!(sent(name).as_deref(), Some(name));
+        assert_eq!(sent("tenant-1"), None);
     }
 
     fn request_with_effort(reasoning_effort: Option<ReasoningEffort>) -> GenerateContentRequest {
@@ -598,6 +882,7 @@ mod tests {
             reasoning_effort,
             ..CreateChatCompletionRequest::default()
         })
+        .expect("the request converts")
     }
 
     #[test]
