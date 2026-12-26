@@ -2269,8 +2269,6 @@ fn extract_root_logs(
     Ok(logs)
 }
 
-/// Workflow log archives are held to the query memory pool, however far their
-/// entries expand.
 /// The `logs` column of a workflow run: its log files by name.
 fn logs_field() -> Field {
     Field::new(
@@ -2333,6 +2331,8 @@ mod logs_column_tests {
     }
 }
 
+/// Workflow log archives are held to the query memory pool, however far their
+/// entries expand.
 #[cfg(test)]
 mod log_archive_tests {
     use std::io::Write;
