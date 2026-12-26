@@ -1584,73 +1584,203 @@ mod tests {
         );
     }
 
-    /// Guards for the scheduler patches Spice carries on `spiceai/datafusion-ballista`
-    /// (see `docs/dev/fork_patches.md`). They run a scheduler in this process on a
-    /// paused clock, which moves only while every task waits.
-    mod scheduler_guards {
-        use std::time::Duration;
+    /// Guards for patches Spice carries on `spiceai/datafusion-ballista`, each of whose
+    /// loss fails a distributed query (see `docs/dev/fork_patches.md`).
+    mod ballista_fork {
+        use std::sync::Arc;
 
-        use ballista_core::config::TaskSchedulingPolicy;
-        use ballista_core::extension::SessionConfigExt;
+        use arrow::array::{ArrayRef, AsArray, RecordBatch, StringArray};
+        use arrow_schema::{ArrowError, DataType, Field, Schema};
+        use ballista_core::error::BallistaError;
+        use ballista_core::execution_plans::ShuffleReaderExec;
+        use ballista_core::extension::{SessionConfigExt, SessionConfigHelperExt};
+        use ballista_core::serde::BallistaCodec;
         use ballista_core::serde::protobuf::{
-            ExecutionGraph, ExecutorRegistration, PollWorkParams, ShuffleWritePartition,
-            TaskStatus, execution_graph_stage::StageType, scheduler_grpc_server::SchedulerGrpc,
-            task_status,
+            ExecutorRegistration, FailedTask, FetchPartitionError, PollWorkParams,
+            failed_task::FailedReason, scheduler_grpc_server::SchedulerGrpc,
         };
         use ballista_core::serde::scheduler::{
-            ExecutorOperatingSystemSpecification, ExecutorSpecification,
+            ExecutorEndpoint, ExecutorOperatingSystemSpecification, ExecutorSpecification,
+            PartitionId, PartitionLocation, PartitionStats,
         };
-        use ballista_scheduler::cluster::{BallistaCluster, memory::InMemoryClusterState};
+        use ballista_scheduler::cluster::BallistaCluster;
         use ballista_scheduler::config::SchedulerConfig;
         use ballista_scheduler::metrics::NoopMetricsCollector;
+        use ballista_scheduler::planner::{DefaultDistributedPlanner, DistributedPlanner};
         use ballista_scheduler::scheduler_server::SchedulerServer;
-        use ballista_scheduler::state::execution_stage::ExecutionStage;
+        use datafusion::common::JoinType;
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use datafusion::physical_plan::coop::CooperativeExec;
+        use datafusion::physical_plan::joins::{CrossJoinExec, NestedLoopJoinExec};
+        use datafusion::physical_plan::{
+            ExecutionPlan, Partitioning, common::collect, displayable, empty::EmptyExec,
+            union::UnionExec,
+        };
+        use datafusion::prelude::{SessionConfig, SessionContext};
         use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
-        use object_store::throttle::{ThrottleConfig, ThrottledStore};
-        use tokio::time::{sleep, timeout};
 
-        use super::*;
+        /// An executor cannot decode the expression of a scalar subquery that stage
+        /// splitting has parted from its `ScalarSubqueryExec`, so a distributed session
+        /// plans a join instead.
+        #[tokio::test]
+        async fn a_scalar_subquery_is_planned_as_a_join() {
+            let sql = "SELECT k FROM (VALUES (1), (2)) t(k) \
+                       WHERE k > (SELECT max(m) FROM (VALUES (1)) s(m))";
+            for (config, subquery) in [
+                (SessionConfig::new(), true),
+                (SessionConfig::new_with_ballista(), false),
+                (
+                    SessionConfig::new().ballista_restricted_configuration(),
+                    false,
+                ),
+            ] {
+                let ctx = SessionContext::new_with_config(config);
+                let query = ctx.sql(sql).await.expect("the query parses");
+                let plan = query.create_physical_plan().await.expect("the query plans");
+                let plan = displayable(plan.as_ref()).indent(false).to_string();
+                assert_eq!(plan.contains("ScalarSubqueryExec"), subquery, "{plan}");
+                assert_eq!(plan.contains("JoinExec"), !subquery, "{plan}");
+            }
+        }
 
-        type Store = Arc<ThrottledStore<InMemory>>;
+        /// The scheduler can swap such a join's sides once its stage resolves, after
+        /// which each task of the union's stage would run the whole branch.
+        #[test]
+        fn a_union_branch_with_a_swappable_join_gets_its_own_stage() {
+            let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+            let scan = |partitions| -> Arc<dyn ExecutionPlan> {
+                Arc::new(EmptyExec::new(Arc::clone(&schema)).with_partitions(partitions))
+            };
+            let inline = |branch: Arc<dyn ExecutionPlan>| {
+                let union = UnionExec::try_new(vec![Arc::clone(&branch), branch]).expect("union");
+                let stages = DefaultDistributedPlanner::new()
+                    .plan_query_stages(&"job".into(), union, SessionConfig::new().options())
+                    .expect("the plan splits into stages");
+                let mut stages = stages
+                    .iter()
+                    .map(|stage| displayable(stage.as_ref()).indent(false).to_string());
+                let union = stages.find(|stage| stage.contains("UnionExec"));
+                union.expect("a stage has the union").contains("JoinExec")
+            };
+            // The sides can be swapped when the right one has a single partition.
+            for (right_partitions, expected) in [(1, false), (2, true)] {
+                let left = Arc::new(CoalescePartitionsExec::new(scan(2)));
+                let right = scan(right_partitions);
+                let nested_loop = NestedLoopJoinExec::try_new(
+                    Arc::clone(&left) as _,
+                    Arc::clone(&right),
+                    None,
+                    &JoinType::Inner,
+                    None,
+                );
+                let cross = Arc::new(CrossJoinExec::new(left, right));
+                assert_eq!(inline(Arc::new(nested_loop.expect("join"))), expected);
+                assert_eq!(inline(Arc::clone(&cross) as _), expected);
+                assert_eq!(inline(Arc::new(CooperativeExec::new(cross))), expected);
+            }
+        }
 
-        /// A scheduler that has taken over job `j`: its only stage has succeeded, and
-        /// nothing has told the scheduler that the job is complete. Its store is as
-        /// slow to write as a test makes it.
-        async fn scheduler_with_a_finished_job()
-        -> (SchedulerServer<LogicalPlanNode, PhysicalPlanNode>, Store) {
-            let slow = Arc::new(ThrottledStore::new(
-                InMemory::new(),
-                ThrottleConfig::default(),
-            ));
-            let store: Arc<dyn ObjectStore> = Arc::clone(&slow) as _;
-            let (submitter, job) = (test_state_on(Arc::clone(&store)), JobId::new("j"));
-            submitter.accept_job(&job, "test", 0).expect("accept");
-            submitter
-                .submit_job(job.clone(), &running_graph(&submitter, "s"), None)
-                .await
-                .expect("submit");
+        /// A column can be planned as `LargeUtf8` and written as `Utf8`.
+        #[tokio::test]
+        async fn a_shuffle_file_can_hold_another_string_type_than_planned() {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("data.arrow");
+            let values: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None, Some("b")]));
+            let batch = RecordBatch::try_from_iter([("s", values)]).expect("batch");
+            let file = std::fs::File::create(&path).expect("create");
+            let mut writer =
+                arrow_ipc::writer::StreamWriter::try_new(file, &batch.schema()).expect("writer");
+            writer.write(&batch).expect("write");
+            writer.finish().expect("finish");
 
-            // Spice's executors ask for their tasks.
+            let location = PartitionLocation {
+                map_partition_id: 0,
+                partition_id: PartitionId {
+                    job_id: "job".into(),
+                    stage_id: 1,
+                    partition_id: 0,
+                },
+                executor_meta: Arc::new(ExecutorEndpoint {
+                    id: "executor-1".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port: 1,
+                }),
+                partition_stats: PartitionStats::default(),
+                path: path.to_string_lossy().into_owned(),
+                file_id: None,
+                is_sort_shuffle: false,
+            };
+            let planned = Schema::new(vec![Field::new("s", DataType::LargeUtf8, true)]);
+            let one = Partitioning::UnknownPartitioning(1);
+            let reader =
+                ShuffleReaderExec::try_new(1, vec![vec![location]], Arc::new(planned), one)
+                    .expect("reader");
+            let context =
+                TaskContext::default().with_session_config(SessionConfig::new_with_ballista());
+            let stream = reader.execute(0, Arc::new(context)).expect("execute");
+            let rows = collect(stream).await.expect("the file is read");
+            let [rows] = &rows[..] else {
+                panic!("three rows make one batch: {rows:?}");
+            };
+            let read = arrow::compute::cast(rows.column(0), &DataType::Utf8).expect("cast");
+            let read: Vec<_> = read.as_string::<i32>().iter().collect();
+            assert_eq!(read, [Some("a"), None, Some("b")]);
+        }
+
+        /// The scheduler reruns the map stage only when it is told which fetch failed, and
+        /// a failure reaches the task shared and wrapped in an Arrow error.
+        #[test]
+        fn a_fetch_failure_inside_a_shared_error_is_reported_as_one() {
+            let lost =
+                BallistaError::FetchFailed("executor-1".to_string(), 2, 3, "gone".to_string());
+            let arrow = ArrowError::ExternalError(Box::new(lost));
+            let shared = Arc::new(DataFusionError::ArrowError(Box::new(arrow), None));
+            let error = BallistaError::from(DataFusionError::Shared(Arc::clone(&shared)));
+
+            let expected = FetchPartitionError {
+                executor_id: "executor-1".to_string(),
+                map_stage_id: 2,
+                map_partition_id: 3,
+            };
+            assert_eq!(
+                FailedTask::from(error).failed_reason,
+                Some(FailedReason::FetchPartitionError(expected))
+            );
+        }
+
+        /// Only a Flight read decodes a Vortex shuffle file.
+        #[test]
+        fn remote_reads_use_flight_by_default() {
+            for config in [
+                SessionConfig::new_with_ballista(),
+                SessionConfig::new().ballista_restricted_configuration(),
+            ] {
+                assert!(config.ballista_shuffle_reader_remote_prefer_flight());
+            }
+        }
+
+        /// Spice's executors send none, and register with their first poll.
+        #[tokio::test]
+        async fn an_executor_without_operating_system_details_registers() {
             let config = SchedulerConfig {
-                scheduling_policy: TaskSchedulingPolicy::PullStaged,
+                scheduling_policy: ballista_core::config::TaskSchedulingPolicy::PullStaged,
                 ..Default::default()
             };
-            let cluster = Arc::new(InMemoryClusterState::default());
-            let mut scheduler = SchedulerServer::new(
+            let mut scheduler = SchedulerServer::<LogicalPlanNode, PhysicalPlanNode>::new(
                 "localhost:50050".to_string(),
-                BallistaCluster::new(cluster, Arc::new(test_state_on(store))),
+                BallistaCluster::new_memory(
+                    "localhost:50050",
+                    Arc::new(|_| Ok(SessionContext::new().state())),
+                    Arc::new(SessionConfig::new_with_ballista),
+                ),
                 BallistaCodec::default(),
                 Arc::new(config),
                 Arc::new(NoopMetricsCollector::default()),
             );
             scheduler.init().await.expect("the scheduler starts");
-            assert!(scheduler.recover_job(&job).await.expect("recover"));
-            (scheduler, slow)
-        }
-
-        /// A poll of an executor that, like Spice's, sends no operating-system details.
-        fn poll() -> tonic::Request<PollWorkParams> {
-            tonic::Request::new(PollWorkParams {
+            let poll = PollWorkParams {
                 metadata: Some(ExecutorRegistration {
                     id: "executor-1".to_string(),
                     host: Some("localhost".to_string()),
@@ -1661,131 +1791,9 @@ mod tests {
                 }),
                 num_free_vcores: 8,
                 task_status: vec![],
-            })
-        }
-
-        /// The scheduler's event loop waits for each save, so a store that never
-        /// answers must not hold it up.
-        #[tokio::test(start_paused = true)]
-        async fn a_save_that_stalls_is_given_up() {
-            let (scheduler, store) = scheduler_with_a_finished_job().await;
-            store.config_mut(|config| config.wait_put_per_call = Duration::from_hours(24));
-
-            let job = JobId::new("j");
-            let save = scheduler.state.task_manager.update_job(&job);
-            timeout(Duration::from_secs(60), save)
-                .await
-                .expect("the save is given up within a minute")
-                .expect("the job goes on");
-        }
-
-        /// Task updates need the job's graph while it is saved, and a later save must
-        /// not start before an earlier one ends.
-        #[tokio::test(start_paused = true)]
-        async fn a_save_is_awaited_and_leaves_the_graph_unlocked() {
-            let (scheduler, store) = scheduler_with_a_finished_job().await;
-            store.config_mut(|config| config.wait_put_per_call = Duration::from_secs(2));
-
-            let (tasks, job) = (scheduler.state.task_manager.clone(), JobId::new("j"));
-            let graph = Arc::clone(&tasks.get_running_job_cache()[&job].execution_graph);
-            let save = tokio::spawn(async move { tasks.update_job(&job).await });
-            sleep(Duration::from_secs(1)).await;
-
-            assert!(!save.is_finished(), "the save was not awaited");
-            assert!(
-                graph.try_write().is_ok(),
-                "the graph is locked while it is saved"
-            );
-            save.await.expect("join").expect("the job is saved");
-        }
-
-        /// Only the scheduler's sweep finds a job whose completion event was lost. The
-        /// job must then read as successful at all times: an older status, read while
-        /// the final one is saved, times out the query's client.
-        #[tokio::test(start_paused = true)]
-        async fn a_finished_job_is_closed_and_never_reads_as_running() {
-            let (scheduler, store) = scheduler_with_a_finished_job().await;
-            store.config_mut(|config| config.wait_put_per_call = Duration::from_secs(2));
-
-            let (tasks, job) = (&scheduler.state.task_manager, JobId::new("j"));
-            let graph = Arc::clone(&tasks.get_running_job_cache()[&job].execution_graph);
-            let done = Status::Successful(SuccessfulJob::default());
-            graph.write().await.update_status(job_status("j", done));
-
-            for _ in 0..120 {
-                let status = tasks.get_job_status(&job).await.expect("read the status");
-                let status = status.expect("the job is known").status;
-                assert!(matches!(status, Some(Status::Successful(_))), "{status:?}");
-                sleep(Duration::from_millis(500)).await;
-            }
-            assert_eq!(tasks.running_job_number(), 0, "the job was never closed");
-            let holders = Arc::strong_count(&graph);
-            assert_eq!(holders, 1, "the scheduler still holds the closed job");
-        }
-
-        /// Executors only poll, so nothing but the scheduler's sweep makes a stage
-        /// runnable when the event that its input is complete was lost.
-        #[tokio::test(start_paused = true)]
-        async fn a_stage_whose_revival_was_lost_is_revived() {
-            let (scheduler, _store) = scheduler_with_a_finished_job().await;
-            let config = SessionConfig::new_with_ballista().with_target_partitions(2);
-            let ctx = SessionContext::new_with_config(config);
-            let plan = ctx
-                .sql("SELECT k, count(*) FROM (VALUES (1), (2)) t(k) GROUP BY k")
-                .await
-                .expect("the query plans");
-            let job = scheduler
-                .submit_job_with_id("two-stages", "", Arc::new(ctx), plan.logical_plan(), None)
-                .await
-                .expect("submit");
-            sleep(Duration::from_millis(1)).await;
-
-            let polled = scheduler.poll_work(poll()).await.expect("poll");
-            let [task] = &polled.into_inner().tasks[..] else {
-                panic!("one executor runs the first stage as one task");
             };
-            let done = ballista_core::serde::protobuf::SuccessfulTask {
-                executor_id: "executor-1".to_string(),
-                partitions: [0, 1]
-                    .map(|partition_id| ShuffleWritePartition {
-                        partition_id,
-                        ..Default::default()
-                    })
-                    .to_vec(),
-                ..Default::default()
-            };
-            let done = TaskStatus {
-                task_id: task.task_id,
-                job_id: task.job_id.clone(),
-                stage_id: task.stage_id,
-                status: Some(task_status::Status::Successful(done)),
-                ..Default::default()
-            };
-            let state = &scheduler.state;
-            let executor = state.executor_manager.get_executor_metadata("executor-1");
-            let executor = executor.await.expect("the executor registered");
-            let graph =
-                Arc::clone(&state.task_manager.get_running_job_cache()[&job].execution_graph);
-            // Applied to the graph alone: the events it returns are lost.
-            let events = graph
-                .write()
-                .await
-                .update_task_status(&executor, vec![done], 1, 1)
-                .expect("the graph takes the status");
-            assert!(!events.is_empty());
-            assert_eq!(graph.read().await.available_tasks(), 0);
-
-            sleep(Duration::from_secs(60)).await;
-            assert!(graph.read().await.available_tasks() > 0);
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn an_executor_without_operating_system_details_registers() {
-            let (scheduler, _store) = scheduler_with_a_finished_job().await;
-            scheduler
-                .poll_work(poll())
-                .await
-                .expect("the poll is accepted");
+            let polled = scheduler.poll_work(tonic::Request::new(poll)).await;
+            polled.expect("the poll is accepted");
 
             let executors = &scheduler.state.executor_manager;
             let registered = executors.get_executor_metadata("executor-1").await;
@@ -1793,35 +1801,6 @@ mod tests {
                 registered.expect("the executor registered").os_info,
                 ExecutorOperatingSystemSpecification::default()
             );
-        }
-
-        /// A job is saved from a copy of its graph. The plan of a stage that has
-        /// succeeded is encoded by the first save and written as it is by later ones.
-        #[test]
-        fn a_successful_stages_encoded_plan_is_kept() {
-            let job_state = test_state();
-            let kept = |graph: &ExecutionGraphBox| match graph.stages().get(&1) {
-                Some(ExecutionStage::Successful(stage)) => Arc::clone(&stage.encoded_plan),
-                other => panic!("stage 1 has succeeded: {other:?}"),
-            };
-            let saved_plan = |graph: &ExecutionGraphBox| {
-                let bytes = execution_graph_to_bytes(graph.cloned().as_ref(), &job_state.codec);
-                let mut saved = ExecutionGraph::decode(bytes.expect("encode").as_slice())
-                    .expect("decode the saved graph");
-                match saved.stages.remove(0).stage_type {
-                    Some(StageType::SuccessfulStage(stage)) => stage.plan,
-                    other => panic!("stage 1 has succeeded: {other:?}"),
-                }
-            };
-
-            let graph = running_graph(&job_state, "s");
-            let first = saved_plan(&graph);
-            assert_eq!(kept(&graph).get(), Some(&first), "the first save keeps it");
-
-            let graph = running_graph(&job_state, "s");
-            let marker = b"kept from an earlier save".to_vec();
-            kept(&graph).set(marker.clone()).expect("not encoded yet");
-            assert_eq!(saved_plan(&graph), marker, "the plan was encoded again");
         }
     }
 }

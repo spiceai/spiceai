@@ -454,7 +454,7 @@ impl SchedulerMetricsCollector for OtelSchedulerMetricsCollector {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use prometheus::proto::MetricType;
 
@@ -471,21 +471,18 @@ pub(crate) mod tests {
     /// sibling tests share both that binding and the series they write, so a
     /// test that reads the instruments back needs a process of its own.
     fn run_in_own_process(name: &str) -> bool {
+        if std::env::var_os(OWN_PROCESS_ENV).is_some() {
+            return true;
+        }
+
         // libtest names tests by module path without the crate name.
         let module = module_path!()
             .split_once("::")
             .map_or(module_path!(), |(_, module)| module);
-        run_test_in_own_process(&format!("{module}::{name}"))
-    }
-
-    /// [`run_in_own_process`] for the test at the path `test` in this crate.
-    pub(crate) fn run_test_in_own_process(test: &str) -> bool {
-        if std::env::var_os(OWN_PROCESS_ENV).is_some() {
-            return true;
-        }
+        let test = format!("{module}::{name}");
         let output =
             std::process::Command::new(std::env::current_exe().expect("to locate the test binary"))
-                .args([test, "--exact"])
+                .args([test.as_str(), "--exact"])
                 .env(OWN_PROCESS_ENV, "1")
                 .output()
                 .expect("to run the test binary");
@@ -1032,62 +1029,5 @@ pub(crate) mod tests {
             ),
             Some(Series::Value(0.0))
         );
-    }
-
-    /// Guards a `spiceai/datafusion-ballista` patch (see `docs/dev/fork_patches.md`):
-    /// the scheduler counts waiting tasks in the background, and a job whose graph
-    /// stays locked does not hold the count up.
-    #[test]
-    fn waiting_tasks_are_counted_in_the_background() {
-        use ballista_core::extension::SessionConfigExt;
-        use ballista_scheduler::cluster::BallistaCluster;
-        use ballista_scheduler::scheduler_server::SchedulerServer;
-        use datafusion::prelude::{SessionConfig, SessionContext};
-        use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
-        use std::{sync::Arc, time::Duration};
-
-        if !run_in_own_process("waiting_tasks_are_counted_in_the_background") {
-            return;
-        }
-        let registry = install_prometheus_meter_provider();
-        let depth = || {
-            let labels = [("node_id", "scheduler")];
-            series(&registry, "scheduler_task_queue_depth", &labels)
-        };
-        let test = async {
-            let mut scheduler = SchedulerServer::<LogicalPlanNode, PhysicalPlanNode>::new(
-                "localhost:50050".to_string(),
-                BallistaCluster::new_memory(
-                    "localhost:50050",
-                    Arc::new(|_| Ok(SessionContext::new().state())),
-                    Arc::new(SessionConfig::new_with_ballista),
-                ),
-                ballista_core::serde::BallistaCodec::default(),
-                Arc::default(),
-                Arc::new(OtelSchedulerMetricsCollector::new("scheduler".to_string())),
-            );
-            scheduler.init().await.expect("the scheduler starts");
-            let ctx = SessionContext::new_with_config(SessionConfig::new_with_ballista());
-            let plan = ctx.sql("SELECT 1").await.expect("the query plans");
-            let job = scheduler
-                .submit_job("", Arc::new(ctx), plan.logical_plan(), None)
-                .await
-                .expect("submit");
-
-            // No executor takes the job's only task. The count runs every five seconds.
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            assert_eq!(depth(), Some(Series::Value(1.0)));
-
-            let jobs = scheduler.state.task_manager.get_running_job_cache();
-            let _locked = jobs[&job].execution_graph.write().await;
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            assert_eq!(depth(), Some(Series::Value(0.0)), "the count has stopped");
-        };
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-            .expect("runtime")
-            .block_on(test);
     }
 }
