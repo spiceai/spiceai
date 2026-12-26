@@ -21,7 +21,7 @@ use std::{
 };
 
 use crate::embeddings::{
-    Embed, Error, FailedToCreateEmbeddingSnafu, FailedToInstantiateEmbeddingModelSnafu, Result,
+    Embed, Error, FailedToCreateEmbeddingSnafu, Result,
     candle::util::link_files_into_tmp_dir_blocking, encode_embedding,
 };
 use async_openai::types::embeddings::{
@@ -242,8 +242,13 @@ impl TeiEmbed {
             String::new(), // Not used
         )
         .await
-        .boxed()
-        .context(FailedToInstantiateEmbeddingModelSnafu)?;
+        .map_err(|e| Error::FailedToInstantiateEmbeddingModel {
+            source: format!(
+                "Cannot start the model (`model_type` '{}'). The error logged before this one gives the cause. Check the model's weights and `config.json`, and that this device can run it. {e}.",
+                config.model_type
+            )
+            .into(),
+        })?;
 
         // TODO: handle user args
         // See https://github.com/huggingface/text-embeddings-inference/blob/main/router/src/main.rs#L65-L74

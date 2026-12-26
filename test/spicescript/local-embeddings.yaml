@@ -1,0 +1,205 @@
+name: local-embeddings
+duration: 30s
+description: >
+  A `huggingface:` embedding model, and the same files read with `file:`, answer
+  `/v1/embeddings` with the model's own vectors, as floats and as base64, for
+  text, for several texts and for token IDs, with the number of tokens read.
+  `pooling`, `max_seq_length` and `truncate` change the vector as documented. An
+  input the model cannot embed is refused, and the next one is answered. Each
+  request is counted under the model it names and is a `text_embed` task, and
+  the ones `embed()` and a vector search make are children of their query. A
+  first start downloads the model, at a pinned revision, into a Hugging Face
+  cache in the instance's directory; the second loads the downloaded files by
+  their path. A `file:` model that cannot load says which file to change.
+
+# The expected values were worked out from the model's `tokenizer.json` and
+# `model.safetensors` with a WordPiece and a BERT written for the purpose, not
+# read from Spice. The engine computes GELU with its tanh approximation, where the
+# model's config names the exact form, so a component can be up to 2e-4 away.
+# Another pooling or truncation moves these components by 3e-3 or more.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: local-embeddings
+  embeddings:
+    - from: &repo huggingface:huggingface.co/sentence-transformers/all-MiniLM-L6-v2:1110a243fdf4706b3f48f1d95db1a4f5529b4d41
+      name: minilm
+    - { from: *repo, name: cls, params: { pooling: cls } }
+    - { from: *repo, name: keep_start, params: { max_seq_length: 5, truncate: END } }
+    - { from: *repo, name: keep_end, params: { max_seq_length: 5, truncate: START } }
+  datasets:
+    - from: 'file://${sources.lake.path}/docs.csv'
+      name: docs
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne }
+      columns:
+        - name: body
+          embeddings: [{ from: minilm, row_id: [id] }]
+
+variants:
+  default:
+    env:
+      HF_HUB_CACHE: '${instance.dir}/hub'
+
+steps:
+  - source-exec:
+      lake:
+        - |
+          docs.csv: "id,body\n1,Reset your password\n2,Ask for a refund\n"
+        - |
+          bad/model.safetensors: |
+            weights
+        - |
+          bad/config.json: |
+            { not JSON
+        - |
+          bad/tokenizer.json: |
+            {}
+  - start: { ready-timeout: 300s }
+  - mark-metrics: before
+
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "minilm", "input": "hello world"}' }
+    expect: &hello
+      status: 200
+      json:
+        - { pointer: /object, equals: list }
+        - { pointer: /model, equals: minilm }
+        - { pointer: /data, length: 1 }
+        - { pointer: /data/0/embedding, length: 384 }
+        - { pointer: /data/0/embedding/0, above: -0.03467727, below: -0.03427727 }
+        - { pointer: /data/0/embedding/1, above: 0.03082319, below: 0.03122319 }
+        - { pointer: /data/0/embedding/2, above: 0.00653497, below: 0.00693497 }
+        - { pointer: /usage/prompt_tokens, equals: 4 }
+        - { pointer: /usage/total_tokens, equals: 4 }
+  # The token IDs that text becomes, with the model's [CLS] and [SEP]. IDs are embedded as given.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "minilm", "input": [101, 7592, 2088, 102]}' }
+    expect: *hello
+
+  # Base64 of the same little-endian 32-bit floats: 1,536 bytes, so 2,048
+  # characters. The pattern is what 2e-4 either way leaves of the first two.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "minilm", "input": "hello world", "encoding_format": "base64"}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/embedding, type: string, length: 2048, matches: '^...[MNO]v.../[DTjz][wxyz]' }
+
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "minilm", "input": ["The food was delicious", "and the waiter..."]}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data, length: 2 }
+        - { pointer: /data/0/index, equals: 0 }
+        - { pointer: /data/0/embedding/1, above: 0.08428995, below: 0.08468995 }
+        - { pointer: /data/1/index, equals: 1 }
+        - { pointer: /data/1/embedding/1, above: 0.04344992, below: 0.04384992 }
+        - { pointer: /usage/prompt_tokens, equals: 14 }
+
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "cls", "input": "hello world"}' }
+    expect: { status: 200, json: [{ pointer: /data/0/embedding/0, above: 0.02572118, below: 0.02612118 }] }
+  # Three of the text's four tokens, from its start and from its end.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "keep_start", "input": "The food was delicious"}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/embedding/0, above: 0.00712869, below: 0.00752869 }
+        - { pointer: /usage/prompt_tokens, equals: 5 }
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "keep_end", "input": "The food was delicious"}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/embedding/0, above: -0.01686292, below: -0.01646292 }
+        - { pointer: /usage/prompt_tokens, equals: 5 }
+
+  # Refused, and the model still answers the next request.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "minilm", "input": [101, 999999, 102]}' }
+    expect: { body-contains: "`inputs` has token ID 999999, which is not in the model's vocabulary" }
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "minilm", "input": "cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat"}' }
+    expect: { body-contains: '`inputs` must have less than 256 tokens. Given: 302' }
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "minilm", "input": "hello world"}' }
+    expect: *hello
+
+  # `embed()` of a constant, which the planner evaluates, and of a column.
+  - query: SELECT abs(array_element(embed('hello world', 'minilm'), 2) - 0.03102319) < 0.0002 AS e1
+    expect: { rows: [['true']] }
+  - query: SELECT id, abs(array_element(embed(body, 'minilm'), 1) - CASE id WHEN 1 THEN -0.05897185 ELSE -0.07549686 END) < 0.0002 AS e0 FROM docs ORDER BY id
+    expect: { rows: [['1', 'true'], ['2', 'true']] }
+
+  # The cosines of the question with the two texts are 0.625707 and 0.324022. A score is (1 + cosine) / 2.
+  - query: SELECT id, abs(_score - CASE id WHEN 2 THEN 0.812853 ELSE 0.662011 END) < 0.0002 AS score FROM vector_search(docs, 'I want my money back', 2) ORDER BY _score DESC
+    expect: { rows: [['2', 'true'], ['1', 'true']] }
+
+  - wait-metric: { name: embeddings_requests, labels: { model: minilm, encoding_format: base64 }, increased-by: 1, since: before, timeout: 30s }
+  - wait-metric: { name: embeddings_requests, labels: { model: cls }, increased-by: 1, since: before, timeout: 30s }
+  - wait-metric: { name: embeddings_failures, labels: { model: minilm }, increased-by: 2, since: before, timeout: 30s }
+  - wait-metric: { name: embeddings_failures, labels: { model: cls }, increased-at-most: 0, since: before }
+  - query: >-
+      SELECT labels['model'] AS model, labels['outputs_produced'] AS vectors, error_message IS NULL AS ok
+      FROM runtime.task_history
+      WHERE task = 'text_embed' AND (input LIKE '%waiter%' OR input LIKE '%999999%') ORDER BY start_time
+    eventually: 30s
+    expect:
+      rows:
+        - ['minilm', '2', 'true']
+        - ['minilm', null, 'false']
+  - query: >-
+      SELECT c.input, p.task AS parent, c.error_message IS NULL AS ok
+      FROM runtime.task_history c JOIN runtime.task_history p ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id
+      WHERE c.task = 'text_embed' AND p.task = 'sql_query' ORDER BY c.start_time
+    eventually: 30s
+    expect:
+      rows:
+        - ['"hello world"', sql_query, 'true']
+        - ['["Reset your password","Ask for a refund"]', sql_query, 'true']
+        - ['"I want my money back"', sql_query, 'true']
+
+  # The downloaded files, by their path, for two models at once. The others cannot load.
+  - stop: {}
+  - start:
+      ready: false
+      patch:
+        spicepod:
+          datasets: []
+          embeddings:
+            - from: &weights 'file:${instance.dir}/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/model.safetensors'
+              name: minilm
+              files: &files
+                - path: '${instance.dir}/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/config.json'
+                - path: '${instance.dir}/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/tokenizer.json'
+            - { from: *weights, name: cls, files: *files, params: { pooling: cls } }
+            - { from: file, name: listed, files: [{ path: '${instance.dir}/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/model.safetensors' }, { path: '${instance.dir}/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/config.json' }, { path: '${instance.dir}/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/tokenizer.json' }] }
+            - { from: *weights, name: no_files }
+            - { from: 'file:/no/such/model.safetensors', name: no_weights, files: *files }
+            - { from: 'file:/no/such/model.gguf', name: gguf, files: *files }
+            - { from: 'file:${sources.lake.path}/bad/model.safetensors', name: bad_weights, files: *files }
+            - { from: *weights, name: bad_config, files: [{ path: '${sources.lake.path}/bad/config.json' }, { path: '${instance.dir}/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/tokenizer.json' }] }
+            - { from: *weights, name: bad_tokenizer, files: [{ path: '${instance.dir}/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/config.json' }, { path: '${sources.lake.path}/bad/tokenizer.json' }] }
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "minilm", "input": "hello world"}' }
+    expect: *hello
+    eventually: 60s
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "cls", "input": "hello world"}' }
+    expect: { status: 200, json: [{ pointer: /data/0/embedding/0, above: 0.02572118, below: 0.02612118 }] }
+    eventually: 60s
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "listed", "input": "hello world"}' }
+    expect: { status: 200, json: [{ pointer: /data/0/embedding/0, above: -0.03467727, below: -0.03427727 }] }
+    eventually: 60s
+  - assert-log:
+      contains:
+        - "Failed to load Embedding Model no_files\\..* The model weights '[^']*/model\\.safetensors' need a `config\\.json`, and the model has none\\. List it in the model's `files`\\."
+        - "Failed to load Embedding Model no_weights\\..* Cannot read '/no/such/model\\.safetensors': No such file or directory"
+        - "Failed to load Embedding Model gguf\\..* Cannot load the model weights '/no/such/model\\.gguf'\\. Point `from` at a file named `model\\.safetensors` or `pytorch_model\\.bin`\\."
+        - "Failed to load Embedding Model bad_weights\\..* Cannot start the model \\(`model_type` 'bert'\\)\\. The error logged before this one gives the cause\\."
+        - "Failed to load Embedding Model bad_config\\..* The model's `config\\.json` is not valid: "
+        - "Failed to load Embedding Model bad_tokenizer\\..* The model's `tokenizer\\.json` is not valid: "
+        - 'Could not start Candle backend: .*header too large'
+      lacks:
+        - "No 'config_path' parameter"
+    eventually: 60s
+  # A file that cannot be read may be replaced, so that load is retried. Only a Spicepod change
+  # clears the other two.
+  - assert-log: { count: { 'Failed to load Embedding Model bad_weights\.': '>=3' } }
+    eventually: 60s
+  - assert-log: { count: { 'Failed to load Embedding Model no_files\.': 1, 'Failed to load Embedding Model gguf\.': 1 } }
