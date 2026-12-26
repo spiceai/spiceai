@@ -2027,6 +2027,30 @@ mod tests {
         RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column]).expect("valid batch")
     }
 
+    /// The Snowflake client signs key-pair tokens with `jsonwebtoken`, whose releases before
+    /// 10.3.0 have the advisory GHSA-h395-gr6q-cpjc. Sign-in works with either, so only the
+    /// linked version tells them apart.
+    #[test]
+    fn no_linked_jsonwebtoken_has_the_advisory() {
+        let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
+        let versions: Vec<(u64, u64)> = lock
+            .split("[[package]]\nname = \"jsonwebtoken\"\nversion = \"")
+            .skip(1)
+            .map(|package| {
+                let mut parts = package.split('.').map(str::parse);
+                match (parts.next(), parts.next()) {
+                    (Some(Ok(major)), Some(Ok(minor))) => (major, minor),
+                    _ => panic!("a jsonwebtoken entry without a version"),
+                }
+            })
+            .collect();
+        assert!(!versions.is_empty(), "Cargo.lock names no jsonwebtoken");
+        assert!(
+            versions.iter().all(|version| *version >= (10, 3)),
+            "Cargo.lock holds a jsonwebtoken before 10.3: {versions:?}"
+        );
+    }
+
     // Snowflake sends a TIME of low precision as Int32. Both encodings below are
     // the ones Snowflake's JDBC driver accepts (`ArrowVectorConverterUtil`).
     #[tokio::test]
