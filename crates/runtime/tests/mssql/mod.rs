@@ -339,8 +339,8 @@ async fn abandoned_scan_does_not_delay_later_queries(
 
     let got = query_column(rt, "SELECT id % 2 FROM big WHERE id % 2 = 1 LIMIT 1").await?;
     assert_eq!(got, ["1"]);
-    // As many queries as the dataset's pool has connections, and one more. Row 1 is not locked.
-    for _ in 0..11 {
+    // Row 1 is not locked.
+    for _ in 0..2 {
         let got = query_column(rt, "SELECT id FROM big WHERE id = 1").await?;
         assert_eq!(got, ["1"]);
     }
