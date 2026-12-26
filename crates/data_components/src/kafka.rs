@@ -57,9 +57,6 @@ pub use rdkafka;
 // the local buffer, eliminating per-tombstone seek overhead.
 const TOMBSTONE_SCAN_WINDOW: i64 = 100;
 
-// How often a closing consumer is checked for its last commits, and for having left its group.
-const CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(20);
-
 // Brief pause before polling again after a transient consumption error, in the
 // schema peek (`fetch_latest_message`) and in `next_json`. Long enough to avoid
 // a tight spin on a reconnecting broker; short enough to stay within either
@@ -670,7 +667,8 @@ impl OpenChangeStream {
 impl Drop for OpenChangeStream {
     fn drop(&mut self) {
         if self.0.open_change_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
-            cdc::close_at_shutdown(self.0.close());
+            let consumer = self.0;
+            cdc::close_at_shutdown(move || consumer.try_close());
         }
     }
 }
@@ -956,24 +954,39 @@ impl KafkaConsumer {
         subscribed
     }
 
-    /// Finish the commits in flight and leave the consumer group. The consumer reads
-    /// nothing afterwards.
+    /// One step of leaving the consumer group: returns whether nothing is left to do. The
+    /// consumer finishes its commits first, and reads nothing afterwards.
     ///
     /// The steps of [`BaseConsumer`]'s `Drop`, for a consumer that is still borrowed.
-    async fn close(&self) {
+    fn try_close(&self) -> bool {
         use rdkafka::bindings::{
             rd_kafka_consumer_close_queue, rd_kafka_consumer_closed, rd_kafka_error_code,
             rd_kafka_error_destroy, rd_kafka_queue_destroy, rd_kafka_queue_get_consumer,
         };
 
-        while self.open_change_streams.load(Ordering::Acquire) == 0
-            && self.pending_commits.load(Ordering::Acquire) > 0
-        {
-            tokio::time::sleep(CLOSE_POLL_INTERVAL).await;
+        let client = self.consumer.client().native_ptr();
+        match self.open_change_streams.load(Ordering::Acquire) {
+            OpenChangeStream::CLOSED => {
+                // SAFETY: `client` is valid for as long as `self`.
+                if unsafe { rd_kafka_consumer_closed(client) } != 0 {
+                    return true;
+                }
+                // Giving up the partitions takes a rebalance, which polling the stream
+                // serves.
+                let mut stream = self.consumer.stream();
+                // A bounded number of messages it still holds are passed over per step.
+                for _ in 0..1024 {
+                    if futures::FutureExt::now_or_never(stream.next()).is_none() {
+                        break;
+                    }
+                }
+                return false;
+            }
+            0 if self.pending_commits.load(Ordering::Acquire) > 0 => return false,
+            0 => {}
+            // Opened since the stream whose end registered this. Its own end does so again.
+            _ => return true,
         }
-
-        // Another change stream was opened since the one whose end registered this, or
-        // the consumer is closed already.
         if self
             .open_change_streams
             .compare_exchange(
@@ -984,42 +997,33 @@ impl KafkaConsumer {
             )
             .is_err()
         {
-            return;
+            return false;
         }
 
-        let refused = {
-            let client = self.consumer.client().native_ptr();
-            // SAFETY: `client` is valid for as long as `self`. The queue reference and
-            // the error, if there is one, are owned here and destroyed once each. A
-            // null queue is refused by the close, and a null error reads as no error;
-            // destroying either does nothing.
-            unsafe {
-                let queue = rd_kafka_queue_get_consumer(client);
-                let error = rd_kafka_consumer_close_queue(client, queue);
-                let code = rd_kafka_error_code(error);
-                rd_kafka_error_destroy(error);
-                if !queue.is_null() {
-                    rd_kafka_queue_destroy(queue);
-                }
-                code
+        // SAFETY: `client` is valid for as long as `self`. The queue reference and the
+        // error, if there is one, are owned here and destroyed once each. A null queue is
+        // refused by the close, and a null error reads as no error; destroying either does
+        // nothing.
+        let refused = unsafe {
+            let queue = rd_kafka_queue_get_consumer(client);
+            let error = rd_kafka_consumer_close_queue(client, queue);
+            let code = rd_kafka_error_code(error);
+            rd_kafka_error_destroy(error);
+            if !queue.is_null() {
+                rd_kafka_queue_destroy(queue);
             }
+            code
         };
-        if refused != RDKafkaRespErr::RD_KAFKA_RESP_ERR_NO_ERROR {
-            tracing::debug!(
-                "Failed to close the Kafka consumer of dataset '{}', so the broker removes it from consumer group '{}' only after its session timeout: {}",
-                self.consumer.context().dataset,
-                self.group_id,
-                RDKafkaErrorCode::from(refused)
-            );
-            return;
+        if refused == RDKafkaRespErr::RD_KAFKA_RESP_ERR_NO_ERROR {
+            return false;
         }
-        // Giving up the partitions takes a rebalance, which polling the stream serves.
-        // The end of the close is not an event the stream yields.
-        let mut stream = self.consumer.stream();
-        // SAFETY: the client pointer is valid for as long as `self`.
-        while unsafe { rd_kafka_consumer_closed(self.consumer.client().native_ptr()) } == 0 {
-            let _ = tokio::time::timeout(CLOSE_POLL_INTERVAL, stream.next()).await;
-        }
+        tracing::debug!(
+            "Failed to close the Kafka consumer of dataset '{}', so the broker removes it from consumer group '{}' only after its session timeout: {}",
+            self.consumer.context().dataset,
+            self.group_id,
+            RDKafkaErrorCode::from(refused)
+        );
+        true
     }
 
     /// Receive a JSON message from the Kafka topic.
