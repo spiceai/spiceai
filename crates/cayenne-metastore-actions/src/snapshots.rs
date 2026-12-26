@@ -2296,6 +2296,27 @@ mod tests {
             vec![forget("b"), add("s0", vec![entry("e", 5)], false)],
             "s0",
         );
+        // A delta the record sets names b, or resolves through one the forget
+        // drops.
+        let delta = |snapshot: &str, successor: &str, own: Vec<FileEntry>| {
+            Action::new(Kind::SetSnapshotDelta(p::SnapshotDelta {
+                table_id: TABLE.into(),
+                snapshot_id: snapshot.into(),
+                successor: successor.into(),
+                own,
+                generation: 9,
+                ..p::SnapshotDelta::default()
+            }))
+        };
+        refused(
+            vec![delta("x", "s2", vec![entry("b", 2)]), forget("b")],
+            "x",
+        );
+        refused(
+            vec![forget("b"), delta("x", "s2", vec![entry("b", 2)])],
+            "x",
+        );
+        refused(vec![delta("x", "s1", Vec::new()), forget("b")], "x");
 
         // Forgetting a drops s0 alone, so changing the current snapshot and
         // forgetting it in one record applies.
