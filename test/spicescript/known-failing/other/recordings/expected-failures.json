@@ -65,6 +65,24 @@
       "group": "other"
     }
   ],
+  "bedrock-titan-g1": [
+    {
+      "run": "bedrock-titan-g1",
+      "who": "mock",
+      "key": "http: {\"body\":\"{\\\"model\\\": \\\"g1\\\", \\\"input\\\": \\\"hello\\\"}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/embeddings\"}",
+      "kind": "other",
+      "signature": "body matches /2.0/ at '2.0'",
+      "group": "other"
+    },
+    {
+      "run": "bedrock-titan-g1",
+      "who": "mock",
+      "key": "source-query: {\"api\":\"count /model/amazon.titan-embed-text-v2%3A0/invoke\"}",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"2\")]], expected [[Some(\"0\")]]",
+      "group": "other"
+    }
+  ],
   "localpod-follow": [
     {
       "run": "localpod-follow",
