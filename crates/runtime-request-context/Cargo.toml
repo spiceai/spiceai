@@ -24,6 +24,7 @@ spicepod = { path = "../spicepod" }
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+util = { path = "../util", default-features = false }
 
 [features]
 datafusion = ["dep:datafusion"]

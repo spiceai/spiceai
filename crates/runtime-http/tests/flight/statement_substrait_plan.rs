@@ -105,6 +105,15 @@ async fn substrait_results_cache_requires_plan_keys() -> anyhow::Result<()> {
                             .map(|value| value.to_str().expect("status")),
                         expected
                     );
+                    // `age` comes with a result served from the cache, and only
+                    // then: served at once, it is under a second old.
+                    assert_eq!(
+                        stream
+                            .headers()
+                            .get("age")
+                            .map(|value| value.to_str().expect("age")),
+                        (expected == Some("HIT")).then_some("0")
+                    );
                     let batches: Vec<RecordBatch> = stream.try_collect().await?;
                     assert_eq!(
                         arrow::util::pretty::pretty_format_batches(&batches)?.to_string(),
