@@ -399,6 +399,9 @@ impl CayenneDeletionSink {
 
         // Plan the filter once - all tables share the same schema.
         let position_filter = self.position_filter()?;
+        // Planned at the first data file written without a column the pushed
+        // conjuncts read.
+        let every_conjunct = EveryConjunct::default();
 
         for (table_index, table) in tables.iter().enumerate() {
             let table_scan_start = std::time::Instant::now();
@@ -438,14 +441,16 @@ impl CayenneDeletionSink {
                 let vortex_session = vortex_session.clone();
                 let object_store = Arc::clone(&object_store);
                 let position_filter = &position_filter;
+                let every_conjunct = &every_conjunct;
                 scan_futures.push(async move {
                     let result = match position_filter {
-                        PositionFilter::Vortex(vortex_filter) => self
+                        PositionFilter::Vortex(pushed) => self
                             .scan_file_for_new_deletions(
                                 &pf.object_meta,
                                 &vortex_session,
                                 &object_store,
-                                vortex_filter.as_ref(),
+                                pushed,
+                                every_conjunct,
                             )
                             .await
                             .map(|(positions, rows)| FileMatches {
@@ -459,6 +464,7 @@ impl CayenneDeletionSink {
                                 &vortex_session,
                                 &object_store,
                                 filter,
+                                every_conjunct,
                             )
                             .await
                         }
@@ -524,6 +530,9 @@ impl CayenneDeletionSink {
 
         if let PositionFilter::DataFusion(filter) = &position_filter {
             self.note_shown_filter_asks(filter.shown.as_ref());
+        }
+        if let Some(every_conjunct) = every_conjunct.planned.get() {
+            self.note_shown_filter_asks(every_conjunct.shown.as_ref());
         }
         let expired = removable.as_ref().map_or(0, |files| files.expired_rows);
         if per_file_row_ids.is_empty() && expired == 0 {
@@ -682,15 +691,21 @@ impl CayenneDeletionSink {
     /// with the filter pushed to the scan for chunk-level pruning. Already-deleted rows
     /// (from the cache) are excluded via a selection, so only NEW deletions are returned.
     ///
+    /// A file written without a column the pushed conjuncts read has nothing pushed
+    /// into its scan: its rows are asked `every_conjunct`
+    /// ([`Self::every_conjunct_asked_of_rows`]).
+    ///
     /// # Returns
     ///
-    /// Vector of file-local row indices that match the filter (new deletions only).
+    /// Vector of file-local row indices that match the filter (new deletions only),
+    /// and how many rows the file holds.
     async fn scan_file_for_new_deletions(
         &self,
         file: &ObjectMeta,
         vortex_session: &VortexSession,
         object_store: &Arc<dyn ObjectStore>,
-        vortex_filter: Option<&vortex::expr::Expression>,
+        pushed: &PushedConjuncts,
+        every_conjunct: &EveryConjunct,
     ) -> crate::provider::Result<(Vec<u64>, u64)> {
         let table_name = &self.table_metadata.table_name;
 
@@ -719,6 +734,13 @@ impl CayenneDeletionSink {
                 table: table_name.clone(),
                 source: Box::new(e),
             })?;
+        if pushed.read_a_column_not_in(vxf.dtype()) {
+            let every_conjunct = every_conjunct.planned_for(self).await?;
+            let matches = self
+                .filter_matches_in_file(file, vortex_session, &vxf, every_conjunct)
+                .await?;
+            return Ok((matches.positions, matches.rows));
+        }
         let row_count = vxf.row_count();
 
         // Build the scan with row_idx() projection only - no data columns read.
@@ -740,7 +762,7 @@ impl CayenneDeletionSink {
         }
 
         // Apply filter if we have one
-        if let Some(filter) = vortex_filter {
+        if let Some(filter) = &pushed.expression {
             let filter = filter.bind(vxf.dtype()).map_err(|e| Error::Vortex {
                 operation: "bind vortex deletion scan filter",
                 table: table_name.clone(),
@@ -809,14 +831,9 @@ impl CayenneDeletionSink {
         let convertor = DefaultExpressionConvertor::default();
         let execution_props = ExecutionProps::new();
         let mut pushed = Vec::new();
+        let mut pushed_reads: Vec<String> = Vec::new();
         let mut rest = Vec::new();
-        for conjunct in self
-            .filters
-            .iter()
-            .flat_map(|filter| split_conjunction_owned(filter.clone()))
-        {
-            let mut rewriter = TypeCoercionRewriter::new(&df_schema);
-            let conjunct = conjunct.rewrite(&mut rewriter)?.data;
+        for conjunct in self.coerced_conjuncts(&df_schema)? {
             let physical = create_physical_expr(
                 &conjunct,
                 &df_schema,
@@ -831,40 +848,98 @@ impl CayenneDeletionSink {
                 None
             };
             match expression {
-                Some(expression) => pushed.push(expression),
+                Some(expression) => {
+                    for column in conjunct.column_refs() {
+                        if !pushed_reads.contains(&column.name) {
+                            pushed_reads.push(column.name.clone());
+                        }
+                    }
+                    pushed.push(expression);
+                }
                 None => rest.push(conjunct),
             }
         }
-        let pushed = pushed.into_iter().reduce(vortex::expr::and);
+        let pushed = PushedConjuncts {
+            expression: pushed.into_iter().reduce(vortex::expr::and),
+            reads: pushed_reads,
+        };
         // The shown filter is asked of the rows the delete matched, and is no
         // part of what selects them: it goes into no scan.
         let shown = self.coerced_shown_filter()?;
         if rest.is_empty() && shown.is_none() {
             tracing::debug!(
                 table = %table_name,
-                vortex_filter = ?pushed,
+                vortex_filter = ?pushed.expression,
                 "Position-based delete filter evaluated by Vortex"
             );
             return Ok(PositionFilter::Vortex(pushed));
         }
         tracing::debug!(
             table = %table_name,
-            vortex_filter = ?pushed,
+            vortex_filter = ?pushed.expression,
             datafusion_conjuncts = rest.len(),
             counts_shown_rows = shown.is_some(),
             "Position-based delete filter evaluated by Vortex and DataFusion"
         );
-        let mut read = rest.clone();
-        read.extend(shown.as_ref().map(|shown| shown.filter().clone()));
+        Ok(PositionFilter::DataFusion(self.asked_of_rows(
+            pushed,
+            &rest,
+            shown.as_ref(),
+        )?))
+    }
+
+    /// The conjuncts of the delete's filters, each with the table's types.
+    fn coerced_conjuncts(
+        &self,
+        df_schema: &DFSchema,
+    ) -> crate::provider::Result<Vec<datafusion_expr::Expr>> {
+        self.filters
+            .iter()
+            .flat_map(|filter| split_conjunction_owned(filter.clone()))
+            .map(|conjunct| {
+                let mut rewriter = TypeCoercionRewriter::new(df_schema);
+                Ok(conjunct.rewrite(&mut rewriter)?.data)
+            })
+            .collect()
+    }
+
+    /// `pushed` for a file's scan, with `rest` and the shown filter planned for the
+    /// rows that scan returns.
+    fn asked_of_rows(
+        &self,
+        pushed: PushedConjuncts,
+        rest: &[datafusion_expr::Expr],
+        shown: Option<&super::StatementShownFilter>,
+    ) -> crate::provider::Result<DataFusionPositionFilter> {
+        let mut read = rest.to_vec();
+        read.extend(shown.map(|shown| shown.filter().clone()));
         let (_, schema) = self.filtered_delete_projection(&read)?;
-        let filters = Self::build_physical_filters(&rest, &schema)?;
-        let shown = ShownRows::plan(shown.as_ref(), &schema)?;
-        Ok(PositionFilter::DataFusion(DataFusionPositionFilter {
+        let filters = Self::build_physical_filters(rest, &schema)?;
+        let shown = ShownRows::plan(shown, &schema)?;
+        Ok(DataFusionPositionFilter {
             pushed,
             schema,
             filters,
             shown,
-        }))
+        })
+    }
+
+    /// The delete's filters for a data file written without a column its pushed
+    /// conjuncts read: a column the table gained afterwards. Nothing goes into that
+    /// file's scan, which cannot evaluate a conjunct on a column the file does not
+    /// have. `DataFusion` evaluates every conjunct over the file's rows, which read
+    /// the column as NULL, as a scan of the table does.
+    ///
+    /// Asking the rows only the conjuncts Vortex cannot express would match rows a
+    /// pushed conjunct is not TRUE for.
+    fn every_conjunct_asked_of_rows(&self) -> crate::provider::Result<DataFusionPositionFilter> {
+        let df_schema = DFSchema::try_from(self.schema.as_ref().clone())?;
+        let conjuncts = self.coerced_conjuncts(&df_schema)?;
+        self.asked_of_rows(
+            PushedConjuncts::default(),
+            &conjuncts,
+            self.coerced_shown_filter()?.as_ref(),
+        )
     }
 
     /// The file-local positions of the rows of one data file that `filter` matches,
@@ -878,11 +953,41 @@ impl CayenneDeletionSink {
     /// The delete's shown filter is asked of the matched rows, and only of
     /// them. A column of its that the file was written without is NULL in every
     /// row, as a scan of the table reads it.
+    ///
+    /// A file written without a column the pushed conjuncts read is asked
+    /// `every_conjunct` in place of `filter`
+    /// ([`Self::every_conjunct_asked_of_rows`]).
     async fn scan_file_for_filter_matches(
         &self,
         file: &ObjectMeta,
         vortex_session: &VortexSession,
         object_store: &Arc<dyn ObjectStore>,
+        filter: &DataFusionPositionFilter,
+        every_conjunct: &EveryConjunct,
+    ) -> crate::provider::Result<FileMatches> {
+        let vxf = vortex_datafusion::open_object_meta(vortex_session, object_store, file)
+            .await
+            .map_err(|e| Error::Vortex {
+                operation: "open vortex file for filtered deletion scan",
+                table: self.table_metadata.table_name.clone(),
+                source: Box::new(e),
+            })?;
+        let filter = if filter.pushed.read_a_column_not_in(vxf.dtype()) {
+            every_conjunct.planned_for(self).await?
+        } else {
+            filter
+        };
+        self.filter_matches_in_file(file, vortex_session, &vxf, filter)
+            .await
+    }
+
+    /// [`Self::scan_file_for_filter_matches`] for the open data file `vxf`, which has
+    /// every column the pushed conjuncts of `filter` read.
+    async fn filter_matches_in_file(
+        &self,
+        file: &ObjectMeta,
+        vortex_session: &VortexSession,
+        vxf: &vortex::file::VortexFile,
         filter: &DataFusionPositionFilter,
     ) -> crate::provider::Result<FileMatches> {
         use vortex::dtype::Nullability;
@@ -906,13 +1011,6 @@ impl CayenneDeletionSink {
                 .map(|deletion_vector| deletion_vector.access_plan())
         };
 
-        let vxf = vortex_datafusion::open_object_meta(vortex_session, object_store, file)
-            .await
-            .map_err(|e| Error::Vortex {
-                operation: "open vortex file for filtered deletion scan",
-                table: table_name.clone(),
-                source: Box::new(e),
-            })?;
         let row_count = vxf.row_count();
 
         // The filter's columns, then each row's file-local position under a name no
@@ -966,7 +1064,7 @@ impl CayenneDeletionSink {
         if let Some(access_plan) = already_deleted {
             scan_builder = access_plan.apply_to_builder(scan_builder);
         }
-        if let Some(pushed) = &filter.pushed {
+        if let Some(pushed) = &filter.pushed.expression {
             let pushed = pushed.bind(vxf.dtype()).map_err(|e| Error::Vortex {
                 operation: "bind vortex filtered deletion scan filter",
                 table: table_name.clone(),
@@ -1789,8 +1887,8 @@ impl RemovedFiles {
 /// How a position-based delete finds the rows its filters match in one data file.
 enum PositionFilter {
     /// Every conjunct is pushed into the file's Vortex scan, which then yields only
-    /// the positions of the rows it matches. `None` matches every row.
-    Vortex(Option<vortex::expr::Expression>),
+    /// the positions of the rows it matches. No conjunct matches every row.
+    Vortex(PushedConjuncts),
     /// Some conjunct is not pushed (Vortex cannot express it, as a cast from a string
     /// column to a timestamp, or would evaluate it differently, as a comparison of two
     /// float columns): the pushed conjuncts go into the scan, and `DataFusion`
@@ -1798,11 +1896,58 @@ enum PositionFilter {
     DataFusion(DataFusionPositionFilter),
 }
 
+/// The conjuncts of a delete that go into a file's Vortex scan.
+#[derive(Default)]
+struct PushedConjuncts {
+    /// The conjuncts joined by `AND`; `None` when there are none.
+    expression: Option<vortex::expr::Expression>,
+    /// The columns the conjuncts read.
+    reads: Vec<String>,
+}
+
+impl PushedConjuncts {
+    /// Whether a data file of the type `file` was written without a column the
+    /// conjuncts read. Such a file's scan cannot evaluate them.
+    fn read_a_column_not_in(&self, file: &vortex::dtype::DType) -> bool {
+        file.as_struct_fields_opt().is_some_and(|stored| {
+            reads_a_column_not_stored(&self.reads, |column| {
+                stored
+                    .names()
+                    .iter()
+                    .any(|stored| stored.as_ref() == column)
+            })
+        })
+    }
+}
+
+/// Whether `reads` names a column that `stores` does not answer for.
+fn reads_a_column_not_stored(reads: &[String], stores: impl Fn(&str) -> bool) -> bool {
+    reads.iter().any(|column| !stores(column))
+}
+
+/// [`CayenneDeletionSink::every_conjunct_asked_of_rows`], planned once for a
+/// delete: at the first data file that needs it.
+#[derive(Default)]
+struct EveryConjunct {
+    planned: tokio::sync::OnceCell<DataFusionPositionFilter>,
+}
+
+impl EveryConjunct {
+    async fn planned_for(
+        &self,
+        sink: &CayenneDeletionSink,
+    ) -> crate::provider::Result<&DataFusionPositionFilter> {
+        self.planned
+            .get_or_try_init(|| async { sink.every_conjunct_asked_of_rows() })
+            .await
+    }
+}
+
 /// A delete's filters split for a file scan: the conjuncts Vortex can express go
 /// into the scan, and `DataFusion` evaluates the rest over the rows it returns.
 struct DataFusionPositionFilter {
-    /// The conjuncts Vortex can express, joined by `AND`; `None` when there are none.
-    pushed: Option<vortex::expr::Expression>,
+    /// The conjuncts Vortex can express.
+    pushed: PushedConjuncts,
     /// The columns the remaining conjuncts read, with the table's types.
     schema: SchemaRef,
     /// The remaining conjuncts, planned against `schema`.
@@ -2361,6 +2506,31 @@ mod tests {
     }
 
     // ── build_vortex_filter integration ─────────────────────────────────
+
+    /// A data file of `id` and `v` keeps the pushed conjuncts of a delete unless they
+    /// read a column the file was written without.
+    #[test]
+    fn a_file_keeps_the_pushed_conjuncts_unless_they_read_a_column_it_was_written_without() {
+        let stores = |column: &str| ["id", "v"].contains(&column);
+        let reads =
+            |columns: &[&str]| -> Vec<String> { columns.iter().map(ToString::to_string).collect() };
+        for (pushed, not_stored) in [
+            (reads(&[]), false),
+            (reads(&["id"]), false),
+            (reads(&["id", "v"]), false),
+            (reads(&["w"]), true),
+            (reads(&["id", "w"]), true),
+            (reads(&["w", "id"]), true),
+            // A column's name is matched exactly, as the file's scan matches it.
+            (reads(&["ID"]), true),
+        ] {
+            assert_eq!(
+                reads_a_column_not_stored(&pushed, stores),
+                not_stored,
+                "pushed conjuncts that read {pushed:?}"
+            );
+        }
+    }
 
     #[test]
     fn build_filter_empty_returns_none() {
