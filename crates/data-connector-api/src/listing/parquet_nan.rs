@@ -56,6 +56,7 @@ use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::parquet::basic::{LogicalType, SortOrder, Type as ParquetType};
 use datafusion::parquet::errors::Result as ParquetResult;
 use datafusion::parquet::file::metadata::ParquetMetaData;
+use datafusion::parquet::file::statistics::Statistics as ParquetStatistics;
 use datafusion::parquet::schema::types::{ColumnDescPtr, ColumnDescriptor};
 use datafusion::physical_expr::expressions::{CastExpr, Column};
 use datafusion::physical_expr::projection::ProjectionExprs;
@@ -422,6 +423,38 @@ fn drop_bounds_in_another_order(
 fn is_time_of_other_zone(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Timestamp(_, Some(zone))
         if !matches!(zone.as_ref(), "UTC" | "+00:00" | "Z"))
+}
+
+/// Drop min/max on columns with a row group that does not have them.
+///
+/// Writers leave out the bounds of long values. `DataFusion` then takes those of
+/// the other row groups for the whole file.
+fn drop_incomplete_bounds(
+    mut statistics: Statistics,
+    table_schema: &Schema,
+    footer: &ParquetMetaData,
+) -> Statistics {
+    let leaves = footer.file_metadata().schema_descr().columns();
+    for (index, leaf) in leaves.iter().enumerate() {
+        let is_incomplete = footer.row_groups().iter().any(|row_group| {
+            let column = row_group.column(index);
+            let bounds = column.statistics();
+            let has_bounds = bounds.is_some_and(|bounds| {
+                bounds.min_bytes_opt().is_some() && bounds.max_bytes_opt().is_some()
+            });
+            let nulls = bounds.and_then(ParquetStatistics::null_count_opt);
+            !has_bounds && nulls != u64::try_from(column.num_values()).ok()
+        });
+        if is_incomplete
+            && let Some(name) = leaf.path().parts().first()
+            && let Some((field, _)) = table_schema.column_with_name(name)
+            && let Some(column) = statistics.column_statistics.get_mut(field)
+        {
+            column.min_value = Precision::Absent;
+            column.max_value = Precision::Absent;
+        }
+    }
+    statistics
 }
 
 /// Drop min/max on columns that the scan shifts into the time zone of the table.
@@ -1076,6 +1109,7 @@ impl FileFormat for NanSafeParquetFormat {
             &table_schema,
         );
         let statistics = drop_bounds_in_another_order(statistics, &table_schema, &footer);
+        let statistics = drop_incomplete_bounds(statistics, &table_schema, &footer);
         let statistics = drop_shifted_bounds(statistics, &table_schema, &footer);
         let statistics = drop_null_bounds(statistics);
         let ordering = ordering

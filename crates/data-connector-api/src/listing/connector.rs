@@ -5691,6 +5691,80 @@ mod tests {
         }
     }
 
+    /// The bounds of some row groups are not those of the file.
+    #[tokio::test]
+    async fn listing_parquet_does_not_use_the_bounds_of_some_row_groups() {
+        use arrow::array::{ArrayRef, StringArray};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::metadata::{
+            ParquetMetaDataReader, ParquetMetaDataWriter, SortingColumn,
+        };
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (index, values) in [vec!["1", "2", "4"], vec!["2", "3"]]
+            .into_iter()
+            .enumerate()
+        {
+            let values = Arc::new(StringArray::from(values)) as ArrayRef;
+            let batch = RecordBatch::try_from_iter([("v", values)]).expect("batch");
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2))
+                .set_sorting_columns(Some(vec![SortingColumn {
+                    column_idx: 0,
+                    descending: false,
+                    nulls_first: false,
+                }]))
+                .build();
+            let mut file = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).expect("writer");
+            writer.write(&batch).expect("write parquet");
+            writer.close().expect("close parquet");
+
+            let mut metadata = ParquetMetaDataReader::new()
+                .parse_and_finish(&bytes::Bytes::from(file.clone()))
+                .expect("footer")
+                .into_builder();
+            let row_groups = metadata.take_row_groups().into_iter().enumerate();
+            let row_groups = row_groups.map(|(group, row_group)| {
+                let column = row_group.column(0).clone().into_builder();
+                let column = if group > 0 {
+                    column.clear_statistics()
+                } else {
+                    column
+                };
+                row_group
+                    .into_builder()
+                    .set_column_metadata(vec![column.build().expect("column")])
+                    .build()
+                    .expect("row group")
+            });
+            let metadata = metadata.set_row_groups(row_groups.collect()).build();
+            let length = file[file.len() - 8..][..4]
+                .try_into()
+                .expect("footer length");
+            file.truncate(file.len() - 8 - u32::from_le_bytes(length) as usize);
+            ParquetMetaDataWriter::new(&mut file, &metadata)
+                .finish()
+                .expect("write footer");
+            std::fs::write(dir.path().join(format!("{index}.parquet")), file).expect("write file");
+        }
+
+        let config = datafusion::prelude::SessionConfig::new().with_target_partitions(1);
+        let ctx = SessionContext::new_with_config(config);
+        let options = ListingOptions::new(listing_parquet_format(TableParquetOptions::default()));
+        ctx.register_listing_table("t", dir.path().display().to_string(), options, None, None)
+            .await
+            .expect("register the table");
+        for (sql, expected) in [
+            ("SELECT v FROM t ORDER BY v LIMIT 3", &["1", "2", "2"][..]),
+            ("SELECT max(v) FROM t", &["4"]),
+        ] {
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), expected, "{sql}");
+        }
+    }
+
     /// Files of old writers have only the deprecated bounds, which compare as
     /// signed. Those of strings and unsigned integers prune nothing and answer
     /// no `max`; signed integers and booleans still prune.
