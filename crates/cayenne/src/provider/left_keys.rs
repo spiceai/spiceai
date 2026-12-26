@@ -141,7 +141,8 @@ mod tests {
         assert_eq!(left.keys.len(), 1, "only the second one needs its key");
 
         let unknown = left.note_unknown();
-        left.note((0..MAX_BYTES / size_of::<(u128, u64)>() + 1).map(|key| key as u128));
+        let too_many = MAX_BYTES / size_of::<(u128, u64)>() + 1;
+        left.note((0..too_many).map(|key| key as u128));
         left.take_back(unknown);
         assert!(left.any_key_since(&second) && left.keys.capacity() == 0);
         let third = left.begin();
