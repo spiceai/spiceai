@@ -1,4 +1,70 @@
 {
+  "adbc-insert-column-defaults": [
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO duck_required (id) VALUES (1)",
+      "kind": "error",
+      "signature": "Spice rejected the statement: 400 Bad Request: External error: Internal: Failed to append: NOT NULL constraint failed: required.n (sqlstate: 00000, vendor_code: -2147483648)",
+      "group": "other"
+    },
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO lite_required (id) VALUES (1)",
+      "kind": "error",
+      "signature": "Spice rejected the statement: 400 Bad Request: External error: Internal: failed to execute: NOT NULL constraint failed: required.n",
+      "group": "other"
+    },
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "query: SELECT * FROM duck_defaults ORDER BY id",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"name\", row_number: 1, expected: \"\\\"dflt\\\"\", actual: \"None\" }",
+      "group": "other"
+    },
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "query: SELECT * FROM lite_defaults ORDER BY id",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"name\", row_number: 1, expected: \"\\\"dflt\\\"\", actual: \"None\" }",
+      "group": "other"
+    },
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "source-query: {\"duck\":\"SELECT * FROM defaults ORDER BY id\"} #2",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"1\"), None, None], [Some(\"2\"), None, None], [Some(\"10\"), Some(\"dflt\"), Some(\"7\")], [Some(\"11\"), None, Some(\"7\")]], expected [[Some(\"1\"), Some(\"dflt\"), Some(\"7\")], [Some(\"2\"), None, Some(\"7\")], [Some(\"10\"), Some(\"dflt\"), Some(\"7\")], [Some(\"11\"), None, Some(\"7\")]]",
+      "group": "other"
+    },
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "source-query: {\"lite\":\"SELECT * FROM defaults ORDER BY id\"} #2",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"1\"), None, None], [Some(\"2\"), None, None], [Some(\"10\"), Some(\"dflt\"), Some(\"7\")], [Some(\"11\"), None, Some(\"7\")]], expected [[Some(\"1\"), Some(\"dflt\"), Some(\"7\")], [Some(\"2\"), None, Some(\"7\")], [Some(\"10\"), Some(\"dflt\"), Some(\"7\")], [Some(\"11\"), None, Some(\"7\")]]",
+      "group": "other"
+    },
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "source-query: {\"duck\":\"SELECT * FROM required ORDER BY id\"}",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"10\"), Some(\"7\")]], expected [[Some(\"1\"), Some(\"7\")], [Some(\"10\"), Some(\"7\")]]",
+      "group": "other"
+    },
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "source-query: {\"lite\":\"SELECT * FROM required ORDER BY id\"}",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"10\"), Some(\"7\")]], expected [[Some(\"1\"), Some(\"7\")], [Some(\"10\"), Some(\"7\")]]",
+      "group": "other"
+    }
+  ],
   "localpod-follow": [
     {
       "run": "localpod-follow",

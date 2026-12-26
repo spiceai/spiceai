@@ -73,6 +73,10 @@ impl AcceleratedStore for CayenneStore {
         self.0.refuses_work_until_reload()
     }
 
+    fn opened_before_takeover(&self) -> bool {
+        self.0.write_gate().opened_before_takeover()
+    }
+
     fn reload_after_failed_change(&self) -> bool {
         self.0.reload_after_failed_change()
     }

@@ -1,4 +1,112 @@
 {
+  "adbc-duckdb-rejected-insert-reported-written": [
+    {
+      "run": "adbc-duckdb-rejected-insert-reported-written[ver=1.5.2]",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO keyed VALUES (200, 'kept?'), (1, 'dup')",
+      "kind": "error",
+      "signature": "the statement succeeded, but the script expected an error: [{\"count\":2}]",
+      "group": "duckdb"
+    },
+    {
+      "run": "adbc-duckdb-rejected-insert-reported-written[ver=1.5.2]",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO required VALUES (2, NULL)",
+      "kind": "error",
+      "signature": "the statement succeeded, but the script expected an error: [{\"count\":1}]",
+      "group": "duckdb"
+    },
+    {
+      "run": "adbc-duckdb-rejected-insert-reported-written[ver=1.5.6]",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO keyed VALUES (200, 'kept?'), (1, 'dup')",
+      "kind": "error",
+      "signature": "the statement succeeded, but the script expected an error: [{\"count\":2}]",
+      "group": "duckdb"
+    },
+    {
+      "run": "adbc-duckdb-rejected-insert-reported-written[ver=1.5.6]",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO required VALUES (2, NULL)",
+      "kind": "error",
+      "signature": "the statement succeeded, but the script expected an error: [{\"count\":1}]",
+      "group": "duckdb"
+    }
+  ],
+  "duckdb-hugeint-beyond-38-digits": [
+    {
+      "run": "duckdb-hugeint-beyond-38-digits",
+      "who": "federated",
+      "key": "query: SELECT id, h FROM huge ORDER BY id",
+      "kind": "error",
+      "signature": "Failed to type the oracle's column 'h' as Decimal128(38, 0): Invalid argument error: 170141183460469231731687303715884105727 is too large to store in a Decimal128 of precision 38. Max is 99999999999999999999999999999999999999",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-hugeint-beyond-38-digits",
+      "who": "federated",
+      "key": "query: SELECT id, uh FROM huge ORDER BY id",
+      "kind": "error",
+      "signature": "Failed to type the oracle's column 'uh' as Decimal128(38, 0): Cast error: Cannot cast string '340282366920938463463374607431768211455' to value of Decimal128(38, 10) type",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-hugeint-beyond-38-digits",
+      "who": "federated",
+      "key": "query: SELECT id FROM huge WHERE h >= 100000000000000000000000000000000000000 ORDER BY id",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 2, actual: 3 }",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-hugeint-beyond-38-digits",
+      "who": "cayenne",
+      "key": "query: SELECT count(*) FROM huge",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for huge: Acceleration not ready; loading initial data for huge",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-hugeint-beyond-38-digits",
+      "who": "cayenne",
+      "key": "query: SELECT id, h, uh FROM huge WHERE id = 1",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for huge: Acceleration not ready; loading initial data for huge",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-hugeint-beyond-38-digits",
+      "who": "cayenne",
+      "key": "query: SELECT id, h FROM huge ORDER BY id",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for huge: Acceleration not ready; loading initial data for huge",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-hugeint-beyond-38-digits",
+      "who": "cayenne",
+      "key": "query: SELECT id, uh FROM huge ORDER BY id",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for huge: Acceleration not ready; loading initial data for huge",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-hugeint-beyond-38-digits",
+      "who": "cayenne",
+      "key": "query: SELECT id FROM huge WHERE h >= 100000000000000000000000000000000000000 ORDER BY id",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Cast error: Cannot cast to Decimal128(38, 15). Overflowing on 1e38: Cast error: Cannot cast to Decimal128(38, 15). Overflowing on 1e38",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-hugeint-beyond-38-digits",
+      "who": "cayenne",
+      "key": "query: SELECT id FROM huge WHERE uh > 99999999999999999999999999999999999999 ORDER BY id",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Cast error: Cannot cast to Decimal128(38, 15). Overflowing on 1e38: Cast error: Cannot cast to Decimal128(38, 15). Overflowing on 1e38",
+      "group": "duckdb"
+    }
+  ],
   "duckdb-types-known": [
     {
       "run": "duckdb-types-known",

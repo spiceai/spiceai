@@ -1,0 +1,149 @@
+name: iceberg-access-refused
+duration: 5s
+description: >
+  An Iceberg catalog whose service refuses Spice's credentials is reported with
+  the reason the service gave and the parameters to change: a rejected token, an
+  identity without access, and a rejected OAuth2 credential, which is not
+  reported as invalid table data. A credential the service repeats in its
+  answer is not shown. A server error stays an unknown error. When
+  the object store refuses the credentials, or the catalog stops accepting the
+  token after it loaded, the query fails with an error that names the table and
+  the parameters. The catalog loads and the query runs once the service accepts
+  the request. Mock servers stand in for the catalog and the object store.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: iceberg-access-refused
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  catalogs:
+    - { from: 'iceberg:${sources.api.url}/token/v1/namespaces', name: bad_token, params: { iceberg_token: test } }
+    - { from: 'iceberg:${sources.api.url}/denied/v1/namespaces', name: denied, params: { iceberg_token: test } }
+    - { from: 'iceberg:${sources.api.url}/oauth/v1/namespaces', name: bad_oauth2, params: { iceberg_oauth2_credential: 'id:test' } }
+    # The service repeats these credentials in its answer.
+    - { from: 'iceberg:${sources.api.url}/echo/v1/namespaces', name: echoed, params: { iceberg_token: 'CANARYq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zp..' } }
+    - { from: 'iceberg:${sources.api.url}/echo-oauth/v1/namespaces', name: echoed_oauth2, params: { iceberg_oauth2_credential: 'CANARYsecret ' } }
+    - { from: 'iceberg:${sources.api.url}/server/v1/namespaces', name: server_error, params: { iceberg_token: test } }
+    - from: 'iceberg:${sources.api.url}/good/v1/namespaces'
+      name: ice
+      params:
+        iceberg_token: test
+        iceberg_s3_endpoint: '${sources.api.url}'
+        iceberg_s3_region: us-east-1
+        iceberg_s3_access_key_id: test
+        iceberg_s3_secret_access_key: test
+
+steps:
+  - source-exec:
+      api:
+        # Cloudflare R2 answers in plain text.
+        - |
+          path: /token/v1/config
+          status: 401
+          headers: { content-type: text/plain }
+          body: 'Unauthorized'
+        - |
+          path: /denied/v1/config
+          status: 403
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Principal lacks LIST_NAMESPACES","type":"ForbiddenException","code":403}}'
+        - |
+          path: /oauth/v1/oauth/tokens
+          status: 401
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Credentials given were invalid.","type":"NotAuthorizedException","code":401}}'
+        - |
+          path: /echo/v1/config
+          status: 401
+          headers: { content-type: text/plain }
+          body: 'Invalid bearer token: CANARYq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zp..'
+        - |
+          path: /echo-oauth/v1/oauth/tokens
+          status: 401
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Unknown client: CANARYsecret ","type":"NotAuthorizedException","code":401}}'
+        - |
+          path: /server/v1/config
+          status: 500
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"status: 401 Unauthorized","type":"InternalServerError","code":500}}'
+        - |
+          path: /good/v1/config
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"defaults":{},"overrides":{}}'
+        - |
+          path: /good/v1/namespaces
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"namespaces":[["sales"]]}'
+        - |
+          path: /good/v1/namespaces/sales/tables
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"identifiers":[{"namespace":["sales"],"name":"orders"}]}'
+        - |
+          path: /good/v1/namespaces/sales/tables/orders
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"metadata-location":"s3://warehouse/sales/orders/metadata/v1.metadata.json","metadata":{"format-version":2,"table-uuid":"11111111-2222-4333-8444-555555555555","location":"s3://warehouse/sales/orders","last-sequence-number":1,"last-updated-ms":1750000000000,"last-column-id":1,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}],"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"last-partition-id":999,"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],"properties":{},"current-snapshot-id":7,"snapshots":[{"snapshot-id":7,"sequence-number":1,"timestamp-ms":1750000000000,"manifest-list":"s3://warehouse/sales/orders/metadata/snap-7.avro","summary":{"operation":"append"},"schema-id":0}],"refs":{"main":{"snapshot-id":7,"type":"branch"}},"snapshot-log":[],"metadata-log":[]},"config":{}}'
+        - |
+          path: /warehouse/sales/orders/metadata/snap-7.avro
+          status: 403
+          headers: { content-type: application/xml }
+          body: '<?xml version="1.0" encoding="UTF-8"?><Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match the signature you provided.</Message></Error>'
+  - start: { ready: false }
+
+  - assert-log:
+      contains:
+        - "Failed to setup the catalog bad_token \\(iceberg\\)\\. The Iceberg catalog did not accept the credentials \\(HTTP 401\\): Unauthorized\\. Verify the credentials: `iceberg_token` or `iceberg_oauth2_credential`, or the AWS credentials when `iceberg_sigv4_enabled` is set\\. See: https://spiceai\\.org/docs/components/catalogs/iceberg"
+        - "Failed to setup the catalog denied \\(iceberg\\)\\. The Iceberg catalog denied access \\(HTTP 403\\): Principal lacks LIST_NAMESPACES\\. Grant the configured identity access to the catalog's namespaces and tables, or change the credentials: `iceberg_token` or `iceberg_oauth2_credential`, or the AWS credentials when `iceberg_sigv4_enabled` is set\\. See: https://spiceai\\.org/docs/components/catalogs/iceberg"
+        - "Failed to setup the catalog bad_oauth2 \\(iceberg\\)\\. The Iceberg catalog did not accept the credentials \\(HTTP 401\\): Credentials given were invalid\\. Verify the credentials: `iceberg_token` or `iceberg_oauth2_credential`, or the AWS credentials when `iceberg_sigv4_enabled` is set\\. See: https://spiceai\\.org/docs/components/catalogs/iceberg"
+        - "Failed to setup the catalog server_error \\(iceberg\\)\\. An unknown error occurred while interacting with the Iceberg catalog"
+        # An echoed credential is redacted, or its reason left out, whatever its length and last characters.
+        - "Failed to setup the catalog echoed \\(iceberg\\)\\. The Iceberg catalog did not accept the credentials \\(HTTP 401\\): Invalid bearer token: \\*\\*\\*"
+        - "Failed to setup the catalog echoed_oauth2 \\(iceberg\\)\\. The Iceberg catalog did not accept the credentials \\(HTTP 401\\)"
+      lacks: ['The data in the Iceberg table is invalid', CANARY]
+    eventually: 30s
+
+  # The object store refuses the credentials.
+  - query: SELECT * FROM ice.sales.orders
+    expect-error: "Failed to read the Iceberg table 'ice.sales.orders'. The object store denied access to the table's files (SignatureDoesNotMatch). Verify that `iceberg_s3_access_key_id` and `iceberg_s3_secret_access_key`, or the IAM role, can read them. If the catalog supplies the storage credentials, grant the access there. See: https://spiceai.org/docs/components/data-connectors/iceberg"
+    eventually: 30s
+
+  # The catalog stops accepting the token after it loaded.
+  - source-exec:
+      api:
+        - |
+          path: /good/v1/namespaces/sales/tables/orders
+          status: 401
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"The access token expired","type":"NotAuthorizedException","code":401}}'
+  - query: SELECT * FROM ice.sales.orders
+    expect-error: "Failed to read the Iceberg table 'ice.sales.orders'. The Iceberg catalog did not accept the credentials (HTTP 401): The access token expired. Verify the credentials: `iceberg_token` or `iceberg_oauth2_credential`"
+
+  # Once the service accepts the token, the catalog loads by itself.
+  - source-exec:
+      api:
+        - |
+          path: /token/v1/config
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"defaults":{},"overrides":{}}'
+        - |
+          path: /token/v1/namespaces
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"namespaces":[["late"]]}'
+        - |
+          path: /token/v1/namespaces/late/tables
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"identifiers":[]}'
+  - assert-log: { contains: ['Registered catalog .?bad_token'] }
+    eventually: 60s

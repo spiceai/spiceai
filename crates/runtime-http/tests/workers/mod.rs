@@ -24,7 +24,7 @@ use snafu::ResultExt;
 use spicepod::component::dataset::Dataset;
 use spicepod::component::model::Model;
 use spicepod::component::runtime::{Runtime as SpicepodRuntime, TaskHistory};
-use spicepod::component::worker::{LoadBalanceParams, RouterConfig, Worker};
+use spicepod::component::worker::Worker;
 use spicepod::param::Params;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,7 +37,7 @@ use crate::utils::{
 };
 use crate::{DEFAULT_TRACING_MODELS, init_tracing};
 
-fn create_loadbalance_worker(name: &str, models: &[&str], cron: &str, prompt: &str) -> Worker {
+fn create_prompt_worker(name: &str, model: &str, cron: &str, prompt: &str) -> Worker {
     let mut params = HashMap::new();
     params.insert("prompt".to_string(), prompt.into());
 
@@ -45,14 +45,7 @@ fn create_loadbalance_worker(name: &str, models: &[&str], cron: &str, prompt: &s
         name: name.to_string(),
         description: None,
         params,
-        load_balance: Some(LoadBalanceParams {
-            routing: models
-                .iter()
-                .map(|m| RouterConfig::RoundRobin {
-                    from: (*m).to_string(),
-                })
-                .collect(),
-        }),
+        model: Some(model.to_string()),
         cron: Some(cron.to_string()),
         sql: None,
     }
@@ -63,7 +56,7 @@ fn create_sql_worker(name: &str, sql: &str, cron: &str) -> Worker {
         name: name.to_string(),
         description: None,
         params: HashMap::new(),
-        load_balance: None,
+        model: None,
         cron: Some(cron.to_string()),
         sql: Some(sql.to_string()),
     }
@@ -95,9 +88,9 @@ async fn test_worker_with_cron() -> Result<(), anyhow::Error> {
             let app = AppBuilder::new("test_worker_with_cron")
                 .with_dataset(ds_tpcds_item)
                 .with_model(model)
-                .with_worker(create_loadbalance_worker(
+                .with_worker(create_prompt_worker(
                     "cron_scheduled",
-                    &["4o-mini"],
+                    "4o-mini",
                     "*/30 * * * * *",
                     "Using the SQL tool, count the number of records in the item table.",
                 ))

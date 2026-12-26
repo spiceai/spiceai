@@ -44,7 +44,7 @@ pub struct WorkerInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
-    /// Whether this worker can be used as an LLM model
+    /// Whether this worker sends scheduled prompts to a chat model or route
     pub is_llm: bool,
 
     /// The status of the worker (e.g., `Ready`, `Initializing`, `Error`)
