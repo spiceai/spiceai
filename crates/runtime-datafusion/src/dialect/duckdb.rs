@@ -243,11 +243,6 @@ fn screen_regexp_pattern(pattern: &str) -> Result<regex_syntax::ast::Ast, Patter
     re2::engine_neutral_ast(pattern).map_err(PatternRefusal::Syntax)
 }
 
-/// Whether [`screen_regexp_pattern`] accepts `pattern`.
-pub(super) fn regexp_pattern_is_renderable(pattern: &str) -> bool {
-    screen_regexp_pattern(pattern).is_ok()
-}
-
 /// The kernel's translation of a parsed pattern, or `None` where it rejects it.
 fn translate(pattern: &str, ast: &regex_syntax::ast::Ast) -> Option<regex_syntax::hir::Hir> {
     regex_syntax::hir::translate::Translator::new()

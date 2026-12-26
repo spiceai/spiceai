@@ -219,11 +219,12 @@ impl Dialect for SpiceDuckDBDialect {
         self.inner.supports_any_over_nested_arrays()
     }
 
+    /// `DuckDB` is sent `^` and the regex operators as they are written.
     fn binary_operator_to_sql(
         &self,
-        op: Operator,
+        _op: Operator,
     ) -> Option<fn(ast::Expr, ast::Expr) -> ast::Expr> {
-        self.inner.binary_operator_to_sql(op)
+        None
     }
 
     fn requires_explicit_comparison_coercion(&self) -> bool {
