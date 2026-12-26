@@ -577,7 +577,7 @@ impl CayenneTableProvider {
         // A write that waits for its record's commit has its sequence and its count
         // in this token: the transaction reads once that write is visible, or it
         // would take the rows from before the write for the ones after it.
-        let staging_clean = earlier_writes.await && staging_clean;
+        let staging_clean = staging_clean && earlier_writes.await;
         TransactionWriteToken {
             stage_seq,
             keys_left,

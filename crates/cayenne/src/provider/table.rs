@@ -1036,6 +1036,9 @@ impl CayenneCdcWrite {
         prepared_append.set_ivm_feed_batches(None);
         let published_live_rows_delta =
             reserved_live_rows_delta.published(prepared_append.apply_under_barrier().await?);
+        // Taken while the append is in flight, so a transaction that begins meets
+        // the one or the other.
+        let turn = Arc::new(PublishTurn::take(&table.scope_append_order));
         let rows = prepared_append.finish().await?;
         record_cayenne_write_phase(table.table_name(), "publish", publish_start);
         let retention_requested = table.has_retention_delete_filters();
@@ -1047,8 +1050,10 @@ impl CayenneCdcWrite {
         let stats = self.stats.take();
         let run = {
             let table = table.clone_for_write_operations();
+            let turn = Arc::clone(&turn);
             Box::pin(async move {
                 table.expire_listing_after_commit();
+                drop(turn);
                 table.schedule_post_write_maintenance(
                     stats,
                     false,
@@ -1064,6 +1069,7 @@ impl CayenneCdcWrite {
             // catalog.
             table.mark_publication_outcome_unknown();
             table.clear_cached_pk_keyset();
+            drop(turn);
         });
         if let Some(run) = crate::catalog::publish_after_commit(run, abandon) {
             run.await;
@@ -4773,6 +4779,9 @@ pub struct CayenneTableProvider {
     /// before an earlier one would show the earlier write's new rows beside
     /// the rows they replace. Shared across writer clones.
     publish_order: Arc<PublishOrder>,
+    /// The appends into the current snapshot whose files wait for their record's
+    /// commit. Only a transaction that begins waits for them.
+    scope_append_order: Arc<PublishOrder>,
     /// Keys that writes whose publish waits for their scope's commit tombstone,
     /// by hold: the deletion index takes them only at the publish, while a later
     /// upsert must treat them as tombstoned already (a re-insert over a
@@ -18582,6 +18591,7 @@ impl CayenneTableProvider {
             inlined_entries_awaiting_publish: Arc::new(ParkingMutex::new(HashMap::new())),
             held_publishes: Arc::new(tokio::sync::watch::Sender::new(UnpublishedScopes::default())),
             publish_order: Arc::new(PublishOrder::default()),
+            scope_append_order: Arc::new(PublishOrder::default()),
             unpublished_key_deletes: Arc::new(ParkingMutex::new(Vec::new())),
             pending_durable_tombstone_flips: Arc::new(ParkingMutex::new(Vec::new())),
             pending_tombstone_deltas: Arc::new(
@@ -21706,6 +21716,7 @@ impl CayenneTableProvider {
             inlined_entries_awaiting_publish: Arc::clone(&self.inlined_entries_awaiting_publish),
             held_publishes: Arc::clone(&self.held_publishes),
             publish_order: Arc::clone(&self.publish_order),
+            scope_append_order: Arc::clone(&self.scope_append_order),
             unpublished_key_deletes: Arc::clone(&self.unpublished_key_deletes),
             pending_durable_tombstone_flips: Arc::clone(&self.pending_durable_tombstone_flips),
             pending_tombstone_deltas: Arc::clone(&self.pending_tombstone_deltas),
@@ -23310,12 +23321,9 @@ impl CayenneTableProvider {
             // Trust the per-key stamps ONLY when the keyset is Exact, the
             // footprint is fully bounded, AND the keyset is not degraded — a
             // dropped / stale / unstamped entry (see `pk_keyset_occ_degraded`)
-            // would otherwise let this check miss a real conflict. A keyset built
-            // while a delete waits for its record's commit still holds its keys.
+            // would otherwise let this check miss a real conflict.
             Some(CachedPkIndex::Exact(keyset))
-                if footprint_complete
-                    && !self.pk_keyset_occ_degraded.load(Ordering::Acquire)
-                    && !self.has_unpublished_deletes() =>
+                if footprint_complete && !self.pk_keyset_occ_degraded.load(Ordering::Acquire) =>
             {
                 footprint.iter().any(|digest| {
                     keyset
@@ -32961,6 +32969,7 @@ impl CayenneTableProvider {
                     // dropped during it, leaves the table refusing work until it is
                     // reloaded.
                     let fence = RefuseWorkUnlessReloaded(Some(self));
+                    self.count_keys_left();
                     self.refresh_deletion_cache()
                         .await
                         .map_err(|source| Error::Catalog { source })?;
@@ -50795,29 +50804,25 @@ impl CayenneTableProvider {
             .collect()
     }
 
-    /// Whether a delete waits for its record's commit: until it publishes, a
-    /// primary-key index built from the visible rows still holds its keys.
-    fn has_unpublished_deletes(&self) -> bool {
-        let holds = self.unpublished_key_deletes.lock();
-        holds
-            .iter()
-            .any(|(_, keys)| keys.kind == UnpublishedKeyDeleteKind::Delete)
-    }
-
     /// Waits until every write that has taken its turn to publish by now has
     /// published or been abandoned; `false` after [`STAGED_WRITE_DRAIN_TIMEOUT`].
-    /// Call it under the write lock, which writes take their turns under, and wait
-    /// without it: a write may need it again before its record commits.
+    /// Call it under the write lock, once no staging append is in flight: a write
+    /// takes its turn under that lock or while its append is in flight. Wait
+    /// without the lock: a write may need it again before its record commits.
     pub(crate) fn writes_so_far_published(
         &self,
     ) -> impl std::future::Future<Output = bool> + Send + 'static {
-        let order = Arc::clone(&self.publish_order);
-        let next = order.next.load(Ordering::Acquire);
+        let orders = [&self.publish_order, &self.scope_append_order]
+            .map(|order| (Arc::clone(order), order.next.load(Ordering::Acquire)));
         async move {
-            let mut ended = order.ended.subscribe();
-            let published = ended.wait_for(|(through, _)| *through + 1 >= next);
-            let waited = tokio::time::timeout(STAGED_WRITE_DRAIN_TIMEOUT, published).await;
-            matches!(waited, Ok(Ok(_)))
+            let published = async {
+                for (order, next) in orders {
+                    order.wait_for_turns_before(next).await;
+                }
+            };
+            tokio::time::timeout(STAGED_WRITE_DRAIN_TIMEOUT, published)
+                .await
+                .is_ok()
         }
     }
 
@@ -67346,6 +67351,14 @@ impl Default for PublishOrder {
     }
 }
 
+impl PublishOrder {
+    async fn wait_for_turns_before(&self, turn: u64) {
+        let mut ended = self.ended.subscribe();
+        // The sender lives in `self`, so it never closes.
+        let _ = ended.wait_for(|(through, _)| *through + 1 >= turn).await;
+    }
+}
+
 /// An inline entry a committed record added, for a caller that publishes it
 /// under fences it holds
 /// ([`CayenneTableProvider::publish_inline_appends_under_held_fence`]).
@@ -67397,11 +67410,7 @@ impl PublishTurn {
 
     /// Wait until every earlier turn has ended.
     async fn wait(&self) {
-        let mut ended = self.order.ended.subscribe();
-        // The sender lives in `order`, which this turn holds, so it never closes.
-        let _ = ended
-            .wait_for(|(through, _)| *through + 1 >= self.turn)
-            .await;
+        self.order.wait_for_turns_before(self.turn).await;
     }
 }
 
@@ -67920,6 +67929,8 @@ impl CayenneTableProvider {
         .with_scan_input_version(Arc::clone(&self.scan_input_version))
         .with_owner(self.clone_for_write());
 
+        // Position deletes draw no sequence.
+        self.count_keys_left();
         let deleted = sink
             .delete_by_key_hash_probe(&ctx, &all_tables, matched_keys, key_columns)
             .await

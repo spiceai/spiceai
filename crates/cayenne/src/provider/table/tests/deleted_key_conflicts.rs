@@ -122,6 +122,19 @@ struct Table {
 
 impl Table {
     async fn create(rows: Rows, upsert: bool, deleter: Option<Deleter>) -> Self {
+        Self::create_with(rows, vec!["id".to_string()], upsert, deleter).await
+    }
+
+    async fn create_without_key(rows: Rows) -> Self {
+        Self::create_with(rows, vec![], false, None).await
+    }
+
+    async fn create_with(
+        rows: Rows,
+        primary_key: Vec<String>,
+        upsert: bool,
+        deleter: Option<Deleter>,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path().to_str().expect("UTF-8 path").to_string();
         std::fs::create_dir(dir.path().join("datalake")).expect("datalake directory");
@@ -194,7 +207,7 @@ impl Table {
             .create(CreateTableOptions {
                 table_name: TABLE.to_string(),
                 schema: schema(),
-                primary_key: vec!["id".to_string()],
+                primary_key,
                 on_conflict: upsert.then_some(OnConflict::Upsert(key)),
                 base_path,
                 partition_column: None,
@@ -431,25 +444,26 @@ async fn a_transaction_that_read_a_deleted_row_conflicts() {
                 Deleter::OtherHandle,
                 Deleter::Recovery,
             ] {
-                for (read, indexed, then) in [
-                    (Read::Key(READ), true, Then::Nothing),
-                    (Read::Key(READ), true, Then::InsertsOther),
+                for (read, indexed_again, then) in [
+                    (Read::Key(READ), false, Then::Nothing),
                     (Read::Key(READ), false, Then::InsertsOther),
-                    (Read::Key(READ), true, Then::InsertsAgain),
-                    (Read::All, true, Then::Nothing),
+                    (Read::Key(READ), true, Then::InsertsOther),
+                    (Read::Key(READ), false, Then::InsertsAgain),
+                    (Read::All, false, Then::Nothing),
                 ] {
                     let table = Box::pin(Table::create(rows, upsert, Some(deleter))).await;
                     let txn = table.begin(read).await;
-                    if !indexed {
-                        table.provider.clear_cached_pk_keyset();
-                    }
                     if !Box::pin(table.delete(deleter)).await {
                         continue;
                     }
                     let case = format!(
-                        "{rows:?} upsert={upsert} {deleter:?} {read:?} indexed={indexed} {then:?}"
+                        "{rows:?} upsert={upsert} {deleter:?} {read:?} indexed_again={indexed_again} {then:?}"
                     );
                     assert!(!table.has(READ).await, "{case}: the row is still there");
+                    if indexed_again {
+                        table.provider.clear_cached_pk_keyset();
+                        table.provider.warm_pk_index().await.expect("index");
+                    }
                     Box::pin(table.then(then)).await;
                     cases += 1;
                     if Box::pin(table.commits(txn)).await {
@@ -521,41 +535,63 @@ async fn a_transaction_that_read_an_absent_key_commits() {
     );
 }
 
-/// Rows and changes of the source that wait for their record's commit: whether
-/// the table upserts, and whether the change deletes the row or replaces it.
-const WAITING_CHANGES: [(Rows, bool, bool); 5] = [
-    (Rows::ObjectNativeInline, false, true),
-    (Rows::ObjectNativeInline, true, true),
-    (Rows::ObjectNativeInline, true, false),
-    (Rows::ObjectNativeFiles, false, true),
-    (Rows::ObjectNativeFiles, true, true),
+/// A change of the source that waits for its record's commit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Waiting {
+    Delete,
+    Replace,
+    /// A new row, written to a data file.
+    Append,
+}
+
+const WAITING: [(Rows, bool, Waiting); 6] = [
+    (Rows::ObjectNativeInline, false, Waiting::Delete),
+    (Rows::ObjectNativeInline, true, Waiting::Delete),
+    (Rows::ObjectNativeInline, true, Waiting::Replace),
+    (Rows::ObjectNativeFiles, false, Waiting::Delete),
+    (Rows::ObjectNativeFiles, true, Waiting::Delete),
+    (Rows::ObjectNativeFiles, true, Waiting::Append),
 ];
 
-impl Table {
-    /// Apply a change of the row `READ` that is not visible until
-    /// [`Self::publish`].
-    async fn change_that_waits(&self, deletes: bool) -> crate::catalog::AfterCommit {
+impl Waiting {
+    /// The key it changes, and the row of that key before it.
+    fn key(self) -> (i64, Vec<(i64, i64)>) {
+        match self {
+            Self::Delete | Self::Replace => (READ, vec![(READ, 9)]),
+            Self::Append => (NEVER, vec![]),
+        }
+    }
+
+    /// Apply the change, which is not visible until [`Self::publish`].
+    async fn apply(self, table: &Table) -> crate::catalog::AfterCommit {
+        let (key, before) = self.key();
         let change = Box::pin(async {
-            if deletes {
-                assert!(self.delete(Deleter::Source).await);
-            } else {
-                self.write(&[(READ, 1)]).await;
+            match self {
+                Self::Delete => assert!(table.delete(Deleter::Source).await),
+                Self::Replace => table.write(&[(key, 1)]).await,
+                Self::Append => {
+                    let row = single_batch_stream(id_value_batch(schema(), &[key], &[1]));
+                    let ctx = SessionContext::new().task_ctx();
+                    let write = table.provider.write_cdc_append_stream(row, &ctx).await;
+                    write
+                        .expect("stage the append")
+                        .finish()
+                        .await
+                        .expect("append");
+                }
             }
         });
         let ((), after) = crate::catalog::with_same_record_commits(change).await;
-        assert_eq!(self.row(READ).await, [(READ, 9)], "the change is visible");
+        assert_eq!(table.row(key).await, before, "the change is visible");
         after
     }
 
-    async fn publish(&self, waiting: crate::catalog::AfterCommit) {
-        let record = self.catalog.commit_pending_for(self.provider.table_id());
+    async fn publish(self, table: &Table, after: crate::catalog::AfterCommit) {
+        let (key, before) = self.key();
+        let record = table.catalog.commit_pending_for(table.provider.table_id());
         record.await.expect("commit the record");
-        Box::pin(waiting.run()).await;
-        assert_ne!(
-            self.row(READ).await,
-            [(READ, 9)],
-            "the change is not visible"
-        );
+        Box::pin(after.run()).await;
+        assert_ne!(table.row(key).await, before, "the change is not visible");
     }
 }
 
@@ -564,24 +600,24 @@ impl Table {
 async fn a_transaction_that_read_a_row_a_waiting_change_replaces_conflicts() {
     let mut committed = Vec::new();
     let mut cases = 0;
-    for (rows, upsert, deletes) in WAITING_CHANGES {
+    for (rows, upsert, change) in WAITING {
         for commits_first in [false, true] {
             for indexed_again in [false, true] {
                 let table = Box::pin(Table::create(rows, upsert, None)).await;
-                let txn = table.begin(Read::Key(READ)).await;
-                let waiting = Box::pin(table.change_that_waits(deletes)).await;
+                let txn = table.begin(Read::Key(change.key().0)).await;
+                let after = Box::pin(change.apply(&table)).await;
                 if indexed_again {
                     table.provider.clear_cached_pk_keyset();
                     table.provider.warm_pk_index().await.expect("index");
                 }
                 if !commits_first {
-                    Box::pin(table.publish(waiting)).await;
+                    Box::pin(change.publish(&table, after)).await;
                 }
                 cases += 1;
                 if Box::pin(table.commits(txn)).await {
                     committed.push(format!(
-                        "{rows:?} upsert={upsert} deletes={deletes} \
-                         commits_first={commits_first} indexed_again={indexed_again}"
+                        "{rows:?} upsert={upsert} {change:?} commits_first={commits_first} \
+                         indexed_again={indexed_again}"
                     ));
                 }
             }
@@ -598,20 +634,74 @@ async fn a_transaction_that_read_a_row_a_waiting_change_replaces_conflicts() {
 /// It reads the change, so the change is no conflict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_transaction_begins_once_a_waiting_change_is_visible() {
-    for (rows, upsert, deletes) in WAITING_CHANGES {
-        let case = format!("{rows:?} upsert={upsert} deletes={deletes}");
+    for (rows, upsert, change) in WAITING {
+        if change == Waiting::Append {
+            // In flight until its commit: a transaction that begins meanwhile
+            // conflicts.
+            continue;
+        }
+        let case = format!("{rows:?} upsert={upsert} {change:?}");
         let table = Box::pin(Table::create(rows, upsert, None)).await;
         table.provider.warm_pk_index().await.expect("index");
-        let waiting = Box::pin(table.change_that_waits(deletes)).await;
-        let mut begins = Box::pin(table.begin(Read::Key(READ)));
+        let after = Box::pin(change.apply(&table)).await;
+        let mut begins = Box::pin(table.begin(Read::Key(change.key().0)));
         let early = tokio::time::timeout(Duration::from_millis(50), &mut begins).await;
         assert!(
             early.is_err(),
             "{case}: it began before the change was visible"
         );
-        let (txn, ()) = tokio::join!(begins, Box::pin(table.publish(waiting)));
+        let (txn, ()) = tokio::join!(begins, Box::pin(change.publish(&table, after)));
         assert!(Box::pin(table.commits(txn)).await, "{case}: conflict");
     }
+
+    // Without a primary key, the append is in flight only until its record is
+    // buffered.
+    let table = Box::pin(Table::create_without_key(Rows::ObjectNativeFiles)).await;
+    let after = Box::pin(Waiting::Append.apply(&table)).await;
+    let mut begins = Box::pin(table.provider.transaction_write_token());
+    let early = tokio::time::timeout(Duration::from_millis(50), &mut begins).await;
+    assert!(early.is_err(), "it began before the append was visible");
+    let publish = Box::pin(Waiting::Append.publish(&table, after));
+    let (token, ()) = tokio::join!(begins, publish);
+    assert!(token.staging_clean(), "conflict");
+}
+
+/// A table without a primary key has no index: only its sequence and its count
+/// tell a transaction of a delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_that_read_a_table_without_a_key_conflicts() {
+    let mut committed = Vec::new();
+    for (rows, merge) in [
+        (Rows::Inline, false),
+        (Rows::Inline, true),
+        (Rows::Files, false),
+        (Rows::Files, true),
+        (Rows::Memory, false),
+    ] {
+        let read = Box::pin(Table::create_without_key(rows)).await;
+        let written = Box::pin(Table::create(Rows::Files, true, None)).await;
+        let provider = &read.provider;
+        let txn = written.begin(Read::Key(NEVER)).await;
+        txn.register(
+            provider.table_id().to_string(),
+            provider.transaction_write_token().await,
+            provider.clone_for_write_operations(),
+        );
+        txn.mark_footprint_incomplete(provider.table_id());
+        if merge {
+            let keys = HashSet::from([vec![ScalarValue::Int64(Some(READ))]]);
+            let columns = ["id".to_string()];
+            let deleted = provider.delete_matched_rows_by_key_probe(keys, &columns);
+            assert_eq!(deleted.await.expect("delete"), 1);
+        } else {
+            assert!(read.delete(Deleter::Client(READ)).await);
+        }
+        assert!(!read.has(READ).await, "{rows:?} merge={merge}: still there");
+        if Box::pin(written.commits(txn)).await {
+            committed.push(format!("{rows:?} merge={merge}"));
+        }
+    }
+    assert!(committed.is_empty(), "no conflict: {committed:?}");
 }
 
 /// The keys are indexed again between a delete's start and its turn at the write
