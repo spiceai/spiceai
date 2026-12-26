@@ -1452,6 +1452,65 @@ mod tests {
         );
     }
 
+    /// The comparison of a whole-number epoch column with a bound at a unit
+    /// and between two units, for each operator, each side of 1970, in
+    /// seconds and in milliseconds. A whole number is after a bound when it
+    /// is after the unit at or below the bound, and at or before it when it
+    /// is at or before that unit; it is at or after a bound when it is at or
+    /// after the unit at or above the bound, and before it when it is before
+    /// that unit.
+    #[test]
+    fn test_unix_bound_at_and_between_units_for_each_operator() {
+        const SECOND: i128 = 1_000_000_000;
+        const MILLISECOND: i128 = 1_000_000;
+        // (the bound in nanoseconds, the unit at or below it, the unit at or
+        // above it)
+        let seconds = [
+            (10 * SECOND, 10, 10),
+            (10 * SECOND + 1, 10, 11),
+            (10 * SECOND + SECOND / 4, 10, 11),
+            (10 * SECOND - 1, 9, 10),
+            (0, 0, 0),
+            (-2 * SECOND, -2, -2),
+            (-2 * SECOND + SECOND / 2, -2, -1),
+            (-1, -1, 0),
+        ];
+        let milliseconds = [
+            (1500 * MILLISECOND, 1500, 1500),
+            (1500 * MILLISECOND + 1, 1500, 1501),
+            (1500 * MILLISECOND + MILLISECOND / 4, 1500, 1501),
+            (1500 * MILLISECOND - 1, 1499, 1500),
+            (-2 * MILLISECOND, -2, -2),
+            (-2 * MILLISECOND + MILLISECOND / 2, -2, -1),
+            (-1, -1, 0),
+        ];
+        let mut wrong = Vec::new();
+        for (column, scale, bounds) in [
+            ("secs", SECOND, &seconds[..]),
+            ("ms", MILLISECOND, &milliseconds[..]),
+        ] {
+            let format =
+                data_type_to_timestamp_format(&DataType::Int64, Some(scale.unsigned_abs()))
+                    .expect("resolves");
+            let converter = TimestampFilterConvert::new(column.to_string(), format, None, None);
+            for &(nanos, below, above) in bounds {
+                for (op, unit) in [
+                    (Operator::Gt, below),
+                    (Operator::GtEq, above),
+                    (Operator::Lt, above),
+                    (Operator::LtEq, below),
+                ] {
+                    let expected = format!("{column} {op} Int64({unit})");
+                    let written = converter.convert(nanos, op).to_string();
+                    if written != expected {
+                        wrong.push(format!("{nanos} ns: {written}, not {expected}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} of 60 cells: {wrong:#?}", wrong.len());
+    }
+
     /// The comparison `convert` builds for a seconds column of `data_type`.
     fn unix_seconds_comparison(data_type: &DataType, nanos: i128, op: Operator) -> String {
         let format =
