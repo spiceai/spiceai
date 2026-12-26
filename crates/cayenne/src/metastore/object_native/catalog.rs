@@ -435,6 +435,16 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .remove_delete_files(table_id, delete_file_ids)
             .await
     }
+    async fn replace_key_delete_files(
+        &self,
+        table_id: &str,
+        replaced_ids: &[String],
+        replacement: DeleteFile,
+    ) -> CatalogResult<bool> {
+        self.for_table(table_id)
+            .replace_key_delete_files(table_id, replaced_ids, replacement)
+            .await
+    }
     async fn clear_delete_files(&self, table_id: &str) -> CatalogResult<()> {
         self.for_table(table_id).clear_delete_files(table_id).await
     }

@@ -437,6 +437,42 @@ impl MetadataCatalog for Domain {
             )])
             .await
     }
+    async fn replace_key_delete_files(
+        &self,
+        table_id: &str,
+        replaced_ids: &[String],
+        replacement: DeleteFile,
+    ) -> CatalogResult<bool> {
+        if replacement.table_id != table_id
+            || replacement.source_data_file_path.is_some()
+            || replacement.reinsert_sequence.is_some()
+        {
+            return Err(invalid(
+                "a replacement deletion vector must be a pure key delete of the same table",
+            ));
+        }
+        let mut inner = self.inner.take().await;
+        // Read under the writer's lock, so no commit of this writer lands between
+        // the check and this one; another writer's commit fences this one.
+        let table = inner.table(table_id)?;
+        let live = |id: &String| {
+            table
+                .delete_files
+                .get(id)
+                .is_some_and(|entry| entry.source.is_none() && entry.reinsert.is_none())
+        };
+        if replaced_ids.is_empty() || !replaced_ids.iter().all(live) {
+            return Ok(false);
+        }
+        let (_, mut batch) =
+            inner.delete_batch_after_removal(std::slice::from_ref(&replacement), replaced_ids)?;
+        batch.insert(
+            0,
+            actions::remove_delete_files(table_id, proto::Select::Listed, replaced_ids, None),
+        );
+        inner.commit(batch).await?;
+        Ok(true)
+    }
     async fn clear_delete_files(&self, table_id: &str) -> CatalogResult<()> {
         self.inner
             .take()

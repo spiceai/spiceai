@@ -50,6 +50,7 @@ use uuid::Uuid;
 
 use crate::dataset_storage::DatasetStorage;
 use crate::metadata::{DeleteFile, DeletionType, TableMetadata};
+use crate::provider::key_vector_spans::KeySequenceSpan;
 use crate::provider::utils::bytes_key;
 use crate::provider::{Error, Result};
 
@@ -909,13 +910,15 @@ impl<'a> DeletionVectorWriter<'a> {
 // ============================================================================
 
 /// What a deletion-vector read returns: deleted positions per data file, deleted
-/// keys with their delete sequence, re-inserted keys with theirs, and the key
-/// vectors whose file is missing.
+/// keys with their delete sequence, re-inserted keys with theirs, the key
+/// vectors whose file is missing, and the span of each key vector whose keys
+/// hold more than one delete sequence, by the vector's path.
 pub type DeletionVectorReadResult = (
     HashMap<String, RoaringBitmap>,
     HashMap<Box<[u8]>, i64>,
     HashMap<Box<[u8]>, i64>,
     Vec<MissingKeyDeletionVector>,
+    Vec<(String, KeySequenceSpan)>,
 );
 
 trait ReadSeek: std::io::Read + std::io::Seek + Send {}
@@ -944,6 +947,7 @@ struct DeletionVectorReadState {
     // read loop just to update a second map; the legacy return shape is derived
     // once after all files are scanned.
     key_row_state: HashMap<Box<[u8]>, KeyDeletionReadState>,
+    key_sequence_spans: Vec<(String, KeySequenceSpan)>,
 }
 
 impl DeletionVectorReadState {
@@ -1093,6 +1097,7 @@ impl DeletionVectorReadState {
         // file's row (None for legacy rows / pure deletes — those fall back to the
         // `cayenne_insert_record` table at the load site).
         let file_reinsert = delete_file.reinsert_sequence;
+        let mut lowest_row_sequence: Option<i64> = None;
 
         for batch_result in reader {
             let batch = batch_result.map_err(|e| {
@@ -1142,6 +1147,9 @@ impl DeletionVectorReadState {
                             }
                             None => file_sequence,
                         };
+                        lowest_row_sequence = Some(
+                            lowest_row_sequence.map_or(row_sequence, |low| low.min(row_sequence)),
+                        );
                         let key = bytes_key(row_key_array.value(i));
                         self.merge_key(key, row_sequence, file_reinsert);
                     }
@@ -1183,6 +1191,12 @@ impl DeletionVectorReadState {
                 }
             }
         }
+        if let Some(span) = lowest_row_sequence
+            .and_then(|lowest| KeySequenceSpan::new(lowest, delete_file.sequence_number))
+        {
+            self.key_sequence_spans
+                .push((delete_file.path.clone(), span));
+        }
         Ok(())
     }
 
@@ -1212,6 +1226,7 @@ impl DeletionVectorReadState {
             deleted_row_keys,
             reinserted_row_keys,
             self.missing_key_dvs,
+            self.key_sequence_spans,
         )
     }
 }
@@ -1236,11 +1251,12 @@ fn open_local_deletion_vector(path: &str) -> std::io::Result<Box<dyn ReadSeek>> 
 ///
 /// # Returns
 ///
-/// A tuple of `(per_file_row_ids, key_based_row_keys_with_sequence, reinserted_row_keys, missing)`.
+/// A tuple of `(per_file_row_ids, key_based_row_keys_with_sequence, reinserted_row_keys, missing, spans)`.
 /// - `per_file_row_ids`: Map of source data file path -> `RoaringBitmap` of deleted row positions
 /// - `key_based_row_keys_with_sequence`: Map of PK bytes -> max delete sequence number
 /// - `reinserted_row_keys`: Map of PK bytes -> max reinsert sequence number derived from delete-file metadata
 /// - `missing`: key vectors whose file is missing
+/// - `spans`: each key vector whose keys hold more than one delete sequence, with its span
 ///
 /// # Errors
 ///
@@ -1957,7 +1973,7 @@ mod tests {
         let expected: Vec<i64> = (0..groups).map(sequence).chain([7]).collect();
         assert_eq!(recorded, expected);
 
-        let (positions, keys, reinserted, missing) = detect_deletion_type_and_read(
+        let (positions, keys, reinserted, missing, spans) = detect_deletion_type_and_read(
             results
                 .into_iter()
                 .map(|result| result.delete_file)
@@ -1965,6 +1981,7 @@ mod tests {
         )
         .expect("read the written deletion vectors back");
         assert!(positions.is_empty() && reinserted.is_empty() && missing.is_empty());
+        assert!(spans.is_empty(), "a vector per sequence spans nothing");
         let mut expected_keys: HashMap<Box<[u8]>, i64> = (0..groups)
             .flat_map(|i| [(key(i), sequence(i)), (key(i + groups), sequence(i))])
             .collect();
@@ -1995,8 +2012,9 @@ mod tests {
         assert_eq!(results.len(), 1, "one file for every sequence");
         assert_eq!(results[0].delete_file.sequence_number, 14);
         assert_eq!(results[0].delete_file.delete_count, 4);
+        let file_path = results[0].delete_file.path.clone();
 
-        let (positions, keys, reinserted, missing) = detect_deletion_type_and_read(
+        let (positions, keys, reinserted, missing, spans) = detect_deletion_type_and_read(
             results
                 .into_iter()
                 .map(|result| result.delete_file)
@@ -2004,6 +2022,11 @@ mod tests {
         )
         .expect("read the sequenced key vector back");
         assert!(positions.is_empty() && reinserted.is_empty() && missing.is_empty());
+        assert_eq!(
+            spans,
+            [(file_path, KeySequenceSpan::new(9, 14).expect("a span"))],
+            "the span runs from the lowest row's sequence to the recorded one"
+        );
         let expected: HashMap<Box<[u8]>, i64> = [
             (key("a"), 14),
             (key("b"), 11),

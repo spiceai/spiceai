@@ -712,6 +712,18 @@ impl MetadataCatalog for FencedCatalog {
             .await
     }
 
+    async fn replace_key_delete_files(
+        &self,
+        table_id: &str,
+        replaced_ids: &[String],
+        replacement: DeleteFile,
+    ) -> CatalogResult<bool> {
+        let _change = self.admit_change()?;
+        self.inner
+            .replace_key_delete_files(table_id, replaced_ids, replacement)
+            .await
+    }
+
     async fn clear_delete_files(&self, table_id: &str) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner.clear_delete_files(table_id).await

@@ -2065,6 +2065,26 @@ pub trait MetadataCatalog: Send + Sync {
         delete_file_ids: &[String],
     ) -> CatalogResult<()>;
 
+    /// Atomically replace the key deletion vectors `replaced_ids` of a table with
+    /// `replacement`, one vector that holds each of their keys at that key's
+    /// highest delete sequence: remove them and add it in one commit.
+    ///
+    /// Conditional: returns `Ok(false)` and changes nothing when any of
+    /// `replaced_ids` is no longer live (an overwrite, a rewrite or a sweep
+    /// removed it after the caller read it), so a replacement built from a stale
+    /// list never brings back a delete that another commit removed.
+    ///
+    /// Only a catalog that keeps the retirement record
+    /// ([`Self::keeps_retirement_record`]) replaces vectors, as only it retires
+    /// the replaced files instead of deleting them at once; any other returns an
+    /// error.
+    async fn replace_key_delete_files(
+        &self,
+        table_id: &str,
+        replaced_ids: &[String],
+        replacement: DeleteFile,
+    ) -> CatalogResult<bool>;
+
     /// Clear all delete files for a table.
     ///
     /// This is called after compaction to remove deletion vectors that have been

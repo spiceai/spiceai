@@ -4064,6 +4064,19 @@ impl MetadataCatalog for CayenneCatalog {
         txn.commit().await
     }
 
+    async fn replace_key_delete_files(
+        &self,
+        table_id: &str,
+        _replaced_ids: &[String],
+        _replacement: DeleteFile,
+    ) -> CatalogResult<bool> {
+        Err(CatalogError::InvalidOperationNoSource {
+            message: format!(
+                "Cannot replace the key deletion vectors of table_id '{table_id}': the SQLite metastore keeps no retirement record"
+            ),
+        })
+    }
+
     async fn clear_delete_files(&self, table_id: &str) -> CatalogResult<()> {
         self.metastore
             .execute_helper(ExecuteParams {

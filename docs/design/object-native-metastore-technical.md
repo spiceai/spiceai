@@ -1565,6 +1565,101 @@ their count, not their bytes, sets the cost of commits and of opening a table.
   holds 64 key deletion vectors (`DELETION_VECTOR_RECLAIM_TRIGGER`) rewrites its
   current snapshot whole, paced, and the compaction's commit drops the vectors
   at or below its cutoff, so the count stays bounded under a steady stream.
+- **A merge when no rewrite can apply them.** A table whose current snapshot
+  holds no rows (every row an `INSERT INTO` writes to a keyed table is in a
+  protected snapshot) has nothing for that rewrite to apply its vectors to.
+  At the same trigger it merges its pure key vectors (no data file, no
+  re-insert sequence) into one merged key file, in one record that removes
+  them and adds it (`merge_key_deletion_vectors`, `replace_key_delete_files`).
+  The merged file holds each key at its highest delete sequence, which is what
+  a reader takes when it merges vectors, so the deletion index and every row's
+  visibility stay the same, and no delete is cleared. The record applies only
+  while every input is still live, checked under the writer's lock, so a
+  removal by an overwrite, a rewrite or a sweep after the merge read its list
+  makes the merge change nothing. A vector that holds a key with a re-insert
+  record (an insert record, or a key of a re-inserting vector) is not merged: a
+  tombstone clear at a sequence between that key's delete and the merged
+  vector's recorded sequence would remove the record and keep the tombstone,
+  and hide the row. The sweep and the clear remove the re-inserting vector by
+  its own recorded sequence, so the same holds for them. A re-insert can
+  publish after the merge listed the table: a pipelined upsert reserves its
+  sequences, and commits its deletes with its data later. So the merge lists
+  with no lock held and checks its inputs again before it commits: no input
+  key has an insert record or is in a re-inserting vector it did not list,
+  and no input is at or above a delete still in the mem tier. It runs the
+  check first with no lock held, reading the keys of each re-inserting vector
+  committed since the listing. It then runs the check again from the
+  catalog's in-memory state alone, with no object read, under `write_lock`
+  (taken once no staged write is between reserving and publishing) and
+  `mem_checkpoint_lock` (after `write_lock`). There a re-inserting vector the
+  first check did not read stops the merge. It commits under the same locks.
+  If any check fails, it commits nothing and deletes the merged object. A
+  write that starts later takes sequences above every input. If the commit
+  reports an error, the merge reads the catalog back. When the catalog does
+  not name the merged vector, the merge deletes it. When the read fails too,
+  the outcome stays unknown, as after any commit whose outcome is unknown. A vector that holds more deletes than all the
+  smaller inputs together stays out of the merge, so each delete is rewritten
+  about log2(deletes) times. The record retires the inputs like any removal.
+  - *No prune splits a key vector that spans sequences.* A bake prunes
+    the in-memory index by each key's sequence, but the deletion-vector sweep
+    removes a vector by its recorded sequence, the highest of its keys. A merged
+    vector, and a mem-tier checkpoint's vector for several sequences, hold keys
+    below that sequence. A cutoff between such a vector's lowest key and its
+    recorded sequence would drop the lower keys from memory and keep them on
+    disk: an insert of such a key then finds no tombstone and records no
+    re-insert, and the next open hides the row. So the table keeps the span
+    (lowest key, recorded sequence) of each such vector in memory
+    (`KeyVectorSpans`), by the vector's path: the path names the vector from
+    its write on, while the catalog assigns its delete file id only when it
+    commits it. It adds a span before the commit that makes the vector
+    live: at the vector's write (merge or checkpoint), and at each load of the
+    deletion index (open, refresh, recovery), before the loaded index is
+    published. The bake lowers its prune cutoff to the highest one that splits
+    no span (`UnsplitCutoff`), and checks again under the listing fence, where
+    it publishes the prune, that no span added since splits it; if one does,
+    it drops the prune and a later bake makes it. Pruning less than a bake may
+    is always sound, as the bake keeps every tombstone above its cutoff anyway.
+    A span leaves the set when a published prune covers it whole. The guard is
+    in the bake, not in the merge, so it holds for every cutoff source: the
+    prefix's data sequences, the delete fence and the oldest delete still in
+    the mem tier, the cold cap and the inline floor, including a source that
+    appears after the merge, such as a write that reserved its sequence before
+    the merge and publishes after it.
+  - *Clears that remove vectors and the index together use the same rule.* On
+    a table with a cold tier, three paths remove vectors (and insert records)
+    at or below a cutoff in the catalog and drop the keys at or below it from
+    the index: the tombstone clear after a datalake compaction, a promotion
+    that keeps the tombstones above a cutoff without rewriting them, and a
+    current-snapshot rewrite capped at the oldest datalake file. Each lowers
+    its cutoff to one that splits no span before it uses it, and uses that one
+    value for the catalog and for the index. Clearing less in both alike is
+    sound: the cutoff was chosen so that no tombstone at or below it hides a
+    row. A promotion that rewrites the tombstones it keeps replaces every
+    vector, one per sequence, so it splits none. A mem-tier checkpoint or seal
+    adds its vector's span, commits the vector and publishes its keys all
+    under `mem_checkpoint_lock`, and with one shard it takes no `write_lock`.
+    So the clear after a datalake compaction holds `mem_checkpoint_lock`
+    (after `write_lock`, the order every holder of both uses) from its span
+    read to its prune: no vector its read did not see can publish keys the
+    prune would drop. The current-snapshot rewrite reads its cap, commits and
+    clears the index under `listing_fence`, under which a checkpoint
+    publishes its keys, so a checkpoint's keys reach the index only after the
+    clear. A promotion holds `write_lock`, which every apply takes, and
+    checkpoints the mem tier before it reads anything, so no checkpoint has
+    deletes to publish while it runs.
+  - *Merge groups keep the bake from pruning less.* The merge reads, under the
+    writer's lock, every sequence a cutoff is taken from (protected snapshot
+    tags, each data file's sequence range, each inline entry, insert records,
+    and the other vectors' sequences), and merges only vectors between the same
+    two of them; a vector whose own keys span one is not merged, nor is a
+    vector at or above the oldest delete still in the mem tier. This is not
+    what keeps a prune from splitting a merged vector; it keeps the bake from
+    having to lower its cutoff. Without a cold tier, the current-snapshot
+    rewrite clears at a sequence high-water mark, at or above every vector's
+    recorded sequence, so it splits no vector. A table with a cold tier does
+    not merge: its datalake retention reads single keys, and merged vectors
+    would make its clears lower their cutoffs more often. Each group commits
+    as its own record.
 - **Sealed rows stay inline in the log.** A seal makes the mem-tier's rows
   durable as an inline record. Writing them as a data file instead makes the
   log smaller but the reopen and the commits slower (measured below), and a
