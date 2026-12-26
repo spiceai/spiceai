@@ -1,0 +1,71 @@
+name: cluster-object-native-null-partitions
+duration: 23s
+description: >
+  On a cluster of two executors sharing a Cayenne dataset in the object-native
+  metastore, partitioned by a nullable non-key column and refreshed in full
+  only on request, 10 of 100 rows have no region. The source then gives those
+  rows region 'c', and the scheduler discovers the source's regions again
+  ('a', 'b' and 'c') before the dataset refreshes, so the shared copy still
+  holds rows with no region in a partition discovery no longer lists. Queries
+  read the copy as last refreshed: every row once, 10 of them with no region.
+  After a refresh they read regions 'a', 'b' and 'c'.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-object-native-null-partitions
+  runtime:
+    scheduler:
+      # Discover the source's partitions again every second.
+      partition_assignment_interval: 1s
+  datasets:
+    - from: postgres:public.acct
+      name: acct
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_check_interval: 1h
+        primary_key: id
+        partition_by: [region]
+
+defaults:
+  cluster: { executors: 2 }
+
+steps:
+  - source-exec: { src: "CREATE TABLE acct (id int PRIMARY KEY, region text); INSERT INTO acct SELECT i, CASE WHEN i > 90 THEN NULL WHEN i % 2 = 0 THEN 'a' ELSE 'b' END FROM generate_series(1, 100) i" }
+  - start: { ready: false }
+  - query: SELECT count(*) AS n, count(region) AS with_region, count(DISTINCT id) AS ids FROM acct
+    expect: { rows: [['100', '90', '100']] }
+    eventually: 120s
+  - explain: SELECT count(*) AS n FROM acct
+    contains: [FlightSqlExec]
+  - query: SELECT region, count(*) AS n FROM acct GROUP BY region ORDER BY region NULLS LAST
+    expect: { rows: [['a', '45'], ['b', '45'], [null, '10']] }
+  # The source no longer has rows without a region; the copy does until it refreshes.
+  - mark-metrics: before-move
+  - source-exec: { src: "UPDATE acct SET region = 'c' WHERE region IS NULL" }
+  # Discovery has dropped the NULL partition.
+  - wait-metric: { name: scheduler_partition_state_operations, labels: { status: removed }, increases: true, since: before-move, timeout: 60s }
+  - query: SELECT count(*) AS n, count(region) AS with_region, count(DISTINCT id) AS ids FROM acct
+    expect: { rows: [['100', '90', '100']] }
+  - query: SELECT region, count(*) AS n FROM acct GROUP BY region ORDER BY region NULLS LAST
+    expect: { rows: [['a', '45'], ['b', '45'], [null, '10']] }
+  - query: SELECT id FROM acct WHERE region IS NULL ORDER BY id
+    expect: { rows: [['91'], ['92'], ['93'], ['94'], ['95'], ['96'], ['97'], ['98'], ['99'], ['100']] }
+  - query: SELECT count(*) AS n FROM acct WHERE region IS NOT NULL
+    expect: { rows: [['90']] }
+  - refresh: acct
+  - query: SELECT region, count(*) AS n FROM acct GROUP BY region ORDER BY region NULLS LAST
+    expect: { rows: [['a', '45'], ['b', '45'], ['c', '10']] }
+    eventually: 60s
+  - query: SELECT region, count(*) AS n FROM acct GROUP BY region ORDER BY region NULLS LAST
+    expect: { oracle: src }
