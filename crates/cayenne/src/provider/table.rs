@@ -16265,7 +16265,7 @@ impl CayenneTableProvider {
                 // A transaction reserves the table, or a change to it is not
                 // committed yet: the files are gone, and a later pass forgets
                 // them.
-                Ok(false) => {}
+                Ok(false) => self.follow_up_retired_snapshot_dirs(Self::SNAPSHOT_CLEANUP_GRACE),
                 Err(error) => {
                     failed = failed.saturating_add(1);
                     tracing::warn!(
