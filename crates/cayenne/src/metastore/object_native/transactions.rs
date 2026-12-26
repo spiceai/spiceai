@@ -890,6 +890,7 @@ impl ObjectNativeCatalog {
             .iter()
             .any(|(_, footprint)| footprint.iter().any(|table| table == table_id))
     }
+
     /// Test-only: commit a `Prepare` of transaction `txn` on `table_id`'s log,
     /// with no intent and nothing published, so the table is reserved until
     /// [`Self::resolve_for_test`]. Returns the footprint.

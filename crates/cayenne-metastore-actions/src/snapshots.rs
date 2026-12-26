@@ -2362,7 +2362,6 @@ mod tests {
         assert_replays(&applied);
     }
 
-    /// A state rebuilt from its checkpoint equals it.
     /// A chain of replaced snapshots, each kept as a delta from the next and
     /// naming the one file the next dropped, as a table replaced many times
     /// keeps them: forgetting file `j` forgets `c0` to `cj` (`cj` names it, and
@@ -2450,6 +2449,7 @@ mod tests {
         }
     }
 
+    /// A state rebuilt from its checkpoint equals it.
     fn assert_replays(state: &DatasetState) {
         let root = state_as_root(state);
         let decoded = Record::decode(root.encode_to_vec().as_slice()).expect("decode");
