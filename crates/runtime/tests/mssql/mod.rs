@@ -303,8 +303,8 @@ async fn init_filter_tables(port: u16) -> Result<(), anyhow::Error> {
         "DROP TABLE IF EXISTS czech",
         "DROP TABLE IF EXISTS big",
         "DROP TABLE IF EXISTS padded",
-        "CREATE TABLE padded (c NCHAR(4), u CHAR(4) COLLATE Latin1_General_100_CI_AS_SC_UTF8)",
-        "INSERT INTO padded VALUES (N'ab', 'é')",
+        "CREATE TABLE padded (c NCHAR(4))",
+        "INSERT INTO padded VALUES (N'ab')",
         "CREATE TABLE big (id INT PRIMARY KEY, n INT NOT NULL)",
         "INSERT INTO big SELECT TOP 2000000 ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 0 \
          FROM sys.all_objects a CROSS JOIN sys.all_objects b",
@@ -325,7 +325,6 @@ async fn init_filter_tables(port: u16) -> Result<(), anyhow::Error> {
 /// The column's type changes while the dataset is loaded, and with it whether its spaces are data.
 async fn only_char_padding_is_trimmed(rt: &Runtime, port: u16) -> Result<(), String> {
     assert_eq!(query_column(rt, "SELECT c FROM padded").await?, ["ab"]);
-    assert_eq!(query_column(rt, "SELECT u FROM padded").await?, ["é"]);
 
     let pool = SqlServerConnectionManager::create(server_config(port))
         .await

@@ -97,16 +97,14 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub struct SqlServerTableProvider {
     conn: Arc<SqlServerConnectionPool>,
     schema: SchemaRef,
-    source_columns: Arc<SourceColumns>,
+    source_columns: SourceColumns,
     table: TableReference,
 }
 
-/// SQL Server types that change how a column is read or filtered and that its Arrow type,
+/// SQL Server types that change how a column is filtered and that its Arrow type,
 /// `Utf8` for all of them, does not keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceType {
-    /// `CHAR` in a UTF-8 collation: SQL Server sends it as an `NVARCHAR`, padded with spaces.
-    Utf8Char,
     /// `UNIQUEIDENTIFIER`: a string compared with it is converted to one, or fails the query.
     Guid,
     /// `TEXT`, `NTEXT` or `XML`: SQL Server has no `=` between it and a string.
@@ -115,14 +113,11 @@ enum SourceType {
 
 /// The columns of a table with a [`SourceType`].
 #[derive(Debug, Default)]
-pub struct SourceColumns(HashMap<String, SourceType>);
+struct SourceColumns(HashMap<String, SourceType>);
 
 impl SourceColumns {
-    fn insert(&mut self, column: &str, data_type: &str, collation: Option<&str>) {
+    fn insert(&mut self, column: &str, data_type: &str) {
         let source_type = match data_type.to_lowercase().as_str() {
-            "char" if collation.is_some_and(|c| c.to_uppercase().ends_with("_UTF8")) => {
-                SourceType::Utf8Char
-            }
             "uniqueidentifier" => SourceType::Guid,
             "text" | "ntext" | "xml" => SourceType::NotComparable,
             _ => return,
@@ -136,10 +131,6 @@ impl SourceColumns {
             _ => None,
         }
     }
-
-    fn is_utf8_char(&self, column: &str) -> bool {
-        self.0.get(column) == Some(&SourceType::Utf8Char)
-    }
 }
 
 impl SqlServerTableProvider {
@@ -149,7 +140,7 @@ impl SqlServerTableProvider {
         Ok(Self {
             conn,
             schema,
-            source_columns: Arc::new(source_columns),
+            source_columns,
             table: table.clone(),
         })
     }
@@ -183,7 +174,6 @@ impl SqlServerTableProvider {
             let numeric_precision: Option<u8> = row.get(2);
             let numeric_scale: Option<i32> = row.get(3);
             let is_nullable: &str = row.get(4).unwrap_or("YES");
-            let collation: Option<&str> = row.get(5);
 
             let Some(column_type) = map_type_name_to_column_type(data_type) else {
                 tracing::warn!(
@@ -198,7 +188,7 @@ impl SqlServerTableProvider {
                 numeric_scale.map(|v| i8::try_from(v).unwrap_or_default()),
             );
 
-            source_columns.insert(column_name, data_type, collation);
+            source_columns.insert(column_name, data_type);
             fields.push(Field::new(
                 column_name,
                 arrow_data_type,
@@ -225,7 +215,7 @@ fn columns_query(table: &TableReference) -> String {
         format!("{}.", quote_identifier(database))
     });
     format!(
-        "SELECT COLUMN_NAME, DATA_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE, IS_NULLABLE, COLLATION_NAME \
+        "SELECT COLUMN_NAME, DATA_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE, IS_NULLABLE \
          FROM {database}INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @P1 AND TABLE_SCHEMA = @P2"
     )
 }
@@ -267,7 +257,6 @@ impl TableProvider for SqlServerTableProvider {
             projection,
             &self.schema,
             &self.table,
-            Arc::clone(&self.source_columns),
             Arc::clone(&self.conn),
             filters,
             limit,
@@ -506,7 +495,7 @@ mod tests {
             ("g", "uniqueidentifier"),
             ("g2", "uniqueidentifier"),
         ] {
-            source.insert(column, data_type, None);
+            source.insert(column, data_type);
         }
         classify_mssql_filter(filter, &schema, &source)
     }

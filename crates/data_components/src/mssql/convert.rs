@@ -34,8 +34,6 @@ use arrow::{
 
 use chrono::Timelike;
 
-use super::SourceColumns;
-
 macro_rules! handle_primitive_type {
     ($builder:expr, $type:expr, $builder_ty:ty, $value_ty:ty, $row:expr, $index:expr) => {{
         let Some(builder) = $builder.as_any_mut().downcast_mut::<$builder_ty>() else {
@@ -51,14 +49,8 @@ macro_rules! handle_primitive_type {
         }
     }};
 }
-/// `columns` holds the SQL Server types `schema` does not keep.
-pub(crate) fn rows_to_arrow(
-    rows: &[Row],
-    schema: &SchemaRef,
-    columns: &SourceColumns,
-) -> super::Result<RecordBatch> {
+pub(crate) fn rows_to_arrow(rows: &[Row], schema: &SchemaRef) -> super::Result<RecordBatch> {
     let mut arrow_columns_builders: Vec<Box<dyn ArrayBuilder>> = Vec::new();
-    let mut utf8_char: Vec<bool> = Vec::new();
     let mut mssql_types: Vec<ColumnType> = Vec::new();
     let mut column_names: Vec<String> = Vec::new();
 
@@ -81,7 +73,6 @@ pub(crate) fn rows_to_arrow(
 
             arrow_columns_builders.push(map_data_type_to_array_builder(&data_type));
             mssql_types.push(column_type);
-            utf8_char.push(columns.is_utf8_char(column_name));
             column_names.push(column_name.to_string());
         }
     }
@@ -295,9 +286,7 @@ pub(crate) fn rows_to_arrow(
                             // MS SQL returns space-padded chars to the length of the char.
                             // Memory execution does not trim them in WHERE clauses, but MS SQL
                             // does - trim incoming CHARs to replicate this behavior.
-                            if matches!(mssql_type, ColumnType::BigChar | ColumnType::NChar)
-                                || utf8_char.get(i).copied().unwrap_or(false)
-                            {
+                            if matches!(mssql_type, ColumnType::BigChar | ColumnType::NChar) {
                                 builder.append_value(v.trim_end_matches(' '));
                             } else {
                                 builder.append_value(v);
