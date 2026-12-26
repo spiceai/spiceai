@@ -309,9 +309,9 @@ fn restore_post_validation(
     *post_validation.lock() = Some(state);
 }
 
-/// Which rules resolve a key a write repeats; see [`super::key_conflicts`].
+/// How a write handles repeated keys and replacements of inline rows.
 #[derive(Debug, Clone, Copy)]
-enum WriteKind {
+pub(super) enum WriteKind {
     /// A refresh or `INSERT`: each record batch is one statement under the
     /// table's `on_conflict`.
     Statement,
@@ -489,6 +489,7 @@ impl<'a> AppendMutationWriter<'a> {
                             prepared.may_have_on_conflict_deletions();
                         let rows = self
                             .write_prepared_stream(
+                                WriteKind::ChangeStream,
                                 prepared.stream,
                                 post_validation,
                                 pending_pk_deletions,
@@ -603,6 +604,7 @@ impl<'a> AppendMutationWriter<'a> {
         if !can_stage_for_pipeline {
             let rows = self
                 .write_prepared_stream(
+                    WriteKind::ChangeStream,
                     prepared_stream,
                     post_validation,
                     pending_pk_deletions,
@@ -637,7 +639,7 @@ impl<'a> AppendMutationWriter<'a> {
         let mut prepared_stream = prepared_stream;
 
         match self
-            .try_inline_or_restream(prepared_stream, &post_validation)
+            .try_inline_or_restream(WriteKind::ChangeStream, prepared_stream, &post_validation)
             .await?
         {
             InlineMutationOutcome::Inlined {
@@ -1356,6 +1358,7 @@ impl<'a> AppendMutationWriter<'a> {
         let prepared_stream = prepared.stream;
 
         self.write_prepared_stream(
+            WriteKind::Statement,
             prepared_stream,
             post_validation,
             pending_pk_deletions,
@@ -1473,6 +1476,7 @@ impl<'a> AppendMutationWriter<'a> {
 
     async fn write_prepared_stream(
         &self,
+        kind: WriteKind,
         mut prepared_stream: SendableRecordBatchStream,
         post_validation: Arc<ParkingMutex<Option<PostValidationState>>>,
         pending_pk_deletions: bool,
@@ -1501,7 +1505,7 @@ impl<'a> AppendMutationWriter<'a> {
         let mut estimated_bytes: Option<u64> = None;
 
         if inline_policy.can_inline() {
-            let attempt = self.try_inline_or_restream(prepared_stream, &post_validation);
+            let attempt = self.try_inline_or_restream(kind, prepared_stream, &post_validation);
             // Inside a grouped write, an inline write buffers its catalog
             // change and leaves its publish to the caller, which commits after
             // releasing the write lock, in one commit with other writes.
@@ -1903,6 +1907,7 @@ impl<'a> AppendMutationWriter<'a> {
 
     async fn try_inline_or_restream(
         &self,
+        kind: WriteKind,
         mut prepared_stream: SendableRecordBatchStream,
         post_validation: &Arc<ParkingMutex<Option<PostValidationState>>>,
     ) -> Result<InlineMutationOutcome> {
@@ -1950,6 +1955,7 @@ impl<'a> AppendMutationWriter<'a> {
             if let Some(publish) = self
                 .table
                 .try_inline_batches_with_inlined_deletions(
+                    kind,
                     buffer.batches(),
                     &state.on_conflict_deletions.deleted_inlined_pk_i64,
                     &state.on_conflict_deletions.deleted_inlined_row_keys,

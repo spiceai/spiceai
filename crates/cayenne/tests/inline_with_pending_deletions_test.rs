@@ -138,6 +138,51 @@ async fn row_count(ctx: &SessionContext, table_name: &str) -> TestResult<usize> 
     Ok(batches.iter().map(RecordBatch::num_rows).sum())
 }
 
+async fn query_rows(ctx: &SessionContext, table_name: &str) -> TestResult<Vec<(i64, i64)>> {
+    let batches = ctx
+        .sql(&format!("SELECT id, value FROM {table_name} ORDER BY id"))
+        .await?
+        .collect()
+        .await?;
+    let mut rows = Vec::new();
+    for batch in batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id column is Int64");
+        let values = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("value column is Int64");
+        rows.extend((0..batch.num_rows()).map(|row| (ids.value(row), values.value(row))));
+    }
+    Ok(rows)
+}
+
+fn cdc_stream(rows: &[(i64, i64)]) -> datafusion::execution::SendableRecordBatchStream {
+    let schema = simple_schema();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(
+                rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .expect("valid CDC batch");
+    Box::pin(
+        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::iter([Ok(batch)]),
+        ),
+    )
+}
+
 async fn delete_by_id(table: &CayenneTableProvider, id: i64) -> TestResult<u64> {
     let ctx = SessionContext::new();
     let plan = table
@@ -1088,4 +1133,529 @@ async fn test_concurrent_upsert_scan_no_duplicate_pk_inline_on_data_store() -> T
         )
     })
     .await
+}
+
+// =============================================================================
+// On the object-native metastore a small upsert that supersedes an inline row is
+// staged instead of inlined (rewriting inline rows loads every inline tombstone),
+// inside a same-record scope with an unpublished write and outside any scope.
+// =============================================================================
+
+async fn test_scope_with_unpublished_change_stages_inline_supersede_impl(
+    fixture: TestFixture,
+) -> TestResult<()> {
+    let name = "scope_stage_supersede";
+    let (table, ctx) = setup_table(&fixture, name, simple_schema(), vec!["id".into()]).await?;
+    let write = |rows: Vec<(i64, i64)>| {
+        let schema = simple_schema();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("valid batch");
+        let stream: datafusion::execution::SendableRecordBatchStream = Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                schema,
+                futures::stream::iter([Ok(batch)]),
+            ),
+        );
+        stream
+    };
+
+    // Outside any scope: two inline rows, published at once.
+    let first = table
+        .write_cdc_append_stream(write(vec![(1, 10), (2, 20)]), &ctx.task_ctx())
+        .await?;
+    first.finish().await?;
+
+    let (result, after_commit) = cayenne::catalog::with_same_record_commits(async {
+        // An unpublished inline write of the scope, then an upsert of inline row 1.
+        let a = table
+            .write_cdc_append_stream(write(vec![(3, 30)]), &ctx.task_ctx())
+            .await?;
+        a.finish().await?;
+        let b = table
+            .write_cdc_append_stream(write(vec![(1, 11)]), &ctx.task_ctx())
+            .await?;
+        // An inlined write completes at once; a staged one has a finalize left.
+        let staged = b.has_pending_finalize();
+        b.finish().await?;
+        TestResult::Ok(staged)
+    })
+    .await;
+    let superseding_write_staged = result?;
+    table.catalog().commit_pending_for(table.table_id()).await?;
+    after_commit.run().await;
+
+    let rows: Vec<i64> = {
+        let df = ctx
+            .sql(&format!("SELECT id, value FROM {name} ORDER BY id"))
+            .await?;
+        let mut out = Vec::new();
+        for b in df.collect().await? {
+            let ids = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id");
+            let vals = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("value");
+            out.extend((0..b.num_rows()).flat_map(|i| [ids.value(i), vals.value(i)]));
+        }
+        out
+    };
+    assert_eq!(
+        rows,
+        vec![1, 11, 2, 20, 3, 30],
+        "final rows (id, value pairs)"
+    );
+    assert!(
+        superseding_write_staged,
+        "the superseding upsert is staged, not inlined"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_scope_with_unpublished_change_stages_inline_supersede() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        test_scope_with_unpublished_change_stages_inline_supersede_impl,
+    )
+}
+
+async fn test_object_native_stages_inline_supersede_outside_scope_impl(
+    fixture: TestFixture,
+) -> TestResult<()> {
+    let name = "stage_supersede_no_scope";
+    let (table, ctx) = setup_table(&fixture, name, simple_schema(), vec!["id".into()]).await?;
+    let write = |rows: Vec<(i64, i64)>| {
+        let schema = simple_schema();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("valid batch");
+        let stream: datafusion::execution::SendableRecordBatchStream = Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                schema,
+                futures::stream::iter([Ok(batch)]),
+            ),
+        );
+        stream
+    };
+
+    let first = table
+        .write_cdc_append_stream(write(vec![(1, 10), (2, 20)]), &ctx.task_ctx())
+        .await?;
+    first.finish().await?;
+    let second = table
+        .write_cdc_append_stream(write(vec![(1, 11)]), &ctx.task_ctx())
+        .await?;
+    let superseding_write_staged = second.has_pending_finalize();
+    second.finish().await?;
+
+    let df = ctx
+        .sql(&format!("SELECT id, value FROM {name} ORDER BY id"))
+        .await?;
+    let mut rows = Vec::new();
+    for b in df.collect().await? {
+        let ids = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id");
+        let vals = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("value");
+        rows.extend((0..b.num_rows()).flat_map(|i| [ids.value(i), vals.value(i)]));
+    }
+    assert_eq!(rows, vec![1, 11, 2, 20], "final rows (id, value pairs)");
+    assert!(
+        superseding_write_staged,
+        "the superseding upsert is staged, not inlined"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_object_native_stages_inline_supersede_outside_scope() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        test_object_native_stages_inline_supersede_outside_scope_impl,
+    )
+}
+
+// =============================================================================
+// Bloom conflict routing writes inline tombstones only for physical inline keys
+// =============================================================================
+
+async fn test_bloom_inline_tombstone_membership_survives_checkpoint_and_reopen_impl(
+    fixture: TestFixture,
+) -> TestResult<()> {
+    const TABLE: &str = "bloom_inline_membership";
+    const INLINE_KEY: i64 = -2;
+    const OTHER_INLINE_KEY: i64 = -1;
+    const FILE_UPSERTS: i64 = 128;
+
+    let schema = simple_schema();
+    let config = cayenne::metadata::VortexConfig {
+        // A zero-byte exact-keyset budget forces the production Bloom fallback.
+        pk_keyset_cache_mb: Some(0),
+        // What the accelerator sets for tables in the object-native location.
+        cdc_durability: cayenne::metadata::CdcDurability::File,
+        ..cayenne::metadata::VortexConfig::default()
+    };
+    let (table, ctx) = setup_table_with_config(
+        &fixture,
+        TABLE,
+        Arc::clone(&schema),
+        vec!["id".into()],
+        config,
+    )
+    .await?;
+
+    // Establish a tiny physical inline corpus before the large file write.
+    insert_batch(
+        &table,
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![INLINE_KEY, OTHER_INLINE_KEY])),
+                Arc::new(Int64Array::from(vec![10, 20])),
+            ],
+        )?,
+    )
+    .await?;
+
+    let file_rows = i64::try_from(DEFAULT_INLINE_MAX_ROWS)? + 1;
+    let file_ids: Vec<i64> = (0..file_rows).collect();
+    insert_batch(
+        &table,
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(file_ids.clone())),
+                Arc::new(Int64Array::from(
+                    file_ids.iter().map(|id| id * 10).collect::<Vec<_>>(),
+                )),
+            ],
+        )?,
+    )
+    .await?;
+
+    // Every file key is a Bloom hit and therefore enters both validation lists;
+    // only INLINE_KEY is physically present in the inline corpus.
+    let mut upsert_ids: Vec<i64> = (0..FILE_UPSERTS).collect();
+    upsert_ids.push(INLINE_KEY);
+    insert_batch(
+        &table,
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(upsert_ids.clone())),
+                Arc::new(Int64Array::from(
+                    upsert_ids.iter().map(|id| 100_000 + id).collect::<Vec<_>>(),
+                )),
+            ],
+        )?,
+    )
+    .await?;
+
+    let table_id = table.table_id().to_string();
+    let tombstones = fixture.catalog.get_inlined_deletes(&table_id).await?;
+    assert_eq!(tombstones.len(), 1, "one upsert writes one tombstone row");
+    assert_eq!(
+        tombstones[0].delete_count, 1,
+        "only the physical inline key is tombstoned"
+    );
+    let mut expected_payload = vec![0];
+    expected_payload.extend_from_slice(&INLINE_KEY.to_be_bytes());
+    assert_eq!(
+        tombstones[0].delete_ipc, expected_payload,
+        "the tombstone contains exactly the inline key"
+    );
+
+    let expected_rows = || {
+        let mut rows = vec![(INLINE_KEY, 100_000 + INLINE_KEY), (OTHER_INLINE_KEY, 20)];
+        rows.extend((0..file_rows).map(|id| {
+            let value = if id < FILE_UPSERTS {
+                100_000 + id
+            } else {
+                id * 10
+            };
+            (id, value)
+        }));
+        rows
+    };
+    assert_eq!(query_rows(&ctx, TABLE).await?, expected_rows());
+
+    table.checkpoint_inlined_data().await?;
+    assert_eq!(query_rows(&ctx, TABLE).await?, expected_rows());
+    assert!(
+        fixture
+            .catalog
+            .get_inlined_deletes(&table_id)
+            .await?
+            .is_empty(),
+        "the checkpoint clears the applied inline tombstone"
+    );
+
+    let reopened_ctx = SessionContext::new();
+    let reopened = fixture
+        .data_store
+        .open(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            reopened_ctx.runtime_env(),
+            TABLE,
+        )
+        .await?;
+    reopened_ctx.register_table(TABLE, Arc::new(reopened) as Arc<dyn TableProvider>)?;
+    assert_eq!(query_rows(&reopened_ctx, TABLE).await?, expected_rows());
+    Ok(())
+}
+
+#[test]
+fn test_bloom_inline_tombstone_membership_survives_checkpoint_and_reopen() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        test_bloom_inline_tombstone_membership_survives_checkpoint_and_reopen_impl,
+    )
+}
+
+async fn test_same_scope_unpublished_inline_key_stays_in_tombstone_membership_impl(
+    fixture: TestFixture,
+) -> TestResult<()> {
+    const TABLE: &str = "same_scope_inline_membership";
+    let config = cayenne::metadata::VortexConfig {
+        pk_keyset_cache_mb: Some(0),
+        // What the accelerator sets for tables in the object-native location.
+        cdc_durability: cayenne::metadata::CdcDurability::File,
+        ..cayenne::metadata::VortexConfig::default()
+    };
+    let (table, ctx) =
+        setup_table_with_config(&fixture, TABLE, simple_schema(), vec!["id".into()], config)
+            .await?;
+
+    let (result, after_commit) = cayenne::catalog::with_same_record_commits(async {
+        let first = table
+            .write_cdc_append_stream(cdc_stream(&[(7, 70)]), &ctx.task_ctx())
+            .await?;
+        first.finish().await?;
+
+        // The first row is durable in the scope's buffered catalog transaction,
+        // but its publish (and published_inlined_seq advance) has not run.
+        let replacement = table
+            .write_cdc_append_stream(cdc_stream(&[(7, 700)]), &ctx.task_ctx())
+            .await?;
+        let staged = replacement.has_pending_finalize();
+        replacement.finish().await?;
+        TestResult::Ok(staged)
+    })
+    .await;
+    assert!(
+        result?,
+        "the unpublished inline key forces staged supersede"
+    );
+
+    table.catalog().commit_pending_for(table.table_id()).await?;
+    let tombstones = fixture
+        .catalog
+        .get_inlined_deletes(table.table_id())
+        .await?;
+    assert_eq!(tombstones.len(), 1, "one buffered tombstone commits");
+    assert_eq!(tombstones[0].delete_count, 1);
+    let mut expected_payload = vec![0];
+    expected_payload.extend_from_slice(&7_i64.to_be_bytes());
+    assert_eq!(tombstones[0].delete_ipc, expected_payload);
+
+    after_commit.run().await;
+    assert_eq!(query_rows(&ctx, TABLE).await?, vec![(7, 700)]);
+    Ok(())
+}
+
+#[test]
+fn test_same_scope_unpublished_inline_key_stays_in_tombstone_membership() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        test_same_scope_unpublished_inline_key_stays_in_tombstone_membership_impl,
+    )
+}
+
+/// Composite keys are compared as encoded row bytes, not as `i64`.
+async fn test_bloom_inline_tombstone_membership_composite_key_impl(
+    fixture: TestFixture,
+) -> TestResult<()> {
+    const TABLE: &str = "bloom_inline_membership_composite";
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+    let batch = |rows: &[(i64, i64, i64)]| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+            ],
+        )
+    };
+    let config = cayenne::metadata::VortexConfig {
+        pk_keyset_cache_mb: Some(0),
+        // What the accelerator sets for tables in the object-native location.
+        cdc_durability: cayenne::metadata::CdcDurability::File,
+        ..cayenne::metadata::VortexConfig::default()
+    };
+    let (table, ctx) = setup_table_with_config(
+        &fixture,
+        TABLE,
+        Arc::clone(&schema),
+        vec!["a".into(), "b".into()],
+        config,
+    )
+    .await?;
+
+    insert_batch(&table, batch(&[(-1, 1, 10), (-1, 2, 20)])?).await?;
+    let file_rows = i64::try_from(DEFAULT_INLINE_MAX_ROWS)? + 1;
+    let rows: Vec<_> = (0..file_rows).map(|i| (i, 1, i)).collect();
+    insert_batch(&table, batch(&rows)?).await?;
+
+    let mut upsert: Vec<_> = (0..128).map(|i| (i, 1, 100_000 + i)).collect();
+    upsert.push((-1, 2, 200));
+    insert_batch(&table, batch(&upsert)?).await?;
+
+    let tombstones = fixture
+        .catalog
+        .get_inlined_deletes(table.table_id())
+        .await?;
+    assert_eq!(
+        tombstones.iter().map(|t| t.delete_count).sum::<i64>(),
+        1,
+        "only the inline key is tombstoned"
+    );
+
+    let mut expected = vec![10, 200];
+    expected.extend((0..file_rows).map(|i| if i < 128 { 100_000 + i } else { i }));
+    let sql = format!("SELECT value FROM {TABLE} ORDER BY a, b");
+    assert_eq!(query_value(&ctx, &sql).await?, expected);
+    table.checkpoint_inlined_data().await?;
+    assert_eq!(query_value(&ctx, &sql).await?, expected);
+    Ok(())
+}
+
+#[test]
+fn test_bloom_inline_tombstone_membership_composite_key() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        test_bloom_inline_tombstone_membership_composite_key_impl,
+    )
+}
+
+/// A change-stream write of another same-record scope, committed but not yet
+/// published, holds an inline copy of a key the view readers see does not
+/// show. An upsert of that key outside the scope must still tombstone it
+/// inline, or the scope's row stays visible beside the replacement.
+async fn test_other_scope_held_publish_keeps_inline_tombstone_keys_impl(
+    fixture: TestFixture,
+) -> TestResult<()> {
+    const TABLE: &str = "other_scope_inline_membership";
+    const KEY: i64 = 5;
+    let config = cayenne::metadata::VortexConfig {
+        // A zero-byte exact-keyset budget forces the production Bloom fallback.
+        pk_keyset_cache_mb: Some(0),
+        // What the accelerator sets for tables in the object-native location.
+        cdc_durability: cayenne::metadata::CdcDurability::File,
+        ..cayenne::metadata::VortexConfig::default()
+    };
+    let (table, ctx) =
+        setup_table_with_config(&fixture, TABLE, simple_schema(), vec!["id".into()], config)
+            .await?;
+
+    let file_rows = i64::try_from(DEFAULT_INLINE_MAX_ROWS)? + 1;
+    let file_ids: Vec<(i64, i64)> = (0..file_rows).map(|id| (id, id * 10)).collect();
+    table
+        .write_cdc_append_stream(cdc_stream(&file_ids), &ctx.task_ctx())
+        .await?
+        .finish()
+        .await?;
+
+    // The scope upserts the file row KEY: the replacement is stored inline and
+    // its publish waits for the scope's owner.
+    let (result, after_commit) = cayenne::catalog::with_same_record_commits(async {
+        let write = table
+            .write_cdc_append_stream(cdc_stream(&[(KEY, 555)]), &ctx.task_ctx())
+            .await?;
+        let staged = write.has_pending_finalize();
+        write.finish().await?;
+        TestResult::Ok(staged)
+    })
+    .await;
+    assert!(!result?, "the scope's replacement is stored inline");
+    table.catalog().commit_pending_for(table.table_id()).await?;
+    let key_sql = format!("SELECT value FROM {TABLE} WHERE id = {KEY}");
+    // Readers still see the file row: the scope's replacement is unpublished.
+    assert_eq!(query_value(&ctx, &key_sql).await?, vec![50]);
+
+    // Outside the scope, a write too large to inline upserts every file row,
+    // KEY included. KEY is a Bloom hit, so it is a candidate inline tombstone
+    // key, and the view readers see does not hold the scope's inline copy.
+    let upserts: Vec<(i64, i64)> = (0..file_rows).map(|id| (id, 100_000 + id)).collect();
+    let outside = tokio::time::timeout(
+        Duration::from_secs(60),
+        table.write_cdc_append_stream(cdc_stream(&upserts), &ctx.task_ctx()),
+    )
+    .await
+    .expect("the outside write stages without waiting for the scope's publish")?;
+    assert!(
+        outside.has_pending_finalize(),
+        "the outside write is staged"
+    );
+
+    after_commit.run().await;
+    // This scan caches the scope's row in the inline view. The outside write's
+    // file deletes do not reach a cached inline row; only its inline tombstone
+    // removes it.
+    assert_eq!(
+        query_value(&ctx, &key_sql).await?,
+        vec![555],
+        "the scope's replacement is visible once it publishes"
+    );
+    tokio::time::timeout(Duration::from_secs(60), outside.finish())
+        .await
+        .expect("the outside write publishes after the scope's publish")?;
+
+    let expected: Vec<(i64, i64)> = (0..file_rows).map(|id| (id, 100_000 + id)).collect();
+    assert_eq!(query_rows(&ctx, TABLE).await?, expected);
+    table.checkpoint_inlined_data().await?;
+    assert_eq!(query_rows(&ctx, TABLE).await?, expected);
+    Ok(())
+}
+
+#[test]
+fn test_other_scope_held_publish_keeps_inline_tombstone_keys() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        test_other_scope_held_publish_keeps_inline_tombstone_keys_impl,
+    )
 }

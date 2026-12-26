@@ -26,7 +26,31 @@ use arrow::record_batch::RecordBatch;
 use arrow_tools::batch_bytes::RetainedBytes;
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion_common::Statistics;
+use std::mem::size_of_val;
 use std::sync::Arc;
+
+/// The primary keys stored in one metastore inline-data entry, taken before
+/// tombstone filtering, so a key of a hidden row stays until a checkpoint
+/// removes the entry.
+pub(crate) enum InlinedPkMembership {
+    Int64(Box<[i64]>),
+    RowKeys(Box<[Box<[u8]>]>),
+    /// Not recorded, so absence of a key cannot be shown.
+    Unknown,
+}
+
+impl InlinedPkMembership {
+    /// The keys survive filtering even when every decoded row is hidden.
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Int64(keys) => size_of_val(keys.as_ref()),
+            Self::RowKeys(keys) => keys.iter().fold(size_of_val(keys.as_ref()), |bytes, key| {
+                bytes.saturating_add(key.len())
+            }),
+            Self::Unknown => 0,
+        }
+    }
+}
 
 /// Per-entry decoded view of one metastore inline-data row.
 ///
@@ -62,8 +86,9 @@ pub(crate) struct InlinedViewEntry {
     pub(crate) json_keys: Vec<Arc<KeptJsonKeys>>,
     /// Conservative min/max over the decoded IPC batches (pre-tombstone filter).
     pub(crate) statistics: Arc<Statistics>,
-    /// The entry's charge in the query memory pool: its decoded `batches` and
-    /// the stored payload `envelope` keeps ([`DecodedInlinedEntry::bytes`]).
+    /// The entry's primary keys, before deletion filtering.
+    pub(crate) physical_pk_membership: Arc<InlinedPkMembership>,
+    /// The entry's charge in the query memory pool ([`DecodedInlinedEntry::bytes`]).
     /// It lives as long as the entry does, so every view, extension, flush
     /// capture and scan that shares the entry keeps its bytes counted, and
     /// the last one to drop it returns them.
@@ -82,12 +107,15 @@ pub(crate) struct DecodedInlinedEntry {
     pub(crate) json_keys: Vec<Arc<KeptJsonKeys>>,
     /// See [`InlinedViewEntry::statistics`].
     pub(crate) statistics: Arc<Statistics>,
+    /// See [`InlinedViewEntry::physical_pk_membership`].
+    pub(crate) physical_pk_membership: Arc<InlinedPkMembership>,
 }
 
 impl DecodedInlinedEntry {
-    /// The memory the entry holds ([`inline_entry_bytes`]).
+    /// The entry and its physical keys, including those of hidden rows.
     pub(crate) fn bytes(&self) -> usize {
         inline_entry_bytes(&self.batches, &self.envelope, &self.statistics)
+            .saturating_add(self.physical_pk_membership.bytes())
     }
 
     /// The view entry, holding `memory` as its charge.
@@ -97,6 +125,7 @@ impl DecodedInlinedEntry {
             batches: self.batches,
             json_keys: self.json_keys,
             statistics: self.statistics,
+            physical_pk_membership: self.physical_pk_membership,
             memory: Arc::new(memory),
         }
     }

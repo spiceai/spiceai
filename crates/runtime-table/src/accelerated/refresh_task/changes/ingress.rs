@@ -893,11 +893,14 @@ impl RefreshTask {
 /// that commits the position in the same record as the write.
 fn position_write(
     committer: &(dyn cdc::CommitChange + Send + Sync),
-) -> Option<runtime_acceleration::change_sink::PositionWrite> {
+) -> Option<runtime_acceleration::change_sink::SourcePosition> {
     let record = committer.record_position()?;
-    Some(Box::pin(async move {
-        record
-            .await
-            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
-    }))
+    Some(runtime_acceleration::change_sink::SourcePosition {
+        write: Box::pin(async move {
+            record
+                .await
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+        }),
+        superseded_by_later: committer.position_superseded_by_later(),
+    })
 }

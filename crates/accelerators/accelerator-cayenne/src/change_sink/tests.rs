@@ -883,7 +883,7 @@ async fn assert_a_durable_cdc_write_commits_its_position_with_its_data(partition
                 recovery: Recovery::Durable,
                 ..WriteOptions::default()
             },
-            Some(position),
+            Some(position.into()),
         )
         .expect("admit CDC")
         .wait()
@@ -1279,7 +1279,7 @@ async fn assert_a_durable_cdc_write_whose_rows_another_commit_lost_saves_no_posi
                     recovery: Recovery::Durable,
                     ..WriteOptions::default()
                 },
-                Some(position),
+                Some(position.into()),
             )
             .expect("admit CDC")
             .wait()

@@ -899,7 +899,7 @@ async fn run_pair(
         .reserve()
         .await
         .map_err(|error| error.to_string())?
-        .submit_with_position(burst(1), options, Some(first_position))
+        .submit_with_position(burst(1), options, Some(first_position.into()))
         .map_err(|error| error.to_string())?
         .wait()
         .await
@@ -911,7 +911,7 @@ async fn run_pair(
         .reserve()
         .await
         .map_err(|error| error.to_string())?
-        .submit_with_position(burst(2), options, Some(save_position(&catalog, 2)))
+        .submit_with_position(burst(2), options, Some(save_position(&catalog, 2).into()))
         .map_err(|error| error.to_string())?
         .wait()
         .await
@@ -1411,7 +1411,7 @@ async fn apply_burst(
     sink.reserve()
         .await
         .map_err(|error| error.to_string())?
-        .submit_with_position(batch, options, Some(position))
+        .submit_with_position(batch, options, Some(position.into()))
         .map_err(|error| error.to_string())?
         .wait()
         .await
@@ -2813,7 +2813,7 @@ async fn run_staged_then_inline_pair(
         .submit_with_position(
             changes(&FILE_KEYS.collect::<Vec<_>>(), 1),
             options,
-            Some(first_position),
+            Some(first_position.into()),
         )
         .map_err(|error| error.to_string())?
         .wait()
@@ -2845,7 +2845,7 @@ async fn run_staged_then_inline_pair(
         .submit_with_position(
             mixed_changes(&STAGED_THEN_INLINE_SECOND, 2),
             options,
-            Some(second_position),
+            Some(second_position.into()),
         )
         .map_err(|error| error.to_string())?
         .wait()
@@ -3256,7 +3256,7 @@ async fn run_memory_bursts(
             .submit_with_position(
                 mixed_changes(&ops, round),
                 options,
-                Some(save_position(&catalog, round)),
+                Some(save_position(&catalog, round).into()),
             )
             .map_err(|error| error.to_string())?;
         in_flight.push_back((round, submission));
@@ -3722,7 +3722,7 @@ async fn run_ticked_bursts(
             .submit_with_position(
                 mixed_changes(&ops, round),
                 options,
-                Some(save_position(&catalog, round)),
+                Some(save_position(&catalog, round).into()),
             )
             .map_err(|error| error.to_string())?
             .wait()

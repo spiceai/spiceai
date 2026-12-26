@@ -279,6 +279,23 @@ pub enum StorageDurability {
 pub type PositionWrite =
     BoxFuture<'static, std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>>;
 
+/// An input's [`PositionWrite`], as a CDC source submits it.
+pub struct SourcePosition {
+    pub write: PositionWrite,
+    /// The write saves the source's whole forward-only cursor, so a later
+    /// superseding write in the same apply makes it redundant.
+    pub superseded_by_later: bool,
+}
+
+impl From<PositionWrite> for SourcePosition {
+    fn from(write: PositionWrite) -> Self {
+        Self {
+            write,
+            superseded_by_later: false,
+        }
+    }
+}
+
 /// Receives durable storage fences, including idle checkpoint progress.
 /// Implementations must preserve ordering when notifying a source.
 ///

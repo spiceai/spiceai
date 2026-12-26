@@ -321,6 +321,10 @@ impl CommitChange for AppliedKeysCommitter {
     ) -> Option<futures::future::BoxFuture<'static, std::result::Result<(), CommitError>>> {
         self.inner.record_position()
     }
+
+    fn position_superseded_by_later(&self) -> bool {
+        self.inner.position_superseded_by_later()
+    }
 }
 
 impl Drop for AppliedKeysCommitter {

@@ -634,7 +634,7 @@ impl ChangeSinkBackend for GatedBackend {
         write: ChangeWrite,
         _options: WriteOptions,
         _context: &SessionContext,
-        _positions: Vec<super::PositionWrite>,
+        positions: Vec<super::PositionWrite>,
     ) -> Result<BackendWrite> {
         self.applied_rows.lock().push(match &write {
             ChangeWrite::Rows(rows) => rows.num_rows(),
@@ -653,6 +653,10 @@ impl ChangeSinkBackend for GatedBackend {
                     .await
                     .map_err(|error| DataFusionError::Execution(error.to_string()))?
                     .forget();
+                // Like a backend that commits positions with its data.
+                for position in positions {
+                    position.await.map_err(DataFusionError::External)?;
+                }
                 finalized.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             })),
@@ -819,6 +823,68 @@ async fn writes_arriving_while_a_publication_is_in_flight_join_one_burst() {
         "the writes that arrived during the first publication apply as one burst"
     );
     assert_eq!(backend.finalized.load(Ordering::SeqCst), 2);
+}
+
+/// Writes coalesced into one apply run every position that is not superseded,
+/// and of the superseding ones only the newest, in input order.
+#[tokio::test]
+async fn one_apply_runs_only_the_newest_superseding_position() {
+    let (backend, sink, _) = gated_sink_coalescing(true, 4);
+    let schema = scope_schema();
+    let ingress = scoped_lane(Duration::ZERO);
+    let ran = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let position = |name: &'static str, superseded_by_later: bool| {
+        let ran = Arc::clone(&ran);
+        Some(super::SourcePosition {
+            write: Box::pin(async move {
+                ran.lock().push(name);
+                Ok(())
+            }),
+            superseded_by_later,
+        })
+    };
+    let submit = |scope, id, position| {
+        let sink = &sink;
+        let batch = scoped_write(&schema, &ingress, scope, &[id], false);
+        async move {
+            sink.reserve()
+                .await
+                .expect("reserve")
+                .submit_with_position(batch, WriteOptions::default(), position)
+                .expect("submit")
+        }
+    };
+    // Held publication, so the next four writes queue up and apply together.
+    let first = submit(("A", "west"), 1, None).await;
+    tokio::time::timeout(WAIT, backend.started.notified())
+        .await
+        .expect("the first finalizer must start");
+    let mut submissions = vec![first];
+    for (scope, id, position) in [
+        (("B", "west"), 2, position("S1", true)),
+        (("C", "west"), 3, position("K1", false)),
+        (("D", "west"), 4, position("S2", true)),
+        (("E", "west"), 5, position("S3", true)),
+    ] {
+        submissions.push(submit(scope, id, position).await);
+    }
+    backend.release.add_permits(5);
+    for mut submission in submissions {
+        let receipt = tokio::time::timeout(WAIT, submission.wait())
+            .await
+            .expect("write must be received")
+            .expect("write must be accepted");
+        tokio::time::timeout(WAIT, receipt.published())
+            .await
+            .expect("write must publish in time")
+            .expect("write must publish");
+    }
+    assert_eq!(
+        *backend.applied_rows.lock(),
+        vec![1, 4],
+        "the four positioned writes apply as one burst"
+    );
+    assert_eq!(*ran.lock(), vec!["K1", "S3"]);
 }
 
 fn scoped_lane(max_age: Duration) -> Arc<AppendIngress> {

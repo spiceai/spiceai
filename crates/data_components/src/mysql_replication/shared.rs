@@ -730,6 +730,12 @@ impl CommitChange for SharedPositionCommitter {
         Some(self)
     }
 
+    /// The position write saves this dataset's one forward-only source cursor, so a
+    /// later change's write in the same record covers this one.
+    fn position_superseded_by_later(&self) -> bool {
+        true
+    }
+
     fn record_position(
         &self,
     ) -> Option<futures::future::BoxFuture<'static, std::result::Result<(), CommitError>>> {
