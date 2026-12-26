@@ -1,0 +1,178 @@
+"""Reads one table per source type through spiced's ODBC connector and prints it beside the source CLI's own answer."""
+import json, os, re, signal, subprocess, threading, time, urllib.request
+
+W = "/tmp/w"; os.makedirs(W, exist_ok=True); os.chdir(W)
+def sh(cmd, inp=None):
+    r = subprocess.run(cmd, input=inp, capture_output=True, text=True, shell=isinstance(cmd, str))
+    return (r.stdout + (("ERR " + r.stderr) if r.returncode else "")).strip()
+def pg(sql): return sh(["su", "postgres", "-c", "psql -qAtX -v ON_ERROR_STOP=1 -d probe"], sql)
+def my(sql): return sh(["mariadb", "-N", "-B", "--default-character-set=utf8mb4", "probe"], sql)
+def lite(sql): return sh(["sqlite3", W + "/p.db"], sql)
+
+sh(["su", "postgres", "-c", "psql -qc \"create role u login password 'p'\" -c 'create database probe owner u'"])
+sh(["mariadb", "-e", "create database probe character set utf8mb4; create user u@'127.0.0.1' identified by 'p'; grant all on *.* to u@'127.0.0.1'; create user u@localhost identified by 'p'; grant all on *.* to u@localhost; flush privileges"])
+PG = "Driver={PostgreSQL Unicode};Server=127.0.0.1;Port=5432;Database=probe;Uid=u;Pwd=p"
+MY = "Driver={MariaDB Unicode};Server=127.0.0.1;Port=3306;Database=probe;Uid=u;Pwd=p"
+LI = "Driver={SQLite3};Database=" + W + "/p.db"
+QL = {"p": pg, "m": my, "l": lite}; CS = {"p": PG, "m": MY, "l": LI}
+
+long = lambda n: "repeat('x',%d)" % n
+P = {
+ "smallint": ("smallint", ["-32768", "32767"]), "integer": ("integer", ["-2147483648", "2147483647"]),
+ "bigint": ("bigint", ["-9223372036854775808", "9223372036854775807"]),
+ "numeric_10_2": ("numeric(10,2)", ["12345678.91", "-0.01"]),
+ "numeric_38_10": ("numeric(38,10)", ["1234567890123456789012345678.0123456789"]),
+ "numeric_plain": ("numeric", ["0.1234567891", "123456789012345678901234567890.5"]),
+ "numeric_50_5": ("numeric(50,5)", ["1234567890123456789012345678901234567890.12345"]),
+ "real": ("real", ["1.5", "3.4e38"]), "double": ("double precision", ["0.1", "1.7976931348623157e308"]),
+ "money": ("money", ["12.34"]), "boolean": ("boolean", ["true", "false"]),
+ "char_5": ("char(5)", ["'ab'"]), "varchar_20": ("varchar(20)", ["'é漢字😀'", "''"]),
+ "varchar_plain": ("varchar", ["'abc'"]), "text": ("text", ["'é漢字😀'", "''", "'a'||chr(10)||'b'"]),
+ "varchar_300": ("varchar(300)", [long(300)]),
+ "text_8190": ("text", [long(8190)]), "text_8191": ("text", [long(8191)]), "text_100k": ("text", [long(100000)]),
+ "bytea": ("bytea", ["'\\x00ff10'"]), "bytea_100k": ("bytea", ["decode(repeat('ab',100000),'hex')"]),
+ "date": ("date", ["'2024-02-29'", "'0001-01-01'", "'9999-12-31'"]),
+ "time": ("time", ["'23:59:59.123456'"]), "timetz": ("timetz", ["'23:59:59+02'"]),
+ "timestamp": ("timestamp", ["'2024-02-29 23:59:59.123456'"]), "timestamp_0": ("timestamp(0)", ["'2024-02-29 23:59:59'"]),
+ "timestamp_9999": ("timestamp", ["'9999-12-31 00:00:00'"]), "timestamp_0001": ("timestamp", ["'0001-01-01 00:00:00'"]),
+ "timestamptz": ("timestamptz", ["'2024-02-29 23:59:59.5+05'"]), "interval": ("interval", ["'1 mon 2 days 03:04:05'"]),
+ "uuid": ("uuid", ["'00000000-0000-0000-0000-0000000000ff'"]), "json": ("json", ["'{\"a\":1}'"]), "jsonb": ("jsonb", ["'{\"a\":1}'"]),
+ "int_array": ("int[]", ["'{1,2}'"]), "enum": ("mood", ["'ok'"]), "inet": ("inet", ["'10.0.0.1'"]), "xml": ("xml", ["'<a/>'"]),
+}
+M = {
+ "tinyint": ("tinyint", ["-128", "127"]), "tinyint_u": ("tinyint unsigned", ["255"]), "smallint_u": ("smallint unsigned", ["65535"]),
+ "int": ("int", ["-2147483648"]), "int_u": ("int unsigned", ["1", "4294967295"]), "mediumint": ("mediumint", ["-8388608"]),
+ "bigint": ("bigint", ["-9223372036854775808"]), "bigint_u": ("bigint unsigned", ["1", "18446744073709551615"]),
+ "decimal_10_2": ("decimal(10,2)", ["12345678.91"]), "decimal_38_10": ("decimal(38,10)", ["1234567890123456789012345678.0123456789"]),
+ "decimal_65_0": ("decimal(65,0)", ["12345678901234567890123456789012345678901234567890"]),
+ "float": ("float", ["1.5"]), "double": ("double", ["0.1"]), "boolean": ("boolean", ["true"]), "bit_1": ("bit(1)", ["b'1'"]), "bit_8": ("bit(8)", ["b'10101010'"]),
+ "char_5": ("char(5)", ["'ab'"]), "varchar_20": ("varchar(20)", ["'é漢字😀'", "''"]), "text": ("text", ["'é漢字😀'"]),
+ "longtext": ("longtext", ["'abc'"]), "text_60k": ("text", [long(60000)]), "longtext_100k": ("longtext", [long(100000)]),
+ "binary_4": ("binary(4)", ["x'00ff'"]), "varbinary_8": ("varbinary(8)", ["x'00ff10'"]), "blob": ("blob", ["x'00ff10'"]), "longblob": ("longblob", ["x'00ff10'"]),
+ "date": ("date", ["'2024-02-29'", "'9999-12-31'"]), "time": ("time", ["'23:59:59'"]), "time_over24": ("time", ["'100:00:00'"]), "time_6": ("time(6)", ["'23:59:59.123456'"]),
+ "datetime": ("datetime", ["'2024-02-29 23:59:59'"]), "datetime_6": ("datetime(6)", ["'2024-02-29 23:59:59.123456'"]),
+ "datetime_9999": ("datetime", ["'9999-12-31 00:00:00'"]), "timestamp_6": ("timestamp(6) null", ["'2024-02-29 23:59:59.5'"]), "year": ("year", ["2024"]),
+ "json": ("json", ["'{\"a\":1}'"]), "enum": ("enum('a','b')", ["'b'"]), "set": ("set('a','b')", ["'a,b'"]),
+}
+L = {
+ "integer": ("integer", ["9223372036854775807"]), "int": ("int", ["1", "3000000000"]), "bigint": ("bigint", ["9223372036854775807"]), "real": ("real", ["0.1"]),
+ "text": ("text", ["'é漢字😀'", "''"]), "text_100k": ("text", ["replace(hex(zeroblob(50000)),'0','x')"]), "varchar_5": ("varchar(5)", ["'longer than five'"]),
+ "blob": ("blob", ["x'00ff10'"]), "date": ("date", ["'2024-02-29'"]), "datetime": ("datetime", ["'2024-02-29 23:59:59.123'"]), "timestamp": ("timestamp", ["'2024-02-29 23:59:59.123'"]),
+ "time": ("time", ["'23:59:59'"]), "decimal_10_2": ("decimal(10,2)", ["12.34"]), "numeric": ("numeric", ["12.34"]), "boolean": ("boolean", ["1"]), "text_in_int": ("integer", ["'abc'"]), "untyped": ("", ["1.5", "'abc'"]),
+}
+pg("create type mood as enum('ok','bad')")
+DS = []
+def add(name, frm, cs, extra=None):
+    d = ["  - from: odbc:" + frm, "    name: " + name, "    params:", "      odbc_connection_string: " + json.dumps(cs)]
+    for k, v in (extra or {}).items(): d.append("      %s: %s" % (k, v))
+    DS.append("\n".join(d))
+problems = []
+for e, T in (("p", P), ("m", M), ("l", L)):
+    for k, (t, vals) in T.items():
+        n = "%s_%s" % (e, k)
+        out = QL[e]("create table t_%s (id int, v %s); insert into t_%s values (0,null)%s;" % (k, t, k, "".join(",(%d,%s)" % (i + 1, v) for i, v in enumerate(vals))))
+        if "ERR" in out: problems.append((n, out))
+        add(n, "t_" + k, CS[e])
+print("setup problems:", problems)
+for e, own in (("p", "alter table %s owner to u;"), ("m", ""), ("l", "")):
+    big = {"p": "insert into big select g, repeat('y',200) from generate_series(1,2000000) g;", "m": "insert into big select seq, repeat('y',200) from seq_1_to_200000;", "l": "with recursive g(i) as (select 1 union all select i+1 from g where i<200000) insert into big select i, 'y' from g;"}[e]
+    QL[e]("create table big (id int, v varchar(200));" + big)
+    QL[e]("create table a (id int, name varchar(20)); insert into a values (1,'x'),(2,'y'),(3,null); create table b (id int, a_id int); insert into b values (10,1),(11,2),(12,null); create table empty_t (id int, v varchar(5));")
+    for t in ("big", "a", "b", "empty_t"): add(e + "_" + t, t, CS[e])
+pg('create table "MixedCase" ("Id" int, "lower" int, "UPPER" int); insert into "MixedCase" values (1,2,3); create schema s2; create table s2.t (id int); insert into s2.t values (7);')
+pg("create table wide (%s); insert into wide values (%s);" % (",".join("c%d int" % i for i in range(1600)), ",".join(str(i) for i in range(1600))))
+my("create table wide (%s); insert into wide values (%s);" % (",".join("c%d int" % i for i in range(1000)), ",".join(str(i) for i in range(1000))))
+pg("grant all on all tables in schema public to u; grant usage on schema s2 to u; grant all on all tables in schema s2 to u;")
+add("p_wide", "wide", PG); add("m_wide", "wide", MY); add("p_mixed", '"MixedCase"', PG); add("p_schema", "s2.t", PG)
+add("p_cap", "t_text_100k", PG, {"odbc_max_text_size": 10}); add("p_cap_ok", "t_text_100k", PG, {"odbc_max_text_size": 200000}); add("p_drvmax", "t_text_100k", PG + ";MaxLongVarcharSize=200000")
+add("p_small_batch", "big", PG, {"odbc_max_num_rows_per_batch": 100})
+add("f_missing_table", "nope", PG); add("f_bad_password", "a", PG.replace("Pwd=p", "Pwd=hunter2secret")); add("f_refused", "a", PG.replace("5432", "5999"))
+add("f_unknown_host", "a", PG.replace("127.0.0.1", "no-such-host.invalid")); add("f_no_driver", "a", PG.replace("PostgreSQL Unicode", "Nope"))
+add("f_dsn_only", "a", "DSN=probe;Uid=u;Pwd=p"); add("f_space_driver", "a", PG.replace("Driver=", "Uid=u; Driver="))
+add("f_path_driver", "a", PG.replace("PostgreSQL Unicode", "/usr/lib/x/psqlodbcw.so")); add("f_bad_dialect", "a", PG, {"sql_dialect": "oracle"})
+add("f_zero", "a", PG, {"odbc_max_num_rows_per_batch": 0})
+open("spicepod.yaml", "w").write("version: v1\nkind: Spicepod\nname: probe\ndatasets:\n" + "\n".join(DS) + "\n")
+log = open("spiced.log", "w")
+sp = subprocess.Popen(["/probe/spiced", "--http", "127.0.0.1:8090", "--flight", "127.0.0.1:50051", "--metrics", "127.0.0.1:9090"], stdout=log, stderr=log, env={**os.environ, "TZ": "UTC", "NO_COLOR": "1"})
+def q(sql, t=60):
+    r = urllib.request.Request("http://127.0.0.1:8090/v1/sql", data=sql.encode(), headers={"Content-Type": "text/plain", "Cache-Control": "no-cache"})
+    try: return json.loads(urllib.request.urlopen(r, timeout=t).read())
+    except urllib.error.HTTPError as x: return "HTTP %d %s" % (x.code, x.read().decode()[:600])
+    except Exception as x: return "EXC %r" % x
+def logtext(): return re.sub(r"\x1b\[[0-9;]*m", "", open("spiced.log").read())
+for _ in range(90):
+    time.sleep(1)
+    if "p_a" in str(q("select table_name from information_schema.tables where table_name='p_a'")) and "f_zero" in logtext(): break
+time.sleep(15)
+def short(x, n=420): x = str(x); return x if len(x) <= n else x[:n] + "…(%d chars)" % len(x)
+print("\n== TYPES")
+for e, T in (("p", P), ("m", M), ("l", L)):
+    for k, (t, _) in T.items():
+        n = "%s_%s" % (e, k)
+        cast = {"p": "v::text", "m": "if(v is null,null,v)", "l": "v"}[e]
+        if k in ("blob", "longblob", "binary_4", "varbinary_8", "bit_1", "bit_8") and e != "p": cast = "hex(v)"
+        big = "k" in k.split("_")[-1] or k in ("text_8190", "text_8191", "varchar_300")
+        src = QL[e]("select id, %s from t_%s order by id;" % ("length(v)" if big else cast, k))
+        rows = q("select id, %s as v from %s order by id" % ("octet_length(v)" if big else "v", n))
+        ty = q("select arrow_typeof(v) as t from %s limit 1" % n)
+        ty = ty[0]["t"] if isinstance(ty, list) and ty else short(ty, 200)
+        print("%s | %s | %s\n    source: %s\n    spice:  %s" % (n, t, ty, short(src.replace("\n", " ; ")), short(json.dumps([r.get("v") for r in rows], ensure_ascii=False) if isinstance(rows, list) else rows)))
+        if isinstance(rows, str):
+            for line in [x for x in logtext().splitlines() if n in x][:1]: print("    log:", short(line))
+print("\n== FILTERS AND JOINS")
+for e in "pml":
+    for s in ("select * from %s_a order by id", "select count(*) n from %s_empty_t", "select a.id, b.id as bid from %s_a a join %s_b b on a.id=b.a_id order by 1", "select name, count(*) n from %s_a group by name order by name nulls last"):
+        sql = s.replace("%s", e); print(sql, "->", short(q(sql)))
+        ex = q("explain " + sql)
+        if isinstance(ex, list): print("   plan:", short(re.sub(r"\s+", " ", " ".join(r["plan"] for r in ex if r["plan_type"] == "physical_plan")), 700))
+for s in ("select * from p_int_u", "select id from m_int_u where v > 5", "select id from m_bigint_u where v = 1", "select count(*) n from p_a a join m_a b on a.id=b.id", "select sum(v) s from p_numeric_plain where id=1", "select id from p_numeric_plain where v = 0.1234567891",
+          "select id from p_timestamptz where v = timestamp '2024-02-29 18:59:59.5'", "select id from p_timestamptz where v >= timestamptz '2024-02-29T18:59:59.5Z'", "select * from p_mixed", 'select "Id" from p_mixed where "UPPER"=3', "select * from p_schema", "select id from l_date where v = date '2024-02-29'",
+          "select octet_length(v) n from p_cap where id=1", "select octet_length(v) n from p_cap_ok where id=1", "select octet_length(v) n from p_drvmax where id=1", "select c0, c1599 from p_wide", "select c999 from m_wide"): print(s, "->", short(q(s)))
+for t in ("p_wide", "m_wide"): r = q("select * from " + t); print(t, "columns", len(r[0]) if isinstance(r, list) else short(r))
+print("\n== FAILURES (startup log, first line per dataset)")
+lt = logtext()
+for f in re.findall(r"name: (f_\w+)", open("spicepod.yaml").read()):
+    ls = [x for x in lt.splitlines() if re.search(r"\b%s\b" % f, x)]; print(f, "lines=%d" % len(ls)); [print("   ", short(x, 700)) for x in ls[:2]]
+print("password in log:", "hunter2secret" in lt)
+print("\n== WARN/ERROR lines naming no dataset"); seen = set()
+for x in lt.splitlines():
+    if re.search(r"WARN|ERROR", x) and not re.search(r"\b[pmlf]_\w+", x):
+        k = re.sub(r"^\S+\s+", "", x)
+        if k not in seen: seen.add(k); print("   ", short(k, 300))
+print("\n== CONNECTIONS (50 concurrent)")
+peak = [0]; stop = []
+def watch():
+    while not stop:
+        try: peak[0] = max(peak[0], int(pg("select count(*) from pg_stat_activity where usename='u'")))
+        except ValueError: pass
+print("idle connections before:", pg("select count(*) from pg_stat_activity where usename='u'"))
+w = threading.Thread(target=watch); w.start(); res = []
+ts = [threading.Thread(target=lambda: res.append(q("select count(*) n from p_big where v like '%z%'", 120))) for _ in range(150)]
+[t.start() for t in ts]; [t.join() for t in ts]; stop.append(1); w.join()
+bad = [r for r in res if isinstance(r, str)]; print("150 at once: ok", len(res) - len(bad), "failed", len(bad), "peak connections", peak[0], "max_connections", pg("show max_connections")); print("  first failure:", short(bad[0], 500) if bad else None)
+time.sleep(3); print("connections after:", pg("select count(*) from pg_stat_activity where usename='u'"))
+print("\n== MEMORY")
+rss = lambda k="VmRSS": int(re.search(k + r":\s+(\d+)", open("/proc/%d/status" % sp.pid).read()).group(1)) // 1024
+print("table size", pg("select pg_size_pretty(pg_total_relation_size('big'))"), "rss before", rss())
+for d in ("p_small_batch", "p_big"):
+    m = [0]; done = []
+    def mem():
+        while not done: m[0] = max(m[0], rss()); time.sleep(0.05)
+    t = threading.Thread(target=mem); t.start(); t0 = time.time()
+    r = q("select count(distinct id) n, sum(length(v || cast(random() as text))) > 0 as p from %s" % d, 300); done.append(1); t.join(); print(d, short(r), "peak rss MB", m[0], "seconds %.1f" % (time.time() - t0))
+print("\n== OUTAGE")
+hung = []
+def sel(): t0 = time.time(); r = q("select * from p_a order by id", 60); return "%.1fs %s" % (time.time() - t0, short(r, 500))
+print("before:", sel()); sh("service postgresql stop"); print("stopped:", sel()); print("stopped again:", sel()); sh("service postgresql start"); time.sleep(3); print("restarted 1:", sel()); print("restarted 2:", sel())
+box = []; t = threading.Thread(target=lambda: box.append(q("select sum(length(v||cast(random() as text))) n from p_big", 120))); t.start(); time.sleep(0.7); sh("su postgres -c \"psql -qc \\\"select pg_terminate_backend(pid) from pg_stat_activity where usename='u'\\\"\""); t.join(); print("backend killed mid-query:", short(box[0], 500))
+print("m_a still answers:", short(q("select count(*) n from m_a")))
+print("\n== BLACKHOLE (paused server: accepts nothing back)")
+pids = sh("pgrep -u postgres").split(); [os.kill(int(p), signal.SIGSTOP) for p in pids]
+r = []; ts = [threading.Thread(target=lambda: r.append(q("select * from p_a", 20))) for _ in range(40)]; [t.start() for t in ts]; time.sleep(3)
+t0 = time.time()
+try: h = urllib.request.urlopen("http://127.0.0.1:8090/health", timeout=10).read().decode()
+except Exception as x: h = repr(x)
+print("health: %s %.2fs" % (h, time.time() - t0)); t0 = time.time(); print("select 1 while 40 queries wait: %s %.1fs" % (short(q("select 1 as x", 15)), time.time() - t0)); t0 = time.time(); print("mariadb dataset: %s %.1fs" % (short(q("select count(*) n from m_a", 15)), time.time() - t0))
+[os.kill(int(p), signal.SIGCONT) for p in pids]; [t.join() for t in ts]; time.sleep(3); print("resumed:", sel())
+print("\n== METRICS naming odbc"); m = urllib.request.urlopen("http://127.0.0.1:9090/metrics", timeout=10).read().decode(); print(sorted({x.split("{")[0].split(" ")[0] for x in m.splitlines() if "odbc" in x.lower()}))
+print("spiced alive:", sp.poll() is None); sp.terminate()
