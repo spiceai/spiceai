@@ -2531,8 +2531,9 @@ mod tests {
     }
 
     fn covering_none(state: &DatasetState, table_id: &str, in_flight: &[&str]) -> Vec<String> {
+        let in_flight: Vec<String> = in_flight.iter().map(ToString::to_string).collect();
         let table = &state.tables[table_id];
-        let readable = table.readable_file_names(in_flight.iter().copied());
+        let readable = table.readable_file_names(in_flight.iter().map(String::as_str));
         table
             .full_text_runs_covering_none(&readable)
             .map(|(key, name)| format!("{key}/{name}"))
