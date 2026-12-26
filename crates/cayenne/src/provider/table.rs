@@ -5275,6 +5275,12 @@ pub struct CayenneTableProvider {
     /// sweep's operation. In memory: after a restart they count under the
     /// retirement sweep's.
     retired_orphan_sizes: Arc<ParkingMutex<HashMap<String, u64>>>,
+    /// Retired keys this process deleted whose forget has not committed: a
+    /// batch with a failed delete, or a deferred forget, leaves them retired,
+    /// and the pass that deletes them again (a no-op) does not count them
+    /// again. In memory: a restart between the deletes and the forget counts
+    /// them once more.
+    retired_deleted: Arc<ParkingMutex<HashSet<String>>>,
     /// Bumped by every retirement into `retired_snapshot_dirs`, so the follow-up
     /// sweep knows to keep going for directories retired while it runs.
     retired_snapshot_generation: Arc<AtomicU64>,
@@ -5969,6 +5975,7 @@ pub struct SnapshotDirPins {
     retired_files: Arc<ParkingMutex<HashMap<String, Instant>>>,
     replaced_snapshots: Arc<ParkingMutex<HashMap<(String, u64), Instant>>>,
     retired_orphans: Arc<ParkingMutex<HashMap<String, u64>>>,
+    retired_deleted: Arc<ParkingMutex<HashSet<String>>>,
     /// The files the table's writes have uploaded and no commit names yet,
     /// shared with a provider opened over these pins: a replaced provider's
     /// maintenance may still be in flight, and the new one's sweeps must see
@@ -5990,6 +5997,7 @@ impl SnapshotDirPins {
             && Arc::ptr_eq(&self.retired_files, &other.retired_files)
             && Arc::ptr_eq(&self.replaced_snapshots, &other.replaced_snapshots)
             && Arc::ptr_eq(&self.retired_orphans, &other.retired_orphans)
+            && Arc::ptr_eq(&self.retired_deleted, &other.retired_deleted)
             && Arc::ptr_eq(&self.uncommitted, &other.uncommitted)
             && Arc::ptr_eq(&self.hand_over, &other.hand_over)
     }
@@ -13249,7 +13257,7 @@ impl CayenneTableProvider {
     /// [`Self::release_after_stale_scans`]).
     async fn retired_files_at(
         &self,
-    ) -> crate::catalog::CatalogResult<Option<(Vec<String>, Option<u64>)>> {
+    ) -> crate::catalog::CatalogResult<Option<(Vec<(String, u64)>, Option<u64>)>> {
         let table_id = &self.table_metadata.table_id;
         if let Some(native) =
             self.catalog
@@ -13257,15 +13265,16 @@ impl CayenneTableProvider {
                 .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
         {
             return Ok(native
-                .retired_files_at(table_id)
+                .retired_file_sizes_at(table_id)
                 .await?
-                .map(|(keys, commit)| (keys, Some(commit))));
+                .map(|(files, commit)| (files, Some(commit))));
         }
+        // A catalog without the object-native record keeps no sizes.
         Ok(self
             .catalog
             .retired_files(table_id)
             .await?
-            .map(|keys| (keys, None)))
+            .map(|keys| (keys.into_iter().map(|key| (key, 0)).collect(), None)))
     }
 
     /// Adopt the catalog's durable retirement record on a background task: see
@@ -13293,7 +13302,8 @@ impl CayenneTableProvider {
         }
         let table_name = self.table_metadata.table_name.as_str();
         match self.retired_files_at().await {
-            Ok(Some((keys, at_commit))) => {
+            Ok(Some((files, at_commit))) => {
+                let keys: Vec<String> = files.into_iter().map(|(key, _)| key).collect();
                 self.observe_retired_files(&keys, at_commit).await;
             }
             Ok(None) => {}
@@ -13322,6 +13332,7 @@ impl CayenneTableProvider {
             retired_files: Arc::clone(&self.retired_file_timers),
             replaced_snapshots: Arc::clone(&self.replaced_snapshot_timers),
             retired_orphans: Arc::clone(&self.retired_orphan_sizes),
+            retired_deleted: Arc::clone(&self.retired_deleted),
             uncommitted: Arc::clone(&self.uncommitted_files),
             hand_over: Arc::clone(&self.hand_over),
         }
@@ -14922,6 +14933,19 @@ impl CayenneTableProvider {
         objects: Vec<(ObjectStorePath, u64)>,
         operation: &'static str,
     ) -> (RetiredDirReclaim, Result<()>) {
+        let (reclaimed, _, result) = self
+            .delete_sized_counted_paths(store, objects, operation)
+            .await;
+        (reclaimed, result)
+    }
+
+    /// [`Self::delete_sized_counted`], with the paths the store deleted.
+    async fn delete_sized_counted_paths(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        objects: Vec<(ObjectStorePath, u64)>,
+        operation: &'static str,
+    ) -> (RetiredDirReclaim, HashSet<ObjectStorePath>, Result<()>) {
         let mut reclaimed = RetiredDirReclaim::default();
         let sizes: HashMap<ObjectStorePath, u64> = objects.iter().cloned().collect();
         let outcome = crate::dataset_storage::delete_in_batches(
@@ -14951,10 +14975,11 @@ impl CayenneTableProvider {
             }),
             None => None,
         };
+        let deleted = outcome.deleted.clone();
         let mut retired_cache_paths = outcome.deleted;
         retired_cache_paths.extend(outcome.missing);
         self.invalidate_retired_paths(retired_cache_paths).await;
-        (reclaimed, first_error.map_or(Ok(()), Err))
+        (reclaimed, deleted, first_error.map_or(Ok(()), Err))
     }
 
     async fn delete_prefix_with_object_store(&self, prefix: &ObjectStorePath) -> Result<()> {
@@ -16084,8 +16109,6 @@ impl CayenneTableProvider {
         let forget_deferred = self.delete_retired_files().await;
         #[cfg(test)]
         self.run_test_after_retired_deletes_hook().await;
-        // After the deletes: the sizes they report come from the entries
-        // replaced snapshots keep for the files they retired.
         (self.forget_replaced_snapshots().await, forget_deferred)
     }
 
@@ -16095,7 +16118,7 @@ impl CayenneTableProvider {
     async fn delete_retired_files(&self) -> bool {
         let table_name = self.table_metadata.table_name.as_str();
         let table_id = self.table_metadata.table_id.as_str();
-        let (keys, at_commit) = match self.retired_files_at().await {
+        let (files, at_commit) = match self.retired_files_at().await {
             Ok(Some(retired)) => retired,
             // A change to the table is applied but not committed, its last
             // commit's outcome is unknown, or a transaction reserves it: no
@@ -16123,6 +16146,13 @@ impl CayenneTableProvider {
                 return false;
             }
         };
+        // Each file's size as the record that retired it gave it: the entries
+        // naming it may be gone, with the snapshots that kept them.
+        let sizes: HashMap<String, u64> = files.iter().cloned().collect();
+        let keys: Vec<String> = files.into_iter().map(|(key, _)| key).collect();
+        self.retired_deleted
+            .lock()
+            .retain(|key| sizes.contains_key(key));
         self.observe_retired_files(&keys, at_commit).await;
         if keys.is_empty() {
             maintenance_metrics::track_maintenance(
@@ -16195,21 +16225,6 @@ impl CayenneTableProvider {
                 return false;
             }
         };
-        // Sizes for the reclaim metric, from the entries retired files keep
-        // until they are forgotten; a deletion vector's entry is gone already.
-        let sizes: HashMap<String, u64> = self
-            .catalog
-            .get_all_snapshot_files(table_id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| {
-                (
-                    self.data_file_key(&row.snapshot_id, &row.file_path),
-                    u64::try_from(row.file_size_bytes).unwrap_or(0),
-                )
-            })
-            .collect();
         let mut reclaimed = RetiredDirReclaim::default();
         // Objects the orphan sweep retired count under its own operation.
         let mut orphans_reclaimed = RetiredDirReclaim::default();
@@ -16235,32 +16250,59 @@ impl CayenneTableProvider {
             };
             let mut orphans: Vec<(ObjectStorePath, u64)> = Vec::new();
             let mut retired: Vec<(ObjectStorePath, u64)> = Vec::new();
+            // Deleted by an earlier pass of this process: deleted again, as a
+            // store may not report an object already gone, but not counted.
+            let mut again: Vec<(ObjectStorePath, u64)> = Vec::new();
+            let mut keys_at: HashMap<ObjectStorePath, &String> = HashMap::new();
             {
                 let orphan_sizes = self.retired_orphan_sizes.lock();
+                let deleted_before = self.retired_deleted.lock();
                 for key in batch {
                     let location = Self::retired_file_location(&table_root, key);
-                    match orphan_sizes.get(key.as_str()) {
-                        Some(size) => orphans.push((location, *size)),
-                        None => retired.push((location, sizes.get(key).copied().unwrap_or(0))),
+                    keys_at.insert(location.clone(), key);
+                    let size = sizes.get(key).copied().unwrap_or(0);
+                    if deleted_before.contains(key.as_str()) {
+                        again.push((location, size));
+                    } else if orphan_sizes.contains_key(key.as_str()) {
+                        orphans.push((location, size));
+                    } else {
+                        retired.push((location, size));
                     }
                 }
             }
             let mut outcome = Ok(());
+            let mut deleted_now: HashSet<ObjectStorePath> = HashSet::new();
             if !orphans.is_empty() {
-                let (deleted, result) = self
-                    .delete_sized_counted(&store, orphans, "delete a retired file")
+                let (deleted, paths, result) = self
+                    .delete_sized_counted_paths(&store, orphans, "delete a retired file")
                     .await;
                 orphans_reclaimed.files = orphans_reclaimed.files.saturating_add(deleted.files);
                 orphans_reclaimed.bytes = orphans_reclaimed.bytes.saturating_add(deleted.bytes);
+                deleted_now.extend(paths);
                 outcome = result;
             }
             if !retired.is_empty() {
-                let (deleted, result) = self
-                    .delete_sized_counted(&store, retired, "delete a retired file")
+                let (deleted, paths, result) = self
+                    .delete_sized_counted_paths(&store, retired, "delete a retired file")
                     .await;
                 reclaimed.files = reclaimed.files.saturating_add(deleted.files);
                 reclaimed.bytes = reclaimed.bytes.saturating_add(deleted.bytes);
+                deleted_now.extend(paths);
                 outcome = outcome.and(result);
+            }
+            if !again.is_empty() {
+                let (_, _, result) = self
+                    .delete_sized_counted_paths(&store, again, "delete a retired file")
+                    .await;
+                outcome = outcome.and(result);
+            }
+            {
+                let mut deleted_before = self.retired_deleted.lock();
+                for path in &deleted_now {
+                    if let Some(key) = keys_at.get(path) {
+                        deleted_before.insert((*key).clone());
+                    }
+                }
             }
             if let Err(error) = outcome {
                 failed = failed.saturating_add(1);
@@ -16284,6 +16326,11 @@ impl CayenneTableProvider {
                     let mut orphans = self.retired_orphan_sizes.lock();
                     for key in batch {
                         orphans.remove(key);
+                    }
+                    drop(orphans);
+                    let mut deleted_before = self.retired_deleted.lock();
+                    for key in batch {
+                        deleted_before.remove(key);
                     }
                 }
                 // A transaction reserves the table, or a change to it is not
@@ -18893,6 +18940,7 @@ impl CayenneTableProvider {
             retired_file_timers: snapshot_dir_pins.retired_files,
             replaced_snapshot_timers: snapshot_dir_pins.replaced_snapshots,
             retired_orphan_sizes: snapshot_dir_pins.retired_orphans,
+            retired_deleted: snapshot_dir_pins.retired_deleted,
             snapshot_last_listed: snapshot_dir_pins.last_listed,
             snapshot_scan_refs: snapshot_dir_pins.scan_refs,
             position_compaction_skip_streak: Arc::new(ParkingMutex::new(
@@ -22009,6 +22057,7 @@ impl CayenneTableProvider {
             retired_file_timers: Arc::clone(&self.retired_file_timers),
             replaced_snapshot_timers: Arc::clone(&self.replaced_snapshot_timers),
             retired_orphan_sizes: Arc::clone(&self.retired_orphan_sizes),
+            retired_deleted: Arc::clone(&self.retired_deleted),
             snapshot_last_listed: Arc::clone(&self.snapshot_last_listed),
             snapshot_scan_refs: Arc::clone(&self.snapshot_scan_refs),
             position_compaction_skip_streak: Arc::clone(&self.position_compaction_skip_streak),
@@ -35199,9 +35248,8 @@ impl CayenneTableProvider {
         // file. The commit goes through the table's fenced log, so an instance
         // that another has taken writing over from, and whose view of the
         // table is therefore stale, retires nothing and deletes nothing.
-        let keys: Vec<String> = doomed.iter().map(|(key, _)| key.clone()).collect();
         let Some(retired) = native
-            .retire_orphans(&table_id, &keys)
+            .retire_orphans(&table_id, &doomed)
             .await
             .map_err(|source| Error::Catalog { source })?
         else {
@@ -35399,7 +35447,7 @@ impl CayenneTableProvider {
         let mut listed: HashSet<String> = HashSet::new();
         let mut retired = Vec::new();
         // The unregistered run files described, retired together below.
-        let mut unregistered: Vec<(&str, &str, Vec<String>, &str)> = Vec::new();
+        let mut unregistered: Vec<(&str, &str, Vec<String>, &str, u64)> = Vec::new();
         for meta in objects {
             let Some(relative) = crate::object_relative(table_prefix, &meta.location) else {
                 continue;
@@ -35453,19 +35501,20 @@ impl CayenneTableProvider {
             let Some(files) = described else {
                 continue;
             };
-            unregistered.push((key, name, files, relative));
+            unregistered.push((key, name, files, relative, meta.size));
         }
         if !unregistered.is_empty() && self.table_writes.allows() {
             let runs: Vec<crate::metastore::object_native::IndexRunFile<'_>> = unregistered
                 .iter()
-                .map(
-                    |(key, name, files, relative)| crate::metastore::object_native::IndexRunFile {
+                .map(|(key, name, files, relative, size)| {
+                    crate::metastore::object_native::IndexRunFile {
                         index_key: key,
                         run_name: name,
                         files,
                         run_key: relative,
-                    },
-                )
+                        size: *size,
+                    }
+                })
                 .collect();
             let held = self.uncommitted_files.held_keys();
             let outcome = native

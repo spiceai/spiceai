@@ -1354,8 +1354,10 @@ async fn thousand_retired_files() -> (Location, Process) {
         .as_any()
         .downcast_ref::<ObjectNativeCatalog>()
         .expect("object-native catalog");
+    // Each object holds the seven bytes `b"retired"`.
+    let objects: Vec<(String, u64)> = keys.iter().map(|key| (key.clone(), 7)).collect();
     let retired = catalog
-        .retire_orphans(process.table.table_id(), &keys)
+        .retire_orphans(process.table.table_id(), &objects)
         .await
         .expect("retire the files");
     assert_eq!(retired.as_ref(), Some(&keys));

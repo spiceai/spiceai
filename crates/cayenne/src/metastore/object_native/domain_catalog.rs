@@ -1685,7 +1685,7 @@ impl MetadataCatalog for Domain {
         }
         let table = inner.table(table_id)?;
         let mut keys = table.live_keys();
-        keys.extend(table.retired.iter().cloned());
+        keys.extend(table.retired.keys().cloned());
         // Blobs uploaded without the state, which a commit is still to name.
         keys.extend(self.inner.held_blobs.held(table_id));
         Ok(Some(keys))
@@ -1706,7 +1706,7 @@ impl MetadataCatalog for Domain {
         let retired = &inner.table(table_id)?.retired;
         let keys: Vec<String> = keys
             .iter()
-            .filter(|key| retired.contains(*key))
+            .filter(|key| retired.contains_key(*key))
             .cloned()
             .collect();
         if keys.is_empty() {
@@ -1859,7 +1859,7 @@ impl Domain {
                     .flat_map(|delta| delta.own.keys().map(|path| name(path))),
             )
             .chain(table.delete_files.values().map(|dv| name(&dv.path)))
-            .chain(table.retired.iter().map(|key| name(key)))
+            .chain(table.retired.keys().map(|key| name(key)))
             .chain(in_flight.iter().map(String::as_str))
             .collect()
     }
@@ -1878,7 +1878,7 @@ impl Domain {
         let mut inner = self.inner.take().await;
         let table = inner.table(&run.table_id)?;
         let readable = Self::readable_file_names(table, in_flight);
-        if table.retired.contains(run_key)
+        if table.retired.contains_key(run_key)
             || !files.iter().all(|file| readable.contains(file.as_str()))
         {
             return Ok(false);
@@ -1924,7 +1924,7 @@ impl Domain {
         let table = inner.table(table_id)?;
         let readable = Self::readable_file_names(table, in_flight);
         let mut unregistered = std::collections::BTreeSet::new();
-        let mut keys = std::collections::BTreeSet::new();
+        let mut keys = std::collections::BTreeMap::new();
         let retired: Vec<bool> = runs
             .iter()
             .map(|run| {
@@ -1936,11 +1936,16 @@ impl Domain {
                     return false;
                 }
                 let id = (run.index_key.to_string(), run.run_name.to_string());
+                // The registered run's size, else the one the caller knows.
+                let size = table
+                    .index_runs
+                    .get(&id)
+                    .map_or(run.size, |&(_, size)| size);
                 if table.index_runs.contains_key(&id) {
                     unregistered.insert(id);
                 }
-                if !table.retired.contains(run.run_key) {
-                    keys.insert(run.run_key.to_string());
+                if !table.retired.contains_key(run.run_key) {
+                    keys.insert(run.run_key.to_string(), size);
                 }
                 true
             })
@@ -1959,8 +1964,8 @@ impl Domain {
             })
             .collect();
         if !keys.is_empty() {
-            let keys: Vec<String> = keys.into_iter().collect();
-            actions.push(actions::retire_files(table_id, &keys));
+            let files: Vec<(String, u64)> = keys.into_iter().collect();
+            actions.push(actions::retire_files(table_id, &files));
         }
         if !actions.is_empty() {
             inner.commit(actions).await?;
@@ -1968,8 +1973,9 @@ impl Domain {
         Ok(retired)
     }
 
-    /// Retire `keys` of `table_id` in one commit: objects the orphan sweep
-    /// found that no committed state names. Returns the keys it retired,
+    /// Retire `objects` of `table_id`, each a key with the size the store
+    /// listed, in one commit: objects the orphan sweep found that no committed
+    /// state names. Returns the keys it retired,
     /// leaving out any that are live or retired already, or `None`, committing
     /// nothing, while the log is stopped or a transaction reserves the table.
     ///
@@ -1981,7 +1987,7 @@ impl Domain {
     pub(super) async fn retire_orphans(
         &self,
         table_id: &str,
-        keys: &[String],
+        objects: &[(String, u64)],
     ) -> CatalogResult<Option<Vec<String>>> {
         let mut inner = self.inner.take().await;
         if inner.stop.is_some() || inner.reserved(table_id) {
@@ -1991,20 +1997,19 @@ impl Domain {
         // A key a change since the sweep's read makes live is kept: the
         // `RetireFiles` guard would refuse it, and a refused record stops the log.
         let live = table.live_keys();
-        let mut keys: Vec<String> = keys
+        let files: std::collections::BTreeMap<String, u64> = objects
             .iter()
-            .filter(|key| !live.contains(*key) && !table.retired.contains(*key))
+            .filter(|(key, _)| !live.contains(key) && !table.retired.contains_key(key))
             .cloned()
             .collect();
-        keys.sort();
-        keys.dedup();
-        if keys.is_empty() {
-            return Ok(Some(keys));
+        if files.is_empty() {
+            return Ok(Some(Vec::new()));
         }
+        let files: Vec<(String, u64)> = files.into_iter().collect();
         inner
-            .commit(vec![actions::retire_files(table_id, &keys)])
+            .commit(vec![actions::retire_files(table_id, &files)])
             .await?;
-        Ok(Some(keys))
+        Ok(Some(files.into_iter().map(|(key, _)| key).collect()))
     }
 
     /// The log's blob store and table `table_id`'s directory in it, for

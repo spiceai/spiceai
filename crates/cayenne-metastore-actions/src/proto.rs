@@ -417,14 +417,37 @@ pub struct RemoveBySnapshot {
 
 /// Data files and deletion vectors of one table, by key: the path relative to
 /// the table that [`crate::TableState::file_key`] and
-/// [`crate::TableState::delete_file_key`] give. Retired by `RetireFiles`,
-/// forgotten by `ForgetRetired` once deleted.
+/// [`crate::TableState::delete_file_key`] give. Retired by `RetireFiles`
+/// ([`RetiredFiles`]), forgotten by `ForgetRetired` once deleted.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct FileKeys {
     #[prost(string, tag = "1")]
     pub table_id: String,
     #[prost(string, repeated, tag = "2")]
     pub keys: Vec<String>,
+}
+
+/// Objects of one table whose deletion is pending, each with its size.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct RetiredFiles {
+    #[prost(string, tag = "1")]
+    pub table_id: String,
+    #[prost(message, repeated, tag = "2")]
+    pub files: Vec<RetiredFile>,
+}
+
+/// A retired object: its key, as [`FileKeys`] gives it, and the bytes it takes
+/// in storage, so the sweep that deletes it can count them after every entry
+/// naming it is gone.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct RetiredFile {
+    #[prost(string, tag = "1")]
+    pub key: String,
+    /// The size the data file's entry, the deletion vector or the blob
+    /// reference recorded, or the store's listing gave for an object no state
+    /// named. 0 when the writer that retired it did not know it.
+    #[prost(uint64, tag = "2")]
+    pub size: u64,
 }
 
 /// A replaced snapshot's manifest, kept as a delta from its successor: the
@@ -818,7 +841,7 @@ pub enum Outcome {
 pub struct Action {
     #[prost(
         oneof = "action::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42, 43, 44, 45, 46, 47, 48, 49"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 42, 43, 44, 45, 46, 47, 48, 49, 50"
     )]
     pub kind: Option<action::Kind>,
 }
@@ -905,13 +928,16 @@ pub mod action {
         Prepare(super::Prepare),
         #[prost(message, tag = "38")]
         Resolve(super::Resolve),
-        // Tags 39 and 40 held retirement by snapshot in earlier builds; a
-        // record with them decodes with no kind and is refused.
-        /// Files whose deletion is pending. A record that takes a file out of
-        /// the live set retires it without this action; only a checkpoint
-        /// states the retired set with it.
-        #[prost(message, tag = "41")]
-        RetireFiles(super::FileKeys),
+        // Tags 39 and 40 held retirement by snapshot, and tag 41 retirement
+        // without sizes, in builds before 2.5.0; a record with them decodes
+        // with no kind and is refused.
+        /// Objects whose deletion is pending, with their sizes. A record that
+        /// takes a file out of the live set retires it without this action,
+        /// at the size its entry recorded; a checkpoint states the retired set
+        /// with it, and the orphan sweep and lookup-index runs retire objects
+        /// no live key names with it.
+        #[prost(message, tag = "50")]
+        RetireFiles(super::RetiredFiles),
         /// Retired files that are deleted: they leave the retired set, with
         /// every entry and statistics row that names them.
         #[prost(message, tag = "42")]
@@ -1006,7 +1032,8 @@ impl Action {
             Kind::ClearInsertRecords(a) => &a.table_id,
             Kind::AddPartition(a) => &a.table_id,
             Kind::Unconverted(a) => &a.table_id,
-            Kind::RetireFiles(a) | Kind::ForgetRetired(a) | Kind::MarkUnsketched(a) => &a.table_id,
+            Kind::RetireFiles(a) => &a.table_id,
+            Kind::ForgetRetired(a) | Kind::MarkUnsketched(a) => &a.table_id,
             Kind::SetPartitionSpec(a) => &a.table_id,
             Kind::SetSnapshotDelta(a) | Kind::AddFilesFrom(a) => &a.table_id,
             Kind::AdvanceSourcePosition(_) | Kind::Prepare(_) | Kind::Resolve(_) => return None,

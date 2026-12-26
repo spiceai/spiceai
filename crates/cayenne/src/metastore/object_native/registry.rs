@@ -353,6 +353,26 @@ pub async fn dataset_log_at(
         .transpose()
 }
 
+/// The state of `dataset`'s log in the catalog at `prefix`, replayed from
+/// storage alone as a reader that opens the log replays it, with the floor of
+/// the checkpoint it starts from, if any. `None` for a dataset the registry
+/// does not hold.
+#[cfg(test)]
+pub(crate) async fn replayed_dataset_at(
+    store: Arc<dyn ObjectStore>,
+    prefix: &Path,
+    dataset: &str,
+) -> CatalogResult<Option<(cayenne_metastore_actions::DatasetState, Option<u64>)>> {
+    let Some(log) = dataset_log_at(Arc::clone(&store), prefix, dataset).await? else {
+        return Ok(None);
+    };
+    let (_, opened) = object_store_occ::headlog::Reader::open(store, log)
+        .await
+        .map_err(invalid)?;
+    let checkpoint = opened.checkpoint_root.is_some().then_some(opened.floor);
+    Ok(Some((super::replay_state(opened)?.state, checkpoint)))
+}
+
 impl ObjectNativeCatalog {
     /// Create an empty catalog at a new prefix.
     /// # Errors
@@ -1717,6 +1737,21 @@ impl ObjectNativeCatalog {
         table_id: &str,
     ) -> CatalogResult<Option<(Vec<String>, u64)>> {
         self.for_table(table_id).retired_files_at(table_id).await
+    }
+
+    /// [`Self::retired_files_at`], with the size in bytes each file was retired
+    /// at, which the sweep counts when it deletes the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::TableNotFound`] for a table the catalog does not hold.
+    pub async fn retired_file_sizes_at(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<(Vec<(String, u64)>, u64)>> {
+        self.for_table(table_id)
+            .retired_file_sizes_at(table_id)
+            .await
     }
 
     /// Read a table definition, following registrations that arrived after open.

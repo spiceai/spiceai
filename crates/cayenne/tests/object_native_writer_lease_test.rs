@@ -6462,6 +6462,7 @@ async fn kept_run_files_are_retired_together_in_one_commit() {
                 run_name: name,
                 files,
                 run_key,
+                size: 0,
             },
         )
         .collect();

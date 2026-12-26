@@ -931,6 +931,7 @@ impl ObjectNativeCatalog {
             run_name,
             files,
             run_key,
+            size: 0,
         };
         Ok(self
             .retire_index_runs(table_id, &[run], in_flight)
@@ -957,20 +958,21 @@ impl ObjectNativeCatalog {
             .await
     }
 
-    /// Retire `keys` of `table_id`, objects the orphan sweep found that no
-    /// committed state names, in one commit; the retirement sweep deletes them
-    /// after the retention. Returns the keys retired, or `None` while the log
-    /// is stopped or a transaction reserves the table.
+    /// Retire `objects` of `table_id`, each a key with the size the store
+    /// listed: objects the orphan sweep found that no committed state names,
+    /// in one commit; the retirement sweep deletes them after the retention.
+    /// Returns the keys retired, or `None` while the log is stopped or a
+    /// transaction reserves the table.
     /// # Errors
     /// Returns an error when the commit is not accepted, as when another
     /// instance has taken writing the table over.
     pub async fn retire_orphans(
         &self,
         table_id: &str,
-        keys: &[String],
+        objects: &[(String, u64)],
     ) -> CatalogResult<Option<Vec<String>>> {
         self.for_table(table_id)
-            .retire_orphans(table_id, keys)
+            .retire_orphans(table_id, objects)
             .await
     }
     /// Whether the stored head of `table_id`'s log is still at the generation

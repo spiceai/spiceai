@@ -35,6 +35,8 @@ mod registry;
 mod slot;
 mod transactions;
 mod unit;
+#[cfg(test)]
+pub(crate) use registry::replayed_dataset_at;
 pub use registry::{
     CacheableFiles, CommittedFile, ObjectNativeCatalog, TableDeletionHolds, dataset_log_at,
     new_dataset_folder,
@@ -54,6 +56,9 @@ pub struct IndexRunFile<'a> {
     pub files: &'a [String],
     /// The run file's key, relative to the table's directory.
     pub run_key: &'a str,
+    /// The run file's size in bytes, for its retirement record when the run
+    /// is not registered; 0 when the caller does not know it.
+    pub size: u64,
 }
 
 /// One head log: a serial writer and its last acknowledged state. The catalog

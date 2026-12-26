@@ -3863,6 +3863,8 @@ impl PersistedRuns {
                     run_name: name,
                     files,
                     run_key,
+                    // Unregistered when it was kept, so its size is not known.
+                    size: 0,
                 },
             )
             .collect();
@@ -4294,7 +4296,7 @@ impl PersistedRuns {
             }
         };
         if let Some(native) = self.native_catalog() {
-            let mut unregistered: Vec<((String, String), Vec<String>, String)> = Vec::new();
+            let mut unregistered: Vec<((String, String), Vec<String>, String, u64)> = Vec::new();
             for meta in listed {
                 if kept.contains(&meta.location) {
                     continue;
@@ -4313,6 +4315,7 @@ impl PersistedRuns {
                     (key.to_string(), name.to_string()),
                     files,
                     Self::retired_key(key, name),
+                    meta.size,
                 ));
             }
             if unregistered.is_empty() || !self.writes.allows() {
@@ -4320,12 +4323,13 @@ impl PersistedRuns {
             }
             let runs: Vec<crate::metastore::object_native::IndexRunFile<'_>> = unregistered
                 .iter()
-                .map(|((key, name), files, run_key)| {
+                .map(|((key, name), files, run_key, size)| {
                     crate::metastore::object_native::IndexRunFile {
                         index_key: key,
                         run_name: name,
                         files,
                         run_key,
+                        size: *size,
                     }
                 })
                 .collect();
@@ -4337,7 +4341,7 @@ impl PersistedRuns {
                     drop(runs);
                     let mut covering = self.covering.lock();
                     let mut kept_ids = self.kept.lock();
-                    for ((id, files, _), retired) in unregistered.into_iter().zip(retired) {
+                    for ((id, files, _, _), retired) in unregistered.into_iter().zip(retired) {
                         if !retired {
                             covering.insert(id.clone(), files.into());
                             kept_ids.insert(id);

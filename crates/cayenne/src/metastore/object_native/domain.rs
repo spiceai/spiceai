@@ -1687,13 +1687,13 @@ impl Domain {
             .keys()
             .filter(|(snapshot, _)| !live.contains(snapshot.as_ref()))
             .map(|(_, path)| cayenne_metastore_actions::TableState::file_key(path))
-            .filter(|key| !table.retired.contains(key))
+            .filter(|key| !table.retired.contains_key(key))
             .collect();
         Ok(Some(super::CacheableFiles {
             data,
             deletions,
             unpublished,
-            retired: table.retired.iter().cloned().collect(),
+            retired: table.retired.keys().cloned().collect(),
             commit: inner.readers_state().retired_changed_at(table_id),
         }))
     }
@@ -1717,7 +1717,7 @@ impl Domain {
             return Ok(None);
         }
         Ok(Some((
-            inner.table(table_id)?.retired.iter().cloned().collect(),
+            inner.table(table_id)?.retired.keys().cloned().collect(),
             inner.readers_state().retired_changed_at(table_id),
         )))
     }
@@ -1730,6 +1730,17 @@ impl Domain {
         &self,
         table_id: &str,
     ) -> CatalogResult<Option<(Vec<String>, u64)>> {
+        Ok(self
+            .retired_file_sizes_at(table_id)
+            .await?
+            .map(|(files, commit)| (files.into_iter().map(|(key, _)| key).collect(), commit)))
+    }
+
+    /// [`Self::retired_files_at`], with the size each file was retired at.
+    pub(super) async fn retired_file_sizes_at(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<(Vec<(String, u64)>, u64)>> {
         let inner = self.inner.take().await;
         // Only committed state may license a delete: a buffered change is applied
         // here but may never commit, and a stopped log's last commit may not
@@ -1738,7 +1749,12 @@ impl Domain {
             return Ok(None);
         }
         Ok(Some((
-            inner.table(table_id)?.retired.iter().cloned().collect(),
+            inner
+                .table(table_id)?
+                .retired
+                .iter()
+                .map(|(key, size)| (key.clone(), *size))
+                .collect(),
             inner.readers_state().retired_changed_at(table_id),
         )))
     }
@@ -3382,7 +3398,7 @@ fn first_named_file(
     if let Some(retired) = files.iter().find(|file| {
         table
             .retired
-            .contains(&cayenne_metastore_actions::TableState::file_key(
+            .contains_key(&cayenne_metastore_actions::TableState::file_key(
                 &file.file_path,
             ))
     }) {
@@ -3638,7 +3654,9 @@ mod tests {
             let state = domain.read().await.expect("state");
             assert!(state.state.tables[&table].delete_files.is_empty());
             assert!(
-                state.state.tables[&table].retired.contains("data/b.vortex"),
+                state.state.tables[&table]
+                    .retired
+                    .contains_key("data/b.vortex"),
                 "the input retires"
             );
         }
@@ -4448,7 +4466,7 @@ mod tests {
         .await;
         let retired_at = commit_one(vec![crate::metastore::actions::retire_files(
             table,
-            &["data/gone.vortex".to_string()],
+            &[("data/gone.vortex".to_string(), 1)],
         )])
         .await;
         let mut last = 0;

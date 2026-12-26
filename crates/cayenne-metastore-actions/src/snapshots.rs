@@ -1209,7 +1209,7 @@ mod tests {
                     let names_retired = oracle.replaced[&snapshot]
                         .0
                         .keys()
-                        .any(|path| retired.contains(path));
+                        .any(|path| retired.contains_key(path));
                     match outcome {
                         Ok(()) => {
                             assert!(
@@ -1287,7 +1287,7 @@ mod tests {
                             committed_unix_ms: 0,
                         },
                     );
-                    let names_retired = files.keys().any(|path| retired.contains(path));
+                    let names_retired = files.keys().any(|path| retired.contains_key(path));
                     match outcome {
                         Ok(()) if variant == 2 => {
                             assert!(
@@ -1385,7 +1385,7 @@ mod tests {
                     let names_retired = oracle.replaced[&snapshot]
                         .0
                         .keys()
-                        .any(|path| state.tables[TABLE].retired.contains(path));
+                        .any(|path| state.tables[TABLE].retired.contains_key(path));
                     let outcome = apply(
                         &mut state,
                         &Record {
@@ -1426,7 +1426,7 @@ mod tests {
                 _ => {
                     let forget: Vec<String> = state.tables[TABLE]
                         .retired
-                        .iter()
+                        .keys()
                         .filter(|_| rng.below(2) == 0)
                         .cloned()
                         .collect();
@@ -1974,7 +1974,7 @@ mod tests {
         let all: Vec<String> = table.replaced.keys().map(ToString::to_string).collect();
         commit(&mut state, vec![by_snapshot(Kind::ForgetSnapshots, &all)]);
         assert!(state.tables[TABLE].replaced.is_empty());
-        let retired: Vec<String> = state.tables[TABLE].retired.iter().cloned().collect();
+        let retired: Vec<String> = state.tables[TABLE].retired.keys().cloned().collect();
         commit(
             &mut state,
             vec![Action::new(Kind::ForgetRetired(p::FileKeys {
@@ -2202,7 +2202,7 @@ mod tests {
         snapshots_s0_s1_s2(&mut state, vec![entry("b", 2), entry("c", 3)]);
         let retired: Vec<&str> = state.tables[TABLE]
             .retired
-            .iter()
+            .keys()
             .map(String::as_str)
             .collect();
         assert_eq!(
@@ -2318,9 +2318,12 @@ mod tests {
         );
         refused(vec![delta("x", "s1", Vec::new()), forget("b")], "x");
         // A file the record itself retires counts as retired for the guard.
-        let retire = Action::new(Kind::RetireFiles(p::FileKeys {
+        let retire = Action::new(Kind::RetireFiles(p::RetiredFiles {
             table_id: TABLE.into(),
-            keys: vec!["z".into()],
+            files: vec![p::RetiredFile {
+                key: "z".into(),
+                size: 9,
+            }],
         }));
         refused(
             vec![retire, forget("z"), delta("x", "s2", vec![entry("z", 9)])],

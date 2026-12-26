@@ -968,11 +968,15 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   `RemoveInlinedDeletes`, `AddInsertRecords`, `ClearInsertRecords`), carried
   over from the SQLite tables until decision S2 retires the inline tier
   ([Small writes](#small-writes)).
-- **Retired files:** the keys of data files and deletion vectors that left the
-  live set and are not deleted yet. `apply` retires every key that was live
-  before a record and is not after it, so no action has to name them;
-  `RetireFiles` adds orphans the sweep found, and `ForgetRetired` removes keys
-  once they are deleted. No record may make a retired key live again
+- **Retired files:** the keys of data files, deletion vectors and blobs that
+  left the live set and are not deleted yet, each with its size in bytes.
+  `apply` retires every key that was live before a record and is not after it,
+  at the size its entry, deletion vector or blob reference recorded, so no
+  action has to name them; `RetireFiles` adds orphans the sweep found and
+  lookup-index run files, at the size the writer knows (the store's listing, or
+  the run's registration; 0 for a run kept after it was unregistered), and
+  `ForgetRetired` removes keys once they are deleted. No record may make a
+  retired key live again
   ([Data files: retirement and orphans](#data-files-retirement-and-orphans)).
 - **Source positions,** keyed by (source, partition): `AdvanceSourcePosition`,
   in the same record as the state it covers (decision L5). The connectors'
@@ -2070,7 +2074,9 @@ their own (decision D2). The sweeps run in the writer's process.
   rule of their own. Delta Lake (`remove` tombstones), DuckLake (`end_snapshot`,
   then scheduled for deletion) and Iceberg ("the snapshot in which it was
   deleted") retire files the same way.
-- Checkpoints carry the retired set. `ForgetRetired` takes keys out of it: the
+- Checkpoints carry the retired set, each key with its size: forgetting a file
+  can forget the replaced snapshots whose entries named other retired files,
+  and the sweep still counts their bytes. `ForgetRetired` takes keys out of it: the
   sweep commits it after deleting them, in one record with the removal of their
   entries and statistics. `apply` does not check that the files are gone; the
   sweep's order does.
@@ -2271,7 +2277,12 @@ Model: `snapshot-deltas`, `snapshot-deltas-revival`,
   retirement record is not settled: the log is stopped, a change to the table
   is not committed yet, or a transaction across datasets reserves the table.
 - It deletes only the files that the retired set names, by name, never by a
-  listing or a prefix.
+  listing or a prefix, and counts each deleted file at the size the retired set
+  holds for it (`cayenne_maintenance_reclaimed_bytes_total`), not from entries a
+  snapshot forget may already have taken. A file it deleted whose forget did
+  not commit (a failed delete in its batch, a deferred forget) is deleted again
+  by a later pass but counted once, by the process that deleted it; a restart
+  in between counts it again.
 - **Deletes are batched.** They go through `delete_stream`, which an S3 store
   sends as `DeleteObjects` requests of up to 250 keys (`DELETE_BATCH`,
   `dataset_storage.rs`). The sweep forgets each batch in one record.

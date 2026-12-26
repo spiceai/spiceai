@@ -437,14 +437,18 @@ fn walk_table(t: &str, s: &TableState, old: Option<&TableState>, visit: &mut Vis
         });
     }
     // After every entry that makes a file live, data files and blobs alike: a
-    // retired key is live nowhere. A key's item is the key alone, so one held before is clean.
+    // retired key is live nowhere. A key's item is the key and its size, so one held
+    // before at the same size is clean.
     let retired_before = old.map(|o| &o.retired);
-    for key in &s.retired {
-        let clean = retired_before.is_some_and(|before| before.contains(key));
+    for (key, size) in &s.retired {
+        let clean = retired_before.is_some_and(|before| before.get(key) == Some(size));
         visit(&item_key(t, 10, &[key.as_bytes()]), clean, &|| {
-            Action::new(Kind::RetireFiles(p::FileKeys {
+            Action::new(Kind::RetireFiles(p::RetiredFiles {
                 table_id: table(),
-                keys: vec![key.clone()],
+                files: vec![p::RetiredFile {
+                    key: key.clone(),
+                    size: *size,
+                }],
             }))
         });
     }

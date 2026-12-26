@@ -25,7 +25,9 @@ limitations under the License.
 
 use super::*;
 use crate::metadata::{CdcDurability, DeletionMode, ObjectStoreConfig};
-use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+use crate::metastore::object_native::{
+    NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
+};
 use arrow::array::Int64Array;
 use datafusion_table_providers::util::column_reference::ColumnReference;
 use object_store::memory::InMemory;
@@ -108,6 +110,16 @@ async fn create_on(
     keys: Keys,
     bucket: Arc<dyn ObjectStore>,
 ) -> (Arc<CayenneTableProvider>, Arc<dyn ObjectStore>, String) {
+    create_on_with(name, keys, bucket, NativeCatalogConfig::default()).await
+}
+
+/// [`create_on`], with the catalog opened with `config`.
+async fn create_on_with(
+    name: &'static str,
+    keys: Keys,
+    bucket: Arc<dyn ObjectStore>,
+    config: NativeCatalogConfig,
+) -> (Arc<CayenneTableProvider>, Arc<dyn ObjectStore>, String) {
     require_process_per_test("it installs the process-wide segment cache");
     // The cache `spiced` installs at startup, which Cayenne's scans share.
     vortex_datafusion::install_process_segment_cache(64 * 1024 * 1024);
@@ -115,10 +127,11 @@ async fn create_on(
         vortex_datafusion::process_segment_cache_capacity_bytes().is_some(),
         "precondition: the process-wide segment cache is installed"
     );
-    let catalog = ObjectNativeCatalog::open_or_create_at(
+    let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
         Arc::clone(&bucket),
         ObjectStorePath::from(CATALOG_PREFIX),
         LOCATION,
+        config,
     )
     .await
     .expect("open the object-native catalog");
@@ -2148,4 +2161,80 @@ async fn a_retired_file_deleted_after_the_snapshot_naming_it_is_forgotten_counts
         stored.values().sum::<u64>(),
         "every retired file is counted at its stored size: {stored:?}"
     );
+}
+
+/// The size each file is retired at survives the dataset log's checkpoint and
+/// replay: a reader that opens the log from storage alone, from a checkpoint
+/// taken after the merge, holds every retired file at the size of its object
+/// in the store, and holds the same retired set as the writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retired_file_sizes_survive_a_checkpoint_and_replay() {
+    const NAME: &str = "retired_sizes_checkpoint";
+    let config = NativeCatalogConfig {
+        log: object_store_occ::headlog::HeadLogConfig {
+            batch_max_records: 1,
+            max_listed_batches: 2,
+            ..object_store_occ::headlog::HeadLogConfig::default()
+        },
+        checkpoint_after_batches: 1,
+        ..NativeCatalogConfig::default()
+    };
+    let (provider, store, _) =
+        create_on_with(NAME, Keys::Keyed, Arc::new(InMemory::new()), config).await;
+    let root = write_and_warm(&provider).await;
+    merge_and_observe(&provider, &root).await;
+    let table_id = provider.table_metadata.table_id.clone();
+    let native = provider
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("object-native catalog");
+    let (_, retired_at) = native
+        .retired_file_sizes_at(&table_id)
+        .await
+        .expect("read the retirement record")
+        .expect("the retirement record is settled");
+    // Later commits seal batches above the merge, so a checkpoint covers it.
+    for k in WRITES..WRITES + 3 {
+        upsert_write(&provider, k).await;
+    }
+    let (writer, _) = native
+        .retired_file_sizes_at(&table_id)
+        .await
+        .expect("read the retirement record")
+        .expect("the retirement record is settled");
+    assert!(!writer.is_empty(), "precondition: the merge retired files");
+
+    let (state, checkpoint) = crate::metastore::object_native::replayed_dataset_at(
+        Arc::clone(&store),
+        &ObjectStorePath::from(CATALOG_PREFIX),
+        NAME,
+    )
+    .await
+    .expect("replay the dataset log")
+    .expect("the registry holds the dataset");
+    assert!(
+        checkpoint.is_some_and(|floor| floor >= retired_at),
+        "precondition: the replay starts from a checkpoint at or above commit {retired_at}, which retired the files: {checkpoint:?}"
+    );
+    let replayed: Vec<(String, u64)> = state.tables[&table_id]
+        .retired
+        .iter()
+        .map(|(key, size)| (key.clone(), *size))
+        .collect();
+    assert_eq!(
+        replayed, writer,
+        "the replayed retired set is the writer's, sizes and all"
+    );
+    for (key, size) in &replayed {
+        let location = CayenneTableProvider::retired_file_location(&root, key);
+        let stored = store
+            .head(&location)
+            .await
+            .unwrap_or_else(|error| panic!("retired file {key} is stored: {error}"));
+        assert_eq!(
+            *size, stored.size,
+            "retired file {key} is held at the size of its object"
+        );
+    }
 }
