@@ -1931,20 +1931,20 @@ impl ObjectNativeCatalog {
         };
         let mut pending = Vec::new();
         for (name, folder) in entries {
-            let folder = registered_folder(&name, &folder)?;
             let routed = {
                 let routes = self.routes.read();
-                let served = routes.by_name.contains_key(&name);
-                routes
-                    .datasets
-                    .get(&name)
-                    .map(|routed| (served || routed.folder == folder, Arc::clone(routed)))
+                if routes.by_name.contains_key(&name) {
+                    continue;
+                }
+                routes.datasets.get(&name).cloned()
             };
-            match routed {
-                Some((true, _)) => continue,
+            let folder = registered_folder(&name, &folder)?;
+            if let Some(routed) = routed {
+                if routed.folder == folder {
+                    continue;
+                }
                 // A dropped log, opened before the dataset was created again.
-                Some((false, dropped)) => self.forget_log(&name, &dropped).await,
-                None => {}
+                self.forget_log(&name, &routed).await;
             }
             let prefix = self.datasets.clone().join(folder.as_str());
             match self.store.head(&prefix.clone().join("head")).await {
@@ -3030,6 +3030,27 @@ mod tests {
             (id, path, Some(second)),
             "(table, data path, log)"
         );
+    }
+
+    /// A dataset this instance serves, whose registry entry a later version of Spice
+    /// rewrote, keeps no other dataset from being created or dropped.
+    #[tokio::test]
+    async fn an_unreadable_entry_of_a_served_dataset_stops_no_other_dataset() {
+        use crate::catalog::MetadataCatalog;
+        let location = Recreated::new();
+        let writer = location.open("w").await;
+        let (_, path, _) = Recreated::create(&writer, Recreated::new_path(&writer)).await;
+        let unreadable = Some(b"unreadable".to_vec());
+        writer
+            .registry
+            .commit_actions(vec![super::position(super::REGISTRY, "orders", unreadable)])
+            .await
+            .expect("rewrite the entry");
+        assert!(!writer.drop_table("lines").await.expect("drop no dataset"));
+        Recreated::create_named(&writer, "lines", path)
+            .await
+            .expect("create lines");
+        assert!(writer.drop_table("lines").await.expect("drop lines"));
     }
 
     /// An instance that still routes a partitioned dataset to its dropped log creates
