@@ -106,17 +106,17 @@
     {
       "run": "mssql-values",
       "who": "default",
-      "key": "query: SELECT id, CAST(dt AS VARCHAR) AS dt FROM v ORDER BY id",
+      "key": "query: SELECT id, octet_length(c) AS n FROM v ORDER BY id",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"dt\", row_number: 1, expected: \"\\\"<time>\\\"\", actual: \"\\\"<time>\\\"\" }",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"3\\\"\", actual: \"\\\"2\\\"\" }",
       "group": "mssql"
     },
     {
       "run": "mssql-values",
       "who": "default",
-      "key": "query: SELECT id, octet_length(c) AS n FROM v ORDER BY id",
+      "key": "query: SELECT id, replace(CAST(dt AS VARCHAR), 'T', ' ') AS dt FROM v ORDER BY id",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"3\\\"\", actual: \"\\\"2\\\"\" }",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"dt\", row_number: 1, expected: \"\\\"2024-01-01 12:34:56.007\\\"\", actual: \"\\\"2024-01-01 12:34:56.006\\\"\" }",
       "group": "mssql"
     }
   ]
