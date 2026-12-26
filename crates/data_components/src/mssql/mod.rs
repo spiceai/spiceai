@@ -218,10 +218,9 @@ impl SqlServerTableProvider {
 /// Each database has an `INFORMATION_SCHEMA` of its own tables, so a table in another database
 /// than the connection's is looked up in that database's.
 fn columns_query(table: &TableReference) -> String {
-    let database = table
-        .catalog()
-        .map(|database| format!("{}.", quote_identifier(database)))
-        .unwrap_or_default();
+    let database = table.catalog().map_or_else(String::new, |database| {
+        format!("{}.", quote_identifier(database))
+    });
     format!(
         "SELECT COLUMN_NAME, DATA_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE, IS_NULLABLE \
          FROM {database}INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @P1 AND TABLE_SCHEMA = @P2"
