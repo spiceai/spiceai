@@ -690,6 +690,8 @@ Between `d16a4c8` and `e1457fa` (spiceai/datafusion-table-providers#139, #140 an
 #151 for DataFusion 56), it adds the PostgreSQL and ADBC rows at the end of the table, drops its ADBC patch lines for
 the 0.25 crates on crates.io, and does not build its `duckdb` features, for lack of an Arrow 60 `duckdb-rs`.
 Between `e1457fa` and `07f67f0` (also #151), it adds the `= ANY` row at the end of the table.
+Between `07f67f0` and `a5bec92` (also #151), it builds its `duckdb` features again, on the published `duckdb` crate;
+this workspace does not enable them.
 Between `1f12127` and `d97152b` (spiceai/datafusion-federation#98), `datafusion-federation` moves to DataFusion 56 and
 adds the federation rows at the end of the table.
 
@@ -1330,7 +1332,7 @@ They are not equal in consequence; this is the order to close them in.
    codec in `crates/runtime/src/cluster/datafusion/codec/`. The fifteenth is the cast of a timestamp to a
    time zone (#361): its test passes on `DataFusion` 56 without the patch, so it needs a case that only the
    fork's handling of the literal decides. The sixteenth is the marked NULL an async
-   function gets for a skipped parameter (#371): `crates/runtime-decide/tests/decisions.rs` checks it, so
+   function gets for a skipped parameter (#357): `crates/runtime-decide/tests/decisions.rs` checks it, so
    adding that target to `NEXTEST_FILTER` closes it.
    Two more fixes taken from upstream ahead of a release are covered by the fork's tests only: an
    `ORDER BY … LIMIT` where one sort key contains another (apache/datafusion#27118), and an `=` beside
