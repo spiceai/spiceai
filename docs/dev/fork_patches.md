@@ -551,7 +551,7 @@ Their tests stay: `connector.rs::a_short_range_body_is_a_parquet_error_and_not_a
 | `schema_from_array_helper` refuses a footer schema nested more than 100 levels below its root ([spiceai/arrow-rs#33](https://github.com/spiceai/arrow-rs/pull/33)) | The footer's flat schema element list is rebuilt into a tree by recursing once per nesting level, with no bound. A Parquet file of a few KiB that declares a few hundred nested levels overflows the stack during schema inference at dataset initialization, and again on every refresh of that dataset | not silent (stack overflow aborts the runtime) | `crates/data-connector-api/src/listing/connector.rs::a_footer_schema_nested_past_the_depth_limit_is_a_parquet_error` |
 | `check_run_ends` validates against the REE parent's `offset+len` (upstreamed in apache/arrow-rs#11668 / #11740, present since `59.3.2`; was [spiceai/arrow-rs#35](https://github.com/spiceai/arrow-rs/pull/35); RUSTSEC-2026-0442). Carried by the 59.3.2 merge in [spiceai/arrow-rs#36](https://github.com/spiceai/arrow-rs/pull/36) | A RunEndEncoded array whose logical length past the last run end still validated; reading those rows indexed past the values child (OOB read) | silent (memory) | `crates/arrow_tools/src/schema.rs::tests::run_end_encoded_past_last_run_is_rejected` |
 | The JSON reader refuses a number with a fractional part for an integer column, and evaluates `2.0` and `2e3` exactly ([spiceai/arrow-rs#40](https://github.com/spiceai/arrow-rs/pull/40)) | The reader truncates: a column whose sampled values were whole numbers is inferred as `Int64`, and a later `2.5` reads as `2` with no error, for JSON files and the GraphQL, Azure Cosmos DB and Kafka connectors ([#17768](https://github.com/spiceai/spiceai/issues/17768)) | silent (wrong data) | `crates/dataformat-json/src/file_format.rs::tests::a_fractional_number_is_refused_for_an_integer_column` |
-| The row above leaves date, time and duration columns alone: a fractional number in one is still truncated, as upstream does (`truncate` in `PrimitiveArrayDecoder::decode`, [spiceai/arrow-rs#40](https://github.com/spiceai/arrow-rs/pull/40)). Timestamp columns have a decoder of their own, which the patch does not touch | A JSON value such as `38.30` in a time column, read today as `38`, is refused as a fraction in an integer column is, so a dataset that loads today fails | not silent (load failure) | **GAP** — the guard of the row above reads only an `Int64` column; in the fork, upstream's `test_times` |
+| The row above leaves date, time and duration columns alone: a fractional number in one is still truncated, as upstream does (`truncate` in `PrimitiveArrayDecoder::decode`, [spiceai/arrow-rs#40](https://github.com/spiceai/arrow-rs/pull/40)). Timestamp columns have a decoder of their own, which the patch does not touch | A JSON value such as `38.30` in a time column, read today as `38`, is refused as a fraction in an integer column is, so a dataset that loads today fails | not silent (load failure) | `crates/dataformat-json/src/file_format.rs::a_fractional_number_is_truncated_for_a_time_column`, for a time, a date and a duration |
 | The type-string parser (`DataType::from_str`) refuses a type nested more than 64 levels deep ([spiceai/arrow-rs#34](https://github.com/spiceai/arrow-rs/pull/34)) | The parser recurses once per nesting level with no bound. `arrow_cast` and `arrow_try_cast` parse their type argument at planning time, and the SQL text check bounds only a type string written as a literal in the query. A type string that reaches the parser any other way, such as a dataset's declared column type, is parsed unbounded, and a deep one overflows the stack | not silent (stack overflow aborts the runtime) | `crates/runtime-query-engine/src/sql_depth_guard.rs::tests::arrow_type_string_past_the_parser_depth_limit_is_a_parse_error` |
 
 ## datafusion-ballista
@@ -954,7 +954,7 @@ for extended file metadata is dropped there, and its row here with it.
 | `IcebergTableScan` decodes at the session `batch_size` (fork PR #58) | Every Iceberg scan decodes 1024-row batches, the Parquet reader's default, instead of the session's 8192, and every operator downstream pays its per-batch cost 8x as often | silent (perf) | `crates/data_components/src/iceberg/provider.rs::a_scan_uses_the_session_batch_size` |
 | An unpinned scan projects the table's current schema, not the schema its current snapshot was written with (cherry-pick of apache/iceberg-rust#2904, fork PR #59) | A table whose last commit is schema-only (`ADD`/`RENAME COLUMN` with no write since) fails every query, including `SELECT *`, with `Column … not found in table`, and an accelerated copy never loads; a dropped column stays visible | silent (query failure) | `crates/runtime/tests/iceberg/schema_only_commit/mod.rs` (the `iceberg::schema_only_commit` integration tests): rename, add and drop as the last commit, read catalog-less, pinned by `iceberg_metadata_path`, through the catalog connector, and accelerated by Cayenne in memory, with an unchanged table as the control |
 | `GlueCatalogBuilder::with_sdk_config` (fork PR #60) | The Glue connector's Iceberg catalog signs with static credentials, so a dataset on temporary AWS credentials (web identity, assumed role, SSO) fails every refresh with `ExpiredTokenException` once they expire | build | compile-guarded by `crates/runtime/src/dataconnector/glue.rs`, which calls it; the per-request credential resolution is guarded by the fork's `catalog::tests::sdk_config_credentials_are_resolved_per_request` |
-| Parallel file scanning with eager task bucketing (fork PR #43) | An Iceberg scan is one DataFusion partition instead of several, so the files are still read concurrently but the work on their rows is not spread over cores | build (`IcebergTableScan::new_with_tasks`) + silent (perf) | the constructor is compile-guarded by `crates/data_components/src/iceberg/append.rs`, which calls it; **GAP** for the parallelism of `IcebergTableProvider`'s own scan |
+| Parallel file scanning with eager task bucketing (fork PR #43) | An Iceberg scan is one DataFusion partition instead of several, so the files are still read concurrently but the work on their rows is not spread over cores | build (`IcebergTableScan::new_with_tasks`) + silent (perf) | the constructor is compile-guarded by `crates/data_components/src/iceberg/append.rs`, which calls it; `crates/data_components/src/iceberg/provider.rs::a_scan_of_several_files_has_several_partitions` for `IcebergTableProvider`'s own scan |
 | A scan whose files are partitioned by a column's own value, with that column projected and one partition spec, puts each file in the partition where DataFusion's hash repartitioning puts its rows, and declares that partitioning; any other scan declares none (`table/bucketing.rs`, fork PR #43) | Without the declaration a join repartitions both sides: slower, same rows. With the declaration and a hash that disagrees with DataFusion's, a join on the partition column repartitions only its other side, matching rows are in different partitions, and the join loses them | silent (wrong data) | `crates/data_components/src/iceberg/provider.rs::a_join_on_the_partition_column_keeps_every_row`, which checks that the join repartitions only its other side and returns every row; `…::null_partition_files_form_one_group` and `…::a_join_keeps_every_row_of_a_table_whose_partition_spec_changed` for the scans that declare none |
 | A successful REST catalog response that fails to parse is left out of the error (fork PR #62; upstream later as apache/iceberg-rust#3863 and #3864) | A `loadTable` answer that fails to parse copies its whole body, with the storage credentials it vends in `config`, into the error that becomes the dataset status, the `/v1/datasets?status=true` response and the log line; a token response does the same with its access token | silent (credential exposure) | `crates/data_components/src/iceberg/catalog/rest/catalog.rs::response_errors::a_load_table_answer_that_fails_to_parse_leaves_its_credentials_out_of_the_error`; the token response by the fork's `auth::oauth2::tests::test_a_token_response_that_fails_to_parse_leaves_the_token_out_of_the_error` |
 | A REST catalog checks each endpoint its `GET /v1/config` response substitutes (`uri`, `oauth2-server-uri`) with an `EndpointOverrideCheck` before using it (`RestCatalogBuilder::with_endpoint_override_check`, fork PR #63) | A REST catalog's `/v1/config` override can send every later catalog request, with the catalog's bearer token or OAuth2 client credentials, to a private, loopback, or link-local address, and an error body from that address becomes the dataset status | build (the method) + silent (credential exposure) | `crates/runtime/src/catalogconnector/iceberg.rs::tests::config_endpoint_override::a_catalog_uri_override_to_an_internal_host_is_refused_without_a_request`, with `…::a_token_endpoint_override_to_an_internal_host_is_refused_without_a_request`, `…::a_token_endpoint_default_to_an_internal_host_is_refused_without_a_request` and `…::a_catalog_uri_override_naming_an_internal_host_is_refused_without_a_request`; the hook is compile-guarded by `get_rest_catalog`, which calls it, and guarded by the fork's `catalog::tests::test_endpoint_override_check_is_asked_about_each_changed_endpoint` and `…::test_endpoint_override_check_refusal_fails_before_any_request_to_the_endpoint` |
@@ -1045,8 +1045,8 @@ could cover the first four without a Snowflake account.
 | Chunked JSON responses | Large JSON-format results are truncated | silent (wrong data) | **GAP** |
 | Record-batch ordering fix for a streamed result: the batch sent inline with the response comes before the downloaded chunks | A streamed result's batches come back in the wrong order | silent (wrong order) | **GAP** |
 | Invalid warehouse/account errors surfaced correctly. Upstreamed (andrusha/snowflake-rs#43, in this line's history too), so there is no patch left to lose | A misconfigured warehouse produces an opaque error instead of an actionable one | none (upstream code) | not applicable: a re-cut takes it from upstream |
-| `reqwest` 0.13, with `object_store` 0.14 (commits `8f3dc44`, `33869b4`) | The client goes back to `reqwest` 0.12, whose `rustls-tls` feature trusts a bundled list of certificate authorities instead of the operating system's, so a connection through a proxy with a private authority can fail | silent (connection failure) | **GAP** |
-| Key-pair authentication signs with `jsonwebtoken` 10 (10.3 or later), from this fork's own `snowflake-jwt` crate (commit `31d458d`) | `spiced` links `jsonwebtoken` 9 again, which has the advisory GHSA-h395-gr6q-cpjc. Sign-in still works | silent (security) | **GAP** — `test/spicescript/connector-errors.yaml` signs a key-pair token, but passes with either version |
+| `reqwest` 0.13, with `object_store` 0.14 (commits `8f3dc44`, `33869b4`) | The client goes back to `reqwest` 0.12, whose `rustls-tls` feature trusts a bundled list of certificate authorities instead of the operating system's, so a connection through a proxy with a private authority can fail | build | compile-guarded by the tests of `crates/db_connection_pool/src/dbconnection/snowflakeconn.rs`, which pass their `reqwest` 0.13 client to `SnowflakeApiBuilder::with_client` |
+| Key-pair authentication signs with `jsonwebtoken` 10 (10.3 or later), from this fork's own `snowflake-jwt` crate (commit `31d458d`) | `spiced` links `jsonwebtoken` 9 again, which has the advisory GHSA-h395-gr6q-cpjc. Sign-in still works | silent (security) | `crates/db_connection_pool/src/dbconnection/snowflakeconn.rs::no_linked_jsonwebtoken_has_the_advisory` reads the versions in `Cargo.lock`; `test/spicescript/connector-errors.yaml` signs a key-pair token, but passes with either version |
 | Arrow 60 (spiceai/snowflake-rs#16), with the `object_store` imports it needs | The batches the client returns are of another Arrow version than the rest of Spice | build | compile-guarded by `crates/db_connection_pool/src/dbconnection/snowflakeconn.rs`, which casts them |
 
 ## graph-rs-sdk
@@ -1302,7 +1302,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**127 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**123 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1361,8 +1361,8 @@ They are not equal in consequence; this is the order to close them in.
 8. `iceberg-rust` pruning of pages, and of a filter that holds `NOT`, beside `NaN` (fork PR #65), one row
    in part. No Spice scan reaches either: the table provider does not turn page pruning on, and
    `TableScan::with_filter` rewrites `NOT` before the reader sees it. The fork's tests cover both; a guard
-   here needs a scan that uses them. A file whose values in the column are all `NaN` is outside the
-   patch: it is still skipped by `x > 5`, which drops its rows.
+   here needs a scan that uses them. With or without the patch,
+   `x > 5.0` skips a file whose values in the column are all `NaN`, and drops its rows.
 
 **Hangs, crashes and failures.** These take a query or the process down:
 
@@ -1430,10 +1430,6 @@ They are not equal in consequence; this is the order to close them in.
     arrives. The fork's decode tests guard it there; a guard here needs a TDS
     endpoint that declares more than it sends.
 
-15. `arrow-rs`'s JSON reader still truncates a fraction in a date, time or duration
-    column (spiceai/arrow-rs#40): without that, a dataset with such a value fails to load. A guard
-    reads `38.30` into a `Time32(Second)` column and checks for `38`, beside the integer test in `crates/dataformat-json/src/file_format.rs`.
-
 16. `datafusion-federation` correlated subquery federated on its own (federation PR #90), one row in part: a
    reference to `schema_a.foo` must not bind to a scan of `schema_b.foo`. A guard needs two datasets of one
    name in two schemas, and a source that refuses one predicate of the query around the subquery.
@@ -1461,14 +1457,13 @@ They are not equal in consequence; this is the order to close them in.
     guards for tasks spawned on Tokio. That test reaches neither: Spice does not use the
     single runtime, so a guard for it needs the same test on that runtime, and one for segment
     reads needs reads cancelled after their first poll, under load.
-22. `snowflake-rs` async query responses and its `reqwest` 0.13, and `spark-connect-rs` trusting the
-    operating system's root certificates, three rows. Losing the first fails every long-running
+22. `snowflake-rs` async query responses, and `spark-connect-rs` trusting the
+    operating system's root certificates, two rows. Losing the first fails every long-running
     Snowflake query, and hides the message of an error that carries no `queryId` or `sqlState`; a
-    guard needs the middleware of the `snowflake-rs` item above. Losing either of the others
+    guard needs the middleware of the `snowflake-rs` item above. Losing the second
     can fail a TLS connection whose certificate authority only the operating system trusts, as behind
     a proxy with a private one. That a Spark endpoint is dialled over TLS at all is guarded; a guard
-    for the roots needs a TLS server whose authority is only in the operating system's store. For
-    Snowflake a check of the resolved `reqwest` version and features would also do.
+    for the roots needs a TLS server whose authority is only in the operating system's store.
 23. `datafusion-federation` moving `UNNEST` columns to the remote table's name (PRs #21 and #28), one row:
     a query over a dataset named differently from its source table names a relation the source does not
     have. A guard needs a federated `UNNEST` over such a dataset whose SQL differs without the patch; the
@@ -1499,10 +1494,6 @@ They are not equal in consequence; this is the order to close them in.
     scheduler (fork PR #3, upstream's now). Spice does not use that client, and its executors dial the
     scheduler without the interceptor, so there is no behaviour of ours to assert on. Losing the TLS
     settings fails the build, and their use by a shuffle fetch is guarded.
-26. `snowflake-rs` key-pair signing with `jsonwebtoken` 10 — `spiced` links `jsonwebtoken` 9 again,
-    which has GHSA-h395-gr6q-cpjc, and sign-in still works, so
-    `test/spicescript/connector-errors.yaml` passes with either version. A guard needs a check that
-    `Cargo.lock` holds no `jsonwebtoken` 9.
 
 **Blocked, not merely undone.** These have been looked at and cannot be closed by
 writing a test; each says what would unblock it:
@@ -1561,8 +1552,7 @@ will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
 34. `vortex` OnPair `LIKE` on the codes, a sample's winner
-    compressed once and a dictionary run's search on the CPU pool; `iceberg-rust` parallel file scanning
-    in `IcebergTableProvider`'s own scan (the constructor Spice calls is compile-guarded);
+    compressed once and a dictionary run's search on the CPU pool;
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
     `mistral.rs` `deepseek41` and `glm5-next` decode kernels (spiceai/mistral.rs#49), which
     no suite here trends yet — their evidence is the DGX Spark decode A/B in that PR;
