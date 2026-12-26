@@ -1374,6 +1374,7 @@ mod tests {
                     "(CASE WHEN (id ^ x) = 5 THEN x ELSE id END) <> ALL (a)",
                     false,
                 ),
+                ("CAST(x AS DOUBLE) <> ALL (a)", false),
                 ("x <> ALL (ARRAY[id, x])", false),
                 ("(id ^ x) <> ALL (ARRAY[id, x])", false),
                 ("x = ANY (ARRAY[id, x])", true),
@@ -1381,6 +1382,10 @@ mod tests {
                 ("NOT (x = ANY (a))", true),
                 (
                     "CASE WHEN array_length(a) = array_length(n) THEN false ELSE NOT (x = ANY (n)) END",
+                    true,
+                ),
+                (
+                    "CASE WHEN array_length(a) = 0 THEN true ELSE NOT (x = ANY (n)) END",
                     true,
                 ),
                 (
