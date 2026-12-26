@@ -29,9 +29,11 @@
 //! each replaced snapshot, and once more than T has passed on that
 //! observation (the code waits T plus a twelfth, `data_file_reclaim_after`)
 //! it forgets it, together with every kept snapshot that resolves through it
-//! (they were replaced earlier, so their T has passed too). It forgets a
-//! retired file's entry the same way. A restart loses the observations, and
-//! the next pass starts them again, which only delays a forget.
+//! (they were replaced earlier, so their T has passed too). A separate pass
+//! forgets a retired file the same way, and with it every kept snapshot
+//! whose delta names the file, so the file pass may run first. A restart
+//! loses the observations, and the next pass starts them again, which only
+//! delays a forget.
 //!
 //! The oracle is the manifest each snapshot had when a record replaced it,
 //! recorded by that record beside the state and never derived from a delta;
@@ -42,14 +44,18 @@
 //! carried files are dropped by the record that replaces it);
 //! `forget-ignores-retention` forgets a replaced snapshot as soon as the sweep
 //! sees it; `no-cascade` forgets a snapshot without the snapshots that resolve
-//! through it, which still holds because those are due no later than it; `drops-ranges` keeps no ranges, so a replaced snapshot's carried
+//! through it, which the file pass needs: a file an in-place change retired
+//! may be named only by a later snapshot's delta that earlier ones resolve
+//! through; `drops-ranges` keeps no ranges, so a replaced snapshot's carried
 //! files take its successor's; `drops-changed` keeps no entry for a file whose
 //! entry the successor changed; `no-rebase` changes a successor in place
 //! without rebasing the deltas that resolve through it;
 //! `carry-no-version-check` publishes a compaction's carry although the
 //! carried snapshot changed in place after the plan; `timer-by-id` times a
 //! replaced snapshot by its id alone, so one protected again and replaced
-//! again between two sweep passes keeps its first timer.
+//! again between two sweep passes keeps its first timer;
+//! `file-forget-keeps-snapshot` forgets a retired file while keeping the
+//! replaced snapshots whose deltas name it, which then resolve without it.
 //!
 //! A replaced snapshot may be protected again (refused while it names a
 //! retired file) and replaced again when the protection is dropped. Each
@@ -160,6 +166,9 @@ pub struct State {
     bad_range: bool,
     refused_stale_carry: bool,
     forgot: bool,
+    /// A kept replaced snapshot resolved to something other than the
+    /// manifest it had when replaced.
+    changed_kept: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,7 +193,12 @@ pub enum Action {
     Restat(u8),
     Query(u8),
     Tick,
-    Sweep,
+    /// The holder's pass over replaced snapshots: observe each, forget what
+    /// is due.
+    SweepSnapshots,
+    /// The holder's pass over retired files, run apart from the snapshot
+    /// pass: observe each, forget what is due.
+    SweepFiles,
     Restart,
 }
 
@@ -476,6 +490,7 @@ impl Model for Protocol {
             bad_range: false,
             refused_stale_carry: false,
             forgot: false,
+            changed_kept: false,
         }]
     }
 
@@ -526,7 +541,8 @@ impl Model for Protocol {
         {
             actions.push(Action::Tick);
         }
-        actions.push(Action::Sweep);
+        actions.push(Action::SweepSnapshots);
+        actions.push(Action::SweepFiles);
         if state.restarts < restarts {
             actions.push(Action::Restart);
         }
@@ -655,7 +671,7 @@ impl Model for Protocol {
                 let now = next.now;
                 next.queries.retain(|q| now <= q.2 + RETENTION);
             }
-            Action::Sweep => {
+            Action::SweepSnapshots => {
                 // Each pass times what is kept now, and drops what is not.
                 let kept: BTreeSet<(u8, u8)> = next
                     .replaced
@@ -665,9 +681,6 @@ impl Model for Protocol {
                 next.seen_snapshots.retain(|key, _| kept.contains(key));
                 for key in kept {
                     next.seen_snapshots.entry(key).or_insert(next.now);
-                }
-                for f in &next.retired {
-                    next.seen_files.entry(*f).or_insert(next.now);
                 }
                 // Strictly after T, as `data_file_reclaim_after` waits T plus a
                 // twelfth: a query may still read at T after it started.
@@ -688,6 +701,11 @@ impl Model for Protocol {
                         self.forget(&mut next, s);
                     }
                 }
+            }
+            Action::SweepFiles => {
+                for f in &next.retired {
+                    next.seen_files.entry(*f).or_insert(next.now);
+                }
                 let files: Vec<u8> = next
                     .seen_files
                     .iter()
@@ -695,12 +713,29 @@ impl Model for Protocol {
                     .map(|(f, _)| *f)
                     .collect();
                 for f in files {
-                    // A forgotten file is live nowhere, so no delta carries it;
-                    // the entries deltas keep for it go with it.
+                    // A forgotten file is live nowhere, so no delta carries it.
+                    // A kept snapshot whose delta names it would resolve
+                    // without it, so it goes with the file, with the
+                    // snapshots that resolve through it: its query would have
+                    // to start before the file was retired, more than T ago.
                     next.retired.remove(&f);
                     next.seen_files.remove(&f);
-                    for delta in next.replaced.values_mut() {
-                        delta.own.remove(&f);
+                    if self.removes("file-forget-keeps-snapshot") {
+                        for delta in next.replaced.values_mut() {
+                            delta.own.remove(&f);
+                        }
+                    } else {
+                        let naming: Vec<u8> = next
+                            .replaced
+                            .iter()
+                            .filter(|(_, d)| d.own.contains_key(&f))
+                            .map(|(s, _)| *s)
+                            .collect();
+                        for s in naming {
+                            if next.replaced.contains_key(&s) {
+                                self.forget(&mut next, s);
+                            }
+                        }
                     }
                 }
             }
@@ -715,8 +750,13 @@ impl Model for Protocol {
                 .get(f)
                 .is_some_and(|o| m.range.0 > o.0 || m.range.1 < o.1)
         });
+        next.changed_kept |= next.replaced.keys().any(|s| {
+            next.finals
+                .get(s)
+                .is_some_and(|held| Self::resolve(&next, *s).is_some_and(|found| found != *held))
+        });
         next.finals
-            .retain(|s, _| next.queries.iter().any(|q| q.0 == *s));
+            .retain(|s, _| next.replaced.contains_key(s) || next.queries.iter().any(|q| q.0 == *s));
         next.dangling |= next
             .replaced
             .keys()
@@ -741,7 +781,10 @@ impl Model for Protocol {
             Action::Revive(s) => format!("protect replaced snapshot {s} again"),
             Action::Unprotect(s) => format!("drop the protection of snapshot {s}: replaced again"),
             Action::Tick => "the clock ticks".into(),
-            Action::Sweep => "the holder's sweep observes and forgets what is due".into(),
+            Action::SweepSnapshots => {
+                "the holder's snapshot pass observes and forgets what is due".into()
+            }
+            Action::SweepFiles => "the holder's file pass observes and forgets what is due".into(),
             Action::Restart => "the holder restarts, losing its observations".into(),
         }
     }
@@ -760,6 +803,7 @@ impl Model for Protocol {
             crate::explorer::flags(&[
                 ("BAD resolve", Self::bad_resolve(&state)),
                 ("DANGLING delta", state.dangling),
+                ("CHANGED kept snapshot", state.changed_kept),
                 ("forgot a snapshot", state.forgot),
             ]),
         ]))
@@ -837,6 +881,10 @@ impl Model for Protocol {
             Property::always(
                 "every kept replaced snapshot resolves",
                 |_, state: &State| !state.dangling,
+            ),
+            Property::always(
+                "every kept replaced snapshot resolves to the manifest it had when replaced",
+                |_, state: &State| !state.changed_kept,
             ),
             Property::always(
                 "a live file's range covers its commit sequences",

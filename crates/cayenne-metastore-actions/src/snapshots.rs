@@ -598,23 +598,18 @@ impl TableState {
         }
     }
 
-    /// Takes forgotten retired files out of every delta: a retired file is
-    /// live nowhere, so no delta resolves to it through a successor.
-    pub(crate) fn forget_in_deltas(&mut self, forgotten: &BTreeSet<&str>) {
-        let touched: Vec<Arc<str>> = self
+    /// Forgets every kept snapshot whose delta names a forgotten retired file,
+    /// with the snapshots that resolve through it: without that file it no
+    /// longer resolves to the manifest it had, and a retired file is live
+    /// nowhere, so no other delta resolves to it.
+    pub(crate) fn forget_naming(&mut self, forgotten: &BTreeSet<&str>) {
+        let naming: Vec<Arc<str>> = self
             .replaced
             .iter()
             .filter(|(_, delta)| forgotten.iter().any(|path| delta.own.contains_key(*path)))
             .map(|(id, _)| Arc::clone(id))
             .collect();
-        for id in touched {
-            if let Some(delta) = self.replaced.get_mut(&id) {
-                let own = &mut Arc::make_mut(delta).own;
-                for path in forgotten {
-                    own.remove(*path);
-                }
-            }
-        }
+        self.forget_snapshots(naming.iter().map(AsRef::as_ref));
     }
 }
 
@@ -1428,7 +1423,7 @@ mod tests {
                         .filter(|_| rng.below(3) == 0)
                         .cloned()
                         .collect();
-                    loop {
+                    let cascade = |gone: &mut BTreeSet<String>| loop {
                         let more: Vec<String> = oracle
                             .replaced
                             .iter()
@@ -1439,8 +1434,20 @@ mod tests {
                             break;
                         }
                         gone.extend(more);
-                    }
+                    };
+                    cascade(&mut gone);
                     let listed: Vec<String> = gone.iter().cloned().collect();
+                    // The record lists only the due snapshots; `apply` also
+                    // forgets each kept snapshot whose manifest names a
+                    // forgotten file, with those resolving through it.
+                    gone.extend(
+                        oracle
+                            .replaced
+                            .iter()
+                            .filter(|(_, (files, _))| forget.iter().any(|f| files.contains_key(f)))
+                            .map(|(s, _)| s.clone()),
+                    );
+                    cascade(&mut gone);
                     commit(
                         &mut state,
                         vec![
@@ -1453,9 +1460,6 @@ mod tests {
                     );
                     oracle.replaced.retain(|s, _| !gone.contains(s));
                     oracle.generations.retain(|s, _| !gone.contains(s));
-                    for (files, _) in oracle.replaced.values_mut() {
-                        files.retain(|path, _| !forget.contains(path));
-                    }
                 }
             }
             check(&state, &oracle, seed, step);
@@ -2174,6 +2178,61 @@ mod tests {
         assert!(table.replaced.is_empty(), "s0 resolved through s1");
         assert_eq!(table.snapshot_manifest("s0"), None);
         assert_eq!(table.snapshot_manifest("s1"), None);
+    }
+
+    /// A retired file forgotten before the replaced snapshots naming it takes
+    /// them, and those resolving through them, with it: a kept snapshot
+    /// always resolves to the manifest it had.
+    #[test]
+    fn forgetting_a_retired_file_forgets_the_snapshots_naming_it() {
+        let mut state = DatasetState::default();
+        snapshots_s0_s1_s2(&mut state, vec![entry("b", 2), entry("c", 3)]);
+        let retired: Vec<&str> = state.tables[TABLE]
+            .retired
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            retired,
+            ["a", "b"],
+            "precondition: s0 and s1 retired a and b"
+        );
+
+        let mut only_a = state.clone();
+        commit(
+            &mut only_a,
+            vec![Action::new(Kind::ForgetRetired(p::FileKeys {
+                table_id: TABLE.into(),
+                keys: vec!["a".into()],
+            }))],
+        );
+        let table = &only_a.tables[TABLE];
+        assert_eq!(table.snapshot_manifest("s0"), None, "s0 named a");
+        let s1: Vec<String> = table
+            .snapshot_manifest("s1")
+            .expect("s1 names no forgotten file")
+            .into_keys()
+            .map(|p| p.to_string())
+            .collect();
+        assert_eq!(s1, ["b", "c"]);
+        assert_replays(&only_a);
+
+        commit(
+            &mut state,
+            vec![Action::new(Kind::ForgetRetired(p::FileKeys {
+                table_id: TABLE.into(),
+                keys: vec!["b".into()],
+            }))],
+        );
+        let table = &state.tables[TABLE];
+        assert_eq!(table.snapshot_manifest("s1"), None, "s1 named b");
+        assert_eq!(
+            table.snapshot_manifest("s0"),
+            None,
+            "s0 resolved through s1"
+        );
+        assert!(table.replaced.is_empty());
+        assert_replays(&state);
     }
 
     /// A state rebuilt from its checkpoint equals it.

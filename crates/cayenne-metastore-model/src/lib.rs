@@ -101,13 +101,7 @@ impl Kind {
 }
 
 /// Runs that remove a safeguard or an assumption and still hold.
-const RULE_NOT_REQUIRED: [&str; 19] = [
-    // The sweep observes every replaced snapshot in one pass, and a snapshot
-    // that resolves through S was replaced before S, so it is due no later
-    // than S: the cascade never fires. The state keeps it so that a forget
-    // record cannot leave a delta naming a forgotten snapshot.
-    "snapshot-deltas-no-cascade",
-    "snapshot-deltas-no-cascade-revival",
+const RULE_NOT_REQUIRED: [&str; 17] = [
     // The watermark and the holds alone keep inline rows correct; readers
     // take the committed state for catalog state they do not cover.
     "group-commit-buffered-reads-4-exhaust",
@@ -2546,7 +2540,7 @@ pub fn runs() -> Vec<Run> {
             mode: "no-cascade",
             bound: 0,
             seed: None,
-            failure: "",
+            failure: "every kept replaced snapshot resolves",
         },
         Run {
             name: "snapshot-deltas-no-cascade-revival",
@@ -2554,7 +2548,7 @@ pub fn runs() -> Vec<Run> {
             mode: "no-cascade-revival",
             bound: 0,
             seed: None,
-            failure: "",
+            failure: "every kept replaced snapshot resolves",
         },
         Run {
             name: "snapshot-deltas-drops-ranges",
@@ -2595,6 +2589,14 @@ pub fn runs() -> Vec<Run> {
             bound: 0,
             seed: None,
             failure: "a query resolves its snapshot's manifest exactly within T",
+        },
+        Run {
+            name: "snapshot-deltas-file-forget-keeps-snapshot",
+            family: "snapshot-deltas",
+            mode: "file-forget-keeps-snapshot",
+            bound: 0,
+            seed: None,
+            failure: "every kept replaced snapshot resolves to the manifest it had when replaced",
         },
         Run {
             name: "concurrent-floor-aligned-6-exhaust",

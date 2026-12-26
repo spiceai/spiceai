@@ -2220,9 +2220,17 @@ nothing ever forgot a replaced snapshot's entries for files still live.
   `ForgetSnapshots`, for a snapshot still kept under the generation it timed.
   A table whose files the sweep does not delete by name still forgets them. `apply` also forgets every kept
   snapshot that resolves through a forgotten one, so no delta names a missing
-  snapshot; with one timer per pass that cascade never fires, because a
-  snapshot that resolves through S was replaced before S. Forgetting a retired
-  file removes it from every delta's `own`. A replaced
+  snapshot. The snapshot pass alone never needs that cascade, because a
+  snapshot that resolves through S was replaced before S. The sweep forgets
+  retired files in a separate pass with its own timers, which may come due
+  before the snapshot pass observes a snapshot whose delta names the file.
+  Forgetting a retired file therefore also forgets every kept snapshot whose
+  `own` names it, with the snapshots that resolve through it (a file an
+  in-place change retired may be named only by a later snapshot's delta, which
+  earlier ones resolve through, so here the cascade is required): without the file
+  it would resolve to a manifest it never had, and a scan of it would miss
+  rows. That is safe, because a query of such a snapshot started before the
+  file was retired, more than T ago. A replaced
   snapshot keeps its own entries (the files only it names) without their
   recorded statistics, which were most of a checkpoint's bytes: the files it
   shares with its successor resolve with the successor's. A scan plans on a
@@ -2247,8 +2255,8 @@ Model: `snapshot-deltas`, `snapshot-deltas-revival`,
 `snapshot-deltas-forget-ignores-retention`, `snapshot-deltas-drops-ranges`,
 `snapshot-deltas-drops-changed`, `snapshot-deltas-no-rebase`,
 `snapshot-deltas-carry-no-version-check`, `snapshot-deltas-timer-by-id`,
-`snapshot-deltas-no-cascade` and `snapshot-deltas-no-cascade-revival` (hold:
-the cascade is not required).
+`snapshot-deltas-file-forget-keeps-snapshot`,
+`snapshot-deltas-no-cascade` and `snapshot-deltas-no-cascade-revival`.
 
 **The retirement sweep.**
 

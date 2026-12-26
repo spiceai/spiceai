@@ -1701,7 +1701,7 @@ impl DatasetState {
                     table
                         .files
                         .retain(|(snapshot, path), _| !gone(snapshot, path));
-                    table.forget_in_deltas(&forgotten);
+                    table.forget_naming(&forgotten);
                 }
             }
             Kind::SetSnapshotDelta(a) => {
@@ -3112,15 +3112,10 @@ mod tests {
             .map(|(snapshot, path)| (snapshot.as_ref(), path.as_ref()))
             .collect();
         assert_eq!(entries, [("s2", "c")]);
-        let replaced: Vec<&str> = table.replaced.keys().map(AsRef::as_ref).collect();
-        assert_eq!(replaced, ["s"]);
-        let kept: Vec<String> = table
-            .snapshot_manifest("s")
-            .expect("the replaced snapshot resolves")
-            .into_keys()
-            .map(|path| path.to_string())
-            .collect();
-        assert_eq!(kept, ["b"]);
+        // `s` named `a`: kept, it would resolve to `b` alone, a manifest it
+        // never had.
+        assert!(table.replaced.is_empty());
+        assert_eq!(table.snapshot_manifest("s"), None);
 
         // A checkpoint carries the retired set, and the forget after it too.
         let mut rebuilt = DatasetState::default();
