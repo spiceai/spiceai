@@ -4191,6 +4191,34 @@ mod tests {
                 .build()
                 .expect("build")
         }
+        fn filter_scope(one: &str, two: &str) -> LogicalPlan {
+            LogicalPlanBuilder::scan("t", two_column_source(), None)
+                .expect("scan t")
+                .project(vec![
+                    col("t.a").alias(one),
+                    (col("t.a") + lit(1)).alias(two),
+                    random_call().alias("r"),
+                ])
+                .expect("project")
+                .filter(col("r").gt(lit(0.5)))
+                .expect("filter")
+                .build()
+                .expect("build")
+        }
+        // A projection that reads no output is a `SELECT` above the aggregate.
+        fn aggregate_scope(one: &str, two: &str) -> LogicalPlan {
+            LogicalPlanBuilder::scan("t", two_column_source(), None)
+                .expect("scan t")
+                .aggregate(
+                    vec![col("t.a").alias(one)],
+                    vec![count(col("t.a")).alias(two)],
+                )
+                .expect("aggregate")
+                .project(vec![lit(1)])
+                .expect("project")
+                .build()
+                .expect("build")
+        }
         fn exists_input(one: &str, two: &str) -> LogicalPlan {
             let probe = LogicalPlanBuilder::scan("p", two_column_source(), Some(vec![0]))
                 .expect("scan p")
@@ -4242,6 +4270,26 @@ mod tests {
                     ),
                 ),
                 (
+                    "filter scope",
+                    filter_scope(&one, &two),
+                    format!(
+                        "This feature is not implemented: Unparsing a filter on a \
+                         projection output that cannot be repeated is not supported when two outputs the derived table \
+                         exposes, {one} and {two}, become one name once the dialect shortens \
+                         each to at most 63 bytes"
+                    ),
+                ),
+                (
+                    "aggregate scope",
+                    aggregate_scope(&one, &two),
+                    format!(
+                        "This feature is not implemented: Cannot scope aggregate \
+                         projection when two outputs the derived table \
+                         exposes, {one} and {two}, become one name once the dialect shortens \
+                         each to at most 63 bytes"
+                    ),
+                ),
+                (
                     "projected EXISTS input",
                     exists_input(&one, &two),
                     "This feature is not implemented: A projected EXISTS input requires unique \
@@ -4273,6 +4321,8 @@ mod tests {
         let (one, two) = (format!("one_{ascii}"), format!("two_{ascii}"));
         for (shape, plan) in [
             ("sort scope", sort_scope(&one, &two)),
+            ("filter scope", filter_scope(&one, &two)),
+            ("aggregate scope", aggregate_scope(&one, &two)),
             ("projected EXISTS input", exists_input(&one, &two)),
         ] {
             let sql = unparse_with("postgres", &PostgreSqlDialect {}, &plan);
@@ -6999,6 +7049,366 @@ mod tests {
                 .collect();
             rows.sort_unstable();
             assert_eq!(rows, expected, "{sql}");
+        }
+    }
+
+    /// The plan of `sql` before the optimizer rewrites it.
+    async fn written_plan(ctx: &SessionContext, sql: &str) -> LogicalPlan {
+        ctx.sql(sql)
+            .await
+            .unwrap_or_else(|error| panic!("plan {sql}: {error}"))
+            .into_unoptimized_plan()
+    }
+
+    /// spiceai/datafusion#246. The qualifier of an `UNNEST` alias was removed as one that the
+    /// `FROM` does not bind, which leaves `SELECT v, v`, and the qualifier of a struct field
+    /// path was kept when a derived table hides it.
+    #[tokio::test]
+    async fn a_qualifier_that_an_unnest_alias_binds_is_kept() {
+        use datafusion::sql::unparser::dialect::SnowflakeDialect;
+
+        let ctx = SessionContext::new();
+        let plan = written_plan(
+            &ctx,
+            "SELECT a.v, b.v FROM UNNEST([1, 2]) AS a(v) CROSS JOIN UNNEST([3, 4]) AS b(v)",
+        )
+        .await;
+        let table_factor = CustomDialectBuilder::new()
+            .with_unnest_as_table_factor(true)
+            .build();
+        assert_eq!(
+            unparse_with("table factor", &table_factor, &plan),
+            "SELECT a.v, b.v FROM UNNEST([1, 2]) AS a (v) CROSS JOIN UNNEST([3, 4]) AS b (v)"
+        );
+        assert_eq!(
+            unparse_with("snowflake", &SnowflakeDialect::new(), &plan),
+            r#"SELECT "a"."VALUE", "b"."VALUE" FROM LATERAL FLATTEN(INPUT => [1, 2]) AS "a" CROSS JOIN LATERAL FLATTEN(INPUT => [3, 4]) AS "b""#
+        );
+    }
+
+    /// spiceai/datafusion#246. The path of a struct field lost the column it starts at, or kept
+    /// the qualifier of a table that only the derived table below reads.
+    #[test]
+    fn a_struct_field_path_keeps_its_column() {
+        let product = Field::new("product", DataType::Utf8, true);
+        let metadata = Field::new("metadata", DataType::Struct(vec![product].into()), true);
+        let scan = || {
+            LogicalPlanBuilder::scan("test", table_source(vec![metadata.clone()]), None)
+                .expect("scan test")
+        };
+        let product =
+            || datafusion::functions::core::expr_fn::get_field(col("metadata"), "product");
+        let direct = scan().project(vec![product()]);
+        let derived = scan()
+            .project(vec![col("metadata")])
+            .expect("inner projection")
+            .project(vec![product()]);
+        for (plan, expected) in [
+            (direct, r#"SELECT test."metadata".product FROM test"#),
+            (
+                derived,
+                r#"SELECT "metadata".product AS "test.metadata[product]" FROM (SELECT test."metadata" FROM test) AS test"#,
+            ),
+        ] {
+            let plan = plan.expect("projection").build().expect("build");
+            assert_eq!(unparse_with("default", &DefaultDialect {}, &plan), expected);
+        }
+    }
+
+    /// A subquery in a join predicate was sent inside `ON`, which `BigQuery` and other engines
+    /// refuse. An inner join selects the same rows with it in `WHERE`, and a left join with it
+    /// on its right input. `SQLite` answers each query as written and as it is sent.
+    #[tokio::test]
+    async fn a_subquery_in_a_join_predicate_is_sent_outside_on() {
+        use datafusion::logical_expr::in_subquery;
+
+        let (sqlite, ctx) = sqlite_and_datafusion(&[
+            (
+                "TABLE l (id INT, s TEXT)",
+                "INSERT INTO l VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+            ),
+            (
+                "TABLE r (id INT, s TEXT)",
+                "INSERT INTO r VALUES (1, 'a'), (2, 'z'), (3, 'b')",
+            ),
+        ])
+        .await;
+        let inner = "SELECT l.id, r.s FROM l JOIN r ON l.id = r.id AND r.s IN (SELECT l.s FROM l)";
+        let left = inner.replace(" JOIN ", " LEFT JOIN ");
+        // The shape a pushed-down filter leaves: the subquery is already below the join.
+        let found = written_plan(&ctx, "SELECT l.s FROM l").await;
+        let fields = vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, true),
+        ];
+        let scan = |name| {
+            LogicalPlanBuilder::scan(name, table_source(fields.clone()), None).expect("scan")
+        };
+        let kept = scan("r")
+            .filter(in_subquery(col("r.s"), Arc::new(found)))
+            .and_then(LogicalPlanBuilder::build)
+            .expect("filter the right input");
+        let pushed = scan("l")
+            .join(kept, JoinType::Left, (vec!["l.id"], vec!["r.id"]), None)
+            .and_then(|join| join.project(vec![col("l.id"), col("r.s")]))
+            .and_then(LogicalPlanBuilder::build)
+            .expect("join the inputs");
+        for (query, plan, rows) in [
+            (inner, written_plan(&ctx, inner).await, 2),
+            (left.as_str(), written_plan(&ctx, &left).await, 3),
+            (left.as_str(), pushed, 3),
+        ] {
+            let expected = sqlite_answer(&sqlite, query);
+            assert_eq!(expected.len(), rows, "{query}");
+            let sent = unparse_with("bigquery", &BigQueryDialect::new(), &plan);
+            let after_on = &sent[first_offset_of(&sent, " ON ")..];
+            let on = after_on.split(" WHERE ").next().unwrap_or_default();
+            assert!(!on.contains("SELECT"), "{query}\n{sent}");
+            assert_eq!(sqlite_answer(&sqlite, &sent), expected, "{query}\n{sent}");
+        }
+    }
+
+    /// A sort above an aggregate that `BigQuery` reads from a derived table was written with the
+    /// grouping expression, which names a table that only the derived table reads.
+    #[tokio::test]
+    async fn a_sort_over_a_scoped_aggregate_reads_its_output() {
+        let (sqlite, ctx) = sqlite_and_datafusion(&[(
+            "TABLE t (k INT, v INT)",
+            "INSERT INTO t VALUES (3, 1), (3, 2), (1, 4), (2, 8)",
+        )])
+        .await;
+        let query = "SELECT (k + 1) * 2 AS d, max(v) AS top FROM t GROUP BY k + 1 ORDER BY k + 1";
+        let plan = written_plan(&ctx, query).await;
+        let sent = unparse_with("bigquery", &BigQueryDialect::new(), &plan);
+        let order_by = &sent[last_offset_of(&sent, " ORDER BY ")..];
+        assert!(!order_by.contains("`t`."), "{sent}");
+        let expected = sqlite_answer(&sqlite, query);
+        assert_eq!(expected.len(), 3, "{query}");
+        assert_eq!(sqlite_answer(&sqlite, &sent), expected, "{sent}");
+    }
+
+    /// spiceai/datafusion#357. A NULL list, struct or map was written as an empty list, which a
+    /// source does not treat as NULL. In an `UNNEST` a NULL list is `[]`: both have no rows.
+    #[test]
+    fn a_null_list_is_written_as_null() {
+        use datafusion::logical_expr::expr::Unnest;
+
+        let item = Arc::new(Field::new("item", DataType::Int64, true));
+        let null_list = DataType::List(Arc::clone(&item));
+        for data_type in [
+            null_list.clone(),
+            DataType::LargeList(Arc::clone(&item)),
+            DataType::FixedSizeList(Arc::clone(&item), 2),
+            DataType::Struct(vec![item].into()),
+        ] {
+            let null = ScalarValue::try_from(&data_type).expect("a NULL of the type");
+            let sql = Unparser::new(&PostgreSqlDialect {})
+                .expr_to_sql(&lit(null))
+                .unwrap_or_else(|error| panic!("{data_type}: {error}"));
+            assert_eq!(sql.to_string(), "NULL", "{data_type}");
+        }
+        let null = lit(ScalarValue::try_from(&null_list).expect("a NULL of the type"));
+        let sql = Unparser::new(&BigQueryDialect::new())
+            .expr_to_sql(&Expr::Unnest(Unnest::new(null)))
+            .expect("write the UNNEST");
+        assert_eq!(sql.to_string(), "UNNEST([])");
+    }
+
+    /// spiceai/datafusion#128. A column kept the name of a table that no `FROM` beside it holds.
+    /// A scan with a limit, a filter and an alias is a derived table, named by the alias only.
+    #[test]
+    fn a_column_of_a_limited_scan_names_no_table_out_of_scope() {
+        let fields = ["id", "amount"].map(|name| Field::new(name, DataType::Int32, false));
+        let plan = LogicalPlanBuilder::scan_with_filters_fetch(
+            "orders",
+            table_source(fields.to_vec()),
+            Some(vec![0, 1]),
+            vec![col("orders.id").gt(lit(1))],
+            Some(1),
+        )
+        .and_then(|scan| scan.project(vec![col("orders.id")]))
+        .and_then(|project| project.alias("o"))
+        .and_then(LogicalPlanBuilder::build)
+        .expect("build the plan");
+        let sent = unparse_with("default", &DefaultDialect {}, &plan);
+        let sqlite = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        sqlite
+            .execute_batch(
+                "CREATE TABLE orders (id INT, amount INT); INSERT INTO orders VALUES (1, 5), (2, 5)",
+            )
+            .expect("create the table");
+        assert_eq!(sqlite_answer(&sqlite, &sent), ["Integer(2)"], "{sent}");
+    }
+
+    /// spiceai/datafusion#149. A filter that a scan under an alias applies only in part was
+    /// written with the name of the table, which its alias hides.
+    #[test]
+    fn a_filter_kept_above_an_aliased_scan_names_the_alias() {
+        let orders = |filters| {
+            let fields = ["id", "amount"].map(|name| Field::new(name, DataType::Int32, false));
+            LogicalPlanBuilder::scan_with_filters(
+                "orders",
+                table_source(fields.to_vec()),
+                None,
+                filters,
+            )
+            .expect("scan orders")
+        };
+        let plan = orders(vec![col("orders.id").gt(lit(1))])
+            .filter(col("orders.amount").lt(lit(9)))
+            .expect("filter")
+            .alias("o")
+            .expect("alias")
+            .project(vec![col("o.id")])
+            .expect("project")
+            .build()
+            .expect("build");
+        let sent = unparse_with("default", &DefaultDialect {}, &plan);
+        let sqlite = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        sqlite
+            .execute_batch(
+                "CREATE TABLE orders (id INT, amount INT); \
+                 INSERT INTO orders VALUES (1, 5), (2, 5), (3, 9)",
+            )
+            .expect("create the table");
+        assert_eq!(sqlite_answer(&sqlite, &sent), ["Integer(2)"], "{sent}");
+    }
+
+    /// spiceai/datafusion#177, #181 and #184. `PostgreSQL` resolves an output alias in
+    /// `ORDER BY` only when it is the whole sort key. Inside a larger expression the alias
+    /// stood unchanged, and as the whole key it was replaced by its expression.
+    #[tokio::test]
+    async fn an_output_alias_is_kept_only_as_a_whole_sort_key() {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE sales (class TEXT, price INT)")
+            .await
+            .expect("create the table");
+        let ratio = r#"((sum("sales"."price") * 100) / sum(sum("sales"."price")) OVER"#;
+        for (list, key, whole, inlined) in [
+            ("class, price % 2 AS parity", "parity", true, None),
+            (
+                "class, price % 2 AS parity",
+                "CASE WHEN parity = 0 THEN class END",
+                false,
+                Some(r#"("sales"."price" % 2)"#),
+            ),
+            (
+                "class, sum(price) * 100 / sum(sum(price)) OVER (PARTITION BY class) AS ratio",
+                "ratio",
+                true,
+                None,
+            ),
+            (
+                "class, sum(price) * 100 / sum(sum(price)) OVER (PARTITION BY class) AS ratio",
+                "CASE WHEN ratio = 0 THEN class END",
+                false,
+                Some(ratio),
+            ),
+        ] {
+            let group = if list.contains("sum") {
+                "GROUP BY class"
+            } else {
+                ""
+            };
+            let query = format!("SELECT {list} FROM sales {group} ORDER BY {key}");
+            let plan = written_plan(&ctx, &query).await;
+            let sent = unparse_with("postgres", &PostgreSqlDialect {}, &plan);
+            let order_by = &sent[last_offset_of(&sent, " ORDER BY ")..];
+            if whole {
+                assert_eq!(
+                    order_by,
+                    format!(r#" ORDER BY "{key}" ASC NULLS LAST"#),
+                    "{sent}"
+                );
+            }
+            if let Some(inlined) = inlined {
+                assert!(
+                    sent.contains(&format!("ORDER BY CASE WHEN ({inlined}")),
+                    "{sent}"
+                );
+                assert!(
+                    !order_by.contains("ratio") && !order_by.contains("parity"),
+                    "{sent}"
+                );
+            }
+        }
+    }
+
+    /// spiceai/datafusion#181. The joins and the `WHERE` of an `EXISTS` build side were written
+    /// on the outer query, so a chain of `INTERSECT` or `EXCEPT` over joins named tables that
+    /// are not in scope. `SQLite` answers each query as written and as it is sent.
+    #[tokio::test]
+    async fn an_intersect_of_joins_keeps_each_join_in_its_own_subquery() {
+        let (sqlite, ctx) = sqlite_and_datafusion(&[
+            (
+                "TABLE p (id INT, name TEXT)",
+                "INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, NULL)",
+            ),
+            (
+                "TABLE o (pid INT, item INT)",
+                "INSERT INTO o VALUES (1, 10), (1, 20), (2, 20), (3, 30), (4, 20)",
+            ),
+        ])
+        .await;
+        let branch = |filter: &str| {
+            format!("SELECT DISTINCT p.name, o.item FROM p JOIN o ON p.id = o.pid WHERE {filter}")
+        };
+        let [all, large, first] = ["o.item > 0", "o.item > 10", "p.id < 3"].map(branch);
+        for (query, rows) in [
+            (format!("{all} INTERSECT {large} INTERSECT {first}"), 2),
+            (format!("{all} EXCEPT {first} EXCEPT {all}"), 0),
+            (format!("{all} EXCEPT {first}"), 2),
+        ] {
+            let plan = written_plan(&ctx, &query).await;
+            let expected = sqlite_answer(&sqlite, &query);
+            assert_eq!(expected.len(), rows, "{query}");
+            let sent = unparse_with("sqlite", &SqliteDialect {}, &plan);
+            assert_eq!(sqlite_answer(&sqlite, &sent), expected, "{query}\n{sent}");
+        }
+    }
+
+    /// spiceai/datafusion#200. A filter on an output without a name was written with the name
+    /// that `DataFusion` gives it, `"t.a + t.b"`, which is no column of the source.
+    #[tokio::test]
+    async fn a_filter_on_an_output_without_a_name_is_written_as_its_expression() {
+        let (sqlite, ctx) = sqlite_and_datafusion(&[(
+            "TABLE t (a INT, b INT)",
+            "INSERT INTO t VALUES (1, 1), (0, 1), (2, 3)",
+        )])
+        .await;
+        let plan = written_plan(&ctx, "SELECT a + b FROM t").await;
+        let plan = LogicalPlanBuilder::from(plan)
+            .filter(Expr::Column(Column::from_name("t.a + t.b")).gt(lit(1)))
+            .and_then(LogicalPlanBuilder::build)
+            .expect("filter the output");
+        let sent = unparse_with("sqlite", &SqliteDialect {}, &plan);
+        let expected = sqlite_answer(&sqlite, "SELECT a + b FROM t WHERE a + b > 1");
+        assert_eq!(expected.len(), 2);
+        assert_eq!(sqlite_answer(&sqlite, &sent), expected, "{sent}");
+    }
+
+    /// spiceai/datafusion#357. An `EXISTS` has no place for the `DISTINCT ON` of its body, so
+    /// the SQL for another `DataFusion` answered without it. A body whose every output is a key
+    /// has the same rows without it, and is sent.
+    #[tokio::test]
+    async fn a_distinct_on_that_the_sql_would_lose_is_refused() {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE t (id BIGINT, x BIGINT, a BIGINT[])")
+            .await
+            .expect("create the table");
+        for (keys, refused) in [("x > 0", true), ("id", false)] {
+            let query = format!(
+                "SELECT id FROM t WHERE x = ANY(a) \
+                 INTERSECT SELECT DISTINCT ON ({keys}) id FROM t u"
+            );
+            let plan = written_plan(&ctx, &query).await;
+            match Unparser::new(&DefaultDialect {}).plan_to_sql(&plan) {
+                Err(error) => {
+                    assert!(refused, "{query}: {error}");
+                    assert!(error.to_string().contains("lose a DISTINCT ON"), "{error}");
+                }
+                Ok(sent) => assert!(!refused, "{query}\n{sent}"),
+            }
         }
     }
 }
