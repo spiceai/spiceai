@@ -64,7 +64,13 @@ async fn vertex(status: u16, whole: &Value, chunks: &[Value]) -> MockServer {
     let server = MockServer::start().await;
     let events: String = chunks
         .iter()
-        .map(|chunk| format!("data: {chunk}\r\n\r\n"))
+        .flat_map(|chunk| {
+            [
+                "data: ".to_string(),
+                chunk.to_string(),
+                "\r\n\r\n".to_string(),
+            ]
+        })
         .collect();
     Mock::given(method("POST"))
         .and(path("/models/gemini:generateContent"))

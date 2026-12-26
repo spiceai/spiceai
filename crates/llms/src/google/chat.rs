@@ -547,7 +547,7 @@ fn finish_reason(
                 GeminiFinishReason::TooManyToolCalls => "it called too many tools in a row",
                 _ => "it wrote a malformed response",
             };
-            let detail = message.map(|m| format!(" ({m})")).unwrap_or_default();
+            let detail = message.map_or_default(|m| format!(" ({m})"));
             return Err(openai_api_error(format!(
                 "Gemini did not finish its answer: {cause}{detail}. Send the request again."
             )));
@@ -574,8 +574,7 @@ fn blocked_prompt(feedback: Option<&PromptFeedback>) -> Option<OpenAIError> {
     let detail = feedback
         .block_reason_message
         .as_deref()
-        .map(|message| format!(": {message}"))
-        .unwrap_or_default();
+        .map_or_default(|message| format!(": {message}"));
     Some(OpenAIError::ApiError(ApiError {
         message: format!("Gemini blocked the prompt ({reason}){detail}"),
         r#type: Some(ApiErrorKind::InvalidRequest.error_type().to_string()),
