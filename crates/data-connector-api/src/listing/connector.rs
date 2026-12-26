@@ -5473,6 +5473,16 @@ mod tests {
         batch: &RecordBatch,
         leaves: impl IntoIterator<Item = usize>,
     ) {
+        write_sorted_row_groups(path, std::slice::from_ref(batch), leaves);
+    }
+
+    /// Write a Parquet file with a row group for each batch, which declares an
+    /// order by `leaves`.
+    fn write_sorted_row_groups(
+        path: &std::path::Path,
+        row_groups: &[RecordBatch],
+        leaves: impl IntoIterator<Item = usize>,
+    ) {
         use datafusion::parquet::arrow::ArrowWriter;
         use datafusion::parquet::file::metadata::SortingColumn;
         use datafusion::parquet::file::properties::WriterProperties;
@@ -5487,8 +5497,11 @@ mod tests {
             .build();
         let file = std::fs::File::create(path).expect("create file");
         let mut writer =
-            ArrowWriter::try_new(file, batch.schema(), Some(properties)).expect("writer");
-        writer.write(batch).expect("write parquet");
+            ArrowWriter::try_new(file, row_groups[0].schema(), Some(properties)).expect("writer");
+        for batch in row_groups {
+            writer.write(batch).expect("write parquet");
+            writer.flush().expect("end the row group");
+        }
         writer.close().expect("close parquet");
     }
 
@@ -5635,6 +5648,59 @@ mod tests {
 
             let rows = pretty_rows(&ctx, "SELECT ts FROM t ORDER BY ts").await;
             assert_eq!(cells(&rows), ["9", "10"], "{name}");
+        }
+    }
+
+    /// A file declares the order of the rows in a row group, not that of its row
+    /// groups, and its bounds do not show a `NULL`.
+    #[tokio::test]
+    async fn listing_parquet_sorts_files_whose_footer_does_not_prove_their_order() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+
+        let row_group = |values: &[Option<i64>]| {
+            let names = StringArray::from(vec!["a"; values.len()]);
+            RecordBatch::try_from_iter_with_nullable([
+                (
+                    "ts",
+                    Arc::new(Int64Array::from(values.to_vec())) as ArrayRef,
+                    true,
+                ),
+                ("name", Arc::new(names) as ArrayRef, true),
+            ])
+            .expect("batch")
+        };
+        for (first, second, sorts, expected) in [
+            (
+                vec![row_group(&[Some(1), Some(2)]), row_group(&[Some(2)])],
+                row_group(&[Some(2), Some(3)]),
+                false,
+                ["1", "2", "2", "2", "3"],
+            ),
+            (
+                vec![row_group(&[Some(2), Some(3)]), row_group(&[Some(1)])],
+                row_group(&[Some(3), Some(4)]),
+                true,
+                ["1", "2", "3", "3", "4"],
+            ),
+            (
+                vec![row_group(&[Some(1), Some(2), None])],
+                row_group(&[Some(2), Some(3)]),
+                true,
+                ["1", "2", "2", "3", ""],
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_sorted_row_groups(&dir.path().join("0.parquet"), &first, [0, 1]);
+            write_sorted_parquet(&dir.path().join("1.parquet"), &second);
+            let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+            ctx.sql("SET datafusion.execution.target_partitions = 1")
+                .await
+                .expect("set target_partitions");
+
+            let sql = "SELECT ts FROM t ORDER BY ts";
+            let plan = pretty_rows(&ctx, &format!("EXPLAIN {sql}")).await;
+            assert_eq!(plan.contains("SortExec"), sorts, "{plan}");
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), expected);
         }
     }
 

@@ -23,11 +23,13 @@ limitations under the License.
 //! `ColumnIndex` carries `nan_counts` only in newer specs, so this path treats
 //! every `Float16`/`Float32`/`Float64` bound as untrusted.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt::{self, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
 
+use arrow::array::{Array, make_comparator};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use async_trait::async_trait;
@@ -51,6 +53,7 @@ use datafusion::datasource::physical_plan::{
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
 use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
+use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use datafusion::parquet::arrow::async_reader::AsyncFileReader;
 use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::parquet::basic::{LogicalType, SortOrder, Type as ParquetType};
@@ -653,6 +656,63 @@ fn known_ordering(
     )
 }
 
+/// `ordering` as far as `footer` proves it for the whole file.
+///
+/// A file declares the order of the rows in each row group. The row groups are in
+/// that order too if none begins before the previous one ends. The order ends
+/// before a column with a `NULL`, which the bounds do not show.
+fn proven_ordering(ordering: &LexOrdering, footer: &ParquetMetaData) -> Option<LexOrdering> {
+    let row_groups = footer.row_groups();
+    let declared = row_groups.first()?.sorting_columns();
+    if row_groups
+        .iter()
+        .any(|row_group| row_group.sorting_columns() != declared)
+    {
+        return None;
+    }
+    let file = footer.file_metadata();
+    let file_schema = parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata());
+    let file_schema = file_schema.ok()?;
+    let mut comparators = Vec::new();
+    let mut follows = |sort: &PhysicalSortExpr| {
+        let column = sort.expr.downcast_ref::<Column>()?;
+        let converter =
+            StatisticsConverter::try_new(column.name(), &file_schema, file.schema_descr())
+                .ok()?
+                .with_missing_null_counts_as_zero(false);
+        let nulls = converter.row_group_null_counts(row_groups).ok()?;
+        if nulls.iter().any(|nulls| nulls != Some(0)) {
+            return None;
+        }
+        if row_groups.len() == 1 {
+            return Some(());
+        }
+        let min = converter.row_group_mins(row_groups).ok()?;
+        let max = converter.row_group_maxes(row_groups).ok()?;
+        if min.null_count() > 0 || max.null_count() > 0 {
+            return None;
+        }
+        let (first, last) = if sort.options.descending {
+            (max, min)
+        } else {
+            (min, max)
+        };
+        comparators.push(make_comparator(&last, &first, sort.options).ok()?);
+        (1..row_groups.len())
+            .all(|next| {
+                let compared = comparators.iter().map(|compare| compare(next - 1, next));
+                compared.fold(Ordering::Equal, Ordering::then) != Ordering::Greater
+            })
+            .then_some(())
+    };
+    LexOrdering::new(
+        ordering
+            .iter()
+            .take_while(|sort| follows(sort).is_some())
+            .cloned(),
+    )
+}
+
 /// Whether two types hold the same values in the same order: equal ones, and the
 /// different layouts of strings and of bytes.
 fn is_same_order(left: &DataType, right: &DataType) -> bool {
@@ -1113,7 +1173,8 @@ impl FileFormat for NanSafeParquetFormat {
         let statistics = drop_shifted_bounds(statistics, &table_schema, &footer);
         let statistics = drop_null_bounds(statistics);
         let ordering = ordering
-            .and_then(|ordering| known_ordering(ordering, &statistics, &table_schema, &footer));
+            .and_then(|ordering| known_ordering(ordering, &statistics, &table_schema, &footer))
+            .and_then(|ordering| proven_ordering(&ordering, &footer));
         Ok(FileMeta::new(statistics).with_ordering(ordering))
     }
 
