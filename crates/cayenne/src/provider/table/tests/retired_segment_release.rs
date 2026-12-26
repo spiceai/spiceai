@@ -1699,3 +1699,80 @@ async fn an_empty_overwrite_of_a_keyed_table_commits_and_leaves_no_rows() {
         (0, 0)
     );
 }
+
+/// The sweep forgets a merge's retired files and the snapshots the merge
+/// replaced in separate records. Forgetting the files first must not leave
+/// those snapshots kept with no files, where a scan of one memory still
+/// names would read it as empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_whose_files_are_forgotten_before_it_is_no_longer_kept() {
+    const NAME: &str = "files_forgotten_first";
+    let (provider, _, _) = create_in(NAME, Keys::Keyed).await;
+    let root = write_and_warm(&provider).await;
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let before_merge = provider.protected_snapshots.load_full();
+    merge_and_observe(&provider, &root).await;
+    let table_id = provider.table_metadata.table_id.clone();
+    let retired = provider
+        .catalog
+        .retired_files(&table_id)
+        .await
+        .expect("read the retirement record")
+        .expect("the catalog keeps a retirement record");
+    assert!(!retired.is_empty(), "precondition: the merge retired files");
+    let native = provider
+        .catalog
+        .as_any()
+        .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        .expect("object-native catalog");
+    let kept = |files: Option<Vec<crate::metadata::SnapshotFile>>| files.map(|f| f.len());
+    for id in before_merge.keys() {
+        let (files, _, _) = native
+            .snapshot_files_and_index_runs(&table_id, id, false)
+            .await
+            .expect("list a replaced snapshot");
+        assert!(
+            kept(files).is_some_and(|n| n > 0),
+            "precondition: the state keeps replaced snapshot {id} with its files"
+        );
+    }
+
+    // The files' forget, as the sweep commits it, before any snapshot forget.
+    assert!(
+        provider
+            .catalog
+            .forget_retired_files(&table_id, &retired)
+            .await
+            .expect("forget the retired files"),
+        "precondition: the forget committed"
+    );
+    for id in before_merge.keys() {
+        let (files, _, _) = native
+            .snapshot_files_and_index_runs(&table_id, id, false)
+            .await
+            .expect("list a replaced snapshot");
+        assert_eq!(
+            kept(files),
+            None,
+            "a replaced snapshot whose files are forgotten is no longer kept: {id}"
+        );
+    }
+
+    provider.protected_snapshots.store(before_merge);
+    let error = count_and_sum(&provider)
+        .await
+        .expect_err("a scan of snapshots whose files are forgotten fails");
+    let query_read = match error.find_root() {
+        DataFusionError::External(source) => {
+            source.downcast_ref::<crate::dataset_storage::QueryReadError>()
+        }
+        _ => None,
+    };
+    assert!(
+        matches!(
+            query_read,
+            Some(crate::dataset_storage::QueryReadError::SnapshotNotKept { dataset, .. }) if dataset == NAME
+        ),
+        "expected a SnapshotNotKept query read error naming {NAME}, got: {error}"
+    );
+}
