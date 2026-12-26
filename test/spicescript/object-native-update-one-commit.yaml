@@ -119,10 +119,11 @@ steps:
   - source-exec: { lake: proxy-enable }
   - stop-background: update-outage-3
   # A query is refused while the dataset reloads an UPDATE whose outcome it
-  # could not learn.
+  # could not learn, and while a late lease renewal has stopped this instance
+  # writing, when it confirms the head and the location does not answer.
   - stop-background:
       id: reader-outage
-      allow: ['is unknown', 'reload']
+      allow: ['is unknown', 'reload', "the shared state location '[^']*' did not respond, so the query fails rather than return results"]
 
   # Every row, each UPDATE applied whole or not at all; the source still
   # holds all of them.
