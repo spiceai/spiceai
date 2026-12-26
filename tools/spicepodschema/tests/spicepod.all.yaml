@@ -1367,18 +1367,11 @@ workers:
       timeout: 300s
       retry_count: 3
 
-  # Load-balanced worker
-  - name: load_balanced_worker
-    description: Worker with load balancing
-    sql: SELECT 1
-    load_balance:
-      routing:
-        - from: model_a
-          order: 1
-        - from: model_b
-          order: 2
-        - from: model_c
-          weight: 50
+  - name: daily_summary
+    model: openai_model
+    cron: '0 0 8 * * *'
+    params:
+      prompt: Summarize daily sales.
 
 # =============================================================================
 # DEPENDENCIES

@@ -881,6 +881,14 @@ impl DataWriteGate {
         AfterSuspension::Resumed
     }
 
+    /// Whether this table never writes again: the instance does not write, or
+    /// only at a newer generation, even while that generation is suspended.
+    pub(crate) fn ended(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        // The phase before the generation, as in `after_suspension`.
+        self.state.phase.load(Ordering::Acquire) == GATE_CLOSED || self.opened_before_takeover()
+    }
+
     /// Whether this table's writes were suspended for a late lease renewal
     /// since its gate was bound, or are refused for one now: a write the gate
     /// stopped meanwhile failed because this instance could not confirm its
@@ -898,6 +906,19 @@ impl DataWriteGate {
     #[must_use]
     pub fn is_suspended(&self) -> bool {
         self.state.phase.load(std::sync::atomic::Ordering::Acquire) == GATE_SUSPENDED
+    }
+
+    /// Whether this instance became the writer again after this table's gate
+    /// was bound: the table refuses every write until it is opened again.
+    #[must_use]
+    pub fn opened_before_takeover(&self) -> bool {
+        self.bound.is_some_and(|bound| {
+            bound
+                != self
+                    .state
+                    .generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+        })
     }
 }
 
@@ -3268,6 +3289,51 @@ mod gate_tests {
         if let Some(hook) = READ_HOOK.with(|hook| hook.borrow_mut().take()) {
             hook();
         }
+    }
+
+    /// A table opened before a change of writer never writes again, also while
+    /// the instance, the writer again, waits for its lease renewal.
+    #[test]
+    fn a_superseded_table_has_ended_through_every_later_phase() {
+        let gate = DataWriteGate::open();
+        let (table, unbound) = (gate.for_table(), gate.clone());
+        assert!(!table.ended(), "the instance writes");
+        assert!(gate.suspend(), "an open gate is suspended");
+        assert!(!table.ended(), "the renewal may still land");
+        gate.set(false);
+        assert!(
+            table.ended() && unbound.ended(),
+            "the instance stopped writing"
+        );
+        gate.set(true);
+        assert!(
+            table.ended() && !unbound.ended(),
+            "a newer generation writes"
+        );
+        assert!(gate.suspend(), "an open gate is suspended");
+        assert!(
+            table.ended() && !unbound.ended(),
+            "and waits for its renewal"
+        );
+    }
+
+    /// Only a takeover after the table opened outdates it: a renewal that lands
+    /// after a suspension lets it write on, and a handover alone leaves it the
+    /// view it serves as a replica.
+    #[test]
+    fn only_a_takeover_outdates_a_table_opened_before_it() {
+        let gate = DataWriteGate::open();
+        let table = gate.for_table();
+        assert!(gate.suspend(), "an open gate is suspended");
+        gate.publish_suspension();
+        gate.set(true);
+        assert!(!table.opened_before_takeover(), "a late renewal");
+        gate.set(false);
+        assert!(!table.opened_before_takeover(), "a handover");
+        gate.set(true);
+        assert!(table.opened_before_takeover(), "a takeover");
+        assert!(!table.allows(), "it refuses every write");
+        assert!(!gate.for_table().opened_before_takeover(), "a new table");
     }
 
     /// A gate that resumed and is suspended again while a reader reads it

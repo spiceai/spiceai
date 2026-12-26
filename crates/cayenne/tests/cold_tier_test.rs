@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use arrow::array::Int64Array;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use cayenne::metadata::{CdcDurability, CreateTableOptions, DeletionMode, VortexConfig};
+use cayenne::metadata::{
+    CdcDurability, CreateTableOptions, DeletionMode, PkConflictDetection, VortexConfig,
+};
 use cayenne::{
     CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog, ScanViewReuse, SlotAdvancer,
 };
@@ -501,16 +503,19 @@ async fn insert_id_range(
     range: std::ops::Range<i64>,
 ) -> TestResult<()> {
     let ids: Vec<i64> = range.collect();
-    let values: Vec<i64> = ids.iter().map(|i| i * 2).collect();
-    let batch = RecordBatch::try_new(
+    let values: Vec<i64> = ids.iter().map(|id| id * 2).collect();
+    common::insert_batch(table, id_value_batch(schema, &ids, &values)?).await?;
+    Ok(())
+}
+
+fn id_value_batch(schema: &Arc<Schema>, ids: &[i64], values: &[i64]) -> TestResult<RecordBatch> {
+    Ok(RecordBatch::try_new(
         Arc::clone(schema),
         vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(Int64Array::from(values)),
+            Arc::new(Int64Array::from(ids.to_vec())),
+            Arc::new(Int64Array::from(values.to_vec())),
         ],
-    )?;
-    common::insert_batch(table, batch).await?;
-    Ok(())
+    )?)
 }
 
 /// Flush the in-RAM/inline tiers to durable warm Vortex files so the
@@ -823,6 +828,109 @@ async fn test_cold_tier_restart_reopen_impl(fixture: common::TestFixture) -> Tes
          200 (ids 7 and 42 among them, hidden) + 3 new"
     );
 
+    Ok(())
+}
+
+// ============================================================================
+// Full rewrite of the local snapshot beside datalake files
+// ============================================================================
+
+test_with_backends!(test_full_rewrite_leaves_datalake_rows_alone_impl);
+/// A full rewrite of the current snapshot keeps every datalake file and every
+/// tombstone that may hide a datalake row. A datalake row in its output would be
+/// in the table twice, and the newer version of a deleted key would be hidden by
+/// the key's tombstone. The table must read the same before and after it, after a
+/// later write and after a restart: rows in the datalake, a datalake row deleted,
+/// one deleted and inserted again, and local rows.
+///
+/// `pk_conflict_detection: none` and no inline writes, so the rows go into the
+/// current snapshot.
+async fn test_full_rewrite_leaves_datalake_rows_alone_impl(
+    fixture: common::TestFixture,
+) -> TestResult<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+    let cold_dir = fixture.temp_dir.path().join("cold");
+    std::fs::create_dir_all(&cold_dir)?;
+    let mut options = cold_table_options(&fixture, "rewrite_t", &schema, &cold_dir, 300_000);
+    options.vortex_config.pk_conflict_detection = PkConflictDetection::None;
+    options.vortex_config.inline_max_rows = 0;
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        CayenneTableProvider::create_table(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            options,
+            ctx.runtime_env(),
+        )
+        .await?,
+    );
+    ctx.register_table("rewrite_t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    let all = "SELECT id, value FROM rewrite_t";
+
+    insert_id_range(&table, &schema, 0..10).await?;
+    flush_warm(&table).await;
+    assert!(table.promote_warm_to_cold().await?, "promotion fires");
+    insert_id_range(&table, &schema, 10..15).await?;
+    flush_warm(&table).await;
+    let mut expected: Vec<(i64, i64)> = (0..15).map(|id| (id, id * 2)).collect();
+    assert_eq!(
+        collect_pairs(&ctx, all).await?,
+        expected,
+        "before a rewrite"
+    );
+
+    assert!(table.force_full_compaction().await?, "the rewrite commits");
+    assert_eq!(collect_pairs(&ctx, all).await?, expected, "after a rewrite");
+    assert_eq!(row_count(&ctx, "rewrite_t").await?, 15, "COUNT(*)");
+
+    delete_id(&table, 3).await?;
+    delete_id(&table, 4).await?;
+    common::insert_batch(
+        table.as_ref(),
+        id_value_batch(&schema, &[4, 15], &[400, 30])?,
+    )
+    .await?;
+    flush_warm(&table).await;
+    expected.retain(|(id, _)| *id != 3);
+    expected[3] = (4, 400);
+    expected.push((15, 30));
+    assert_eq!(collect_pairs(&ctx, all).await?, expected, "after deletes");
+
+    for pass in 0..2 {
+        assert!(table.force_full_compaction().await?, "rewrite {pass}");
+        assert_eq!(
+            collect_pairs(&ctx, all).await?,
+            expected,
+            "after rewrite {pass} with deleted datalake rows"
+        );
+    }
+    assert_eq!(row_count(&ctx, "rewrite_t").await?, 15, "COUNT(*)");
+
+    insert_id_range(&table, &schema, 16..17).await?;
+    flush_warm(&table).await;
+    expected.push((16, 32));
+    assert_eq!(
+        collect_pairs(&ctx, all).await?,
+        expected,
+        "after a later write"
+    );
+
+    table.flush_pending_maintenance().await?;
+    table.drain_in_flight_maintenance().await?;
+    drop((table, ctx));
+    let catalog = common::fixture_catalog(fixture.connection_string()).await?;
+    catalog.init().await?;
+    let ctx = SessionContext::new();
+    let reopened = Arc::new(
+        CayenneTableProviderBuilder::new(catalog as Arc<dyn MetadataCatalog>, ctx.runtime_env())
+            .open("rewrite_t")
+            .await?,
+    );
+    ctx.register_table("rewrite_t", Arc::clone(&reopened) as Arc<dyn TableProvider>)?;
+    assert_eq!(collect_pairs(&ctx, all).await?, expected, "after a restart");
+    assert_eq!(row_count(&ctx, "rewrite_t").await?, 16, "COUNT(*)");
     Ok(())
 }
 

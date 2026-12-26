@@ -7003,9 +7003,17 @@ mod tests {
     }
 
     async fn register_tricky_listing(table_url: &str) -> SessionContext {
+        register_listing(table_url, HashMap::new()).await
+    }
+
+    async fn register_listing(
+        table_url: &str,
+        dataset_params: HashMap<String, String>,
+    ) -> SessionContext {
         let mut params = HashMap::new();
         params.insert("file_format".to_string(), "parquet".to_string());
-        let (connector, dataset) = setup_connector(table_url.to_string(), params);
+        let (connector, mut dataset) = setup_connector(table_url.to_string(), params);
+        dataset.params = dataset_params;
         let url = Url::parse(table_url).expect("table url");
         let (Some(file_format), extension) = connector
             .get_file_format_and_extension(&dataset)
@@ -7375,14 +7383,234 @@ mod tests {
         }
     }
 
+    /// A file declares the order of the rows in each row group, not that of the
+    /// row groups, and not whether `NaN` comes first or last.
+    #[tokio::test]
+    async fn listing_parquet_does_not_use_the_declared_order_of_floats() {
+        use arrow::array::{ArrayRef, Float64Array, Int64Array};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::metadata::SortingColumn;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let (nan, inf) = (f64::NAN, f64::INFINITY);
+        let nan_in_the_first_row_group = ([1.0, 2.0, nan, 0.5, 3.0, inf], 3);
+        let nan_first_in_one_row_group = ([nan, 0.5, 1.0, 3.0, 4.0, inf], 6);
+        let queries = |expected: [[&'static str; 2]; 3]| {
+            [
+                "SELECT id FROM t WHERE f > 2.5 ORDER BY f LIMIT 2",
+                "SELECT id FROM t ORDER BY f LIMIT 2",
+                "SELECT id FROM t WHERE f > 2.5 ORDER BY id LIMIT 2",
+            ]
+            .into_iter()
+            .zip(expected)
+        };
+        let files = [
+            (
+                nan_in_the_first_row_group,
+                [["5", "6"], ["4", "1"], ["3", "5"]],
+            ),
+            (
+                nan_first_in_one_row_group,
+                [["4", "5"], ["2", "3"], ["1", "4"]],
+            ),
+        ];
+        // `id` is column 0, and in order in the whole file.
+        for (order, sorts_by_id) in [
+            (vec![1], true),
+            (vec![1, 0], true),
+            (vec![0], false),
+            (vec![0, 1], false),
+        ] {
+            for ((floats, rows_per_row_group), expected) in files {
+                let batch = RecordBatch::try_from_iter([
+                    (
+                        "id",
+                        Arc::new(Int64Array::from_iter_values(1..7)) as ArrayRef,
+                    ),
+                    (
+                        "f",
+                        Arc::new(Float64Array::from(floats.to_vec())) as ArrayRef,
+                    ),
+                ])
+                .expect("batch");
+                let sorting_columns = order.iter().map(|&column_idx| SortingColumn {
+                    column_idx,
+                    descending: false,
+                    nulls_first: false,
+                });
+                let properties = WriterProperties::builder()
+                    .set_max_row_group_row_count(Some(rows_per_row_group))
+                    .set_sorting_columns(Some(sorting_columns.collect()))
+                    .build();
+                let dir = tempfile::tempdir().expect("tempdir");
+                let file =
+                    std::fs::File::create(dir.path().join("t.parquet")).expect("create file");
+                let mut writer =
+                    ArrowWriter::try_new(file, batch.schema(), Some(properties)).expect("writer");
+                writer.write(&batch).expect("write parquet");
+                writer.close().expect("close parquet");
+
+                let ctx =
+                    register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+                ctx.sql("SET datafusion.execution.target_partitions = 1")
+                    .await
+                    .expect("set target_partitions");
+                for (sql, expected) in queries(expected) {
+                    let batches = ctx.sql(sql).await.expect("plan").collect().await;
+                    let rows =
+                        arrow::util::pretty::pretty_format_batches(&batches.expect("collect rows"))
+                            .expect("format rows")
+                            .to_string();
+                    assert_eq!(cells(&rows), expected, "{sql}, {floats:?} by {order:?}");
+                }
+                for (sql, sorts) in [
+                    ("SELECT id FROM t ORDER BY id", sorts_by_id),
+                    ("SELECT id FROM t ORDER BY id, f", true),
+                ] {
+                    let plan = plan_of(&ctx, sql).await;
+                    let plan = datafusion::physical_plan::displayable(plan.as_ref())
+                        .indent(false)
+                        .to_string();
+                    assert_eq!(plan.contains("SortExec"), sorts, "{sql}, {order:?}: {plan}");
+                }
+            }
+        }
+    }
+
+    /// Write `batch` as a Parquet file that declares an order by all its columns.
+    fn write_sorted_parquet(path: &std::path::Path, batch: &RecordBatch) {
+        write_parquet_sorted_by(path, batch, 0..batch.num_columns());
+    }
+
+    /// Write `batch` as a Parquet file that declares an order by `leaves`.
+    fn write_parquet_sorted_by(
+        path: &std::path::Path,
+        batch: &RecordBatch,
+        leaves: impl IntoIterator<Item = usize>,
+    ) {
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::metadata::SortingColumn;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let order = leaves.into_iter().map(|column| SortingColumn {
+            column_idx: i32::try_from(column).expect("column index"),
+            descending: false,
+            nulls_first: false,
+        });
+        let properties = WriterProperties::builder()
+            .set_sorting_columns(Some(order.collect()))
+            .build();
+        let file = std::fs::File::create(path).expect("create file");
+        let mut writer =
+            ArrowWriter::try_new(file, batch.schema(), Some(properties)).expect("writer");
+        writer.write(batch).expect("write parquet");
+        writer.close().expect("close parquet");
+    }
+
+    /// Files sorted by a time and a string that follow each other by the time
+    /// need no sort by it. The string has no usable bounds, so an order by both
+    /// is not proven.
+    #[tokio::test]
+    async fn listing_parquet_keeps_the_order_before_a_string() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            (
+                "ts",
+                Arc::new(Int64Array::from(vec![1, 2, 2, 3])) as ArrayRef,
+                true,
+            ),
+            (
+                "name",
+                Arc::new(StringArray::from(vec!["d", "c", "a", "b"])) as ArrayRef,
+                true,
+            ),
+        ])
+        .expect("batch");
+        let dir = tempfile::tempdir().expect("tempdir");
+        for file in 0..2 {
+            let path = dir.path().join(format!("{file}.parquet"));
+            write_sorted_parquet(&path, &batch.slice(file * 2, 2));
+        }
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        ctx.sql("SET datafusion.execution.target_partitions = 1")
+            .await
+            .expect("set target_partitions");
+
+        for (sql, sorts, expected) in [
+            ("SELECT ts FROM t ORDER BY ts", false, ["1", "2", "2", "3"]),
+            (
+                "SELECT name FROM t ORDER BY ts, name",
+                true,
+                ["d", "a", "c", "b"],
+            ),
+        ] {
+            let plan = pretty_rows(&ctx, &format!("EXPLAIN {sql}")).await;
+            assert_eq!(plan.contains("SortExec"), sorts, "{sql}: {plan}");
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), expected, "{sql}");
+        }
+    }
+
+    /// A file's order is not that of the table if it begins with a column that the
+    /// table does not have, a nested field, the second column of a name, or a
+    /// string that the table reads as a number.
+    #[tokio::test]
+    async fn listing_parquet_sorts_files_whose_order_is_not_that_of_the_table() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray, StructArray};
+
+        let column = |values: [i64; 2]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+        let ts = RecordBatch::try_from_iter([("ts", column([10, 9]))]).expect("batch");
+        let nested = Arc::new(StructArray::from(ts.clone())) as ArrayRef;
+        let text = Arc::new(StringArray::from(vec!["10", "9"])) as ArrayRef;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let schema_source = dir.path().join("schema.parquet");
+        write_sorted_parquet(&schema_source, &ts);
+
+        for (name, first, second, order) in [
+            (
+                "hidden",
+                ("shard", column([1, 2])),
+                Some(column([10, 9])),
+                vec![0, 1],
+            ),
+            ("nested", ("s", nested), Some(column([10, 9])), vec![0]),
+            (
+                "twice",
+                ("ts", column([10, 9])),
+                Some(column([1, 2])),
+                vec![1, 0],
+            ),
+            ("text", ("ts", text), None, vec![0]),
+        ] {
+            let columns = [Some(first), second.map(|column| ("ts", column))];
+            let batch = RecordBatch::try_from_iter(columns.into_iter().flatten()).expect("batch");
+            let files = dir.path().join(name);
+            std::fs::create_dir(&files).expect("create directory");
+            write_parquet_sorted_by(&files.join("0.parquet"), &batch, order);
+            let ctx = register_listing(
+                &format!("file://{}/", files.display()),
+                HashMap::from([(
+                    "schema_source_path".to_string(),
+                    format!("file://{}", schema_source.display()),
+                )]),
+            )
+            .await;
+
+            let rows = pretty_rows(&ctx, "SELECT ts FROM t ORDER BY ts").await;
+            assert_eq!(cells(&rows), ["9", "10"], "{name}");
+        }
+    }
+
     /// Files of old writers have only the deprecated bounds, which compare as
-    /// signed. Those of strings and unsigned integers prune nothing and answer
-    /// no `max`; signed integers and booleans still prune.
+    /// signed. Those of strings, unsigned integers and booleans prune nothing and
+    /// answer no `max`; signed integers still prune.
     #[tokio::test]
     async fn listing_parquet_does_not_use_deprecated_unsigned_bounds() {
         use arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray, UInt32Array};
         use datafusion::parquet::arrow::ArrowWriter;
-        use datafusion::parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
+        use datafusion::parquet::file::metadata::{
+            ParquetMetaDataReader, ParquetMetaDataWriter, SortingColumn,
+        };
         use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
         use datafusion::parquet::file::statistics::Statistics;
 
@@ -7409,6 +7637,11 @@ mod tests {
             .set_max_row_group_row_count(Some(2))
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_offset_index_disabled(true)
+            .set_sorting_columns(Some(vec![SortingColumn {
+                column_idx: 1,
+                descending: false,
+                nulls_first: false,
+            }]))
             .build();
         let mut file = Vec::new();
         let mut writer =
@@ -7468,7 +7701,7 @@ mod tests {
                 ("s = 'a'", matched),
                 ("u = 1", matched),
                 ("id = 1", "1"),
-                ("b AND id % 2 = 1", "1"),
+                ("b AND id % 2 = 1", matched),
             ] {
                 let plan = plan_of(&ctx, &format!("SELECT id FROM t WHERE {filter}")).await;
                 let (rows, metric) =
@@ -7476,16 +7709,22 @@ mod tests {
                 assert_eq!(cells(&rows), ["1"], "{filter}");
                 assert_eq!(metric, format!("2 total → {matched} matched"), "{filter}");
             }
-            for (sql, expected) in [
+            let queries = [
                 ("SELECT id FROM t ORDER BY s LIMIT 1", "1"),
                 ("SELECT max(u) FROM t", "4294967295"),
-            ] {
+                // "é" is in the first row group, "b" in the second. Only the old
+                // file is sorted for this: the order of a file whose bounds are
+                // used counts across its row groups.
+                ("SELECT id FROM t WHERE s > 'aa' ORDER BY s LIMIT 1", "3"),
+            ];
+            let only_deprecated = matched == "2";
+            for (sql, expected) in &queries[..if only_deprecated { 3 } else { 2 }] {
                 let batches = ctx.sql(sql).await.expect("plan").collect().await;
                 let rows =
                     arrow::util::pretty::pretty_format_batches(&batches.expect("collect rows"))
                         .expect("format rows")
                         .to_string();
-                assert_eq!(cells(&rows), [expected], "{sql}");
+                assert_eq!(cells(&rows), [*expected], "{sql}");
             }
         }
     }
@@ -7495,12 +7734,9 @@ mod tests {
     /// scan is decoded on a cluster executor.
     #[tokio::test]
     async fn listing_parquet_keeps_the_nan_of_a_file_with_another_column_type() {
-        use crate::listing::NanSafeListingPhysicalCodec;
         use arrow::array::{ArrayRef, BooleanArray, Float64Array, Int64Array};
         use datafusion::parquet::arrow::ArrowWriter;
         use datafusion::parquet::file::properties::WriterProperties;
-        use datafusion_proto::physical_plan::AsExecutionPlan;
-        use datafusion_proto::protobuf::PhysicalPlanNode;
 
         let write = |path: std::path::PathBuf, ids: std::ops::Range<i64>, column: ArrayRef| {
             let ids = Arc::new(Int64Array::from_iter_values(ids)) as ArrayRef;
@@ -7541,7 +7777,6 @@ mod tests {
             ))),
         );
 
-        let codec = NanSafeListingPhysicalCodec;
         for (sql, ids, metric, value) in [
             (
                 "SELECT id FROM (SELECT id, b FROM t ORDER BY b DESC NULLS LAST LIMIT 3) ORDER BY id",
@@ -7569,10 +7804,7 @@ mod tests {
             ),
         ] {
             let plan = plan_of(&ctx, sql).await;
-            let decoded = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&plan), &codec)
-                .expect("encode")
-                .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
-                .expect("decode");
+            let decoded = decoded_on_an_executor(Arc::clone(&plan), &ctx);
             for plan in [plan, decoded] {
                 let (rows, got) = rows_and_scan_metric(plan, &ctx, metric).await;
                 assert_eq!(cells(&rows), ids, "{sql}");
@@ -7584,34 +7816,46 @@ mod tests {
     /// A cluster executor must prune like the scheduler's plan does.
     #[tokio::test]
     async fn listing_parquet_scan_still_prunes_after_decode() {
-        use crate::listing::NanSafeListingPhysicalCodec;
-        use datafusion_proto::physical_plan::AsExecutionPlan;
-        use datafusion_proto::protobuf::PhysicalPlanNode;
-
         let dir = tempfile::tempdir().expect("tempdir");
         write_mixed_parquet(&dir.path().join("mixed.parquet"));
         let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
-        let codec = NanSafeListingPhysicalCodec;
         let plan = plan_of(&ctx, "SELECT f FROM t WHERE id = 35").await;
-        let decoded = PhysicalPlanNode::try_from_physical_plan(plan, &codec)
-            .expect("encode")
-            .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
-            .expect("decode");
+        let decoded = decoded_on_an_executor(plan, &ctx);
         let (rows, metric) =
             rows_and_scan_metric(decoded, &ctx, "row_groups_pruned_statistics").await;
         assert_eq!(cells(&rows), ["NaN"]);
         assert_eq!(metric, "4 total → 1 matched");
     }
 
-    /// Cluster executors must serialize listing parquet and restore the
-    /// NaN-safe `FileSource` on decode. Emitting a bare `ParquetScan` would
-    /// encode, then lose float-filter refusal when `DataFusion` rebuilds
-    /// `ParquetSource`.
-    #[tokio::test]
-    async fn listing_parquet_scan_round_trips_through_physical_plan_proto() {
-        use crate::listing::{NanSafeListingPhysicalCodec, is_nan_safe_listing_parquet_scan};
+    /// `plan` as it is after its way to a cluster executor. The scan is a
+    /// `ParquetScan`, which the default codec reads, like an executor of any version.
+    fn decoded_on_an_executor(
+        plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        ctx: &SessionContext,
+    ) -> Arc<dyn datafusion::physical_plan::ExecutionPlan> {
+        use crate::listing::{
+            is_nan_safe_listing_parquet_scan,
+            wrap_listing_parquet_scans_to_refuse_untrusted_float_filters,
+        };
         use datafusion_proto::physical_plan::{AsExecutionPlan, DefaultPhysicalExtensionCodec};
         use datafusion_proto::protobuf::PhysicalPlanNode;
+
+        let codec = DefaultPhysicalExtensionCodec {};
+        let decoded = PhysicalPlanNode::try_from_physical_plan(plan, &codec)
+            .expect("encode")
+            .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
+            .expect("the default codec must read the scan");
+        let wrapped = wrap_listing_parquet_scans_to_refuse_untrusted_float_filters(decoded)
+            .expect("wrap the decoded scan");
+        assert!(is_nan_safe_listing_parquet_scan(&wrapped));
+        wrapped
+    }
+
+    /// A decoded scan must refuse float filters like the scheduler's does, and
+    /// read every row.
+    #[tokio::test]
+    async fn listing_parquet_scan_round_trips_through_physical_plan_proto() {
+        use crate::listing::is_nan_safe_listing_parquet_scan;
 
         let dir = tempfile::tempdir().expect("tempdir");
         write_multi_rg_nan_after_inf_parquet(&dir.path().join("multi_rg.parquet"));
@@ -7631,27 +7875,8 @@ mod tests {
         // Encode before any collect. TopK mutates its DynamicFilter as it
         // runs; serializing after that would snapshot `f > NaN` and the
         // decoded heap would drop every row.
-        let default_codec = DefaultPhysicalExtensionCodec {};
-        let proto = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&planned), &default_codec)
-            .expect("listing parquet scan must serialize for distributed execution");
-        assert!(
-            listing_scan_is_extension(&proto),
-            "encode must tag the scan so decode can restore the NaN-safe source:\n{proto:?}"
-        );
-        let default_decode = proto.try_into_physical_plan(ctx.task_ctx().as_ref(), &default_codec);
-        assert!(
-            default_decode.is_err(),
-            "DefaultPhysicalExtensionCodec must not decode the tagged scan as a bare ParquetSource"
-        );
-
-        let codec = NanSafeListingPhysicalCodec;
-        let decoded = proto
-            .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
-            .expect("tagged listing parquet scan must decode");
-        assert!(
-            is_nan_safe_listing_parquet_scan(&decoded),
-            "decode must restore the NaN-safe source"
-        );
+        let decoded = decoded_on_an_executor(Arc::clone(&planned), &ctx);
+        let scan_tree = decoded_on_an_executor(Arc::clone(&planned), &ctx);
         let decoded_plan = datafusion::physical_plan::displayable(decoded.as_ref())
             .indent(true)
             .to_string();
@@ -7674,9 +7899,6 @@ mod tests {
             "the restored plan must return NaN; got {decoded_top}"
         );
 
-        let scan_tree = proto
-            .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
-            .expect("second decode of the tagged scan");
         let scan = scan_tree
             .children()
             .into_iter()
@@ -7696,34 +7918,15 @@ mod tests {
             scan_n, 6,
             "freshly decoded scan must read every row; batches={scan_rows:?}"
         );
-
-        let int_plan = ctx
-            .sql("SELECT k FROM t ORDER BY k DESC LIMIT 1")
-            .await
-            .expect("plan int sql")
-            .create_physical_plan()
-            .await
-            .expect("int physical plan");
-        let int_proto = PhysicalPlanNode::try_from_physical_plan(int_plan, &codec)
-            .expect("integer listing parquet scan must serialize");
-        assert!(
-            listing_scan_is_extension(&int_proto),
-            "integer-only TopK must still tag the scan so decode keeps the wrapper:\n{int_proto:?}"
-        );
-        let int_decoded = int_proto
-            .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
-            .expect("integer listing parquet scan must decode");
-        assert!(
-            is_nan_safe_listing_parquet_scan(&int_decoded),
-            "integer listing parquet decode must restore the NaN-safe source"
-        );
     }
 
-    /// Cluster executors use a default function registry. A pushed Spice UDF
-    /// on the parquet scan must still decode via the active codec's
-    /// `try_decode_udf`, not `DefaultPhysicalExtensionCodec`.
+    /// The scan as a v2.5.0-rc.1 scheduler sends it. Cluster executors use a
+    /// default function registry. A pushed Spice UDF on the parquet scan must
+    /// still decode via the active codec's `try_decode_udf`, not
+    /// `DefaultPhysicalExtensionCodec`.
     #[tokio::test]
-    async fn listing_parquet_spice_udf_predicate_round_trips_on_executor_task_ctx() {
+    async fn tagged_listing_parquet_scan_with_a_spice_udf_decodes_on_executor_task_ctx() {
+        use crate::listing::parquet_nan::NAN_SAFE_LISTING_PARQUET_MAGIC;
         use crate::listing::{
             decode_nan_safe_listing_parquet_scan, is_nan_safe_listing_parquet_scan,
         };
@@ -7735,7 +7938,8 @@ mod tests {
             AsExecutionPlan, DefaultPhysicalExtensionCodec, PhysicalExtensionCodec,
             PhysicalProtoConverterExtension,
         };
-        use datafusion_proto::protobuf::PhysicalPlanNode;
+        use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
+        use datafusion_proto::protobuf::{PhysicalExtensionNode, PhysicalPlanNode};
         use runtime_datafusion::udf::register_core_scalar_udfs;
 
         struct SchedulerUdfCodec {
@@ -7814,10 +8018,14 @@ mod tests {
             &DefaultPhysicalExtensionCodec {},
         )
         .expect("listing parquet scan must serialize");
-        assert!(
-            listing_scan_is_extension(&proto),
-            "encode must tag the scan:\n{proto:?}"
-        );
+        let mut payload = NAN_SAFE_LISTING_PARQUET_MAGIC.to_vec();
+        proto.try_encode(&mut payload).expect("encode");
+        let proto = PhysicalPlanNode {
+            physical_plan_type: Some(PhysicalPlanType::Extension(PhysicalExtensionNode {
+                node: payload,
+                inputs: Vec::new(),
+            })),
+        };
 
         let executor = SessionContext::new();
         let executor_task_ctx = executor.task_ctx();
@@ -7875,42 +8083,6 @@ mod tests {
             .downcast_ref::<Float64Array>()
             .expect("float column")
             .value(0)
-    }
-
-    fn listing_scan_is_extension(proto: &datafusion_proto::protobuf::PhysicalPlanNode) -> bool {
-        use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
-        match proto.physical_plan_type.as_ref() {
-            Some(PhysicalPlanType::Extension(_)) => true,
-            Some(PhysicalPlanType::Sort(sort)) => sort
-                .input
-                .as_ref()
-                .is_some_and(|input| listing_scan_is_extension(input)),
-            Some(PhysicalPlanType::Projection(projection)) => projection
-                .input
-                .as_ref()
-                .is_some_and(|input| listing_scan_is_extension(input)),
-            Some(PhysicalPlanType::Merge(coalesce)) => coalesce
-                .input
-                .as_ref()
-                .is_some_and(|input| listing_scan_is_extension(input)),
-            Some(PhysicalPlanType::CoalesceBatches(coalesce)) => coalesce
-                .input
-                .as_ref()
-                .is_some_and(|input| listing_scan_is_extension(input)),
-            Some(PhysicalPlanType::GlobalLimit(limit)) => limit
-                .input
-                .as_ref()
-                .is_some_and(|input| listing_scan_is_extension(input)),
-            Some(PhysicalPlanType::LocalLimit(limit)) => limit
-                .input
-                .as_ref()
-                .is_some_and(|input| listing_scan_is_extension(input)),
-            Some(PhysicalPlanType::Filter(filter)) => filter
-                .input
-                .as_ref()
-                .is_some_and(|input| listing_scan_is_extension(input)),
-            _ => false,
-        }
     }
 
     /// Regression test for Glue TPC-H plans that switched every `HashJoinExec`

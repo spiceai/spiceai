@@ -1,0 +1,78 @@
+name: model-route-reload
+duration: 10s
+description: >
+  A route contributes one active model across reloads. Switching between a
+  route and a direct model moves that count to the new source. Removing the
+  route leaves neither source active.
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: model-route-reload
+  models:
+    - &primary
+      name: primary
+      from: openai:gpt-4o-mini
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test }
+    - &route
+      name: chat
+      route: { targets: [{ model: primary }] }
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"health","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}'
+  - start: {}
+  - wait-metric: { name: model_active_count, labels: { model: chat, source: route }, above: 0, timeout: 10s }
+  - http: { path: '/v1/models?status=true' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/1/route/strategy, equals: fallback }
+    consistently: 1s
+  - edit-spicepod:
+      spicepod:
+        models:
+          - *primary
+          - name: chat
+            route: { strategy: round_robin, targets: [{ model: primary }] }
+  - http: { path: '/v1/models?status=true' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/1/route/strategy, equals: round_robin }
+        - { pointer: /data/1/status, equals: Ready }
+    eventually: 15s
+  - wait-metric: { name: model_active_count, labels: { model: chat, source: route }, below: 2, timeout: 5s }
+  - wait-metric: { name: model_active_count, labels: { model: chat, source: route }, above: 0, timeout: 5s }
+  - edit-spicepod:
+      spicepod:
+        models:
+          - *primary
+          - name: chat
+            from: openai:gpt-4o-mini
+            params: { endpoint: '${sources.api.url}/v1', openai_api_key: test }
+  - wait-metric: { name: model_active_count, labels: { model: chat, source: openai }, above: 0, timeout: 15s }
+  - wait-metric: { name: model_active_count, labels: { model: chat, source: route }, below: 1, timeout: 5s }
+  - wait-metric: { name: model_active_count, labels: { model: chat, source: route }, above: -1, timeout: 5s }
+  - edit-spicepod:
+      spicepod:
+        models: [*primary, *route]
+  - wait-metric: { name: model_active_count, labels: { model: chat, source: route }, above: 0, timeout: 15s }
+  - wait-metric: { name: model_active_count, labels: { model: chat, source: openai }, below: 1, timeout: 5s }
+  - wait-metric: { name: model_active_count, labels: { model: chat, source: openai }, above: -1, timeout: 5s }
+  - edit-spicepod:
+      spicepod:
+        models: [*primary]
+  - wait-metric: { name: model_active_count, labels: { model: chat, source: route }, below: 1, timeout: 15s }
+  - wait-metric: { name: model_active_count, labels: { model: chat, source: route }, above: -1, timeout: 5s }
+  - wait-metric: { name: model_active_count, labels: { model: primary, source: openai }, above: 0, timeout: 5s }
+  - stop: {}

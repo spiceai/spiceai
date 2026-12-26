@@ -57,8 +57,8 @@ tracing.workspace = true
 tracing-futures.workspace = true
 util = { path = "../util", features = ["datafusion"] }
 
-mistralrs = { git = "https://github.com/spiceai/mistral.rs", rev = "de9456489f5d95b115265e162035ae384bffd627", optional = true } # branch: spiceai
-mistralrs-core = { git = "https://github.com/spiceai/mistral.rs", rev = "de9456489f5d95b115265e162035ae384bffd627", package = "mistralrs-core", optional = true } # branch: spiceai
+mistralrs = { git = "https://github.com/spiceai/mistral.rs", rev = "6beceecdbb0e787eaf92f423040fb9ca9ea029ae", optional = true } # branch: spiceai (spiceai/mistral.rs#62: sysinfo 0.38.4, and #61, the MXFP4 expert gather's shared input row; on #59, Gemma and Gemma 2 tie lm_head to the embeddings; on #58, Mistral [THINK] reasoning, and #55, which includes #52, #53, #54)
+mistralrs-core = { git = "https://github.com/spiceai/mistral.rs", rev = "6beceecdbb0e787eaf92f423040fb9ca9ea029ae", package = "mistralrs-core", optional = true } # branch: spiceai (spiceai/mistral.rs#62: sysinfo 0.38.4, and #61, the MXFP4 expert gather's shared input row; on #59, Gemma and Gemma 2 tie lm_head to the embeddings; on #58, Mistral [THINK] reasoning, and #55, which includes #52, #53, #54)
 rand.workspace = true
 
 candle-core = { workspace = true, optional = true }

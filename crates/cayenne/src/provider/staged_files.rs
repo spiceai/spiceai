@@ -951,6 +951,12 @@ impl StagedCommitQueue {
         self.waiting.lock().push(batch);
     }
 
+    /// For tests: how many batches wait for the round that takes them.
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.waiting.lock().len()
+    }
+
     /// How long a round gives the write lock up for earlier inline writes.
     fn earlier_writes_wait(&self) -> std::time::Duration {
         *self.earlier_writes_wait.lock()
