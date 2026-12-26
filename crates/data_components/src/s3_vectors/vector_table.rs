@@ -223,8 +223,7 @@ impl S3VectorsTable {
             Some(
                 MetadataConfiguration::builder()
                     .set_non_filterable_metadata_keys(Some(non_filterable_metadata_columns))
-                    .build()
-                    .context(S3VectorBuildSnafu)?,
+                    .build(),
             )
         };
 

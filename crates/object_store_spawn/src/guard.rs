@@ -162,10 +162,11 @@ pub(crate) fn build_client(
         builder = builder.default_headers(headers.clone());
     }
     if let Some(timeout) = value(ClientConfigKey::Timeout) {
-        builder = builder.timeout(humantime::parse_duration(&timeout).map_err(generic)?);
+        builder = builder.timeout(util::humantime::parse_duration(&timeout).map_err(generic)?);
     }
     if let Some(timeout) = value(ClientConfigKey::ConnectTimeout) {
-        builder = builder.connect_timeout(humantime::parse_duration(&timeout).map_err(generic)?);
+        builder =
+            builder.connect_timeout(util::humantime::parse_duration(&timeout).map_err(generic)?);
     }
     if flag(value(ClientConfigKey::Http1Only))? {
         builder = builder.http1_only();

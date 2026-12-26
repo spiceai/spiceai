@@ -3726,7 +3726,7 @@ fn check_tags_on_one_line(text: &str) -> Result<()> {
 pub fn parse_duration(v: &Value) -> Result<Duration> {
     match v {
         Value::String(s) => {
-            humantime::parse_duration(s).with_context(|| format!("bad duration '{s}'"))
+            util::humantime::parse_duration(s).with_context(|| format!("bad duration '{s}'"))
         }
         Value::Number(n) => n
             .as_u64()

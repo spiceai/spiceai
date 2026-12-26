@@ -52,7 +52,7 @@ limitations under the License.
 //! `Arc<HashMap<…>>` and use `Arc::make_mut` to copy-on-write only when
 //! the writer actually mutates; in practice all `extend_max` calls
 //! mutate, but readers (`DeletionIndex::probe`) need only an `Arc::clone`.
-//! Combined with persistent / structurally-shared maps (`im::HashMap` or
+//! Combined with persistent / structurally-shared maps (`imbl::HashMap` or
 //! `imbl::HashMap`), the per-write cost drops to O(K log N) instead of
 //! O(N), and steady-state CDC writes against a 1 M-entry deletion cache
 //! stop scaling with cache size.

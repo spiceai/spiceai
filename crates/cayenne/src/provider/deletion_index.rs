@@ -34,7 +34,7 @@ limitations under the License.
 //!   delete sequence (`max_delete_seq`) plus its own bloom filter. Frozen — never
 //!   mutated after construction — so publishing a new generation shares the runs
 //!   by `Arc` clone, and probing one run costs 1–2 cache lines.
-//! - **active**: a small persistent [`im::HashMap`] holding writes since the last
+//! - **active**: a small persistent [`imbl::HashMap`] holding writes since the last
 //!   freeze. `O(1)` to snapshot per publish (structural sharing).
 //!
 //! A write goes to `active`; when `active` crosses
@@ -93,11 +93,15 @@ limitations under the License.
 use hash_index::{
     PrehashedBuildHasher, SplitBlockBloomFilter, XxHash3BuildHasher, hash_key_128, hash_key_i64,
 };
-use im::HashMap as PersistentHashMap;
+use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
+
+/// `imbl::HashMap` fixes the hasher to `RandomState`. This alias keeps the
+/// custom hasher and the default (thread-safe) shared pointer.
+type PersistentHashMap<K, V, S> = GenericHashMap<K, V, S, DefaultSharedPtr>;
 
 /// Bloom filter capacity floor: keep some signal even for empty / tiny sets so that the
 /// "probably-not-present" path stays useful when a fresh index is constructed.
@@ -147,9 +151,9 @@ fn delta_merge_threshold(base_len: usize) -> usize {
     (base_len / 4).max(DELTA_MERGE_MIN)
 }
 
-/// Hasher for the Int64 index maps. `im::HashMap`/`std::collections::HashMap`
+/// Hasher for the Int64 index maps. `imbl::HashMap`/`std::collections::HashMap`
 /// default to `RandomState` (SipHash-1-3), which showed up as
-/// `im::nodes::hamt::hash_key` in executor profiles of changes-mode ingest —
+/// `imbl::nodes::hamt::hash_key` in executor profiles of changes-mode ingest —
 /// every probe was paying a `SipHash` walk on top of the seeded-XXH3 bloom hash.
 /// [`XxHash3BuildHasher`] uses the same seeded XXH3-64 as [`hash_key_i64`], so
 /// map and bloom hashing now agree at a fraction of `SipHash`'s per-key cost.
@@ -563,7 +567,7 @@ where
                 fused.insert(*key, m.entry);
             }
         }
-        for (key, entry) in self.active.iter() {
+        for (key, entry) in &self.active {
             let m = merged_entry(fused.get(key).copied(), entry.delete_seq, entry.insert_seq);
             fused.insert(*key, m.entry);
         }
@@ -656,7 +660,7 @@ where
                 }
                 _ => {
                     let fresh = SplitBlockBloomFilter::new(bloom_capacity_for(active.len()));
-                    for (key, _) in active.iter() {
+                    for (key, _) in &active {
                         fresh.insert(bloom_hash_of(key));
                     }
                     Arc::new(fresh)
@@ -675,7 +679,7 @@ where
                     }
                 }
             }
-            for (key, entry) in active.iter() {
+            for (key, entry) in &active {
                 if entry.delete_seq != SEQUENCE_ABSENT {
                     fresh.insert(bloom_hash_of(key));
                 }
@@ -704,7 +708,7 @@ where
                 .filter(|(_, e)| e.delete_seq != SEQUENCE_ABSENT)
                 .count();
             let run_bloom = SplitBlockBloomFilter::new(bloom_capacity_for(active_deletes.max(1)));
-            for (key, entry) in active.iter() {
+            for (key, entry) in &active {
                 if entry.delete_seq != SEQUENCE_ABSENT {
                     if entry.delete_seq > run_max {
                         run_max = entry.delete_seq;
@@ -878,7 +882,7 @@ where
                 fused.insert(*key, m.entry);
             }
         }
-        for (key, entry) in self.active.iter() {
+        for (key, entry) in &self.active {
             let m = merged_entry(fused.get(key).copied(), entry.delete_seq, entry.insert_seq);
             fused.insert(*key, m.entry);
         }
@@ -1054,7 +1058,7 @@ where
                 tail.insert(*key, m.entry);
             }
         }
-        for (key, entry) in self.active.iter() {
+        for (key, entry) in &self.active {
             let m = merged_entry(tail.get(key).copied(), entry.delete_seq, entry.insert_seq);
             tail.insert(*key, m.entry);
         }
@@ -2173,7 +2177,7 @@ mod tests {
                     naive_merge(&mut model, *key, entry.delete_seq, entry.insert_seq);
                 }
             }
-            for (key, entry) in idx.active.iter() {
+            for (key, entry) in &idx.active {
                 naive_merge(&mut model, *key, entry.delete_seq, entry.insert_seq);
             }
 

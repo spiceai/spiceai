@@ -55785,7 +55785,7 @@ impl CayenneTableProvider {
             // view is maintained here. Scans always take the raw-segment path
             // (`visible_mem_tier_batches`), applying tombstones lazily via the
             // same O(1)-map probe the file side uses — the mem-tier tombstones
-            // are an `im::HashMap`, so the per-scan deletion view is an O(1)
+            // are an `imbl::HashMap`, so the per-scan deletion view is an O(1)
             // structural clone, not an O(tier) rebuild. Keeping eager re-filter
             // work out of this lock-held section matters: the apply is the CDC
             // throughput bottleneck (an eager lock-held O(tier) re-filter
@@ -66214,7 +66214,7 @@ impl CayenneTableProvider {
         // scan sees), and the bundle's `scan_guard` pins the captured snapshot dirs
         // for the full scan lifetime, so plan-build runs WITHOUT the listing fence.
         //
-        // The fields are cloned out (cheap `Arc` / short-`String` / `im`-HAMT clones)
+        // The fields are cloned out (cheap `Arc` / short-`String` / `imbl`-HAMT clones)
         // so downstream plan-build owns them exactly as when it captured inline.
         if confirm_head {
             self.last_query_ns

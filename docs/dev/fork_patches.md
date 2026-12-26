@@ -1,6 +1,6 @@
 # Fork patches and their guards
 
-Spice builds against forks of 30 upstream crates. Some of those forks carry Spice
+Spice builds against forks of 34 upstream crates. Some of those forks carry Spice
 patches; the rest are pinned for a version or dependency reason and carry no
 behaviour of ours at all.
 
@@ -111,13 +111,14 @@ own section below — a count here would be one more thing to keep true by hand.
 |---|---|---|
 | [arrow-adbc](#arrow-adbc) | `7caad4ccc7050b0721778a426eef38f0f151fef9` | `spiceai-25` |
 | [arrow-rs](#arrow-rs) | `4118f701321f088eca0caac910856211e09d20b3` | `spiceai-59.3.2` |
+| [arrow-rs-object-store](#dependency-only-forks) | `1b1177086bb6d0fc22393838a1ec9e983c81c092` | `spiceai-0.13.2-humantime` |
 | [async-openai](#async-openai) | `652040f216286ae8dff15c128fdcc58388a83ed3` | `spiceai` |
 | [candle](#candle-and-its-kernel-crates) | `829b57522e601ea169b04e2d4a375c3abe3ed58c` | `spiceai` |
 | [candle-cublaslt](#candle-and-its-kernel-crates) | `c41bf9c6e87195749c2262d16ca320af2bbebbfe` | `main` |
 | [candle-index-select-cu](#candle-and-its-kernel-crates) | `75fc0b689b33a327907d36dd479f7d242640ca71` | `master` |
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
-| [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
+| [clickhouse-rs](#clickhouse-rs) | `65c86dd3ca9fe5c9c15bd65fcb3ba6348f781f75` | `async-await` |
 | [datafusion](#datafusion) | `33714b5f81f60c3a8e81c081735bb796fc30231d` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
@@ -133,8 +134,10 @@ own section below — a count here would be one more thing to keep true by hand.
 | [reqwest-eventsource](#dependency-only-forks) | `eb11e695128ce264bf05e4220ce2311c25992c73` | `spiceai` |
 | [rusqlite](#rusqlite-and-tokio-rusqlite) | `e39c9c46dea1f0983cd8d87dabb69b41c9efe1fd` | `master` |
 | [sea-query](#sea-query) | `ae75baef819513fb8d19af014972dcfa324e201a` | `spiceai` |
+| [sideway](#dependency-only-forks) | `b8f905453fb3ca49ab3a6f177f3f7824a83f139a` | `spiceai` |
 | [snowflake-rs](#snowflake-rs) | `f5557381f79f1535014e0dc0555c53ac8de1cafc` | `spiceai-59` |
 | [spark-connect-rs](#spark-connect-rs) | `18ae9bd3ac5c447612f292e41bf348a5c6ed9b50` | `spiceai-59-2` |
+| [substrait-rs](#dependency-only-forks) | `663d3dbccea39407df60ff16c2a04abb6f3ea18c` | `spiceai` |
 | [text-embeddings-inference](#mistralrs-and-text-embeddings-inference) | `ac4e457936bc11c9b4fee453f2be33133d3146d8` | `spiceai` |
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
 | [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
@@ -1376,6 +1379,9 @@ patch is a build failure, so no behaviour guard applies.
 | Fork | Why it is forked |
 |---|---|
 | `reqwest-eventsource` | `reqwest` 0.13 bound |
+| `arrow-rs-object-store` | Carries upstream `humantime` removal (apache/arrow-rs-object-store#938) on the 0.13 line, so `object_store` 0.13 no longer depends on the unmaintained `humantime` (RUSTSEC-2026-0542) |
+| `sideway` | Lists `tabled` as a dev-dependency only, dropping the unmaintained `proc-macro-error2` (RUSTSEC-2026-0173) from the build |
+| `substrait-rs` | Replaces `serde_yaml` with `yaml_serde`, dropping the unmaintained `unsafe-libyaml` (RUSTSEC-2024-0449). `build.rs` also falls back to a pinned Substrait version when the submodule has no tags, as in a cargo git checkout; a build failure shows if it is lost |
 | `tokio-rusqlite` | `rusqlite` 0.40 bound |
 | `candle-cublaslt`, `candle-layer-norm`, `candle-rotary` | Windows/MSVC CUDA build fixes and `cudarc`/`candle` version bounds |
 

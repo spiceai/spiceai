@@ -32,6 +32,7 @@ snafu.workspace = true
 # Logging/tracing
 tracing.workspace = true
 tracing-subscriber.workspace = true
+util = { workspace = true }
 
 # HTTP client
 reqwest = { workspace = true, features = ["stream"] }
@@ -65,7 +66,6 @@ uuid = { workspace = true, features = ["v4"] }
 chrono = { workspace = true, features = ["serde"] }
 
 # Duration parsing
-humantime = "2"
 fundu.workspace = true
 
 # Terminal colors

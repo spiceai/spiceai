@@ -26,7 +26,6 @@ futures.workspace = true
 hex.workspace = true
 http.workspace = true
 md-5 = "0.10.6"
-humantime.workspace = true
 indexmap = { workspace = true, features = ["serde"] }
 nix = { workspace = true, features = ["signal"] }
 parking_lot.workspace = true
@@ -43,6 +42,7 @@ sqllogictest = "0.29.1"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tonic.workspace = true
+util = { workspace = true }
 yaml = { path = "../../crates/yaml" }
 zstd = "0.13.6"
 
