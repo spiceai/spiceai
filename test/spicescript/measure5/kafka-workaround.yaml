@@ -1,0 +1,59 @@
+name: kafka-workaround
+duration: 80s
+tags: [long]
+description: On a release build, measures batch_max_size 1 beside an unreadable message, recovery with file_create, and a fraction in an Int64 column (throwaway).
+sources:
+  src: { kind: kafka }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: kafka-workaround
+  datasets:
+    - from: '${sources.src.from_prefix}t${sources.src.from_suffix}'
+      name: lossy
+      params: ${sources.src.table_params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    - from: '${sources.src.from_prefix}t${sources.src.from_suffix}'
+      name: single
+      params: { $merge: '${sources.src.table_params}', batch_max_size: '1' }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    - from: '${sources.src.from_prefix}num${sources.src.from_suffix}'
+      name: num
+      params: ${sources.src.table_params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    - from: '${sources.src.from_prefix}num${sources.src.from_suffix}'
+      name: num_sampled
+      params: { $merge: '${sources.src.table_params}', schema_infer_max_records: '2' }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+steps:
+  - source-exec:
+      src: |
+        rpk topic create ${sources.src.namespace}_t -p 1; rpk topic create ${sources.src.namespace}_num -p 1
+        printf '%s\n' '{"id": 1}' '{"id": 2}' | rpk topic produce ${sources.src.namespace}_t
+        printf '%s\n' '{"id": 1, "n": 2}' '{"id": 2, "n": 4.5}' | rpk topic produce ${sources.src.namespace}_num
+  - start: { ready: false }
+  - query: SELECT count(*) AS n FROM lossy
+    expect: { rows: [['2']] }
+    eventually: 20s
+  - query: SELECT count(*) AS n FROM single
+    expect: { rows: [['2']] }
+    eventually: 20s
+  - query: SELECT id, n, arrow_typeof(n) AS t FROM num ORDER BY id
+    expect: { rows: [['-1', '-1', print]] }
+  - query: SELECT id, n FROM num_sampled ORDER BY id
+    expect: { rows: [['1', '2.0'], ['2', '4.5']] }
+    eventually: 20s
+  - source-exec:
+      src: |
+        printf '%s\n' '{"id": 201}' 'not json' '{"id": 202}' | rpk topic produce ${sources.src.namespace}_t
+  - query: SELECT id FROM single ORDER BY id
+    expect: { rows: [['1'], ['2'], ['201'], ['202']] }
+    eventually: 15s
+  - query: SELECT id FROM lossy ORDER BY id
+    expect: { rows: [['1'], ['2'], ['201'], ['202']] }
+    eventually: 5s
+  - stop: {}
+  - start: { ready: false, patch: { datasets: { lossy: { acceleration: { mode: file_create }, params: { batch_max_size: '1' } } } } }
+  - query: SELECT id FROM lossy ORDER BY id
+    expect: { rows: [['1'], ['2'], ['201'], ['202']] }
+    eventually: 60s
