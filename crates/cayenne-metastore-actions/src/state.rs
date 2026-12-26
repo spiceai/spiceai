@@ -346,14 +346,14 @@ impl TableState {
     /// The size in bytes of each of `keys`, in ascending order, that
     /// [`Self::live_keys`] names, as its data file entry in the first live
     /// snapshot that holds it, deletion vector or blob reference records it; 0
-    /// for one it does not name. A few keys are looked up in each live
-    /// snapshot; many are found in one pass over each snapshot's files.
-    /// Deletion vectors and blobs are read only for a key that is no live data
-    /// file.
+    /// for one it does not name. The sizes are in the order of `keys`. A few
+    /// keys are looked up in each live snapshot; many are found in one pass
+    /// over each snapshot's files. Deletion vectors and blobs are read only for
+    /// a key that is no live data file.
     #[must_use]
-    pub fn live_key_sizes<'k>(&self, keys: &[&'k String]) -> BTreeMap<&'k String, u64> {
-        let mut sizes = BTreeMap::new();
-        let mut others: Vec<&'k String> = keys.to_vec();
+    pub fn live_key_sizes(&self, keys: &[&String]) -> Vec<u64> {
+        let mut sizes = vec![0; keys.len()];
+        let mut others: Vec<usize> = (0..keys.len()).collect();
         for snapshot in self.live_snapshots() {
             if others.is_empty() {
                 break;
@@ -361,15 +361,13 @@ impl TableState {
             let snapshot: Arc<str> = Arc::from(snapshot);
             let mut not_found = Vec::new();
             if others.len().saturating_mul(LOOKUPS_PER_PASS) < self.files.len() {
-                for key in others {
+                for i in others {
                     match self
                         .files
-                        .get(&(Arc::clone(&snapshot), Arc::from(key.as_str())))
+                        .get(&(Arc::clone(&snapshot), Arc::from(keys[i].as_str())))
                     {
-                        Some(entry) => {
-                            sizes.insert(key, bytes(entry.size));
-                        }
-                        None => not_found.push(key),
+                        Some(entry) => sizes[i] = bytes(entry.size),
+                        None => not_found.push(i),
                     }
                 }
             } else {
@@ -378,16 +376,17 @@ impl TableState {
                     .range((Arc::clone(&snapshot), Arc::from(""))..)
                     .take_while(|((of, _), _)| *of == snapshot)
                     .peekable();
-                for key in others {
+                for i in others {
+                    let key = keys[i].as_str();
                     while files
-                        .next_if(|((_, path), _)| path.as_ref() < key.as_str())
+                        .next_if(|((_, path), _)| path.as_ref() < key)
                         .is_some()
                     {}
                     match files.peek() {
-                        Some(((_, path), entry)) if path.as_ref() == key.as_str() => {
-                            sizes.insert(key, bytes(entry.size));
+                        Some(((_, path), entry)) if path.as_ref() == key => {
+                            sizes[i] = bytes(entry.size);
                         }
-                        _ => not_found.push(key),
+                        _ => not_found.push(i),
                     }
                 }
             }
@@ -405,8 +404,8 @@ impl TableState {
                 objects.insert(key.to_string(), blob.len);
             }
         }
-        for key in others {
-            sizes.insert(key, objects.get(key.as_str()).copied().unwrap_or(0));
+        for i in others {
+            sizes[i] = objects.get(keys[i].as_str()).copied().unwrap_or(0);
         }
         sizes
     }
@@ -969,11 +968,11 @@ impl DatasetState {
                     sketches.apply(&table_id, table, &live_before, &live_after);
                     let left: Vec<&String> = live_before.difference(&live_after).collect();
                     if !left.is_empty() {
-                        let sizes = sized_before
-                            .get(&table_id)
-                            .map_or_else(BTreeMap::new, |before| before.live_key_sizes(&left));
-                        for key in left {
-                            let size = sizes.get(key).copied().unwrap_or(0);
+                        let sizes = sized_before.get(&table_id).map_or_else(
+                            || vec![0; left.len()],
+                            |before| before.live_key_sizes(&left),
+                        );
+                        for (key, size) in left.into_iter().zip(sizes) {
                             table.retired.insert(key.clone(), size);
                         }
                     }
@@ -2930,6 +2929,67 @@ mod tests {
             })
             .expect("clear the statistics and rewrite the file");
         assert_eq!(state.tables["t"].retired.get("blobs/k"), Some(&100));
+    }
+
+    #[test]
+    fn keys_retired_from_several_live_snapshots_keep_each_ones_size() {
+        let sized = |snapshot: &str, files: &[(String, i64)]| {
+            Action::new(Kind::AddFiles(AddFiles {
+                table_id: "t".into(),
+                snapshot_id: snapshot.into(),
+                files: files
+                    .iter()
+                    .map(|(path, size)| FileEntry {
+                        path: path.clone(),
+                        rows: 1,
+                        size: *size,
+                        ..FileEntry::default()
+                    })
+                    .collect(),
+                upsert: false,
+            }))
+        };
+        let record = |actions: Vec<Action>| Record {
+            committed_unix_ms: 0,
+            actions,
+        };
+        // With 40 files that stay live, two retired keys are looked up; with
+        // none, they are found in a pass over each snapshot's files.
+        for fillers in [40_usize, 0] {
+            let filler: Vec<(String, i64)> =
+                (0..fillers).map(|n| (format!("f{n:03}"), 7)).collect();
+            let mut state = DatasetState::default();
+            state.apply(&one(create_at("t"))).expect("create");
+            state
+                .apply(&record(vec![
+                    sized("g", &[[("x".to_string(), 10)].as_slice(), &filler].concat()),
+                    set_group("t", "g"),
+                    sized("s", &[("y".to_string(), 20)]),
+                    set_current("t", "s"),
+                ]))
+                .expect("seed");
+            let files = state.tables["t"].files.len();
+            assert_eq!(
+                2 * LOOKUPS_PER_PASS < files,
+                fillers > 0,
+                "precondition: {files} files choose the intended path"
+            );
+            // `x` leaves with the protected snapshot and `y` with the current
+            // one; `y` is not in the first live snapshot walked.
+            state
+                .apply(&record(vec![
+                    sized("s3", &[filler.as_slice(), &[("z".to_string(), 1)]].concat()),
+                    set_current("t", "s3"),
+                    remove_groups("t", &["g"]),
+                ]))
+                .expect("retire x and y");
+            let retired: Vec<(&str, u64)> = state.tables["t"]
+                .retired
+                .iter()
+                .map(|(key, size)| (key.as_str(), *size))
+                .collect();
+            assert_eq!(retired, [("x", 10), ("y", 20)], "with {fillers} fillers");
+        }
     }
 
     #[test]
