@@ -498,15 +498,31 @@ pub struct StagedTextRun {
     pub row_count: u64,
     /// The size of the run's object in bytes.
     pub size_bytes: u64,
+    /// The data files the run covers, in the run's order.
+    pub files: Vec<StagedTextRunFile>,
 }
 
-impl From<crate::metadata::IndexRunRecord> for StagedTextRun {
-    fn from(record: crate::metadata::IndexRunRecord) -> Self {
+/// One data file a [`StagedTextRun`] covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedTextRunFile {
+    /// The file's name in the batch's directory.
+    pub name: String,
+    /// The file's physical rows the run covers.
+    pub rows: u64,
+}
+
+impl From<super::table::StagedFullTextRun> for StagedTextRun {
+    fn from(run: super::table::StagedFullTextRun) -> Self {
         Self {
-            index_key: record.index_key,
-            run_name: record.run_name,
-            row_count: record.row_count,
-            size_bytes: record.size_bytes,
+            index_key: run.record.index_key,
+            run_name: run.record.run_name,
+            row_count: run.record.row_count,
+            size_bytes: run.record.size_bytes,
+            files: run
+                .files
+                .into_iter()
+                .map(|(name, rows)| StagedTextRunFile { name, rows })
+                .collect(),
         }
     }
 }
@@ -1025,7 +1041,7 @@ struct QueuedBatch {
     /// arrived, outside the write lock, or why they were refused
     /// ([`CayenneTableProvider::check_staged_rows`]).
     inline: Option<Result<CheckedRows>>,
-    /// Its full-text runs as checked when it arrived, outside the write lock
+    /// Its full-text runs as checked when it arrived
     /// ([`CayenneTableProvider::check_staged_text_runs`]), or why they were
     /// refused.
     text_runs: Result<CheckedTextRuns>,
@@ -1460,6 +1476,17 @@ struct StagedTextRunRecord {
     row_count: u64,
     #[prost(uint64, tag = "4")]
     size_bytes: u64,
+    #[prost(message, repeated, tag = "5")]
+    files: Vec<StagedTextRunFileRecord>,
+}
+
+/// [`StagedTextRunFile`] on the wire.
+#[derive(Clone, PartialEq, Message)]
+struct StagedTextRunFileRecord {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(uint64, tag = "2")]
+    rows: u64,
 }
 
 /// [`StagedRows`] on the wire. `encoding` is the entry's recorded
@@ -1611,6 +1638,14 @@ impl StagedBatch {
                     run_name: run.run_name,
                     row_count: run.row_count,
                     size_bytes: run.size_bytes,
+                    files: run
+                        .files
+                        .into_iter()
+                        .map(|file| StagedTextRunFileRecord {
+                            name: file.name,
+                            rows: file.rows,
+                        })
+                        .collect(),
                 })
                 .collect(),
         }
@@ -1695,6 +1730,14 @@ impl StagedBatch {
                     run_name: run.run_name,
                     row_count: run.row_count,
                     size_bytes: run.size_bytes,
+                    files: run
+                        .files
+                        .into_iter()
+                        .map(|file| StagedTextRunFile {
+                            name: file.name,
+                            rows: file.rows,
+                        })
+                        .collect(),
                 })
                 .collect(),
             hold: None,
@@ -2126,7 +2169,7 @@ impl CayenneTableProvider {
             .map(|file| (file.name.clone(), file.size))
             .collect();
         let text_runs = match self
-            .stage_full_text_run(&write_key, &directory, &held)
+            .stage_covering_full_text_runs(&write_key, &directory, &held)
             .await
         {
             Ok(runs) => runs.into_iter().map(Into::into).collect(),
@@ -2272,10 +2315,7 @@ impl CayenneTableProvider {
             Some(staged) => Some(self.check_staged_rows(staged, rows).await),
             None => None,
         };
-        // Read before the batch queues too, for the same reason.
-        let text_runs = self
-            .check_staged_text_runs(text_runs, &files, rows, adds_files)
-            .await;
+        let text_runs = self.check_staged_text_runs(text_runs, &files, rows, adds_files);
         let (reply, answer) = tokio::sync::oneshot::channel();
         let queued = QueuedBatch {
             id,
@@ -2662,23 +2702,21 @@ impl CayenneTableProvider {
         })
     }
 
-    /// Check the full-text runs a batch declares, when the batch arrives and
-    /// before it queues for the write lock, and return them as this table
-    /// commits them. A batch that `adds_files` to a table that indexes a column
-    /// commits only with runs of that column and analyzer whose objects the
-    /// store holds at their declared sizes and whose headers together name
-    /// each of the batch's files once, and no other, with the file's rows, so
-    /// no file commits without coverage. Any other batch declares no runs.
+    /// Check the full-text runs a batch declares against the batch's own
+    /// declaration, and return them as this table commits them. Reads nothing
+    /// from the store. A batch that `adds_files` to a table that indexes a
+    /// column commits only with runs of that column and analyzer that
+    /// together cover each of its files once, and no other file, with the
+    /// file's rows, so no file commits without coverage. Any other batch
+    /// declares no runs.
     ///
     /// # Errors
     ///
     /// [`Error::StagedBatchRefused`] for runs that do not cover exactly the
-    /// batch's files, or runs where none belong;
+    /// batch's files, or runs where none belong; and
     /// [`Error::StagedBatchConflict`] for runs of another column or analyzer
-    /// than the table's; and [`Error::ObjectStore`] when a run cannot be read
-    /// for another reason than that it is not stored, whose outcome a resend
-    /// resolves.
-    async fn check_staged_text_runs(
+    /// than the table's.
+    fn check_staged_text_runs(
         &self,
         text_runs: Vec<StagedTextRun>,
         files: &[StagedFile],
@@ -2694,30 +2732,17 @@ impl CayenneTableProvider {
             }
             .build()
         };
-        let conflict = |reason: String| {
-            StagedBatchConflictSnafu {
-                table,
-                rows,
-                reason,
-            }
-            .build()
-        };
-        let config = match self.full_text_write().filter(|_| adds_files) {
-            Some(config) => config,
-            None if text_runs.is_empty() => return Ok(CheckedTextRuns::default()),
-            None => {
-                return Err(refused(
+        let Some(config) = self.full_text_write().filter(|_| adds_files) else {
+            return if text_runs.is_empty() {
+                Ok(CheckedTextRuns::default())
+            } else {
+                Err(refused(
                     "it declares full-text runs, and adds no data file to a dataset that indexes a column for full-text search".to_string(),
-                ));
-            }
+                ))
+            };
         };
         let column = config.column();
         let index_key = column.index_key();
-        let root = self
-            .data_files_prefix(&self.get_current_snapshot_id())?
-            .ok_or_else(|| refused("the dataset keeps no data files in a store".to_string()))?;
-        let store = &self.require_object_store()?.store;
-        let headers = self.full_text_run_headers();
         let mut uncovered: std::collections::HashMap<&str, Option<i64>> = files
             .iter()
             .map(|file| {
@@ -2731,10 +2756,15 @@ impl CayenneTableProvider {
         let mut checked = Vec::with_capacity(text_runs.len());
         for run in text_runs {
             if run.index_key != index_key {
-                return Err(conflict(format!(
-                    "its full-text runs are for another analysis of column '{}' than the dataset's",
-                    column.name
-                )));
+                return Err(StagedBatchConflictSnafu {
+                    table,
+                    rows,
+                    reason: format!(
+                        "its full-text runs are for another analysis of column '{}' than the dataset's",
+                        column.name
+                    ),
+                }
+                .build());
             }
             if !is_text_run_name(&run.run_name) {
                 return Err(refused(format!(
@@ -2742,44 +2772,21 @@ impl CayenneTableProvider {
                     run.run_name
                 )));
             }
-            let object = cayenne_text_search::query::RunObject {
-                path: cayenne_text_search::object_path(&root, &run.index_key, &run.run_name),
-                size_bytes: run.size_bytes,
-            };
-            let header = match headers.read(store.as_ref(), &object).await {
-                Ok(header) => header,
-                Err(cayenne_text_search::query::Error::Read { source, .. })
-                    if !matches!(source, object_store::Error::NotFound { .. }) =>
-                {
-                    return Err(Error::ObjectStore {
-                        operation: "read a staged batch's full-text run",
-                        table: table.to_string(),
-                        source,
-                    });
-                }
-                Err(error) => {
-                    return Err(refused(format!(
-                        "its full-text run '{}' cannot be used: {error}",
-                        run.run_name
-                    )));
-                }
-            };
             let mut run_rows = 0_u64;
-            for file in header.files() {
-                let Some(file_rows) = uncovered.remove(&*file.name) else {
+            for file in &run.files {
+                let Some(file_rows) = uncovered.remove(file.name.as_str()) else {
                     return Err(refused(format!(
                         "its full-text run '{}' covers '{}', which is not one of its files or is covered by another of its runs",
                         run.run_name, file.name
                     )));
                 };
-                if file_rows.is_some_and(|file_rows| u64::try_from(file_rows) != Ok(file.row_count))
-                {
+                if file_rows.is_some_and(|file_rows| u64::try_from(file_rows) != Ok(file.rows)) {
                     return Err(refused(format!(
                         "its full-text run '{}' covers {} row(s) of '{}', which its statistics do not hold",
-                        run.run_name, file.row_count, file.name
+                        run.run_name, file.rows, file.name
                     )));
                 }
-                run_rows = run_rows.saturating_add(file.row_count);
+                run_rows = run_rows.saturating_add(file.rows);
             }
             if run_rows != run.row_count {
                 return Err(refused(format!(
@@ -4714,7 +4721,7 @@ mod tests {
 
     use super::{
         PartitionValuesRecord, RecordKind, StagedBatch, StagedBatchId, StagedFile,
-        StagedFileRecord, StagedTextRun, is_text_run_name, split_by_record_kind,
+        StagedFileRecord, StagedTextRun, StagedTextRunFile, is_text_run_name, split_by_record_kind,
     };
 
     type Batch = (&'static str, u64, Option<RecordKind>);
@@ -4855,6 +4862,10 @@ mod tests {
             run_name: format!("{}.fts", "ab".repeat(32)),
             row_count: 3,
             size_bytes: 120,
+            files: vec![StagedTextRunFile {
+                name: "a.vortex".into(),
+                rows: 3,
+            }],
         }];
         let batch = StagedBatch {
             id: StagedBatchId {

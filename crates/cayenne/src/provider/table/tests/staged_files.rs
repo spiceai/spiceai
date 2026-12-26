@@ -11519,4 +11519,60 @@ mod text_runs {
             StagedCommit::Committed { rows: 1 }
         );
     }
+
+    /// The writer checks the coverage a batch declares, reading nothing:
+    /// runs that leave a file uncovered, cover a file twice, disagree with a
+    /// file's rows or with their own row count, or are of another index are
+    /// refused with nothing committed; the batch as staged then commits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn declared_coverage_that_does_not_match_the_files_is_refused() {
+        let ctx = SessionContext::new();
+        let table = Indexed::new("staged_text_runs_coverage", &ctx).await;
+        let bytes = table
+            .stage(&[(1, "red apple"), (2, "blue sky")], "s", 1)
+            .await;
+        let staged = || StagedBatch::decode(&bytes).expect("decode");
+        let refuse = |batch: StagedBatch, expected: &'static str| {
+            let table = &table;
+            async move {
+                let error = table
+                    .commit(&batch.encode())
+                    .await
+                    .expect_err("the batch is refused");
+                assert!(
+                    matches!(&error, Error::StagedBatchRefused { reason, .. } | Error::StagedBatchConflict { reason, .. }
+                        if reason.contains(expected)),
+                    "{expected}: {error}"
+                );
+            }
+        };
+
+        let mut none = staged();
+        none.text_runs.clear();
+        refuse(none, "is covered by none of its full-text runs").await;
+
+        let mut twice = staged();
+        let copy = twice.text_runs[0].clone();
+        twice.text_runs.push(copy);
+        refuse(twice, "or is covered by another of its runs").await;
+
+        let mut rows = staged();
+        rows.text_runs[0].files[0].rows += 1;
+        refuse(rows, "which its statistics do not hold").await;
+
+        let mut total = staged();
+        total.text_runs[0].row_count += 1;
+        refuse(total, "declares 3 row(s) and covers 2").await;
+
+        let mut other_index = staged();
+        other_index.text_runs[0].index_key = "fts-v1-other".to_string();
+        refuse(other_index, "for another analysis of column 'body'").await;
+
+        assert_eq!(table.committed_runs().await, Vec::<String>::new());
+        assert_eq!(
+            table.commit(&bytes).await.expect("commit as staged"),
+            StagedCommit::Committed { rows: 2 }
+        );
+        assert_eq!(table.matching(&ctx, "sky").await, vec![2]);
+    }
 }

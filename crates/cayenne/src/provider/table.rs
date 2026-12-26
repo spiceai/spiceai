@@ -3760,6 +3760,15 @@ impl LastSmallFileCompactPath {
     }
 }
 
+/// A full-text run uploaded for a commit, with the data files it covers.
+pub(crate) struct StagedFullTextRun {
+    /// The run as the metastore records it.
+    pub(crate) record: crate::metadata::IndexRunRecord,
+    /// `(table-relative key, physical rows)` of each file the run covers, in
+    /// the run's order.
+    pub(crate) files: Vec<(String, u64)>,
+}
+
 /// `ListingTables` (one per virtual file) and union their results for better control
 /// over file-level operations.
 pub struct CayenneTableProvider {
@@ -14545,11 +14554,6 @@ impl CayenneTableProvider {
         self.full_text_write.as_ref()
     }
 
-    /// Decoded full-text run headers, shared by the tables of this context.
-    pub(crate) fn full_text_run_headers(&self) -> &cayenne_text_search::query::RunHeaderCache {
-        self.context.full_text_index().run_headers()
-    }
-
     /// Build the runs over this publication's final file keys and upload them
     /// before returning their records for the data commit. Files are grouped into
     /// runs of about `NativeTextSearchConfig::run_target_rows` rows, encoded in parallel.
@@ -14559,6 +14563,19 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         files: &[(String, u64)],
     ) -> Result<Vec<crate::metadata::IndexRunRecord>> {
+        let runs = self
+            .stage_covering_full_text_runs(write_key, snapshot_id, files)
+            .await?;
+        Ok(runs.into_iter().map(|run| run.record).collect())
+    }
+
+    /// [`Self::stage_full_text_run`], with the files each run covers.
+    pub(crate) async fn stage_covering_full_text_runs(
+        &self,
+        write_key: &str,
+        snapshot_id: &str,
+        files: &[(String, u64)],
+    ) -> Result<Vec<StagedFullTextRun>> {
         let Some(config) = &self.full_text_write else {
             return Ok(Vec::new());
         };
@@ -14583,7 +14600,7 @@ impl CayenneTableProvider {
         write_key: &str,
         snapshot_id: &str,
         files: &[(String, u64)],
-    ) -> Result<Vec<crate::metadata::IndexRunRecord>> {
+    ) -> Result<Vec<StagedFullTextRun>> {
         let table = self.table_name();
         let inputs = files
             .iter()
@@ -14631,6 +14648,10 @@ impl CayenneTableProvider {
                 let prefix = url.prefix().clone();
                 let table_id = self.table_id().to_owned();
                 let config = Arc::clone(config);
+                let files: Vec<(String, u64)> = group
+                    .iter()
+                    .map(|(key, observed)| (key.clone(), observed.row_count() as u64))
+                    .collect();
                 async move {
                     let (send, receive) = tokio::sync::oneshot::channel();
                     rayon::spawn(move || {
@@ -14670,7 +14691,7 @@ impl CayenneTableProvider {
                         source,
                     })?;
                     drop(run_memory);
-                    Ok::<_, Error>(record)
+                    Ok::<_, Error>(StagedFullTextRun { record, files })
                 }
             };
         let parallelism = cpu_budget::cpu_budget()
@@ -44687,7 +44708,7 @@ impl CayenneTableProvider {
             .stage_observed_full_text_runs(config, snapshot_id, snapshot_id, &files)
             .await
         {
-            Ok(runs) => Ok(runs),
+            Ok(runs) => Ok(runs.into_iter().map(|run| run.record).collect()),
             Err(error) => {
                 self.cleanup_failed_compaction_snapshot(snapshot_id).await;
                 Err(error)
