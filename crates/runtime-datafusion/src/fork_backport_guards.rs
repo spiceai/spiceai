@@ -2232,6 +2232,7 @@ async fn a_row_group_without_bounds_leaves_the_bounds_of_the_file_unknown() {
         path.display()
     );
     run_statements(&ctx, &[&copy]).await;
+    assert_eq!(rows_by_row_group(&path), [["10", "20"], ["5", "200"]]);
     let bounds = |min, max| Statistics::int64(min, max, None, Some(0), false);
     replace_statistics(&path, &[bounds(Some(10), Some(20)), bounds(None, None)]);
     create_parquet_table(&ctx, "no_bounds", &path).await;
@@ -3471,7 +3472,10 @@ async fn a_source_without_column_statistics_can_be_filtered_joined_and_grouped()
         let batches = collect(plan, SessionContext::new().task_ctx())
             .await
             .expect("the plan runs");
-        let rows: usize = batches.iter().map(arrow::array::RecordBatch::num_rows).sum();
+        let rows: usize = batches
+            .iter()
+            .map(arrow::array::RecordBatch::num_rows)
+            .sum();
         assert_eq!(rows, expected);
     }
 }
@@ -3729,6 +3733,27 @@ async fn sorted_parquet_files_that_store_another_type_are_read_in_order() {
         answer(&ctx, "SELECT b FROM sorted_files ORDER BY b LIMIT 1").await,
         Ok(owned(&["1"]))
     );
+}
+
+/// The rows of each row group of a Parquet file.
+fn rows_by_row_group(path: &Path) -> Vec<Vec<String>> {
+    use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let reader = || {
+        let file = std::fs::File::open(path).expect("open the file");
+        ParquetRecordBatchReaderBuilder::try_new(file).expect("read the footer")
+    };
+    (0..reader().metadata().num_row_groups())
+        .map(|row_group| {
+            let batches = reader()
+                .with_row_groups(vec![row_group])
+                .build()
+                .expect("open the row group")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("read the row group");
+            rendered(&batches).expect("render the rows")
+        })
+        .collect()
 }
 
 /// Writes the footer of a Parquet file again, with `statistics` for the first column of each
@@ -4496,10 +4521,10 @@ async fn a_limit_keeps_a_nan_that_the_parquet_bounds_leave_out() {
     use datafusion::prelude::ParquetReadOptions;
 
     for files in [
-        &["(CAST('NaN' AS DOUBLE)), (3), (3), (3), (2), (1)"][..],
+        &["(1, 3), (2, 3), (3, CAST('NaN' AS DOUBLE)), (4, 3), (5, 2), (6, 1)"][..],
         &[
-            "(3), (3), (2), (1)",
-            "(CAST('NaN' AS DOUBLE)), (3), (2), (1)",
+            "(1, 3), (2, 3), (3, 2), (4, 1)",
+            "(1, CAST('NaN' AS DOUBLE)), (2, 3), (3, 2), (4, 1)",
         ][..],
     ] {
         let dir = tempfile::tempdir().expect("temporary directory");
@@ -4513,7 +4538,7 @@ async fn a_limit_keeps_a_nan_that_the_parquet_bounds_leave_out() {
             run_statements(
                 &ctx,
                 &[&format!(
-                    "COPY (SELECT CAST(a AS DOUBLE) AS a FROM (VALUES {values}) AS t(a)) \
+                    "COPY (SELECT CAST(a AS DOUBLE) AS a FROM (VALUES {values}) AS t(i, a) ORDER BY i) \
                      TO '{}' STORED AS PARQUET OPTIONS ('format.max_row_group_size' '2')",
                     dir.path().join(format!("{index}.parquet")).display()
                 )],
@@ -4544,8 +4569,20 @@ async fn a_limit_keeps_a_nan_that_the_parquet_bounds_leave_out() {
     let second = "(3, CAST('NaN' AS DOUBLE)), (4, 2), (5, 1)";
     let both = format!("{first}, {second}");
     for (statistics, files) in [
-        ("chunk", vec![(both.as_str(), vec![3.0, 2.0, 1.0])]),
-        ("page", vec![(first, vec![3.0]), (second, vec![2.0, 1.0])]),
+        (
+            "chunk",
+            vec![(
+                both.as_str(),
+                vec![(3.0, "3.0,3.0"), (2.0, "NaN,2.0"), (1.0, "1.0")],
+            )],
+        ),
+        (
+            "page",
+            vec![
+                (first, vec![(3.0, "3.0,3.0")]),
+                (second, vec![(2.0, "NaN,2.0"), (1.0, "1.0")]),
+            ],
+        ),
     ] {
         let dir = tempfile::tempdir().expect("temporary directory");
         let ctx = spice_session(|config| {
@@ -4554,7 +4591,7 @@ async fn a_limit_keeps_a_nan_that_the_parquet_bounds_leave_out() {
             execution.batch_size =
                 datafusion::config::ConfigNonZeroUsize::try_new(1).expect("not zero");
         });
-        for (index, (values, bounds)) in files.into_iter().enumerate() {
+        for (index, (values, row_groups)) in files.into_iter().enumerate() {
             let path = dir.path().join(format!("{index}.parquet"));
             let copy = format!(
                 "COPY (SELECT CAST(a AS DOUBLE) AS a FROM (VALUES {values}) AS t(i, a) ORDER BY i) \
@@ -4563,7 +4600,16 @@ async fn a_limit_keeps_a_nan_that_the_parquet_bounds_leave_out() {
                 path.display()
             );
             run_statements(&ctx, &[&copy]).await;
-            let bounds = bounds.into_iter().map(|bound| {
+            let rows: Vec<&str> = row_groups.iter().map(|(_, rows)| *rows).collect();
+            let written = rows_by_row_group(&path);
+            assert_eq!(
+                written
+                    .iter()
+                    .map(|rows| rows.join(","))
+                    .collect::<Vec<_>>(),
+                rows
+            );
+            let bounds = row_groups.into_iter().map(|(bound, _)| {
                 let (min, max) = (Some(bound), Some(bound));
                 datafusion::parquet::file::statistics::Statistics::double(
                     min,
@@ -4603,7 +4649,7 @@ async fn a_limit_over_a_sort_key_inside_another_keeps_its_rows() {
         &ctx,
         &[&format!(
             "COPY (SELECT CASE WHEN value < 19 THEN 100 ELSE 200 END AS g, 19 - value AS n, \
-             value AS id, value % 2 AS k FROM generate_series(0, 19)) \
+             value AS id, value % 2 AS k FROM generate_series(0, 19) ORDER BY value) \
              TO '{}' STORED AS PARQUET OPTIONS ('format.max_row_group_size' '1')",
             file.display()
         )],
@@ -4667,13 +4713,23 @@ async fn a_filter_on_an_unrelated_subquery_stays_above_an_aggregate() {
         &["CREATE TABLE filtered_total(k INT) AS VALUES (1), (2)"],
     )
     .await;
-    for sql in [
-        "SELECT * FROM (SELECT count(*) FROM filtered_total) \
-         WHERE (SELECT max(k) FROM filtered_total) < 0",
-        "SELECT * FROM (SELECT k, count(*) FROM filtered_total GROUP BY ROLLUP (k)) \
-         WHERE (SELECT max(k) FROM filtered_total) < 0",
+    for (aggregate, rows) in [
+        ("SELECT count(*) FROM filtered_total", &["2"][..]),
+        (
+            "SELECT k, count(*) FROM filtered_total GROUP BY ROLLUP (k)",
+            &["1,1", "2,1", "NULL,2"][..],
+        ),
     ] {
-        assert_eq!(answer(&ctx, sql).await, Ok(Vec::new()), "{sql}");
+        for (filter, expected) in [("< 0", &[][..]), ("> 0", rows)] {
+            let sql = format!(
+                "SELECT * FROM ({aggregate}) WHERE (SELECT max(k) FROM filtered_total) {filter}"
+            );
+            assert_eq!(
+                sorted_answer(&ctx, &sql).await,
+                Ok(owned(expected)),
+                "{sql}"
+            );
+        }
     }
 }
 
@@ -4965,6 +5021,7 @@ async fn a_join_of_tables_with_other_metadata_can_swap_its_inputs() {
 
     use arrow::array::{Int64Array, RecordBatch};
     use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_plan::joins::HashJoinExec;
 
     let ctx = spice_session(|config| {
         config.options_mut().execution.target_partitions = 1;
@@ -4983,6 +5040,18 @@ async fn a_join_of_tables_with_other_metadata_can_swap_its_inputs() {
             format!("SELECT count(l.id), count(s.id) FROM large l {join} small s ON l.id = s.id");
         let expected = if join == "JOIN" { "3,3" } else { "10000,3" };
         assert_eq!(answer(&ctx, &sql).await, Ok(owned(&[expected])), "{sql}");
+        let query = ctx.sql(&sql).await.expect("plan the query");
+        let mut plan = query.create_physical_plan().await.expect("plan the query");
+        while plan.downcast_ref::<HashJoinExec>().is_none() {
+            let input = Arc::clone(plan.children().first().expect("the plan has a hash join"));
+            plan = input;
+        }
+        let build_side = plan.children()[0].schema();
+        assert_eq!(
+            build_side.metadata().get("description").map(String::as_str),
+            Some("the small table"),
+            "the inputs are swapped: {sql}"
+        );
     }
 }
 
