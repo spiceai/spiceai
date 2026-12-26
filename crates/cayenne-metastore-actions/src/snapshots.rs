@@ -2317,6 +2317,15 @@ mod tests {
             "x",
         );
         refused(vec![delta("x", "s1", Vec::new()), forget("b")], "x");
+        // A file the record itself retires counts as retired for the guard.
+        let retire = Action::new(Kind::RetireFiles(p::FileKeys {
+            table_id: TABLE.into(),
+            keys: vec!["z".into()],
+        }));
+        refused(
+            vec![retire, forget("z"), delta("x", "s2", vec![entry("z", 9)])],
+            "x",
+        );
 
         // Forgetting a drops s0 alone, so changing the current snapshot and
         // forgetting it in one record applies.
