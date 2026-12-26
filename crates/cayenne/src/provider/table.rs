@@ -4156,7 +4156,8 @@ pub struct CayenneTableProvider {
     /// `listing_fence.read()`. Consumed on first fire.
     #[cfg(test)]
     test_pre_scan_capture_fence_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
-    /// Test-only seam after selecting a scan view, before building its file plan.
+    /// Test-only seam after selecting a scan view, before building its file plan
+    /// or, for a native text search, before reading anything.
     /// Consumed on first fire, outside the listing fence.
     #[cfg(test)]
     pub(crate) test_post_scan_view_selection_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
@@ -118351,6 +118352,7 @@ mod tests {
     mod inline_backlog_drain;
     mod inline_json_keys;
     mod layered_upsert_state;
+    mod native_text_read_contract;
     mod ndv_publish;
     mod object_native_append_during_compaction;
     mod object_native_index_run_reload;

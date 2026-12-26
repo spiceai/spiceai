@@ -295,6 +295,13 @@ impl NativeTextQuery {
         let view = table
             .scan_view_for_query(state, reuse, confirm_head)
             .await?;
+        #[cfg(test)]
+        {
+            let hook = table.test_post_scan_view_selection_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
         let (live, runs) = self.live_files(&view, catalog, store).await?;
         let root = table
             .data_files_prefix(&view.raw.current_snapshot_id)
