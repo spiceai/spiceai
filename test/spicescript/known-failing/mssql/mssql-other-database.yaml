@@ -2,7 +2,7 @@
 # in the database the dataset connects to, not in the one `from` names. The
 # table is not found, or takes the columns of a table with its name.
 name: mssql-other-database
-duration: 50s
+duration: 85s
 description: >
   A dataset whose `from` names another database of the same Microsoft SQL
   Server than `mssql_database` serves that database's table, also when the

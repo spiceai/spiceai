@@ -1,5 +1,5 @@
 name: mssql-outage
-duration: 150s
+duration: 128s
 tags: [long]
 description: >
   A Microsoft SQL Server that is down when Spice starts: its dataset loads by
