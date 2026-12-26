@@ -161,8 +161,9 @@ async fn a_flush_followed_while_a_replica_reloads_an_append_serves_every_row_onc
                 .expect("another table follows the flush");
         })
     }));
-    for _ in 0..2 {
-        assert_eq!(ids(&replica).await, Vec::from_iter(1..=50));
+    // The first query serves the commit it followed, which held 40 rows.
+    for last in [40, 50] {
+        assert_eq!(ids(&replica).await, Vec::from_iter(1..=last));
     }
     assert_eq!(
         flushed.load(Ordering::Acquire),
