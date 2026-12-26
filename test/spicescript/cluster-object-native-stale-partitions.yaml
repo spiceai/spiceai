@@ -6,7 +6,8 @@ description: >
   request, the source moves every row of region 'a' to a new region 'c'. The
   scheduler discovers the source's regions again ('b' and 'c') before the
   dataset refreshes, while the shared copy still holds 'a' and 'b'. Queries
-  read the copy as last refreshed: every row once, in regions 'a' and 'b'.
+  read the copy as last refreshed: every row once, in regions 'a' and 'b',
+  whether or not a filter names region 'a'.
   After a refresh they read 'b' and 'c'. Then the source is emptied: discovery
   lists no region while the copy still holds 100 rows, which queries read
   until the next refresh empties the copy.
@@ -58,6 +59,10 @@ steps:
     expect: { rows: [['a', '50'], ['b', '50']] }
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM acct
     expect: { rows: [['100', '100']] }
+  - query: SELECT count(*) AS n FROM acct WHERE region = 'a'
+    expect: { rows: [['50']] }
+  - query: SELECT count(*) AS n FROM acct WHERE region <> 'a'
+    expect: { rows: [['50']] }
   - refresh: acct
   - query: SELECT region, count(*) AS n FROM acct GROUP BY region ORDER BY region
     expect: { rows: [['b', '50'], ['c', '50']] }
