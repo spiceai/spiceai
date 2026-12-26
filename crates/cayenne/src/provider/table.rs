@@ -79588,6 +79588,26 @@ mod tests {
             .expect("rows written to memory");
     }
 
+    /// The id, the first column, of each row the in-memory tier of `provider`
+    /// holds, the versions a later write replaced among them, in order.
+    fn ids_held_in_memory(provider: &CayenneTableProvider) -> Vec<i64> {
+        let mut ids = Vec::new();
+        for shard in provider.mem_tier.shards().iter().map(ArcSwap::load_full) {
+            for segment in shard.segments.iter() {
+                for batch in segment.batches.iter() {
+                    let column = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow::array::Int64Array>()
+                        .expect("id column is Int64");
+                    ids.extend(column.values().iter().copied());
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids
+    }
+
     /// Widens the second column of `provider`, `column`, to the type `wide`
     /// while the table is open.
     async fn widen_live(provider: &CayenneTableProvider, column: &str, wide: &DataType) {
@@ -80097,25 +80117,6 @@ mod tests {
         const TOO_FAR_SECONDS: i64 = i64::MAX / 100;
         const NOW_NANOS: i64 = 1_577_874_600 * 1_000_000_000;
 
-        /// The ids of the rows the in-memory tier of `provider` holds.
-        fn held(provider: &CayenneTableProvider) -> Vec<i64> {
-            let mut ids = Vec::new();
-            for shard in provider.mem_tier.shards().iter().map(ArcSwap::load_full) {
-                for segment in shard.segments.iter() {
-                    for batch in segment.batches.iter() {
-                        let column = batch
-                            .column(0)
-                            .as_any()
-                            .downcast_ref::<Int64Array>()
-                            .expect("id column is Int64");
-                        ids.extend(column.values().iter().copied());
-                    }
-                }
-            }
-            ids.sort_unstable();
-            ids
-        }
-
         let seconds = DataType::Timestamp(TimeUnit::Second, None);
         let millis = DataType::Timestamp(TimeUnit::Millisecond, None);
         let refusal = |table: &str, decides| {
@@ -80170,7 +80171,7 @@ mod tests {
             let shown = if period { vec![2, 3] } else { vec![1, 2, 3, 4] };
             let unchanged =
                 |provider: &CayenneTableProvider, after: &str, wrong: &mut Vec<String>| {
-                    let held = held(provider);
+                    let held = ids_held_in_memory(provider);
                     if held != vec![1, 2, 3, 4] {
                         wrong.push(format!("{name}: the table holds {held:?} after {after}"));
                     }
@@ -80247,7 +80248,7 @@ mod tests {
                     "{name}: DELETE WHERE id = 2 counts {deleted:?}, not 1"
                 ));
             }
-            let left = held(&provider);
+            let left = ids_held_in_memory(&provider);
             if left != vec![1, 3, 4] {
                 wrong.push(format!("{name}: DELETE WHERE id = 2 leaves {left:?}"));
             }
@@ -80297,6 +80298,336 @@ mod tests {
             wrong.push(format!(
                 "{name}: the append preflight by id answers {appended:?}"
             ));
+        }
+        assert!(wrong.is_empty(), "{} failures: {wrong:#?}", wrong.len());
+    }
+
+    /// On a table that keeps its rows in memory, after a column was widened
+    /// from seconds to milliseconds while the table was open, a time
+    /// milliseconds cannot hold fails no statement in two places: in a column
+    /// the statement's predicate does not read, and in a version of a key
+    /// that a later write replaced, which no scan serves. The same time in a
+    /// row a scan serves still fails a statement whose predicate reads its
+    /// column.
+    ///
+    /// The cutoff of a retention period is 2020-01-01T09:30:00Z, and a row
+    /// with no time is shown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_is_decided_by_the_columns_it_reads_in_the_rows_a_scan_serves() {
+        use arrow::array::{
+            ArrayRef, Int64Array, StructArray, TimestampMillisecondArray, TimestampSecondArray,
+        };
+        use arrow::datatypes::TimeUnit;
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::{col, lit};
+        use util::session_state::with_statement_delete;
+
+        use crate::provider::WidenedValueDecides;
+
+        const TOO_FAR_SECONDS: i64 = i64::MAX / 100;
+        const NOW_SECONDS: i64 = 1_577_874_600;
+        const CAP: i64 = 1 << 20;
+
+        async fn deleted(
+            provider: &CayenneTableProvider,
+            filters: Vec<Expr>,
+        ) -> std::result::Result<u64, String> {
+            let statement =
+                SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+            match provider.delete_from(&statement.state(), filters).await {
+                Ok(plan) => collect(plan, statement.task_ctx())
+                    .await
+                    .map(|batches| update_count(&batches))
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        /// An append that does not fit, which runs only if a row matches
+        /// `replaced`.
+        async fn append_replacing(
+            provider: &CayenneTableProvider,
+            replaced: Expr,
+        ) -> std::result::Result<(), String> {
+            provider
+                .preflight_memory_append(u64::try_from(CAP - 1).expect("cap"), Some(&[replaced]))
+                .await
+                .map_err(|error| error.to_string())
+        }
+
+        let seconds = DataType::Timestamp(TimeUnit::Second, None);
+        let millis = DataType::Timestamp(TimeUnit::Millisecond, None);
+        let in_memory = || VortexConfig {
+            memory_mode: true,
+            cdc_mem_tier_shards: 1,
+            cdc_mem_tier_max_bytes: CAP,
+            ..VortexConfig::default()
+        };
+        let limit = "the memory limit refusal".to_string();
+        let mut wrong = Vec::new();
+
+        // A column the predicate does not read: `s.at`, widened inside its
+        // struct. The time column `t` is milliseconds throughout. The table
+        // holds id 1 (1970), id 2 (the cutoff's hour, and in `s.at` the time
+        // too far ahead) and id 3 (no time).
+        let nested = |unit: &DataType| -> SchemaRef {
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("t", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+                Field::new(
+                    "s",
+                    DataType::Struct(vec![Field::new("at", unit.clone(), true)].into()),
+                    true,
+                ),
+            ]))
+        };
+        for period in [false, true] {
+            for case in ["by id", "every row", "append"] {
+                let name = format!("unread_nested_value_{}_{period}", case.replace(' ', "_"));
+                let ctx = SessionContext::new();
+                let (mut provider, _dir) = create_cayenne_table_with_config(
+                    &name,
+                    nested(&seconds),
+                    in_memory(),
+                    vec!["id".to_string()],
+                    ctx.runtime_env(),
+                )
+                .await;
+                if period {
+                    provider.time_retention_filter_builder = Some(
+                        crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                            "t",
+                            3600,
+                            &provider.table_schema(),
+                            None,
+                        )
+                        .expect("retention builder")
+                        .at(NOW_SECONDS * 1_000_000_000),
+                    );
+                }
+                let rows = RecordBatch::try_new(
+                    nested(&seconds),
+                    vec![
+                        Arc::new(Int64Array::from(vec![1, 2, 3])),
+                        Arc::new(TimestampMillisecondArray::from(vec![
+                            Some(0),
+                            Some(NOW_SECONDS * 1_000),
+                            None,
+                        ])),
+                        Arc::new(StructArray::from(vec![(
+                            Arc::new(Field::new("at", seconds.clone(), true)),
+                            Arc::new(TimestampSecondArray::from(vec![
+                                Some(0),
+                                Some(TOO_FAR_SECONDS),
+                                None,
+                            ])) as ArrayRef,
+                        )])),
+                    ],
+                )
+                .expect("rows");
+                let bytes = rows.get_array_memory_size() as u64;
+                provider
+                    .write_batches_memory_mode(
+                        vec![rows],
+                        bytes,
+                        false,
+                        &crate::provider::on_conflict::OnConflictDeletions::default(),
+                    )
+                    .await
+                    .expect("rows written to memory");
+                let SchemaEvolution::Widening(plan) = classify(
+                    &provider.table_schema(),
+                    &nested(&millis),
+                    &EvolutionContext {
+                        constraint_columns: &provider.constraint_columns(),
+                    },
+                ) else {
+                    panic!("seconds to milliseconds inside a struct must be a widening");
+                };
+                provider
+                    .evolve_schema_live(&plan)
+                    .await
+                    .expect("column widened");
+
+                match case {
+                    "by id" => {
+                        let counted = deleted(&provider, vec![col("id").eq(lit(2_i64))]).await;
+                        if counted != Ok(1) {
+                            wrong.push(format!(
+                                "{name}: DELETE WHERE id = 2 counts {counted:?}, not 1"
+                            ));
+                        }
+                        let left = ids_held_in_memory(&provider);
+                        if left != vec![1, 3] {
+                            wrong.push(format!("{name}: DELETE WHERE id = 2 leaves {left:?}"));
+                        }
+                    }
+                    "every row" => {
+                        let shown = if period { 2 } else { 3 };
+                        let counted = deleted(&provider, vec![]).await;
+                        if counted != Ok(shown) {
+                            wrong.push(format!(
+                                "{name}: a DELETE of every row counts {counted:?}, not {shown}"
+                            ));
+                        }
+                        let left = ids_held_in_memory(&provider);
+                        if !left.is_empty() {
+                            wrong.push(format!("{name}: a DELETE of every row leaves {left:?}"));
+                        }
+                    }
+                    _ => {
+                        let by_id = append_replacing(&provider, col("id").eq(lit(2_i64))).await;
+                        if by_id != Ok(()) {
+                            wrong.push(format!(
+                                "{name}: an append that replaces id 2 answers {by_id:?}"
+                            ));
+                        }
+                        let no_row = provider
+                            .preflight_memory_append(
+                                u64::try_from(CAP - 1).expect("cap"),
+                                Some(&[col("id").eq(lit(9_i64))]),
+                            )
+                            .await
+                            .map_err(|error| match error {
+                                Error::MemTierLimitExceeded { .. } => limit.clone(),
+                                other => other.to_string(),
+                            });
+                        if no_row != Err(limit.clone()) {
+                            wrong.push(format!(
+                                "{name}: an append that replaces no row answers {no_row:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // A version of a key that a later write replaced. The table holds id
+        // 1 (1970), id 2 (the time too far ahead) and id 3 (no time) as
+        // seconds; after the widening one of ids 2 and 3 is written again,
+        // at the cutoff's hour.
+        for period in [false, true] {
+            for replaced in [2_i64, 3] {
+                let name = format!("replaced_version_{replaced}_{period}");
+                let refusal = |decides| {
+                    Error::UndecidableWidenedValue {
+                        decides,
+                        table: name.clone(),
+                        column: "t".to_string(),
+                        stored: seconds.clone(),
+                        current: millis.clone(),
+                    }
+                    .to_string()
+                };
+                let ctx = SessionContext::new();
+                let (mut provider, _catalog, _dir) = create_table_with_a_fixed_cutoff_in(
+                    &name,
+                    seconds.clone(),
+                    None,
+                    NOW_SECONDS * 1_000_000_000,
+                    ctx.runtime_env(),
+                    in_memory(),
+                    FixedCutoffKey::Upsert,
+                )
+                .await;
+                if !period {
+                    provider.time_retention_filter_builder = None;
+                }
+                insert_batch_with_context(
+                    &ctx,
+                    &provider,
+                    RecordBatch::try_new(
+                        schema_with_time_column(&seconds),
+                        vec![
+                            Arc::new(Int64Array::from(vec![1, 2, 3])),
+                            Arc::new(TimestampSecondArray::from(vec![
+                                Some(0),
+                                Some(TOO_FAR_SECONDS),
+                                None,
+                            ])),
+                        ],
+                    )
+                    .expect("rows"),
+                )
+                .await;
+                widen_live(&provider, "t", &millis).await;
+                insert_batch_with_context(
+                    &ctx,
+                    &provider,
+                    RecordBatch::try_new(
+                        schema_with_time_column(&millis),
+                        vec![
+                            Arc::new(Int64Array::from(vec![replaced])),
+                            Arc::new(TimestampMillisecondArray::from(vec![NOW_SECONDS * 1_000])),
+                        ],
+                    )
+                    .expect("row"),
+                )
+                .await;
+                let mut both_versions = vec![1, 2, 3, replaced];
+                both_versions.sort_unstable();
+                assert_eq!(
+                    ids_held_in_memory(&provider),
+                    both_versions,
+                    "{name}: precondition: the tier still holds the version that was replaced"
+                );
+                let shown = if period { vec![2, 3] } else { vec![1, 2, 3] };
+                let scan = scan_ids(&provider).await;
+                if scan != shown {
+                    wrong.push(format!("{name}: a scan shows {scan:?}, not {shown:?}"));
+                }
+
+                let appended = append_replacing(&provider, col("t").is_null()).await;
+                let counted = deleted(&provider, vec![col("t").is_null()]).await;
+                let left = ids_held_in_memory(&provider);
+                let scan = scan_ids(&provider).await;
+                if replaced == 2 {
+                    // No scan serves the time too far ahead. Id 3 alone has
+                    // no time; the replaced version of id 2 goes with it.
+                    if appended != Ok(()) {
+                        wrong.push(format!(
+                            "{name}: an append that replaces the rows with no time answers {appended:?}"
+                        ));
+                    }
+                    if counted != Ok(1) {
+                        wrong.push(format!(
+                            "{name}: DELETE WHERE t IS NULL counts {counted:?}, not 1"
+                        ));
+                    }
+                    if left != vec![1, 2] {
+                        wrong.push(format!("{name}: DELETE WHERE t IS NULL leaves {left:?}"));
+                    }
+                    let shown = if period { vec![2] } else { vec![1, 2] };
+                    if scan != shown {
+                        wrong.push(format!(
+                            "{name}: a scan shows {scan:?} after the DELETE, not {shown:?}"
+                        ));
+                    }
+                } else {
+                    // A scan serves id 2 and its time too far ahead.
+                    if appended != Err(refusal(WidenedValueDecides::Append)) {
+                        wrong.push(format!(
+                            "{name}: an append that replaces the rows with no time answers {appended:?}"
+                        ));
+                    }
+                    let refused = Err(format!(
+                        "External error: {}",
+                        refusal(WidenedValueDecides::DeleteOrUpdate)
+                    ));
+                    if counted != refused {
+                        wrong.push(format!(
+                            "{name}: DELETE WHERE t IS NULL answers {counted:?}"
+                        ));
+                    }
+                    if left != both_versions {
+                        wrong.push(format!("{name}: the refused DELETE leaves {left:?}"));
+                    }
+                    if scan != shown {
+                        wrong.push(format!(
+                            "{name}: a scan shows {scan:?} after the refused DELETE"
+                        ));
+                    }
+                }
+            }
         }
         assert!(wrong.is_empty(), "{} failures: {wrong:#?}", wrong.len());
     }
