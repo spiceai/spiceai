@@ -15,13 +15,13 @@ limitations under the License.
 */
 
 //! Index run headers read for a search, and the cache that keeps them decoded
-//! between searches: each run's files and dictionary index, and the dictionary
-//! blocks that searches looked up.
+//! between searches: each run's files and dictionary root, the dictionary pages
+//! that searches read, and the dictionary blocks that searches looked up.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU64;
-use std::ops::Range;
+use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 use object_store::ObjectStore;
@@ -32,23 +32,37 @@ use super::{
     FormatSnafu, OverflowSnafu, Result, RunObject, TextSearchConfig, read_prefix, read_range,
     read_ranges,
 };
-use crate::{DictionaryIndex, Header, PREFIX_BYTES, PostingList, RunHeader};
+use crate::{DictionaryIndex, DictionaryPage, Header, PREFIX_BYTES, PostingList, RunHeader};
 
-/// Decoded run indexes by object path, and decoded dictionary blocks by (object path,
-/// block), kept between searches. Each part has its own memory budget, and entries are
-/// weighed by their decoded size in memory.
+/// A dictionary block of a run: its page, and its index in the page.
+pub(super) type BlockId = (usize, usize);
+
+/// A term range of a dictionary lookup, as UTF-8 byte bounds.
+pub(super) type TermBounds = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+
+fn bounds(range: &TermBounds) -> (Bound<&[u8]>, Bound<&[u8]>) {
+    (
+        range.0.as_ref().map(Vec::as_slice),
+        range.1.as_ref().map(Vec::as_slice),
+    )
+}
+
+/// Decoded run roots by object path, dictionary pages by (object path, page), and decoded
+/// dictionary blocks by (object path, page, block), kept between searches. Each part has its
+/// own memory budget, and entries are weighed by their size in memory.
 ///
 /// A run's name is the hash of its bytes, so the object at a path never changes and a cached
 /// entry never goes stale.
 #[derive(Clone)]
 pub struct RunHeaderCache {
     indexes: moka::sync::Cache<Path, Arc<RunIndex>>,
-    blocks: moka::sync::Cache<(Path, usize), Arc<DecodedBlock>>,
+    pages: moka::sync::Cache<(Path, usize), Arc<DictionaryPage>>,
+    blocks: moka::sync::Cache<(Path, usize, usize), Arc<DecodedBlock>>,
 }
 
 impl RunHeaderCache {
-    /// A cache of about `max_bytes`: a quarter for run indexes, the rest for dictionary
-    /// blocks.
+    /// A cache of about `max_bytes`: a quarter for run roots, the rest for dictionary pages
+    /// and blocks.
     #[must_use]
     pub fn new(max_bytes: NonZeroU64) -> Self {
         let index_bytes = (max_bytes.get() / 4).max(1);
@@ -59,8 +73,8 @@ impl RunHeaderCache {
         )
     }
 
-    /// A cache that holds run indexes of up to `index_bytes` and dictionary blocks of up to
-    /// `block_bytes`, as decoded in memory.
+    /// A cache that holds run roots of up to `index_bytes`, and dictionary pages and decoded
+    /// blocks of up to `block_bytes` each, in memory.
     #[must_use]
     pub fn with_budgets(index_bytes: NonZeroU64, block_bytes: NonZeroU64) -> Self {
         Self {
@@ -69,6 +83,12 @@ impl RunHeaderCache {
                     u32::try_from(index.memory_bytes).unwrap_or(u32::MAX)
                 })
                 .max_capacity(index_bytes.get())
+                .build(),
+            pages: moka::sync::Cache::builder()
+                .weigher(|_, page: &Arc<DictionaryPage>| {
+                    u32::try_from(page.memory_bytes()).unwrap_or(u32::MAX)
+                })
+                .max_capacity(block_bytes.get())
                 .build(),
             blocks: moka::sync::Cache::builder()
                 .weigher(|_, block: &Arc<DecodedBlock>| {
@@ -116,60 +136,97 @@ impl RunHeaderCache {
         Ok(index)
     }
 
-    /// The `needed` dictionary blocks of `run`, from the cache or the store. Adjacent missing
-    /// blocks are read as one range.
+    /// The dictionary blocks of `run` that can hold `terms` or terms in `ranges`, from the
+    /// cache or the store. The pages that hold them are read first, one range read per run
+    /// of adjacent missing pages.
     pub(super) async fn read_blocks(
         &self,
         store: &dyn ObjectStore,
         run: &RunObject,
         index: &RunIndex,
-        needed: BTreeSet<usize>,
+        terms: &[&str],
+        ranges: &[TermBounds],
     ) -> Result<LoadedBlocks> {
         let dictionary = &index.dictionary;
-        let mut loaded = BTreeMap::new();
+        let mut needed_pages = BTreeSet::new();
+        needed_pages.extend(terms.iter().filter_map(|term| dictionary.page_of(term)));
+        for range in ranges {
+            let (lower, upper) = bounds(range);
+            needed_pages.extend(dictionary.pages_between(lower, upper));
+        }
+        let mut pages = BTreeMap::new();
         let mut missing: Vec<(Range<usize>, Range<u64>)> = Vec::new();
-        for block in needed {
-            if block >= dictionary.block_count() {
+        for page in needed_pages {
+            if let Some(decoded) = self.pages.get(&(run.path.clone(), page)) {
+                pages.insert(page, decoded);
                 continue;
             }
-            if let Some(decoded) = self.blocks.get(&(run.path.clone(), block)) {
-                loaded.insert(block, decoded);
-                continue;
-            }
-            let bytes = dictionary.block_bytes(block);
+            let bytes = dictionary.page_bytes(page);
             match missing.last_mut() {
-                Some((blocks, range)) if blocks.end == block => {
-                    blocks.end = block + 1;
+                Some((pages, range)) if pages.end == page => {
+                    pages.end = page + 1;
                     range.end = bytes.end;
                 }
-                _ => missing.push((block..block + 1, bytes)),
+                _ => missing.push((page..page + 1, bytes)),
             }
         }
-        let ranges = missing
+        let fetch = missing
             .iter()
             .map(|(_, range)| range.clone())
             .collect::<Vec<_>>();
-        let fetched = read_ranges(store, &run.path, &ranges).await?;
-        for ((blocks, range), bytes) in missing.into_iter().zip(fetched) {
-            for block in blocks {
+        let fetched = read_ranges(store, &run.path, &fetch).await?;
+        for ((group, range), bytes) in missing.into_iter().zip(fetched) {
+            for page in group {
                 tokio::task::consume_budget().await;
-                let within = dictionary.block_bytes(block);
+                let within = dictionary.page_bytes(page);
                 let start = usize::try_from(within.start - range.start)
                     .ok()
                     .context(OverflowSnafu)?;
                 let end = usize::try_from(within.end - range.start)
                     .ok()
                     .context(OverflowSnafu)?;
-                let terms = dictionary
-                    .decode_block(block, bytes.get(start..end).context(OverflowSnafu)?)
-                    .context(FormatSnafu)?;
-                let decoded = Arc::new(DecodedBlock::new(terms));
-                self.blocks
-                    .insert((run.path.clone(), block), Arc::clone(&decoded));
-                loaded.insert(block, decoded);
+                let decoded = Arc::new(
+                    dictionary
+                        .decode_page(page, bytes.get(start..end).context(OverflowSnafu)?)
+                        .context(FormatSnafu)?,
+                );
+                self.pages
+                    .insert((run.path.clone(), page), Arc::clone(&decoded));
+                pages.insert(page, decoded);
             }
         }
-        Ok(LoadedBlocks(loaded))
+        let mut blocks = BTreeMap::new();
+        for (&page, decoded) in &pages {
+            let mut needed = BTreeSet::new();
+            needed.extend(
+                terms
+                    .iter()
+                    .filter(|term| dictionary.page_of(term) == Some(page))
+                    .filter_map(|term| decoded.block_of(term)),
+            );
+            for range in ranges {
+                let (lower, upper) = bounds(range);
+                if dictionary.pages_between(lower, upper).contains(&page) {
+                    needed.extend(decoded.blocks_between(lower, upper));
+                }
+            }
+            for block in needed {
+                let key = (run.path.clone(), page, block);
+                let entry = match self.blocks.get(&key) {
+                    Some(entry) => entry,
+                    None => {
+                        tokio::task::consume_budget().await;
+                        let entry = Arc::new(DecodedBlock::new(
+                            decoded.decode_block(block).context(FormatSnafu)?,
+                        ));
+                        self.blocks.insert(key, Arc::clone(&entry));
+                        entry
+                    }
+                };
+                blocks.insert((page, block), entry);
+            }
+        }
+        Ok(LoadedBlocks { pages, blocks })
     }
 }
 
@@ -178,14 +235,16 @@ impl fmt::Debug for RunHeaderCache {
         f.debug_struct("RunHeaderCache")
             .field("indexes", &self.indexes.entry_count())
             .field("index_bytes", &self.indexes.weighted_size())
+            .field("pages", &self.pages.entry_count())
+            .field("page_bytes", &self.pages.weighted_size())
             .field("blocks", &self.blocks.entry_count())
             .field("block_bytes", &self.blocks.weighted_size())
             .finish()
     }
 }
 
-/// A run's files and dictionary index, decoded once into owned data so a [`RunHeaderCache`]
-/// can keep it. Dictionary blocks are read on demand.
+/// A run's files and dictionary root, decoded once into owned data so a [`RunHeaderCache`]
+/// can keep it. Dictionary pages are read on demand.
 pub struct RunIndex {
     /// Physical files in file ID order.
     pub(super) files: Vec<RunFile>,
@@ -273,13 +332,33 @@ impl DecodedBlock {
     }
 }
 
-/// The dictionary blocks of one run that a search loaded, by block.
-pub(super) struct LoadedBlocks(BTreeMap<usize, Arc<DecodedBlock>>);
+/// The dictionary pages and blocks of one run that a search loaded.
+pub(super) struct LoadedBlocks {
+    pages: BTreeMap<usize, Arc<DictionaryPage>>,
+    blocks: BTreeMap<BlockId, Arc<DecodedBlock>>,
+}
 
 impl LoadedBlocks {
     /// Every loaded term, in dictionary order.
     pub(super) fn terms(&self) -> Vec<&RunTerm> {
-        self.0.values().flat_map(|block| &block.terms).collect()
+        self.blocks
+            .values()
+            .flat_map(|block| &block.terms)
+            .collect()
+    }
+
+    /// The block that can hold `term`: `Ok(None)` when no block can, an error when its page
+    /// is not loaded.
+    fn block_of(&self, index: &RunIndex, term: &str) -> Result<Option<BlockId>> {
+        let Some(page) = index.dictionary.page_of(term) else {
+            return Ok(None);
+        };
+        let decoded = self
+            .pages
+            .get(&page)
+            .context(crate::BlockNotLoadedSnafu { block: page })
+            .context(FormatSnafu)?;
+        Ok(decoded.block_of(term).map(|block| (page, block)))
     }
 
     /// The entry of each of `terms` in the run, if it has the term, in `terms` order. The
@@ -293,25 +372,26 @@ impl LoadedBlocks {
         index: &RunIndex,
         terms: &[&str],
     ) -> Result<Vec<Option<&'b RunTerm>>> {
-        let dictionary = &index.dictionary;
         let mut order: Vec<usize> = (0..terms.len()).collect();
         order.sort_by_key(|&term| terms[term]);
+        let blocks = order
+            .iter()
+            .map(|&term| self.block_of(index, terms[term]))
+            .collect::<Result<Vec<_>>>()?;
         let mut found = vec![None; terms.len()];
         let mut next = 0;
         while next < order.len() {
-            let Some(block) = dictionary.block_of(terms[order[next]]) else {
+            let Some(block) = blocks[next] else {
                 // Before the first block: only this term is absent.
                 next += 1;
                 continue;
             };
             // Sorted terms map to blocks in order, so this block's group is contiguous.
-            let end = next
-                + order[next..]
-                    .partition_point(|&term| dictionary.block_of(terms[term]) == Some(block));
+            let end = next + blocks[next..].partition_point(|other| *other == Some(block));
             let decoded = self
-                .0
+                .blocks
                 .get(&block)
-                .context(crate::BlockNotLoadedSnafu { block })
+                .context(crate::BlockNotLoadedSnafu { block: block.1 })
                 .context(FormatSnafu)?;
             let mut cursor = 0;
             for &term in &order[next..end] {
@@ -329,15 +409,17 @@ impl LoadedBlocks {
 
     /// Whether the block that can hold `term` is loaded, or no block can hold it.
     pub(super) fn covers(&self, index: &RunIndex, term: &str) -> bool {
-        index
-            .dictionary
-            .block_of(term)
-            .is_none_or(|block| self.0.contains_key(&block))
+        match self.block_of(index, term) {
+            Ok(None) => true,
+            Ok(Some(block)) => self.blocks.contains_key(&block),
+            Err(_) => false,
+        }
     }
 
-    /// Add more blocks.
+    /// Add more pages and blocks.
     pub(super) fn extend(&mut self, other: Self) {
-        self.0.extend(other.0);
+        self.pages.extend(other.pages);
+        self.blocks.extend(other.blocks);
     }
 }
 
@@ -364,15 +446,21 @@ mod tests {
         let run = builder.finish().expect("encode");
         let index = RunIndex::decode(&run.bytes, run.bytes.len() as u64).expect("decode index");
         let dictionary = &index.dictionary;
+        let mut pages = BTreeMap::new();
         let mut blocks = BTreeMap::new();
-        for block in 0..dictionary.block_count() {
-            let range = dictionary.block_bytes(block);
+        for page in 0..dictionary.page_count() {
+            let range = dictionary.page_bytes(page);
             let bytes = &run.bytes[usize::try_from(range.start).expect("start")
                 ..usize::try_from(range.end).expect("end")];
-            let terms = dictionary.decode_block(block, bytes).expect("decode block");
-            blocks.insert(block, Arc::new(DecodedBlock::new(terms)));
+            let decoded = dictionary.decode_page(page, bytes).expect("decode page");
+            for block in 0..decoded.block_count() {
+                let terms = decoded.decode_block(block).expect("decode block");
+                blocks.insert((page, block), Arc::new(DecodedBlock::new(terms)));
+            }
+            pages.insert(page, Arc::new(decoded));
         }
-        let loaded = LoadedBlocks(blocks);
+        assert_eq!(blocks.len(), 4);
+        let loaded = LoadedBlocks { pages, blocks };
 
         // Shuffled, with misses inside and between blocks, terms before the first block and
         // after the last, and a repeated term.
@@ -396,7 +484,10 @@ mod tests {
         }
         assert_eq!(many.iter().filter(|entry| entry.is_some()).count(), 37);
         // A block that is not loaded is an error, not a miss.
-        let partial = LoadedBlocks(BTreeMap::new());
+        let partial = LoadedBlocks {
+            pages: BTreeMap::new(),
+            blocks: BTreeMap::new(),
+        };
         assert!(partial.get_many(&index, &["t100"]).is_err());
     }
 }

@@ -20,11 +20,11 @@ limitations under the License.
 //!
 //! | Section | Encoding |
 //! |---|---|
-//! | Prefix | u64 encoding, u64 `header_bytes` (the size of every section up to and including the dictionary blocks) |
+//! | Prefix | u64 encoding, u64 `header_bytes` (the size of every section up to and including the dictionary pages) |
 //! | Sizes | `rows_bytes`, `positions_bytes` |
 //! | Files | count, then per file: table-relative path, physical row count, `row_lengths_bytes` |
-//! | Dictionary index | `term_count`, `block_count`, `blocks_bytes`, then per block: first term, `block_byte_offset`, `rows_byte_offset`, `positions_byte_offset` |
-//! | Dictionary blocks | per block, up to 32 terms: shared prefix bytes, suffix, listing count, then per listing: file ID delta, `posting_count`, `rows_bytes`, `positions_bytes` |
+//! | Dictionary root | `term_count`, `page_count`, `pages_bytes`, then per page: first term, `page_byte_offset` |
+//! | Dictionary pages | per page: `block_index_bytes`, `block_count`, the block index (per block: first term, `block_byte_offset`, `rows_byte_offset`, `positions_byte_offset`), then the blocks. A block, up to 32 terms: shared prefix bytes, suffix, listing count, then per listing: file ID delta, `posting_count`, `rows_bytes`, `positions_bytes` |
 //! | ROWS | one slice per listing (one term in one file), in dictionary order |
 //! | POSITIONS | one slice per listing, in the same order |
 //! | Row lengths | per file, in file order: the UTF-8 byte length of each physical row, in blocks |
@@ -35,14 +35,18 @@ limitations under the License.
 //!   the ROWS and POSITIONS slices is an unsigned LEB128 varint, except the bit-packed block
 //!   values described below. Strings are a varint byte length, then UTF-8.
 //! - Units: a `*_bytes` field is a length in bytes. A `*_byte_offset` field is a byte
-//!   offset from the start of a section: `block_byte_offset` from the start of the
-//!   dictionary blocks, `rows_byte_offset` from the start of ROWS, and
+//!   offset from the start of a section: `page_byte_offset` from the start of the
+//!   dictionary pages, `block_byte_offset` from the start of its page's blocks,
+//!   `rows_byte_offset` from the start of ROWS, and
 //!   `positions_byte_offset` from the start of POSITIONS. Offsets are relative so that the
 //!   varint header size does not depend on itself. Row numbers are physical rows of a
 //!   Vortex data file, never bytes.
 //! - Files sort by path, and a file's array index is its file ID. Terms sort by UTF-8
-//!   bytes and split into blocks of 32. A block's first term has a shared prefix of zero and
-//!   equals the term in its index entry. Each later term stores the bytes it shares with the
+//!   bytes and split into blocks of 32; only the last block can be smaller. Consecutive
+//!   blocks form a page while the page, its block index included, stays within 32 KiB and 64
+//!   blocks; a page has at least one block. A page is read with one range read. A page's
+//!   first term equals its first block's first term. A block's first term has a shared
+//!   prefix of zero and equals the term in its index entry. Each later term stores the bytes it shares with the
 //!   term before it (cut back to a character boundary) and the rest of the term.
 //! - A term's listings sort by file ID. The first file ID is stored as is, and each later
 //!   one as the (nonzero) difference from the one before it. Listing offsets are not stored:
@@ -89,10 +93,12 @@ limitations under the License.
 
 #![deny(missing_docs)]
 
+mod dictionary;
 mod listing;
 pub mod query;
 mod row_lengths;
 
+pub use dictionary::{DictionaryIndex, DictionaryPage};
 pub use row_lengths::{ROW_LENGTH_BLOCK, RowLengthsIndex, decode_row_lengths};
 
 use std::cmp::Reverse;
@@ -106,7 +112,7 @@ use snafu::{OptionExt, Snafu, ensure};
 use crate::listing::write_varint;
 
 /// Identifier of the binary encoding specified by this module.
-pub const ENCODING: u64 = 3;
+pub const ENCODING: u64 = 4;
 const WORD: u64 = 8;
 const PREFIX_BYTES: u64 = 2 * WORD;
 /// The prefix, then one byte for each count and size that every header has.
@@ -514,7 +520,7 @@ pub fn encode_files<'a>(
     // Listing slices, dictionary blocks and their index, in dictionary order.
     let mut rows_section = Vec::new();
     let mut positions_section = Vec::new();
-    let mut dictionary_index = Vec::new();
+    let mut blocks: Vec<dictionary::EncodedBlock> = Vec::new();
     let mut dictionary_blocks = Vec::new();
     let mut term_count = 0_usize;
     let mut previous = String::new();
@@ -537,10 +543,15 @@ pub fn encode_files<'a>(
             }
         }
         if term_count.is_multiple_of(DICTIONARY_BLOCK_TERMS) {
-            write_str(&mut dictionary_index, term);
-            write_varint(&mut dictionary_index, dictionary_blocks.len() as u64);
-            write_varint(&mut dictionary_index, rows_section.len() as u64);
-            write_varint(&mut dictionary_index, positions_section.len() as u64);
+            if let Some(block) = blocks.last_mut() {
+                block.bytes = std::mem::take(&mut dictionary_blocks);
+            }
+            blocks.push(dictionary::EncodedBlock {
+                first_term: term.to_owned(),
+                bytes: Vec::new(),
+                rows_byte_offset: rows_section.len() as u64,
+                positions_byte_offset: positions_section.len() as u64,
+            });
             previous.clear();
         }
         term_count += 1;
@@ -569,6 +580,11 @@ pub fn encode_files<'a>(
     drop(lists);
     drop(next);
     drop(sorted);
+    if let Some(block) = blocks.last_mut() {
+        block.bytes = std::mem::take(&mut dictionary_blocks);
+    }
+    let (root, pages) = dictionary::encode_pages(&blocks);
+    drop(blocks);
 
     let row_lengths = files
         .iter()
@@ -585,13 +601,13 @@ pub fn encode_files<'a>(
         write_varint(&mut header, lengths.len() as u64);
     }
     write_varint(&mut header, term_count as u64);
-    write_varint(
-        &mut header,
-        term_count.div_ceil(DICTIONARY_BLOCK_TERMS) as u64,
-    );
-    write_varint(&mut header, dictionary_blocks.len() as u64);
-    header.extend_from_slice(&dictionary_index);
-    header.extend_from_slice(&dictionary_blocks);
+    write_varint(&mut header, root.len() as u64);
+    write_varint(&mut header, pages.len() as u64);
+    for (first_term, page_byte_offset) in &root {
+        write_str(&mut header, first_term);
+        write_varint(&mut header, *page_byte_offset);
+    }
+    header.extend_from_slice(&pages);
     let header_bytes = add(PREFIX_BYTES, header.len() as u64)?;
 
     let lengths_bytes = row_lengths
@@ -700,14 +716,6 @@ pub struct Header<'a> {
     pub positions_bytes: Range<u64>,
 }
 
-/// One entry of the dictionary index.
-struct DictionaryBlock {
-    first_term: String,
-    block_byte_offset: u64,
-    rows_byte_offset: u64,
-    positions_byte_offset: u64,
-}
-
 impl Header<'_> {
     /// Return the full header size from the first 16 bytes of the object.
     ///
@@ -738,233 +746,38 @@ impl<'a> Header<'a> {
     /// section boundaries.
     pub fn decode(bytes: &'a [u8], object_size: u64) -> Result<Self> {
         let RunHeader { files, dictionary } = RunHeader::decode(bytes, object_size)?;
-        let blocks = &dictionary.blocks_bytes;
-        let section = usize::try_from(blocks.start)
-            .ok()
-            .zip(usize::try_from(blocks.end).ok())
-            .and_then(|(start, end)| bytes.get(start..end))
-            .context(InvalidRunSnafu {
-                reason: "truncated header",
-            })?;
         let mut terms = Vec::new();
-        for block in 0..dictionary.block_count() {
-            let range = dictionary.block_bytes(block);
-            let start = usize::try_from(range.start - blocks.start)
+        for page in 0..dictionary.page_count() {
+            let range = dictionary.page_bytes(page);
+            let page_bytes = usize::try_from(range.start)
                 .ok()
-                .context(SizeOverflowSnafu)?;
-            let end = usize::try_from(range.end - blocks.start)
-                .ok()
-                .context(SizeOverflowSnafu)?;
-            terms.extend(dictionary.decode_block(block, &section[start..end])?);
+                .zip(usize::try_from(range.end).ok())
+                .and_then(|(start, end)| bytes.get(start..end))
+                .context(InvalidRunSnafu {
+                    reason: "truncated header",
+                })?;
+            let decoded = dictionary.decode_page(page, page_bytes)?;
+            for block in 0..decoded.block_count() {
+                terms.extend(decoded.decode_block(block)?);
+            }
         }
         Ok(Self {
             files,
             terms,
-            rows_bytes: dictionary.rows_bytes.clone(),
-            positions_bytes: dictionary.positions_bytes.clone(),
+            rows_bytes: dictionary.rows_bytes(),
+            positions_bytes: dictionary.positions_bytes(),
         })
     }
 }
 
-/// A run's files and the index of its term dictionary, without the dictionary blocks. Read
-/// the blocks a lookup needs with [`DictionaryIndex::block_bytes`] and decode them with
-/// [`DictionaryIndex::decode_block`].
+/// A run's files and the root of its term dictionary, without the dictionary pages. Read
+/// the pages a lookup needs with [`DictionaryIndex::page_bytes`] and decode them with
+/// [`DictionaryIndex::decode_page`].
 pub struct RunHeader<'a> {
     /// Physical files in file ID order.
     pub files: Vec<FileEntry<'a>>,
-    /// The index of the term dictionary.
+    /// The root of the term dictionary.
     pub dictionary: DictionaryIndex,
-}
-
-/// The in-memory index of a run's dictionary blocks.
-pub struct DictionaryIndex {
-    blocks: Vec<DictionaryBlock>,
-    term_count: u64,
-    file_count: u64,
-    /// Byte range of the dictionary blocks in the run.
-    blocks_bytes: Range<u64>,
-    /// Byte range of the ROWS section in the run.
-    rows_bytes: Range<u64>,
-    /// Byte range of the POSITIONS section in the run.
-    positions_bytes: Range<u64>,
-}
-
-impl DictionaryIndex {
-    /// Number of terms.
-    #[must_use]
-    pub fn term_count(&self) -> u64 {
-        self.term_count
-    }
-
-    /// Number of dictionary blocks.
-    #[must_use]
-    pub fn block_count(&self) -> usize {
-        self.blocks.len()
-    }
-
-    /// Byte range of the ROWS section in the run.
-    #[must_use]
-    pub fn rows_bytes(&self) -> Range<u64> {
-        self.rows_bytes.clone()
-    }
-
-    /// Byte range of the POSITIONS section in the run.
-    #[must_use]
-    pub fn positions_bytes(&self) -> Range<u64> {
-        self.positions_bytes.clone()
-    }
-
-    /// Byte range of `block` in the run.
-    ///
-    /// # Panics
-    /// Panics if `block` is out of range.
-    #[must_use]
-    pub fn block_bytes(&self, block: usize) -> Range<u64> {
-        let start = self.blocks_bytes.start + self.blocks[block].block_byte_offset;
-        let end = self
-            .blocks
-            .get(block + 1)
-            .map_or(self.blocks_bytes.end, |next| {
-                self.blocks_bytes.start + next.block_byte_offset
-            });
-        start..end
-    }
-
-    /// The blocks that can hold terms between `lower` and `upper`. Bounds compare UTF-8
-    /// bytes, as terms sort.
-    #[must_use]
-    pub fn blocks_between(&self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Range<usize> {
-        let first = match lower {
-            Bound::Included(value) | Bound::Excluded(value) => self
-                .blocks
-                .partition_point(|block| block.first_term.as_bytes() <= value)
-                .saturating_sub(1),
-            Bound::Unbounded => 0,
-        };
-        let end = match upper {
-            Bound::Included(value) => self
-                .blocks
-                .partition_point(|block| block.first_term.as_bytes() <= value),
-            Bound::Excluded(value) => self
-                .blocks
-                .partition_point(|block| block.first_term.as_bytes() < value),
-            Bound::Unbounded => self.blocks.len(),
-        };
-        first..end.max(first)
-    }
-
-    /// The block that can hold `term`, if any block can.
-    #[must_use]
-    pub fn block_of(&self, term: &str) -> Option<usize> {
-        let bound = Bound::Included(term.as_bytes());
-        let blocks = self.blocks_between(bound, bound);
-        (!blocks.is_empty()).then_some(blocks.start)
-    }
-
-    /// Bytes this index holds in memory, approximately.
-    #[must_use]
-    pub fn memory_bytes(&self) -> usize {
-        size_of::<Self>()
-            + self
-                .blocks
-                .iter()
-                .map(|block| block.first_term.capacity() + size_of::<DictionaryBlock>())
-                .sum::<usize>()
-    }
-
-    /// Decode dictionary block `block` from its bytes, the [`Self::block_bytes`] range of the
-    /// run, and check it against the index.
-    ///
-    /// # Errors
-    /// Returns an error for a block that is malformed or disagrees with the index.
-    pub fn decode_block(&self, block: usize, bytes: &[u8]) -> Result<Vec<TermEntry>> {
-        let entry = self
-            .blocks
-            .get(block)
-            .context(BlockNotLoadedSnafu { block })?;
-        let next = self.blocks.get(block + 1);
-        let block_terms = (self.term_count - (block * DICTIONARY_BLOCK_TERMS) as u64)
-            .min(DICTIONARY_BLOCK_TERMS as u64);
-        let mut input = Input(bytes);
-        let mut rows_offset = entry.rows_byte_offset;
-        let mut positions_offset = entry.positions_byte_offset;
-        let mut terms: Vec<TermEntry> = Vec::new();
-        let mut previous = String::new();
-        for index_in_block in 0..block_terms {
-            let shared = usize::try_from(input.varint()?)
-                .ok()
-                .filter(|&shared| previous.is_char_boundary(shared))
-                .context(InvalidRunSnafu {
-                    reason: "invalid shared term prefix",
-                })?;
-            let mut term = previous[..shared].to_owned();
-            term.push_str(input.string()?);
-            ensure!(
-                !term.is_empty()
-                    && terms.last().is_none_or(|last| last.term < term)
-                    && (index_in_block > 0 || term == entry.first_term)
-                    && next.is_none_or(|next| term < next.first_term),
-                InvalidRunSnafu {
-                    reason: "empty or out-of-order term"
-                }
-            );
-            let list_count = input.varint()?;
-            ensure!(
-                list_count > 0,
-                InvalidRunSnafu {
-                    reason: "term without postings"
-                }
-            );
-            let mut listings: Vec<PostingList> = Vec::new();
-            for _ in 0..list_count {
-                let delta = input.varint()?;
-                let file_id = match listings.last() {
-                    None => Some(delta),
-                    Some(last) if delta > 0 => last.file_id.checked_add(delta),
-                    Some(_) => None,
-                }
-                .filter(|&id| id < self.file_count)
-                .context(InvalidRunSnafu {
-                    reason: "unknown or out-of-order posting file ID",
-                })?;
-                let posting_count = input.varint()?;
-                let rows_len = input.varint()?;
-                let positions_len = input.varint()?;
-                ensure!(
-                    posting_count > 0 && rows_len > 0 && positions_len > 0,
-                    InvalidRunSnafu {
-                        reason: "empty posting list"
-                    }
-                );
-                let rows = add(self.rows_bytes.start, rows_offset)?;
-                let positions = add(self.positions_bytes.start, positions_offset)?;
-                rows_offset = add(rows_offset, rows_len)?;
-                positions_offset = add(positions_offset, positions_len)?;
-                listings.push(PostingList {
-                    file_id,
-                    posting_count,
-                    rows_bytes: rows..add(rows, rows_len)?,
-                    positions_bytes: positions..add(positions, positions_len)?,
-                });
-            }
-            previous.clone_from(&term);
-            terms.push(TermEntry { term, listings });
-        }
-        let (rows_end, positions_end) = next.map_or(
-            (
-                self.rows_bytes.end - self.rows_bytes.start,
-                self.positions_bytes.end - self.positions_bytes.start,
-            ),
-            |next| (next.rows_byte_offset, next.positions_byte_offset),
-        );
-        ensure!(
-            input.0.is_empty() && rows_offset == rows_end && positions_offset == positions_end,
-            InvalidRunSnafu {
-                reason: "dictionary index disagrees with its blocks"
-            }
-        );
-        Ok(terms)
-    }
 }
 
 impl<'a> RunHeader<'a> {
@@ -1027,75 +840,18 @@ impl<'a> RunHeader<'a> {
             }
         );
 
-        let term_count = input.varint()?;
-        let block_count = input.varint()?;
-        let blocks_bytes = input.varint()?;
-        ensure!(
-            block_count == term_count.div_ceil(DICTIONARY_BLOCK_TERMS as u64),
-            InvalidRunSnafu {
-                reason: "dictionary block count disagrees with the term count"
-            }
-        );
-        let rows_len = positions_start - rows_start;
-        let positions_len = row_lengths_start - positions_start;
-        let mut blocks: Vec<DictionaryBlock> = Vec::new();
-        for _ in 0..block_count {
-            let block = DictionaryBlock {
-                first_term: input.string()?.to_owned(),
-                block_byte_offset: input.varint()?,
-                rows_byte_offset: input.varint()?,
-                positions_byte_offset: input.varint()?,
-            };
-            // Each block has terms, and each term has listings, so every offset increases.
-            let ordered = match blocks.last() {
-                None => {
-                    block.block_byte_offset == 0
-                        && block.rows_byte_offset == 0
-                        && block.positions_byte_offset == 0
-                }
-                Some(previous) => {
-                    previous.first_term < block.first_term
-                        && previous.block_byte_offset < block.block_byte_offset
-                        && previous.rows_byte_offset < block.rows_byte_offset
-                        && previous.positions_byte_offset < block.positions_byte_offset
-                }
-            };
-            ensure!(
-                ordered
-                    && !block.first_term.is_empty()
-                    && block.block_byte_offset < blocks_bytes
-                    && block.rows_byte_offset < rows_len
-                    && block.positions_byte_offset < positions_len,
-                InvalidRunSnafu {
-                    reason: "dictionary index disagrees with its blocks"
-                }
-            );
-            blocks.push(block);
-        }
-        let index_end = (available - input.0.len()) as u64;
-        ensure!(
-            add(index_end, blocks_bytes)? == header_bytes,
-            InvalidRunSnafu {
-                reason: "dictionary blocks size disagrees with the header size"
-            }
-        );
-        ensure!(
-            term_count > 0 || (rows_len == 0 && positions_len == 0),
-            InvalidRunSnafu {
-                reason: "listing sizes disagree with the section sizes"
-            }
-        );
-        Ok(Self {
-            dictionary: DictionaryIndex {
-                blocks,
-                term_count,
+        let root_start = (available - input.0.len()) as u64;
+        let dictionary = DictionaryIndex::decode_root(
+            &mut input,
+            root_start,
+            header_bytes,
+            dictionary::Sections {
                 file_count: files.len() as u64,
-                blocks_bytes: index_end..header_bytes,
                 rows_bytes: rows_start..positions_start,
                 positions_bytes: positions_start..row_lengths_start,
             },
-            files,
-        })
+        )?;
+        Ok(Self { dictionary, files })
     }
 
     /// The end of the dictionary index, from the first bytes of a run, or `None` when
@@ -1118,11 +874,11 @@ impl<'a> RunHeader<'a> {
             }
             input.varint()?;
             input.varint()?;
-            let blocks_bytes = input.varint()?;
+            let pages_bytes = input.varint()?;
             header_bytes
-                .checked_sub(blocks_bytes)
+                .checked_sub(pages_bytes)
                 .context(InvalidRunSnafu {
-                    reason: "dictionary blocks larger than the header",
+                    reason: "dictionary pages larger than the header",
                 })
         };
         match layout() {

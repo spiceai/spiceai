@@ -1281,9 +1281,11 @@ async fn match_limits_cut_across_files_in_path_order() {
 }
 
 #[tokio::test]
-async fn a_term_lookup_reads_one_dictionary_block() {
-    // 100 rows, each with its own term: four dictionary blocks.
-    let texts = (0..100).map(|row| format!("t{row:03}")).collect::<Vec<_>>();
+async fn a_term_lookup_reads_one_dictionary_page() {
+    // 20,000 rows, each with its own term: 625 dictionary blocks over several pages.
+    let texts = (0..20_000)
+        .map(|row| format!("t{row:05}"))
+        .collect::<Vec<_>>();
     let texts = texts.iter().map(String::as_str).collect::<Vec<_>>();
     let bytes = build_run(&[("a", &texts)]);
     let size = bytes.len() as u64;
@@ -1292,47 +1294,59 @@ async fn a_term_lookup_reads_one_dictionary_block() {
         .expect("whole run");
     let header = RunHeader::decode(&bytes, size).expect("decode");
     let dictionary = &header.dictionary;
-    assert_eq!(dictionary.block_count(), 4);
-    let blocks = dictionary.block_bytes(0).start..dictionary.block_bytes(3).end;
-    let one_block = dictionary.block_bytes(dictionary.block_of("t050").expect("a block"));
+    assert!(dictionary.page_count() > 4);
+    let pages = dictionary.pages_bytes();
+    let page_of = |term: &str| dictionary.page_bytes(dictionary.page_of(term).expect("a page"));
+    let one_page = page_of("t07777");
+    assert!(one_page.end - one_page.start <= 32 << 10);
 
     let root = tempfile::tempdir().expect("create file store directory");
     let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
     let run = upload(&local, "run", bytes).await;
-    let store = read_store::ReadStore::new(local, BTreeMap::from([(Path::from("run"), blocks)]));
+    let store = read_store::ReadStore::new(local, BTreeMap::from([(Path::from("run"), pages)]));
     let runs = [run];
     let files = BTreeMap::from([(
         "a".to_owned(),
         FileVisibility {
-            row_count: 100,
+            row_count: 20_000,
             deleted_rows: &[],
         },
     )]);
     let snapshot = Snapshot {
         files: &files,
-        total_field_bytes: 400,
+        total_field_bytes: 6 * 20_000,
     };
-    // The first read ends at the end of the dictionary index, so it reads no block.
+    // The first read ends at the end of the dictionary root, so it reads no page.
     let config = TextSearchConfig {
         index_read_bytes: std::num::NonZeroUsize::new(usize::try_from(end).expect("end"))
             .expect("nonzero"),
         ..TextSearchConfig::default()
     };
     assert_eq!(
-        match_rows(&store, &runs, &snapshot, "t050", &config).await,
-        [50]
+        match_rows(&store, &runs, &snapshot, "t07777", &config).await,
+        [7777]
     );
     assert_eq!(
         store.take_length_bytes(),
-        one_block.end - one_block.start,
-        "exactly the bytes of the term's block"
+        one_page.end - one_page.start,
+        "exactly the bytes of the term's page"
     );
-    // A regex with a literal prefix reads only the blocks of that prefix.
+    // A regex with a literal prefix reads only the pages of that prefix.
     assert_eq!(
-        match_rows(&store, &runs, &snapshot, "body:/t05.*/", &config).await,
-        (50..60).collect::<Vec<u64>>()
+        match_rows(&store, &runs, &snapshot, "body:/t0777.*/", &config).await,
+        (7770..7780).collect::<Vec<u64>>()
     );
-    assert_eq!(store.take_length_bytes(), one_block.end - one_block.start);
+    assert_eq!(store.take_length_bytes(), one_page.end - one_page.start);
+    // Terms in two pages read both pages, as one range when the pages are adjacent.
+    let other = page_of("t15000");
+    assert_eq!(
+        match_rows(&store, &runs, &snapshot, "t07777 t15000", &config).await,
+        [7777, 15000]
+    );
+    assert_eq!(
+        store.take_length_bytes(),
+        (one_page.end - one_page.start) + (other.end - other.start)
+    );
 }
 
 #[tokio::test]

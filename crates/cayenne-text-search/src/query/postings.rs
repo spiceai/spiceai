@@ -353,21 +353,16 @@ pub(super) async fn plan_reads(
     );
 
     // The dictionary blocks each run needs: one per term, and those of each expansion.
+    let terms = plan.terms.iter().map(String::as_str).collect::<Vec<_>>();
+    let ranges = plan
+        .expansions
+        .iter()
+        .flat_map(|expansion| expansion.pattern.term_ranges())
+        .collect::<Vec<_>>();
     let reads = headers
         .iter()
         .map(|(run_id, header, _)| {
-            let mut needed = BTreeSet::new();
-            needed.extend(
-                plan.terms
-                    .iter()
-                    .filter_map(|term| header.dictionary.block_of(term)),
-            );
-            for expansion in &plan.expansions {
-                for range in expansion.pattern.blocks(&header.dictionary) {
-                    needed.extend(range);
-                }
-            }
-            cache.read_blocks(store, &runs[*run_id], header, needed)
+            cache.read_blocks(store, &runs[*run_id], header, &terms, &ranges)
         })
         .collect::<Vec<_>>();
     let mut blocks: Vec<LoadedBlocks> = futures::stream::iter(reads)
@@ -407,13 +402,13 @@ pub(super) async fn plan_reads(
             let needed = plan
                 .terms
                 .iter()
+                .map(String::as_str)
                 .filter(|term| !blocks.covers(header, term))
-                .filter_map(|term| header.dictionary.block_of(term))
-                .collect::<BTreeSet<_>>();
+                .collect::<Vec<_>>();
             if !needed.is_empty() {
                 blocks.extend(
                     cache
-                        .read_blocks(store, &runs[*run_id], header, needed)
+                        .read_blocks(store, &runs[*run_id], header, &needed, &[])
                         .await?,
                 );
             }

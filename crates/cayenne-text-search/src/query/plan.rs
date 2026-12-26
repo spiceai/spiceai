@@ -225,12 +225,12 @@ impl Pattern {
         }
     }
 
-    /// The dictionary blocks this pattern needs: every term it can select is in one of
-    /// them.
-    pub(super) fn blocks(&self, index: &crate::DictionaryIndex) -> Vec<std::ops::Range<usize>> {
+    /// The term ranges a dictionary lookup reads for this pattern: every term it can select
+    /// is in one of them.
+    pub(super) fn term_ranges(&self) -> Vec<super::headers::TermBounds> {
         self.ranges()
-            .iter()
-            .map(|(lower, upper)| index.blocks_between(*lower, upper.as_ref().map(Vec::as_slice)))
+            .into_iter()
+            .map(|(lower, upper)| (lower.map(<[u8]>::to_vec), upper))
             .collect()
     }
 
