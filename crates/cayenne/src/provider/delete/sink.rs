@@ -3192,7 +3192,8 @@ mod tests {
         let keep = crate::TimeRetentionFilterBuilder::try_new("time", 3600, &schema)
             .expect("retention builder")
             .at(CUTOFF_NANOS + 3_600_000_000_000)
-            .keep_filter();
+            .keep_filter(&schema)
+            .expect("keep filter");
         let alone = counted_one_by_one(&planned(&schema, &keep), &batch);
         // The kinds, in the order `mixed_times` gives its first rows.
         assert_eq!(
@@ -4393,7 +4394,8 @@ mod tests {
             )
             .expect("retention builder")
             .at(CUTOFF_NANOS + 3_600_000_000_000)
-            .keep_filter();
+            .keep_filter(&schema)
+            .expect("keep filter");
             let keep = util::expr::simplify_expr(keep, &schema).expect("simplify");
             let types = DFSchema::try_from(Arc::clone(&schema)).expect("schema");
             let keep = keep

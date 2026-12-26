@@ -57,7 +57,8 @@ pub enum TimestampFormat {
 /// or `col op literal_value` for unix integer columns.
 ///
 /// `timestamp_in_nanos` is signed: a time before 1970 is a negative count.
-fn convert_timestamp_expr(
+#[must_use]
+pub fn convert_timestamp_expr(
     timestamp_in_nanos: i128,
     time_column: &str,
     time_format: &TimestampFormat,

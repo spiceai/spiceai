@@ -823,7 +823,9 @@ impl InlineAwareDeletionSink {
         // when the delete runs and not when it began to wait.
         let shown = match counted {
             CountedRows::Removed => None,
-            CountedRows::ShownByScans => self.table.retention_keep_filter()?,
+            CountedRows::ShownByScans => self
+                .table
+                .retention_keep_filter(&self.table.table_schema())?,
         };
 
         // Make the in-memory CDC tier durable and capture the scan sources inside

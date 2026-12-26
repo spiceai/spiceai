@@ -28,7 +28,7 @@ use datafusion::logical_expr::{BinaryExpr, Expr, Operator, binary_expr, lit};
 use datafusion_common::ScalarValue;
 use snafu::prelude::*;
 use util::timestamp_filter::{
-    TimestampFilterConvert, data_type_to_timestamp_format, date_comparison,
+    TimestampFormat, convert_timestamp_expr, data_type_to_timestamp_format, date_comparison,
 };
 
 /// Errors from [`TimeRetentionFilterBuilder`] construction.
@@ -63,17 +63,26 @@ pub enum Error {
 /// Result type for [`TimeRetentionFilterBuilder`] operations.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+impl From<Error> for datafusion_common::DataFusionError {
+    fn from(error: Error) -> Self {
+        Self::External(Box::new(error))
+    }
+}
+
 /// Configuration for constructing time-based retention filter.
+///
+/// It holds nothing of the time column's type: each filter is written for the
+/// schema it is asked for, so a table whose time column is widened while it
+/// is open keeps its rows by a filter of the type the column has.
 #[derive(Debug, Clone)]
 pub struct TimeRetentionFilterBuilder {
-    /// Pre-resolved timestamp filter converter.
-    converter: TimestampFilterConvert,
     /// Retention period in seconds.
     retention_seconds: u64,
     /// Name of the time column used for retention filtering.
     column_name: String,
-    /// The type of the time column.
-    time_type: arrow_schema::DataType,
+    /// The divisor from nanoseconds to the unit of a time column that holds
+    /// unix-epoch numbers.
+    unix_timestamp_scale: Option<u128>,
     /// The time the cutoff is counted back from, in place of the clock.
     #[cfg(test)]
     now_nanos: Option<i64>,
@@ -112,30 +121,38 @@ impl TimeRetentionFilterBuilder {
         schema: &SchemaRef,
         unix_timestamp_scale: Option<u128>,
     ) -> Result<Self> {
-        let time_column = time_column.into();
-        let field = schema
-            .column_with_name(&time_column)
-            .map(|(_idx, f)| f)
-            .context(ColumnNotFoundSnafu {
-                time_column: &time_column,
-            })?;
-        let time_format = data_type_to_timestamp_format(field.data_type(), unix_timestamp_scale)
-            .context(UnsupportedDataTypeSnafu {
-                time_column: &time_column,
-                data_type: field.data_type().clone(),
-            })?;
-        let converter = TimestampFilterConvert::new(time_column.clone(), time_format, None, None);
-
-        Ok(Self {
-            converter,
+        let builder = Self {
             retention_seconds,
-            time_type: field.data_type().clone(),
-            column_name: time_column,
+            column_name: time_column.into(),
+            unix_timestamp_scale,
             #[cfg(test)]
             now_nanos: None,
             #[cfg(test)]
             keep: None,
-        })
+        };
+        builder.time_format(schema)?;
+        Ok(builder)
+    }
+
+    /// The type of the time column in `schema`, and the format a filter on it
+    /// is written for.
+    fn time_format<'a>(
+        &self,
+        schema: &'a arrow_schema::Schema,
+    ) -> Result<(&'a arrow_schema::DataType, TimestampFormat)> {
+        let field = schema
+            .column_with_name(&self.column_name)
+            .map(|(_idx, f)| f)
+            .context(ColumnNotFoundSnafu {
+                time_column: &self.column_name,
+            })?;
+        let time_format =
+            data_type_to_timestamp_format(field.data_type(), self.unix_timestamp_scale)
+                .with_context(|| UnsupportedDataTypeSnafu {
+                    time_column: &self.column_name,
+                    data_type: field.data_type().clone(),
+                })?;
+        Ok((field.data_type(), time_format))
     }
 
     /// Counts the cutoff back from `now_nanos`, not from the clock, so a test
@@ -178,21 +195,33 @@ impl TimeRetentionFilterBuilder {
     /// ([`date_comparison`]), so the filter casts nothing: it has an answer
     /// for a date no nanosecond timestamp holds, and the statistics of a file
     /// are compared as they are stored.
-    #[must_use]
-    pub fn keep_filter(&self) -> Expr {
+    ///
+    /// The filter is written for the type the time column has in `schema`, the
+    /// stored schema the caller plans with.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `schema` has no time column or one of a type that
+    /// is not supported for retention filtering.
+    pub fn keep_filter(&self, schema: &arrow_schema::Schema) -> Result<Expr> {
         #[cfg(test)]
         if let Some(keep) = &self.keep {
-            return keep.clone();
+            return Ok(keep.clone());
         }
+        let (time_type, time_format) = self.time_format(schema)?;
         let cutoff_nanos = self.cutoff_nanos();
-        date_comparison(
-            &self.column_name,
-            &self.time_type,
-            cutoff_nanos,
-            Operator::GtEq,
+        Ok(
+            date_comparison(&self.column_name, time_type, cutoff_nanos, Operator::GtEq)
+                .unwrap_or_else(|| {
+                    convert_timestamp_expr(
+                        cutoff_nanos,
+                        &self.column_name,
+                        &time_format,
+                        Operator::GtEq,
+                    )
+                })
+                .or(datafusion::logical_expr::ident(&self.column_name).is_null()),
         )
-        .unwrap_or_else(|| self.converter.convert(cutoff_nanos, Operator::GtEq))
-        .or(datafusion::logical_expr::ident(&self.column_name).is_null())
     }
 
     /// Compute the cutoff timestamp in nanoseconds: `now() - retention_seconds`,
@@ -368,7 +397,7 @@ mod tests {
 
         let builder = TimeRetentionFilterBuilder::try_new("event_time", 60, &schema)
             .expect("should create builder for Timestamp(ns, UTC)");
-        let filter = builder.keep_filter();
+        let filter = builder.keep_filter(&schema).expect("keep filter");
 
         let filter_str = format!("{filter}");
         assert!(
@@ -443,7 +472,8 @@ mod tests {
             let builder =
                 TimeRetentionFilterBuilder::try_new_with_unix_scale(column, 3600, &schema, scale)
                     .expect("builder");
-            util::expr::simplify_expr(builder.keep_filter(), &schema).expect("simplified")
+            util::expr::simplify_expr(builder.keep_filter(&schema).expect("keep filter"), &schema)
+                .expect("simplified")
         };
         let kept_by_time = [
             keep("ts", None),
@@ -570,7 +600,7 @@ mod tests {
                 .expect("a date is a time column")
                 .at((CUTOFF_SECONDS + 3600) * 1_000_000_000);
             assert_eq!(
-                builder.keep_filter(),
+                builder.keep_filter(&schema).expect("keep filter"),
                 col("t")
                     .gt_eq(Expr::Literal(cutoff, None))
                     .or(col("t").is_null()),
@@ -589,7 +619,7 @@ mod tests {
 
         let builder = TimeRetentionFilterBuilder::try_new("event_time", 60, &schema)
             .expect("should create builder for Timestamp(ns, None)");
-        let filter = builder.keep_filter();
+        let filter = builder.keep_filter(&schema).expect("keep filter");
         let filter_str = format!("{filter}");
         assert!(
             filter_str.contains("event_time"),
@@ -707,9 +737,13 @@ mod tests {
         //    top-level OR the single-comparison parser intentionally rejects; its
         //    NULL-retention shape is covered by `test_keep_filter_timestamp_utc`
         //    and the end-to-end `retention_test`.)
-        let filter = builder
-            .converter
-            .convert(builder.cutoff_nanos(), Operator::Lt);
+        let (_, time_format) = builder.time_format(&schema).expect("time format");
+        let filter = convert_timestamp_expr(
+            builder.cutoff_nanos(),
+            builder.column_name(),
+            &time_format,
+            Operator::Lt,
+        );
 
         // 2. Simplify — mirrors what the runtime does before calling delete_from
         let simplified =

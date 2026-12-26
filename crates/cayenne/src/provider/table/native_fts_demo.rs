@@ -689,7 +689,7 @@ impl RowExpiry {
         let table_schema = table.table_schema.load_full();
         let column = table_schema.schema.index_of(builder.column_name())?;
         let schema = Arc::new(table_schema.schema.project(&[column])?);
-        let keep = builder.keep_filter();
+        let keep = builder.keep_filter(&table_schema.schema)?;
         let physical = |filter: Expr| -> Result<Arc<dyn PhysicalExpr>> {
             let filter = util::expr::simplify_expr(filter, &schema)?;
             build_listing_pruning_predicate(&schema, &[filter])?

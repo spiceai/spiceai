@@ -65868,7 +65868,7 @@ impl CayenneTableProvider {
         // Injected at two layers:
         // 1. Appended to scan filters for file-level statistics pruning (Vortex should_prune)
         // 2. Wrapped as a physical FilterExec for row-level filtering
-        let retention_keep_filter = self.retention_keep_filter()?;
+        let retention_keep_filter = self.retention_keep_filter(&file_statistics_schema)?;
 
         // Ensure columns referenced by the retention filter are in the projection.
         // Similar to PK column handling: if the user's query doesn't SELECT the time
@@ -68312,10 +68312,18 @@ impl CayenneTableProvider {
     /// The filter every scan of a table with a retention period applies, built
     /// for the time of the call: the rows it keeps are the rows a query shows.
     /// `None` for a table with no period.
-    pub(crate) fn retention_keep_filter(&self) -> datafusion_common::Result<Option<Expr>> {
+    ///
+    /// `schema` is the stored schema the caller plans with, and the filter is
+    /// written for the type the time column has in it. A scan gives the schema
+    /// of the view it captured, so a widening of the time column between the
+    /// capture and the plan leaves the scan one type for both.
+    pub(crate) fn retention_keep_filter(
+        &self,
+        schema: &SchemaRef,
+    ) -> datafusion_common::Result<Option<Expr>> {
         self.time_retention_filter_builder
             .as_ref()
-            .map(|builder| util::expr::simplify_expr(builder.keep_filter(), &self.table_schema()))
+            .map(|builder| util::expr::simplify_expr(builder.keep_filter(schema)?, schema))
             .transpose()
     }
 
@@ -104266,7 +104274,7 @@ mod tests {
 
         assert!(
             with_period
-                .retention_keep_filter()
+                .retention_keep_filter(&with_period.table_schema())
                 .expect("keep filter")
                 .is_some()
         );
@@ -104290,7 +104298,7 @@ mod tests {
 
         assert!(
             no_period
-                .retention_keep_filter()
+                .retention_keep_filter(&no_period.table_schema())
                 .expect("keep filter")
                 .is_none()
         );
@@ -104843,7 +104851,7 @@ mod tests {
                 "{name}: the rows a scan shows"
             );
             let keep = provider
-                .retention_keep_filter()
+                .retention_keep_filter(&provider.table_schema())
                 .expect("keep filter")
                 .expect("a period");
             let hidden = super::super::retention::not_true(keep);
@@ -106313,6 +106321,146 @@ mod tests {
         assert!(wrong.is_empty(), "{} failures: {wrong:#?}", wrong.len());
     }
 
+    /// A scan keeps its rows by a filter of the type its view reads the time
+    /// column as. One whose view was captured before the column was widened,
+    /// and whose plan is built after, reads the narrow type and filters by it:
+    /// it shows the rows the table held when the view was captured.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scan_captured_before_a_widening_filters_by_the_type_it_captured() {
+        use arrow::array::{ArrayRef, Date32Array, Int32Array, Int64Array, StringArray};
+
+        const CUTOFF_SECONDS: i64 = 1_577_871_000;
+        const THIRTY_DAYS: i64 = 30 * 86_400;
+
+        let (before, after) = (CUTOFF_SECONDS - THIRTY_DAYS, CUTOFF_SECONDS + THIRTY_DAYS);
+        let day = |seconds: i64| i32::try_from(seconds.div_euclid(86_400)).expect("a day");
+        let second = |seconds: i64| i32::try_from(seconds).expect("fits");
+        let text = |seconds: i64| {
+            chrono::DateTime::from_timestamp(seconds, 0)
+                .expect("a time")
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        let widenings: [(&str, DataType, DataType, Option<u128>, ArrayRef); 3] = [
+            (
+                "date32_to_date64",
+                DataType::Date32,
+                DataType::Date64,
+                None,
+                Arc::new(Date32Array::from(vec![
+                    Some(day(before)),
+                    Some(day(after)),
+                    None,
+                ])),
+            ),
+            (
+                "utf8_to_large_utf8",
+                DataType::Utf8,
+                DataType::LargeUtf8,
+                None,
+                Arc::new(StringArray::from(vec![
+                    Some(text(before)),
+                    Some(text(after)),
+                    None,
+                ])),
+            ),
+            (
+                "int32_to_int64_seconds",
+                DataType::Int32,
+                DataType::Int64,
+                Some(1_000_000_000),
+                Arc::new(Int32Array::from(vec![
+                    Some(second(before)),
+                    Some(second(after)),
+                    None,
+                ])),
+            ),
+        ];
+        for (widening, narrow, wide, scale, times) in widenings {
+            let name = format!("captured_before_{widening}");
+            let ctx = SessionContext::new();
+            let (provider, _catalog, _dir) = create_table_with_a_fixed_cutoff_in(
+                &name,
+                narrow,
+                scale,
+                (CUTOFF_SECONDS + 3600) * 1_000_000_000,
+                ctx.runtime_env(),
+                rows_inline_or_in_files(false),
+                FixedCutoffKey::None,
+            )
+            .await;
+            let provider = Arc::new(provider);
+            provider.init_scan_view_cache();
+            let narrow_schema = provider.table_schema();
+            insert_batch(
+                &provider,
+                RecordBatch::try_new(
+                    Arc::clone(&narrow_schema),
+                    vec![Arc::new(Int64Array::from(vec![1, 2, 3])), times],
+                )
+                .expect("rows of the narrow type"),
+            )
+            .await;
+            let view = provider
+                .scan_view_at_current_input(ScanViewReuse::UntilInvalidated)
+                .await
+                .expect("a view of the narrow table");
+
+            let wide_schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("t", wide, true),
+            ]));
+            let SchemaEvolution::Widening(plan) = classify(
+                &narrow_schema,
+                &wide_schema,
+                &EvolutionContext {
+                    constraint_columns: &[],
+                },
+            ) else {
+                panic!("{name}: must be a widening");
+            };
+            provider
+                .evolve_schema_live(&plan)
+                .await
+                .expect("time column widened");
+            assert_eq!(provider.table_schema(), wide_schema, "{name}");
+
+            let plan = provider
+                .plan_scan_from_view(
+                    &ctx.state(),
+                    None,
+                    &[],
+                    None,
+                    view,
+                    ViewScanFor::Query {
+                        read_deadline: None,
+                    },
+                    &[],
+                )
+                .await
+                .expect("plan the captured view");
+            assert_eq!(plan.schema(), narrow_schema, "{name}: the view's schema");
+            let batches = collect(plan, ctx.task_ctx())
+                .await
+                .unwrap_or_else(|error| panic!("{name}: the captured view is read: {error}"));
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("id column is Int64")
+                        .values()
+                        .iter()
+                        .copied()
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, vec![2, 3], "{name}: the rows the captured view shows");
+        }
+    }
+
     /// Inserts each `(first id, times)` as one data file of consecutive ids.
     async fn insert_time_files(
         provider: &CayenneTableProvider,
@@ -106708,7 +106856,8 @@ mod tests {
         )
         .expect("retention builder")
         .at((PRUNED_DELETE_CUTOFF + 3600) * 1_000_000_000)
-        .keep_filter();
+        .keep_filter(&schema)
+        .expect("keep filter");
         super::super::retention::not_true(
             util::expr::simplify_expr(keep, &schema).expect("simplified"),
         )
