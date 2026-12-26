@@ -14561,6 +14561,32 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Where a write into `snapshot_id` uploads a large file's run as the file closes:
+    /// only when the files it writes there keep their names as their final keys (a flat
+    /// table), so the run is the one the publication would build. `None` otherwise.
+    fn early_full_text_runs(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<crate::full_text_index::EarlyRuns>> {
+        if !Self::is_flat(&self.table_metadata.path, snapshot_id) {
+            return Ok(None);
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Ok(None);
+        };
+        let url = ListingTableUrl::parse(Self::snapshot_dir_url(
+            self.data_root(),
+            self.table_id(),
+            snapshot_id,
+        ))?;
+        Ok(Some(crate::full_text_index::EarlyRuns {
+            store: self.context.runtime_env().object_store(&url)?,
+            prefix: url.prefix().clone(),
+            table_id: self.table_id().to_owned(),
+            runtime,
+        }))
+    }
+
     /// Build the runs over this publication's final file keys and upload them
     /// before returning their records for the data commit. Files are grouped into
     /// runs of about `NativeTextSearchConfig::run_target_rows` rows, encoded in parallel.
@@ -14613,19 +14639,67 @@ impl CayenneTableProvider {
                 Ok((self.data_file_key(snapshot_id, name), captured))
             })
             .collect::<Result<Vec<_>>>()?;
+        // Files whose run was uploaded as they closed, and the rest, in file order.
+        let mut early = Vec::new();
+        let mut rest = Vec::new();
+        for (key, observed) in inputs {
+            let rows = observed.row_count();
+            match observed.take() {
+                Some(crate::full_text_index::ObservedContent::Run { key: run_key, task }) => {
+                    // The run names the file by the key it was written at.
+                    if run_key != key {
+                        task.abort();
+                        return Err(Error::Internal {
+                            table: table.to_owned(),
+                            message: format!(
+                                "Full-text run of '{run_key}' was built for another key than '{key}'"
+                            ),
+                        });
+                    }
+                    early.push(task);
+                }
+                Some(crate::full_text_index::ObservedContent::Rows(builder)) => {
+                    rest.push((key, rows, builder));
+                }
+                None => {
+                    return Err(Error::Internal {
+                        table: table.to_owned(),
+                        message: format!("Full-text rows of '{key}' were already encoded"),
+                    });
+                }
+            }
+        }
+        let mut records = Vec::with_capacity(early.len());
+        let mut early = early.into_iter();
+        while let Some(task) = early.next() {
+            let record = task
+                .await
+                .map_err(|error| format!("Full-text index run task did not finish: {error}"))
+                .and_then(|result| result);
+            match record {
+                Ok(record) => records.push(record),
+                Err(message) => {
+                    early.for_each(|task| task.abort());
+                    return Err(Error::Internal {
+                        table: table.to_owned(),
+                        message,
+                    });
+                }
+            }
+        }
         let search_config = config.search_config();
         let target_rows = search_config.run_target_rows.get();
         // Consecutive files, about `target_rows` rows per group; a file is never split.
-        let mut groups: Vec<Vec<(String, Arc<crate::full_text_index::ObservedFile>)>> = Vec::new();
+        let mut groups: Vec<Vec<(String, cayenne_text_search::RunBuilder)>> = Vec::new();
         let mut group_rows = 0_usize;
-        for input in inputs {
+        for (key, rows, builder) in rest {
             if groups.is_empty() || group_rows >= target_rows {
                 groups.push(Vec::new());
                 group_rows = 0;
             }
-            group_rows = group_rows.saturating_add(input.1.row_count());
+            group_rows = group_rows.saturating_add(rows);
             if let Some(group) = groups.last_mut() {
-                group.push(input);
+                group.push((key, builder));
             }
         }
         let url = ListingTableUrl::parse(Self::snapshot_dir_url(
@@ -14634,64 +14708,61 @@ impl CayenneTableProvider {
             snapshot_id,
         ))?;
         let store = self.context.runtime_env().object_store(&url)?;
-        let encode_and_upload =
-            |group: Vec<(String, Arc<crate::full_text_index::ObservedFile>)>| {
-                let pool = Arc::clone(&self.context.runtime_env().memory_pool);
-                let worker_config = Arc::clone(config);
-                let store = Arc::clone(&store);
-                let prefix = url.prefix().clone();
-                let table_id = self.table_id().to_owned();
-                let config = Arc::clone(config);
-                async move {
-                    let (send, receive) = tokio::sync::oneshot::channel();
-                    rayon::spawn(move || {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            crate::full_text_index::encode_observed(&worker_config, &group, &pool)
-                        }))
-                        .unwrap_or_else(|_| {
-                            Err("Full-text index encoding task panicked".to_owned())
-                        });
-                        let _ = send.send(result);
-                    });
-                    let (run, run_memory) = receive
-                        .await
-                        .map_err(|error| Error::Internal {
-                            table: table.to_owned(),
-                            message: format!(
-                                "Full-text index encoding task did not finish: {error}"
-                            ),
-                        })?
-                        .map_err(|message| Error::Internal {
-                            table: table.to_owned(),
-                            message,
-                        })?;
-                    let record =
-                        crate::full_text_index::index_run_record(&table_id, &config.column(), &run);
-                    let path = crate::full_text_index::object_path(&prefix, &record);
-                    crate::full_text_index::upload(
-                        &store,
-                        &path,
-                        run.bytes,
-                        config.search_config().multipart,
-                    )
+        let encode_and_upload = |group: Vec<(String, cayenne_text_search::RunBuilder)>| {
+            let pool = Arc::clone(&self.context.runtime_env().memory_pool);
+            let worker_config = Arc::clone(config);
+            let store = Arc::clone(&store);
+            let prefix = url.prefix().clone();
+            let table_id = self.table_id().to_owned();
+            let config = Arc::clone(config);
+            async move {
+                let (send, receive) = tokio::sync::oneshot::channel();
+                rayon::spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::full_text_index::encode_observed(&worker_config, group, &pool)
+                    }))
+                    .unwrap_or_else(|_| Err("Full-text index encoding task panicked".to_owned()));
+                    let _ = send.send(result);
+                });
+                let (run, run_memory) = receive
                     .await
-                    .map_err(|source| Error::ObjectStore {
-                        operation: "write a full-text run",
+                    .map_err(|error| Error::Internal {
                         table: table.to_owned(),
-                        source,
+                        message: format!("Full-text index encoding task did not finish: {error}"),
+                    })?
+                    .map_err(|message| Error::Internal {
+                        table: table.to_owned(),
+                        message,
                     })?;
-                    drop(run_memory);
-                    Ok::<_, Error>(record)
-                }
-            };
+                let record =
+                    crate::full_text_index::index_run_record(&table_id, &config.column(), &run);
+                let path = crate::full_text_index::object_path(&prefix, &record);
+                crate::full_text_index::upload(
+                    &store,
+                    &path,
+                    run.bytes,
+                    config.search_config().multipart,
+                )
+                .await
+                .map_err(|source| Error::ObjectStore {
+                    operation: "write a full-text run",
+                    table: table.to_owned(),
+                    source,
+                })?;
+                drop(run_memory);
+                Ok::<_, Error>(record)
+            }
+        };
         let parallelism = cpu_budget::cpu_budget()
             .cayenne_write_concurrency_ceiling()
             .min(search_config.run_max_parallel.get());
-        futures::stream::iter(groups)
+        let grouped: Vec<_> = futures::stream::iter(groups)
             .map(encode_and_upload)
             .buffered(parallelism)
             .try_collect()
-            .await
+            .await?;
+        records.extend(grouped);
+        Ok(records)
     }
 
     pub(super) fn require_object_store(&self) -> Result<&crate::metadata::ObjectStoreConfig> {
@@ -19560,6 +19631,16 @@ impl CayenneTableProvider {
                     observer.file_written(file_path, size, footer, partition, digest, e_tag);
                 }
             }
+
+            fn file_staged(
+                &self,
+                file_path: &object_store::path::Path,
+                footer: &vortex::file::Footer,
+            ) {
+                for observer in &self.0 {
+                    observer.file_staged(file_path, footer);
+                }
+            }
         }
 
         let super::delta_encoding::WritePolicy {
@@ -19960,6 +20041,7 @@ impl CayenneTableProvider {
                 snapshot_id.to_owned(),
                 Arc::clone(&self.uncommitted_files),
                 &self.context.runtime_env().memory_pool,
+                self.early_full_text_runs(snapshot_id)?,
             ));
         }
         let observer = match observers.len() {

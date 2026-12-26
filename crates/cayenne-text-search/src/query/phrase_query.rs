@@ -28,8 +28,6 @@ limitations under the License.
 //! `u64`, so the slop limit holds at any size. Two-term phrases, and phrases
 //! with a slop of 255 or less, count exactly as in Tantivy.
 
-use std::collections::BTreeMap;
-
 use snafu::OptionExt;
 
 use super::candidates::{PrefixCount, possible_phrase, possible_prefix_phrase};
@@ -37,23 +35,42 @@ use super::plan::{Phrase, Plan};
 use super::postings::FilePostings;
 use super::{InvalidSnapshotSnafu, OverflowSnafu, Result};
 
-pub(super) async fn phrase_count(
-    file: &FilePostings<'_>,
-    row: u64,
-    phrase: &Phrase,
-    positions: &BTreeMap<u64, Vec<u64>>,
-) -> Result<u64> {
+/// Whether `phrase` occurs in `row` at least once.
+pub(super) fn phrase_found(file: &FilePostings, row: u64, phrase: &Phrase) -> Result<bool> {
+    if !possible_phrase(file, row, phrase) {
+        return Ok(false);
+    }
+    if phrase.slop > 0 {
+        return phrase_count(file, row, phrase).map(|count| count > 0);
+    }
+    let mut words = Vec::with_capacity(phrase.terms.len());
+    for &(term, offset) in &phrase.terms {
+        let tokens = file.positions_of(row, term).context(InvalidSnapshotSnafu {
+            reason: "missing phrase positions",
+        })?;
+        words.push((tokens, offset));
+    }
+    let Some(((first, _), rest)) = words.split_first() else {
+        return Ok(false);
+    };
+    Ok(first.iter().any(|&start| {
+        rest.iter().all(|(tokens, offset)| {
+            start
+                .checked_add(*offset)
+                .is_some_and(|position| tokens.binary_search(&position).is_ok())
+        })
+    }))
+}
+
+pub(super) fn phrase_count(file: &FilePostings, row: u64, phrase: &Phrase) -> Result<u64> {
     if !possible_phrase(file, row, phrase) {
         return Ok(0);
     }
     let mut words = Vec::with_capacity(phrase.terms.len());
     for &(term, offset) in &phrase.terms {
-        let tokens = file
-            .posting(row, term)
-            .and_then(|posting| positions.get(&posting.positions.start))
-            .context(InvalidSnapshotSnafu {
-                reason: "missing phrase positions",
-            })?;
+        let tokens = file.positions_of(row, term).context(InvalidSnapshotSnafu {
+            reason: "missing phrase positions",
+        })?;
         words.push((tokens, offset));
     }
     if phrase.slop > 0 {
@@ -62,7 +79,6 @@ pub(super) async fn phrase_count(
     let mut count = 0;
     if let Some(((first, _), rest)) = words.split_first() {
         for &start in *first {
-            tokio::task::consume_budget().await;
             if rest.iter().all(|(tokens, offset)| {
                 start
                     .checked_add(*offset)
@@ -75,7 +91,7 @@ pub(super) async fn phrase_count(
     Ok(count)
 }
 
-pub(super) fn sloppy_phrase_count(words: &[(&Vec<u64>, u64)], slop: u64) -> Result<u64> {
+fn sloppy_phrase_count(words: &[(&[u64], u64)], slop: u64) -> Result<u64> {
     // Align every term to the phrase start without subtracting below zero.
     let max_offset = words.iter().map(|&(_, offset)| offset).max().unwrap_or(0);
     let mut aligned = Vec::with_capacity(words.len());
@@ -232,22 +248,19 @@ fn carrying_slop_count(
 // Count a prefix phrase the way Tantivy's `PhrasePrefixScorer` does: each
 // expanded suffix term adds the phrase starts that it directly follows.
 pub(super) fn prefix_phrase_count(
-    file: &FilePostings<'_>,
+    file: &FilePostings,
     row: u64,
     plan: &Plan,
     id: usize,
-    positions: &BTreeMap<u64, Vec<u64>>,
 ) -> Result<PrefixCount> {
     if !possible_prefix_phrase(file, row, plan, id) {
         return Ok(PrefixCount::default());
     }
     let prefix = &plan.prefix_phrases[id];
     let tokens = |term: usize| {
-        file.posting(row, term)
-            .and_then(|posting| positions.get(&posting.positions.start))
-            .context(InvalidSnapshotSnafu {
-                reason: "missing phrase positions",
-            })
+        file.positions_of(row, term).context(InvalidSnapshotSnafu {
+            reason: "missing phrase positions",
+        })
     };
     let Some(((first, _), rest)) = prefix.terms.split_first() else {
         return Ok(PrefixCount::default());
@@ -304,7 +317,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let words = terms
                 .iter()
-                .map(|(positions, offset)| (positions, *offset))
+                .map(|(positions, offset)| (positions.as_slice(), *offset))
                 .collect::<Vec<_>>();
             sloppy_phrase_count(&words, slop).ok()
         };

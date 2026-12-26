@@ -6480,7 +6480,7 @@ async fn compaction_publishes_full_text_for_the_rewritten_vortex_files() {
         header
             .terms
             .iter()
-            .map(|term| term.term)
+            .map(|term| term.term.as_str())
             .collect::<Vec<_>>(),
         vec!["blue", "red"]
     );

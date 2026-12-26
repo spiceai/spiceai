@@ -880,23 +880,17 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
         header
             .terms
             .iter()
-            .map(|entry| entry.term)
+            .map(|entry| entry.term.as_str())
             .collect::<Vec<_>>(),
         vec!["blue", "red"],
     );
     let posting = &header.terms[1].listings[0];
-    let offset = posting.bytes.start;
-    let positions = word(offset + 16);
+    let listing = usize::try_from(posting.bytes.start).expect("test offset")
+        ..usize::try_from(posting.bytes.end).expect("test offset");
+    // Varints: row 0, frequency 2, position 0, then a delta of 2.
     assert_eq!(
-        (
-            posting.file_id,
-            posting.bytes.end - offset,
-            word(offset),
-            word(offset + 8),
-            word(positions),
-            word(positions + 8)
-        ),
-        (0, 24, 0, 2, 0, 2)
+        (posting.file_id, &bytes[listing]),
+        (0, &[0_u8, 2, 0, 2][..])
     );
 
     store.fail_while(Op::Create, |path: &Path| {
@@ -1202,5 +1196,208 @@ async fn native_text_match_returns_every_match_and_evaluates_regexes() {
     assert!(
         error.to_string().contains("changed after Spice wrote it"),
         "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_match_applies_exact_filters_and_limits() {
+    use arrow::array::AsArray;
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+    use datafusion::logical_expr::{TableProviderFilterPushDown, col, lit};
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let name = "notes";
+    let data_url = format!(
+        "{root}/{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let mut options = placed_options(name, &data_url, false, SettingsChangeAction::default());
+    options.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+        .create(options)
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register table");
+    // Three appends: three data files, each with its own run.
+    for sql in [
+        "INSERT INTO notes VALUES (1, 'red apple'), (2, 'blue sky'), (3, 'red car')",
+        "INSERT INTO notes VALUES (4, 'red sun'), (5, 'green leaf'), (6, 'red rose')",
+        "INSERT INTO notes VALUES (7, 'red wine'), (8, NULL), (9, 'red brick')",
+    ] {
+        ctx.sql(sql)
+            .await
+            .expect("plan insert")
+            .collect()
+            .await
+            .expect("insert");
+    }
+
+    let matches = table.local_text_match("red").expect("native text match");
+    let row_filter = col("id").gt(lit(3_i64));
+    let random_filter = datafusion::functions::math::expr_fn::random().lt(lit(2.0));
+    assert_eq!(
+        matches
+            .supports_filters_pushdown(&[&row_filter, &random_filter])
+            .expect("filter support"),
+        vec![
+            TableProviderFilterPushDown::Exact,
+            TableProviderFilterPushDown::Unsupported
+        ],
+    );
+    ctx.register_table("red_notes", matches)
+        .expect("register matches");
+    let ids = |sql: &'static str| {
+        let ctx = &ctx;
+        async move {
+            let mut ids: Vec<i64> = ctx
+                .sql(sql)
+                .await
+                .expect("plan query")
+                .collect()
+                .await
+                .expect("run query")
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+    };
+    assert_eq!(
+        ids("SELECT id FROM red_notes").await,
+        vec![1, 3, 4, 6, 7, 9]
+    );
+    assert_eq!(
+        ids("SELECT id FROM red_notes WHERE id > 3").await,
+        vec![4, 6, 7, 9]
+    );
+    assert_eq!(
+        ids("SELECT id FROM red_notes WHERE id > 3 AND random() < 2.0").await,
+        vec![4, 6, 7, 9]
+    );
+    let limited = ids("SELECT id FROM red_notes WHERE id > 3 LIMIT 2").await;
+    assert_eq!(limited.len(), 2);
+    assert!(
+        limited.iter().all(|id| [4, 6, 7, 9].contains(id)),
+        "{limited:?}"
+    );
+    let count = ctx
+        .sql("SELECT count(*) FROM red_notes WHERE id > 3")
+        .await
+        .expect("plan count")
+        .collect()
+        .await
+        .expect("run count");
+    assert_eq!(
+        count[0]
+            .column(0)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0),
+        4
+    );
+    let count = ctx
+        .sql("SELECT count(*) FROM red_notes")
+        .await
+        .expect("plan count")
+        .collect()
+        .await
+        .expect("run count");
+    assert_eq!(
+        count[0]
+            .column(0)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0),
+        6
+    );
+    // A TopK above the match: its dynamic filter may skip rows early, never the top ones.
+    let top = |sql: &'static str| {
+        let ctx = &ctx;
+        async move {
+            ctx.sql(sql)
+                .await
+                .expect("plan query")
+                .collect()
+                .await
+                .expect("run query")
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect::<Vec<i64>>()
+        }
+    };
+    assert_eq!(
+        top("SELECT id FROM red_notes ORDER BY id DESC LIMIT 2").await,
+        vec![9, 7]
+    );
+    assert_eq!(
+        top("SELECT id FROM red_notes WHERE id < 7 ORDER BY id LIMIT 3").await,
+        vec![1, 3, 4]
+    );
+    let plan = ctx
+        .sql("EXPLAIN SELECT id FROM red_notes ORDER BY id DESC LIMIT 2")
+        .await
+        .expect("plan explain")
+        .collect()
+        .await
+        .expect("run explain");
+    let plan = arrow::util::pretty::pretty_format_batches(&plan)
+        .expect("format plan")
+        .to_string();
+    // The TopK's dynamic filter reaches the match.
+    assert!(
+        plan.contains("NativeMatchExec") && plan.contains("pushed=1"),
+        "{plan}"
+    );
+    // Every file has column statistics, for file pruning and the sort order.
+    assert!(plan.contains("with_statistics=3"), "{plan}");
+    // One partition reads all three files in sort order, so the dynamic filter can rule out
+    // whole files after the first.
+    ctx.sql("SET datafusion.execution.target_partitions = 1")
+        .await
+        .expect("plan set")
+        .collect()
+        .await
+        .expect("set partitions");
+    assert_eq!(
+        top("SELECT id FROM red_notes ORDER BY id DESC LIMIT 2").await,
+        vec![9, 7]
+    );
+    assert_eq!(
+        top("SELECT id FROM red_notes ORDER BY id LIMIT 2").await,
+        vec![1, 3]
+    );
+    assert_eq!(
+        top("SELECT id FROM red_notes WHERE id > 3 ORDER BY id LIMIT 3").await,
+        vec![4, 6, 7]
     );
 }

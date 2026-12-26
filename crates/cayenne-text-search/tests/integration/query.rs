@@ -242,7 +242,7 @@ async fn query_matches_snapshot() {
             .expect("match query");
             let rows: Vec<(&str, u64)> = rows
                 .iter()
-                .map(|row| (row.file.as_str(), row.row))
+                .flat_map(|file| file.rows.iter().map(|&row| (&*file.file, row)))
                 .collect();
             assert_eq!(rows, addresses(&hits), "{query:?}, cached header: {cached}");
         }
@@ -326,7 +326,7 @@ async fn byte_normalized_bm25_ranks_visible_rows_and_breaks_ties_by_address() {
 }
 
 #[tokio::test]
-async fn skips_phrase_positions_for_rows_eliminated_by_required_terms() {
+async fn rejects_out_of_order_positions_in_a_posting() {
     let store = InMemory::new();
     let mut bytes = build_run(&[("a", &["red red blue", "red red"])]);
     let header = Header::decode(&bytes, bytes.len() as u64).expect("decode fixture header");
@@ -335,14 +335,12 @@ async fn skips_phrase_positions_for_rows_eliminated_by_required_terms() {
         .iter()
         .find(|entry| entry.term == "red")
         .expect("red postings");
-    let posting_start = usize::try_from(red.listings[0].bytes.start).expect("fixture offset");
-    let bad_start = u64::from_le_bytes(
-        bytes[posting_start + 40..posting_start + 48]
-            .try_into()
-            .expect("row 1 positions offset"),
-    );
-    let bad_start = usize::try_from(bad_start).expect("fixture offset");
-    bytes[bad_start + 8..bad_start + 16].copy_from_slice(&0_u64.to_le_bytes());
+    let list = usize::try_from(red.listings[0].bytes.start).expect("fixture offset")
+        ..usize::try_from(red.listings[0].bytes.end).expect("fixture offset");
+    // Per row: row delta, frequency, first position, position delta.
+    assert_eq!(&bytes[list.clone()], &[0, 2, 0, 1, 1, 2, 0, 1]);
+    // Row 1's second position repeats its first.
+    bytes[list.end - 1] = 0;
     let runs = [upload(&store, "run", bytes).await];
     let files = BTreeMap::from([(
         "a".to_owned(),
@@ -355,28 +353,29 @@ async fn skips_phrase_positions_for_rows_eliminated_by_required_terms() {
         files: &files,
         total_field_bytes: 19,
     };
-    assert_eq!(
-        addresses(&execute(&store, &runs, &snapshot, "\"red red\" AND blue", 5).await),
-        [("a", 0)],
-    );
     let request = SearchRequest::new("\"red red\"", "body", 5);
-    assert!(matches!(
-        search(
-            &store,
-            &headers(),
-            &runs,
-            &snapshot,
-            &mut analyzer(),
-            &request,
-            &TextSearchConfig::default()
-        )
-        .await,
-        Err(Error::Format {
-            source: cayenne_text_search::Error::InvalidRun {
-                reason: "positions out of order"
-            }
-        }),
-    ));
+    let error = search(
+        &store,
+        &headers(),
+        &runs,
+        &snapshot,
+        &mut analyzer(),
+        &request,
+        &TextSearchConfig::default(),
+    )
+    .await
+    .err();
+    assert!(
+        matches!(
+            error,
+            Some(Error::Format {
+                source: cayenne_text_search::Error::InvalidRun {
+                    reason: "positions out of order"
+                }
+            })
+        ),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
