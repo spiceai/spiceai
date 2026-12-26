@@ -93,12 +93,7 @@ impl DataConnector for FullTextConnector {
             dataset_attaches_stream(&self.inner_connector, dataset),
         )
         .map(|idx| idx as Arc<dyn TableProvider>)
-        .map_err(|e| DataConnectorError::InvalidConfiguration {
-            dataconnector: dataset.source().to_string(),
-            message: e.to_string(),
-            connector_component: dataset.into(),
-            source: e,
-        })
+        .map_err(|e| full_text_setup_error(dataset, e))
     }
 
     async fn read_write_provider(
@@ -119,12 +114,7 @@ impl DataConnector for FullTextConnector {
                     dataset_attaches_stream(&self.inner_connector, dataset),
                 )
                 .map(|idx| idx as Arc<dyn TableProvider>)
-                .map_err(|e| DataConnectorError::InvalidConfiguration {
-                    dataconnector: dataset.source().to_string(),
-                    message: e.to_string(),
-                    connector_component: dataset.into(),
-                    source: e,
-                }),
+                .map_err(|e| full_text_setup_error(dataset, e)),
             ),
             Some(Err(e)) => Some(Err(e)),
             None => None,
@@ -251,9 +241,80 @@ impl DataConnector for FullTextConnector {
     }
 }
 
+/// The error for a failure to add full-text search to `dataset`'s table.
+///
+/// Only a configuration that no retry changes is `InvalidConfiguration`, which the loader
+/// stops retrying and reports as the spicepod's to fix. A failure of the index's storage, such
+/// as a directory it cannot open or lock, clears once the directory is fixed, so the dataset
+/// is retried rather than refused.
+fn full_text_setup_error(
+    dataset: &DatasetSpec,
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> DataConnectorError {
+    let configuration = error
+        .downcast_ref::<search::generation::text_search::Error>()
+        .is_some_and(search::generation::text_search::Error::is_configuration_error);
+    if configuration {
+        DataConnectorError::InvalidConfiguration {
+            dataconnector: dataset.source().to_string(),
+            message: error.to_string(),
+            connector_component: dataset.into(),
+            source: error,
+        }
+    } else {
+        DataConnectorError::UnableToGetReadProvider {
+            dataconnector: dataset.source().to_string(),
+            connector_component: dataset.into(),
+            source: error,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key the index cannot use is the spicepod's to fix, so no retry is spent on it; an
+    /// index directory that cannot be opened can be fixed on disk, so the dataset is retried.
+    #[test]
+    fn only_a_key_the_index_cannot_use_is_a_configuration_error() {
+        let dataset = DatasetSpec::new("otlp:logs", datafusion::common::TableReference::bare("l"));
+        let refused = full_text_setup_error(
+            &dataset,
+            Box::new(search::generation::text_search::Error::NoPrimaryKey),
+        );
+        assert!(!refused.is_retriable(), "{refused}");
+        assert_eq!(
+            refused.to_string(),
+            "Cannot setup the dataset l (otlp) with an invalid configuration. Full text search requires a primary key, and the table did not have one."
+        );
+
+        let unopened = full_text_setup_error(
+            &dataset,
+            Box::new(
+                search::generation::text_search::Error::InvalidIndexingError {
+                    source: Box::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                    context: "Failed to open the directory".to_string(),
+                },
+            ),
+        );
+        assert!(unopened.is_retriable(), "{unopened}");
+        let stale = full_text_setup_error(
+            &dataset,
+            Box::new(
+                search::generation::text_search::Error::PersistedIndexMissingColumns {
+                    path: "/data/fts".to_string(),
+                    columns: vec!["body".to_string()],
+                },
+            ),
+        );
+        assert!(stale.is_retriable(), "{stale}");
+        let directory = full_text_setup_error(
+            &dataset,
+            Box::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        );
+        assert!(directory.is_retriable(), "{directory}");
+    }
     use arrow::array::record_batch;
     use arrow::util::pretty::pretty_format_batches;
     use datafusion::datasource::MemTable;

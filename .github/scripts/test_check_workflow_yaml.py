@@ -1,9 +1,13 @@
 """Unit tests for check_workflow_yaml.py."""
+import json
 import os
+import shlex
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check_workflow_yaml  # noqa: E402
@@ -785,6 +789,59 @@ class DiscoveryTest(unittest.TestCase):
 
 
 class RepositoryTest(unittest.TestCase):
+    def test_gemma_smoke_covers_both_model_endpoints(self):
+        """A valid workflow can still drop a model or run only the offline suite."""
+        root = Path(__file__).resolve().parents[2]
+        workflow = yaml.safe_load((root / ".github/workflows/e2e_test_ci.yml").read_text())
+        scenario = "test/spicescript/live/gemma.yaml"
+        steps = workflow["jobs"]["test_macos"]["steps"]
+        gemma = next((step for step in steps if step.get("id") == "gemma"), None)
+        self.assertIsNotNone(gemma, f"The macOS E2E job must run {scenario}")
+        self.assertFalse(gemma.get("continue-on-error"))
+        self.assertEqual(gemma["if"], "${{ !cancelled() && steps.spicescript.outcome == 'success' }}")
+        commands = gemma["run"].replace("\\\n", " ").splitlines()
+        # Only this step has this shape. Check the invocation, not a path
+        # printed by echo or a comment, and require the result check.
+        program = "$RUNNER_TEMP/spicescript-bin/testoperator"
+        self.assertEqual(shlex.split(commands[0]), ["chmod", "+x", program])
+        run = shlex.split(commands[1])
+        self.assertEqual(run[:2], [program, "script"])
+        self.assertEqual(run[-1], scenario)
+        self.assertIn("--require-all-env", run)
+        self.assertFalse(any(arg.startswith(("--only-tag", "--exclude-tag")) for arg in run))
+        result = next(line for line in commands[2:] if not line.strip().startswith("#"))
+        self.assertTrue(result.startswith("jq -e "))
+        script = yaml.safe_load((root / scenario).read_text())
+        self.assertNotIn("manual", script.get("tags", []))
+        self.assertTrue(any("query" in step for step in script["steps"]))
+        requests = {
+            step["http"]["path"]: step
+            for step in script["steps"]
+            if "http" in step
+        }
+        for endpoint, component, repo, pointer in [
+            ("/v1/chat/completions", "models", "google/gemma-4-", "/choices/0/message/content"),
+            ("/v1/embeddings", "embeddings", "google/embeddinggemma-2:", "/data/0/embedding/0"),
+        ]:
+            with self.subTest(endpoint=endpoint):
+                model = script["spicepod"][component][0]
+                request = requests[endpoint]
+                self.assertEqual(request["http"]["method"], "POST")
+                self.assertEqual(json.loads(request["http"]["body"])["model"], model["name"])
+                self.assertEqual(request["expect"]["status"], 200)
+                self.assertIn(repo, model["from"])
+                checks = {item["pointer"]: item for item in request["expect"]["json"]}
+                if component == "models":
+                    self.assertEqual(checks[pointer]["matches"], r"^\s*703\s*$")
+                    self.assertEqual(checks["/choices/0/finish_reason"]["equals"], "stop")
+                else:
+                    # Sentence Transformers, first component of the Tokyo document.
+                    lower, upper = checks[pointer]["above"], checks[pointer]["below"]
+                    self.assertLess(lower, 0.029026862)
+                    self.assertGreater(upper, 0.029026862)
+                    self.assertLessEqual(upper - lower, 4.01e-6)
+                    self.assertEqual(checks["/data/0/embedding"]["length"], 768)
+
     def test_this_repositorys_definitions_are_all_well_formed(self):
         """Regression test for #12181: cargo_deny_advisories.yml must parse."""
         github_dir = Path(__file__).resolve().parents[1]

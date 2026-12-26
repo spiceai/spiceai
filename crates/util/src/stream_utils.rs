@@ -93,6 +93,23 @@ pub fn sort_stream(
     )
 }
 
+/// [`sort_stream`] by an `ordering` the caller built, so its columns are
+/// resolved by schema index rather than by name.
+///
+/// # Errors
+///
+/// Returns an error if the sort execution fails.
+pub fn sort_stream_by(
+    stream: SendableRecordBatchStream,
+    ordering: LexOrdering,
+    context: &Arc<TaskContext>,
+) -> Result<SendableRecordBatchStream> {
+    execute_stream(
+        sort_plan_by(stream_plan(stream), ordering, context)?,
+        Arc::clone(context),
+    )
+}
+
 /// Wrap `stream` as a one-partition, bounded `ExecutionPlan` that yields it, so
 /// plan operators (repartitioning, projection, [`sort_plan`]) can be layered on
 /// top. The plan executes once.
@@ -138,6 +155,20 @@ pub fn sort_plan(
     let Some(ordering) = build_lex_ordering(&input.schema(), sort_columns) else {
         return Ok(input);
     };
+    sort_plan_by(input, ordering, context)
+}
+
+/// [`sort_plan`] by an `ordering` the caller built, so its columns are resolved
+/// by schema index rather than by name.
+///
+/// # Errors
+///
+/// Returns an error if the repartitioning cannot be built.
+pub fn sort_plan_by(
+    input: Arc<dyn ExecutionPlan>,
+    ordering: LexOrdering,
+    context: &TaskContext,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let already_ordered = input
         .properties()
         .equivalence_properties()
@@ -153,15 +184,13 @@ pub fn sort_plan(
     } else if partitions > 1 && partitions <= max_sort_partitions(context) {
         tracing::debug!(
             partitions,
-            "Sorting data by columns {:?} using a DataFusion SortExec per partition and SortPreservingMergeExec",
-            sort_columns
+            "Sorting data by {ordering} using a DataFusion SortExec per partition and SortPreservingMergeExec"
         );
         Arc::new(SortExec::new(ordering.clone(), input).with_preserve_partitioning(true))
     } else {
         tracing::debug!(
             partitions,
-            "Sorting data by columns {:?} using one DataFusion SortExec",
-            sort_columns
+            "Sorting data by {ordering} using one DataFusion SortExec"
         );
         let input: Arc<dyn ExecutionPlan> = if partitions > 1 {
             Arc::new(CoalescePartitionsExec::new(input))
@@ -252,6 +281,28 @@ pub fn write_sort_bytes(context: &TaskContext) -> usize {
         .execution
         .sort_spill_reservation_bytes
         .saturating_add(WRITE_SORT_WORKING_BYTES)
+}
+
+/// The most a write's sort reserves for its measured input, on top of
+/// [`write_sort_bytes`] (see [`write_sort_bytes_for`]): room to keep an input
+/// of half this in memory. A larger input reserves [`write_sort_bytes`] and
+/// spills past it.
+pub const MAX_MEASURED_WRITE_SORT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The memory a write's sort reserves when its input is known to hold
+/// `input_bytes` in memory: [`write_sort_bytes`] plus twice the input, since
+/// the sort charges each batch it buffers at its size plus its sliced size
+/// (`DataFusion`'s `get_reserved_bytes_for_record_batch`), so the sort keeps
+/// all of it in memory instead of spilling it. An input past half of
+/// [`MAX_MEASURED_WRITE_SORT_BYTES`], or of unknown size (`None`), reserves
+/// [`write_sort_bytes`].
+#[must_use]
+pub fn write_sort_bytes_for(context: &TaskContext, input_bytes: Option<u64>) -> usize {
+    let input = input_bytes
+        .map(|bytes| bytes.saturating_mul(2))
+        .filter(|bytes| *bytes <= MAX_MEASURED_WRITE_SORT_BYTES)
+        .map_or(0, |bytes| usize::try_from(bytes).unwrap_or(0));
+    write_sort_bytes(context).saturating_add(input)
 }
 
 /// How many of its widest input batch a sort needs to hold at once to make
@@ -934,6 +985,23 @@ mod tests {
 
     fn create_task_context() -> Arc<TaskContext> {
         Arc::new(TaskContext::default())
+    }
+
+    /// A measured input adds twice its size to the base reservation while
+    /// that fits [`MAX_MEASURED_WRITE_SORT_BYTES`]; a larger or unmeasured one
+    /// reserves the base, since part of the input would spill either way.
+    #[test]
+    fn a_measured_write_sort_reserves_twice_its_input_up_to_the_cap() {
+        let context = create_task_context();
+        let base = write_sort_bytes(&context);
+        let cap = usize::try_from(MAX_MEASURED_WRITE_SORT_BYTES).expect("cap fits usize");
+        let half = MAX_MEASURED_WRITE_SORT_BYTES / 2;
+        assert_eq!(write_sort_bytes_for(&context, None), base);
+        assert_eq!(write_sort_bytes_for(&context, Some(0)), base);
+        assert_eq!(write_sort_bytes_for(&context, Some(1)), base + 2);
+        assert_eq!(write_sort_bytes_for(&context, Some(half)), base + cap);
+        assert_eq!(write_sort_bytes_for(&context, Some(half + 1)), base);
+        assert_eq!(write_sort_bytes_for(&context, Some(u64::MAX)), base);
     }
 
     #[tokio::test]

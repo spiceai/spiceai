@@ -17,7 +17,7 @@ limitations under the License.
 use async_openai::{
     error::OpenAIError,
     types::chat::{
-        ChatChoice, ChatChoiceStream, ChatCompletionMessageToolCall,
+        ChatChoice, ChatChoiceLogprobs, ChatChoiceStream, ChatCompletionMessageToolCall,
         ChatCompletionMessageToolCalls, ChatCompletionResponseMessage,
         ChatCompletionResponseStream, ChatCompletionStreamResponseDelta,
         CreateChatCompletionResponse, CreateChatCompletionStreamResponse, FunctionCall,
@@ -59,7 +59,7 @@ pub async fn accumulate(
         .await
 }
 
-#[expect(deprecated, clippy::cast_possible_truncation)]
+#[expect(deprecated)]
 pub fn fold_completion_stream(
     acc: &mut CreateChatCompletionResponse,
     stream: &CreateChatCompletionStreamResponse,
@@ -79,32 +79,40 @@ pub fn fold_completion_stream(
         acc.usage = Some(usage.clone());
     }
 
-    // On the first call, infer `n` choices and initialise default [`ChatChoice`]s.
-    if acc.choices.is_empty() && !stream.choices.is_empty() {
-        acc.choices = (0..stream.choices.len())
-            .map(|i| ChatChoice {
-                index: i as u32,
-                finish_reason: None,
-                logprobs: None,
-                message: ChatCompletionResponseMessage {
-                    reasoning_content: None,
-                    content: None,
-                    refusal: None,
-                    tool_calls: None,
-                    annotations: None,
-                    function_call: None,
-                    role: async_openai::types::chat::Role::User,
-                    audio: None,
-                },
-            })
-            .collect();
+    // A stream with several choices can send each in chunks of its own, so each chunk's choice
+    // updates the choice with its index, in index order.
+    for update in &stream.choices {
+        let position = acc.choices.partition_point(|c| c.index < update.index);
+        if acc
+            .choices
+            .get(position)
+            .is_none_or(|c| c.index != update.index)
+        {
+            acc.choices.insert(position, empty_choice(update.index));
+        }
+        if let Some(choice) = acc.choices.get_mut(position) {
+            update_chat_choice(choice, update);
+        }
     }
+}
 
-    // Zip over the choices and update each one.
-    acc.choices
-        .iter_mut()
-        .zip(&stream.choices)
-        .for_each(|(c, s)| update_chat_choice(c, s));
+#[expect(deprecated, reason = "`function_call` is a field of the message")]
+fn empty_choice(index: u32) -> ChatChoice {
+    ChatChoice {
+        index,
+        finish_reason: None,
+        logprobs: None,
+        message: ChatCompletionResponseMessage {
+            reasoning_content: None,
+            content: None,
+            refusal: None,
+            tool_calls: None,
+            annotations: None,
+            function_call: None,
+            role: async_openai::types::chat::Role::Assistant,
+            audio: None,
+        },
+    }
 }
 
 #[expect(
@@ -130,8 +138,28 @@ fn update_chat_choice(acc: &mut ChatChoice, update: &ChatChoiceStream) {
     } = update;
 
     acc.index = *index;
-    acc.finish_reason.clone_from(finish_reason);
-    acc.logprobs.clone_from(logprobs);
+    if finish_reason.is_some() {
+        acc.finish_reason.clone_from(finish_reason);
+    }
+    // Each chunk carries the log probabilities of its own tokens.
+    if let Some(update) = logprobs {
+        let logprobs = acc.logprobs.get_or_insert(ChatChoiceLogprobs {
+            content: None,
+            refusal: None,
+        });
+        if let Some(tokens) = &update.content {
+            logprobs
+                .content
+                .get_or_insert_with(Vec::new)
+                .extend(tokens.iter().cloned());
+        }
+        if let Some(tokens) = &update.refusal {
+            logprobs
+                .refusal
+                .get_or_insert_with(Vec::new)
+                .extend(tokens.iter().cloned());
+        }
+    }
     if let Some(role) = role {
         acc.message.role.clone_from(role);
     }
@@ -223,6 +251,51 @@ pub mod tests {
         let message = &accumulate(stream).await.expect("a valid stream").choices[0].message;
         assert_eq!(message.reasoning_content.as_deref(), Some("17 + 25 is 42."));
         assert_eq!(message.content.as_deref(), Some("42"));
+    }
+
+    /// A stream with several choices sends each in its own chunks, told apart by `index`, and
+    /// the log probability of each token in the chunk that carries the token. The folded
+    /// response keeps each choice apart and every token's log probability, as a response that
+    /// is not streamed does.
+    #[tokio::test]
+    async fn a_folded_stream_keeps_each_choice_and_every_logprob() {
+        let logprob = |token: &str| json!({"token": token, "logprob": -0.5, "bytes": null, "top_logprobs": []});
+        let parts = [
+            json!({"index":0,"delta":{"role":"assistant","content":"Hel"},"logprobs":{"content":[logprob("Hel")]}}),
+            json!({"index":1,"delta":{"role":"assistant","content":"Bon"},"logprobs":{"content":[logprob("Bon")]}}),
+            json!({"index":0,"delta":{"content":"lo"},"logprobs":{"content":[logprob("lo")]}}),
+            json!({"index":1,"delta":{"content":"jour"},"logprobs":{"content":[logprob("jour")]}}),
+            json!({"index":0,"delta":{},"finish_reason":"stop"}),
+            json!({"index":1,"delta":{},"finish_reason":"stop"}),
+        ];
+        let stream: ChatCompletionResponseStream =
+            Box::pin(futures::stream::iter(parts.into_iter().map(|choice| {
+                serde_json::from_value::<CreateChatCompletionStreamResponse>(json!({
+                    "id": "chatcmpl-1", "created": 1, "model": "m",
+                    "object": "chat.completion.chunk", "choices": [choice],
+                }))
+                .map_err(|e| OpenAIError::InvalidArgument(e.to_string()))
+            })));
+        let response = accumulate(stream).await.expect("a valid stream");
+        let texts: Vec<(u32, Option<&str>)> = response
+            .choices
+            .iter()
+            .map(|choice| (choice.index, choice.message.content.as_deref()))
+            .collect();
+        assert_eq!(texts, [(0, Some("Hello")), (1, Some("Bonjour"))]);
+        let tokens: Vec<Vec<&str>> = response
+            .choices
+            .iter()
+            .map(|choice| {
+                choice
+                    .logprobs
+                    .iter()
+                    .flat_map(|logprobs| logprobs.content.iter().flatten())
+                    .map(|token| token.token.as_str())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(tokens, [vec!["Hel", "lo"], vec!["Bon", "jour"]]);
     }
 
     /// A chunk without reasoning carries no `reasoning_content` at all, never a `null` a client

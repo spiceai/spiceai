@@ -25,6 +25,11 @@ pub mod snapshot;
 pub mod sqlite;
 pub(crate) mod state_reader;
 
+/// The folder of a table's directory the object-native metastore stores the
+/// table's blobs in (schema, statistics, NDV sketches, PK index, cold files'
+/// statistics and bloom filters), each under a name unique to its upload.
+pub(crate) const BLOB_DIR: &str = "blobs";
+
 use std::collections::HashSet;
 use std::fmt::Display;
 

@@ -438,6 +438,13 @@ fn declare_vortex_parallelism() {
     }
 }
 
+/// Frees the models the runtime's own engines still hold, for a process about to exit: ggml
+/// aborts one that exits with memory allocated on an Apple GPU.
+pub fn unload_models() {
+    #[cfg(feature = "llamacpp")]
+    llms_llamacpp::unload_all();
+}
+
 /// Run the runtime. `open_file_limit` is what raising the open file limit at
 /// startup did, logged once the runtime's subscriber is installed.
 pub async fn run(
@@ -504,9 +511,7 @@ pub async fn run(
 
     if !is_executor {
         // Resolve immediately from the local spicepod (or use default).
-        let config = runtime_config
-            .map(|rt| rt.telemetry.clone())
-            .unwrap_or_default();
+        let config = runtime_config.map_or_default(|rt| rt.telemetry.clone());
         if let Some(exporter) = &config.otel_exporter {
             runtime::otel_push_exporter::validate_exporter(exporter)
                 .map_err(|message| Error::InvalidOtelExporter { message })?;
@@ -636,7 +641,9 @@ pub async fn run(
     // task-history layer is built from the `DataFusion` the runtime returns.
     // Without a window subscriber the build's own warnings — the coordinated
     // accelerator memory budget, invalid `runtime.query.*` values — are dropped.
-    let rt = in_tracing_context_async(builder.build()).await;
+    let rt = in_tracing_context_async(builder.try_build())
+        .await
+        .context(UnableToCreateBackendSnafu)?;
 
     // `logs` in `runtime.telemetry.otel_exporter.signals` also sends the log to
     // the exporter's endpoint. An executor learns that setting from the
@@ -662,6 +669,11 @@ pub async fn run(
     )
     .await
     .context(UnableToInitializeTracingSnafu)?;
+    if rt.zero_data_retention().is_enabled() {
+        tracing::info!(
+            "Zero data retention: enabled. Task history, traces, logs, and caches keep no request content."
+        );
+    }
 
     if let (Some(sink), Some(exporter)) = (&otel_logs_sink, &otel_logs_config) {
         start_otel_logs(
@@ -707,15 +719,15 @@ pub async fn run(
         Some("sql_engine") | None => {
             // This needs to be created after tracing is set up, or else task_history events aren't emitted.
             //
-            // A pod that streams CDC changes or ingests OTLP logs runs its analytical
-            // queries at nice 5, so on a saturated host ingest writes, key lookups and
-            // the HTTP/gRPC runtime (nice 0) keep running promptly while analytics take
-            // the CPU they leave, and compaction and refresh (nice 10) still yield to
-            // analytics.
-            let ingests_otlp_logs = runtime::builder::ingests_otlp_logs(app.as_ref());
+            // A pod that streams CDC changes or ingests OTLP logs or traces runs its
+            // analytical queries at nice 5, so on a saturated host ingest writes, key
+            // lookups and the HTTP/gRPC runtime (nice 0) keep running promptly while
+            // analytics take the CPU they leave, and compaction and refresh (nice 10) still
+            // yield to analytics.
+            let ingests_otlp_records = runtime::builder::ingests_otlp_records(app.as_ref());
             let cpu_runtime =
-                if runtime::builder::streams_cdc_changes(app.as_ref()) || ingests_otlp_logs {
-                    if ingests_otlp_logs {
+                if runtime::builder::streams_cdc_changes(app.as_ref()) || ingests_otlp_records {
+                    if ingests_otlp_records {
                         runtime::builder::warm_global_rayon_pool();
                     }
                     ManagedTokioRuntime::builder().with_nice(5).build()
@@ -726,6 +738,16 @@ pub async fn run(
                 .context(UnableToInitializeDatafusionTokioRuntimeSnafu)?;
 
             rt.datafusion().set_cpu_runtime(cpu_runtime);
+
+            if ingests_otlp_records {
+                let ingest_runtime = ManagedTokioRuntime::builder()
+                    .with_thread_name("otlp-ingest")
+                    .with_worker_threads(cpu_budget::cpu_budget().ingest_runtime_worker_threads())
+                    .build()
+                    .boxed()
+                    .context(UnableToInitializeDatafusionTokioRuntimeSnafu)?;
+                rt.datafusion().set_ingest_runtime(ingest_runtime);
+            }
 
             // Queries that read a bounded set of rows by primary key run on their own
             // runtime, so a lookup does not queue behind the analytical queries
@@ -897,6 +919,12 @@ pub async fn run(
         }
         tokio_handles.push(("main", Handle::current()));
         telemetry::register_tokio_runtime_metrics(tokio_handles);
+
+        telemetry::register_data_retention_metric(if rt.zero_data_retention().is_enabled() {
+            "zero"
+        } else {
+            "standard"
+        });
 
         // The CPU entitlement every one of those pools was sized from.
         // `tokio_runtime_workers` above is the cross-check.
@@ -1428,6 +1456,28 @@ impl DeploymentNote {
     }
 }
 
+async fn executor_spicepod(path: &Path) -> Result<Option<App>> {
+    match AppBuilder::build_from_path(path).await {
+        Ok(app) => Ok(Some(app)),
+        // An executor can use an instance directory without a local manifest.
+        // A missing dependency or a dangling manifest symlink must still fail.
+        Err(error)
+            if error.is_spicepod_missing()
+                && path.is_dir()
+                && ["spicepod.yaml", "spicepod.yml"].iter().all(|file| {
+                    path.join(file)
+                        .symlink_metadata()
+                        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                }) =>
+        {
+            Ok(None)
+        }
+        Err(source) => Err(Error::UnableToConstructSpiceApp {
+            source: Box::new(source),
+        }),
+    }
+}
+
 /// Load the spicepod and apply `--set-runtime` overrides.
 ///
 /// Called from `main` before the multi-thread runtime is built, so
@@ -1450,7 +1500,7 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
         // limits, telemetry) while using a default App for datasets/catalogs (those come from
         // the scheduler via the cluster protocol).
         if let Some(ref path) = args.spicepod
-            && let Ok(built_app) = AppBuilder::build_from_path(path.clone()).await
+            && let Some(built_app) = executor_spicepod(path).await?
         {
             let mut app = App::default();
             // Retain local Flight, telemetry, and CPU config. An executor is the
@@ -1460,7 +1510,15 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
             app.runtime.flight = built_app.runtime.flight;
             app.runtime.telemetry = built_app.runtime.telemetry;
             app.runtime.cpu = built_app.runtime.cpu;
-            app.runtime = apply_overrides(app.runtime, &args.set_runtime)?;
+            // Task history, traces and logs are built from it before the scheduler's app arrives.
+            app.runtime.zero_data_retention = built_app.runtime.zero_data_retention;
+            if app.runtime.zero_data_retention.is_enabled() {
+                app.runtime.task_history.captured_context =
+                    built_app.runtime.task_history.captured_context;
+                app.runtime.caching.search_results = built_app.runtime.caching.search_results;
+                app.runtime.caching.embeddings = built_app.runtime.caching.embeddings;
+            }
+            apply_app_overrides(&mut app, &args.set_runtime)?;
             tracing::info!("Starting as a cluster executor with runtime config from spicepod.");
             return Ok(AppBundle {
                 app: Some(Arc::new(app)),
@@ -1474,7 +1532,7 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
             "Starting as a cluster executor, without a Spicepod. The runtime will initialize its components upon joining the cluster."
         );
         let mut app = App::default();
-        app.runtime = apply_overrides(app.runtime, &args.set_runtime)?;
+        apply_app_overrides(&mut app, &args.set_runtime)?;
         return Ok(AppBundle {
             app: Some(Arc::new(app)),
             spicepod_load_error: None,
@@ -1513,7 +1571,7 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
         .await
         {
             Ok(mut app) => {
-                app.runtime = apply_overrides(app.runtime, &args.set_runtime)?;
+                apply_app_overrides(&mut app, &args.set_runtime)?;
                 deployment_note = Some(cloud_managed_deployed_note(
                     local_manifest,
                     deployed.path.clone(),
@@ -1544,7 +1602,7 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
 
     let app: Option<Arc<App>> = match AppBuilder::build_from_path(spicepod_path.clone()).await {
         Ok(mut app) => {
-            app.runtime = apply_overrides(app.runtime, &args.set_runtime)?;
+            apply_app_overrides(&mut app, &args.set_runtime)?;
             // A cloud-managed instance with no deployment yet serves this
             // manifest only until the first deployment replaces it; the local
             // file is not part of the app, so it has to be copied into Spice
@@ -1570,7 +1628,7 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
                     None
                 } else {
                     let mut app = wait_for_valid_spicepod(&spicepod_path, &e).await?;
-                    app.runtime = apply_overrides(app.runtime, &args.set_runtime)?;
+                    apply_app_overrides(&mut app, &args.set_runtime)?;
                     Some(Arc::new(app))
                 }
             // `take()` cannot lose a note here: the `Loaded` case returned
@@ -1597,7 +1655,7 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
                 // "run spice init" guidance that does not apply here.
                 deployment_note = Some(DeploymentNote::NoSpicepod);
                 let mut app = App::default();
-                app.runtime = apply_overrides(app.runtime, &args.set_runtime)?;
+                apply_app_overrides(&mut app, &args.set_runtime)?;
                 Some(Arc::new(app))
             } else {
                 // In normal mode, fail immediately if spicepod cannot be loaded
@@ -1639,14 +1697,12 @@ async fn resolve_otel_headers(
 
 /// `runtime.telemetry.properties` as resource attributes.
 fn telemetry_properties(properties: Option<&HashMap<String, String>>) -> Vec<KeyValue> {
-    properties
-        .map(|properties| {
-            properties
-                .iter()
-                .map(|(k, v)| KeyValue::new(k.clone(), v.clone()))
-                .collect()
-        })
-        .unwrap_or_default()
+    properties.map_or_default(|properties| {
+        properties
+            .iter()
+            .map(|(k, v)| KeyValue::new(k.clone(), v.clone()))
+            .collect()
+    })
 }
 
 /// The resource every exported signal describes this process with.
@@ -1927,6 +1983,30 @@ fn should_warn_telemetry_disabled_setting_ignored(
     }
 }
 
+/// Applies `--set-runtime` overrides to `app`. An override can turn on
+/// `runtime.zero_data_retention: enabled` after the Spicepod loaded, so the components are checked
+/// against it again.
+fn apply_app_overrides(app: &mut App, overrides: &[(String, String)]) -> Result<()> {
+    app.runtime = apply_overrides(app.runtime.clone(), overrides)?;
+    if app.runtime.zero_data_retention.is_enabled() {
+        let conflicts = app::zero_data_retention_conflicts(
+            &app.models,
+            &app.embeddings,
+            &app.rerankers,
+            &app.datasets,
+            &app.tools,
+        );
+        if !conflicts.is_empty() {
+            return Err(Error::UnableToConstructSpiceApp {
+                source: Box::new(app::Error::ZeroDataRetentionConflict {
+                    message: conflicts.join("\n"),
+                }),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn apply_overrides(
     runtime_config: SpicepodRuntime,
     overrides: &[(String, String)],
@@ -2132,6 +2212,145 @@ mod tests {
 
         let args = Args::parse_from(["spiced"]);
         assert!(!tolerates_missing_spicepod(&args, &error, false));
+    }
+
+    #[tokio::test]
+    async fn executor_accepts_an_empty_directory_and_applies_overrides() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let args = Args::parse_from([
+            "spiced",
+            "--scheduler-address",
+            "http://127.0.0.1:50051",
+            "--set-runtime",
+            "zero_data_retention=enabled",
+            dir.path().to_str().expect("path"),
+        ]);
+        let app = super::build_app(&args)
+            .await
+            .expect("empty executor directory")
+            .app
+            .expect("executor app");
+        assert!(app.runtime.zero_data_retention.is_enabled());
+
+        let path = dir.path().join("spicepod.yml");
+        assert!(matches!(
+            super::executor_spicepod(&path).await,
+            Err(super::Error::UnableToConstructSpiceApp { .. })
+        ));
+        std::fs::write(&path, "runtime: [").expect("write");
+        assert!(matches!(
+            super::build_app(&args).await,
+            Err(super::Error::UnableToConstructSpiceApp { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn executor_rejects_a_dangling_manifest_symlink() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::os::unix::fs::symlink("missing.yaml", dir.path().join("spicepod.yaml"))
+            .expect("symlink");
+        assert!(matches!(
+            super::executor_spicepod(dir.path()).await,
+            Err(super::Error::UnableToConstructSpiceApp { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn executor_enforces_its_spicepod_without_overrides() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("spicepod.yaml");
+        let args = Args::parse_from([
+            "spiced",
+            "--scheduler-address",
+            "http://127.0.0.1:50051",
+            dir.path().to_str().expect("path"),
+        ]);
+        let spicepod = "version: v1\nkind: Spicepod\nname: executor\nruntime:\n";
+        std::fs::write(&path, format!("{spicepod}  zero_data_retention: enabled\n"))
+            .expect("write");
+        let app = super::build_app(&args)
+            .await
+            .expect("load")
+            .app
+            .expect("executor app");
+        assert!(app.runtime.zero_data_retention.is_enabled());
+        assert_eq!(
+            app.runtime.task_history.captured_context.as_ref(),
+            "redacted"
+        );
+        assert!(
+            app.runtime
+                .caching
+                .search_results
+                .as_ref()
+                .is_some_and(|c| !c.enabled)
+        );
+        assert!(
+            app.runtime
+                .caching
+                .embeddings
+                .as_ref()
+                .is_some_and(|c| !c.enabled)
+        );
+
+        for invalid in ["zero_data_retention: true", "data_retention: zero"] {
+            std::fs::write(&path, format!("{spicepod}  {invalid}\n")).expect("write");
+            assert!(
+                matches!(
+                    super::build_app(&args).await,
+                    Err(super::Error::UnableToConstructSpiceApp { .. })
+                ),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_retention_override_checks_the_loaded_models() {
+        let mut app = AppBuilder::new("zdr").build();
+        app.models.push(app::spicepod::component::model::Model::new(
+            "openai:gpt-5-mini",
+            "gpt",
+        ));
+        let error = apply_app_overrides(
+            &mut app,
+            &[("zero_data_retention".to_string(), "enabled".to_string())],
+        )
+        .expect_err("the override must not skip the model check");
+        assert!(
+            error.to_string().contains(
+                "Model 'gpt' sends requests to openai, and runtime.zero_data_retention is enabled."
+            ),
+            "{error}"
+        );
+
+        let mut app = AppBuilder::new("zdr").build();
+        apply_app_overrides(
+            &mut app,
+            &[("zero_data_retention".to_string(), "enabled".to_string())],
+        )
+        .expect("an app with no hosted model takes the override");
+        assert!(app.runtime.zero_data_retention.is_enabled());
+    }
+
+    #[tokio::test]
+    async fn a_zero_retention_spicepod_with_a_hosted_model_fails_to_load() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("spicepod.yaml"),
+            "version: v1\nkind: Spicepod\nname: zdr\nruntime:\n  zero_data_retention: enabled\nmodels:\n  - from: openai:gpt-5-mini\n    name: gpt\n",
+        )
+        .expect("write spicepod");
+        let error = AppBuilder::build_from_path(dir.path())
+            .await
+            .expect_err("a hosted model without params.zero_data_retention must fail the load");
+        assert!(
+            error.to_string().starts_with(
+                "Model 'gpt' sends requests to openai, and runtime.zero_data_retention is enabled."
+            ),
+            "{error}"
+        );
     }
 
     #[tokio::test]

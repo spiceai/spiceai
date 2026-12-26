@@ -1,5 +1,5 @@
 name: refresh-schedules-keep-running
-duration: 61s
+duration: 60s
 description: >
   Timed refreshes and cron workers keep running through failures, bursts and
   waits. A `refresh_cron` dataset whose first load failed (the source was down)
@@ -51,7 +51,9 @@ steps:
   # later tick once the source is back.
   - stop-source: src
   - start: { ready: false }
+  # HTTP answers before the first load has failed.
   - assert-status: { dataset: cron_t, status: Error }
+    eventually: 30s
   - start-source: src
   - query: SELECT id, v FROM cron_t
     oracle-sql: SELECT id, v FROM t

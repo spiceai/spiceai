@@ -1254,6 +1254,13 @@ mod tests {
 
     /// `batches` as sorted text rows.
     fn rows_of(batches: &[datafusion::arrow::array::RecordBatch]) -> Rows {
+        let mut rows = rows_in_order(batches);
+        rows.sort();
+        rows
+    }
+
+    /// `batches` as text rows, in the order they hold them.
+    fn rows_in_order(batches: &[datafusion::arrow::array::RecordBatch]) -> Rows {
         use datafusion::arrow::array::{Array, AsArray};
         use datafusion::arrow::compute::cast;
 
@@ -1276,7 +1283,6 @@ mod tests {
                 );
             }
         }
-        rows.sort();
         rows
     }
 
@@ -1537,8 +1543,10 @@ mod tests {
     /// Regression test for #17396: unparsing is top-down, and each row limit was
     /// written over the one already on the query, so `LIMIT 3 OFFSET 2` over
     /// `LIMIT 5` came out as `LIMIT 5 OFFSET 2` and returned five rows. Stacked
-    /// limits are merged, and a limit that runs before another clause is refused.
-    /// Guards the fork's row-limit fix (spiceai/datafusion#331).
+    /// limits are merged, and a limit that runs before another clause reads its
+    /// rows from a named derived table (spiceai/datafusion#269), so the outer
+    /// clause cannot decide which rows the limit keeps. Guards the fork's
+    /// row-limit fixes (spiceai/datafusion#331, spiceai/datafusion#269).
     #[tokio::test]
     async fn stacked_row_limits_return_the_plans_rows() {
         let a: &[&str] = &["1", "2", "3", "4", "5", "6", "7", "8"];
@@ -1569,6 +1577,33 @@ mod tests {
                     .expect("build"),
             ),
             (
+                // A sort over a limit runs after it. One `SELECT` cannot state that,
+                // because its `ORDER BY` would decide which rows the `LIMIT` keeps,
+                // so the limited rows come from a derived table.
+                "ORDER BY id DESC over LIMIT 3 over ORDER BY id ASC",
+                sorted()
+                    .limit(0, Some(3))
+                    .expect("limit")
+                    .sort(vec![col("a.id").sort(false, false)])
+                    .expect("outer sort")
+                    .build()
+                    .expect("build"),
+            ),
+            (
+                // Rows are compared as sets, so the outer limit is what makes a
+                // lost outer sort visible: it keeps 3 and 2, not 1 and 2.
+                "LIMIT 2 over ORDER BY id DESC over LIMIT 3 over ORDER BY id ASC",
+                sorted()
+                    .limit(0, Some(3))
+                    .expect("limit")
+                    .sort(vec![col("a.id").sort(false, false)])
+                    .expect("outer sort")
+                    .limit(0, Some(2))
+                    .expect("outer limit")
+                    .build()
+                    .expect("build"),
+            ),
+            (
                 "UNION ALL of (a LIMIT 1) and b",
                 LogicalPlanBuilder::from(
                     sorted()
@@ -1587,25 +1622,6 @@ mod tests {
         for (shape, plan) in &shapes {
             assert_unparsed_sql_returns_the_plans_rows(shape, plan, &tables).await;
         }
-
-        // A sort over a limit runs after it, which one `SELECT` cannot state:
-        // its `ORDER BY` would decide which rows the `LIMIT` keeps.
-        let sort_over_limit = sorted()
-            .limit(0, Some(3))
-            .expect("limit")
-            .sort(vec![col("a.id").sort(false, false)])
-            .expect("outer sort")
-            .build()
-            .expect("build");
-        let error = Unparser::new(&DefaultDialect {})
-            .plan_to_sql(&sort_over_limit)
-            .expect_err("a sort over a limit has no single-SELECT spelling");
-        assert!(
-            error
-                .to_string()
-                .contains("Unparsing a row limit below another row limit or sort"),
-            "refused for another reason: {error}"
-        );
     }
 
     /// Regression test for #17399: a join input that projects a filtered scan
@@ -1686,6 +1702,271 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `SQLite` flattens a derived table into the query that selects from it and
+    /// then evaluates a volatile output once for each reference to it, unless a
+    /// `LIMIT` inside the derived table stops it. So the `ORDER BY` and `LIMIT`
+    /// below a projection must stay inside the derived table, or each row of
+    /// `SELECT r AS s, r AS u FROM (SELECT id, random() AS r FROM t ORDER BY id
+    /// LIMIT 10)` holds two different values. Runs the unparsed SQL on `SQLite`,
+    /// which draws a new `random()` on every call. Guards spiceai/datafusion#343.
+    #[test]
+    fn a_row_limit_beside_a_volatile_output_keeps_one_value_per_row() {
+        use rusqlite::types::Value;
+
+        let ids: Vec<String> = (1..=20).map(|id| format!("{id:02}")).collect();
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let plan = LogicalPlanBuilder::from(id_table("t", &id_refs))
+            .project(vec![col("t.id"), random_call().alias("r")])
+            .expect("project")
+            .sort(vec![col("t.id").sort(true, false)])
+            .expect("sort")
+            .limit(0, Some(10))
+            .expect("limit")
+            .project(vec![
+                col("t.id").alias("k"),
+                col("r").alias("s"),
+                col("r").alias("u"),
+            ])
+            .expect("project twice")
+            .build()
+            .expect("build");
+        let sql = unparse_with("sqlite", &SqliteDialect {}, &plan);
+
+        let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        conn.execute("CREATE TABLE t (id TEXT NOT NULL)", [])
+            .expect("create t");
+        for id in &ids {
+            conn.execute("INSERT INTO t VALUES (?1)", [id])
+                .expect("insert a row");
+        }
+        let mut statement = conn
+            .prepare(&sql)
+            .unwrap_or_else(|error| panic!("SQLite refused {sql}: {error}"));
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Value>(1)?,
+                    row.get::<_, Value>(2)?,
+                ))
+            })
+            .unwrap_or_else(|error| panic!("SQLite could not run {sql}: {error}"))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_else(|error| panic!("SQLite failed reading the rows of {sql}: {error}"));
+
+        let keys: Vec<&str> = rows.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            id_refs[..10],
+            "the first ten ids, in order, for: {sql}"
+        );
+        for (k, s, u) in &rows {
+            assert!(
+                matches!(s, Value::Integer(_)),
+                "row {k}: `s` is {s:?}, not the value of SQLite's random(), for: {sql}"
+            );
+            assert_eq!(
+                s, u,
+                "row {k}: one output read twice gave two values, for: {sql}"
+            );
+        }
+    }
+
+    /// The rows `SQLite` returns for `sql` over `t(id, g, v)` and `u(id, g)`
+    /// holding the rows of [`substrait_round_trip_context`], as text in the order
+    /// `SQLite` returns them.
+    fn sqlite_rows_over_t_and_u(sql: &str) -> Result<Rows, String> {
+        use rusqlite::types::ValueRef;
+
+        let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER NOT NULL, g TEXT, v INTEGER);
+             INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30), (4, 'c', 40), (5, 'b', 50), (6, NULL, 60);
+             CREATE TABLE u (id INTEGER NOT NULL, g TEXT);
+             INSERT INTO u VALUES (1, 'a'), (2, 'c'), (3, 'd'), (4, NULL);",
+        )
+        .expect("create t and u");
+        let mut statement = conn
+            .prepare(sql)
+            .map_err(|error| format!("SQLite refused it: {error}"))?;
+        let width = statement.column_count();
+        let rows = statement
+            .query_map([], |row| {
+                (0..width)
+                    .map(|index| {
+                        Ok(match row.get_ref(index)? {
+                            ValueRef::Null => None,
+                            ValueRef::Integer(value) => Some(value.to_string()),
+                            ValueRef::Real(value) => Some(value.to_string()),
+                            ValueRef::Text(text) | ValueRef::Blob(text) => {
+                                Some(String::from_utf8_lossy(text).into_owned())
+                            }
+                        })
+                    })
+                    .collect::<Result<Vec<_>, rusqlite::Error>>()
+            })
+            .and_then(Iterator::collect::<Result<Rows, _>>)
+            .map_err(|error| format!("SQLite failed running it: {error}"))?;
+        Ok(rows)
+    }
+
+    /// `t(id, g, v)` and `u(id, g)`: `t` has groups `a`, `b`, `c` with two rows in
+    /// `a` and `b`, and `u` shares `a` and `c` with it and adds `d`, so a join that
+    /// lost its grouping returns duplicate rows. Each has a row whose `g` is NULL,
+    /// which is a group of its own, sorts last, and joins nothing.
+    fn substrait_round_trip_context() -> SessionContext {
+        use datafusion::arrow::array::{Int32Array, RecordBatch, StringArray};
+        use datafusion::datasource::MemTable;
+
+        let ctx = SessionContext::new();
+        let t = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("g", DataType::Utf8, true),
+            Field::new("v", DataType::Int32, true),
+        ]));
+        let t_rows = RecordBatch::try_new(
+            Arc::clone(&t),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5, 6])),
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    Some("b"),
+                    Some("a"),
+                    Some("c"),
+                    Some("b"),
+                    None,
+                ])),
+                Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50, 60])),
+            ],
+        )
+        .expect("build t");
+        ctx.register_table(
+            "t",
+            Arc::new(MemTable::try_new(t, vec![vec![t_rows]]).expect("t")),
+        )
+        .expect("register t");
+        let u = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("g", DataType::Utf8, true),
+        ]));
+        let u_rows = RecordBatch::try_new(
+            Arc::clone(&u),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    Some("c"),
+                    Some("d"),
+                    None,
+                ])),
+            ],
+        )
+        .expect("build u");
+        ctx.register_table(
+            "u",
+            Arc::new(MemTable::try_new(u, vec![vec![u_rows]]).expect("u")),
+        )
+        .expect("register u");
+        ctx
+    }
+
+    /// Regression test for #17555, #17556 and #17557. A sidecar sends its
+    /// optimized plan to the upstream as Substrait, which has no subquery alias,
+    /// so the plan the upstream decodes has derived tables with no name while the
+    /// columns above them still name the relation inside; the unparser must name
+    /// those derived tables so the columns still bind. Each query goes the
+    /// sidecar's way, through Substrait, and the decoded plan, as decoded and once
+    /// optimized again as the upstream does, is unparsed for `SQLite` and must
+    /// return `DataFusion`'s rows for the query, in order for a query that sorts.
+    /// Guards spiceai/datafusion#344 and spiceai/datafusion#346.
+    #[tokio::test]
+    async fn a_plan_decoded_from_substrait_unparses_to_the_querys_rows() {
+        use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
+        use datafusion_substrait::logical_plan::producer::to_substrait_plan;
+
+        let ctx = substrait_round_trip_context();
+        let mut failures = Vec::new();
+        // Rows are compared in order for the queries whose top level sorts on a
+        // unique key, and as a multiset for the rest.
+        let ordered = [
+            "SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g",
+            "SELECT g, sum(v) AS s FROM t GROUP BY g ORDER BY s DESC, g",
+        ];
+        let queries = [
+            ordered[0],
+            ordered[1],
+            "SELECT u.id, s.total FROM (SELECT g, sum(v) AS total FROM t GROUP BY g) s JOIN u ON u.g = s.g",
+            "SELECT u.id FROM (SELECT DISTINCT g FROM t) s JOIN u ON u.g = s.g",
+            "SELECT g FROM t WHERE v > 15 INTERSECT SELECT g FROM u",
+            "SELECT g FROM t INTERSECT SELECT g FROM u",
+            "SELECT g FROM t EXCEPT SELECT g FROM u",
+            "SELECT g FROM u EXCEPT SELECT g FROM t WHERE v > 15",
+            "SELECT o.id, u.g FROM (SELECT id, g FROM t ORDER BY id LIMIT 2) o JOIN u ON o.g = u.g",
+            "SELECT o.id, u.g FROM (SELECT * FROM t ORDER BY id LIMIT 2) o JOIN u ON o.g = u.g",
+            "SELECT s.g, s.n FROM (SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g LIMIT 2) s JOIN u ON u.g = s.g",
+            "SELECT t.id FROM (SELECT DISTINCT g FROM t) s JOIN t ON t.g = s.g",
+        ];
+        for query in queries {
+            let in_order = ordered.contains(&query);
+            let batches = ctx
+                .sql(query)
+                .await
+                .unwrap_or_else(|error| panic!("plan {query}: {error}"))
+                .collect()
+                .await
+                .unwrap_or_else(|error| panic!("run {query}: {error}"));
+            let expected = if in_order {
+                rows_in_order(&batches)
+            } else {
+                rows_of(&batches)
+            };
+            assert!(!expected.is_empty(), "{query}: the oracle returned no rows");
+            let sent = ctx
+                .sql(query)
+                .await
+                .expect("plan")
+                .into_optimized_plan()
+                .unwrap_or_else(|error| panic!("optimize {query}: {error}"));
+            let substrait = to_substrait_plan(&sent, &ctx.state())
+                .unwrap_or_else(|error| panic!("encode {query} as Substrait: {error}"));
+            let decoded = from_substrait_plan(&ctx.state(), &substrait)
+                .await
+                .unwrap_or_else(|error| panic!("decode {query} from Substrait: {error}"));
+            let optimized = ctx
+                .state()
+                .optimize(&decoded)
+                .unwrap_or_else(|error| panic!("optimize the decoded {query}: {error}"));
+            for (stage, plan) in [("decoded", &decoded), ("optimized", &optimized)] {
+                let sql = match Unparser::new(&SqliteDialect {}).plan_to_sql(plan) {
+                    Ok(statement) => statement.to_string(),
+                    Err(error) => {
+                        failures.push(format!("{query} ({stage}): not unparsed: {error}"));
+                        continue;
+                    }
+                };
+                match sqlite_rows_over_t_and_u(&sql).map(|mut rows| {
+                    if !in_order {
+                        rows.sort();
+                    }
+                    rows
+                }) {
+                    Ok(rows) if rows == expected => {}
+                    Ok(rows) => failures.push(format!(
+                        "{query} ({stage}): SQLite returned {rows:?}, not {expected:?}, for {sql}"
+                    )),
+                    Err(error) => failures.push(format!("{query} ({stage}): {error}: {sql}")),
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {} unparsed queries did not return the query's rows:\n{}",
+            failures.len(),
+            2 * queries.len(),
+            failures.join("\n")
+        );
     }
 
     /// Regression test for #17402: a derived table wrote a window column as its
@@ -1925,6 +2206,574 @@ mod tests {
             &[("s.a", a), ("s.b", b)],
         )
         .await;
+    }
+
+    /// The rows of `sql` read back by `DataFusion` over `ctx`'s tables, or the
+    /// error it gives.
+    async fn rows_read_back(ctx: &SessionContext, sql: &str) -> Result<Rows, String> {
+        let frame = ctx
+            .sql(sql)
+            .await
+            .map_err(|error| format!("DataFusion refused it: {error}"))?;
+        let batches = frame
+            .collect()
+            .await
+            .map_err(|error| format!("DataFusion could not run it: {error}"))?;
+        Ok(rows_of(&batches))
+    }
+
+    /// The `SELECT` list of a join has the columns of the plan's schema, in its
+    /// order. A consumer reads a remote result by position, so a list that is
+    /// short or out of order hands it one column's values under another's name. A
+    /// scan with no projection wrote no columns, an input projected to none wrote
+    /// a placeholder the plan does not have, and an aggregate wrote its aggregates
+    /// before its group keys. Runs on `DataFusion` and on `SQLite` and compares
+    /// with the rows of the plan itself. Guards the fork's join-input column fix
+    /// (spiceai/datafusion#264).
+    #[tokio::test]
+    async fn a_join_lists_every_column_its_inputs_have() {
+        use datafusion::functions_aggregate::expr_fn::max;
+
+        let ctx = substrait_round_trip_context();
+        let mut scans = Vec::new();
+        for name in ["t", "u"] {
+            scans.push(
+                ctx.table(name)
+                    .await
+                    .expect("read the table")
+                    .into_unoptimized_plan(),
+            );
+        }
+        for scan in &scans {
+            assert!(
+                matches!(scan, LogicalPlan::TableScan(scan) if scan.projection.is_none()),
+                "the guard needs a scan that lists no columns: {scan}"
+            );
+        }
+        let t = || LogicalPlanBuilder::from(scans[0].clone());
+        let u = || LogicalPlanBuilder::from(scans[1].clone());
+        let build = |builder: LogicalPlanBuilder| builder.build().expect("build");
+        let same_id = || vec![col("t.id").eq(col("u.id"))];
+        let doubled_u = || {
+            build(
+                u().project(vec![col("u.id"), (col("u.id") * lit(2)).alias("doubled")])
+                    .expect("projection"),
+            )
+        };
+        let max_v_by_g = || {
+            t().aggregate(vec![col("t.g")], vec![max(col("t.v")).alias("m")])
+                .expect("aggregate")
+        };
+
+        let mut failures = Vec::new();
+        for (shape, plan) in [
+            (
+                "a bare scan joined to a projection",
+                build(
+                    t().join_on(doubled_u(), JoinType::Inner, same_id())
+                        .expect("join"),
+                ),
+            ),
+            (
+                "a filtered scan joined to a projection",
+                build(
+                    t().filter(col("t.v").gt(lit(10)))
+                        .expect("filter")
+                        .join_on(doubled_u(), JoinType::Inner, same_id())
+                        .expect("join"),
+                ),
+            ),
+            (
+                "a projection joined to a bare scan",
+                build(
+                    LogicalPlanBuilder::from(doubled_u())
+                        .join_on(build(t()), JoinType::Inner, same_id())
+                        .expect("join"),
+                ),
+            ),
+            (
+                "a bare scan under a semi join",
+                build(
+                    t().join_on(build(u()), JoinType::LeftSemi, same_id())
+                        .expect("join"),
+                ),
+            ),
+            (
+                "a bare scan joined to an input with no columns",
+                build(
+                    u().cross_join(build(
+                        t().project(Vec::<Expr>::new()).expect("empty projection"),
+                    ))
+                    .expect("join"),
+                ),
+            ),
+            ("an aggregate with no projection", build(max_v_by_g())),
+            (
+                "a bare scan joined to an aliased aggregate",
+                build(
+                    u().join_on(
+                        build(max_v_by_g().alias("a").expect("alias")),
+                        JoinType::Inner,
+                        vec![col("u.g").eq(col("a.g"))],
+                    )
+                    .expect("join"),
+                ),
+            ),
+        ] {
+            let expected = datafusion_rows(&plan).await;
+            assert!(expected.len() > 1, "{shape}: too few rows: {expected:?}");
+
+            let sql = unparse_with("default", &DefaultDialect {}, &plan);
+            let rows = rows_read_back(&ctx, &sql).await;
+            if rows.as_ref() != Ok(&expected) {
+                failures.push(format!("{shape}: DataFusion gave {rows:?} for: {sql}"));
+            }
+            let sql = unparse_with("sqlite", &SqliteDialect {}, &plan);
+            let rows = sorted_sqlite_rows(&sql);
+            if rows.as_ref() != Ok(&expected) {
+                failures.push(format!("{shape}: SQLite gave {rows:?} for: {sql}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "other rows than the plan's:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// Two relations that answer to one name are read by one `*`, since `x.*, x.*`
+    /// reads each of them twice, and a join of two inputs with no columns still
+    /// writes a `SELECT` list, which `SQLite` requires. Guards the join's own list
+    /// in spiceai/datafusion#264.
+    #[tokio::test]
+    async fn a_join_reads_each_input_once_when_its_inputs_share_a_name_or_have_no_columns() {
+        let (left, right): (&[&str], &[&str]) = (&["1", "2"], &["3", "4"]);
+        let tables = [("s1.x", left), ("s2.x", right)];
+        let ctx = id_session(&tables).await;
+        let [left, right] = ["s1.x", "s2.x"].map(|name| ctx.table(name));
+        let left = left.await.expect("read s1.x").into_unoptimized_plan();
+        let right = right.await.expect("read s2.x").into_unoptimized_plan();
+        let cross_join = |left: LogicalPlan, right: LogicalPlan| {
+            LogicalPlanBuilder::from(left)
+                .cross_join(right)
+                .expect("join")
+                .build()
+                .expect("build")
+        };
+        assert_sqlite_returns_the_plans_rows(
+            "two relations named x",
+            &cross_join(left.clone(), right.clone()),
+            &tables,
+        )
+        .await;
+
+        let without_columns = |plan: LogicalPlan| {
+            LogicalPlanBuilder::from(plan)
+                .project(Vec::<Expr>::new())
+                .expect("empty projection")
+                .build()
+                .expect("build")
+        };
+        let plan = cross_join(without_columns(left), without_columns(right));
+        let sql = unparse_with("sqlite", &SqliteDialect {}, &plan);
+        assert_eq!(
+            sqlite_rows(&tables, &format!("SELECT 'pair' FROM ({sql})")),
+            vec![vec![Some("pair".to_string())]; 4],
+            "one row for each pair, for: {sql}"
+        );
+    }
+
+    /// The rows `SQLite` gives for `sql`, sorted.
+    fn sorted_sqlite_rows(sql: &str) -> Result<Rows, String> {
+        sqlite_rows_over_t_and_u(sql).map(|mut rows| {
+            rows.sort();
+            rows
+        })
+    }
+
+    /// A filter that a scan applies filters that input of an outer join and no
+    /// other: in `ON` it removes no row of a preserved input, and in `WHERE` it
+    /// removes the unmatched rows of the other one. `SQLite` runs the unparsed SQL
+    /// and a statement written with each filtered input in a subquery of its own.
+    /// Guards the fork's routing of scan filters by join side.
+    #[test]
+    fn an_outer_joins_scan_filter_applies_to_its_own_input() {
+        let scan = |name: &str, filter: Option<Expr>| {
+            let schema = if name == "t" {
+                vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("g", DataType::Utf8, true),
+                    Field::new("v", DataType::Int32, true),
+                ]
+            } else {
+                vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("g", DataType::Utf8, true),
+                ]
+            };
+            let columns = (0..schema.len()).collect();
+            LogicalPlanBuilder::scan_with_filters(
+                name,
+                table_source(schema),
+                Some(columns),
+                filter.into_iter().collect(),
+            )
+            .expect("scan")
+        };
+        let t = || scan("t", None);
+        let u = || scan("u", None);
+        let some_t = || scan("t", Some(col("t.v").gt(lit(20))));
+        let some_u = || scan("u", Some(col("u.id").gt(lit(1))));
+        let join = |left: LogicalPlanBuilder, right: LogicalPlanBuilder, join_type| {
+            left.join(
+                right.build().expect("build"),
+                join_type,
+                (vec!["t.id"], vec!["u.id"]),
+                None,
+            )
+            .expect("join")
+        };
+        let other_t = || t().alias("w").expect("alias").build().expect("build");
+        let joined = || join(some_t(), u(), JoinType::Inner);
+
+        let filtered_t = "(SELECT * FROM t WHERE v > 20) AS t";
+        let over_one_u = "(SELECT * FROM u WHERE id > 1) AS u";
+        let joined_sql = "(SELECT t.id AS a, t.g AS b, t.v AS c, u.id AS d, u.g AS e \
+             FROM t JOIN u ON t.id = u.id WHERE t.v > 20) AS q";
+        let mut failures = Vec::new();
+        for (shape, plan, reference) in [
+            (
+                "LEFT JOIN, preserved input filtered",
+                join(some_t(), u(), JoinType::Left),
+                format!("SELECT * FROM {filtered_t} LEFT JOIN u ON t.id = u.id"),
+            ),
+            (
+                "LEFT JOIN, other input filtered",
+                join(t(), some_u(), JoinType::Left),
+                format!("SELECT * FROM t LEFT JOIN {over_one_u} ON t.id = u.id"),
+            ),
+            (
+                "RIGHT JOIN, preserved input filtered",
+                join(t(), some_u(), JoinType::Right),
+                format!("SELECT * FROM t RIGHT JOIN {over_one_u} ON t.id = u.id"),
+            ),
+            (
+                "RIGHT JOIN, other input filtered",
+                join(some_t(), u(), JoinType::Right),
+                format!("SELECT * FROM {filtered_t} RIGHT JOIN u ON t.id = u.id"),
+            ),
+            (
+                "FULL JOIN, left input filtered",
+                join(some_t(), u(), JoinType::Full),
+                format!("SELECT * FROM {filtered_t} FULL JOIN u ON t.id = u.id"),
+            ),
+            (
+                "FULL JOIN, right input filtered",
+                join(t(), some_u(), JoinType::Full),
+                format!("SELECT * FROM t FULL JOIN {over_one_u} ON t.id = u.id"),
+            ),
+            (
+                "an inner join under a RIGHT JOIN",
+                joined()
+                    .join(
+                        other_t(),
+                        JoinType::Right,
+                        (vec!["t.id"], vec!["w.id"]),
+                        None,
+                    )
+                    .expect("join"),
+                format!("SELECT q.*, w.* FROM {joined_sql} RIGHT JOIN t AS w ON q.a = w.id"),
+            ),
+            (
+                "an inner join under a RIGHT JOIN with USING",
+                joined()
+                    .join_using(
+                        other_t(),
+                        JoinType::Right,
+                        vec![Column::new_unqualified("v")],
+                    )
+                    .expect("join"),
+                format!("SELECT q.*, w.* FROM {joined_sql} RIGHT JOIN t AS w ON q.c = w.v"),
+            ),
+        ] {
+            let plan = plan.build().expect("build");
+            let expected = sorted_sqlite_rows(&reference).expect("the reference runs");
+            assert!(expected.len() > 1, "{shape}: too few rows: {expected:?}");
+            let sql = unparse_with("sqlite", &SqliteDialect {}, &plan);
+            let rows = sorted_sqlite_rows(&sql);
+            if rows.as_ref() != Ok(&expected) {
+                failures.push(format!("{shape}: {rows:?} for: {sql}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "other rows than the plan's:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// A sort key over a `SELECT DISTINCT` reads the list's outputs. Over
+    /// `-v AS a`, the key `-a` is `v` again although it looks like the output's
+    /// own expression; left beside the `DISTINCT` it orders by `-v` and a limit
+    /// keeps the other end of the table. `SQLite` runs the unparsed SQL and a
+    /// statement whose key can only read the output. Guards the look-alike key of
+    /// spiceai/datafusion#281.
+    #[tokio::test]
+    async fn a_sort_key_that_looks_like_a_distinct_output_reads_that_output() {
+        let scan = substrait_round_trip_context()
+            .table("t")
+            .await
+            .expect("read t")
+            .into_unoptimized_plan();
+        let plan = LogicalPlanBuilder::from(scan)
+            .project(vec![col("t.v").alias("a")])
+            .expect("inner projection")
+            .project(vec![(-col("a")).alias("a")])
+            .expect("outer projection")
+            .distinct()
+            .expect("distinct")
+            .sort_with_limit(vec![(-col("a")).sort(true, true)], Some(3))
+            .expect("sort")
+            .build()
+            .expect("build");
+
+        let expected = sqlite_rows_over_t_and_u(
+            "SELECT q.a FROM (SELECT DISTINCT -v AS a FROM t) AS q ORDER BY -q.a LIMIT 3",
+        );
+        let row = |value: &str| vec![Some(value.to_string())];
+        assert_eq!(expected, Ok(vec![row("-10"), row("-20"), row("-30")]));
+        let dialects: [(&str, &dyn Dialect); 3] = [
+            ("sqlite", &SqliteDialect {}),
+            ("postgresql", &PostgreSqlDialect {}),
+            ("default", &DefaultDialect {}),
+        ];
+        for (dialect_name, dialect) in dialects {
+            let sql = unparse_with(dialect_name, dialect, &plan);
+            assert_eq!(
+                sqlite_rows_over_t_and_u(&sql),
+                expected,
+                "{dialect_name}: other rows than the plan's for: {sql}"
+            );
+        }
+    }
+
+    /// A `CASE` whose operand or `ELSE` has no SQL form is refused. Written without
+    /// that part it is a statement with another meaning: a searched `CASE`, or one
+    /// that gives NULL for the rows no `WHEN` takes. Guards the fork's `CASE` fix.
+    #[test]
+    fn a_case_with_an_operand_or_else_that_has_no_sql_form_is_refused() {
+        use datafusion::logical_expr::expr::Case;
+
+        let without_sql_form = || {
+            Some(Box::new(cast(
+                cast(col("t.a"), DataType::Duration(TimeUnit::Second)),
+                DataType::Int64,
+            )))
+        };
+        let mut written = Vec::new();
+        for (part, case) in [
+            (
+                "operand",
+                Case::new(
+                    without_sql_form(),
+                    vec![(Box::new(lit(1_i64)), Box::new(lit(10_i64)))],
+                    Some(Box::new(lit(20_i64))),
+                ),
+            ),
+            (
+                "ELSE",
+                Case::new(
+                    None,
+                    vec![(Box::new(col("t.a").eq(lit(1))), Box::new(lit(10_i64)))],
+                    without_sql_form(),
+                ),
+            ),
+        ] {
+            let plan = LogicalPlanBuilder::scan("t", two_column_source(), None)
+                .expect("scan t")
+                .project(vec![Expr::Case(case).alias("c")])
+                .expect("project")
+                .build()
+                .expect("build");
+            for (dialect_name, dialect) in federation_dialects() {
+                match Unparser::new(dialect.as_ref()).plan_to_sql(&plan) {
+                    Ok(sql) => {
+                        written.push(format!("{dialect_name}: the {part} is lost in: {sql}"));
+                    }
+                    Err(error) => assert!(
+                        error
+                            .to_string()
+                            .contains("Unsupported DataType: conversion: Duration"),
+                        "{dialect_name}: the {part} is refused for another reason: {error}"
+                    ),
+                }
+            }
+        }
+        assert!(written.is_empty(), "{}", written.join("\n"));
+    }
+
+    /// A higher-order function that declares `volatility`. It is planned, never run.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct DeclaredHigherOrder {
+        signature: datafusion::logical_expr::HigherOrderSignature,
+    }
+
+    impl datafusion::logical_expr::HigherOrderUDFImpl for DeclaredHigherOrder {
+        fn name(&self) -> &'static str {
+            "declared_higher_order"
+        }
+
+        fn signature(&self) -> &datafusion::logical_expr::HigherOrderSignature {
+            &self.signature
+        }
+
+        fn lambda_parameters(
+            &self,
+            _step: usize,
+            _fields: &[datafusion::logical_expr::ValueOrLambda<
+                datafusion::arrow::datatypes::FieldRef,
+                Option<datafusion::arrow::datatypes::FieldRef>,
+            >],
+        ) -> DataFusionResult<datafusion::logical_expr::LambdaParametersProgress> {
+            Err(DataFusionError::Internal("takes no lambda".to_string()))
+        }
+
+        fn return_field_from_args(
+            &self,
+            _args: datafusion::logical_expr::HigherOrderReturnFieldArgs,
+        ) -> DataFusionResult<datafusion::arrow::datatypes::FieldRef> {
+            Ok(Arc::new(Field::new("r", DataType::Float64, true)))
+        }
+
+        fn invoke_with_args(
+            &self,
+            _args: datafusion::logical_expr::HigherOrderFunctionArgs,
+        ) -> DataFusionResult<ColumnarValue> {
+            Err(DataFusionError::Internal("not run".to_string()))
+        }
+    }
+
+    /// A source can run an `EXISTS` subquery again for every outer row, so an
+    /// inner side that computes a volatile value is refused, whichever kind of
+    /// function computes it. The same join over an immutable function is written
+    /// as an `EXISTS`, so the refusal is the volatility's. Guards spiceai/datafusion#271
+    /// for functions that are not scalar.
+    #[test]
+    fn an_exists_over_a_volatile_function_that_is_not_scalar_is_refused() {
+        use datafusion::logical_expr::expr::{HigherOrderFunction, WindowFunction};
+        use datafusion::logical_expr::{
+            HigherOrderSignature, HigherOrderUDF, WindowFunctionDefinition, create_udaf,
+            create_udwf,
+        };
+
+        let scan = |name: &str| {
+            LogicalPlanBuilder::scan(
+                name,
+                table_source(vec![Field::new("x", DataType::Float64, false)]),
+                Some(vec![0]),
+            )
+            .expect("scan")
+        };
+        let windowed = |function: WindowFunctionDefinition| {
+            let call = WindowFunction::new(function, vec![col("b.x")]);
+            scan("b")
+                .window(vec![Expr::WindowFunction(Box::new(call)).alias("r")])
+                .expect("window")
+                .project(vec![col("r")])
+                .expect("project")
+        };
+        // Whether each kind of function, declared with `volatility`, is refused as
+        // the inner side of the join, or the SQL it is written as.
+        let unparse_each_kind = |volatility: Volatility| {
+            let aggregate = Arc::new(create_udaf(
+                "declared_aggregate",
+                vec![DataType::Float64],
+                Arc::new(DataType::Float64),
+                volatility,
+                Arc::new(|_| Err(DataFusionError::Internal("not run".to_string()))),
+                Arc::new(vec![DataType::Float64]),
+            ));
+            let window = Arc::new(create_udwf(
+                "declared_window",
+                DataType::Float64,
+                Arc::new(DataType::Float64),
+                volatility,
+                Arc::new(|| Err(DataFusionError::Internal("not run".to_string()))),
+            ));
+            let higher_order = Arc::new(HigherOrderUDF::new_from_impl(DeclaredHigherOrder {
+                signature: HigherOrderSignature::variadic_any(volatility),
+            }));
+            [
+                (
+                    "aggregate",
+                    scan("b")
+                        .aggregate(
+                            Vec::<Expr>::new(),
+                            vec![aggregate.call(vec![col("b.x")]).alias("r")],
+                        )
+                        .expect("aggregate"),
+                ),
+                (
+                    "aggregate over a window",
+                    windowed(WindowFunctionDefinition::AggregateUDF(aggregate)),
+                ),
+                (
+                    "window",
+                    windowed(WindowFunctionDefinition::WindowUDF(window)),
+                ),
+                (
+                    "higher-order",
+                    scan("b")
+                        .project(vec![
+                            Expr::HigherOrderFunction(HigherOrderFunction::new(
+                                higher_order,
+                                vec![col("b.x")],
+                            ))
+                            .alias("r"),
+                        ])
+                        .expect("project"),
+                ),
+            ]
+            .map(|(kind, inner)| {
+                let inner = inner.alias("s").expect("alias").build().expect("build");
+                let plan = scan("p")
+                    .join_on(inner, JoinType::LeftSemi, vec![col("p.x").lt(col("s.r"))])
+                    .expect("join")
+                    .build()
+                    .expect("build");
+                let sql = Unparser::new(&PostgreSqlDialect {})
+                    .plan_to_sql(&plan)
+                    .map(|sql| sql.to_string())
+                    .map_err(|error| error.to_string());
+                (kind, sql)
+            })
+        };
+
+        let mut written = Vec::new();
+        for (kind, sql) in unparse_each_kind(Volatility::Volatile) {
+            match sql {
+                Ok(sql) => written.push(format!("{kind}: {sql}")),
+                Err(error) => assert!(
+                    error.contains(
+                        "Unparsing an EXISTS-style join with a volatile build input requires \
+                         independent materialization"
+                    ),
+                    "{kind}: refused for another reason: {error}"
+                ),
+            }
+        }
+        assert!(
+            written.is_empty(),
+            "a volatile inner side is written as:\n{}",
+            written.join("\n")
+        );
+        for (kind, sql) in unparse_each_kind(Volatility::Immutable) {
+            let sql = sql.unwrap_or_else(|error| panic!("{kind}: refused if immutable: {error}"));
+            assert!(
+                sql.contains("WHERE EXISTS (SELECT 1 FROM "),
+                "{kind}: not written as an EXISTS: {sql}"
+            );
+        }
     }
 
     fn federation_dialects() -> Vec<(&'static str, Arc<dyn Dialect>)> {
@@ -2648,6 +3497,39 @@ mod tests {
         &sql[start..]
     }
 
+    /// The alias the unparser gave a derived table itself (`) AS derived_limit`,
+    /// spiceai/datafusion#269), when that alias is what qualifies `reference`.
+    ///
+    /// A shape with no relation alias of its own can still reach the enclosing
+    /// scope through a derived table the unparser named, and then the enclosing
+    /// reference is qualified by that name. The derived table still has to name
+    /// the column half, so the guard strips the qualifier the statement chose.
+    fn derived_alias_qualifying<'a>(sql: &'a str, reference: &str) -> Option<&'a str> {
+        from_clause(sql)
+            .match_indices(") AS ")
+            .find_map(|(at, marker)| {
+                let rest = &from_clause(sql)[at + marker.len()..];
+                let alias = if let Some(quote @ ('"' | '`')) = rest.chars().next() {
+                    let close = rest[1..].find(quote)?;
+                    &rest[1..=close]
+                } else {
+                    let end = rest
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(rest.len());
+                    &rest[..end]
+                };
+                let qualifies = !alias.is_empty()
+                    && [
+                        format!("{alias}."),
+                        format!("\"{alias}\"."),
+                        format!("`{alias}`."),
+                    ]
+                    .iter()
+                    .any(|prefix| reference.starts_with(prefix.as_str()));
+                qualifies.then_some(alias)
+            })
+    }
+
     /// The column half of a reference the enclosing scope qualifies by `relation`.
     ///
     /// Spelled as the three ways a dialect writes the relation name rather than by
@@ -2741,6 +3623,10 @@ mod tests {
                     // enclosing scope uses. `AS <column>` cannot be satisfied by the
                     // derived table's own alias — that names the relation, not a column,
                     // and it is a different identifier (`derived_projection`, `x`).
+                    let relation = match relation {
+                        Some(relation) => Some(relation),
+                        None => derived_alias_qualifying(&sql, reference),
+                    };
                     let column = column_of(reference, relation);
                     let binding = format!("AS {column}");
                     let Some(binding_at) = sql.find(&binding) else {
@@ -5273,6 +6159,327 @@ mod tests {
             }
             assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
         }
+    }
+
+    /// Scans and statements over datasets whose table has another name, or a
+    /// longer one, at the source. `SQLite` holds the tables under both names, so
+    /// it answers what the statement means and what the SQL sent for it returns.
+    mod source_table_names {
+        use super::*;
+        use datafusion::execution::session_state::SessionStateBuilder;
+        use datafusion::physical_plan::displayable;
+        use datafusion_federation::FederatedQueryPlanner;
+        use datafusion_federation::sql::federation_analyzer_rule;
+        use rusqlite::{config::DbConfig, types::Value};
+
+        /// The rows of the dataset `t`, which the source calls something else.
+        const T_ROWS: &str = "(1, 'a'), (2, 'b'), (3, 'c'), (4, NULL)";
+        /// The rows of the dataset `u`.
+        const U_ROWS: &str = "(1, 'b'), (2, 'b'), (3, 'd'), (5, 'a')";
+
+        /// A statement's column names and its rows, sorted.
+        type Answer = (Vec<String>, Vec<String>);
+
+        /// Creates each `(table, rows)` in `SQLite` and runs `sql` over them.
+        fn sqlite(tables: &[(&str, &str)], sql: &str) -> Result<Answer, String> {
+            let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
+            // An unknown name in double quotes is an error, not a string.
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
+                .expect("refuse double-quoted strings");
+            for (name, rows) in tables {
+                if let Some((schema, _)) = name.split_once('.') {
+                    conn.execute(&format!("ATTACH DATABASE ':memory:' AS {schema}"), [])
+                        .expect("attach a schema");
+                }
+                conn.execute_batch(&format!(
+                    "CREATE TABLE {name} (id INTEGER, val TEXT); INSERT INTO {name} VALUES {rows}"
+                ))
+                .expect("create a table");
+            }
+            let refused = |error: rusqlite::Error| format!("SQLite refused it: {error}");
+            let mut statement = conn.prepare(sql).map_err(refused)?;
+            let names: Vec<String> = statement
+                .column_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let mut rows = statement
+                .query_map([], |row| {
+                    (0..names.len())
+                        .map(|index| row.get::<_, Value>(index))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(|row| format!("{row:?}"))
+                })
+                .map_err(refused)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(refused)?;
+            rows.sort();
+            Ok((names, rows))
+        }
+
+        /// A session where `t` and `u` are datasets over the tables `t_source`
+        /// and `u_source` of one source.
+        fn context(t_source: &str, u_source: &str) -> SessionContext {
+            let state = SessionStateBuilder::new()
+                .with_default_features()
+                .with_analyzer_rule(Arc::new(federation_analyzer_rule()))
+                .with_query_planner(Arc::new(FederatedQueryPlanner::new()))
+                .build();
+            let ctx = SessionContext::new_with_state(state);
+            let pool: Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync> =
+                Arc::new(SharedContextPool {});
+            for (name, source) in [("t", t_source), ("u", u_source)] {
+                let table = shared_context_sql_table(&pool, name);
+                let schema = table.schema();
+                let provider = create_spice_federated_table_provider(
+                    table,
+                    schema,
+                    TableReference::bare(source),
+                    None,
+                );
+                ctx.register_table(name, Arc::new(provider))
+                    .expect("register the federated table");
+            }
+            ctx
+        }
+
+        /// The one statement `sql` sends to the source.
+        async fn sent(ctx: &SessionContext, sql: &str) -> Result<String, String> {
+            let plan = ctx.sql(sql).await.map_err(|e| e.to_string())?;
+            let plan = plan
+                .create_physical_plan()
+                .await
+                .map_err(|e| e.to_string())?;
+            match all_pushed_sql(&plan).as_slice() {
+                [sent] => Ok(sent.clone()),
+                sent => Err(format!(
+                    "it did not reach the source as one statement: {sent:?}"
+                )),
+            }
+        }
+
+        /// Sends each of `statements` over the datasets `t` and `u` to a source
+        /// that calls their tables `t_source` and `u_source`, and demands the
+        /// answer the statement has over tables named `t` and `u`. `answer` picks
+        /// what to compare.
+        async fn assert_source_answers<T: PartialEq + std::fmt::Debug>(
+            (t_source, u_source): (&str, &str),
+            statements: &[&str],
+            answer: impl Fn(Answer) -> T,
+        ) {
+            let ctx = context(t_source, u_source);
+            let mut mismatches = vec![];
+            for sql in statements {
+                let expected = sqlite(&[("t", T_ROWS), ("u", U_ROWS)], sql)
+                    .map_or_else(|e| panic!("{sql}: {e}"), &answer);
+                let sent = match sent(&ctx, sql).await {
+                    Ok(sent) => sent,
+                    Err(e) => {
+                        mismatches.push(format!("{sql}\n  {e}"));
+                        continue;
+                    }
+                };
+                let actual = sqlite(&[(t_source, T_ROWS), (u_source, U_ROWS)], &sent).map(&answer);
+                if actual.as_ref() != Ok(&expected) {
+                    mismatches.push(format!(
+                        "{sql}\n  sent:     {sent}\n  answered: {actual:?}\n  expected: {expected:?}"
+                    ));
+                }
+            }
+            assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        }
+
+        /// A correlated reference moves to the source's name with its table, and
+        /// stays bound to the query block it names. The source calls each
+        /// dataset by the other's name, so a reference left behind binds to the
+        /// subquery's own table and the source answers other rows without an
+        /// error.
+        #[tokio::test]
+        async fn a_correlated_reference_moves_to_the_source_name_with_its_table() {
+            assert_source_answers(
+                ("u", "t"),
+                &[
+                    "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.val = t.val)",
+                    "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.val = t.val)",
+                    "SELECT id FROM t WHERE id = (SELECT max(u.id) FROM u WHERE u.val = t.val)",
+                    "SELECT id FROM t WHERE id IN (SELECT u.id FROM u WHERE u.val = t.val)",
+                ],
+                |(_, rows)| rows,
+            )
+            .await;
+        }
+
+        /// A correlated reference to a computed output of a derived table keeps
+        /// that output's name: only the derived table's own scan is renamed.
+        #[tokio::test]
+        async fn a_correlated_reference_to_a_computed_output_keeps_its_name() {
+            assert_source_answers(("t_source", "u_source"), &[
+                "SELECT t.n FROM (SELECT id + 1 AS n FROM t) t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.n)",
+            ], |(_, rows)| rows).await;
+        }
+
+        /// Renaming a table to the source's name keeps every output name and
+        /// alias, also one that spells the dataset's name, and a computed column
+        /// still resolves in the query around it.
+        #[tokio::test]
+        async fn output_names_and_aliases_survive_the_source_name() {
+            assert_source_answers(("t_source", "u_source"), &[
+                r#"SELECT id AS "t.id" FROM t"#,
+                r#"SELECT id + 1 AS "t.id" FROM t"#,
+                r#"SELECT val AS "t" FROM t"#,
+                r#"SELECT sum(id) AS "sum(t.id)" FROM t"#,
+                r#"SELECT "t.id" FROM (SELECT id + 1 AS "t.id" FROM t) AS d"#,
+                // These sorts name an output, with no table before the name.
+                r#"SELECT id + 1 AS "t.id" FROM t ORDER BY "t.id" DESC LIMIT 2"#,
+                r#"SELECT val, sum(id) AS "sum(t.id)" FROM t GROUP BY val ORDER BY "sum(t.id)" DESC LIMIT 1"#,
+            ], |answer| answer).await;
+        }
+
+        /// A scan names its table with every part of the name it was given.
+        /// `SQLite` holds a table of the same name in its default schema, which
+        /// a scan that drops the schema reads instead.
+        #[tokio::test]
+        async fn a_scan_names_its_table_with_every_part() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test fixture over a mock pool: the scans name no function"
+            )]
+            fn scan_table(reference: TableReference) -> FederatedTableProviderAdaptor {
+                let pool: Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync> =
+                    Arc::new(MockPool {});
+                let table = SqlTable::new_with_schema(
+                    "test",
+                    &pool,
+                    owned_test_sql_table().schema(),
+                    reference.clone(),
+                    None,
+                )
+                .with_dialect(Arc::new(PostgreSqlDialect {}));
+                let schema = table.schema();
+                create_spice_federated_table_provider(table, schema, reference, None)
+            }
+
+            let state = SessionContext::new().state();
+            let mut sent = vec![];
+            for reference in [
+                TableReference::bare("t"),
+                TableReference::partial("sales", "t"),
+                TableReference::full("db", "sales", "t"),
+            ] {
+                let plan = scan_table(reference)
+                    .scan(&state, None, &[], None)
+                    .await
+                    .expect("plan the scan");
+                sent.push(pushed_sql(&plan));
+            }
+            assert_eq!(
+                sent,
+                [
+                    r#"SELECT "id", "val" FROM "t""#,
+                    r#"SELECT "id", "val" FROM "sales"."t""#,
+                    r#"SELECT "id", "val" FROM "db"."sales"."t""#,
+                ]
+            );
+
+            let tables = [("t", "(9, 'other schema')"), ("sales.t", T_ROWS)];
+            assert_eq!(
+                sqlite(&tables, &sent[1]),
+                sqlite(&[("t", T_ROWS)], "SELECT id, val FROM t"),
+                "the scan has to read the table in the schema it names"
+            );
+        }
+
+        /// A scan can be handed a filter the source refused: the accelerated
+        /// fallback and an `INSERT ... SELECT` pass filters no pushdown check
+        /// saw. The scan keeps that filter out of the SQL, where the source would
+        /// fail on it or read it differently, and applies it, the projection and
+        /// the limit above the rows the source returns.
+        #[tokio::test]
+        async fn a_scan_applies_a_filter_the_source_refused_above_its_sql() {
+            let table = owned_test_sql_table();
+            let schema = table.schema();
+            let provider = create_spice_federated_table_provider(
+                table,
+                schema,
+                TableReference::bare("t"),
+                Some(deny_support(&["json_get_str"])),
+            );
+            let refused = Expr::ScalarFunction(ScalarFunction::new_udf(
+                stub_udf("json_get_str"),
+                vec![col("val")],
+            ))
+            .eq(lit("x"));
+            let accepted = col("id").gt(lit(1_i32));
+            let state = SessionContext::new().state();
+
+            let plan = provider
+                .scan(
+                    &state,
+                    Some(&vec![0]),
+                    &[refused, accepted.clone()],
+                    Some(5),
+                )
+                .await
+                .expect("plan the scan with a refused filter");
+            let rendered = displayable(plan.as_ref()).indent(true).to_string();
+            let nodes: Vec<&str> = rendered.lines().map(str::trim).collect();
+            assert_eq!(
+                nodes,
+                [
+                    "GlobalLimitExec: skip=0, fetch=5",
+                    "CoalescePartitionsExec",
+                    "ProjectionExec: expr=[id@0 as id]",
+                    "FilterExec: json_get_str(val@1) = x",
+                    "SqlExec sql=SELECT id, val FROM t WHERE (id > 1)",
+                ]
+            );
+
+            // With nothing refused, the whole scan is the source's.
+            let plan = provider
+                .scan(&state, Some(&vec![0]), &[accepted], Some(5))
+                .await
+                .expect("plan the scan with an accepted filter");
+            assert_eq!(
+                displayable(plan.as_ref()).indent(true).to_string().trim(),
+                "SqlExec sql=SELECT id FROM t WHERE (id > 1) LIMIT 5"
+            );
+        }
+    }
+
+    /// A date literal names the same day in either Arrow type: `Date32` counts days
+    /// and `Date64` milliseconds, and a day before 1901-12-13 or after 2038-01-19
+    /// does not fit in 32 bits of seconds.
+    #[test]
+    fn a_date_literal_names_its_day_in_either_date_type() {
+        use datafusion_table_providers::sql::sql_provider_datafusion::expr::{
+            Engine, to_sql_with_engine,
+        };
+
+        let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        let mut mismatches = vec![];
+        for day in ["1850-03-10", "1969-12-31", "1970-01-02", "2100-06-15"] {
+            let days: i32 = conn
+                .query_row(
+                    "SELECT CAST(julianday(?1) - julianday('1970-01-01') AS INTEGER)",
+                    [day],
+                    |row| row.get(0),
+                )
+                .expect("SQLite counts the days");
+            for value in [
+                ScalarValue::Date32(Some(days)),
+                ScalarValue::Date64(Some(i64::from(days) * 86_400_000)),
+            ] {
+                let literal = to_sql_with_engine(&lit(value.clone()), Some(Engine::SQLite))
+                    .expect("render the date literal");
+                let named: Option<String> = conn
+                    .query_row(&format!("SELECT {literal}"), [], |row| row.get(0))
+                    .expect("SQLite reads the date literal");
+                if named.as_deref() != Some(day) {
+                    mismatches.push(format!("{day}: {value:?} as {literal} names {named:?}"));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     /// MySQL's bare `DATETIME` keeps no fractional seconds, so a timestamp

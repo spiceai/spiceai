@@ -488,6 +488,7 @@ fn append_model_turn(
             refusal: None,
             name: None,
             audio: None,
+            reasoning_content: None,
             tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
             function_call: None,
         },

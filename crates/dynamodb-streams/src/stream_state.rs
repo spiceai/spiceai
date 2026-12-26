@@ -309,8 +309,8 @@ impl StreamState {
                 self.blocked.insert(
                     shard_id.clone(),
                     BlockedShard {
-                        shard_id: shard_id.clone(),
-                        parent_shard_id: shard.parent_shard_id.clone(),
+                        shard_id,
+                        parent_shard_id: shard.parent_shard_id,
                         last_checkpoint: checkpoint,
                     },
                 );
@@ -318,8 +318,8 @@ impl StreamState {
                 self.initializing.insert(
                     shard_id.clone(),
                     InitializingShard {
-                        shard_id: shard_id.clone(),
-                        parent_shard_id: shard.parent_shard_id.clone(),
+                        shard_id,
+                        parent_shard_id: shard.parent_shard_id,
                         last_checkpoint: checkpoint,
                         current_watermark: None,
                     },

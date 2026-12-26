@@ -412,7 +412,7 @@ impl DecisionPlacement {
             }
         }
         let mut kept = Vec::new();
-        for predicate in filter.map(split_conjunction_owned).unwrap_or_default() {
+        for predicate in filter.map_or_default(split_conjunction_owned) {
             if self.has_call(&predicate) {
                 moved.push(predicate);
             } else {
@@ -497,7 +497,7 @@ impl DecisionPlacement {
                 index
             } else {
                 groups.push(Group::Typed {
-                    key: Box::new(key.clone()),
+                    key: Box::new(key),
                     questions: Vec::new(),
                 });
                 groups.len() - 1

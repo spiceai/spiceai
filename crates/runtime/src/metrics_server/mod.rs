@@ -149,7 +149,7 @@ where
                 let acceptor = TlsAcceptor::from(Arc::clone(&config.http_server_config));
                 process_tls_tcp_stream(
                     stream,
-                    acceptor.clone(),
+                    acceptor,
                     config.client_auth,
                     prometheus_registry.clone(),
                     cluster_collector.clone(),
@@ -324,11 +324,7 @@ async fn handle_http_request<B>(
     }
 
     // Check for ?scope=cluster query parameter
-    let query_params = req
-        .uri()
-        .query()
-        .map(parse_query_string)
-        .unwrap_or_default();
+    let query_params = req.uri().query().map_or_default(parse_query_string);
 
     let is_cluster_scope = query_params
         .get(SCOPE_PARAM)

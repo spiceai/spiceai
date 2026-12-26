@@ -1645,8 +1645,7 @@ mod tests {
     /// what this returns has to parse as an integer.
     fn assigned_value(sql: &str) -> &str {
         sql.split_once('=')
-            .map(|(_, value)| value.trim())
-            .unwrap_or_default()
+            .map_or_default(|(_, value)| value.trim())
     }
 
     /// The warning the statement setting `variable` carries, if it carries one.

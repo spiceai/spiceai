@@ -265,6 +265,25 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
             }
         }
 
+        // Cayenne's native index answers `text_search()` for its column, so
+        // the candidates come from that function.
+        if let Some((native, _)) = self
+            .explorer
+            .find_index::<search::index::native_text::NativeTextIndex>(&base_table_provider)
+            && !native.is_empty()
+        {
+            return Some(Ok(native
+                .into_iter()
+                .map(|index| {
+                    Arc::new(crate::candidate::udtf_text::UdtfTextSearchCandidate::new(
+                        index.column().to_owned(),
+                        Arc::clone(&self.df),
+                        tbl.clone(),
+                    )) as Arc<dyn CandidateGeneration>
+                })
+                .collect()));
+        }
+
         Some(Ok(vec![]))
     }
 

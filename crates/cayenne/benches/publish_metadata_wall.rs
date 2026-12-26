@@ -107,6 +107,7 @@ fn synthetic_delete_file(
         deletion_type: DeletionType::KeyBased,
         sequence_number,
         reinsert_sequence: None,
+        inline: None,
     }
 }
 

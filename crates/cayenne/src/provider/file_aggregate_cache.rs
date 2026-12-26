@@ -48,11 +48,11 @@ limitations under the License.
 //!   [`super::scan::CayenneAccelerationExec::with_file_aggregate_cache`]).
 //! * The rows the scan's filter keeps: the filter's top-level conjuncts other
 //!   than ranges (`<`, `<=`, `>`, `>=`), by their structural `Hash`/`Eq`. A
-//!   file is cached only when its own footer statistics prove every range
-//!   conjunct TRUE for all its rows, and a conjunct TRUE for every row keeps
-//!   every row, so leaving the ranges out changes nothing; this is what lets
-//!   a window whose bound moves on every run reuse the state of a file wholly
-//!   inside it. A file whose range conjuncts are not all proven, such as the
+//!   file is cached only when its own statistics, as listed or in its footer,
+//!   prove every range conjunct TRUE for all its rows, and a conjunct TRUE for
+//!   every row keeps every row, so leaving the ranges out changes nothing; this
+//!   is what lets a window whose bound moves on every run reuse the state of a
+//!   file wholly inside it. A file whose range conjuncts are not all proven, such as the
 //!   file the window's edge cuts through, is computed and never cached.
 //! * The plan: the partial aggregate (its groups, its aggregate functions with
 //!   their arguments, orderings and flags, its input and output schemas), the
@@ -71,20 +71,49 @@ limitations under the License.
 //! family, `bool_and`/`bool_or`, `approx_distinct`, `approx_median`,
 //! `approx_percentile_cont`), with no `DISTINCT`, `FILTER` or grouping sets.
 //! A plan shape — the plan and the conjuncts other than ranges — is cached
-//! only from its second run: a run before that, and every run of a shape
+//! only from its second run, unless its form alone says that a file's state is
+//! small (see [`ShapeKey::small`]): a run before that, and every run of a shape
 //! that stopped being cached, executes the aggregate as if it were not
-//! wrapped, deciding so without reading any file, so a one-off query costs no
-//! memory and no extra work. So does a run all of whose files an earlier run
-//! of the shape found the same range conjuncts unproven on (see
-//! [`Unprovable`]): a filter whose range no file's statistics prove, such as
-//! `balance > 0` over files that all hold negative balances, is never answered
-//! from the cache, and proving it again on every run would only delay the
-//! aggregate.
+//! wrapped, deciding so without reading any file, so a one-off query of any
+//! other shape costs no memory and no extra work. A small shape's first run fills its files too, but
+//! opens none to prove a range, keeps only states of at most
+//! [`MAX_FIRST_RUN_ENTRY_BYTES`], and never evicts a state some run has used to
+//! keep one (see [`Store::insert_unused`]). A run all of whose files an earlier
+//! run of the shape found the same range conjuncts unproven on (see
+//! [`Unprovable`]) also executes the aggregate directly: a filter whose range no
+//! file's statistics prove, such as `balance > 0` over files that all hold
+//! negative balances, is never answered from the cache, and proving it again on
+//! every run would only delay the aggregate.
+//!
+//! # A total from a chart
+//!
+//! A logs screen counts the same rows twice: per time bucket for its chart and
+//! in all for its total. Every row the filter keeps is in one group of the
+//! chart, so a file's groups' counts add up to the file's total whatever the
+//! chart groups by, a NULL group included. A total without a state for a file
+//! takes that sum from the state of any shape that counts the rows of the same
+//! filter (see [`RowCount`]).
+//!
+//! # Compaction
+//!
+//! A compaction that merges files into one writes the same rows under a new
+//! name, so without more the first run after it would aggregate every merged
+//! row again, on every plan shape, although the states of the files it merged
+//! are still held. A merge that removes no row instead leaves its output the
+//! merged files' states: for each plan shape that has run twice and holds a
+//! state for every merged file, those states are merged group by group, by the
+//! shape's own aggregate functions reading states and writing states, and kept
+//! as the output's entry (see [`FileAggregateCache::merged_states`] and
+//! [`FileAggregateCache::carry`]). The rows are the same rows split another
+//! way, so the argument above holds for it unchanged. A shape that lacks the
+//! state of any merged file computes the output on its next run, as before,
+//! and so does a small shape that has run once.
 //!
 //! # Memory
 //!
-//! Entries live in one process-wide store bounded by [`BUDGET_BYTES`] and
-//! evicted least recently used first, across all tables. A file whose state
+//! Entries live in one process-wide [`Store`] and are evicted least recently
+//! used first, across all tables. The runtime sizes the store from the memory
+//! it keeps outside its pools (see [`set_budget`]). A file whose state
 //! exceeds [`MAX_ENTRY_BYTES`] is not kept, and its plan shape stops being
 //! cached: a high-cardinality grouping gains little from a cache. Entries of
 //! retired files are the first evicted (see [`FileAggregateCache::retire`] for
@@ -92,37 +121,65 @@ limitations under the License.
 //! A table remembers at most [`MAX_UNPROVABLE_FILES`] unprovable files over all
 //! its shapes, forgetting those of the least recently run shapes first.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use arrow::array::RecordBatch;
+use arrow::array::{AsArray, Int64Array, RecordBatch};
+use arrow::datatypes::Int64Type;
 use arrow_schema::{FieldRef, SchemaRef};
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::TaskContext;
 use datafusion::logical_expr::AggregateUDF;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::{PhysicalExprRef, PhysicalSortExpr};
 use object_store::path::Path;
 use parking_lot::Mutex;
 
-/// Bytes of cached aggregate states every table together may hold.
-pub(crate) const BUDGET_BYTES: usize = 64 * 1024 * 1024;
+use super::scan_cache_store::{Store, StoreKey};
+
+/// Bytes of cached aggregate states every table together may hold until the
+/// runtime sets the budget (see [`set_budget`]).
+const DEFAULT_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Bytes one file's state may take and still be kept.
 pub(crate) const MAX_ENTRY_BYTES: usize = 1024 * 1024;
+
+/// Bytes one file's state may take and still be kept by its shape's first run.
+const MAX_FIRST_RUN_ENTRY_BYTES: usize = 4 * 1024;
 
 /// Bytes a fill may buffer before it gives up: a file's state is compacted
 /// into one batch before it is measured against [`MAX_ENTRY_BYTES`], and the
 /// batches a partial aggregate emits may hold more than their rows need.
 const MAX_FILL_BUFFER_BYTES: usize = 4 * MAX_ENTRY_BYTES;
 
-/// Bytes an entry costs beyond its batches: its key and bookkeeping.
-const ENTRY_OVERHEAD_BYTES: usize = 256;
+/// Bytes an entry costs beyond what its batches report as their arrays'
+/// memory: its key, the store's index and recency entries, the batch, and the
+/// allocations around its arrays. Measured as resident bytes per entry (glibc
+/// malloc, each case in its own process) and averaged over the load the store's
+/// index keeps as it grows: 1,253 for a one-row, one-column state whose arrays
+/// report 104 bytes (1,159 to 1,402 across that load).
+const ENTRY_OVERHEAD_BYTES: usize = 1_150;
 
-/// Distinct plan shapes a table remembers having run, for admission.
-const MAX_TRACKED_SHAPES: usize = 256;
+/// Bytes each column of a state past the first costs beyond what its array
+/// reports: the allocations around the array and its buffers. Measured as
+/// resident bytes per compacted state of 1 to 16 columns: 128 with glibc
+/// malloc, 133 with jemalloc.
+const COLUMN_OVERHEAD_BYTES: usize = 136;
 
-/// Runs of a plan shape before its files are cached.
+/// Distinct plan shapes a table remembers having run, for admission. A shape
+/// keeps its plan's expressions and schemas alive: about 7 KB of heap each,
+/// measured over the logs dashboard's aggregates. At that size a full
+/// history costs about 28 MiB per table outside the state store. The cap
+/// lets repeated dashboard queries survive a cycle of literal variations.
+const MAX_TRACKED_SHAPES: usize = 4_096;
+
+/// Runs of a plan shape before its files are cached, unless it is small.
 const ADMIT_AFTER_RUNS: u32 = 2;
 
 /// Files a table remembers, over all its plan shapes, as leaving a shape's
@@ -130,7 +187,13 @@ const ADMIT_AFTER_RUNS: u32 = 2;
 const MAX_UNPROVABLE_FILES: usize = 16 * 1024;
 
 /// Process-wide store of cached states.
-static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::new(BUDGET_BYTES)));
+static STORE: LazyLock<Mutex<Store<EntryKey, Arc<[RecordBatch]>>>> =
+    LazyLock::new(|| Mutex::new(Store::new(DEFAULT_BUDGET_BYTES)));
+
+/// Bounds the store by `bytes`, evicting what no longer fits.
+pub(crate) fn set_budget(bytes: usize) {
+    STORE.lock().resize(bytes);
+}
 
 /// Distinguishes the entries of one [`FileAggregateCache`] (one table) from
 /// another's in the shared store.
@@ -194,6 +257,26 @@ pub(crate) struct ShapeKey {
     residual: Vec<PhysicalExprRef>,
     /// `plan` and `residual` hashed once, so a lookup does not walk them.
     hash: u64,
+    /// Whether the plan's form keeps a file's state small: no groups, or groups
+    /// of time buckets, and functions whose states are a few values. Follows
+    /// from `plan`, so it is not compared.
+    small: bool,
+    /// The count of rows its states hold, if they hold one. Follows from `plan`
+    /// and `residual`, so it is not compared.
+    row_count: Option<RowCount>,
+}
+
+/// A `count(*)` among the functions of a plan shape.
+pub(crate) struct RowCount {
+    /// The rows it counts: a key equal for any two shapes that filter a file's
+    /// rows alike, over the same file schema and with expressions adapted to the
+    /// file alike.
+    pub(crate) rows: Arc<ShapeKey>,
+    /// Its column in the shape's states.
+    pub(crate) column: usize,
+    /// Whether it is all the shape computes, over all rows: a total, which the
+    /// states of other shapes that count the same rows add up to.
+    pub(crate) total: bool,
 }
 
 impl ShapeKey {
@@ -206,7 +289,15 @@ impl ShapeKey {
             plan,
             residual,
             hash,
+            small: false,
+            row_count: None,
         }
+    }
+
+    pub(crate) fn with_state(mut self, small: bool, row_count: Option<RowCount>) -> Self {
+        self.small = small;
+        self.row_count = row_count;
+        self
     }
 }
 
@@ -240,6 +331,85 @@ impl fmt::Debug for ShapeKey {
     }
 }
 
+/// Merges states of one plan shape: the shape's partial aggregate as an
+/// aggregate that reads states and writes states, one row a group.
+pub(crate) struct Reducer {
+    /// The partial aggregate's groups, as columns of its output.
+    groups: Arc<PhysicalGroupBy>,
+    functions: Vec<Arc<AggregateFunctionExpr>>,
+    /// The schema of the rows the partial aggregate reads.
+    input_schema: SchemaRef,
+}
+
+impl Reducer {
+    /// The reducer of the partial aggregate `plan`; `None` when `plan` is not
+    /// one.
+    pub(crate) fn of(plan: &Arc<dyn ExecutionPlan>) -> Option<Self> {
+        let aggregate = plan.downcast_ref::<AggregateExec>()?;
+        (*aggregate.mode() == AggregateMode::Partial).then(|| Self {
+            groups: Arc::new(aggregate.group_expr().as_final()),
+            functions: aggregate.aggr_expr().to_vec(),
+            input_schema: aggregate.input_schema(),
+        })
+    }
+
+    /// `states`, each in `schema`, merged into the state of all their rows.
+    async fn reduce(
+        &self,
+        schema: &SchemaRef,
+        states: Vec<RecordBatch>,
+        context: Arc<TaskContext>,
+    ) -> DataFusionResult<Vec<RecordBatch>> {
+        let input = MemorySourceConfig::try_new_exec(&[states], Arc::clone(schema), None)?;
+        let merge = Arc::new(AggregateExec::try_new(
+            AggregateMode::PartialReduce,
+            Arc::clone(&self.groups),
+            self.functions.clone(),
+            vec![None; self.functions.len()],
+            input,
+            Arc::clone(&self.input_schema),
+        )?);
+        if merge.schema() != *schema {
+            return Err(DataFusionError::Internal(format!(
+                "merging aggregate states changes their schema from {schema} to {}",
+                merge.schema()
+            )));
+        }
+        datafusion::physical_plan::collect(merge, context).await
+    }
+}
+
+/// The states [`FileAggregateCache::merged_states`] built for the file a
+/// compaction is about to publish, by [`Tracked::id`], each with the bytes it
+/// costs to keep.
+#[derive(Default)]
+pub(crate) struct MergedStates(Vec<(u64, Arc<[RecordBatch]>, usize)>);
+
+impl MergedStates {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// A plan shape its table tracks, as a run that consults the cache uses it.
+#[derive(Clone, Debug)]
+pub(crate) struct Tracked {
+    /// The shape the table tracks.
+    pub(crate) shape: Arc<ShapeKey>,
+    /// The shape's entries in the store, by an id the table gave it when it
+    /// began tracking the shape: entries hold no plan, so those of a shape the
+    /// table forgot hold nothing but their states and age out.
+    id: u64,
+    /// The schema the shape's entries are built with, shared by all of them.
+    schema: SchemaRef,
+    /// Whether this is a small shape's first run (see
+    /// [`MAX_FIRST_RUN_ENTRY_BYTES`]).
+    pub(crate) first_run: bool,
+    /// For a total, the shapes whose states add up to it, each as its
+    /// [`Tracked::id`] and the column of its counts.
+    counted_by: Vec<(u64, usize)>,
+}
+
 /// One file's state for one plan shape of one table.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct EntryKey {
@@ -249,116 +419,17 @@ pub(crate) struct EntryKey {
     size: u64,
     /// Digest of the file's position-delete selection; `None` when it has none.
     deletions: Option<[u8; 32]>,
-    shape: Arc<ShapeKey>,
+    /// The shape's [`Tracked::id`].
+    shape: u64,
 }
 
-struct StoreEntry {
-    batches: Arc<[RecordBatch]>,
-    bytes: usize,
-    last_used: u64,
-}
-
-/// Where a store's clock starts. Uses count up from here; a retired entry takes
-/// a tick below every other (see [`Store::demote`]), counting down from here.
-const CLOCK_START: u64 = 1 << 62;
-
-/// Cached states under a byte budget, evicted least recently used first.
-struct Store {
-    budget: usize,
-    bytes: usize,
-    clock: u64,
-    /// The tick the last demoted entry took; every use's tick is above it.
-    front: u64,
-    entries: HashMap<EntryKey, StoreEntry>,
-    /// `last_used` → key, oldest first.
-    recency: BTreeMap<u64, EntryKey>,
-}
-
-impl Store {
-    fn new(budget: usize) -> Self {
-        Self {
-            budget,
-            bytes: 0,
-            clock: CLOCK_START,
-            front: CLOCK_START,
-            entries: HashMap::new(),
-            recency: BTreeMap::new(),
-        }
+impl StoreKey for EntryKey {
+    fn table(&self) -> u64 {
+        self.cache
     }
 
-    fn tick(&mut self) -> u64 {
-        self.clock += 1;
-        self.clock
-    }
-
-    fn get(&mut self, key: &EntryKey) -> Option<Arc<[RecordBatch]>> {
-        let now = self.tick();
-        let entry = self.entries.get_mut(key)?;
-        self.recency.remove(&entry.last_used);
-        entry.last_used = now;
-        self.recency.insert(now, key.clone());
-        Some(Arc::clone(&entry.batches))
-    }
-
-    /// Keeps `batches` under `key`, evicting the least recently used entries to
-    /// make room. Returns whether it was kept: an entry larger than the whole
-    /// budget is not.
-    fn insert(&mut self, key: EntryKey, batches: Arc<[RecordBatch]>, bytes: usize) -> bool {
-        if bytes > self.budget {
-            return false;
-        }
-        self.remove(&key);
-        while self.bytes + bytes > self.budget {
-            let Some((_, oldest)) = self.recency.pop_first() else {
-                break;
-            };
-            if let Some(evicted) = self.entries.remove(&oldest) {
-                self.bytes -= evicted.bytes;
-            }
-        }
-        let now = self.tick();
-        self.recency.insert(now, key.clone());
-        self.entries.insert(
-            key,
-            StoreEntry {
-                batches,
-                bytes,
-                last_used: now,
-            },
-        );
-        self.bytes += bytes;
-        true
-    }
-
-    fn remove(&mut self, key: &EntryKey) {
-        if let Some(entry) = self.entries.remove(key) {
-            self.recency.remove(&entry.last_used);
-            self.bytes -= entry.bytes;
-        }
-    }
-
-    /// Makes `key` the next entry evicted, ahead of every entry not demoted;
-    /// a later use moves it back like any other.
-    fn demote(&mut self, key: &EntryKey) {
-        let Some(entry) = self.entries.get_mut(key) else {
-            return;
-        };
-        self.recency.remove(&entry.last_used);
-        self.front -= 1;
-        entry.last_used = self.front;
-        self.recency.insert(self.front, key.clone());
-    }
-
-    fn retain(&mut self, mut keep: impl FnMut(&EntryKey) -> bool) {
-        let dropped: Vec<EntryKey> = self
-            .entries
-            .keys()
-            .filter(|key| !keep(key))
-            .cloned()
-            .collect();
-        for key in &dropped {
-            self.remove(key);
-        }
+    fn file(&self) -> &Arc<str> {
+        &self.name
     }
 }
 
@@ -428,12 +499,27 @@ fn file_digest(name: &str, size: u64) -> u64 {
 #[derive(Default)]
 struct SeenShapes {
     clock: u64,
+    /// The last [`Tracked::id`] given.
+    last_id: u64,
     seen: HashMap<Arc<ShapeKey>, Seen>,
+    /// Index by last run so eviction never scans the whole history. The
+    /// second index contains only ticks with an unprovable file set.
+    recency: BTreeMap<u64, Arc<ShapeKey>>,
+    unprovable_ticks: BTreeSet<u64>,
+    /// The shapes other than totals that count rows and whose files are cached,
+    /// by the rows they count (see [`RowCount::rows`]), as
+    /// [`Tracked::counted_by`] names them.
+    counting: HashMap<Arc<ShapeKey>, Vec<(u64, usize)>>,
     /// Files in every shape's `unprovable`, at most [`MAX_UNPROVABLE_FILES`].
     unprovable_files: usize,
 }
 
 struct Seen {
+    id: u64,
+    /// The output schema of the run that began tracking the shape.
+    schema: SchemaRef,
+    /// Merges the shape's states; `None` when that run's plan gave none.
+    reducer: Option<Arc<Reducer>>,
     runs: u32,
     last: u64,
     /// A file's state for this shape exceeded [`MAX_ENTRY_BYTES`]; the shape
@@ -445,32 +531,81 @@ struct Seen {
 }
 
 impl SeenShapes {
-    /// Records one more run of `key` and returns whether its files are cached.
-    fn record(&mut self, key: &Arc<ShapeKey>) -> bool {
+    /// Records one more run of `key`, whose output schema is `schema` and
+    /// whose states `reducer` merges, and returns the shape as this table
+    /// tracks it, or `None` while its files are not cached. A shape forgotten
+    /// and run again is tracked under a new id.
+    fn record(
+        &mut self,
+        key: &Arc<ShapeKey>,
+        schema: &SchemaRef,
+        reducer: impl FnOnce() -> Option<Reducer>,
+    ) -> Option<Tracked> {
         self.clock += 1;
         let clock = self.clock;
-        if !self.seen.contains_key(key) && self.seen.len() >= MAX_TRACKED_SHAPES {
-            let oldest = self
-                .seen
-                .iter()
-                .min_by_key(|(_, seen)| seen.last)
-                .map(|(key, _)| Arc::clone(key));
-            if let Some(oldest) = oldest
-                && let Some(removed) = self.seen.remove(&oldest)
-                && let Some(unprovable) = removed.unprovable
+        if self.seen.len() >= MAX_TRACKED_SHAPES
+            && !self.seen.contains_key(key)
+            && let Some((tick, oldest)) = self.recency.pop_first()
+            && let Some(removed) = self.seen.remove(&oldest)
+        {
+            if let Some(count) = oldest.row_count.as_ref()
+                && let Some(counting) = self.counting.get_mut(&count.rows)
             {
+                counting.retain(|&(id, _)| id != removed.id);
+                if counting.is_empty() {
+                    self.counting.remove(&count.rows);
+                }
+            }
+            if let Some(unprovable) = removed.unprovable {
+                self.unprovable_ticks.remove(&tick);
                 self.unprovable_files -= unprovable.len();
             }
         }
-        let entry = self.seen.entry(Arc::clone(key)).or_insert(Seen {
-            runs: 0,
-            last: clock,
-            oversized: false,
-            unprovable: None,
+        let entry = self.seen.entry(Arc::clone(key));
+        let shape = Arc::clone(entry.key());
+        let last_id = &mut self.last_id;
+        let seen = entry.or_insert_with(|| {
+            *last_id += 1;
+            Seen {
+                id: *last_id,
+                schema: Arc::clone(schema),
+                reducer: reducer().map(Arc::new),
+                runs: 0,
+                last: clock,
+                oversized: false,
+                unprovable: None,
+            }
         });
-        entry.runs = entry.runs.saturating_add(1);
-        entry.last = clock;
-        !entry.oversized && entry.runs >= ADMIT_AFTER_RUNS
+        seen.runs = seen.runs.saturating_add(1);
+        self.recency.remove(&seen.last);
+        self.recency.insert(clock, Arc::clone(&shape));
+        if seen.unprovable.is_some() {
+            self.unprovable_ticks.remove(&seen.last);
+            self.unprovable_ticks.insert(clock);
+        }
+        seen.last = clock;
+        let first_run = seen.runs < ADMIT_AFTER_RUNS;
+        if seen.runs == if shape.small { 1 } else { ADMIT_AFTER_RUNS }
+            && let Some(count) = shape.row_count.as_ref().filter(|count| !count.total)
+        {
+            self.counting
+                .entry(Arc::clone(&count.rows))
+                .or_default()
+                .push((seen.id, count.column));
+        }
+        (!seen.oversized && (!first_run || shape.small)).then(|| Tracked {
+            id: seen.id,
+            schema: Arc::clone(&seen.schema),
+            first_run,
+            counted_by: shape
+                .row_count
+                .as_ref()
+                .filter(|count| count.total)
+                .and_then(|count| self.counting.get(&count.rows))
+                .cloned()
+                .unwrap_or_default(),
+            shape,
+        })
     }
 
     fn mark_oversized(&mut self, key: &Arc<ShapeKey>) {
@@ -502,6 +637,7 @@ impl SeenShapes {
             return;
         };
         if let Some(old) = seen.unprovable.take() {
+            self.unprovable_ticks.remove(&seen.last);
             self.unprovable_files -= old.len();
         }
         let len = unprovable.len();
@@ -510,10 +646,10 @@ impl SeenShapes {
         }
         while self.unprovable_files + len > MAX_UNPROVABLE_FILES {
             let Some(oldest) = self
-                .seen
-                .values_mut()
-                .filter(|seen| seen.unprovable.is_some())
-                .min_by_key(|seen| seen.last)
+                .unprovable_ticks
+                .pop_first()
+                .and_then(|tick| self.recency.get(&tick))
+                .and_then(|oldest| self.seen.get_mut(oldest))
                 .and_then(|seen| seen.unprovable.take())
             else {
                 break;
@@ -521,6 +657,7 @@ impl SeenShapes {
             self.unprovable_files -= oldest.len();
         }
         if let Some(seen) = self.seen.get_mut(key) {
+            self.unprovable_ticks.insert(seen.last);
             self.unprovable_files += len;
             seen.unprovable = Some(Arc::new(unprovable));
         }
@@ -539,6 +676,9 @@ pub struct FileAggregateCacheCounters {
     pub fills: u64,
     /// Entries kept in the store.
     pub inserts: u64,
+    /// Entries given to a file a compaction wrote, merged from the entries of
+    /// the files it rewrote.
+    pub carried: u64,
     /// Fills whose state exceeded the per-entry limit and was not kept.
     pub oversized: u64,
     /// Files whose statistics did not prove every range conjunct of the
@@ -548,9 +688,9 @@ pub struct FileAggregateCacheCounters {
     /// Files a run read with its ordinary scan rather than from or into the
     /// cache, including `unproven_files`.
     pub fresh_files: u64,
-    /// Files a run opened to prove the filter's range conjuncts on; a file an
-    /// earlier run found them unproven on under the same conjuncts is not
-    /// opened again.
+    /// Files a run opened to prove the filter's range conjuncts on, because the
+    /// statistics they were listed with do not decide them; a file an earlier
+    /// run found them unproven on under the same conjuncts is not opened again.
     pub proofs: u64,
     /// Entries of this table the store holds now (eviction removes them;
     /// retirement only puts them first in line for it).
@@ -563,6 +703,7 @@ struct Counters {
     hits: AtomicU64,
     fills: AtomicU64,
     inserts: AtomicU64,
+    carried: AtomicU64,
     oversized: AtomicU64,
     unproven_files: AtomicU64,
     fresh_files: AtomicU64,
@@ -573,7 +714,7 @@ struct Counters {
 /// fills, and its entries in the process-wide store.
 pub(crate) struct FileAggregateCache {
     id: u64,
-    store: &'static Mutex<Store>,
+    store: &'static Mutex<Store<EntryKey, Arc<[RecordBatch]>>>,
     seen: Mutex<SeenShapes>,
     /// Entries a run is computing now. Another run that needs one of them
     /// reads the file itself rather than waiting.
@@ -603,8 +744,7 @@ impl Default for FileAggregateCache {
 
 impl Drop for FileAggregateCache {
     fn drop(&mut self) {
-        let id = self.id;
-        self.store.lock().retain(|key| key.cache != id);
+        self.drop_entries();
     }
 }
 
@@ -634,28 +774,15 @@ impl FileAggregateCache {
         if names.is_empty() {
             return;
         }
-        let id = self.id;
-        let mut store = self.store.lock();
-        let retired: Vec<EntryKey> = store
-            .entries
-            .keys()
-            .filter(|key| key.cache == id && names.contains(key.name.as_ref()))
-            .cloned()
-            .collect();
-        for key in &retired {
-            store.demote(key);
-        }
+        self.store.lock().demote_files(self.id, &names);
     }
 
     /// Every entry of this table as `(file name, file size)`, sorted.
     pub(crate) fn entries(&self) -> Vec<(String, u64)> {
-        let id = self.id;
         let mut entries: Vec<(String, u64)> = self
             .store
             .lock()
-            .entries
-            .keys()
-            .filter(|key| key.cache == id)
+            .table_keys(self.id)
             .map(|key| (key.name.to_string(), key.size))
             .collect();
         entries.sort();
@@ -664,25 +791,20 @@ impl FileAggregateCache {
 
     /// Drops every entry of this table, keeping what it has admitted.
     pub(crate) fn drop_entries(&self) {
-        let id = self.id;
-        self.store.lock().retain(|key| key.cache != id);
+        // Freed once the lock is released.
+        let entries = self.store.lock().drop_table(self.id);
+        drop(entries);
     }
 
     pub(crate) fn counters(&self) -> FileAggregateCacheCounters {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        let id = self.id;
-        let resident_entries = self
-            .store
-            .lock()
-            .entries
-            .keys()
-            .filter(|key| key.cache == id)
-            .count() as u64;
+        let resident_entries = self.store.lock().table_keys(self.id).count() as u64;
         FileAggregateCacheCounters {
             runs: load(&self.counters.runs),
             hits: load(&self.counters.hits),
             fills: load(&self.counters.fills),
             inserts: load(&self.counters.inserts),
+            carried: load(&self.counters.carried),
             oversized: load(&self.counters.oversized),
             unproven_files: load(&self.counters.unproven_files),
             fresh_files: load(&self.counters.fresh_files),
@@ -691,31 +813,36 @@ impl FileAggregateCache {
         }
     }
 
-    /// Records one run of `shape`, whose scan's filter has the range
-    /// conjuncts `ranges`, and returns whether the run consults the cache:
-    /// from the shape's second run, until one of its files' states was too
-    /// large to keep, and unless `all_unprovable` says every file of the run
-    /// is one the shape's last consulting run found `ranges` unproven on.
-    /// Reads no file, so a run that does not consult the cache costs a lookup
-    /// here and, for a shape with unprovable files, one per file of the scan.
+    /// Records one run of `shape`, whose output schema is `schema` and whose
+    /// scan's filter has the range conjuncts `ranges`, and returns the shape
+    /// as this table tracks it when the run consults the cache: from the
+    /// shape's second run, or its first when it is small, until one of its
+    /// files' states was too large to keep, and unless `all_unprovable` says every file of the run is one the
+    /// shape's last consulting run found `ranges` unproven on. Reads no file,
+    /// so a run that does not consult the cache costs a lookup here and, for a
+    /// shape with unprovable files, one per file of the scan.
+    ///
+    /// `reducer` gives what merges the shape's states (see [`Reducer::of`]);
+    /// it is called only by the run that begins tracking the shape.
     pub(crate) fn consult(
         &self,
         shape: &Arc<ShapeKey>,
+        schema: &SchemaRef,
+        reducer: impl FnOnce() -> Option<Reducer>,
         ranges: &[PhysicalExprRef],
         all_unprovable: impl FnOnce(&Unprovable) -> bool,
-    ) -> bool {
-        let unprovable = {
+    ) -> Option<Tracked> {
+        let (tracked, unprovable) = {
             let mut seen = self.seen.lock();
-            if !seen.record(shape) {
-                return false;
-            }
-            seen.unprovable(shape, ranges)
+            let tracked = seen.record(shape, schema, reducer)?;
+            let unprovable = seen.unprovable(&tracked.shape, ranges);
+            (tracked, unprovable)
         };
         if unprovable.is_some_and(|unprovable| all_unprovable(&unprovable)) {
-            return false;
+            return None;
         }
         self.counters.runs.fetch_add(1, Ordering::Relaxed);
-        true
+        Some(tracked)
     }
 
     /// The files `shape`'s last consulting run found `ranges` unproven on, if
@@ -752,24 +879,24 @@ impl FileAggregateCache {
     }
 
     /// The entry of the file named `name` of `size` bytes with position
-    /// deletes digested to `deletions`, under `shape`: its cached state, or a
-    /// fill the caller runs, or `Busy` when another run is filling it.
+    /// deletes digested to `deletions`, under `tracked`: its cached state, or
+    /// for a total the sum of another shape's counts of the same rows, or a fill
+    /// the caller runs, or `Busy` when another run is filling it.
     pub(crate) fn lookup(
         self: &Arc<Self>,
         name: &str,
         size: u64,
         deletions: Option<[u8; 32]>,
-        shape: &Arc<ShapeKey>,
-        schema: &SchemaRef,
+        tracked: &Tracked,
     ) -> Lookup {
         let key = EntryKey {
             cache: self.id,
             name: Arc::from(name),
             size,
             deletions,
-            shape: Arc::clone(shape),
+            shape: tracked.id,
         };
-        if let Some(batches) = self.store.lock().get(&key) {
+        if let Some(batches) = self.held(&key, tracked) {
             self.counters.hits.fetch_add(1, Ordering::Relaxed);
             return Lookup::Hit(batches);
         }
@@ -787,15 +914,36 @@ impl FileAggregateCache {
         Lookup::Fill(Arc::new(Fill {
             cache: Arc::clone(self),
             key,
-            schema: Arc::clone(schema),
+            shape: Arc::clone(&tracked.shape),
+            schema: Arc::clone(&tracked.schema),
+            first_run: tracked.first_run,
             state: Mutex::new(FillState::default()),
         }))
     }
 
+    /// The state the store holds under `key` for the shape `tracked`, or the one
+    /// that the first of [`Tracked::counted_by`] with a state for the same file
+    /// and deletions adds up to.
+    fn held(&self, key: &EntryKey, tracked: &Tracked) -> Option<Arc<[RecordBatch]>> {
+        let mut store = self.store.lock();
+        if let Some(batches) = store.get(key) {
+            return Some(batches);
+        }
+        let (counts, column) = tracked.counted_by.iter().find_map(|&(shape, column)| {
+            let key = EntryKey {
+                shape,
+                ..key.clone()
+            };
+            store.get(&key).map(|counts| (counts, column))
+        })?;
+        drop(store);
+        total(&tracked.schema, &counts, column)
+    }
+
     /// Keeps a finished fill's state, or gives up its shape when the state is
     /// too large to keep.
-    fn publish(&self, key: &EntryKey, batches: Vec<RecordBatch>, schema: &SchemaRef) {
-        let compacted = match compact(schema, batches) {
+    fn publish(&self, fill: &Fill, batches: Vec<RecordBatch>) {
+        let compacted = match compact(&fill.schema, batches) {
             Ok(compacted) => compacted,
             Err(error) => {
                 tracing::debug!(
@@ -805,31 +953,172 @@ impl FileAggregateCache {
                 return;
             }
         };
-        let bytes = compacted
-            .iter()
-            .map(RecordBatch::get_array_memory_size)
-            .sum::<usize>()
-            + ENTRY_OVERHEAD_BYTES;
+        let bytes = entry_bytes(&fill.schema, &compacted);
         if bytes > MAX_ENTRY_BYTES {
-            self.give_up(key);
+            self.give_up(&fill.shape);
             return;
         }
-        let mut fills = self.fills.lock();
-        if self
-            .store
-            .lock()
-            .insert(key.clone(), Arc::from(compacted), bytes)
-        {
+        if fill.first_run && bytes > MAX_FIRST_RUN_ENTRY_BYTES {
+            return;
+        }
+        let (key, state) = (fill.key.clone(), Arc::from(compacted));
+        let mut store = self.store.lock();
+        let kept = if fill.first_run {
+            store.insert_unused(key, state, bytes)
+        } else {
+            store.insert(key, state, bytes)
+        };
+        drop(store);
+        if kept {
             self.counters.inserts.fetch_add(1, Ordering::Relaxed);
         }
-        fills.remove(key);
     }
 
-    /// Stops caching `key`'s shape: one of its files' states is too large.
-    fn give_up(&self, key: &EntryKey) {
-        self.counters.oversized.fetch_add(1, Ordering::Relaxed);
-        self.seen.lock().mark_oversized(&key.shape);
+    /// The states of the one file that holds exactly the rows of `files`
+    /// (each a file's name and size, none with position deletes): for every
+    /// plan shape that has run [`ADMIT_AFTER_RUNS`] times and holds a state for
+    /// each of `files`, those states merged group by group. A shape that lacks
+    /// any of them, or whose merged state is too large to keep, is left out,
+    /// and computes the file on its next run; so is a small shape that has run
+    /// once, whose states are kept only while nothing else needs their room.
+    ///
+    /// A compaction calls this once it has written such a file and before it
+    /// publishes it, and hands the result to [`Self::carry`] when the
+    /// publication lands. Reads no file: the work is one small aggregate over
+    /// the held states for each shape, run on `context`.
+    pub(crate) async fn merged_states(
+        &self,
+        files: &[(&str, u64)],
+        context: &Arc<TaskContext>,
+    ) -> MergedStates {
+        if files.is_empty() {
+            return MergedStates::default();
+        }
+        let shapes: Vec<(u64, SchemaRef, Arc<Reducer>)> = self
+            .seen
+            .lock()
+            .seen
+            .values()
+            .filter(|seen| !seen.oversized && seen.runs >= ADMIT_AFTER_RUNS)
+            .filter_map(|seen| {
+                let reducer = Arc::clone(seen.reducer.as_ref()?);
+                Some((seen.id, Arc::clone(&seen.schema), reducer))
+            })
+            .collect();
+        let files: Vec<(Arc<str>, u64)> = files
+            .iter()
+            .map(|(name, size)| (Arc::from(*name), *size))
+            .collect();
+        let mut merged = Vec::new();
+        for (shape, schema, reducer) in shapes {
+            let held: Option<Vec<Arc<[RecordBatch]>>> = {
+                let store = self.store.lock();
+                files
+                    .iter()
+                    .map(|(name, size)| {
+                        store
+                            .peek(&EntryKey {
+                                cache: self.id,
+                                name: Arc::clone(name),
+                                size: *size,
+                                deletions: None,
+                                shape,
+                            })
+                            .map(|(state, _)| Arc::clone(state))
+                    })
+                    .collect()
+            };
+            let Some(held) = held else {
+                continue;
+            };
+            let states: Vec<RecordBatch> = held
+                .iter()
+                .flat_map(|state| state.iter())
+                .filter(|batch| batch.num_rows() > 0)
+                .cloned()
+                .collect();
+            let state = if states.len() > 1 {
+                reducer
+                    .reduce(&schema, states, Arc::clone(context))
+                    .await
+                    .and_then(|state| Ok(compact(&schema, state)?))
+            } else {
+                Ok(states)
+            };
+            let state = match state {
+                Ok(state) => state,
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        "Per-file aggregate cache could not merge the states of compacted files; the compaction's output is computed by the next run"
+                    );
+                    continue;
+                }
+            };
+            let bytes = entry_bytes(&schema, &state);
+            if bytes <= MAX_ENTRY_BYTES {
+                merged.push((shape, Arc::from(state), bytes));
+            }
+        }
+        MergedStates(merged)
     }
+
+    /// Keeps `states` as the entries of the file named `name` of `size` bytes:
+    /// the file [`Self::merged_states`] built them for, once the compaction
+    /// that wrote it has published it and before any scan can list it.
+    pub(crate) fn carry(&self, states: MergedStates, name: &str, size: u64) {
+        if states.is_empty() {
+            return;
+        }
+        let name: Arc<str> = Arc::from(name);
+        let fills = self.fills.lock();
+        let mut store = self.store.lock();
+        for (shape, state, bytes) in states.0 {
+            let key = EntryKey {
+                cache: self.id,
+                name: Arc::clone(&name),
+                size,
+                deletions: None,
+                shape,
+            };
+            if !fills.contains(&key) && store.insert(key, state, bytes) {
+                self.counters.carried.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Stops caching `shape`: one of its files' states is too large.
+    fn give_up(&self, shape: &Arc<ShapeKey>) {
+        self.counters.oversized.fetch_add(1, Ordering::Relaxed);
+        self.seen.lock().mark_oversized(shape);
+    }
+}
+
+/// Bytes the store counts for an entry holding `state`, whose batches are in
+/// `schema`.
+fn entry_bytes(schema: &SchemaRef, state: &[RecordBatch]) -> usize {
+    state
+        .iter()
+        .map(RecordBatch::get_array_memory_size)
+        .sum::<usize>()
+        + ENTRY_OVERHEAD_BYTES
+        + schema.fields().len().saturating_sub(1) * COLUMN_OVERHEAD_BYTES
+}
+
+/// The state, in `schema`, of a total whose rows `counts` holds the counts of
+/// in `column`. `None` when they are not such states.
+fn total(schema: &SchemaRef, counts: &[RecordBatch], column: usize) -> Option<Arc<[RecordBatch]>> {
+    let mut rows = 0_i64;
+    for batch in counts {
+        let counts = batch
+            .columns()
+            .get(column)?
+            .as_primitive_opt::<Int64Type>()?;
+        rows = rows.checked_add(arrow::compute::sum_checked(counts).ok()?.unwrap_or(0))?;
+    }
+    let state = Arc::new(Int64Array::from(vec![rows]));
+    let batch = RecordBatch::try_new(Arc::clone(schema), vec![state]).ok()?;
+    Some(Arc::from(vec![batch]))
 }
 
 /// `batches` as at most one batch, so an entry holds only the bytes its rows
@@ -863,7 +1152,11 @@ struct FillState {
 pub(crate) struct Fill {
     cache: Arc<FileAggregateCache>,
     key: EntryKey,
+    shape: Arc<ShapeKey>,
+    /// The shape's [`Tracked::schema`].
     schema: SchemaRef,
+    /// [`Tracked::first_run`].
+    first_run: bool,
     state: Mutex<FillState>,
 }
 
@@ -887,7 +1180,7 @@ impl Fill {
             state.abandoned = true;
             state.batches = Vec::new();
             drop(state);
-            self.cache.give_up(&self.key);
+            self.cache.give_up(&self.shape);
             return;
         }
         state.batches.push(batch.clone());
@@ -913,10 +1206,12 @@ impl Fill {
             state.abandoned = true;
             std::mem::take(&mut state.batches)
         };
-        self.cache.publish(&self.key, batches, &self.schema);
+        self.cache.publish(self, batches);
     }
 }
 
+/// Only this removes a fill's key, after its state is kept or given up: a
+/// second removal could take the key of a later fill of the same file.
 impl Drop for Fill {
     fn drop(&mut self) {
         self.cache.fills.lock().remove(&self.key);
@@ -933,41 +1228,25 @@ mod tests {
         Arc::new(ShapeKey::new(Arc::from(vec![Part::Tag(tag)]), Vec::new()))
     }
 
-    fn key(cache: u64, name: &str, shape: &Arc<ShapeKey>) -> EntryKey {
+    fn key(cache: u64, name: &str) -> EntryKey {
         EntryKey {
             cache,
             name: Arc::from(name),
             size: 1,
             deletions: None,
-            shape: Arc::clone(shape),
+            shape: 1,
         }
     }
 
-    fn batch(rows: i64) -> Arc<[RecordBatch]> {
-        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
-        let values: Vec<i64> = (0..rows).collect();
-        let batch =
-            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values))]).expect("batch");
-        Arc::from(vec![batch])
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]))
     }
 
-    /// The store evicts the least recently used entry, not the oldest
-    /// inserted, and never holds more than its budget.
-    #[test]
-    fn store_evicts_least_recently_used_within_budget() {
-        let shape = shape("s");
-        let mut store = Store::new(300);
-        assert!(store.insert(key(1, "a", &shape), batch(1), 100));
-        assert!(store.insert(key(1, "b", &shape), batch(1), 100));
-        assert!(store.insert(key(1, "c", &shape), batch(1), 100));
-        assert!(store.get(&key(1, "a", &shape)).is_some());
-        assert!(store.insert(key(1, "d", &shape), batch(1), 100));
-        let mut names: Vec<String> = store.entries.keys().map(|k| k.name.to_string()).collect();
-        names.sort();
-        assert_eq!(names, vec!["a", "c", "d"]);
-        assert_eq!(store.bytes, 300);
-        assert!(!store.insert(key(1, "e", &shape), batch(1), 301));
-        assert_eq!(store.bytes, 300);
+    fn batch(rows: i64) -> Arc<[RecordBatch]> {
+        let values: Vec<i64> = (0..rows).collect();
+        let batch = RecordBatch::try_new(schema(), vec![Arc::new(Int64Array::from(values))])
+            .expect("batch");
+        Arc::from(vec![batch])
     }
 
     /// Retiring a path keeps the file's entries, since the same file may be
@@ -975,7 +1254,8 @@ mod tests {
     /// of an entry used before them.
     #[test]
     fn retiring_a_path_keeps_its_entries_first_in_line_for_eviction() {
-        let store: &'static Mutex<Store> = Box::leak(Box::new(Mutex::new(Store::new(300))));
+        let store: &'static Mutex<Store<EntryKey, Arc<[RecordBatch]>>> =
+            Box::leak(Box::new(Mutex::new(Store::new(300))));
         let cache = FileAggregateCache {
             id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             store,
@@ -983,14 +1263,13 @@ mod tests {
             fills: Mutex::default(),
             counters: Counters::default(),
         };
-        let shape = shape("s");
         {
             let mut store = store.lock();
             for name in ["a.vortex", "b.vortex", "c.vortex"] {
-                assert!(store.insert(key(cache.id, name, &shape), batch(1), 100));
+                assert!(store.insert(key(cache.id, name), batch(1), 100));
             }
             // `a` is now the most recently used.
-            assert!(store.get(&key(cache.id, "a.vortex", &shape)).is_some());
+            assert!(store.get(&key(cache.id, "a.vortex")).is_some());
         }
         // A sweep unlinked `a`'s old name; the live snapshot may still read it.
         cache.retire([&Path::from("table/snapshot/a.vortex")]);
@@ -1001,7 +1280,7 @@ mod tests {
         assert!(
             store
                 .lock()
-                .insert(key(cache.id, "d.vortex", &shape), batch(1), 100)
+                .insert(key(cache.id, "d.vortex"), batch(1), 100)
         );
         assert_eq!(
             names(&cache),
@@ -1014,12 +1293,216 @@ mod tests {
     /// state was too large.
     #[test]
     fn shapes_are_admitted_on_the_second_run_until_oversized() {
-        let shape = shape("s");
+        let (shape, schema) = (shape("s"), schema());
         let mut seen = SeenShapes::default();
-        assert!(!seen.record(&shape));
-        assert!(seen.record(&shape));
+        assert!(seen.record(&shape, &schema, || None).is_none());
+        assert!(seen.record(&shape, &schema, || None).is_some());
         seen.mark_oversized(&shape);
-        assert!(!seen.record(&shape));
+        assert!(seen.record(&shape, &schema, || None).is_none());
+    }
+
+    /// A total is offered the counts of a grouped shape only once that shape's
+    /// files are cached: from its second run, or its first when it is small.
+    #[test]
+    fn a_total_looks_only_at_shapes_that_are_cached() {
+        let counts = |tag, small, total| {
+            Arc::new(
+                ShapeKey::new(Arc::from(vec![Part::Tag(tag)]), Vec::new()).with_state(
+                    small,
+                    Some(RowCount {
+                        rows: shape("rows"),
+                        column: 0,
+                        total,
+                    }),
+                ),
+            )
+        };
+        let (total, by_host, by_minute) = (
+            counts("total", true, true),
+            counts("by host", false, false),
+            counts("by minute", true, false),
+        );
+        let (mut seen, schema) = (SeenShapes::default(), schema());
+        let mut offered = |run: &Arc<ShapeKey>| {
+            seen.record(run, &schema, || None);
+            seen.record(&total, &schema, || None)
+                .map(|total| total.counted_by.len())
+        };
+        assert_eq!(offered(&by_host), Some(0));
+        assert_eq!(offered(&by_host), Some(1));
+        assert_eq!(offered(&by_minute), Some(2));
+        assert_eq!(offered(&by_minute), Some(2), "named once");
+    }
+
+    /// A fill whose state was not kept holds its place until it is dropped, and
+    /// then leaves the place of a later fill of the same file alone.
+    #[test]
+    fn a_finished_fill_never_frees_a_later_fill() {
+        let store: &'static Mutex<Store<EntryKey, Arc<[RecordBatch]>>> =
+            Box::leak(Box::new(Mutex::new(Store::new(0))));
+        let cache = Arc::new(FileAggregateCache {
+            id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            store,
+            seen: Mutex::default(),
+            fills: Mutex::default(),
+            counters: Counters::default(),
+        });
+        let (shape, schema) = (shape("s"), schema());
+        cache.consult(&shape, &schema, || None, &[], |_| false);
+        let tracked = cache
+            .consult(&shape, &schema, || None, &[], |_| false)
+            .expect("a second run is tracked");
+        let fill = || match cache.lookup("f.vortex", 1, None, &tracked) {
+            Lookup::Fill(fill) => Some(fill),
+            Lookup::Hit(_) | Lookup::Busy => None,
+        };
+        let first = fill().expect("the file is free");
+        first.record(&batch(1)[0]);
+        first.partition_finished(1);
+        assert!(fill().is_none(), "the first fill is still there");
+        drop(first);
+        let second = fill().expect("the file is free again");
+        assert!(fill().is_none(), "the second fill is running");
+        drop(second);
+        assert!(fill().is_some());
+    }
+
+    /// Queries that never come back leave the states in use where they are:
+    /// their own go only into room those do not take.
+    #[test]
+    fn one_off_small_shapes_never_evict_states_in_use() {
+        let bytes = batch(1)[0].get_array_memory_size() + ENTRY_OVERHEAD_BYTES;
+        let store: &'static Mutex<Store<EntryKey, Arc<[RecordBatch]>>> =
+            Box::leak(Box::new(Mutex::new(Store::new(5 * bytes))));
+        let cache = Arc::new(FileAggregateCache {
+            id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            store,
+            seen: Mutex::default(),
+            fills: Mutex::default(),
+            counters: Counters::default(),
+        });
+        let schema = schema();
+        let run = |shape: &Arc<ShapeKey>, files: u64| -> (u64, u64) {
+            let before = cache.counters();
+            if let Some(tracked) = cache.consult(shape, &schema, || None, &[], |_| false) {
+                for file in 0..files {
+                    let name = format!("{file}.vortex");
+                    if let Lookup::Fill(fill) = cache.lookup(&name, 1, None, &tracked) {
+                        fill.record(&batch(1)[0]);
+                        fill.partition_finished(1);
+                    }
+                }
+            }
+            let after = cache.counters();
+            (after.inserts - before.inserts, after.hits - before.hits)
+        };
+        let dashboard = shape("dashboard");
+        assert_eq!(run(&dashboard, 4), (0, 0));
+        assert_eq!(run(&dashboard, 4), (4, 0));
+        for id in 0..100 {
+            let one_off = ShapeKey::new(Arc::from(vec![Part::Number(id)]), Vec::new());
+            run(&Arc::new(one_off.with_state(true, None)), 4);
+        }
+        assert_eq!(run(&dashboard, 4), (0, 4), "(kept, answered) of 4 files");
+        assert_eq!(
+            cache.entries().len(),
+            5,
+            "one-off states use the spare room"
+        );
+    }
+
+    /// A plan revisited after 4,095 other shapes still earns admission. Inserting
+    /// one more shape then forgets the oldest untouched one, not the reused plan.
+    #[test]
+    fn admission_remembers_4096_shapes_and_evicts_the_least_recent() {
+        let mut seen = SeenShapes::default();
+        let schema = schema();
+        let plan = |id| Arc::new(ShapeKey::new(Arc::from(vec![Part::Number(id)]), Vec::new()));
+        for id in 0..4096 {
+            assert!(seen.record(&plan(id), &schema, || None).is_none());
+        }
+        let first = seen
+            .record(&plan(0), &schema, || None)
+            .expect("the first plan survives a cycle of 4,096 shapes");
+        assert!(seen.record(&plan(4096), &schema, || None).is_none());
+        assert_eq!(seen.seen.len(), 4096);
+        assert_eq!(seen.recency.len(), 4096);
+        assert!(seen.record(&plan(1), &schema, || None).is_none());
+        let reused = seen
+            .record(&plan(0), &schema, || None)
+            .expect("recently reused");
+        assert_eq!(reused.id, first.id);
+    }
+
+    /// Entries name their shape by the id the table tracks it under and share
+    /// its schema, so they keep no plan alive: those of a forgotten shape hold
+    /// only their states, and a run after the shape is tracked again fills its
+    /// files again.
+    #[test]
+    fn a_forgotten_shapes_entries_keep_no_plan_alive() {
+        let cache = Arc::new(FileAggregateCache::default());
+        let first_schema = schema();
+        let first = shape("s");
+        assert!(
+            cache
+                .consult(&first, &first_schema, || None, &[], |_| false)
+                .is_none()
+        );
+        let tracked = cache
+            .consult(&shape("s"), &schema(), || None, &[], |_| false)
+            .expect("a second run is cached");
+        assert!(
+            Arc::ptr_eq(&tracked.shape, &first),
+            "runs share the tracked shape"
+        );
+        let Lookup::Fill(fill) = cache.lookup("0.vortex", 1, None, &tracked) else {
+            panic!("an empty cache fills the file");
+        };
+        fill.record(&batch(1)[0]);
+        fill.partition_finished(1);
+        drop((fill, tracked));
+        let entries: Vec<Arc<[RecordBatch]>> = cache
+            .store
+            .lock()
+            .table_entries(cache.id)
+            .map(|(_, batches)| Arc::clone(batches))
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert!(
+            Arc::ptr_eq(&entries[0][0].schema(), &first_schema),
+            "an entry is built with the shape's schema"
+        );
+
+        for index in 0..MAX_TRACKED_SHAPES as u64 {
+            let other = Arc::new(ShapeKey::new(
+                Arc::from(vec![Part::Number(index)]),
+                Vec::new(),
+            ));
+            assert!(
+                cache
+                    .consult(&other, &first_schema, || None, &[], |_| false)
+                    .is_none()
+            );
+        }
+        assert_eq!(cache.entries().len(), 1, "the entry stays until evicted");
+        assert_eq!(
+            Arc::strong_count(&first),
+            1,
+            "no entry keeps the forgotten plan"
+        );
+
+        assert!(
+            cache
+                .consult(&first, &first_schema, || None, &[], |_| false)
+                .is_none()
+        );
+        let again = cache
+            .consult(&first, &first_schema, || None, &[], |_| false)
+            .expect("tracked again from its second run");
+        assert!(
+            matches!(cache.lookup("0.vortex", 1, None, &again), Lookup::Fill(_)),
+            "a shape tracked again fills its files again"
+        );
     }
 
     /// Two shapes differing only in a residual literal are different keys.
@@ -1057,8 +1540,8 @@ mod tests {
         };
         let (a, b) = (shape("a"), shape("b"));
         let mut seen = SeenShapes::default();
-        seen.record(&a);
-        seen.record(&b);
+        seen.record(&a, &schema(), || None);
+        seen.record(&b, &schema(), || None);
         seen.remember_unprovable(&a, files("a", 10, &range(1)));
         let known = seen
             .unprovable(&a, &range(1))

@@ -1,5 +1,5 @@
 name: mongodb-upgrade
-duration: 27s
+duration: 34s
 description: >
   MongoDB change capture resumes across an upgrade in place from each of the
   last two releases: a `refresh_mode: changes` acceleration applies every

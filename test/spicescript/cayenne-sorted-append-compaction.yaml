@@ -1,5 +1,5 @@
 name: cayenne-sorted-append-compaction
-duration: 93s
+duration: 173s
 description: >
   An append-only Cayenne table with `cayenne_sort_columns` and no primary key,
   holding far more rows than the dedicated compaction memory pool: background

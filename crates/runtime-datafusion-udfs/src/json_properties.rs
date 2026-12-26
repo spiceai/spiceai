@@ -933,8 +933,7 @@ impl TableFunctionImpl for FlattenJsonPropertiesTableFunc {
         let rows = parsed
             .input
             .as_deref()
-            .map(|s| flatten_with_options(s, &parsed.options))
-            .unwrap_or_default();
+            .map_or_default(|s| flatten_with_options(s, &parsed.options));
         Ok(Arc::new(FlattenJsonPropertiesTable {
             schema: Arc::clone(&OUTPUT_SCHEMA),
             rows,

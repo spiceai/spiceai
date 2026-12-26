@@ -77,7 +77,7 @@ fn make_dataset(data_dir: &str, metadata_dir: &str) -> Dataset {
     ds.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         params: Some(Params::from_string_map(HashMap::from([
             ("cayenne_file_path".to_string(), data_dir.to_string()),
             ("cayenne_metadata_dir".to_string(), metadata_dir.to_string()),
@@ -257,8 +257,7 @@ async fn sink_accelerated_metric_survives_restart_without_schema_mismatch()
         let cp = checkpoint_schema(&rt, &ds).await;
         let cp_cols: Vec<String> = cp
             .as_ref()
-            .map(|s| s.fields().iter().map(|f| f.name().clone()).collect())
-            .unwrap_or_default();
+            .map_or_default(|s| s.fields().iter().map(|f| f.name().clone()).collect());
         eprintln!("phase 1: checkpoint columns = {cp_cols:?}");
         let cp = cp.expect("phase 1 must persist an acceleration checkpoint");
         assert!(

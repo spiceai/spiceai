@@ -636,8 +636,7 @@ async fn get_store_params(
     let params = vector_store_config
         .params
         .as_ref()
-        .map(Params::as_string_map)
-        .unwrap_or_default();
+        .map_or_default(Params::as_string_map);
 
     Ok(typed_params_from_templates("Elasticsearch vector store", &secrets, &params).await?)
 }

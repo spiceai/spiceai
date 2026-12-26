@@ -163,7 +163,7 @@ jobs:
           fi
           echo "Spicepod file found at ${{ steps.set_spicepod_path.outputs.SPICEPOD_PATH }}"
 
-      # The adaptive configs place their Cayenne datalake tier under this run's id, via
+      # A config with a Cayenne datalake tier places it under this run's id, via
       # `${env:GITHUB_RUN_ID}` in `cayenne_datalake_location`. spiced does not resolve references
       # in that parameter yet (#14711) and would write under a literal `${env:GITHUB_RUN_ID}`
       # prefix that every run shares and the cleanup step below never deletes, so the reference is
@@ -581,7 +581,7 @@ jobs:
       # would otherwise accumulate cold files every run: each promotion writes a new UUID-named
       # prefix and nothing GCs them (the query path reads the metastore manifest, never an S3
       # listing, so a fresh run never references a prior run's objects — they are dead weight, not
-      # a collision). The adaptive configs write under `s3://benchmarks/cayenne-datalake/<run id>/`
+      # a collision). Configs with a datalake tier write under `s3://benchmarks/cayenne-datalake/<run id>/`
       # (substituted by the "Scope the Cayenne datalake tier to this run" step), so this drops
       # exactly this run's objects, never those of a run still in flight; the
       # hand-tuned `-cold` configs use fixed `cayenne-cold-sf*` prefixes, dropped after their own

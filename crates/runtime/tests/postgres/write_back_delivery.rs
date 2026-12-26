@@ -210,7 +210,7 @@ fn cdc_dataset(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Changes),
         primary_key: Some("id".to_string()),
         write_mode,
@@ -1008,8 +1008,7 @@ fn with_pk_conflict_detection_none(mut dataset: Dataset) -> Dataset {
         let mut params: HashMap<String, String> = acceleration
             .params
             .as_ref()
-            .map(Params::as_string_map)
-            .unwrap_or_default();
+            .map_or_default(Params::as_string_map);
         params.insert(
             "cayenne_pk_conflict_detection".to_string(),
             "none".to_string(),

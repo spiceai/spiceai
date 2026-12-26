@@ -93,3 +93,7 @@ name = "parse"
 
 [badges]
 travis-ci = { repository = "J-F-Liu/lopdf" }
+
+# Vendored upstream code: it keeps its own lint levels and does not inherit
+# the workspace's.
+[lints]

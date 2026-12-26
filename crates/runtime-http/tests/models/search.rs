@@ -631,12 +631,10 @@ fn normalize_search_response_json(
 
             let matches_a = a
                 .get("matches")
-                .map(|value| serde_json::to_string(value).unwrap_or_default())
-                .unwrap_or_default();
+                .map_or_default(|value| serde_json::to_string(value).unwrap_or_default());
             let matches_b = b
                 .get("matches")
-                .map(|value| serde_json::to_string(value).unwrap_or_default())
-                .unwrap_or_default();
+                .map_or_default(|value| serde_json::to_string(value).unwrap_or_default());
             matches_a.cmp(&matches_b)
         });
 

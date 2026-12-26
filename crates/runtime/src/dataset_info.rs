@@ -81,7 +81,12 @@ pub fn dataset_infos(
             });
             let error_message = status
                 .as_ref()
-                .and_then(|s| s.error_message().map(redact_message_credentials));
+                .and_then(|s| s.error_message().map(redact_message_credentials))
+                .or_else(|| {
+                    include_status
+                        .then(|| df.runtime_status().dataset_waiting_for_arrival(&d.name))
+                        .flatten()
+                });
             let (last_refresh, next_refresh) = if include_status {
                 dataset_freshness(df, d, &datasets_by_name)
             } else {
@@ -114,6 +119,7 @@ pub fn dataset_infos(
 /// this instance for one it alone writes. `None` for a dataset that is not
 /// accelerated, whose acceleration is not built yet (so whether it is shared
 /// is not known), or whose shared writer is not known yet.
+/// `None` on a read replica.
 fn dataset_writer(df: &DataFusion, ds: &Dataset) -> Option<String> {
     ds.acceleration.as_ref().filter(|a| a.enabled)?;
     match df.runtime_status().dataset_writer(&ds.name) {
@@ -121,7 +127,7 @@ fn dataset_writer(df: &DataFusion, ds: &Dataset) -> Option<String> {
         runtime_status::WriterKnown::NotShared => {
             Some(util::instance_id::instance_id().to_string())
         }
-        runtime_status::WriterKnown::Unknown => None,
+        runtime_status::WriterKnown::ReadReplica(_) | runtime_status::WriterKnown::Unknown => None,
     }
 }
 

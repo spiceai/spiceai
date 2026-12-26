@@ -18,11 +18,12 @@ use std::sync::Arc;
 
 use arrow::{
     array::TimestampNanosecondArray,
-    datatypes::{DataType, TimeUnit},
+    datatypes::{DataType, Schema, TimeUnit},
 };
-use datafusion::execution::context::SessionContext;
+use datafusion::{common::TableReference, execution::context::SessionContext};
 use datafusion_table_providers::{
-    UnsupportedTypeAction, postgres::DynPostgresConnectionPool,
+    UnsupportedTypeAction,
+    postgres::{DynPostgresConnectionPool, PostgresTableFactory},
     sql::sql_provider_datafusion::SqlTable,
 };
 
@@ -202,6 +203,92 @@ CREATE TABLE test_jsonb (
 
             running_container.cleanup().await;
 
+            Ok(())
+        })
+        .await
+}
+
+/// A table reports each column as nullable or not as `PostgreSQL` declares it, in
+/// its schema and in the batches a scan returns. `PostgreSQL` does not enforce the
+/// `NOT NULL` of a foreign table, so its columns are nullable whatever it declares.
+#[tokio::test]
+async fn test_postgres_columns_take_the_declared_nullability() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container().await?;
+            let port = container.host_port(5432)?;
+            let client = common::connect(port).await?;
+            client
+                .batch_execute(
+                    "CREATE TABLE nullability (
+                         id BIGINT PRIMARY KEY,
+                         required_text TEXT NOT NULL,
+                         optional_text TEXT,
+                         required_numeric NUMERIC(10, 2) NOT NULL,
+                         optional_numeric NUMERIC(10, 2),
+                         required_ts TIMESTAMP NOT NULL,
+                         optional_ts TIMESTAMP
+                     );
+                     INSERT INTO nullability VALUES
+                         (1, 'a', NULL, 1.5, NULL, '2024-01-01 00:00:00', NULL);
+                     CREATE EXTENSION postgres_fdw;
+                     CREATE SERVER elsewhere FOREIGN DATA WRAPPER postgres_fdw;
+                     CREATE FOREIGN TABLE unenforced (id BIGINT NOT NULL) SERVER elsewhere",
+                )
+                .await?;
+            let declared = client
+                .query(
+                    "SELECT column_name::text, is_nullable = 'YES' \
+                     FROM information_schema.columns \
+                     WHERE table_name = 'nullability' ORDER BY ordinal_position",
+                    &[],
+                )
+                .await?
+                .iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect::<Vec<(String, bool)>>();
+            assert_eq!(declared.len(), 7);
+
+            let pool =
+                Arc::new(common::get_postgres_connection_pool(usize::from(port), None).await?);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test fixture: the reads name no function"
+            )]
+            let factory = PostgresTableFactory::new(pool);
+            let provider = factory
+                .table_provider(TableReference::bare("nullability"))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let nullability = |schema: &Schema| {
+                schema
+                    .fields()
+                    .iter()
+                    .map(|field| (field.name().clone(), field.is_nullable()))
+                    .collect::<Vec<_>>()
+            };
+            let table = nullability(&provider.schema());
+
+            let batches = SessionContext::new()
+                .read_table(provider)?
+                .collect()
+                .await?;
+            assert_eq!(batches.len(), 1);
+            let scan = nullability(&batches[0].schema());
+
+            let foreign = factory
+                .table_provider(TableReference::bare("unenforced"))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            assert_eq!(
+                (table, scan, nullability(&foreign.schema())),
+                (declared.clone(), declared, vec![("id".to_string(), true)]),
+                "the table, its scan and the foreign table"
+            );
+
+            container.cleanup().await;
             Ok(())
         })
         .await

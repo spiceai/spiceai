@@ -271,6 +271,18 @@ impl Reader {
         self
     }
 
+    /// Changes each text of the reply that [`Reader::after`] read from the prompt, as the client
+    /// gets it.
+    pub(crate) fn with_begun(mut self, change: impl Fn(&mut String)) -> Self {
+        change(&mut self.begun);
+        match &mut self.route {
+            Route::Header(header) => change(header),
+            Route::Call { name, arguments } => [name, arguments].into_iter().for_each(change),
+            Route::Reasoning | Route::Content { .. } | Route::Dropped => {}
+        }
+        self
+    }
+
     /// Whether the reply is at the start of a message's header.
     fn in_fresh_header(&self) -> bool {
         matches!(&self.route, Route::Header(header) if header.is_empty())
@@ -956,6 +968,38 @@ mod tests {
         assert_eq!(free.pending(), "");
         assert_eq!(free.begin(true), "Think: ");
         assert_eq!(free.route, Route::Reasoning);
+    }
+
+    /// What the prompt holds only for the tokenizer is no part of what the client gets: the
+    /// text, name and arguments the prompt began.
+    #[test]
+    fn what_a_prompt_began_can_be_changed_for_the_client() {
+        let begun = |prompt: &str| {
+            let mut reader = Reader::new(TEST_MARKERS, vec!["f".to_string()], Held::Nothing)
+                .after(prompt)
+                .with_begun(|text| *text = text.replace('#', ""));
+            (reader.begin(true), reader.route)
+        };
+        assert_eq!(
+            begun("<|start|>assistant<|channel|>final<|message|>a <|en#d|>"),
+            ("a <|end|>".to_string(), Route::Content { last: true })
+        );
+        assert_eq!(
+            begun(
+                "<|start|>assistant<|channel|>commentary to=functions.f<|message|>{\"a\":\"<|en#d|>"
+            ),
+            (
+                String::new(),
+                Route::Call {
+                    name: "f".to_string(),
+                    arguments: "{\"a\":\"<|end|>".to_string()
+                }
+            )
+        );
+        assert_eq!(
+            begun("<|start|>assistant to=functions.#f").1,
+            Route::Header(" to=functions.f".to_string())
+        );
     }
 
     #[test]

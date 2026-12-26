@@ -85,6 +85,20 @@ pub(crate) struct SnapshotScanRef {
     /// the captured files were known to be current (see
     /// [`Self::files_current_at`]); `0` when never. Only moves forward.
     current_at_boot_ns: AtomicU64,
+    /// The inline rows a scan was planned from ([`Self::for_scan`]). Each
+    /// entry holds its charge in the query memory pool, so the rows a plan or
+    /// its streams copied out of them stay counted until the scan is done, as
+    /// the files stay pinned. `None` for a guard that pins files only.
+    _inline_rows: Option<InlineRows>,
+}
+
+/// The inline view entries a [`SnapshotScanRef`] holds.
+struct InlineRows(Arc<Vec<Arc<super::inlined_cache::InlinedViewEntry>>>);
+
+impl std::fmt::Debug for InlineRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "InlineRows({} entries)", self.0.len())
+    }
 }
 
 /// When a scan of a table that serves another instance's writes must stop
@@ -216,6 +230,24 @@ impl SnapshotScanRef {
     /// Increment the in-flight-scan ref-count for each snapshot id and return
     /// a guard that releases the references on drop.
     pub(crate) fn new(refs: Arc<Mutex<SnapshotScanRefs>>, snapshot_ids: Vec<String>) -> Arc<Self> {
+        Self::pinned(refs, snapshot_ids, None)
+    }
+
+    /// As [`Self::new`], for a scan that also reads `inline_rows`: the guard
+    /// holds them for as long as it pins the files.
+    pub(crate) fn for_scan(
+        refs: Arc<Mutex<SnapshotScanRefs>>,
+        snapshot_ids: Vec<String>,
+        inline_rows: Arc<Vec<Arc<super::inlined_cache::InlinedViewEntry>>>,
+    ) -> Arc<Self> {
+        Self::pinned(refs, snapshot_ids, Some(InlineRows(inline_rows)))
+    }
+
+    fn pinned(
+        refs: Arc<Mutex<SnapshotScanRefs>>,
+        snapshot_ids: Vec<String>,
+        inline_rows: Option<InlineRows>,
+    ) -> Arc<Self> {
         let pin = {
             let mut map = refs.lock();
             for id in &snapshot_ids {
@@ -231,6 +263,7 @@ impl SnapshotScanRef {
             snapshot_ids,
             pin,
             current_at_boot_ns: AtomicU64::new(0),
+            _inline_rows: inline_rows,
         })
     }
 
@@ -317,6 +350,8 @@ pub struct CayenneAccelerationExec {
     /// aggregate above it may answer whole files from the cache (see
     /// [`super::file_aggregate_cache`]). `None` everywhere else.
     file_aggregate_cache: Option<Arc<super::file_aggregate_cache::FileAggregateCache>>,
+    /// Whether the table's files are read over a network.
+    remote_store: bool,
 }
 
 impl CayenneAccelerationExec {
@@ -335,6 +370,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -354,6 +390,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -377,6 +414,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -403,6 +441,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -463,6 +502,17 @@ impl CayenneAccelerationExec {
         &self,
     ) -> Option<&Arc<super::file_aggregate_cache::FileAggregateCache>> {
         self.file_aggregate_cache.as_ref()
+    }
+
+    /// Says whether the table's files are read over a network.
+    #[must_use]
+    pub(crate) fn with_remote_store(mut self, remote_store: bool) -> Self {
+        self.remote_store = remote_store;
+        self
+    }
+
+    pub(crate) fn reads_remote_store(&self) -> bool {
+        self.remote_store
     }
 
     /// Returns the maintained aggregate registry and scan epoch captured for
@@ -540,6 +590,7 @@ impl CayenneAccelerationExec {
             table_name: self.table_name.clone(),
             lookup_index: self.lookup_index.clone(),
             file_aggregate_cache: self.file_aggregate_cache.clone(),
+            remote_store: self.remote_store,
         }
     }
 
@@ -555,7 +606,7 @@ impl CayenneAccelerationExec {
     ///
     /// See [`partition_decode_share`] for how a total that does not divide evenly
     /// is split, and [`output_decode_share`] for when a share may be zero.
-    fn decode_fan_out(&self, partition: usize) -> Option<usize> {
+    pub(super) fn decode_fan_out(&self, partition: usize) -> Option<usize> {
         let total = (*self
             .decode_concurrency
             .get_or_init(|| plan_decode_concurrency(&self.inner)))?;
@@ -909,9 +960,8 @@ fn relation_rows(
             }
             return Some(RelationRows::Matching(applied));
         }
-        return source
-            .downcast_ref::<datafusion::datasource::memory::MemorySourceConfig>()
-            .map(|_| RelationRows::Matching(applied.clone()));
+        return crate::json_shred::reads_memory(source.as_ref())
+            .then(|| RelationRows::Matching(applied.clone()));
     }
     if let Some(filter) = plan.downcast_ref::<datafusion_physical_plan::filter::FilterExec>() {
         let mut applied = applied.clone();
@@ -1963,7 +2013,7 @@ fn scan_memory_refusal(
 /// (from the second batch on), a scan can decode one batch per partition against
 /// this charge rather than its true size. At 1 MiB x 20 partitions that is ~20
 /// MiB of slack, against the tens of GiB this bounds in steady state.
-const INITIAL_BATCH_ESTIMATE_BYTES: usize = 1024 * 1024;
+pub(super) const INITIAL_BATCH_ESTIMATE_BYTES: usize = 1024 * 1024;
 
 impl<S> MemoryAccountedScanStream<S> {
     fn new(

@@ -1055,7 +1055,7 @@ impl Model for Protocol {
                     next.replanned = true;
                 } else {
                     out.base = state.log.len();
-                    for table in 0..2 {
+                    for (table, high) in state.high.iter().enumerate() {
                         if let Some(lo) = out
                             .stamped
                             .iter()
@@ -1063,7 +1063,7 @@ impl Model for Protocol {
                             .map(|o| o.delete)
                             .min()
                         {
-                            let delta = (state.high[table] + 1).saturating_sub(lo);
+                            let delta = (high + 1).saturating_sub(lo);
                             for o in &mut out.stamped {
                                 if o.mutation.key.0 == table {
                                     o.delete += delta;
@@ -1096,7 +1096,7 @@ impl Model for Protocol {
         let s = self.next_state(last_state, action)?;
         let mut lines = vec![format!(
             "rows now: {}",
-            s.versions.last().map(rows_text).unwrap_or_default()
+            s.versions.last().map_or_default(rows_text)
         )];
         for (i, w) in s.writers.iter().enumerate() {
             lines.push(format!(
@@ -1122,7 +1122,7 @@ impl Model for Protocol {
         let n = last.writers.len();
         let mut boxes: Vec<(String, Vec<String>, crate::explorer::Tone)> = vec![(
             format!("HEAD (commit {})", last.log.len()),
-            vec![last.versions.last().map(rows_text).unwrap_or_default()],
+            vec![last.versions.last().map_or_default(rows_text)],
             Tone::Live,
         )];
         for (i, w) in last.writers.iter().enumerate() {

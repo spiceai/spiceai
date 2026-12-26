@@ -1,0 +1,420 @@
+{
+  "version": 1,
+  "bucket": "spice-datasets-gjezag77s0hu",
+  "endpoint": "https://spice-datasets-gjezag77s0hu.s3.amazonaws.com",
+  "retired_buckets": [
+    "spiceai-demo-datasets"
+  ],
+  "scope": [
+    "taxi_trips/",
+    "taxi_trips_2024_partitioned/",
+    "tpch/"
+  ],
+  "datasets": {
+    "tpch/customer": {
+      "prefix": "tpch/customer/",
+      "expected_rows": 150000,
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "authoritative",
+      "objects": [
+        {
+          "key": "tpch/customer/customer.csv",
+          "size": 24196224,
+          "sha256": "758898b6ed6011e14d4bf281b69aed7beacd6b00c17812d4d0f2c95e3b6a448b",
+          "etag": "cb475753ef5e9c26a2b7d42d993ae569-3"
+        },
+        {
+          "key": "tpch/customer/customer.parquet",
+          "size": 12320463,
+          "sha256": "dddda087210159b216253ce92a5bc3e9cf284d089232f7632a1cc7a1c5572eb7",
+          "etag": "2449fb22f038a41785cdedc6e5659c0c-2"
+        }
+      ],
+      "pinned_rows": 150000,
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to: every object under the prefix, the .parquet the tests read and the .csv beside it.",
+      "read_suffix": ".parquet"
+    },
+    "tpch/lineitem": {
+      "prefix": "tpch/lineitem/",
+      "expected_rows": 6001215,
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "authoritative",
+      "objects": [
+        {
+          "key": "tpch/lineitem/lineitem.csv",
+          "size": 771865905,
+          "sha256": "7deffb881f8b77ea1ba62c879d9e467a975e2e3ad344d1e85f124c058accf3be",
+          "etag": "d426c2eeb3b62cae2b6f4b7a1c13256e-93"
+        },
+        {
+          "key": "tpch/lineitem/lineitem.parquet",
+          "size": 206380757,
+          "sha256": "f5a2f05648fe7f76e0b19e9ea40139744c29d9a1251d7b570badb8e0653cb57a",
+          "etag": "3b38e9fd48b60b4ab182ce47faba324b-25"
+        }
+      ],
+      "pinned_rows": 6001215,
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to: every object under the prefix, the .parquet the tests read and the .csv beside it.",
+      "read_suffix": ".parquet"
+    },
+    "tpch/nation": {
+      "prefix": "tpch/nation/",
+      "expected_rows": 25,
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "authoritative",
+      "objects": [
+        {
+          "key": "tpch/nation/nation.csv",
+          "size": 2240,
+          "sha256": "9399cf2ea07dd326a6626dd963785a36ecc5b00db2a38ced8ea13902dd9588ef",
+          "etag": "f4c037d85798b3f5ebad9429b3a97e87"
+        },
+        {
+          "key": "tpch/nation/nation.parquet",
+          "size": 2438,
+          "sha256": "02874a9221e36b000cb896da59cdb0b48a83491be2a32b3a2d7246b06570dbf0",
+          "etag": "097aa603f61d17c60c96878328f78bf8"
+        }
+      ],
+      "pinned_rows": 25,
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to: every object under the prefix, the .parquet the tests read and the .csv beside it.",
+      "read_suffix": ".parquet"
+    },
+    "tpch/orders": {
+      "prefix": "tpch/orders/",
+      "expected_rows": 1500000,
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "authoritative",
+      "objects": [
+        {
+          "key": "tpch/orders/orders.csv",
+          "size": 170452270,
+          "sha256": "662466ba98bae6c4e88c9cd9ccaf7cadb9ac5f74d7ced0308d5a825c12457520",
+          "etag": "5d8016afb12e57034f6f039f2fd409d8-21"
+        },
+        {
+          "key": "tpch/orders/orders.parquet",
+          "size": 56105262,
+          "sha256": "f189bff53a825dcc7764c9eda991e99c9ab13a783ae440be1545931f3a2870e9",
+          "etag": "e54419a95eb57bb797efbd14922d135a-7"
+        }
+      ],
+      "pinned_rows": 1500000,
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to: every object under the prefix, the .parquet the tests read and the .csv beside it.",
+      "read_suffix": ".parquet"
+    },
+    "tpch/part": {
+      "prefix": "tpch/part/",
+      "expected_rows": 200000,
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "authoritative",
+      "objects": [
+        {
+          "key": "tpch/part/part.csv",
+          "size": 23935207,
+          "sha256": "1fa4ef5edfb73c40d442a6defddf60fef333c67b2d8cbf908d1cd9ec8226adf8",
+          "etag": "1be3e05597d3d2b3902213f5e5853a79-3"
+        },
+        {
+          "key": "tpch/part/part.parquet",
+          "size": 6330126,
+          "sha256": "abece7d7a07dfdc99c83417cb73d7db9f1326a53d8ce24c6be2ee2827eba070a",
+          "etag": "5158e10d08101f3677e0f01db7fa010c"
+        }
+      ],
+      "pinned_rows": 200000,
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to: every object under the prefix, the .parquet the tests read and the .csv beside it.",
+      "read_suffix": ".parquet"
+    },
+    "tpch/partsupp": {
+      "prefix": "tpch/partsupp/",
+      "expected_rows": 800000,
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "authoritative",
+      "objects": [
+        {
+          "key": "tpch/partsupp/partsupp.csv",
+          "size": 118184675,
+          "sha256": "bc3290e9673500f80c8c65f566e5aa39bfb5a83b3c8762c5913cd2af8048cff2",
+          "etag": "a490371beb88d14cab56b0c44c8e21fd-15"
+        },
+        {
+          "key": "tpch/partsupp/partsupp.parquet",
+          "size": 42383340,
+          "sha256": "da692b158c5d404a5e48fa323e4dbbe865d80cc93ac2c2a84d6edfb9a6ad2535",
+          "etag": "1ffc4c2f8ac9a95e08735b9c6fcfc69b-6"
+        }
+      ],
+      "pinned_rows": 800000,
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to: every object under the prefix, the .parquet the tests read and the .csv beside it.",
+      "read_suffix": ".parquet"
+    },
+    "tpch/region": {
+      "prefix": "tpch/region/",
+      "expected_rows": 5,
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "authoritative",
+      "objects": [
+        {
+          "key": "tpch/region/region.csv",
+          "size": 413,
+          "sha256": "098c5dd24c4b9ac5fcd060407a43aa5804cfe6831a7a50dae157342138121aae",
+          "etag": "6d0e21c349d26d4534b87b8cc43c4904"
+        },
+        {
+          "key": "tpch/region/region.parquet",
+          "size": 1058,
+          "sha256": "8da7683d576b0a4433b0ff89cf5d4d516bc6f2f7d1687896896dfa42f5aa4b2c",
+          "etag": "5749316c2503651fb22e48755cce923a"
+        }
+      ],
+      "pinned_rows": 5,
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to: every object under the prefix, the .parquet the tests read and the .csv beside it.",
+      "read_suffix": ".parquet"
+    },
+    "tpch/supplier": {
+      "prefix": "tpch/supplier/",
+      "expected_rows": 10000,
+      "expected_rows_source": "TPC-H specification, scale factor 1",
+      "pin_source": "authoritative",
+      "objects": [
+        {
+          "key": "tpch/supplier/supplier.csv",
+          "size": 1399251,
+          "sha256": "04644d9dbb073187d6b34c8de6a8c82ea1014e412a153ed12657efe0ea4ba87e",
+          "etag": "a2c6a24bf355679bd41caec165c31280"
+        },
+        {
+          "key": "tpch/supplier/supplier.parquet",
+          "size": 790312,
+          "sha256": "151346f9c51c87eb53d270d7eb3bb19d0b9597e61ca4c6f1fb625219af1bc550",
+          "etag": "acb26d6f76e98ffb12bec1ef90d5f1e1"
+        }
+      ],
+      "pinned_rows": 10000,
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu, the bucket the demo datasets moved to: every object under the prefix, the .parquet the tests read and the .csv beside it.",
+      "read_suffix": ".parquet"
+    },
+    "taxi_trips_2024_partitioned": {
+      "prefix": "taxi_trips_2024_partitioned/",
+      "read_suffix": ".parquet",
+      "expected_rows": 2964624,
+      "expected_rows_source": "NYC TLC yellow taxi trips, January 2024 (yellow_tripdata_2024-01.parquet); the row count Spice's docs record for taxi_trips loaded from the retired bucket's taxi_trips/2024/",
+      "pin_source": "authoritative",
+      "objects": [
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2002-12-31/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 12401,
+          "sha256": "8432fafd6e3a29fe8204f8bd766c5709830a6d7e1896a68ed7215b7f9ba90143",
+          "etag": "892ab2665ed392a4d94ee972846191ff"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2009-01-01/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 20095,
+          "sha256": "8b98b3515dddaa9d0596e76084bce456cd854b4eb1357589b94e251554358efc",
+          "etag": "5c1b05ef6b4116104d9a99427952eb8d"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2023-12-31/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 12879,
+          "sha256": "c9bebbead2015292f2d9cbcf8106a3c179832bf4e6d326fb51b6705ca86a6d61",
+          "etag": "5f3329ece9f12317a9bfcc7fb38247c0"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-01/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 1880283,
+          "sha256": "9038a0ae03f7560f3041eda920ecd590a8e1923d0aa34873a14c697cf972c802",
+          "etag": "a180c626b4686bf531a0e1f8adca85eb"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-02/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 1718072,
+          "sha256": "820fbf1d3bbb2113922672a5ee9b94602a5d33986f7464244274ba5cdd92d3a3",
+          "etag": "49ea30f48361bf9c7d42d40be7c30b72"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-03/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 1831556,
+          "sha256": "51ae24f411b4211039ef9f44271b362693e710f366d2b41ea3b5e05b802b93b4",
+          "etag": "837bb76bb6b253e91bdb8fddbde25cb2"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-04/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2150462,
+          "sha256": "d7206a62dc9b556f6ff94db7074328588ea81e960ef0c2fa22b58ae25200e72e",
+          "etag": "db2184e2d1c2bfece5608b6d9e1be40c"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-05/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2185083,
+          "sha256": "0e45cea1416134740ea615bccd4b96f9ace84ae225b4d521b40732e90b07c942",
+          "etag": "ef2ba6b7e560f447b365913ef2958bad"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-06/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2099613,
+          "sha256": "5798db13edba72004dabc521ede24dd50e6d0bb850038aa71924367212fffe11",
+          "etag": "7d9ea4499de4e55e006f7176b86c9ec5"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-07/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 1568879,
+          "sha256": "45ffad3234e8ad12cfcac26276c4fd215fb7831e7a3acdc21a5dd48a15abff3a",
+          "etag": "25576f7d83cb2c10462b073db74e8605"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-08/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 1780300,
+          "sha256": "489ea03e719665fa0a950735f884dc7801aa2022c013cdf33c5f0654c03b5d46",
+          "etag": "54e553cbf31b6562d4b1165d32a07fe5"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-09/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2007577,
+          "sha256": "ceeb9e21149d0038a3fa304434bfd3fcc7972244c76de5379500fe4084f75b50",
+          "etag": "e15d595dc8485661b35fb543121a053c"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-10/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2023630,
+          "sha256": "80889d6ab0e375354462b109fa6001d6bfceb4189ef131b42ae9be3eead7ef38",
+          "etag": "a42ef70c17916f962dc16fa848deba7e"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-11/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2203007,
+          "sha256": "0a10de900476fd4b090c68d2a572f74c121954ea2dcdd4f402314b215e055960",
+          "etag": "68b900971faed06eaa0ae2f0bcae5a03"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-12/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2203560,
+          "sha256": "00ec6d0a52a43902725363bd36d48920ffc05cf658e3b708770afd8628f5576b",
+          "etag": "4b5019e1c481379e39da62d52cb0fe2c"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-13/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2195973,
+          "sha256": "8c39dd74d2e896c69a72075495233b041bcaf35eceb64b0b57481bdab3c20a09",
+          "etag": "ea896075a1c8d1836a3888d43e878782"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-14/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2062328,
+          "sha256": "44e7904ea8d64d56e8a3439d7e8c341b785cd8595dbd04ff88acd9b502790e14",
+          "etag": "a363df9580daa9417287338288ca61ee"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-15/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 1741193,
+          "sha256": "eb4217352a76e3c996277599c2632a32382dfa507f23af93ab4b599eb28d96d8",
+          "etag": "ed123bacbcc854ea99e81f32305da0b8"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-16/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2038039,
+          "sha256": "66fb4fe8909c16fda94dddc3e172544ccd54142f8e5f53ab3d5550e60ea1e0a9",
+          "etag": "8a8df41cb150436de1680465dca8ee0e"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-17/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2320631,
+          "sha256": "c8c52968dae1f99e01571efc75655dda334c0b9c90b2dc10b11256f7e08a3838",
+          "etag": "c6c497213391a271528781b327f9f2a8"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-18/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2308702,
+          "sha256": "bca20599f10c6a6a77e97b7076bd643423a5eb257fa046efdb85d1cd8ee86f21",
+          "etag": "87c3e39b6c7bd63fb7eb898d41027775"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-19/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2060276,
+          "sha256": "c41cb11c36ca2517ff3ad6f24db900492ebce96ba84f20c442120e58d4b3a2e4",
+          "etag": "d146934eb29c9d7b00c84baee4069935"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-20/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2290155,
+          "sha256": "aca8e4298d65e7ac5883a0e42ad64e84625f19c2c1bb150efb5a2a324fe71a7f",
+          "etag": "814b539f02a173f9baf6ceb55b610a04"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-21/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 1886778,
+          "sha256": "640e2404575358116a7225518bacfaf9cc3fa177ed2e7a2973f170552353ff80",
+          "etag": "8ea3d0e832656ce4018830d36e671703"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-22/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 1870218,
+          "sha256": "1063fb1224d316e273f1c03d8efc64139ea94b79c5b6f05cb1ed6cd95e62e992",
+          "etag": "5288009797d03bf35d086aee802f282f"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-23/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2120182,
+          "sha256": "e4f9a6daca2b84899da7f19cd956084e3cbc088936eec27240f0c30885263a27",
+          "etag": "4174edab1276ddc1d231d68fb08cdb6f"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-24/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2192350,
+          "sha256": "6102ec472df9c40d0d755f033099fd812fc337534915704454cde521b7c7ef93",
+          "etag": "51c93746119b9c4ff18df6b3e775df03"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-25/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2292973,
+          "sha256": "f5e34c9e77ba9a3224e34b4e795715f5fb91f5344f1fd1ace776547ad4d2593c",
+          "etag": "05aa586f3f8e8517eaf502d1c56042be"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-26/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2223335,
+          "sha256": "820665bb35428cd819f764a0d8b14b62da021c5583ba36a9dcf5a84e89853e3c",
+          "etag": "0000c3d1b5f6eea1ae1f9ac974bed3c3"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-27/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2320591,
+          "sha256": "52fa26e7bf5dfb211166c671f47665faf75580dbcc2ec7e3f69d42421b27ec1d",
+          "etag": "6340a1c9b853829de60cb801348c8085"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-28/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2066063,
+          "sha256": "feed2521e27d647a8c3f3b64bb00bd80be76d6d472dc5db604f85525e0dcdbaf",
+          "etag": "223e5dde56d5856401e6a6743ca5c75c"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-29/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 1867344,
+          "sha256": "07298a32480101f7c77bfb874f4ac6b3d9f7712185e67b0025d2e5e8a0f42a13",
+          "etag": "80593b0bc4d96c2c40e6c68706798fda"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-30/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2123937,
+          "sha256": "4bd3d0fa1b99ca4411b706dd05221287137eb83bf0392e37df16f75e5355f53a",
+          "etag": "b7e1f36c54a8b4b30eacb968b5f91932"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-01-31/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 2145744,
+          "sha256": "2b412736c7c34d601222ef40de3a647a543f82f87bf6647afa14749aaf3dcba8",
+          "etag": "623efcd5fdfcd8a2ce05a2764ea503af"
+        },
+        {
+          "key": "taxi_trips_2024_partitioned/pickup_date=2024-02-01/441e682d68ae4c30b9a8bb13cbe7d578-0.parquet",
+          "size": 12524,
+          "sha256": "87167e8d66dfdd8fd35b8462f317137e6f8911198e217db18a80e468c651e502",
+          "etag": "26d470b52fa66ece6d897f5685930204"
+        }
+      ],
+      "pinned_rows": 2964624,
+      "pin_note": "Pinned on 2026-12-14 from s3://spice-datasets-gjezag77s0hu: the January 2024 trip data, hive-partitioned by pickup date. It replaces the retired bucket's taxi_trips/2024/ for the tests that read taxi_trips."
+    }
+  }
+}

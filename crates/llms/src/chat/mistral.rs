@@ -15,7 +15,8 @@ limitations under the License.
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::chat::{
-    ContentSupport, LocalModelOptions, PagedAttentionMode, ReasoningDefault, message_to_mistral,
+    ChatTemplates, ContentSupport, EarlierReasoning, LocalModelOptions, PagedAttentionMode,
+    ReasoningDefault, chosen_template, message_to_mistral,
 };
 use crate::streaming_utils::create_stream_response_with_timestamp;
 
@@ -41,11 +42,11 @@ use futures::{Stream, TryStreamExt};
 use indexmap::IndexMap;
 use mistralrs::core::{
     AdapterPaths, AllowedToolChoice, AllowedToolsMode, AllowedToolsToolChoice,
-    AllowedToolsToolChoiceType, AutoDeviceMapParams, DeviceMapSetting, GGMLLoaderBuilder,
-    GGMLSpecificConfig, GGUFLoaderBuilder, GGUFSpecificConfig, Loader, LocalModelPaths, MistralRs,
-    MistralRsBuilder, ModelPaths, MultimodalLoaderBuilder, MultimodalLoaderType,
-    MultimodalSpecificConfig, NormalLoaderBuilder, NormalLoaderType, NormalSpecificConfig,
-    Pipeline, ReasoningEffort as TemplateReasoningEffort, RequestMessage, TokenSource,
+    AllowedToolsToolChoiceType, AutoDeviceMapParams, DeviceMapSetting, GGUFLoaderBuilder,
+    GGUFSpecificConfig, Loader, LocalModelPaths, MistralRs, MistralRsBuilder, ModelPaths,
+    MultimodalLoaderBuilder, MultimodalLoaderType, MultimodalSpecificConfig, NormalLoaderBuilder,
+    NormalLoaderType, NormalSpecificConfig, Pipeline, ReasoningEffort as TemplateReasoningEffort,
+    RequestMessage, TokenSource,
 };
 use mistralrs::{
     ChatCompletionChunkResponse, ChatCompletionResponse, ChunkChoice, Constraint, Device, Function,
@@ -81,6 +82,8 @@ pub struct MistralLlama {
     reasoning_support: ReasoningSupport,
     /// Which shapes of a message's content the chat template reads.
     content_support: ContentSupport,
+    /// The pipeline's chat template, which tells how a request's messages reach it.
+    chat_template: Option<ChatTemplates>,
     /// RAII drop guard that keeps the per-node `RING_CONFIG` temp file alive for
     /// the model's lifetime (its `Drop` deletes the file on model teardown).
     /// `None` for single-node models. Never read directly.
@@ -95,6 +98,54 @@ fn to_openai_response(
         .map_err(|e| OpenAIError::InvalidArgument(format!("Failed to serialize response: {e}")))?;
     serde_json::from_str(&resp_str)
         .map_err(|e| OpenAIError::InvalidArgument(format!("Failed to deserialize response: {e}")))
+}
+
+/// Why mistral.rs cannot load `weights` with the files the model has. Safetensors and the other
+/// tensor-only formats need `config.json` and `tokenizer.json`, which a GGUF file carries. The
+/// engine loads GGML weights, but panics on the first request to them.
+fn unloadable(
+    weights: &Path,
+    config: Option<&Path>,
+    tokenizer: Option<&Path>,
+) -> Option<ChatError> {
+    let path = weights.to_string_lossy().to_string();
+    let not_provided = |file| {
+        Some(ChatError::LocalModelFileNotProvided {
+            weights: path.clone(),
+            file,
+        })
+    };
+    match weights.extension().and_then(|e| e.to_str()) {
+        Some("gguf") => None,
+        Some("ggml") => Some(ChatError::GgmlWeights { weights: path }),
+        _ if config.is_none() => not_provided("config.json"),
+        _ if tokenizer.is_none() => not_provided("tokenizer.json"),
+        _ => None,
+    }
+}
+
+/// A mistral.rs load error with every cause: its outermost message alone can be as little as
+/// "reading checkpoint tensor inventory", without the file or the reason.
+fn failed_to_load(error: &impl std::fmt::Display) -> ChatError {
+    ChatError::FailedToLoadModel {
+        source: format!("{error:#}.").into(),
+    }
+}
+
+/// Runs `load`, with a panic in it as a load error. mistral.rs unwraps its parse of some model
+/// files, and a panic would end the task that loads the model without reporting its status.
+/// It runs in place, so cancelling the task cannot leave a load running behind the next one.
+fn catch_loader_panic<T>(load: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)).unwrap_or_else(|panic| {
+        let reason = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("no reason given");
+        Err(ChatError::FailedToLoadModel {
+            source: format!("the model loader stopped: {reason}.").into(),
+        })
+    })
 }
 
 impl MistralLlama {
@@ -151,6 +202,13 @@ impl MistralLlama {
             });
         }
 
+        if let Some(error) = model_weights
+            .first()
+            .and_then(|weights| unloadable(weights, config, tokenizer))
+        {
+            return Err(error);
+        }
+
         let paths = Self::create_paths(
             model_weights,
             config,
@@ -160,14 +218,8 @@ impl MistralLlama {
         );
         let model_id = model_weights
             .first()
-            .map(|w| w.to_string_lossy().to_string())
-            .unwrap_or_default();
+            .map_or_default(|w| w.to_string_lossy().to_string());
         let device = Self::get_device();
-
-        let extension = model_weights
-            .first()
-            .and_then(|p| p.as_path().extension())
-            .and_then(|e| e.to_str());
 
         let paged_attn_config = match paged_attention {
             PagedAttentionMode::Disabled => {
@@ -180,39 +232,30 @@ impl MistralLlama {
         };
         let device_map = DeviceMapSetting::Auto(Self::text_device_map_params(context_length));
         let paged_attn_requested = paged_attn_config.is_some();
-        let pipeline = match extension {
-            Some("ggml") => Self::load_ggml_pipeline(
-                paths,
-                &device,
-                &model_id,
-                chat_template_literal,
-                device_map,
-                paged_attn_config,
-            )?,
-            Some("gguf") => Self::load_gguf_pipeline(
-                paths,
-                &device,
-                &model_id,
-                chat_template_literal,
-                device_map,
-                paged_attn_config,
-            )?,
-            _ => Self::load_default_pipeline(
-                paths,
-                &device,
-                &model_id,
-                chat_template_literal,
-                device_map,
-                paged_attn_config,
-            )?,
+        let load = match model_weights
+            .first()
+            .and_then(|weights| weights.extension())
+        {
+            Some(extension) if extension == "gguf" => Self::load_gguf_pipeline,
+            _ => Self::load_default_pipeline,
         };
+        let pipeline = catch_loader_panic(|| {
+            load(
+                paths,
+                &device,
+                &model_id,
+                chat_template_literal,
+                device_map,
+                paged_attn_config,
+            )
+        })?;
 
         Self::from_pipeline(pipeline, paged_attn_requested, ring_config_path, reasoning).await
     }
 
     /// Create paths object, [`ModelPaths`], to create new [`MistralLlama`].
     ///
-    /// `model_weights`: Currently only single file formats (GGUF, GGML, safetensors).
+    /// `model_weights`: Currently only single file formats (GGUF, safetensors).
     /// `config`: e.g. `config.json`. Not needed for GGUF.
     /// `tokenizer`: e.g. `tokenizer.json`. Not needed for GGUF.
     /// `tokenizer_config`: e.g. `tokenizer_config.json`. Not needed for GGUF.
@@ -232,8 +275,8 @@ impl MistralLlama {
         // chat template embedded in the GGUF metadata. A present `tokenizer_config`
         // (safetensors) is still used as the template source, preserving prior behavior.
         Box::new(LocalModelPaths {
-            tokenizer_filename: tokenizer.map(PathBuf::from).unwrap_or_default(),
-            config_filename: config.map(PathBuf::from).unwrap_or_default(),
+            tokenizer_filename: tokenizer.map_or_default(PathBuf::from),
+            config_filename: config.map_or_default(PathBuf::from),
             template_filename: tokenizer_config.map(PathBuf::from),
             filenames: model_weights.to_vec(),
             adapter_paths: AdapterPaths::None,
@@ -263,7 +306,7 @@ impl MistralLlama {
             None,
         )
         .build(None) // Infer loader type
-        .map_err(|e| ChatError::FailedToLoadModel { source: e.into() })?
+        .map_err(|e| failed_to_load(&e))?
         .load_model_from_path(
             &*paths,
             &ModelDType::Auto,
@@ -273,7 +316,7 @@ impl MistralLlama {
             None,
             paged_attn_config,
         )
-        .map_err(|e| ChatError::FailedToLoadModel { source: e.into() })
+        .map_err(|e| failed_to_load(&e))
     }
 
     fn load_gguf_pipeline(
@@ -334,39 +377,7 @@ impl MistralLlama {
             None,
             paged_attn_config,
         )
-        .map_err(|e| ChatError::FailedToLoadModel { source: e.into() })
-    }
-
-    fn load_ggml_pipeline(
-        paths: Box<dyn ModelPaths>,
-        device: &Device,
-        model_id: &str,
-        chat_template_literal: Option<&str>,
-        device_map: DeviceMapSetting,
-        paged_attn_config: Option<mistralrs::PagedAttentionConfig>,
-    ) -> Result<Arc<tokio::sync::Mutex<dyn Pipeline + Sync + Send>>> {
-        let tokenizer = paths.get_tokenizer_filename().to_string_lossy().to_string();
-        GGMLLoaderBuilder::new(
-            GGMLSpecificConfig::default(),
-            chat_template_literal.map(ToString::to_string),
-            Some(tokenizer),
-            None,
-            String::new(),
-            model_id.to_string(),
-            false,
-            None,
-        )
-        .build()
-        .load_model_from_path(
-            &*paths,
-            &ModelDType::Auto,
-            device,
-            true,
-            device_map,
-            None,
-            paged_attn_config,
-        )
-        .map_err(|e| ChatError::FailedToLoadModel { source: e.into() })
+        .map_err(|e| failed_to_load(&e))
     }
 
     /// Build the mistral.rs `PagedAttention` config for a locally served model, or `None`
@@ -570,6 +581,11 @@ impl MistralLlama {
     ) -> Result<Self> {
         let reasoning_support = Self::reasoning_support(&pipeline).await;
         let content_support = Self::content_support(&pipeline).await;
+        let chat_template = pipeline
+            .lock()
+            .await
+            .get_chat_template()
+            .and_then(|template| template.chat_template.as_ref().map(|value| value.0.clone()));
         if let Some(effort) = reasoning.effort {
             reasoning_controls(Some(effort), &reasoning_support, reasoning.model_name).map_err(
                 |message| ChatError::InvalidParamValueError {
@@ -588,6 +604,7 @@ impl MistralLlama {
             model_name: reasoning.model_name.to_string(),
             reasoning_support,
             content_support,
+            chat_template,
             ring_config,
         })
     }
@@ -679,7 +696,8 @@ impl MistralLlama {
     }
 
     /// `req`'s messages as the chat template reads them: [`message_to_mistral`]'s, fitted to
-    /// the template by [`ContentSupport::rewrite`]. Public for tests.
+    /// the template by [`ContentSupport::rewrite`] and [`EarlierReasoning::fit`]. Public for
+    /// tests.
     #[doc(hidden)]
     pub fn template_messages(
         &self,
@@ -693,6 +711,14 @@ impl MistralLlama {
             .map_err(|part| OpenAIError::InvalidArgument(part.refusal(&self.model_name)))?;
         let with_tools = req.tools.as_ref().is_some_and(|tools| !tools.is_empty());
         self.content_support.rewrite(&mut messages, with_tools);
+        // A request with tools that no named template serves fails when mistral.rs renders it.
+        if let Some(template) = self
+            .chat_template
+            .as_ref()
+            .and_then(|template| chosen_template(template, with_tools).ok())
+        {
+            EarlierReasoning::of(template).fit(&mut messages);
+        }
         Ok(messages)
     }
 

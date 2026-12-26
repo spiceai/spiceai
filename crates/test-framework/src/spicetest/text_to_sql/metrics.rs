@@ -237,16 +237,13 @@ impl TextToSqlMetric {
             llm_output_tokens: task_history_metrics.llm_output_tokens,
             exact_match: (generated_sql.trim() == expected_sql.trim()).into(),
             exact_logical_plan_match: generated_logical_plan
-                .map(|g| (g == expected_logical_plan).into())
-                .unwrap_or_default(),
+                .map_or_default(|g| (g == expected_logical_plan).into()),
             correct_tables: generated
                 .as_ref()
-                .map(|g| intersection_over_union(&expected.0, &g.0))
-                .unwrap_or_default(),
+                .map_or_default(|g| intersection_over_union(&expected.0, &g.0)),
             correct_table_projections: generated
                 .as_ref()
-                .map(|g| intersection_over_union(&expected.1, &g.1))
-                .unwrap_or_default(),
+                .map_or_default(|g| intersection_over_union(&expected.1, &g.1)),
             correct_output_schema,
         }
     }

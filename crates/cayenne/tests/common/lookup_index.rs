@@ -128,10 +128,7 @@ pub async fn open_table(
     let options = CreateTableOptions {
         table_name: spec.name.to_string(),
         schema: spec.schema,
-        primary_key: spec
-            .upsert_key
-            .map(|key| vec![key.to_string()])
-            .unwrap_or_default(),
+        primary_key: spec.upsert_key.map_or_default(|key| vec![key.to_string()]),
         on_conflict: spec
             .upsert_key
             .map(|key| OnConflict::Upsert(ColumnReference::new(vec![key.to_string()]))),

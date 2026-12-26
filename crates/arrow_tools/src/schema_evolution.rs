@@ -715,8 +715,8 @@ mod tests {
             (DataType::BinaryView, DataType::LargeBinary),
         ];
         for (current, incoming) in pairs {
-            let cur = Schema::new(vec![Field::new("c", current.clone(), true)]);
-            let inc = Schema::new(vec![Field::new("c", incoming.clone(), true)]);
+            let cur = Schema::new(vec![Field::new("c", current, true)]);
+            let inc = Schema::new(vec![Field::new("c", incoming, true)]);
             assert_identical(&classify(&cur, &inc, &NO_CONSTRAINTS));
         }
         // The narrow -> wide direction stays a (lossless) widening for non-view

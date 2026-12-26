@@ -28,16 +28,8 @@
   "schema-add-column-full-refresh": [
     {
       "run": "schema-add-column-full-refresh",
-      "who": "append-new-columns",
-      "key": "query: SELECT * FROM t",
-      "kind": "other",
-      "signature": "the oracle returned 4 columns (id, v, s, extra) but Spice returned 3 (id, v, s)",
-      "group": "schema-evolution"
-    },
-    {
-      "run": "schema-add-column-full-refresh",
       "who": "block",
-      "key": "refresh: t #2",
+      "key": "refresh: t #4",
       "kind": "status",
       "signature": "refresh of 't' did not finish within <duration> (status: Ready)",
       "group": "schema-evolution"
@@ -52,16 +44,8 @@
     },
     {
       "run": "schema-add-column-full-refresh",
-      "who": "sync-all-columns",
-      "key": "query: SELECT * FROM t",
-      "kind": "other",
-      "signature": "the oracle returned 4 columns (id, v, s, extra) but Spice returned 3 (id, v, s)",
-      "group": "schema-evolution"
-    },
-    {
-      "run": "schema-add-column-full-refresh",
       "who": "object-native",
-      "key": "refresh: t #2",
+      "key": "refresh: t #4",
       "kind": "status",
       "signature": "refresh of 't' did not finish within <duration> (status: Ready)",
       "group": "schema-evolution"
@@ -153,36 +137,6 @@
   ],
   "schema-widen": [
     {
-      "run": "schema-widen[refresh_mode=full]",
-      "who": "sync-all-columns",
-      "key": "refresh: t",
-      "kind": "error",
-      "signature": "refresh of 't' failed: Failed to fetch data from the data connector: External error: External error: Unable to cast column 1 'v' from Int64 to Int32: Cast error: Can't cast value 3000000001 to type Int32. Ensure the dataset source path and connector configuration are valid, and try again.",
-      "varies": true,
-      "group": "schema-evolution",
-      "may-pass": true
-    },
-    {
-      "run": "schema-widen[refresh_mode=full]",
-      "who": "sync-all-columns",
-      "key": "query: SELECT * FROM t #2",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Failed to type the oracle's column 'v' as Int32: Cast error: Cannot cast string '3000000001' to value of Int32 type",
-      "varies": true,
-      "group": "schema-evolution",
-      "may-pass": true
-    },
-    {
-      "run": "schema-widen[refresh_mode=full]",
-      "who": "sync-all-columns",
-      "key": "query: SELECT arrow_typeof(v) FROM t LIMIT 1",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"arrow_typeof(t.v)\", row_number: 1, expected: \"\\\"Int64\\\"\", actual: \"\\\"Int32\\\"\" }",
-      "varies": true,
-      "group": "schema-evolution",
-      "may-pass": true
-    },
-    {
       "run": "schema-widen[refresh_mode=changes]",
       "who": "sync-all-columns",
       "key": "start: {}",
@@ -254,6 +208,34 @@
       "key": "query: SELECT id, w FROM reader ORDER BY id",
       "kind": "error",
       "signature": "Spice rejected the query: Query execution failed. No field named w.",
+      "group": "schema-evolution"
+    }
+  ],
+  "object-native-in-flight-between": [
+    {
+      "run": "object-native-in-flight-between",
+      "who": "default",
+      "key": "query: SELECT count(*) > 0 AS planning_errors FROM runtime.task_history WHERE task = 'sql_query' AND error_message LIKE '%changed schema while planning the query%'",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"planning_errors\", row_number: 1, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
+      "group": "schema-evolution"
+    }
+  ],
+  "sidecar-schema-drift": [
+    {
+      "run": "sidecar-schema-drift",
+      "who": "default",
+      "key": "query: SELECT * FROM drift ORDER BY id #3",
+      "kind": "other",
+      "signature": "the oracle returned 3 columns (id, a, c) but Spice returned 2 (id, a)",
+      "group": "schema-evolution"
+    },
+    {
+      "run": "sidecar-schema-drift",
+      "who": "default",
+      "key": "query: SELECT * FROM drift ORDER BY id #4",
+      "kind": "other",
+      "signature": "an expected row has 3 cells but Spice returned 2 columns",
       "group": "schema-evolution"
     }
   ]

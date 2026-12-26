@@ -86,6 +86,11 @@ pub(crate) enum RowCountUpdate {
     /// checkpoint flush, whose rows were already counted on insert). Preserves the
     /// existing `num_rows_exact`.
     Unchanged,
+    /// Leave the count and the column counts unchanged, for rows the record
+    /// already counts in both but whose sketches it lacks (a re-sketch of
+    /// unsketched files): only the bounds widen and the sketches merge.
+    /// Preserves the existing `num_rows_exact`.
+    AlreadyCounted,
 }
 
 /// Accumulates per-column statistics across multiple `RecordBatch`es during a write.
@@ -107,9 +112,39 @@ pub(crate) struct ColumnStatsAccumulator {
     row_count: std::sync::atomic::AtomicI64,
     /// Arrow schema for serialization
     schema: arrow_schema::Schema,
+    /// Keys of the data files whose rows the NDV sketches hold, which the
+    /// statistics record that publishes them names
+    /// ([`crate::metadata::TableStatistics::sketched_files`]).
+    sketched_files: parking_lot::Mutex<Vec<String>>,
+    /// Keys of the data files whose rows this accumulator counts but whose
+    /// sketches it does not hold, which stay unsketched after the record that
+    /// counts them.
+    counted_unsketched_files: parking_lot::Mutex<Vec<String>>,
 }
 
 impl ColumnStatsAccumulator {
+    /// Record that the NDV sketches hold the rows of the data files `keys`.
+    pub(crate) fn record_sketched_files(&self, keys: impl IntoIterator<Item = String>) {
+        self.sketched_files.lock().extend(keys);
+    }
+
+    /// Keys of the data files whose rows the NDV sketches hold.
+    pub(crate) fn sketched_files(&self) -> Vec<String> {
+        self.sketched_files.lock().clone()
+    }
+
+    /// Record that this accumulator counts the rows of the data files `keys`
+    /// without holding their sketches.
+    pub(crate) fn record_counted_unsketched_files(&self, keys: impl IntoIterator<Item = String>) {
+        self.counted_unsketched_files.lock().extend(keys);
+    }
+
+    /// Keys of the data files whose rows this accumulator counts without
+    /// holding their sketches.
+    pub(crate) fn counted_unsketched_files(&self) -> Vec<String> {
+        self.counted_unsketched_files.lock().clone()
+    }
+
     /// Logical schema used to accumulate and serialize these bounds.
     pub(crate) fn schema(&self) -> &arrow_schema::Schema {
         &self.schema
@@ -174,6 +209,8 @@ impl ColumnStatsAccumulator {
             dtypes,
             row_count: std::sync::atomic::AtomicI64::new(0),
             schema: schema.clone(),
+            sketched_files: parking_lot::Mutex::default(),
+            counted_unsketched_files: parking_lot::Mutex::default(),
         })
     }
 
@@ -198,6 +235,8 @@ impl ColumnStatsAccumulator {
             dtypes: self.dtypes.clone(),
             row_count: std::sync::atomic::AtomicI64::new(0),
             schema: self.schema.clone(),
+            sketched_files: parking_lot::Mutex::default(),
+            counted_unsketched_files: parking_lot::Mutex::default(),
         }
     }
 
@@ -704,7 +743,7 @@ impl ColumnStatsAccumulator {
                 rows = rows.saturating_add(file.rows);
             }
             if let Some(bytes) = ndv_sketches {
-                let sketches = crate::hll::NdvSketches::deserialize(bytes)?;
+                let sketches = crate::hll::NdvSketches::deserialize(bytes).ok()?;
                 for (idx, slot) in state.ndv.iter_mut().enumerate() {
                     if let (Some(hll), Some(sketch)) = (
                         slot.as_mut(),
@@ -725,6 +764,9 @@ impl ColumnStatsAccumulator {
     }
 
     pub(crate) fn merge_from(&self, other: &Self) {
+        let other_files = other.sketched_files();
+        self.record_sketched_files(other_files);
+        self.record_counted_unsketched_files(other.counted_unsketched_files());
         let other_row_count = other.row_count();
         if other_row_count == 0 {
             return;
@@ -803,6 +845,15 @@ impl ColumnStatsAccumulator {
                 Some(hll) => hll.merge(&other_hll),
                 None => *slot = Some(other_hll),
             }
+        }
+    }
+
+    /// Whether the schema has a column whose distinct values are sketched.
+    /// A poisoned lock answers `true`, the answer that claims no coverage.
+    pub(crate) fn tracks_ndv(&self) -> bool {
+        match self.state.lock() {
+            Ok(state) => state.ndv.iter().any(Option::is_some),
+            Err(_) => true,
         }
     }
 

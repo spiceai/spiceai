@@ -47,7 +47,7 @@
       "who": "default",
       "key": "assert-status: {\"dataset\":\"s3_bad_secret\",\"message-contains\":\"Authentication failed\",\"status\":\"Error\"}",
       "kind": "error",
-      "signature": "expected a message containing 'Authentication failed', saw status=Error ready=false message=Cannot connect to the dataset s3_bad_secret (s3). Object Store error: Generic S3 error: Error performing list request: Error performing GET http://127.0.0.1:<port>\u2026",
+      "signature": "expected a message containing 'Authentication failed', saw status=Error ready=false message=Cannot connect to the dataset s3_bad_secret (s3). Object Store error: Generic S3 error: Error performing list request: Error performing GET http://127.0.0.1:<port>…",
       "group": "api-and-errors"
     },
     {
@@ -55,7 +55,7 @@
       "who": "default",
       "key": "assert-status: {\"dataset\":\"mg_bad_host\",\"message-contains\":\"Ensure that the host and port are correctly configured\",\"status\":\"Error\"}",
       "kind": "error",
-      "signature": "expected a message containing 'Ensure that the host and port are correctly configured', saw status=Error ready=false message=Failed to initialize data connector: Cannot connect to the dataset mg_bad_host (mongodb). Failed to connect to MongoDB: Kind: Server selection timeout: No avail\u2026",
+      "signature": "expected a message containing 'Ensure that the host and port are correctly configured', saw status=Error ready=false message=Failed to initialize data connector: Cannot connect to the dataset mg_bad_host (mongodb). Failed to connect to MongoDB: Kind: Server selection timeout: No avail…",
       "group": "api-and-errors"
     },
     {
@@ -82,6 +82,34 @@
       "key": "query: SELECT max(f), min(f) FROM p",
       "kind": "wrong-answer",
       "signature": "the HTTP JSON answer differs from Flight's: DataMismatch { column: \"max(p.f)\", row_number: 1, expected: \"None\", actual: \"\\\"NaN\\\"\" }",
+      "group": "api-and-errors"
+    }
+  ],
+  "object-native-location-down-status": [
+    {
+      "run": "object-native-location-down-status",
+      "who": "default",
+      "key": "http: {\"body\":\"SELECT count(*) AS n FROM items\",\"headers\":{\"content-type\":\"text/plain\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 400, expected 503",
+      "group": "api-and-errors"
+    },
+    {
+      "run": "object-native-location-down-status",
+      "who": "default",
+      "key": "http: {\"path\":\"/v1/ready\"} #2",
+      "kind": "status",
+      "signature": "status 200, expected 503",
+      "group": "api-and-errors"
+    }
+  ],
+  "object-native-replica-write-status": [
+    {
+      "run": "object-native-replica-write-status",
+      "who": "b",
+      "key": "http: {\"body\":\"INSERT INTO w VALUES (101, 1010)\",\"headers\":{\"content-type\":\"text/plain\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 400, expected 409",
       "group": "api-and-errors"
     }
   ],

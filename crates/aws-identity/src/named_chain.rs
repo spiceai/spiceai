@@ -327,8 +327,7 @@ impl GitHubActionsRole {
         let sts = aws_sdk_sts::Client::new(&self.sts_config);
         let session = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs())
-            .unwrap_or_default();
+            .map_or_default(|elapsed| elapsed.as_secs());
         let response = sts
             .assume_role_with_web_identity()
             .role_arn(role_arn)
@@ -388,9 +387,8 @@ where
         },
         None => innermost(error),
     };
-    let claims = IdentityTokenClaims::read(token)
-        .map(|claims| claims.sentence("GitHub Actions"))
-        .unwrap_or_default();
+    let claims =
+        IdentityTokenClaims::read(token).map_or_default(|claims| claims.sentence("GitHub Actions"));
     AssumeRoleRefused(format!(
         "AWS STS refused to assume the role '{role_arn}' with the GitHub Actions identity token: {reason}.{claims} Verify that the role's trust policy trusts `token.actions.githubusercontent.com` for this job's subject with the audience `{STS_AUDIENCE}`."
     ))

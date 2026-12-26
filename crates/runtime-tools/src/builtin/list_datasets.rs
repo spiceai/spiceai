@@ -118,7 +118,7 @@ impl SpiceModelTool for ListDatasetsTool {
 /// lookup that could reach a remote catalog.
 fn columns_of(df: &dyn QueryEngine, table: &str) -> Vec<(String, Option<String>)> {
     df.get_table_sync(&TableReference::parse_str(table))
-        .map(|provider| {
+        .map_or_default(|provider| {
             provider
                 .schema()
                 .fields()
@@ -131,7 +131,6 @@ fn columns_of(df: &dyn QueryEngine, table: &str) -> Vec<(String, Option<String>)
                 })
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Return all datasets available in the runtime, with the properties visible to LLMs.
@@ -274,6 +273,7 @@ pub const DEFAULT_LIST_LIMIT: usize = 50;
 pub const MAX_LIST_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, Default, JsonSchema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListDatasetsParams {
     /// Words to look for in dataset names, descriptions, column names, and column
     /// descriptions. Omit to list every dataset.
@@ -317,8 +317,7 @@ pub fn dataset_page(
     let words = params
         .search
         .as_deref()
-        .map(crate::metadata::search_words)
-        .unwrap_or_default();
+        .map_or_default(crate::metadata::search_words);
     if words.is_empty() {
         elements.sort_by(|a, b| a.table.cmp(&b.table));
     } else {

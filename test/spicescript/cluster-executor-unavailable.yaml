@@ -1,5 +1,5 @@
 name: cluster-executor-unavailable
-duration: 118s
+duration: 122s
 description: >
   Two partitioned Cayenne accelerations of Parquet in an object store, one
   with full refreshes and one with appends, on a scheduler with two

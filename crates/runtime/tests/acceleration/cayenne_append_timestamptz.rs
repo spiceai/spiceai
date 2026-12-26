@@ -131,7 +131,7 @@ async fn cayenne_append_refresh_advances_a_timezone_aware_time_column() -> Resul
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Append),
                 params: Some(Params::from_string_map(
                     [

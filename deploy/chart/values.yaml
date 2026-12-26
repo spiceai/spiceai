@@ -202,7 +202,7 @@ spicepod:
 
   datasets: []
   # Example:
-  # - from: s3://spice-datasets-gjezag77s0hu/taxi_trips/
+  # - from: s3://spice-datasets-gjezag77s0hu/taxi_trips_2024_partitioned/
   #   name: taxi_trips
   #   description: Demo taxi trips in s3
   #   params:

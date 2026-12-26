@@ -612,21 +612,21 @@ async fn an_append_a_replacement_left_unable_to_follow_conflicts() {
     let following_outcome = provider
         .commit_final_key_write(
             "_staging/following",
-            &source,
-            "replaced",
+            (&source, "replaced"),
             None,
             None,
             StagingWalTargetKind::CurrentSnapshot,
+            &[],
         )
         .await;
     let pinned_outcome = provider
         .commit_final_key_write(
             "_staging/pinned",
-            &source,
-            "replaced",
+            (&source, "replaced"),
             None,
             None,
             StagingWalTargetKind::CurrentSnapshot,
+            &[],
         )
         .await;
     assert!(

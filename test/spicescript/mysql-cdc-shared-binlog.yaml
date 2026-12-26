@@ -1,5 +1,5 @@
 name: mysql-cdc-shared-binlog
-duration: 39s
+duration: 42s
 description: >
   Datasets on one MySQL connection share one binlog reader and each follows its
   own table, including a transaction spanning tables; across a clean restart

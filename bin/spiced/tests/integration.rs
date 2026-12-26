@@ -33,6 +33,8 @@ mod build_logging;
 mod cloud_connect_bootstrap;
 mod cloud_managed_spicepod;
 mod cpu_budget;
+#[cfg(unix)]
+mod crash_report;
 mod dependency_logging;
 #[cfg(unix)]
 mod dependency_trust;

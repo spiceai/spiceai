@@ -928,8 +928,7 @@ fn catalog_tables(provider: &PostgresCatalogProvider, schema_name: &str) -> Vec<
 
     let mut names = provider
         .schema(schema_name)
-        .map(|schema| schema.table_names())
-        .unwrap_or_default();
+        .map_or_default(|schema| schema.table_names());
     names.sort();
     names
 }

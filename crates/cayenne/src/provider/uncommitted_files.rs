@@ -63,7 +63,9 @@ use vortex::file::Footer;
 use vortex::session::VortexSession;
 use vortex_datafusion::VortexWriteObserver;
 
+use super::lookup_index::WriteLookupRuns;
 use super::table::LiveSchema;
+use crate::full_text_index::Observed;
 use crate::metadata::RecordedFileStatistics;
 
 /// Files written into snapshot directories and not yet named by a commit, by
@@ -158,18 +160,24 @@ struct FinalKeyWrite {
 struct HeldFile {
     size: u64,
     record: WrittenFileRecord,
+    full_text: Option<Observed>,
+    lookup: Option<Arc<WriteLookupRuns>>,
 }
 
 /// What the writer of a data file learned about it while writing it, for the
 /// commit that names the file to record.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WrittenFileRecord {
+    pub(crate) e_tag: Option<String>,
     /// The footer statistics its writer computed.
     pub(crate) statistics: Option<RecordedFileStatistics>,
     /// The encoded partition key every row of the file has, when the write split
     /// its rows by the table's partition spec; `None` when the file may hold
     /// rows of any key.
     pub(crate) partition_values: Option<Vec<String>>,
+    /// Committed as unsketched: its rows are in no published NDV sketch yet
+    /// ([`crate::provider::delta_encoding::WritePolicy::marks_unsketched`]).
+    pub(crate) sketch_pending: bool,
 }
 
 /// What discarding a write at final keys leaves to delete.
@@ -243,7 +251,12 @@ impl UncommittedFiles {
     /// written into `snapshot_id`, or into the write at final keys whose key
     /// `snapshot_id` is.
     pub(crate) fn note(&self, snapshot_id: &str, name: &str, size: u64, record: WrittenFileRecord) {
-        let held = HeldFile { size, record };
+        let held = HeldFile {
+            size,
+            record,
+            full_text: None,
+            lookup: None,
+        };
         if let Some(write) = self.final_key_writes.lock().get_mut(snapshot_id) {
             write.files.insert(name.to_string(), held);
             return;
@@ -253,6 +266,82 @@ impl UncommittedFiles {
             .entry(snapshot_id.to_string())
             .or_default()
             .insert(name.to_string(), held);
+    }
+
+    /// Attach the full-text observer's result to this closed data file.
+    pub(crate) fn note_full_text(&self, snapshot: &str, name: &str, full_text: Observed) {
+        if let Some(file) = self
+            .final_key_writes
+            .lock()
+            .get_mut(snapshot)
+            .and_then(|write| write.files.get_mut(name))
+        {
+            file.full_text = Some(full_text);
+        } else if let Some(file) = self
+            .by_snapshot
+            .lock()
+            .get_mut(snapshot)
+            .and_then(|files| files.get_mut(name))
+        {
+            file.full_text = Some(full_text);
+        }
+    }
+
+    /// Full-text input for a file this write still holds, including any observer error.
+    pub(crate) fn full_text(&self, snapshot: &str, name: &str) -> Option<Observed> {
+        if let Some(write) = self.final_key_writes.lock().get(snapshot) {
+            return write.files.get(name)?.full_text.clone();
+        }
+        self.by_snapshot
+            .lock()
+            .get(snapshot)?
+            .get(name)?
+            .full_text
+            .clone()
+    }
+
+    /// Retain the observed runs alongside the files whose publication owns them.
+    pub(crate) fn note_lookup_runs(&self, snapshot: &str, indexed: WriteLookupRuns) {
+        fn attach(files: &mut BTreeMap<String, HeldFile>, indexed: WriteLookupRuns) {
+            let indexed = Arc::new(indexed);
+            for name in indexed.runs[0].run.files() {
+                if let Some(file) = files.get_mut(name.as_ref()) {
+                    file.lookup = Some(Arc::clone(&indexed));
+                }
+            }
+        }
+        if indexed.runs.is_empty() {
+            return;
+        }
+        if let Some(write) = self.final_key_writes.lock().get_mut(snapshot) {
+            attach(&mut write.files, indexed);
+        } else if let Some(files) = self.by_snapshot.lock().get_mut(snapshot) {
+            attach(files, indexed);
+        }
+    }
+
+    /// Lookup runs observed while writing the given final set of files.
+    pub(crate) fn lookup_runs(
+        &self,
+        snapshot: &str,
+        names: &HashSet<&str>,
+    ) -> Vec<Arc<WriteLookupRuns>> {
+        let collect = |files: &BTreeMap<String, HeldFile>| {
+            let mut seen = HashSet::new();
+            names
+                .iter()
+                .filter_map(|name| files.get(*name)?.lookup.as_ref())
+                .filter(|indexed| seen.insert(Arc::as_ptr(indexed)))
+                .cloned()
+                .collect()
+        };
+        if let Some(write) = self.final_key_writes.lock().get(snapshot) {
+            return collect(&write.files);
+        }
+        self.by_snapshot
+            .lock()
+            .get(snapshot)
+            .map_or_else(Vec::new, collect)
     }
 
     /// What the writer of `name`, a data file still held, learned about it. A
@@ -285,13 +374,12 @@ impl UncommittedFiles {
         self.by_snapshot
             .lock()
             .get(snapshot_id)
-            .map(|files| {
+            .map_or_default(|files| {
                 files
                     .iter()
                     .map(|(name, held)| (name.clone(), held.size))
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     /// Whether this process is still building `snapshot_id`, or writing files
@@ -566,6 +654,14 @@ pub(crate) struct UncommittedFilesObserver {
     /// Files of this write recorded without their key; the first logs a
     /// warning, the rest only count toward it.
     pub(crate) unkeyed_files: std::sync::atomic::AtomicUsize,
+    /// The write's statistics, when its files are committed as unsketched:
+    /// each file's key is recorded in them, for the record that publishes
+    /// their NDV sketches to name.
+    pub(crate) sketch: Option<Arc<crate::provider::column_stats::ColumnStatsAccumulator>>,
+    /// Test-only: record no statistics for the write's files, as when their
+    /// footer statistics cannot be computed, so their commit records no rows.
+    #[cfg(test)]
+    pub(crate) test_skip_statistics: bool,
 }
 
 impl std::fmt::Debug for UncommittedFilesObserver {
@@ -617,6 +713,10 @@ impl UncommittedFilesObserver {
         file_path: &object_store::path::Path,
         footer: &Footer,
     ) -> Option<RecordedFileStatistics> {
+        #[cfg(test)]
+        if self.test_skip_statistics {
+            return None;
+        }
         let schema = self.schema.identity?;
         let statistics = match vortex_datafusion::footer_statistics(
             &self.session,
@@ -675,12 +775,19 @@ impl VortexWriteObserver for UncommittedFilesObserver {
         footer: &Footer,
         partition: Option<&[ScalarValue]>,
         _digest: Option<u128>,
+        e_tag: Option<&str>,
     ) {
         if let Some(name) = file_path.filename() {
             let record = WrittenFileRecord {
+                e_tag: e_tag.map(str::to_owned),
                 statistics: self.recorded_statistics(file_path, footer),
                 partition_values: self.encode_partition_values(file_path, partition),
+                sketch_pending: self.sketch.is_some(),
             };
+            // A data file's key is its name (`TableState::file_key`).
+            if let Some(sketch) = &self.sketch {
+                sketch.record_sketched_files([name.to_string()]);
+            }
             self.files.note(&self.snapshot_id, name, size, record);
         }
     }

@@ -1,5 +1,5 @@
 name: cayenne-upsert-datalake
-duration: 83s
+duration: 82s
 description: >
   A keyed Cayenne CDC acceleration (refresh_mode: changes) whose cold rows move
   to a datalake tier in an S3-compatible bucket answers like PostgreSQL, and

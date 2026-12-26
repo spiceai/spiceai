@@ -1430,10 +1430,7 @@ async fn resolve_s3_params_with_prefix(
     source: &dyn AccelerationSource,
     prefix: &str,
 ) -> ResolvedS3Params {
-    let raw_params = source
-        .acceleration()
-        .map(|a| a.params.clone())
-        .unwrap_or_default();
+    let raw_params = source.acceleration().map_or_default(|a| a.params.clone());
     let secrets = source.secrets();
     let params = get_params_with_secrets(secrets, &raw_params).await;
 
@@ -1827,7 +1824,7 @@ pub async fn build_s3_object_store(
                 build_single_s3_store_for_path(&zone_data_path, &resolved).await?;
 
             if primary_url.is_none() {
-                primary_url = Some(url.clone());
+                primary_url = Some(url);
             }
 
             zone_stores.push(ZoneStore {

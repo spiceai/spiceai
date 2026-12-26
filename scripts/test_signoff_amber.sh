@@ -239,8 +239,11 @@ chmod +x "$W/bin/amber-cli" "$W/bin/gh"
 # `cargo metadata` goes to the real cargo: the runner's target/ upkeep
 # resolves the stub workspace's features with it (the runner half requires one).
 real_cargo=$(command -v cargo || true)
-printf '#!/bin/sh\n[ "$1 $2" = "nextest --version" ] && { [ -z "${STUB_NO_NEXTEST:-}" ] || exit 101; echo "cargo-nextest 0.9.89"; exit 0; }\n[ "$1" = metadata ] && exec "%s" "$@"\nexit 0\n' \
-  "${real_cargo:-false}" >"$W/bin/cargo"
+# The nextest signoff-amber pins: the stubs and checks below follow its version.
+read -r nextest_pin _ nextest_sha nextest_url < <(grep -m 1 '^nextest-' "$subject")
+nextest_version=${nextest_pin#nextest-}
+printf '#!/bin/sh\n[ "$1 $2" = "nextest --version" ] && { [ -z "${STUB_NO_NEXTEST:-}" ] || exit 101; echo "cargo-nextest %s"; exit 0; }\n[ "$1" = metadata ] && exec "%s" "$@"\n[ "$1" = fetch ] && { echo "$* CARGO_HOME=${CARGO_HOME:-} LD_PRELOAD=${LD_PRELOAD:-} PWD=$PWD" >>"$STUB_W/cargo.log"; [ -z "${STUB_FETCH_FAILS:-}" ] || exit 101; }\nexit 0\n' \
+  "$nextest_version" "${real_cargo:-false}" >"$W/bin/cargo"
 printf '#!/bin/sh\nexit 0\n' >"$W/bin/getent"
 # The box image's own protoc. A download (curl) gets bytes that match no pin,
 # and is logged: the runner must refuse them.
@@ -285,7 +288,7 @@ done
 git clone -q "$url" "$W/repo" 2>/dev/null
 mkdir -p "$W/repo/scripts" "$W/repo/.github/actions/setup-nextest" "$W/repo/.github/actions/setup-cc"
 cp "$subject" "$signoff" "$W/repo/scripts/"
-echo 'curl -LsSf https://get.nexte.st/0.9.89/linux | tar zxf -' >"$W/repo/.github/actions/setup-nextest/action.yml"
+echo "curl -LsSf https://get.nexte.st/${nextest_version}/linux | tar zxf -" >"$W/repo/.github/actions/setup-nextest/action.yml"
 # setup-cc: a package every Debian system has installed, so none is unpacked.
 printf '      run: |\n        sudo apt-get install -y bash\n' >"$W/repo/.github/actions/setup-cc/action.yml"
 # A one-crate workspace, so the runner's target/ upkeep reads real cargo
@@ -319,6 +322,24 @@ fake_run() {
   echo "$id" >"$XDG_STATE_HOME/spiceai-signoff-amber/last"
 }
 driver() { (cd "${DIR:-$W/repo}" && bash "$subject" "$@") >"$W/out" 2>&1; }
+
+echo "pins:"
+
+# An Amber box installs the toolchain rust-toolchain.toml names from the pins
+# in signoff-amber, read the same way; a toolchain bump that leaves them behind
+# stops every Amber sign-off before its checks.
+channel=$(awk -F '"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2; exit }' "$script_dir/../rust-toolchain.toml" 2>/dev/null)
+missing=""
+for component in rustc rust-std cargo clippy rustfmt; do
+  grep -Eq "^rust-${channel//./\\.} ${component} [0-9a-f]{64} https://static\.rust-lang\.org/dist/[0-9-]+/${component}-${channel//./\\.}-x86_64-unknown-linux-gnu\.tar\.xz$" "$subject" \
+    || missing+=" ${component}"
+done
+check "pins() has each component of the toolchain rust-toolchain.toml names ('${channel}')" \
+  "$(holds [ -n "$channel" -a -z "$missing" ])" "channel '${channel}' in rust-toolchain.toml; no pin for:${missing}"
+# The runner installs the nextest CI's setup-nextest installs, read the same way.
+want_nextest=$(sed -n 's#.*get\.nexte\.st/\([0-9][0-9.]*\)/linux.*#\1#p' "$script_dir/../.github/actions/setup-nextest/action.yml" 2>/dev/null | head -n 1)
+check "pins() has the nextest .github/actions/setup-nextest installs ('${want_nextest}')" \
+  "$(holds [ -n "$want_nextest" -a "$want_nextest" = "$nextest_version" ])" "setup-nextest installs '${want_nextest}'; pins() has '${nextest_version}'"
 
 echo "driver:"
 
@@ -556,6 +577,20 @@ else
   # Back to the suite's own tools, as the tests below were built with.
   runner R16 "$s"
 
+  # The checks start with every crate fetched, once, in their checkout, into
+  # their CARGO_HOME and outside nss_wrapper: cargo crashed at its first
+  # download under it, which the checks run in.
+  : >"$W/cargo.log"
+  s=$(commit_signoff '[ "$(grep -c . "$STUB_W/cargo.log")" = 1 ] && grep -Fqx "fetch --locked -q CARGO_HOME=$CARGO_HOME LD_PRELOAD= PWD=$PWD" "$STUB_W/cargo.log" && echo "checks found the crates fetched"; exit 0')
+  runner R21 "$s"
+  check "the crates in Cargo.lock are fetched once, in the checks' checkout and CARGO_HOME, before the checks" \
+    "$(holds grep -q "checks found the crates fetched" "$W/box/.spiceai-signoff/runs/R21/log")" "$(cat "$W/cargo.log"; tail -n 5 "$W/box/.spiceai-signoff/runs/R21/log")"
+  : >"$W/cargo.log"
+  STUB_FETCH_FAILS=1 runner R22 "$s"
+  if [ "$(grep -c '^fetch ' "$W/cargo.log")" -eq 3 ] && grep -q "Going on: the checks will download" "$W/box/.spiceai-signoff/runs/R22/log" \
+    && grep -q "verify exited 0" "$W/box/.spiceai-signoff/runs/R22/log"; then ok=0; else ok=1; fi
+  check "…and a fetch that keeps failing is tried three times, then left to the checks" "$ok" "$(cat "$W/cargo.log"; tail -n 6 "$W/box/.spiceai-signoff/runs/R22/log")"
+
   # The checks build with SIGNOFF_AMBER_CARGO_JOBS when the launcher sent
   # one, and otherwise one job per 4 GiB of the box's memory (at most one per
   # CPU), whatever CARGO_BUILD_JOBS the box's own environment holds.
@@ -594,15 +629,15 @@ else
 
   # A download whose bytes match no pin is refused: the run ends before the
   # checks with no verdict, and leaves no install a later run would trust.
-  nx="$W/box/.local/nextest/0.9.89"; mkdir -p "$nx"; echo stale >"$nx/cargo-nextest"; echo stale >"$nx/.pinned"
+  nx="$W/box/.local/nextest/${nextest_version}"; mkdir -p "$nx"; echo stale >"$nx/cargo-nextest"; echo stale >"$nx/.pinned"
   : >"$W/curl.log"
   STUB_NO_NEXTEST=1 runner R12 "$s"; rc=$?
   if [ "$rc" -ne 0 ] && [ ! -e "$W/box/.spiceai-signoff/runs/R12/verdict" ] \
-    && grep -q "has SHA-256 .*, not the pinned d90785677e767a0b8b50fbaffc465f3ab2d67d1f692137898130ae9d338070b9 — not using it" "$W/box/.spiceai-signoff/runs/R12/log"; then ok=0; else ok=1; fi
+    && grep -q "has SHA-256 .*, not the pinned ${nextest_sha} — not using it" "$W/box/.spiceai-signoff/runs/R12/log"; then ok=0; else ok=1; fi
   check "a download that does not match its pinned SHA-256 is refused, with no verdict" "$ok" \
     "rc=$rc; $(tail -3 "$W/box/.spiceai-signoff/runs/R12/log" 2>&1)"
   check "…fetched from its pinned URL only" \
-    "$(if [ "$(grep -c . "$W/curl.log")" -eq 1 ] && grep -q "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.89/cargo-nextest-0.9.89-x86_64-unknown-linux-gnu.tar.gz" "$W/curl.log"; then echo 0; else echo 1; fi)" "$(cat "$W/curl.log")"
+    "$(if [ "$(grep -c . "$W/curl.log")" -eq 1 ] && grep -qF "$nextest_url" "$W/curl.log"; then echo 0; else echo 1; fi)" "$(cat "$W/curl.log")"
   check "…and leaves nothing behind for a later run to trust" \
     "$(if [ ! -e "$nx/.pinned" ] && [ ! -e "$nx/cargo-nextest" ] && ! ls "$W/box/.spiceai-signoff/downloads/" 2>/dev/null | grep -q .; then echo 0; else echo 1; fi)" "$(ls -la "$nx" "$W/box/.spiceai-signoff/downloads" 2>&1)"
 
@@ -630,16 +665,44 @@ else
   fp="$W/box/spiceai-signoff/target/debug/.fingerprint"
   mkdir -p "$fp/old-unit" "$fp/new-unit"
   touch -d '-2 hours' "$fp/old-unit/lib-old"; touch "$fp/new-unit/lib-new"
+  # The same in the layout cargo writes from Rust 1.100: a unit is
+  # build/<package>/<hash>/, its fingerprint in fingerprint/ beside its outputs
+  # in out/. Each fingerprint holds its 16-hex-digit hash, as cargo's do, so the
+  # upkeep sees whole units: the older one stays, outputs and all, and the one
+  # the unfinished build wrote loses its fingerprint, which leaves it a unit
+  # without a hash that the upkeep then evicts whole.
+  nb="$W/box/spiceai-signoff/target/debug/build"
+  old_unit="$nb/old-pkg/0123456789abcdef" new_unit="$nb/new-pkg/fedcba9876543210"
+  new_layout_unit() { # new_layout_unit DIR HASH PACKAGE: a unit as cargo 1.100 leaves it
+    mkdir -p "$1/fingerprint" "$1/out"
+    echo "$2" >"$1/fingerprint/lib-$3"
+    : >"$1/out/lib$3-$2.rlib"
+  }
+  new_layout_unit "$old_unit" 0123456789abcdef old_pkg
+  new_layout_unit "$new_unit" fedcba9876543210 new_pkg
+  touch -d '-2 hours' "$old_unit/fingerprint/lib-old_pkg" "$old_unit/out/libold_pkg-0123456789abcdef.rlib"
+  # A unit directory with outputs and no fingerprint at all: cargo rebuilds it,
+  # so it goes whole too, with its package's directory once that is empty.
+  bare_unit="$nb/bare-pkg/00112233445566aa"
+  mkdir -p "$bare_unit/out"; : >"$bare_unit/out/libbare_pkg-00112233445566aa.rlib"
+  touch -d '-2 hours' "$bare_unit/out/libbare_pkg-00112233445566aa.rlib"
   date -u -d '-30 minutes' +%FT%TZ >"$W/box/.spiceai-signoff/building-since"
   # As in the repository: target/ is ignored, so the runner's clean keeps it.
   printf 'target/\n' >"$W/repo/.gitignore"
   s=$(commit_signoff 'exit 0'); runner R9 "$s"
   if [ -e "$fp/old-unit/lib-old" ] && [ ! -e "$fp/new-unit/lib-new" ]; then ok=0; else ok=1; fi
   check "an unfinished build's fingerprints are dropped, older ones kept" "$ok" "$(find "$fp" -type f | tr '\n' ' '); $(grep -i 'did not finish' "$W/box/.spiceai-signoff/runs/R9/log")"
+  if [ -e "$old_unit/fingerprint/lib-old_pkg" ] && [ -e "$old_unit/out/libold_pkg-0123456789abcdef.rlib" ] \
+    && [ ! -e "$new_unit/fingerprint/lib-new_pkg" ] && [ ! -e "$new_unit/out/libnew_pkg-fedcba9876543210.rlib" ]; then ok=0; else ok=1; fi
+  check "…in cargo's 1.100 layout too" "$ok" "$(find "$nb" -type f | tr '\n' ' ')"
+  check "…and a unit directory with no fingerprint goes whole" "$(holds_not test -e "$nb/bare-pkg")" "$(find "$nb" | tr '\n' ' ')"
   check "…and a build that finished leaves no mark" "$(holds_not test -e "$W/box/.spiceai-signoff/building-since")" ""
   touch "$fp/new-unit/lib-new"
+  new_layout_unit "$new_unit" fedcba9876543210 new_pkg
   runner R10 "$s"
-  check "after a finished build, the next run drops nothing" "$(holds test -e "$fp/new-unit/lib-new")" "$(grep -i 'did not finish' "$W/box/.spiceai-signoff/runs/R10/log")"
+  check "after a finished build, the next run drops nothing" \
+    "$(holds test -e "$fp/new-unit/lib-new" -a -e "$new_unit/fingerprint/lib-new_pkg" -a -e "$new_unit/out/libnew_pkg-fedcba9876543210.rlib")" \
+    "$(find "$nb" -type f | tr '\n' ' '); $(grep -i 'did not finish' "$W/box/.spiceai-signoff/runs/R10/log")"
 
   # --- following: drops, silence, hangs, and a second follower -------------
   # live_run ID LINES DELAY [PAUSE_AFTER PAUSE]: a run in the box that appends

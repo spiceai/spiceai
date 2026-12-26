@@ -1,0 +1,146 @@
+name: timestamp-literal-precision
+duration: 3s
+description: >
+  A filter on a time column returns the right rows when the literal has a finer
+  precision than the column. `TIMESTAMP '…'` literals are in nanoseconds, the
+  columns here in milliseconds and microseconds, read from Parquet in place and
+  accelerated into Cayenne. A filter on the time of day keeps the rows on both
+  sides of midnight.
+
+sources:
+  src: { kind: duckdb }
+
+variants:
+  federated: {}
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: timestamp-literal-precision
+  datasets:
+    - from: 'file:${instance.dir}/ms.parquet'
+      name: ms
+      params: { file_format: parquet }
+    - from: 'file:${instance.dir}/us.parquet'
+      name: us
+      params: { file_format: parquet }
+
+steps:
+  # -2 to 3 units around 1970, and NULL.
+  - source-exec:
+      src: |
+        COPY (SELECT make_timestamp(v * 1000)::TIMESTAMP_MS AS ts FROM (VALUES (-2), (-1), (0), (1), (2), (3), (NULL)) t(v))
+          TO '${instance.dir}/ms.parquet' (FORMAT parquet);
+        COPY (SELECT make_timestamp(v) AS ts FROM (VALUES (-2), (-1), (0), (1), (2), (3), (NULL)) t(v))
+          TO '${instance.dir}/us.parquet' (FORMAT parquet);
+  - start: {}
+  - query: SELECT (SELECT arrow_typeof(ts) FROM ms LIMIT 1) AS ms, (SELECT arrow_typeof(ts) FROM us LIMIT 1) AS us
+    expect: { rows: [['Timestamp(ms)', 'Timestamp(µs)']] }
+
+  # The literal lies between two values of the column: 1.6 units after 1970.
+  - query: |
+      SELECT
+        (SELECT count(*) FROM ms WHERE ts < TIMESTAMP '1970-01-01 00:00:00.0016') AS "lt",
+        (SELECT count(*) FROM ms WHERE ts <= TIMESTAMP '1970-01-01 00:00:00.0016') AS "le",
+        (SELECT count(*) FROM ms WHERE ts > TIMESTAMP '1970-01-01 00:00:00.0016') AS "gt",
+        (SELECT count(*) FROM ms WHERE ts >= TIMESTAMP '1970-01-01 00:00:00.0016') AS "ge",
+        (SELECT count(*) FROM ms WHERE ts = TIMESTAMP '1970-01-01 00:00:00.0016') AS "eq",
+        (SELECT count(*) FROM ms WHERE ts <> TIMESTAMP '1970-01-01 00:00:00.0016') AS "ne",
+        (SELECT count(*) FROM ms WHERE ts IS DISTINCT FROM TIMESTAMP '1970-01-01 00:00:00.0016') AS "dist",
+        (SELECT count(*) FROM ms WHERE ts IN (TIMESTAMP '1970-01-01 00:00:00.0016', TIMESTAMP '1970-01-01 00:00:00.003', TIMESTAMP '1970-01-01 00:00:00.005', TIMESTAMP '1970-01-01 00:00:00.006', TIMESTAMP '1970-01-01 00:00:00.007')) AS "isin",
+        (SELECT count(*) FROM ms WHERE ts NOT IN (TIMESTAMP '1970-01-01 00:00:00.0016', TIMESTAMP '1970-01-01 00:00:00.003', TIMESTAMP '1970-01-01 00:00:00.005', TIMESTAMP '1970-01-01 00:00:00.006', TIMESTAMP '1970-01-01 00:00:00.007')) AS "notin",
+        (SELECT count(*) FROM ms WHERE ts BETWEEN TIMESTAMP '1970-01-01 00:00:00.0016' AND TIMESTAMP '1970-01-01 00:00:00.003') AS "btw",
+        (SELECT count(*) FROM ms WHERE TIMESTAMP '1970-01-01 00:00:00.0016' > ts) AS "swapped",
+        (SELECT count(*) FROM ms WHERE ts < '1970-01-01 00:00:00.0016') AS "str"
+    expect: { rows: &between [[4, 4, 2, 2, 0, 6, 7, 1, 5, 2, 4, 4]] }
+  - query: |
+      SELECT
+        (SELECT count(*) FROM us WHERE ts < TIMESTAMP '1970-01-01 00:00:00.0000016') AS "lt",
+        (SELECT count(*) FROM us WHERE ts <= TIMESTAMP '1970-01-01 00:00:00.0000016') AS "le",
+        (SELECT count(*) FROM us WHERE ts > TIMESTAMP '1970-01-01 00:00:00.0000016') AS "gt",
+        (SELECT count(*) FROM us WHERE ts >= TIMESTAMP '1970-01-01 00:00:00.0000016') AS "ge",
+        (SELECT count(*) FROM us WHERE ts = TIMESTAMP '1970-01-01 00:00:00.0000016') AS "eq",
+        (SELECT count(*) FROM us WHERE ts <> TIMESTAMP '1970-01-01 00:00:00.0000016') AS "ne",
+        (SELECT count(*) FROM us WHERE ts IS DISTINCT FROM TIMESTAMP '1970-01-01 00:00:00.0000016') AS "dist",
+        (SELECT count(*) FROM us WHERE ts IN (TIMESTAMP '1970-01-01 00:00:00.0000016', TIMESTAMP '1970-01-01 00:00:00.000003', TIMESTAMP '1970-01-01 00:00:00.000005', TIMESTAMP '1970-01-01 00:00:00.000006', TIMESTAMP '1970-01-01 00:00:00.000007')) AS "isin",
+        (SELECT count(*) FROM us WHERE ts NOT IN (TIMESTAMP '1970-01-01 00:00:00.0000016', TIMESTAMP '1970-01-01 00:00:00.000003', TIMESTAMP '1970-01-01 00:00:00.000005', TIMESTAMP '1970-01-01 00:00:00.000006', TIMESTAMP '1970-01-01 00:00:00.000007')) AS "notin",
+        (SELECT count(*) FROM us WHERE ts BETWEEN TIMESTAMP '1970-01-01 00:00:00.0000016' AND TIMESTAMP '1970-01-01 00:00:00.000003') AS "btw",
+        (SELECT count(*) FROM us WHERE TIMESTAMP '1970-01-01 00:00:00.0000016' > ts) AS "swapped",
+        (SELECT count(*) FROM us WHERE ts < '1970-01-01 00:00:00.0000016') AS "str"
+    expect: { rows: *between }
+
+  # 1.6 units before 1970.
+  - query: |
+      SELECT
+        (SELECT count(*) FROM ms WHERE ts < TIMESTAMP '1969-12-31 23:59:59.9984') AS "lt",
+        (SELECT count(*) FROM ms WHERE ts <= TIMESTAMP '1969-12-31 23:59:59.9984') AS "le",
+        (SELECT count(*) FROM ms WHERE ts > TIMESTAMP '1969-12-31 23:59:59.9984') AS "gt",
+        (SELECT count(*) FROM ms WHERE ts >= TIMESTAMP '1969-12-31 23:59:59.9984') AS "ge",
+        (SELECT count(*) FROM ms WHERE ts = TIMESTAMP '1969-12-31 23:59:59.9984') AS "eq",
+        (SELECT count(*) FROM ms WHERE ts <> TIMESTAMP '1969-12-31 23:59:59.9984') AS "ne",
+        (SELECT count(*) FROM ms WHERE ts IS DISTINCT FROM TIMESTAMP '1969-12-31 23:59:59.9984') AS "dist",
+        (SELECT count(*) FROM ms WHERE ts IN (TIMESTAMP '1969-12-31 23:59:59.9984', TIMESTAMP '1970-01-01 00:00:00.003', TIMESTAMP '1970-01-01 00:00:00.005', TIMESTAMP '1970-01-01 00:00:00.006', TIMESTAMP '1970-01-01 00:00:00.007')) AS "isin",
+        (SELECT count(*) FROM ms WHERE ts NOT IN (TIMESTAMP '1969-12-31 23:59:59.9984', TIMESTAMP '1970-01-01 00:00:00.003', TIMESTAMP '1970-01-01 00:00:00.005', TIMESTAMP '1970-01-01 00:00:00.006', TIMESTAMP '1970-01-01 00:00:00.007')) AS "notin",
+        (SELECT count(*) FROM ms WHERE ts BETWEEN TIMESTAMP '1969-12-31 23:59:59.9984' AND TIMESTAMP '1970-01-01 00:00:00.003') AS "btw",
+        (SELECT count(*) FROM ms WHERE TIMESTAMP '1969-12-31 23:59:59.9984' > ts) AS "swapped",
+        (SELECT count(*) FROM ms WHERE ts < '1969-12-31 23:59:59.9984') AS "str"
+    expect: { rows: &neg [[1, 1, 5, 5, 0, 6, 7, 1, 5, 5, 1, 1]] }
+  - query: |
+      SELECT
+        (SELECT count(*) FROM us WHERE ts < TIMESTAMP '1969-12-31 23:59:59.9999984') AS "lt",
+        (SELECT count(*) FROM us WHERE ts <= TIMESTAMP '1969-12-31 23:59:59.9999984') AS "le",
+        (SELECT count(*) FROM us WHERE ts > TIMESTAMP '1969-12-31 23:59:59.9999984') AS "gt",
+        (SELECT count(*) FROM us WHERE ts >= TIMESTAMP '1969-12-31 23:59:59.9999984') AS "ge",
+        (SELECT count(*) FROM us WHERE ts = TIMESTAMP '1969-12-31 23:59:59.9999984') AS "eq",
+        (SELECT count(*) FROM us WHERE ts <> TIMESTAMP '1969-12-31 23:59:59.9999984') AS "ne",
+        (SELECT count(*) FROM us WHERE ts IS DISTINCT FROM TIMESTAMP '1969-12-31 23:59:59.9999984') AS "dist",
+        (SELECT count(*) FROM us WHERE ts IN (TIMESTAMP '1969-12-31 23:59:59.9999984', TIMESTAMP '1970-01-01 00:00:00.000003', TIMESTAMP '1970-01-01 00:00:00.000005', TIMESTAMP '1970-01-01 00:00:00.000006', TIMESTAMP '1970-01-01 00:00:00.000007')) AS "isin",
+        (SELECT count(*) FROM us WHERE ts NOT IN (TIMESTAMP '1969-12-31 23:59:59.9999984', TIMESTAMP '1970-01-01 00:00:00.000003', TIMESTAMP '1970-01-01 00:00:00.000005', TIMESTAMP '1970-01-01 00:00:00.000006', TIMESTAMP '1970-01-01 00:00:00.000007')) AS "notin",
+        (SELECT count(*) FROM us WHERE ts BETWEEN TIMESTAMP '1969-12-31 23:59:59.9999984' AND TIMESTAMP '1970-01-01 00:00:00.000003') AS "btw",
+        (SELECT count(*) FROM us WHERE TIMESTAMP '1969-12-31 23:59:59.9999984' > ts) AS "swapped",
+        (SELECT count(*) FROM us WHERE ts < '1969-12-31 23:59:59.9999984') AS "str"
+    expect: { rows: *neg }
+
+  # The column can represent the literal: 1 unit after 1970.
+  - query: |
+      SELECT
+        (SELECT count(*) FROM ms WHERE ts < TIMESTAMP '1970-01-01 00:00:00.001') AS "lt",
+        (SELECT count(*) FROM ms WHERE ts <= TIMESTAMP '1970-01-01 00:00:00.001') AS "le",
+        (SELECT count(*) FROM ms WHERE ts > TIMESTAMP '1970-01-01 00:00:00.001') AS "gt",
+        (SELECT count(*) FROM ms WHERE ts >= TIMESTAMP '1970-01-01 00:00:00.001') AS "ge",
+        (SELECT count(*) FROM ms WHERE ts = TIMESTAMP '1970-01-01 00:00:00.001') AS "eq",
+        (SELECT count(*) FROM ms WHERE ts <> TIMESTAMP '1970-01-01 00:00:00.001') AS "ne",
+        (SELECT count(*) FROM ms WHERE ts IS DISTINCT FROM TIMESTAMP '1970-01-01 00:00:00.001') AS "dist",
+        (SELECT count(*) FROM ms WHERE ts IN (TIMESTAMP '1970-01-01 00:00:00.001', TIMESTAMP '1970-01-01 00:00:00.003', TIMESTAMP '1970-01-01 00:00:00.005', TIMESTAMP '1970-01-01 00:00:00.006', TIMESTAMP '1970-01-01 00:00:00.007')) AS "isin",
+        (SELECT count(*) FROM ms WHERE ts NOT IN (TIMESTAMP '1970-01-01 00:00:00.001', TIMESTAMP '1970-01-01 00:00:00.003', TIMESTAMP '1970-01-01 00:00:00.005', TIMESTAMP '1970-01-01 00:00:00.006', TIMESTAMP '1970-01-01 00:00:00.007')) AS "notin",
+        (SELECT count(*) FROM ms WHERE ts BETWEEN TIMESTAMP '1970-01-01 00:00:00.001' AND TIMESTAMP '1970-01-01 00:00:00.003') AS "btw",
+        (SELECT count(*) FROM ms WHERE TIMESTAMP '1970-01-01 00:00:00.001' > ts) AS "swapped",
+        (SELECT count(*) FROM ms WHERE ts < '1970-01-01 00:00:00.001') AS "str"
+    expect: { rows: &exact [[3, 4, 2, 3, 1, 5, 6, 2, 4, 3, 3, 3]] }
+  - query: |
+      SELECT
+        (SELECT count(*) FROM us WHERE ts < TIMESTAMP '1970-01-01 00:00:00.000001') AS "lt",
+        (SELECT count(*) FROM us WHERE ts <= TIMESTAMP '1970-01-01 00:00:00.000001') AS "le",
+        (SELECT count(*) FROM us WHERE ts > TIMESTAMP '1970-01-01 00:00:00.000001') AS "gt",
+        (SELECT count(*) FROM us WHERE ts >= TIMESTAMP '1970-01-01 00:00:00.000001') AS "ge",
+        (SELECT count(*) FROM us WHERE ts = TIMESTAMP '1970-01-01 00:00:00.000001') AS "eq",
+        (SELECT count(*) FROM us WHERE ts <> TIMESTAMP '1970-01-01 00:00:00.000001') AS "ne",
+        (SELECT count(*) FROM us WHERE ts IS DISTINCT FROM TIMESTAMP '1970-01-01 00:00:00.000001') AS "dist",
+        (SELECT count(*) FROM us WHERE ts IN (TIMESTAMP '1970-01-01 00:00:00.000001', TIMESTAMP '1970-01-01 00:00:00.000003', TIMESTAMP '1970-01-01 00:00:00.000005', TIMESTAMP '1970-01-01 00:00:00.000006', TIMESTAMP '1970-01-01 00:00:00.000007')) AS "isin",
+        (SELECT count(*) FROM us WHERE ts NOT IN (TIMESTAMP '1970-01-01 00:00:00.000001', TIMESTAMP '1970-01-01 00:00:00.000003', TIMESTAMP '1970-01-01 00:00:00.000005', TIMESTAMP '1970-01-01 00:00:00.000006', TIMESTAMP '1970-01-01 00:00:00.000007')) AS "notin",
+        (SELECT count(*) FROM us WHERE ts BETWEEN TIMESTAMP '1970-01-01 00:00:00.000001' AND TIMESTAMP '1970-01-01 00:00:00.000003') AS "btw",
+        (SELECT count(*) FROM us WHERE TIMESTAMP '1970-01-01 00:00:00.000001' > ts) AS "swapped",
+        (SELECT count(*) FROM us WHERE ts < '1970-01-01 00:00:00.000001') AS "str"
+    expect: { rows: *exact }
+
+  # The scan gets the rounded literal, not a cast of the column.
+  - explain: SELECT count(*) FROM ms WHERE ts >= TIMESTAMP '1970-01-01 00:00:00.0016'
+    contains: ['partial_filters=[ms.ts >= TimestampMillisecond(2, None)]']
+
+  # The file spans midnight, so its first row has a later time of day than its last.
+  - query: |
+      SELECT
+        (SELECT count(*) FROM us WHERE CAST(ts AS TIME) > TIME '12:00:00') AS "after",
+        (SELECT count(*) FROM us WHERE CAST(ts AS TIME) < TIME '12:00:00') AS "before"
+    expect: { rows: [[2, 4]] }

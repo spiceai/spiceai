@@ -72,7 +72,7 @@ fn make_dataset(name: &str, dir: &Path, keyed: bool, params: &[(&str, &str)]) ->
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         // An append refresh needs a key or a time column; a dataset without a key
         // keeps the default refresh mode, and takes appends all the same.
         refresh_mode: keyed.then_some(RefreshMode::Append),

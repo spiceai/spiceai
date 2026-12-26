@@ -213,11 +213,7 @@ pub fn plan_saw_transient_http_failure(plan: &Arc<dyn ExecutionPlan>) -> bool {
 /// unrelated business logic.
 #[must_use]
 pub fn batches_cacheable(batches: &[RecordBatch]) -> bool {
-    if has_transient_http_error_responses(batches) {
-        return false;
-    }
-
-    true
+    !has_transient_http_error_responses(batches)
 }
 
 /// Whether an in-memory results-cache entry over `batches` can be bounded by

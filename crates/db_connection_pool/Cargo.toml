@@ -27,9 +27,14 @@ snowflake-api = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt"] }
 tokio-util = { workspace = true }
 tracing.workspace = true
-util = { path = "../util", features = ["datafusion"] }
 
 [dev-dependencies]
+arrow-ipc.workspace = true
+base64.workspace = true
+http.workspace = true
+reqwest.workspace = true
+reqwest-middleware = "0.5"
+tokio = { workspace = true, features = ["macros", "rt"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [features]

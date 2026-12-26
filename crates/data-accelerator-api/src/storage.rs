@@ -396,8 +396,7 @@ fn collect_block_devices(
     }
 
     let mut devices = block_device_name_from_sys_path(&canonical_path)
-        .map(|name| vec![read_block_device(&name)])
-        .unwrap_or_default();
+        .map_or_default(|name| vec![read_block_device(&name)]);
 
     if let Ok(entries) = std::fs::read_dir(dev_block_path.join("slaves")) {
         for entry in entries.filter_map(Result::ok) {

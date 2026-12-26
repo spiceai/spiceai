@@ -327,8 +327,7 @@ mod tests {
         let choice = probabilities
             .iter()
             .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(id, _)| id.clone())
-            .unwrap_or_default();
+            .map_or_default(|(id, _)| id.clone());
         Answer::Choice {
             choice,
             probabilities,

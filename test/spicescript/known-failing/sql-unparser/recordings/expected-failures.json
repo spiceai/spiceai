@@ -1,4 +1,22 @@
 {
+  "limited-set-operation-branches": [
+    {
+      "run": "limited-set-operation-branches",
+      "who": "federated",
+      "key": "query: SELECT id FROM ((SELECT id FROM a ORDER BY id DESC LIMIT 3) INTERSECT (SELECT id FROM b ORDER BY id LIMIT 3)) u",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight rejected the query: Query execution failed. Unsupported Query. Unparsing a row limit on a join input that is not a single table scan is not supported without a projection above the join: Unsupported Query. Unparsing a row limit on a join input that is not a single ta",
+      "group": "sql-unparser"
+    },
+    {
+      "run": "limited-set-operation-branches",
+      "who": "federated",
+      "key": "query: SELECT id FROM ((SELECT id FROM a ORDER BY id DESC LIMIT 1) EXCEPT (SELECT id FROM b ORDER BY id LIMIT 1)) u",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight rejected the query: Query execution failed. Unsupported Query. Unparsing a row limit on a join input that is not a single table scan is not supported without a projection above the join: Unsupported Query. Unparsing a row limit on a join input that is not a single ta",
+      "group": "sql-unparser"
+    }
+  ],
   "random-queries-known": [
     {
       "run": "random-queries-known[backend=mysql]",
@@ -38,6 +56,16 @@
       "labels": [
         "unread-groups"
       ]
+    }
+  ],
+  "sidecar-substrait-federated-postgres": [
+    {
+      "run": "sidecar-substrait-federated-postgres",
+      "who": "default",
+      "key": "query: SELECT n FROM (SELECT t_id, count(*) AS n FROM u GROUP BY t_id) AS r ORDER BY n DESC, t_id LIMIT 2 #2",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Query execution failed. Tonic error: code: 'Client specified an invalid argument', message: \\\"Failed to execute query.\\\\nQuery execution failed.\\\\nERROR: column \\\\\\\"count(Int64(1))\\\\\\\" does not exist\\\\nSQL",
+      "group": "sql-unparser"
     }
   ]
 }

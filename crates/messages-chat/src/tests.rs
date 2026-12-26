@@ -1002,6 +1002,7 @@ fn chat_completion_errors_keep_their_kind() {
             api_error("not_found_error"),
             api_error("rate_limit_exceeded"),
             api_error("insufficient_quota"),
+            api_error("service_unavailable"),
             api_error("server_is_on_fire"),
         ]
         .map(|error| (error.status, error.error_type.as_str().to_string())),
@@ -1012,6 +1013,7 @@ fn chat_completion_errors_keep_their_kind() {
             (404, "not_found_error".to_string()),
             (429, "rate_limit_error".to_string()),
             (402, "billing_error".to_string()),
+            (529, "overloaded_error".to_string()),
             (500, "api_error".to_string()),
         ]
     );

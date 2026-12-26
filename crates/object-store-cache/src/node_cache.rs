@@ -232,6 +232,11 @@ pub struct NodeCacheConfig {
     /// found a container runtime): the free space the cache leaves on it has
     /// no maximum ([`volume_floor_bytes`]).
     pub in_container: bool,
+    /// The size in bytes of each new slab file of both write streams, a
+    /// multiple of 4 KiB from one entry up to an eighth of `budget_bytes`;
+    /// `None`: [`slab_bytes`] of the budget. Files already on disk keep their
+    /// size.
+    pub file_bytes: Option<u64>,
 }
 
 impl NodeCacheConfig {
@@ -244,6 +249,7 @@ impl NodeCacheConfig {
             budget_bytes,
             volume: Arc::new(Statvfs),
             in_container: false,
+            file_bytes: None,
         }
     }
 }
@@ -472,8 +478,8 @@ pub struct NodeCacheStats {
     /// Errors reclaiming space or evicting an object; a failed eviction turns
     /// the cache off for its namespace ([`NodeCache::disabled`]).
     pub evict_errors: u64,
-    /// Reads passed to the object store untouched: HEAD requests, conditional
-    /// reads, paths the `cacheable` predicate rejects, empty or invalid
+    /// Reads passed to the object store untouched: HEAD requests, conditions
+    /// the cache cannot answer, paths the `cacheable` predicate rejects, empty or invalid
     /// ranges, ranges past the object's end, and reads of a namespace the
     /// cache is off for.
     pub bypass_reads: u64,
@@ -516,6 +522,20 @@ pub struct NodeCacheStats {
     pub resident_bytes: u64,
     /// Blocks resident.
     pub entries: u64,
+}
+
+/// What the cache's volume leaves it, as the cache last computed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeRoom {
+    /// The most bytes the cache may use now.
+    pub capacity_bytes: u64,
+    /// The most bytes it may use when its volume has room
+    /// ([`NodeCacheConfig::budget_bytes`]).
+    pub budget_bytes: u64,
+    /// The volume's space.
+    pub space: Space,
+    /// Bytes the cache leaves free on the volume.
+    pub reserve_bytes: u64,
 }
 
 impl NodeCacheStats {
@@ -1257,14 +1277,17 @@ pub(crate) enum ReadError {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Pin {
     pub e_tag: Option<String>,
+    /// An explicit If-Match must survive cache misses and cannot be relaxed on a 412.
+    pub caller_if_match: bool,
     pub version: Option<String>,
     pub size: Option<u64>,
 }
 
 impl Pin {
-    pub(crate) fn of(meta: &ObjectMeta) -> Self {
+    pub(crate) fn of(meta: &ObjectMeta, caller_if_match: bool) -> Self {
         Self {
             e_tag: meta.e_tag.clone(),
+            caller_if_match,
             version: meta.version.clone(),
             size: Some(meta.size),
         }
@@ -1274,6 +1297,7 @@ impl Pin {
     pub(crate) fn of_stored(meta: &StoredMeta) -> Self {
         Self {
             e_tag: meta.e_tag.clone(),
+            caller_if_match: false,
             version: meta.version.clone(),
             size: meta.size,
         }
@@ -1295,7 +1319,10 @@ impl Pin {
             (Some(p), Some(g)) => p == g,
             _ => true,
         };
-        same_size && same(&self.e_tag, e_tag) && same(&self.version, version)
+        same_size
+            && (!self.caller_if_match || e_tag.is_some())
+            && same(&self.e_tag, e_tag)
+            && same(&self.version, version)
     }
 
     /// True when `meta` names the pinned version, which then also pins what
@@ -1338,8 +1365,7 @@ impl Pin {
 pub(crate) struct ReadStamp(Arc<Ticket>);
 
 /// The bytes of a read served through the cache, one `Bytes` per block
-/// touched, the object's metadata as reported by a GET the read made or
-/// awaited (`None` when every block was resident), and
+/// touched, the object's metadata from a GET or a concurrent fill, and
 /// the version every block was checked to be of, as far as it is known.
 pub(crate) struct Served {
     pub parts: Vec<Bytes>,
@@ -1512,7 +1538,9 @@ async fn get_pinned(
     }
     let result = match inner.get_opts(path, options).await {
         Ok(result) => result,
-        Err(object_store::Error::Precondition { .. }) => return Err(ReadError::Changed),
+        Err(object_store::Error::Precondition { .. }) if !pin.caller_if_match => {
+            return Err(ReadError::Changed);
+        }
         Err(e) => return Err(ReadError::Store(e)),
     };
     if !pin.admits(
@@ -1575,7 +1603,7 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
         })
         .await
         .context(JoinSnafu)??;
-        let layout = slab_layout(config.budget_bytes, &tuning);
+        let layout = slab_layout(&config, &tuning);
         let store = SlabStore::open_with_layout(&blocks, layout).await?;
         #[cfg(feature = "test-util")]
         {
@@ -1846,11 +1874,18 @@ impl NodeCache {
         self.core.tuning.block_bytes
     }
 
-    /// The space of the cache's volume as the cache last read it, which its
-    /// current capacity was computed from; `None` until a read succeeded.
+    /// The room the volume leaves the cache, from its last read of the
+    /// volume; `None` until a read succeeded.
     #[must_use]
-    pub fn volume_space(&self) -> Option<Space> {
-        self.core.limits.lock().space
+    pub fn volume_room(&self) -> Option<VolumeRoom> {
+        let limits = *self.core.limits.lock();
+        let space = limits.space?;
+        Some(VolumeRoom {
+            capacity_bytes: limits.marks.high,
+            budget_bytes: self.core.config.budget_bytes,
+            space,
+            reserve_bytes: self.core.reserve.bytes(space.total),
+        })
     }
 
     /// Returns once no entry write is queued or running, and no failed or
@@ -2438,7 +2473,8 @@ impl NodeCache {
         self.check_resident(ctx, &mut version)?;
         Ok(Served {
             parts,
-            fetched_meta,
+            // A concurrent fill can satisfy the entire probe without another GET.
+            fetched_meta: fetched_meta.or_else(|| record.map(|info| info.meta)),
             version,
             warm,
         })
@@ -2726,7 +2762,7 @@ impl Core {
     /// The requested parts of resident blocks, `None` for each part not
     /// read. Every part a store error left unread counts as one read error.
     /// `None` when the block store did not answer within the lookup deadline
-    /// (a stalled disk, including the wait for a free read slot): the read
+    /// (a stalled disk, including the wait for a free reader thread): the read
     /// goes to the object store instead of waiting on the disk, and each
     /// block the index listed counts as a lookup timeout, not an error.
     async fn lookup_parts(
@@ -2758,7 +2794,7 @@ impl Core {
             ErrorOp::Read,
             reads.len(),
             format!(
-                "A cache part read returned {} results for {} blocks",
+                "A read of warm tier blocks returned {} results for {} blocks",
                 parts.found.len(),
                 reads.len()
             ),
@@ -3165,7 +3201,7 @@ impl Core {
                 self.record_error(
                     ErrorOp::Fill,
                     format!(
-                        "failed to read the free space of the volume holding {}, so the cache does not grow until it can: {e}",
+                        "failed to read the free space of the volume holding {}, so the warm tier does not grow until it can: {e}",
                         self.config.dir.display()
                     ),
                 );
@@ -3785,6 +3821,18 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
                 .to_string(),
         }
     );
+    if let Some(bytes) = config.file_bytes {
+        ensure!(
+            bytes >= entry_len(tuning.block_bytes)
+                && bytes <= config.budget_bytes / 8
+                && bytes % HEADER_LEN as u64 == 0,
+            InvalidConfigSnafu {
+                reason: format!(
+                    "a slab file of {bytes} bytes must hold one entry, be at most an eighth of the budget (a reclaim frees a whole file), and be a multiple of 4 KiB"
+                ),
+            }
+        );
+    }
     #[cfg(any(test, feature = "test-util"))]
     validate_streams(config, tuning)?;
     ensure!(
@@ -3827,13 +3875,16 @@ fn validate_streams(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
     Ok(())
 }
 
-/// Each stream's slab size: [`slab_bytes`] of the budget, unless a test
-/// overrides it.
+/// Each stream's slab size: `config.file_bytes`, else [`slab_bytes`] of the
+/// budget, unless a test overrides it.
 #[cfg(unix)]
-fn slab_layout(budget: u64, tuning: &Tuning) -> crate::block_store::slab::Layout {
+fn slab_layout(config: &NodeCacheConfig, tuning: &Tuning) -> crate::block_store::slab::Layout {
     use crate::block_store::slab::Layout;
     let block = tuning.block_bytes;
-    let default = slab_bytes(budget, block);
+    let default = config.file_bytes.map_or_else(
+        || slab_bytes(config.budget_bytes, block),
+        |bytes| aligned_slab_bytes(bytes, block),
+    );
     #[cfg(any(test, feature = "test-util"))]
     {
         let upload_slab_bytes = tuning
@@ -3854,13 +3905,19 @@ fn slab_layout(budget: u64, tuning: &Tuning) -> crate::block_store::slab::Layout
     }
 }
 
+/// The size in bytes of each slab file a cache of `budget_bytes` uses when
+/// `NodeCacheConfig::file_bytes` is unset.
+#[must_use]
+pub fn default_file_bytes(budget_bytes: u64) -> u64 {
+    slab_bytes(budget_bytes, BLOCK_BYTES)
+}
+
 /// The slab size of each write stream: [`SLAB_BYTES`], at most an eighth of
 /// `budget`, at least one entry of `block_bytes`. Both streams' active slabs
 /// count against the budget and cannot be reclaimed while written, so a
 /// budget under 128 MiB takes an eighth, as that leaves six sealed slabs to
 /// reclaim from. Slabs already on disk keep their size: only new slabs take
 /// a new one.
-#[cfg(unix)]
 fn slab_bytes(budget: u64, block_bytes: u64) -> u64 {
     aligned_slab_bytes(SLAB_BYTES.min(budget / 8), block_bytes)
 }
@@ -3868,12 +3925,10 @@ fn slab_bytes(budget: u64, block_bytes: u64) -> u64 {
 /// The same at every budget, so nodes with different volumes evict alike. A
 /// reclaim frees a whole slab: a small one costs few hot blocks, and more
 /// files.
-#[cfg(unix)]
 const SLAB_BYTES: u64 = 16 << 20;
 
 /// `bytes` down to a whole number of 4 KiB pages, at least one entry of
 /// `block_bytes`.
-#[cfg(unix)]
 fn aligned_slab_bytes(bytes: u64, block_bytes: u64) -> u64 {
     let aligned = bytes - bytes % HEADER_LEN as u64;
     aligned.max(entry_len(block_bytes))
@@ -3885,15 +3940,15 @@ fn discard_marker_failed_message(
     source: &dyn std::fmt::Display,
 ) -> String {
     format!(
-        "Failed to record in {} that the warm tier's blocks must be discarded when it next opens, so after a restart it may list blocks of objects it could not evict. Check that the disk that holds the warm tier is writable: {source}",
+        "Failed to record in {} that the warm tier's blocks must be discarded when it next opens, so after a restart it may list blocks of objects it could not remove. Check that the disk that holds the warm tier is writable: {source}",
         blocks.display()
     )
 }
 
-/// The error recorded when evicting the objects of namespace `ns` failed.
+/// The error recorded when removing the objects of namespace `ns` failed.
 fn eviction_failed_message(ns: &str, cause: &dyn std::fmt::Display) -> String {
     format!(
-        "Failed to evict objects of namespace '{ns}' from the warm tier's blocks, so the warm tier serves nothing for that namespace until it is opened again: {cause}"
+        "Failed to remove objects of namespace '{ns}' from the warm tier's blocks, so the warm tier serves nothing for that namespace until it is opened again: {cause}"
     )
 }
 
@@ -3909,11 +3964,11 @@ mod tests {
                 std::path::Path::new("/srv/.spice/data/warm/blocks"),
                 &"disk full"
             ),
-            "Failed to record in /srv/.spice/data/warm/blocks that the warm tier's blocks must be discarded when it next opens, so after a restart it may list blocks of objects it could not evict. Check that the disk that holds the warm tier is writable: disk full"
+            "Failed to record in /srv/.spice/data/warm/blocks that the warm tier's blocks must be discarded when it next opens, so after a restart it may list blocks of objects it could not remove. Check that the disk that holds the warm tier is writable: disk full"
         );
         assert_eq!(
             eviction_failed_message("s3://bucket/state/", &"disk full"),
-            "Failed to evict objects of namespace 's3://bucket/state/' from the warm tier's blocks, so the warm tier serves nothing for that namespace until it is opened again: disk full"
+            "Failed to remove objects of namespace 's3://bucket/state/' from the warm tier's blocks, so the warm tier serves nothing for that namespace until it is opened again: disk full"
         );
     }
 
@@ -4231,6 +4286,7 @@ mod tests {
             budget_bytes: 64 * MIB,
             volume: Arc::clone(&volume) as Arc<dyn VolumeSpace>,
             in_container: false,
+            file_bytes: None,
         };
         let dir = config.dir.clone();
         let tuning = Tuning {

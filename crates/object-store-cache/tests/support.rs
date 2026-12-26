@@ -722,6 +722,7 @@ pub(crate) fn config(dir: &std::path::Path) -> NodeCacheConfig {
         budget_bytes: 1 << 30,
         volume: Arc::new(TestVolume::roomy()),
         in_container: false,
+        file_bytes: None,
     }
 }
 

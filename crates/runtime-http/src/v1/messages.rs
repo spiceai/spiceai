@@ -136,8 +136,7 @@ pub(crate) async fn encode_layer_errors(req: Request<Body>, next: Next) -> Respo
     let (parts, body) = response.into_parts();
     let text = axum::body::to_bytes(body, MAX_LAYER_ERROR_BODY_BYTES)
         .await
-        .map(|bytes| super::layer_error_text(&bytes))
-        .unwrap_or_default();
+        .map_or_default(|bytes| super::layer_error_text(&bytes));
     let message = if text.is_empty() {
         status
             .canonical_reason()

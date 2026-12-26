@@ -143,7 +143,7 @@ fn make_caching_dataset(base_url: &str, cayenne_path: &str) -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Caching),
         params: get_params(&Mode::File, Some(cayenne_path.to_string()), "cayenne"),
         ..Acceleration::default()
@@ -478,8 +478,7 @@ async fn caching_accelerator_hides_namespace_column_from_user_schema() -> Result
                 .run()
                 .await
                 .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default();
+                .map_or_default(|e| e.to_string());
             assert!(
                 err.contains("__spice_cache_namespace")
                     && (err.contains("No field") || err.contains("Schema error")),

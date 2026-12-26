@@ -1,0 +1,233 @@
+name: object-native-view-takeover
+duration: 95s
+tags: []
+description: >
+  Two instances share one local-directory state location and one Postgres
+  source. Both serve a dataset and an accelerated view over it, which the first
+  instance writes. The view follows the writer lease as the dataset does: the
+  instance that does not write it serves the writer's commits and runs no
+  refresh of its own; when the writer is killed, the other takes the view over,
+  keeps answering queries on it through the takeover, and refreshes it, so rows
+  deleted at the source leave the view without a restart. A view that reads
+  the accelerated view follows it, and a `file_create` view is loaded again by
+  the new writer. The restarted first instance then serves the new writer's
+  views. A third instance then joins the restarted one and takes over its
+  share of the writing, so the dataset and a view are written by different
+  live instances, and both instances' views follow the source.
+
+sources:
+  src: { kind: postgres, shared: true }
+  state: { kind: files, shared: true }
+
+variants:
+  a: {}
+  b: {}
+  c: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-view-takeover
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 2s }
+  views:
+    - name: open_orders
+      sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O'
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_check_interval: 2s }
+    # Reads the accelerated view, so it sees whatever table the view's name
+    # serves after the takeover.
+    - name: open_orders_summary
+      sql: SELECT count(*) AS n, sum(o_total) AS total FROM open_orders
+    # `file_create` drops the stored acceleration when the instance that writes
+    # it starts; the new writer drops and loads it again when it takes over.
+    - name: even_orders
+      sql: SELECT o_id, o_status FROM orders WHERE o_id % 2 = 0
+      acceleration: { enabled: true, engine: cayenne, mode: file_create, refresh_check_interval: 2s }
+    - name: even_orders_summary
+      sql: SELECT count(*) AS n FROM even_orders WHERE o_status = 'O'
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (o_id bigint PRIMARY KEY, o_status char(1), o_total numeric(15, 2));
+        INSERT INTO orders SELECT i, CASE WHEN i % 3 = 0 THEN 'F' ELSE 'O' END, i * 1.25 FROM generate_series(1, 1000) AS i;
+    only: a
+
+  # A starts first and writes the dataset and the view.
+  - start: {}
+    only: a
+  - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 60s
+    only: a
+
+  # B serves A's view and runs no refresh of it (checked from its log at the
+  # end): a refresh there would be refused, as B does not write the view.
+  - start: {}
+    only: b
+  - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 60s
+    only: b
+  - source-exec:
+      src: "DELETE FROM orders WHERE o_id % 7 = 0"
+    only: a
+  - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 60s
+    only: b
+
+  # A dies. B takes the view over once A's lease lapses, answering queries on
+  # it throughout, and its refreshes remove the rows deleted at the source.
+  - background:
+      id: takeover-reads
+      query: SELECT count(*) > 0 AS any FROM open_orders
+      expect: { any: 'true' }
+      every: 200ms
+    only: b
+  - kill-spiced: {}
+    only: a
+  - source-exec:
+      src: "DELETE FROM orders WHERE o_id % 5 = 0"
+    only: b
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 120s
+    only: b
+  - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 120s
+    only: b
+  - query: SELECT n, total FROM open_orders_summary
+    oracle-sql: SELECT count(*) AS n, sum(o_total) AS total FROM orders WHERE o_status = 'O'
+    eventually: 60s
+    only: b
+  - query: SELECT o_id, o_status FROM even_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_status FROM orders WHERE o_id % 2 = 0 ORDER BY o_id
+    eventually: 120s
+    only: b
+  - stop-background: { id: takeover-reads }
+    only: b
+  # A second change after the takeover: B keeps refreshing the view.
+  - source-exec:
+      src: "UPDATE orders SET o_status = 'F' WHERE o_id % 11 = 0"
+    only: b
+  - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 60s
+    only: b
+  - query: SELECT n, total FROM open_orders_summary
+    oracle-sql: SELECT count(*) AS n, sum(o_total) AS total FROM orders WHERE o_status = 'O'
+    eventually: 60s
+    only: b
+  - query: SELECT o_id, o_status FROM even_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_status FROM orders WHERE o_id % 2 = 0 ORDER BY o_id
+    eventually: 60s
+    only: b
+  - assert-log: { lacks: ["accepts no change from this table"] }
+    only: b
+
+  # A, started again, serves the view B writes and refreshes nothing itself.
+  - start: {}
+    only: a
+  - source-exec:
+      src: "DELETE FROM orders WHERE o_id % 13 = 0"
+    only: b
+  - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 60s
+    only: a
+  - query: SELECT n, total FROM open_orders_summary
+    oracle-sql: SELECT count(*) AS n, sum(o_total) AS total FROM orders WHERE o_status = 'O'
+    eventually: 60s
+    only: a
+  - query: SELECT o_id, o_status FROM even_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_status FROM orders WHERE o_id % 2 = 0 ORDER BY o_id
+    eventually: 60s
+    only: a
+  - assert-log: { lacks: ["accepts no change from this table"] }
+    only: a
+
+  # A stops; B is killed and started again. Its views, the `file_create` one
+  # and the view that reads it included, follow the source after the restart.
+  - stop: {}
+    only: a
+  - kill-spiced: {}
+    only: b
+  - start: {}
+    only: b
+  - source-exec:
+      src: "UPDATE orders SET o_status = 'O' WHERE o_id % 3 = 0 AND o_id < 100"
+    only: b
+  - query: SELECT o_id, o_status FROM even_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_status FROM orders WHERE o_id % 2 = 0 ORDER BY o_id
+    eventually: 120s
+    only: b
+  - query: SELECT n FROM even_orders_summary
+    oracle-sql: SELECT count(*) AS n FROM orders WHERE o_id % 2 = 0 AND o_status = 'O'
+    eventually: 60s
+    only: b
+  - query: SELECT o_id, o_total FROM open_orders ORDER BY o_id
+    oracle-sql: SELECT o_id, o_total FROM orders WHERE o_status = 'O' ORDER BY o_id
+    eventually: 60s
+    only: b
+  - assert-log: { lacks: ["accepts no change from this table", "Failed to (reopen|recreate|load) accelerated view"] }
+    only: b
+
+  # C joins and asks for its share. The three tables then have two live
+  # writers, so the dataset and at least one view are written by different
+  # instances, and a writer changes while both keep running.
+  - start: {}
+    only: c
+  - assert-log: { contains: ["Dataset '[a-z_]+' \\(cayenne\\) is now written by this instance"] }
+    eventually: 150s
+    only: c
+  - source-exec:
+      src: "DELETE FROM orders WHERE o_id % 17 = 0"
+    only: b
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: b
+  - query: SELECT n, total FROM open_orders_summary
+    oracle-sql: SELECT count(*) AS n, sum(o_total) AS total FROM orders WHERE o_status = 'O'
+    eventually: 60s
+    only: b
+  - query: SELECT n FROM even_orders_summary
+    oracle-sql: SELECT count(*) AS n FROM orders WHERE o_id % 2 = 0 AND o_status = 'O'
+    eventually: 60s
+    only: b
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: c
+  - query: SELECT n, total FROM open_orders_summary
+    oracle-sql: SELECT count(*) AS n, sum(o_total) AS total FROM orders WHERE o_status = 'O'
+    eventually: 60s
+    only: c
+  - query: SELECT n FROM even_orders_summary
+    oracle-sql: SELECT count(*) AS n FROM orders WHERE o_id % 2 = 0 AND o_status = 'O'
+    eventually: 60s
+    only: c
+  - assert-log: { lacks: ["accepts no change from this table", "Failed to (reopen|recreate|load) accelerated view"] }
+    only: b
+  # C kept what it took over, so the answers above came from two writers.
+  - assert-log: { lacks: ["accepts no change from this table", "Failed to (reopen|recreate|load) accelerated view", "is now written by another instance"] }
+    only: c
+
+  # C joined as a replica and now writes at least one acceleration.
+  - stop: {}
+    only: c
+  - assert-log:
+      lacks: "is now written by another instance"
+      count:
+        'Released writing of [1-3] Cayenne datasets? \(.+\) for shutdown, so another instance sharing the state location can take over\.$': 1
+    only: c

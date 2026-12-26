@@ -70,6 +70,7 @@ async fn test_table_statistics_crud(
         num_rows: 100,
         ndv_sketches: Some(dummy_ndv.clone()),
         num_rows_exact: true,
+        sketched_files: Vec::new(),
     };
     catalog.upsert_table_statistics(&table_stats).await?;
 
@@ -89,6 +90,7 @@ async fn test_table_statistics_crud(
         num_rows: 200,
         ndv_sketches: None,
         num_rows_exact: true,
+        sketched_files: Vec::new(),
     };
     catalog.upsert_table_statistics(&updated).await?;
 
@@ -136,6 +138,7 @@ async fn test_stats_cleared_on_drop_table(
             num_rows: 100,
             ndv_sketches: None,
             num_rows_exact: true,
+            sketched_files: Vec::new(),
         })
         .await?;
 

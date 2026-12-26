@@ -117,8 +117,7 @@ impl MockClient {
         let mut keys: Vec<String> = data
             .vectors
             .get(index_name)
-            .map(|vs| vs.iter().map(|v| v.key().to_string()).collect())
-            .unwrap_or_default();
+            .map_or_default(|vs| vs.iter().map(|v| v.key().to_string()).collect());
         keys.sort();
         keys
     }

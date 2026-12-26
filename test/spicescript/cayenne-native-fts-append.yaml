@@ -1,0 +1,202 @@
+name: cayenne-native-fts-append
+duration: 21s
+description: >
+  A Cayenne dataset with full-text search in an object-native local state
+  location, loaded by `append` refreshes from Parquet files with a time
+  column. Each refresh appends the rows newer than those it holds; a newer
+  row of a key the table holds replaces it (deletion vectors on the older
+  copy). Then retention deletes every row older than a day. After each
+  refresh and after retention, the rows `text_search` matches and their BM25
+  scores equal DuckDB's answer over the rows the table should hold: replaced
+  and expired rows never match, and scores count only live rows. One variant
+  keeps small appends inline in the log; one writes each as a file; one also
+  compacts protected snapshots and bakes the settled sequence prefix as soon
+  as two wait, so compaction rewrites files that hold replaced rows. One has
+  no primary key, so every appended copy stays a row of the table.
+
+sources:
+  src: { kind: files }
+  state: { kind: files }
+  duck: { kind: duckdb }
+
+variants:
+  inline: { env: { SPICED_LOG: 'info,cayenne::native_fts=debug' } }
+  files:
+    env: { SPICED_LOG: 'info,cayenne::native_fts=debug' }
+    datasets: { docs: { acceleration: { params: { cayenne_inline_max_rows: '0' } } } }
+  bake:
+    env: { SPICED_LOG: 'info,cayenne::native_fts=debug' }
+    datasets:
+      docs:
+        acceleration:
+          params:
+            cayenne_inline_max_rows: '0'
+            cayenne_compaction_trigger_protected_snapshots: '2'
+            cayenne_bake_deletion_index_trigger: '1'
+            cayenne_compaction_background_interval_ms: '500'
+  # Replaced copies hidden by key tombstones rather than row positions.
+  key-deletes:
+    env: { SPICED_LOG: 'info,cayenne::native_fts=debug' }
+    datasets: { docs: { acceleration: { params: { cayenne_inline_max_rows: '0', cayenne_deletion_mode: key } } } }
+  keyless:
+    env: { SPICED_LOG: 'info,cayenne::native_fts=debug' }
+    datasets:
+      docs:
+        acceleration: { primary_key: null }
+        columns: [{ name: Body, full_text_search: { enabled: true } }]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-native-fts-append
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: 'file://${sources.src.path}/docs/'
+      name: docs
+      params: { file_format: parquet }
+      time_column: UpdatedAt
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        primary_key: DocId
+      columns:
+        - name: Body
+          full_text_search: { enabled: true, row_id: [DocId] }
+
+defaults:
+  # Each variant answers to its own oracle; the keyless one keeps more rows.
+  compare-variants: false
+  expect: { oracle: duck }
+
+steps:
+  # 2,000 rows from 2020: retention removes them later.
+  - generate:
+      src:
+        table: docs
+        rows: 2000
+        seed: 31
+        primary-key: DocId
+        format: parquet
+        files: 2
+        columns:
+          - { name: DocId, sequence: 1 }
+          - { name: Body, choice: ['apple pie', 'apple tart with apple sauce', 'green apple', 'pear tart', 'banana bread', 'tart apple tart', 'plum jam on rye toast', 'Apple-pie recipe no 2'], nulls: 0.02 }
+          - { name: UpdatedAt, timestamp: ['2020-01-01', '2020-01-02'] }
+  # `docs` in the oracle is the rows the table should hold: the newest copy
+  # of each key, from the rows the refreshes have loaded (`loaded`).
+  - source-exec:
+      duck: |
+        CREATE VIEW all_rows AS SELECT "DocId", "Body", "UpdatedAt" FROM read_parquet('${sources.src.path}/docs/*.parquet');
+        CREATE TABLE loaded AS SELECT * FROM all_rows;
+  # With a key, the newest copy of each key; without one, every copy.
+  - source-exec:
+      duck: CREATE VIEW docs AS SELECT "DocId", "Body" FROM loaded QUALIFY row_number() OVER (PARTITION BY "DocId" ORDER BY "UpdatedAt" DESC) = 1;
+    except: keyless
+  - source-exec:
+      duck: CREATE VIEW docs AS SELECT "DocId", "Body" FROM loaded;
+    only: keyless
+  - source-exec:
+      duck: |
+        CREATE MACRO toks(s) AS list_filter(regexp_split_to_array(lower(s), '[^\p{L}\p{N}]+'), lambda x: x <> '');
+        CREATE MACRO has(s, t) AS coalesce(list_contains(toks(s), t), false);
+        CREATE MACRO phrase(s, p) AS coalesce((' ' || array_to_string(toks(s), ' ') || ' ') LIKE ('% ' || p || ' %'), false);
+        -- Tantivy 0.26 rounds a field length down to one of these steps (`FIELD_NORMS_TABLE`).
+        CREATE MACRO qlen(x) AS list_max(list_filter([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,42,44,46,48,50,52,54,56,60,64,68,72,76,80,84,88,96,104,112,120,128,136,144,152,168,184,200,216,232,248,264,280,312,344,376,408,440,472,504,536,600,664,728,792,856,920,984], lambda v: v <= x));
+        CREATE MACRO bm25(t) AS TABLE
+          WITH d AS (SELECT "DocId" AS id, coalesce(strlen("Body"), 0)::DOUBLE AS dl, coalesce(len(list_filter(toks("Body"), lambda x: x = t)), 0)::DOUBLE AS f FROM docs),
+               s AS (SELECT count(*)::DOUBLE AS n, sum(dl) / count(*) AS avgdl, (count(*) FILTER (WHERE f > 0))::DOUBLE AS df FROM d)
+          SELECT id, ln(1 + (s.n - s.df + 0.5) / (s.df + 0.5)) * f * 2.2 / (f + 1.2 * (1 - 0.75 + 0.75 * qlen(dl) / s.avgdl)) AS score
+          FROM d, s WHERE f > 0;
+        -- `bm25` of two terms, summed for each row that holds either.
+        CREATE MACRO bm25or(t1, t2) AS TABLE
+          WITH d AS (SELECT "DocId" AS id, coalesce(strlen("Body"), 0)::DOUBLE AS dl,
+                            coalesce(len(list_filter(toks("Body"), lambda x: x = t1)), 0)::DOUBLE AS f1,
+                            coalesce(len(list_filter(toks("Body"), lambda x: x = t2)), 0)::DOUBLE AS f2 FROM docs),
+               s AS (SELECT count(*)::DOUBLE AS n, sum(dl) / count(*) AS avgdl,
+                            (count(*) FILTER (WHERE f1 > 0))::DOUBLE AS df1, (count(*) FILTER (WHERE f2 > 0))::DOUBLE AS df2 FROM d)
+          SELECT id, ln(1 + (s.n - s.df1 + 0.5) / (s.df1 + 0.5)) * f1 * 2.2 / (f1 + 1.2 * (1 - 0.75 + 0.75 * qlen(dl) / s.avgdl))
+                   + ln(1 + (s.n - s.df2 + 0.5) / (s.df2 + 0.5)) * f2 * 2.2 / (f2 + 1.2 * (1 - 0.75 + 0.75 * qlen(dl) / s.avgdl)) AS score
+          FROM d, s WHERE f1 > 0 OR f2 > 0;
+  - start: {}
+  - query: SELECT count(*), count(DISTINCT "DocId") FROM docs
+  - corpus: corpus/cayenne-native-fts-append.sql
+
+  # Appended rows from 2099: keys 1,501 to 2,000 are newer copies of keys the
+  # table holds, the rest are new.
+  - generate:
+      src:
+        table: docs
+        rows: 1500
+        seed: 32
+        primary-key: DocId
+        format: parquet
+        files: 2
+        mode: append
+        columns:
+          - { name: DocId, sequence: 1501 }
+          - { name: Body, choice: ['plum jam', 'pear tart', 'tart apple tart', 'rye toast', 'banana bread with apple', 'Apple-pie recipe no 2'], nulls: 0.02 }
+          - { name: UpdatedAt, timestamp: ['2099-01-01', '2099-01-02'] }
+  - refresh: docs
+  - source-exec:
+      duck: |
+        DELETE FROM loaded;
+        INSERT INTO loaded SELECT * FROM all_rows;
+  - query: SELECT count(*), count(DISTINCT "DocId") FROM docs
+  - corpus: corpus/cayenne-native-fts-append.sql
+
+  # A refresh with nothing newer adds nothing.
+  - refresh: docs
+  - corpus: corpus/cayenne-native-fts-append.sql
+
+  # A third append replaces keys of both earlier ones: more protected
+  # snapshots, which the `bake` variant compacts.
+  - mark-metrics: before-third
+  - generate:
+      src:
+        table: docs
+        rows: 1000
+        seed: 33
+        primary-key: DocId
+        format: parquet
+        files: 1
+        mode: append
+        columns:
+          - { name: DocId, sequence: 1001 }
+          - { name: Body, choice: ['apple crumble', 'pear tart', 'plum jam', 'Apple-pie recipe no 2'], nulls: 0.02 }
+          - { name: UpdatedAt, timestamp: ['2099-02-01', '2099-02-02'] }
+  - refresh: docs
+  - source-exec:
+      duck: |
+        DELETE FROM loaded;
+        INSERT INTO loaded SELECT * FROM all_rows;
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: docs, outcome: committed }
+      increases: true
+      since: before-third
+      timeout: 120s
+    only: bake
+  - query: SELECT count(*), count(DISTINCT "DocId") FROM docs
+  - corpus: corpus/cayenne-native-fts-append.sql
+
+  # Retention deletes every row older than a day: the 2020 rows.
+  - source-exec:
+      duck: |
+        DELETE FROM loaded WHERE "UpdatedAt" < TIMESTAMP '2099-01-01';
+  - restart:
+      patch:
+        datasets:
+          docs:
+            acceleration:
+              retention_period: 1d
+              retention_check_enabled: true
+              retention_check_interval: 1s
+  - query: SELECT count(*), count(DISTINCT "DocId") FROM docs
+    eventually: 60s
+  - corpus: corpus/cayenne-native-fts-append.sql
+  - assert-log:
+      count: { 'Executed native Cayenne full-text search dataset="docs"': '>=30' }

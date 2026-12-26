@@ -21,6 +21,9 @@ use datafusion::{
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
         execution_plan::{Boundedness, EmissionType},
+        metrics::{
+            BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, RecordOutput,
+        },
         stream::RecordBatchStreamAdapter,
     },
     prelude::Expr as LogicalExpr,
@@ -28,7 +31,7 @@ use datafusion::{
 
 use futures::StreamExt;
 
-use super::FullTextSearchFieldIndex;
+use super::{FullTextSearchFieldIndex, TextMatchMetrics};
 
 /// Executes a search on a [`FullTextSearchFieldIndex`] with a given query.
 pub struct FullTextSearchExec {
@@ -199,5 +202,128 @@ impl ExecutionPlan for FullTextSearchExec {
             }
         };
         Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), s)))
+    }
+}
+
+/// Streams the primary key of every document in a [`FullTextSearchFieldIndex`] that matches a
+/// `text_match` query. Documents are not scored and the result has no limit.
+pub struct TextMatchExec {
+    index: Arc<FullTextSearchFieldIndex>,
+    query: String,
+    projection: Option<Vec<usize>>,
+    plan_properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
+}
+
+impl TextMatchExec {
+    /// `projection` indexes into [`FullTextSearchFieldIndex::primary_key_schema`].
+    pub fn try_new(
+        index: &Arc<FullTextSearchFieldIndex>,
+        query: String,
+        projection: Option<&Vec<usize>>,
+    ) -> Result<Self, ArrowError> {
+        let schema = index.primary_key_schema();
+        let schema = match projection {
+            Some(proj) => Arc::new(schema.project(proj.as_slice())?),
+            None => schema,
+        };
+
+        Ok(Self {
+            index: Arc::clone(index),
+            query,
+            projection: projection.cloned(),
+            metrics: ExecutionPlanMetricsSet::new(),
+            plan_properties: Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(schema),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )),
+        })
+    }
+}
+
+impl std::fmt::Debug for TextMatchExec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextMatchExec")
+            .field("index", &self.index)
+            .field("query", &self.query)
+            .field("projection", &self.projection)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DisplayAs for TextMatchExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
+        write!(f, "TextMatchExec q={}, unscored", self.query)
+    }
+}
+
+impl ExecutionPlan for TextMatchExec {
+    fn name(&self) -> &'static str {
+        "TextMatchExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.plan_properties
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        ) -> datafusion::error::Result<
+            datafusion::common::tree_node::TreeNodeRecursion,
+        >,
+    ) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::clone(&self) as Arc<dyn ExecutionPlan>)
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        _context: Arc<datafusion::execution::TaskContext>,
+    ) -> DataFusionResult<SendableRecordBatchStream> {
+        let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let metrics = TextMatchMetrics {
+            match_time: MetricBuilder::new(&self.metrics).subset_time("match_time", partition),
+            read_ids_time: MetricBuilder::new(&self.metrics)
+                .subset_time("read_ids_time", partition),
+            matches: MetricBuilder::new(&self.metrics).counter("matches", partition),
+            // `elapsed_compute` is the sum of `match_time` and `read_ids_time`.
+            elapsed_compute: baseline.elapsed_compute().clone(),
+        };
+
+        let projection = self.projection.clone();
+        let batches = self
+            .index
+            .text_match_with_metrics(self.query.clone(), metrics)
+            .map(move |batch| -> DataFusionResult<RecordBatch> {
+                let batch = batch?;
+                let batch = match &projection {
+                    Some(proj) => batch.project(proj.as_slice())?,
+                    None => batch,
+                };
+                Ok(batch.record_output(&baseline))
+            });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            batches,
+        )))
     }
 }

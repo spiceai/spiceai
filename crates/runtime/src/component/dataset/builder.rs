@@ -71,7 +71,9 @@ impl TryFrom<spicepod_dataset::Dataset> for DatasetBuilder {
     type Error = crate::Error;
 
     fn try_from(mut dataset: spicepod_dataset::Dataset) -> std::result::Result<Self, Self::Error> {
-        crate::opentelemetry_logs::apply_dataset_defaults(&mut dataset);
+        // An app's datasets arrive with this done; one built from a Spicepod dataset alone
+        // gets the same mode here, before its acceleration is read.
+        dataset.fill_unset_acceleration_mode();
 
         // Honoured here; the deprecation is reported by the load path
         // (`init::dataset::warn_about_acceleration_block`), not from this conversion, which
@@ -166,8 +168,7 @@ impl TryFrom<spicepod_dataset::Dataset> for DatasetBuilder {
             params: dataset
                 .params
                 .as_ref()
-                .map(Params::as_string_map)
-                .unwrap_or_default(),
+                .map_or_default(Params::as_string_map),
             metadata,
             columns: dataset.columns,
             has_metadata_table: dataset

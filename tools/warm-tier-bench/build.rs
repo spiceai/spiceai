@@ -136,8 +136,7 @@ fn compiled() -> String {
         .arg("-V")
         .output()
         .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+        .map_or_default(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     format!(
         "profile={profile}\nopt_level={}\ndebug={}\ntarget={}\nrustflags={}\nrustc={rustc}\n",
         var("OPT_LEVEL"),

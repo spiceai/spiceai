@@ -27,10 +27,90 @@ use std::sync::Arc;
 use chunking::{Chunker, ChunkingConfig};
 use llms::embeddings::{Embed, Error as EmbedError};
 use runtime_acceleration::acceleration::{Acceleration, ZeroResultsAction};
+use snafu::Snafu;
 use std::collections::HashMap;
 use tokio::sync::RwLock;
 
 pub type EmbeddingModelStore = HashMap<String, Arc<dyn Embed>>;
+
+/// An embedding model's response that cannot fill the column it was requested for.
+#[derive(Debug, Snafu)]
+pub enum InvalidVectors {
+    /// Every request to the model returns this size, so a retry cannot clear it.
+    #[snafu(display(
+        "Embedding model '{model}' returned vectors of {actual} dimensions for column '{column}', but {expected} were expected. Set the `from` of embedding model '{model}' to the model its endpoint serves. For details, visit: https://spiceai.org/docs/components/embeddings"
+    ))]
+    WrongDimensions {
+        model: String,
+        column: String,
+        expected: usize,
+        actual: usize,
+    },
+
+    #[snafu(display(
+        "Embedding model '{model}' returned {actual} vectors for {expected} texts of column '{column}'. Verify that the model's endpoint returns one vector for each text. For details, visit: https://spiceai.org/docs/components/embeddings"
+    ))]
+    WrongCount {
+        model: String,
+        column: String,
+        expected: usize,
+        actual: usize,
+    },
+}
+
+/// Whether `error`, or any error in its chain of sources, is an embedding model that
+/// returned vectors of another size than the column holds.
+#[must_use]
+pub fn is_wrong_dimensions(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if matches!(
+            error.downcast_ref::<InvalidVectors>(),
+            Some(InvalidVectors::WrongDimensions { .. })
+        ) {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
+/// The column an embedding model's vectors fill.
+#[derive(Clone, Debug)]
+pub(crate) struct VectorTarget {
+    pub model: String,
+    pub column: String,
+    /// The size of the column's vectors.
+    pub dimensions: i32,
+}
+
+impl VectorTarget {
+    /// Checks that `vectors` holds one vector of the column's size for each of `texts` texts.
+    /// The Arrow builders panic on a vector of another size, and a missing vector would shift
+    /// the ones after it to the wrong row.
+    pub fn check(&self, vectors: &[Vec<f32>], texts: usize) -> Result<(), InvalidVectors> {
+        if vectors.len() != texts {
+            return WrongCountSnafu {
+                model: &self.model,
+                column: &self.column,
+                expected: texts,
+                actual: vectors.len(),
+            }
+            .fail();
+        }
+        let expected = usize::try_from(self.dimensions).unwrap_or(0);
+        match vectors.iter().find(|vector| vector.len() != expected) {
+            Some(vector) => WrongDimensionsSnafu {
+                model: &self.model,
+                column: &self.column,
+                expected,
+                actual: vector.len(),
+            }
+            .fail(),
+            None => Ok(()),
+        }
+    }
+}
 
 /// The read behavior a warm search tier should be built with for a table with this
 /// `acceleration`, as `warm_index::with_memory_warm_index` takes it.

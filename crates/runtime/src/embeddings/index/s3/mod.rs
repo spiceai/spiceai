@@ -292,8 +292,7 @@ async fn get_store_params(
     let params = vector_store_config
         .params
         .as_ref()
-        .map(Params::as_string_map)
-        .unwrap_or_default();
+        .map_or_default(Params::as_string_map);
 
     let params_with_secrets = get_params_with_secrets(Arc::clone(&secrets), &params).await;
     let secret_sources = secret_sources_from_templates(&params);

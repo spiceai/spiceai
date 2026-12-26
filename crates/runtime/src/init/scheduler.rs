@@ -74,17 +74,12 @@ impl Runtime {
         let worker_name = worker.name().to_string().into();
 
         let scheduled_task = match worker_parameters {
-            WorkerScheduleParameters::Sql { sql, .. } => Arc::new(WorkerSqlTask::new(
-                Arc::clone(&self),
-                Arc::clone(&worker_name),
-                Arc::from(sql),
-            )) as Arc<dyn ScheduledTask>,
-            WorkerScheduleParameters::Prompt { prompt, .. } => Arc::new(WorkerPromptTask::new(
-                Arc::clone(&self),
-                Arc::clone(&worker_name),
-                Arc::from(prompt),
-            ))
-                as Arc<dyn ScheduledTask>,
+            WorkerScheduleParameters::Sql { .. } => {
+                Arc::new(WorkerSqlTask::new(Arc::clone(&self), worker)) as Arc<dyn ScheduledTask>
+            }
+            WorkerScheduleParameters::Prompt { .. } => {
+                Arc::new(WorkerPromptTask::new(Arc::clone(&self), worker)) as Arc<dyn ScheduledTask>
+            }
         };
 
         let cron_request_channel = Arc::new(RwLock::new(

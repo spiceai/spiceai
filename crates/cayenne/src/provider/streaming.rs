@@ -25,6 +25,7 @@ use arrow::record_batch::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::execution::SendableRecordBatchStream as DFStream;
 use datafusion_execution::TaskContext;
+use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_plan::DisplayAs;
 use datafusion_physical_plan::DisplayFormatType;
 use datafusion_physical_plan::ExecutionPlan;
@@ -392,19 +393,34 @@ struct BoundedSortState {
 ///
 /// Rows are conserved: each run's consumed row count is checked against its
 /// emitted row count, and a mismatch terminates the stream with an error.
-/// Empty `sort_columns` returns the input unchanged.
+/// `sort_columns` follows `util::stream_utils::sort_stream`: an empty list, or
+/// one that does not resolve against the stream's schema, returns the input
+/// unchanged.
 pub(crate) fn bounded_sort_stream(
     table_name: &str,
     stream: DFStream,
-    sort_columns: Vec<String>,
+    sort_columns: &[String],
+    task_ctx: &Arc<TaskContext>,
+    run_size_bytes: usize,
+) -> DFStream {
+    let Some(ordering) = util::stream_utils::build_lex_ordering(&stream.schema(), sort_columns)
+    else {
+        return stream;
+    };
+    bounded_sort_stream_by(table_name, stream, ordering, task_ctx, run_size_bytes)
+}
+
+/// [`bounded_sort_stream`] by an `ordering` the caller built, so its columns are
+/// resolved by schema index rather than by name.
+pub(crate) fn bounded_sort_stream_by(
+    table_name: &str,
+    stream: DFStream,
+    ordering: LexOrdering,
     task_ctx: &Arc<TaskContext>,
     run_size_bytes: usize,
 ) -> DFStream {
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 
-    if sort_columns.is_empty() {
-        return stream;
-    }
     let schema = stream.schema();
     let table_name: Arc<str> = Arc::from(table_name);
     let task_ctx = Arc::clone(task_ctx);
@@ -420,7 +436,7 @@ pub(crate) fn bounded_sort_stream(
     // mint the next run — checking `is_exhausted` first so input ending
     // exactly at a run boundary doesn't spin up an empty trailing SortExec.
     let runs = unfold(state, move |mut state| {
-        let sort_columns = sort_columns.clone();
+        let ordering = ordering.clone();
         let task_ctx = Arc::clone(&task_ctx);
         let table_name = Arc::clone(&table_name);
         async move {
@@ -499,7 +515,7 @@ pub(crate) fn bounded_sort_stream(
                     started: Instant::now(),
                     ended: false,
                 });
-                match util::stream_utils::sort_stream(input, &sort_columns, &task_ctx) {
+                match util::stream_utils::sort_stream_by(input, ordering.clone(), &task_ctx) {
                     Ok(sorted) => {
                         state.current = Some(BoundedSortRun {
                             stream: sorted,
@@ -752,7 +768,7 @@ mod tests {
         let sorted = bounded_sort_stream(
             "test_table",
             input,
-            vec!["id".to_string()],
+            &["id".to_string()],
             &test_task_ctx(),
             batch_bytes * 2,
         );
@@ -784,7 +800,7 @@ mod tests {
         let sorted = bounded_sort_stream(
             "test_table",
             input,
-            vec!["id".to_string()],
+            &["id".to_string()],
             &test_task_ctx(),
             usize::MAX,
         );
@@ -808,7 +824,7 @@ mod tests {
         let sorted = bounded_sort_stream(
             "test_table",
             input,
-            vec!["id".to_string()],
+            &["id".to_string()],
             &test_task_ctx(),
             1024,
         );
@@ -825,7 +841,7 @@ mod tests {
             id_batch_of(&schema, &[2, 0, 1]),
         ];
         let input = source_stream(&schema, batches);
-        let sorted = bounded_sort_stream("test_table", input, Vec::new(), &test_task_ctx(), 1);
+        let sorted = bounded_sort_stream("test_table", input, &[], &test_task_ctx(), 1);
         let got = drain_ids(sorted).await;
         assert_eq!(got, vec![5, 3, 4, 2, 0, 1], "passthrough preserves order");
     }
@@ -849,7 +865,7 @@ mod tests {
         let mut sorted = bounded_sort_stream(
             "test_table",
             input,
-            vec!["id".to_string()],
+            &["id".to_string()],
             &test_task_ctx(),
             usize::MAX,
         );

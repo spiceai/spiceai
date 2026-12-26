@@ -131,6 +131,8 @@ pub struct Resolved {
     pub gguf: Vec<String>,
     /// The architecture the first shard's header names; `None` when no header names one.
     pub architecture: Option<String>,
+    /// The size of `gguf` together, by the listing: what the weights take in memory.
+    pub bytes: u64,
 }
 
 /// The GGUF files the model `model_id` (`org/name[:revision]`) loads, resolved from `files` and
@@ -169,7 +171,98 @@ pub async fn model_architecture(
         async move { snapshot.read_prefix(&file, len).await }
     })
     .await?;
-    Ok(Resolved { gguf, architecture })
+    let bytes = snapshot
+        .files()
+        .filter(|file| gguf.contains(&file.path))
+        .map(|file| file.size)
+        .fold(0, u64::saturating_add);
+    Ok(Resolved {
+        gguf,
+        architecture,
+        bytes,
+    })
+}
+
+/// What a model takes in GPU memory, resolved from the Hub without downloading the weights, for
+/// a cluster's scheduler to place it on the executors' GPUs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Footprint {
+    /// The GGUF files every rank of a split loads ([`Budget::Split`]): empty for a model
+    /// mistral.rs loads from safetensors.
+    pub gguf: Vec<String>,
+    /// The size of `gguf` together, by the listing.
+    pub bytes: u64,
+    /// The bytes each token of context takes in the model's KV cache, by its first shard's
+    /// header; `None` when the header does not size it.
+    pub kv_bytes_per_token: Option<u64>,
+    /// The next smaller quantization in the repository, which a model that does not fit can
+    /// load instead; `None` when there is none.
+    pub smaller: Option<Quantization>,
+}
+
+/// What the model `model_id` (`org/name[:revision]`) takes in GPU memory: the GGUF files it
+/// loads, resolved from `files` as for a model split across nodes ([`model_architecture`]),
+/// their size, what each token of context takes in its KV cache, and the next smaller
+/// quantization in the repository. Only the listing and the headers are read from the Hub.
+///
+/// # Errors
+///
+/// Returns an error if the repository or revision cannot be read, `files` names something it
+/// lacks, or a read fails.
+pub async fn model_footprint(
+    model_id: &str,
+    files: &[&str],
+    hub: HubParams<'_>,
+    name: &str,
+) -> Result<Footprint, DownloadError> {
+    let snapshot = open(model_id, hub, name).await?;
+    let (gguf, _) = resolve_gguf(
+        &snapshot,
+        files,
+        Budget::Split,
+        name,
+        repo_of(model_id),
+        Purpose::ReadArchitecture,
+    )
+    .await?;
+    let listing: Vec<ListedFile> = snapshot
+        .files()
+        .map(|file| ListedFile {
+            path: file.path.clone(),
+            size: file.size,
+        })
+        .collect();
+    let bytes = listing
+        .iter()
+        .filter(|file| gguf.contains(&file.path))
+        .map(|file| file.size)
+        .fold(0, u64::saturating_add);
+    let paths: Vec<&str> = gguf.iter().map(String::as_str).collect();
+    let kv_bytes_per_token =
+        super::gguf_header::model_kv_bytes_per_token(&paths, |file: &&str, len| {
+            let file = (*file).to_string();
+            let snapshot = &snapshot;
+            async move { snapshot.read_prefix(&file, len).await }
+        })
+        .await?;
+    let quantizations = gguf_files::quantizations(&listing);
+    let mut smaller = None;
+    if !gguf.is_empty() {
+        // A drafter named as a quantization is told by its header, and is not one to load.
+        for quantization in gguf_files::smaller(&quantizations, &gguf) {
+            let first = quantization.files.first().map_or("", String::as_str);
+            if !names_a_drafter(&snapshot, first).await.unwrap_or(false) {
+                smaller = Some(quantization.clone());
+                break;
+            }
+        }
+    }
+    Ok(Footprint {
+        gguf,
+        bytes,
+        kv_bytes_per_token,
+        smaller,
+    })
 }
 
 /// The repository `model_id` (`org/name[:revision]`) names.
@@ -303,10 +396,11 @@ async fn resolve_gguf(
         return Ok((gguf, None));
     }
     let names: Vec<&str> = listing.iter().map(|file| file.path.as_str()).collect();
-    let quantizations = gguf_files::quantizations(&listing);
+    let mut quantizations = gguf_files::quantizations(&listing);
     if quantizations.is_empty() || weights(&names).is_some() {
         return Ok((Vec::new(), None));
     }
+    set_drafters_aside(snapshot, &listing, &mut quantizations, budget).await?;
     let chosen = choose_quantization(
         snapshot,
         &listing,
@@ -331,6 +425,56 @@ async fn resolve_gguf(
 /// tells one.
 async fn names_a_drafter(snapshot: &Snapshot, path: &str) -> Result<bool, DownloadError> {
     super::gguf_header::names_a_drafter(|len| snapshot.read_prefix(path, len)).await
+}
+
+/// Takes out of `quantizations` each drafter that [`choose_quantization`] would take by `budget`
+/// for the default, the file to load or the smallest, so that each is the model's weights. A
+/// drafter need not be named as llama.cpp names one ([`gguf_files::is_model_weights`]), and as a
+/// small file of its repository it can be what fits when no weights do. Only the headers of those
+/// files are read, and only the one that loads has to be: another whose header cannot be read is
+/// taken for the model's, so that it does not keep the model from loading.
+async fn set_drafters_aside(
+    snapshot: &Snapshot,
+    listing: &[ListedFile],
+    quantizations: &mut Vec<Quantization>,
+    budget: Budget,
+) -> Result<(), DownloadError> {
+    let first = |q: &Quantization| q.files.first().cloned().unwrap_or_default();
+    let fits = match budget {
+        Budget::Free(memory) => gguf_files::weights_budget(memory),
+        Budget::Unmeasured | Budget::Split => u64::MAX,
+    };
+    let mut read_defaults = BTreeSet::new();
+    while let Some(default) = gguf_files::default_quantization(listing, quantizations) {
+        let too_large = default.bytes > fits;
+        let mut file = first(default);
+        let mut drafter = too_large
+            && read_defaults.insert(file.clone())
+            && names_a_drafter(snapshot, &file).await.unwrap_or(false);
+        if !drafter {
+            let chosen = if too_large {
+                gguf_files::choose(quantizations, fits)
+            } else {
+                Ok(default)
+            };
+            drafter = match chosen {
+                Ok(loads) => {
+                    file = first(loads);
+                    names_a_drafter(snapshot, &file).await?
+                }
+                Err(Some(smallest)) => {
+                    file = first(smallest);
+                    names_a_drafter(snapshot, &file).await.unwrap_or(false)
+                }
+                Err(None) => false,
+            };
+        }
+        if !drafter {
+            break;
+        }
+        quantizations.retain(|q| first(q) != file);
+    }
+    Ok(())
 }
 
 /// The `files` entries that load `quantization` from a listing `from` holds

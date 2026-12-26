@@ -44,6 +44,7 @@ const fn default_memory_load_limit() -> usize {
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LoadMemoryParams {
     /// Retrieve memories created in the 'last' interval as a human-readable duration string, e.g. "1h", "2m30s".
     pub last: String,

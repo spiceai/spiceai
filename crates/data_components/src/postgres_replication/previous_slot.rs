@@ -184,9 +184,141 @@ pub fn report(dataset: &str, slot_name: &str, outcome: &PreviousSlotDrop) {
     }
 }
 
+/// The start every generated slot name of a dataset shares, whatever state
+/// location or instance it is named for: `slot_name` up to and including its
+/// last `_`. `None` for a name with no `_`, which no generated name is.
+#[must_use]
+pub fn generated_slot_family(slot_name: &str) -> Option<&str> {
+    slot_name.rfind('_').map(|end| &slot_name[..=end])
+}
+
+/// The inactive `pgoutput` logical slots in this database whose name is `$1`
+/// (a [`generated_slot_family`]) followed by exactly the 8 lowercase hex digits
+/// a generated name ends with, other than the names in `$2`. A name with any
+/// other ending, such as an explicit `pg_replication_slot`, is never one.
+const OTHER_INACTIVE_GENERATED_SLOTS: &str = "SELECT slot_name::text \
+       FROM pg_catalog.pg_replication_slots \
+      WHERE left(slot_name::text, length($1)) = $1 \
+        AND length(slot_name::text) = length($1) + 8 \
+        AND right(slot_name::text, 8) ~ '^[0-9a-f]{8}$' \
+        AND slot_name::text <> ALL($2::text[]) AND NOT active \
+        AND slot_type = 'logical' AND plugin = 'pgoutput' \
+        AND database = pg_catalog.current_database() \
+      ORDER BY slot_name";
+
+/// The slots a dataset whose generated slot is `slot_name` left on the source
+/// under its name for another state location or instance, and nothing consumes:
+/// a dataset whose state location moved replicates through a new slot named
+/// for the new location, and the old location's slot stays behind (#17337).
+/// `keep` names slots handled elsewhere (the current and previous slot).
+///
+/// They are reported, never dropped: another Spice deployment with its own
+/// state location can replicate the same dataset from the same database, and
+/// its slot is inactive whenever that deployment is stopped.
+///
+/// # Errors
+///
+/// Returns the catalog error's detail when the slots cannot be listed.
+pub async fn other_inactive_generated_slots(
+    client: &tokio_postgres::Client,
+    slot_name: &str,
+    keep: &[&str],
+) -> Result<Vec<String>, String> {
+    let Some(family) = generated_slot_family(slot_name) else {
+        return Ok(Vec::new());
+    };
+    let keep: Vec<String> = keep.iter().map(ToString::to_string).collect();
+    client
+        .query(OTHER_INACTIVE_GENERATED_SLOTS, &[&family, &keep])
+        .await
+        .map(|rows| rows.iter().map(|row| row.get::<_, String>(0)).collect())
+        .map_err(|e| pg_error_detail(&e))
+}
+
+/// The line logged for a slot [`other_inactive_generated_slots`] found.
+#[must_use]
+pub fn inactive_generated_slot_message(dataset: &str, slot_name: &str) -> String {
+    format!(
+        "Dataset '{dataset}': replication slot `{slot_name}` on the source is inactive and has the name Spice generates for this dataset under another state location or instance, so the source retains WAL for it until it is dropped. Spice leaves it in place, because another Spice deployment may replicate this dataset through it; if none does, run `SELECT pg_drop_replication_slot('{slot_name}')`. See: {CONNECTOR_DOCS}"
+    )
+}
+
+/// The line logged when the slots cannot be listed.
+#[must_use]
+pub fn inactive_generated_slots_unlisted_message(dataset: &str, error: &str) -> String {
+    format!(
+        "Dataset '{dataset}': could not check the source for replication slots this dataset left under another state location, so such a slot may retain WAL on the source unnoticed. Cause: {error}"
+    )
+}
+
+/// The slots already reported by this process: a dataset reloaded, or a member
+/// that rejoins, does not report the same slot again.
+static REPORTED_INACTIVE_SLOTS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Log what [`other_inactive_generated_slots`] found, each slot once per
+/// process.
+pub fn report_inactive_generated_slots(dataset: &str, found: &Result<Vec<String>, String>) {
+    match found {
+        Ok(slots) => {
+            for slot in slots {
+                if !REPORTED_INACTIVE_SLOTS.lock().insert(slot.clone()) {
+                    continue;
+                }
+                tracing::warn!(
+                    dataset,
+                    slot = slot.as_str(),
+                    "{}",
+                    inactive_generated_slot_message(dataset, slot)
+                );
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                dataset,
+                "{}",
+                inactive_generated_slots_unlisted_message(dataset, error)
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_slot_family_spans_every_location_and_instance() {
+        let on_a = config::default_slot_name_on("orders", Some("location-a"));
+        let on_b = config::default_slot_name_on("orders", Some("location-b"));
+        let instance = config::default_slot_name("orders");
+        let family = generated_slot_family(&on_a).expect("a generated name has a family");
+        assert_ne!(on_a, on_b);
+        assert!(on_b.starts_with(family), "{on_b} not in {family}");
+        assert!(instance.starts_with(family), "{instance} not in {family}");
+        // Another dataset, even one whose name extends this one's, is not in it.
+        for other in ["orders2", "order", "orders_x"] {
+            let slot = config::default_slot_name_on(other, Some("location-a"));
+            assert!(!slot.starts_with(family), "{slot} wrongly in {family}");
+        }
+    }
+
+    #[test]
+    fn inactive_generated_slots_unlisted_message_names_the_dataset_and_the_impact() {
+        assert_eq!(
+            inactive_generated_slots_unlisted_message("orders", "permission denied"),
+            "Dataset 'orders': could not check the source for replication slots this dataset left under another state location, so such a slot may retain WAL on the source unnoticed. Cause: permission denied"
+        );
+    }
+
+    #[test]
+    fn inactive_generated_slot_message_names_the_slot_and_the_drop() {
+        assert_eq!(
+            inactive_generated_slot_message("orders", "spice_orders_fa4974_7cb16fdf"),
+            "Dataset 'orders': replication slot `spice_orders_fa4974_7cb16fdf` on the source is inactive and has the name Spice generates for this dataset under another state location or instance, so the source retains WAL for it until it is dropped. Spice leaves it in place, because another Spice deployment may replicate this dataset through it; if none does, run `SELECT pg_drop_replication_slot('spice_orders_fa4974_7cb16fdf')`. See: https://spiceai.org/docs/components/data-connectors/postgres"
+        );
+    }
 
     #[test]
     fn a_location_scoped_generated_slot_has_a_previous_slot() {

@@ -29,7 +29,7 @@ use tokio::{
     runtime::Handle,
     select,
     sync::{
-        Semaphore,
+        Mutex, Semaphore,
         mpsc::{self, Sender},
     },
     task::JoinHandle,
@@ -80,6 +80,9 @@ pub struct RefreshTaskRunnerBuilder {
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<runtime_acceleration::dataupdate::DataUpdatePublisher>,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves.
+    source_schema_evolution: Option<super::refresh_task::SourceSchemaEvolution>,
 }
 
 impl RefreshTaskRunnerBuilder {
@@ -120,7 +123,19 @@ impl RefreshTaskRunnerBuilder {
             in_flight_revalidations: None,
             append_cursor_store: None,
             data_update_publisher: None,
+            source_schema_evolution: None,
         }
+    }
+
+    /// Lets each full refresh read the source's schema again and take a change the
+    /// dataset's `on_schema_change` policy evolves.
+    #[must_use]
+    pub fn with_source_schema_evolution(
+        mut self,
+        evolution: Option<super::refresh_task::SourceSchemaEvolution>,
+    ) -> Self {
+        self.source_schema_evolution = evolution;
+        self
     }
 
     /// Forward each committed append refresh to the dataset's `DoExchange`
@@ -251,6 +266,13 @@ impl RefreshTaskRunnerBuilder {
 
     #[must_use]
     pub fn build(self) -> RefreshTaskRunner {
+        self.build_with_refresh_write(Arc::default())
+    }
+
+    pub(super) fn build_with_refresh_write(
+        self,
+        refresh_write: Arc<Mutex<()>>,
+    ) -> RefreshTaskRunner {
         let mut refresh_task_builder = RefreshTask::builder(
             self.runtime_status,
             self.dataset_name.clone(),
@@ -265,7 +287,8 @@ impl RefreshTaskRunnerBuilder {
         .with_cache_write_sender(self.cache_write_sender)
         .with_last_updated_at(Arc::clone(&self.last_updated_at))
         .with_metrics(self.metrics)
-        .with_data_update_publisher(self.data_update_publisher);
+        .with_data_update_publisher(self.data_update_publisher)
+        .with_source_schema_evolution(self.source_schema_evolution);
 
         if let Some(semaphore) = self.semaphore {
             refresh_task_builder = refresh_task_builder.with_semaphore(semaphore);
@@ -302,7 +325,7 @@ impl RefreshTaskRunnerBuilder {
                 refresh_task_builder.with_in_flight_revalidations(in_flight_revalidations);
         }
 
-        let refresh_task = Arc::new(refresh_task_builder.build());
+        let refresh_task = Arc::new(refresh_task_builder.build_with_refresh_write(refresh_write));
 
         RefreshTaskRunner {
             dataset_name: self.dataset_name,
@@ -433,7 +456,7 @@ impl RefreshTaskRunner {
 
                                     let panic_error = super::Error::RefreshWorkerPanicked {
                                         dataset_name: dataset_label,
-                                        message: panic_message.clone(),
+                                        message: panic_message,
                                     };
 
                                     if let Err(err) = notify_refresh_complete.send((running_request, Err(panic_error))) {
@@ -500,7 +523,7 @@ impl RefreshTaskRunner {
         Box::pin(AssertUnwindSafe(async move { refresh_task.run(request).await }).catch_unwind())
     }
 
-    fn panic_to_message(panic: Box<dyn Any + Send>) -> String {
+    pub(super) fn panic_to_message(panic: Box<dyn Any + Send>) -> String {
         match panic.downcast::<String>() {
             Ok(message) => *message,
             Err(panic) => match panic.downcast::<&'static str>() {

@@ -367,16 +367,12 @@ fn tool_registry_tools_hash(tools: &[Arc<dyn SpiceModelTool>]) -> u64 {
 }
 
 async fn configured_embedding_model_names(rt: &Arc<Runtime>) -> Vec<String> {
-    let mut names = rt
-        .read_app()
-        .await
-        .map(|app| {
-            app.embeddings
-                .iter()
-                .map(|embedding| embedding.name.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let mut names = rt.read_app().await.map_or_default(|app| {
+        app.embeddings
+            .iter()
+            .map(|embedding| embedding.name.clone())
+            .collect::<Vec<_>>()
+    });
     names.sort();
     names
 }
@@ -708,10 +704,7 @@ impl ToolDocument {
             .description()
             .map(|description| description.to_string());
         let parameters = tool.parameters();
-        let parameter_text = parameters
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default();
+        let parameter_text = parameters.as_ref().map_or_default(ToString::to_string);
         let mut parameter_key_tokens = HashSet::new();
         if let Some(parameters) = parameters.as_ref() {
             collect_json_key_tokens(parameters, &mut parameter_key_tokens);
@@ -967,16 +960,16 @@ fn keyword_channel_matches(
 
                 if document.name_text == normalized_phrase {
                     score += 10.0;
-                    matched_terms.push(normalized_phrase.clone());
+                    matched_terms.push(normalized_phrase);
                 } else if document.name_text.contains(&normalized_phrase) {
                     score += 6.0;
-                    matched_terms.push(normalized_phrase.clone());
+                    matched_terms.push(normalized_phrase);
                 } else if document.description_text.contains(&normalized_phrase) {
                     score += 4.0;
-                    matched_terms.push(normalized_phrase.clone());
+                    matched_terms.push(normalized_phrase);
                 } else if document.parameter_text.contains(&normalized_phrase) {
                     score += 2.0;
-                    matched_terms.push(normalized_phrase.clone());
+                    matched_terms.push(normalized_phrase);
                 }
             }
 

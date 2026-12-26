@@ -418,8 +418,7 @@ impl TableFunctionImpl for JsonTreeTableFunc {
         let (input, opts) = parse_udtf_args(exprs)?;
         let rows = input
             .as_deref()
-            .map(|s| json_tree_with_options(s, &opts))
-            .unwrap_or_default();
+            .map_or_default(|s| json_tree_with_options(s, &opts));
         Ok(Arc::new(JsonTreeTable {
             schema: Arc::clone(&OUTPUT_SCHEMA),
             rows,

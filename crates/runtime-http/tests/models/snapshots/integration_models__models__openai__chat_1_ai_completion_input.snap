@@ -43,6 +43,7 @@ expression: "serde_json::to_string_pretty(&task_input).expect(\"Failed to serial
         "name": "list_datasets",
         "parameters": {
           "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
           "properties": {
             "limit": {
               "default": null,
@@ -81,10 +82,11 @@ expression: "serde_json::to_string_pretty(&task_input).expect(\"Failed to serial
     },
     {
       "function": {
-        "description": "Run a hybrid (vector + keyword) similarity search over datasets configured with embeddings. Use this for natural-language or semantic lookups (e.g. 'find documents about X') instead of exact SQL filtering. Provide `text` for the query; optionally restrict with `datasets` (only datasets whose `can_search_documents=true` in `list_datasets` are valid), `where_cond` (a SQL predicate without the `WHERE` keyword), `additional_columns`, and `limit`. Returns matched rows grouped per dataset with similarity scores.",
+        "description": "Run a hybrid (vector + keyword) similarity search over datasets configured with embeddings. Use this for natural-language or semantic lookups (e.g. 'find documents about X') instead of exact SQL filtering. Provide `text` for the query; optionally restrict with `datasets` (only datasets whose `can_search_documents=true` in `list_datasets` are valid), `where` (a SQL predicate without the `WHERE` keyword, e.g. `author = 'ann'`), `additional_columns`, and `limit`. Returns matched rows grouped per dataset with similarity scores.",
         "name": "search",
         "parameters": {
           "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
           "properties": {
             "additional_columns": {
               "default": [],
@@ -122,7 +124,7 @@ expression: "serde_json::to_string_pretty(&task_input).expect(\"Failed to serial
             },
             "where": {
               "default": null,
-              "description": "An SQL filter predicate to apply. Format: 'WHERE `where_cond`'.",
+              "description": "A SQL predicate, without the `WHERE` keyword, that returned rows must match (e.g. `author = 'ann'`).",
               "type": [
                 "string",
                 "null"
@@ -144,6 +146,7 @@ expression: "serde_json::to_string_pretty(&task_input).expect(\"Failed to serial
         "name": "sql",
         "parameters": {
           "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
           "properties": {
             "query": {
               "description": "The SQL query to run, written in the Spice.ai SQL Dialect (`DataFusion` SQL using PostgreSQL-dialect with Spice.ai functions). Double quote all select columns and never select columns ending in '_embedding'. The `table_catalog` is 'spice'. Always use it in the query.",
@@ -174,6 +177,7 @@ expression: "serde_json::to_string_pretty(&task_input).expect(\"Failed to serial
             }
           },
           "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
           "description": "A tool to retrieve the schema of one or more available SQL tables.",
           "properties": {
             "output": {

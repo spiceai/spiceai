@@ -78,6 +78,22 @@ pub(crate) const DELETION_DIR_NAME: &str = "deletions";
 const DELETION_FILE_EXTENSION: &str = "arrow";
 /// File format recorded in the catalog for deletion vectors.
 const DELETION_FILE_FORMAT: &str = "arrow_ipc";
+/// The format recorded for a deletion vector carried in the commit record.
+const INLINE_DELETION_FORMAT: &str = "inline";
+/// The prefix of an inline deletion vector's path, which names it but locates
+/// nothing: it is never read, written or deleted.
+pub(crate) const INLINE_DELETION_PATH_PREFIX: &str = "inline:";
+
+/// Whether `path` names a deletion vector carried inline, which has no object
+/// or file to fetch, hold, or delete.
+pub(crate) fn is_inline_deletion_path(path: &str) -> bool {
+    path.starts_with(INLINE_DELETION_PATH_PREFIX)
+}
+
+/// A new inline deletion vector's path, unique like an object's.
+fn inline_deletion_path() -> String {
+    format!("{INLINE_DELETION_PATH_PREFIX}{}", Uuid::now_v7())
+}
 
 #[cfg(test)]
 #[derive(Debug, Default)]
@@ -416,6 +432,17 @@ impl<'a> DeletionVectorWriter<'a> {
         }
     }
 
+    /// Whether a set whose encoding is at most
+    /// [`INLINE_DELETES_MAX_BYTES`](super::inline_deletes::INLINE_DELETES_MAX_BYTES)
+    /// is carried in the metastore commit record instead of an object: for a
+    /// dataset in the object-native location, whose metastore records inline
+    /// vectors. A set whose keys carry their own sequences is always an object.
+    fn inline_small_sets(&self) -> bool {
+        self.storage
+            .as_deref()
+            .is_some_and(DatasetStorage::inline_deletion_vectors)
+    }
+
     #[cfg(test)]
     fn new_with_test_hook(table: &'a TableMetadata, test_hook: Arc<TestWriterHook>) -> Self {
         Self {
@@ -443,7 +470,145 @@ impl<'a> DeletionVectorWriter<'a> {
         if specs.is_empty() {
             return Ok(Vec::new());
         }
+        if !self.inline_small_sets() {
+            return self.write_files(specs).await;
+        }
 
+        // Small sets become inline entries; the rest are written as objects.
+        // Results keep the order of `specs`.
+        let mut results: Vec<Option<DeletionVectorWriteResult>> = Vec::with_capacity(specs.len());
+        let mut in_objects = Vec::new();
+        for spec in specs {
+            match self.try_inline(spec)? {
+                Ok(inline) => results.push(Some(inline)),
+                Err(spec) => {
+                    in_objects.push(spec);
+                    results.push(None);
+                }
+            }
+        }
+        let mut written = if in_objects.is_empty() {
+            Vec::new()
+        } else {
+            self.write_files(in_objects).await?
+        }
+        .into_iter();
+        results
+            .into_iter()
+            .map(|result| {
+                result
+                    .or_else(|| written.next())
+                    .ok_or_else(|| Error::Internal {
+                        table: self.table.table_name.clone(),
+                        message: "Deletion vector writer returned fewer files than it was given"
+                            .to_string(),
+                    })
+            })
+            .collect()
+    }
+
+    /// `spec` as an inline vector if its encoding is small enough, else `spec`
+    /// back, its rows sorted and distinct.
+    fn try_inline(
+        &self,
+        spec: DeletionVectorWriteSpec,
+    ) -> Result<std::result::Result<DeletionVectorWriteResult, DeletionVectorWriteSpec>> {
+        use super::inline_deletes::{
+            INLINE_DELETES_MAX_BYTES, encode_sorted_keys, encode_sorted_positions, sorted_keys_len,
+            sorted_positions_len,
+        };
+        // Every entry encodes to at least one byte, so a larger set is an object
+        // and goes to the blocking writer without sorting it here.
+        let entries = match &spec.identifiers {
+            DeletionIdentifier::KeyBased(row_keys) => row_keys.len(),
+            DeletionIdentifier::PositionBased { row_ids, .. } => row_ids.len(),
+        };
+        if spec.row_sequences.is_some() || entries > INLINE_DELETES_MAX_BYTES {
+            return Ok(Err(spec));
+        }
+        let sequence_number = spec.sequence_number;
+        let (deletes, count, identifiers, deletion_type, source) = match spec.identifiers {
+            DeletionIdentifier::KeyBased(mut row_keys) => {
+                row_keys.sort();
+                row_keys.dedup();
+                if sorted_keys_len(&row_keys) > INLINE_DELETES_MAX_BYTES {
+                    return Ok(Err(DeletionVectorWriteSpec {
+                        identifiers: DeletionIdentifier::KeyBased(row_keys),
+                        sequence_number,
+                        row_sequences: None,
+                    }));
+                }
+                (
+                    encode_sorted_keys(&row_keys),
+                    row_keys.len(),
+                    DeletionIdentifier::KeyBased(row_keys),
+                    DeletionType::KeyBased,
+                    None,
+                )
+            }
+            DeletionIdentifier::PositionBased {
+                file_path,
+                mut row_ids,
+                pre_sorted,
+            } => {
+                if pre_sorted {
+                    debug_assert!(
+                        row_ids.windows(2).all(|w| w[0] < w[1]),
+                        "pre_sorted=true but row_ids is not strictly increasing",
+                    );
+                } else {
+                    row_ids.sort_unstable();
+                    row_ids.dedup();
+                }
+                if sorted_positions_len(&row_ids) > INLINE_DELETES_MAX_BYTES {
+                    return Ok(Err(DeletionVectorWriteSpec {
+                        identifiers: DeletionIdentifier::PositionBased {
+                            file_path,
+                            row_ids,
+                            pre_sorted: true,
+                        },
+                        sequence_number,
+                        row_sequences: None,
+                    }));
+                }
+                (
+                    encode_sorted_positions(&row_ids),
+                    row_ids.len(),
+                    DeletionIdentifier::PositionBased {
+                        file_path: file_path.clone(),
+                        row_ids,
+                        pre_sorted: true,
+                    },
+                    DeletionType::PositionBased,
+                    Some(file_path),
+                )
+            }
+        };
+        let payload_len = deletes.payload.len();
+        let mut delete_file = build_delete_file(
+            self.table,
+            Path::new(&inline_deletion_path()),
+            count,
+            payload_len as u64,
+            deletion_type,
+            source,
+        )?;
+        delete_file.format = INLINE_DELETION_FORMAT.to_string();
+        delete_file.inline = Some(deletes);
+        if let Some(sequence_number) = sequence_number {
+            delete_file.sequence_number = sequence_number;
+        }
+        Ok(Ok(DeletionVectorWriteResult {
+            delete_file,
+            identifiers,
+        }))
+    }
+
+    /// Write one deletion-vector object per spec.
+    async fn write_files(
+        &self,
+        specs: Vec<DeletionVectorWriteSpec>,
+    ) -> Result<Vec<DeletionVectorWriteResult>> {
         let deletion_dir = self.table_snapshot_deletion_dir();
         let snapshot_dir = deletion_dir
             .parent()
@@ -782,6 +947,91 @@ struct DeletionVectorReadState {
 }
 
 impl DeletionVectorReadState {
+    /// Merge one key delete at `delete_sequence`, re-inserted at `reinsert`.
+    fn merge_key(&mut self, key: Box<[u8]>, delete_sequence: i64, reinsert: Option<i64>) {
+        let entry = self
+            .key_row_state
+            .entry(key)
+            .or_insert(KeyDeletionReadState {
+                delete_sequence,
+                reinsert_sequence: reinsert,
+            });
+        entry.delete_sequence = entry.delete_sequence.max(delete_sequence);
+        if let Some(reinsert) = reinsert {
+            entry.reinsert_sequence = Some(
+                entry
+                    .reinsert_sequence
+                    .map_or(reinsert, |seq| seq.max(reinsert)),
+            );
+        }
+    }
+
+    /// Merge one vector the metastore carries inline: the same merge as a file's,
+    /// with every key or position at the vector's sequence.
+    fn add_inline(
+        &mut self,
+        delete_file: &DeleteFile,
+        deletes: &crate::metadata::InlineDeletes,
+    ) -> datafusion_common::Result<()> {
+        use super::inline_deletes::{decode_sorted_keys, decode_sorted_positions};
+        use crate::metadata::InlineDeletesEncoding;
+        let invalid = |error: super::inline_deletes::InvalidInlineDeletes| {
+            datafusion_common::DataFusionError::Execution(format!(
+                "Failed to read inline deletion vector {}: {error}",
+                delete_file.delete_file_id
+            ))
+        };
+        match (deletes.encoding, &delete_file.source_data_file_path) {
+            (InlineDeletesEncoding::SortedKeys, None) => {
+                let sequence = delete_file.sequence_number;
+                let reinsert = delete_file.reinsert_sequence;
+                let mut keys = Vec::new();
+                decode_sorted_keys(&deletes.payload, delete_file.delete_count, |key| {
+                    keys.push(bytes_key(key));
+                })
+                .map_err(invalid)?;
+                for key in keys {
+                    self.merge_key(key, sequence, reinsert);
+                }
+                Ok(())
+            }
+            (InlineDeletesEncoding::SortedPositions, Some(source_file)) => {
+                let mut too_large = None;
+                let bitmap = self
+                    .per_file_row_ids
+                    .entry(source_file.clone())
+                    .or_default();
+                decode_sorted_positions(&deletes.payload, delete_file.delete_count, |row_id| {
+                    match u32::try_from(row_id) {
+                        Ok(row_id) => {
+                            bitmap.insert(row_id);
+                        }
+                        Err(_) => too_large = Some(row_id),
+                    }
+                })
+                .map_err(invalid)?;
+                if let Some(row_id) = too_large {
+                    return Err(datafusion_common::DataFusionError::Execution(format!(
+                        "Position deletion vector {} contains row ID {row_id}, which exceeds the supported maximum {}. Compact the table into files with at most {} rows before using position-based deletion.",
+                        delete_file.delete_file_id,
+                        u32::MAX,
+                        u32::MAX
+                    )));
+                }
+                Ok(())
+            }
+            (encoding, source) => Err(datafusion_common::DataFusionError::Execution(format!(
+                "Failed to read inline deletion vector {}: a {encoding:?} vector {} a data file",
+                delete_file.delete_file_id,
+                if source.is_some() {
+                    "names"
+                } else {
+                    "does not name"
+                }
+            ))),
+        }
+    }
+
     /// Merge one vector, given its catalog row and the result of opening its file.
     fn add(
         &mut self,
@@ -893,21 +1143,7 @@ impl DeletionVectorReadState {
                             None => file_sequence,
                         };
                         let key = bytes_key(row_key_array.value(i));
-                        let entry = self
-                            .key_row_state
-                            .entry(key)
-                            .or_insert(KeyDeletionReadState {
-                                delete_sequence: row_sequence,
-                                reinsert_sequence: file_reinsert,
-                            });
-                        entry.delete_sequence = entry.delete_sequence.max(row_sequence);
-                        if let Some(reinsert) = file_reinsert {
-                            entry.reinsert_sequence = Some(
-                                entry
-                                    .reinsert_sequence
-                                    .map_or(reinsert, |seq| seq.max(reinsert)),
-                            );
-                        }
+                        self.merge_key(key, row_sequence, file_reinsert);
                     }
                 }
             } else {
@@ -1015,6 +1251,10 @@ fn detect_deletion_type_and_read(
     let file_count = delete_files.len();
     let mut state = DeletionVectorReadState::default();
     for delete_file in delete_files {
+        if let Some(deletes) = &delete_file.inline {
+            state.add_inline(&delete_file, deletes)?;
+            continue;
+        }
         let opened = open_local_deletion_vector(&delete_file.path);
         state.add(&delete_file, opened)?;
     }
@@ -1026,6 +1266,8 @@ fn detect_deletion_type_and_read(
 enum FetchedDeletionVector {
     Bytes(std::io::Result<bytes::Bytes>),
     Local,
+    /// A vector the metastore carries inline: nothing to fetch.
+    Inline,
     /// A vector the committed state of a dataset in the object-native location
     /// names but its store does not hold.
     Lost(crate::dataset_storage::DataFileError),
@@ -1116,7 +1358,11 @@ pub async fn read_deletion_vectors(
             .map(|delete_file| {
                 let storage = Arc::clone(&storage);
                 async move {
-                    let fetched = fetch_deletion_vector(&storage, &delete_file.path).await;
+                    let fetched = if delete_file.is_inline() {
+                        FetchedDeletionVector::Inline
+                    } else {
+                        fetch_deletion_vector(&storage, &delete_file.path).await
+                    };
                     (delete_file, fetched)
                 }
             })
@@ -1140,6 +1386,12 @@ pub async fn read_deletion_vectors(
                     bytes.map(|bytes| Box::new(std::io::Cursor::new(bytes)) as Box<dyn ReadSeek>)
                 }
                 FetchedDeletionVector::Local => open_local_deletion_vector(&delete_file.path),
+                FetchedDeletionVector::Inline => {
+                    if let Some(deletes) = &delete_file.inline {
+                        state.add_inline(&delete_file, deletes)?;
+                    }
+                    continue;
+                }
                 FetchedDeletionVector::Lost(error) => {
                     return Err(datafusion_common::DataFusionError::External(Box::new(
                         error,
@@ -1350,7 +1602,12 @@ pub(crate) fn release_deletion_files<'a>(
     paths: impl IntoIterator<Item = &'a Path>,
 ) {
     if let Some(record) = storage.and_then(DatasetStorage::writer_record) {
-        record.release_deletion_files(paths.into_iter().filter_map(deletion_file_name));
+        record.release_deletion_files(
+            paths
+                .into_iter()
+                .filter(|path| !path.to_str().is_some_and(is_inline_deletion_path))
+                .filter_map(deletion_file_name),
+        );
     }
 }
 
@@ -1362,6 +1619,9 @@ pub(crate) async fn cleanup_uncommitted_delete_paths(
 ) {
     release_deletion_files(storage, paths.iter().map(PathBuf::as_path));
     for path in paths {
+        if path.to_str().is_some_and(is_inline_deletion_path) {
+            continue;
+        }
         match deletion_vector_location(storage, &path.to_string_lossy()) {
             Ok(Some((store, location))) => {
                 match store.delete(&location).await {
@@ -1409,6 +1669,8 @@ pub(crate) fn remove_dropped_deletion_vector_files(
     file_deletion_fence: Arc<tokio::sync::RwLock<()>>,
     storage: Option<Arc<DatasetStorage>>,
 ) {
+    // An inline vector has no object.
+    let files: Vec<DeleteFile> = files.into_iter().filter(|file| !file.is_inline()).collect();
     release_deletion_files(
         storage.as_deref(),
         files.iter().map(|file| Path::new(file.path.as_str())),
@@ -1488,6 +1750,7 @@ fn build_delete_file(
         // catalog commit (it owns the upsert's insert_sequence); a freshly built
         // file is None until then. Pure deletes / position files keep None.
         reinsert_sequence: None,
+        inline: None,
     })
 }
 

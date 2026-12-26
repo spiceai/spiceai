@@ -525,6 +525,7 @@ pub(super) async fn stop_background(
     instance: &mut Instance,
     id: &str,
     allow: &[regex::Regex],
+    known: &[regex::Regex],
     expect_samples: Option<&(String, String)>,
     writer: Option<&str>,
     sources: &Sources,
@@ -580,11 +581,7 @@ pub(super) async fn stop_background(
     let ran = background.started.elapsed();
     // Taken out, so no guard is held across the awaits below.
     let stats = std::mem::take(&mut *background.stats.lock());
-    let unexpected: Vec<&(chrono::DateTime<chrono::Utc>, String)> = stats
-        .errors
-        .iter()
-        .filter(|(_, e)| !allow.iter().any(|a| a.is_match(e)))
-        .collect();
+    let (unexpected, known_failures) = classify(&stats.errors, allow, known);
     // When, in the clock `spiced.log` uses, so the failures can be lined up
     // with what the instance logged then. On a line of its own: a ledger
     // signature is the first line, and the times differ from run to run.
@@ -601,10 +598,38 @@ pub(super) async fn stop_background(
         unexpected.first().map_or(String::new(), |(t, _)| at(t)),
         unexpected.last().map_or(String::new(), |(t, _)| at(t)),
     );
+    // A known failure is set aside like an allowed one, but still fails the
+    // step, after every other check, so its ledger entry records it.
+    let known_failed = || -> Result<()> {
+        ensure!(
+            known_failures.is_empty(),
+            "{} of {} iterations failed with the known failure; first: {}\nfailed from {} to {}",
+            known_failures.len(),
+            stats.iterations,
+            known_failures
+                .first()
+                .map_or(String::new(), |(_, e)| one_line(e, 300)),
+            known_failures.first().map_or(String::new(), |(t, _)| at(t)),
+            known_failures.last().map_or(String::new(), |(t, _)| at(t)),
+        );
+        Ok(())
+    };
     if let Some(otlp) = &background.otlp {
-        return otlp.finish(instance, id, &stats);
+        let line = otlp.finish(instance, id, &stats)?;
+        known_failed()?;
+        return Ok(line);
     }
-    let (shown, per_second) = report(id, &stats, ran, background.every, measure.as_ref())?;
+    // The report's own checks (an iteration ran, one succeeded, a measured
+    // value stayed below its bound) are other failures, so they come first.
+    let (shown, per_second) = report(
+        id,
+        &stats,
+        known_failures.len(),
+        ran,
+        background.every,
+        measure.as_ref(),
+    )?;
+    known_failed()?;
     let Some(lag) = background.lag else {
         instance
             .stopped_background
@@ -660,11 +685,27 @@ pub(super) async fn stop_background(
     Ok(shown)
 }
 
+/// A background's errors that no `allow` pattern matches, split into those a
+/// `known` pattern matches and the rest (unexpected), each in the order they
+/// happened. An error both allow and known match is allowed.
+type TimedError = (chrono::DateTime<chrono::Utc>, String);
+fn classify<'a>(
+    errors: &'a [TimedError],
+    allow: &[regex::Regex],
+    known: &[regex::Regex],
+) -> (Vec<&'a TimedError>, Vec<&'a TimedError>) {
+    errors
+        .iter()
+        .filter(|(_, e)| !allow.iter().any(|a| a.is_match(e)))
+        .partition(|(_, e)| !known.iter().any(|k| k.is_match(e)))
+}
+
 /// A stopped background's line and its rate of successful iterations, or why
 /// it measured nothing.
 fn report(
     id: &str,
     stats: &BackgroundStats,
+    known: usize,
     ran: Duration,
     every: Option<Duration>,
     measure: Option<&crate::script::Measure>,
@@ -675,8 +716,13 @@ fn report(
     );
     ensure!(
         !stats.latencies.is_empty(),
-        "background '{id}' had no successful iteration: all {} failed with allowed errors, so it measured nothing",
-        stats.iterations
+        "background '{id}' had no successful iteration: all {} failed with allowed errors{}, so it measured nothing",
+        stats.iterations,
+        if known == 0 {
+            String::new()
+        } else {
+            format!(" or the known failure ({known} of them)")
+        }
     );
     // The commonest allowed errors, numbers aside, so that what was allowed
     // is seen rather than only counted.
@@ -792,10 +838,18 @@ mod tests {
         assert_eq!(
             format!(
                 "{:#}",
-                report("b", &failed, Duration::from_secs(1), None, None)
+                report("b", &failed, 0, Duration::from_secs(1), None, None)
                     .expect_err("nothing measured")
             ),
             "background 'b' had no successful iteration: all 3 failed with allowed errors, so it measured nothing"
+        );
+        assert_eq!(
+            format!(
+                "{:#}",
+                report("b", &failed, 2, Duration::from_secs(1), None, None)
+                    .expect_err("nothing measured")
+            ),
+            "background 'b' had no successful iteration: all 3 failed with allowed errors or the known failure (2 of them), so it measured nothing"
         );
         let paced = BackgroundStats {
             iterations: 2,
@@ -806,6 +860,7 @@ mod tests {
         let (shown, per_second) = report(
             "b",
             &paced,
+            0,
             Duration::from_secs(1),
             Some(Duration::from_millis(500)),
             None,
@@ -836,9 +891,16 @@ mod tests {
             measured: (1..=n).map(f64::from).collect(),
         };
         let shown = |n| {
-            report("b", &stats(n), Duration::from_secs(1), None, Some(&measure))
-                .expect("measured")
-                .0
+            report(
+                "b",
+                &stats(n),
+                0,
+                Duration::from_secs(1),
+                None,
+                Some(&measure),
+            )
+            .expect("measured")
+            .0
         };
         let few = shown(384);
         assert!(
@@ -927,5 +989,37 @@ mod tests {
             state.lags.is_empty() && state.windows.is_empty(),
             "nothing refused is sampled"
         );
+    }
+
+    /// Every error is classified: an unexpected one after known ones is still
+    /// found, and one both patterns match counts as allowed.
+    #[test]
+    fn errors_split_into_allowed_known_and_unexpected() {
+        let at = chrono::Utc::now();
+        let errors: Vec<TimedError> = [
+            "invariant broken: dups = Some(\"pair 1\")",
+            "503 not ready",
+            "invariant broken: dups = Some(\"pair 2\")",
+            "500 Internal Server Error",
+            "503 not ready: pair 3",
+        ]
+        .into_iter()
+        .map(|e| (at, e.to_string()))
+        .collect();
+        let allow = [regex::Regex::new("^503 ").expect("allow")];
+        let known = [regex::Regex::new("pair [0-9]+").expect("known")];
+        let (unexpected, known_failures) = classify(&errors, &allow, &known);
+        let text = |v: Vec<&TimedError>| v.into_iter().map(|(_, e)| e.clone()).collect::<Vec<_>>();
+        assert_eq!(text(unexpected), ["500 Internal Server Error"]);
+        assert_eq!(
+            text(known_failures),
+            [
+                "invariant broken: dups = Some(\"pair 1\")",
+                "invariant broken: dups = Some(\"pair 2\")"
+            ]
+        );
+        let (unexpected, known_failures) = classify(&errors, &allow, &[]);
+        assert_eq!(unexpected.len(), 3);
+        assert_eq!(text(known_failures), Vec::<String>::new());
     }
 }

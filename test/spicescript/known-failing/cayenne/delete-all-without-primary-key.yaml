@@ -1,0 +1,47 @@
+name: delete-all-without-primary-key
+duration: 3s
+description: DELETE FROM a writable unkeyed Cayenne table must remove both rows. No later writes depend
+  on this deletion.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: delete-all-without-primary-key
+  datasets:
+  - from: postgres:public.seed
+    name: t
+    params: ${sources.src.params}
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file
+      write_mode: acceleration
+    access: read_write
+sources:
+  src:
+    kind: postgres
+defaults:
+  expect:
+    oracle: src
+  query-timeout: 20s
+  ready-timeout: 60s
+steps:
+- source-exec:
+    src: |-
+      CREATE TABLE seed(id bigint);
+      INSERT INTO seed VALUES (1),(2);
+- start: {}
+- query: SELECT count(*) AS n FROM t
+  protocols:
+  - flight
+  - http
+  expect:
+    rows:
+    - - '2'
+- spice-exec: DELETE FROM t
+- query: SELECT count(*) AS n FROM t
+  protocols:
+  - flight
+  - http
+  expect:
+    rows:
+    - - '0'

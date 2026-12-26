@@ -2,14 +2,14 @@
 
 ## Supported Versions
 
-The open-source Spice.ai runtime and CLI receive security updates **only in the latest release**, currently **v2.4.4**.
+The open-source Spice.ai runtime and CLI receive security updates **only in the latest release**, currently **v2.4.5**.
 
 Security fixes ship as a patch release of the latest minor version, or in the next release. Earlier versions, including earlier patches of the latest minor version, do not receive fixes. To stay protected, upgrade to the latest release.
 
 | Version          | Supported          |
 | ---------------- | ------------------ |
-| 2.4.4 (latest)   | :white_check_mark: |
-| < 2.4.4          | :x:                |
+| 2.4.5 (latest)   | :white_check_mark: |
+| < 2.4.5          | :x:                |
 
 ### Extended support with Spice.ai Enterprise
 

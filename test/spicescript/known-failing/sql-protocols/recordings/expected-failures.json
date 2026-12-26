@@ -1,4 +1,15 @@
 {
+  "cayenne-advertised-schema-metadata": [
+    {
+      "run": "cayenne-advertised-schema-metadata",
+      "who": "default",
+      "key": "query: SELECT id FROM t",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int64, metadata: {\"source_type\":\"bigint\"} }], metadata: {\"spice.accelerator\":\"cayenne\",\"spice.inferred_primary_key\":\"[\\\"id\\\"]\",\"spice.inferred_sort_columns\":\"[{\\\"column\\\":\\\"id\\\",\\\"desc\\\":false}]\",",
+      "group": "sql-protocols",
+      "pattern": "^Spice rejected the query: Flight SQL advertised schema Schema .*\"spice\\.inferred_primary_key\".*, streamed Schema .*metadata: \\{\"spice\\.accelerator\":\"cayenne\"\\} \\}$"
+    }
+  ],
   "flight-sql-schema-metadata": [
     {
       "run": "flight-sql-schema-metadata",
@@ -23,6 +34,25 @@
       "kind": "error",
       "signature": "Spice rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"s\", data_type: LargeUtf8 }], metadata: {\"spice.inferred_primary_key\":\"[\\\"id\\\"]\",\"spice.inferred_sort_columns\":\"[{\\\"column\\\":\\\"id\\\",\\\"de",
       "group": "sql-protocols"
+    },
+    {
+      "run": "flight-sql-schema-metadata",
+      "who": "cayenne",
+      "key": "query: SELECT id, amount FROM amounts WHERE amount = $1",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"amount\", data_type: Decimal128(10, 2), nullable: true, metadata: {\"source_type\":\"numeric(10,2)\"} }], metadata: {\"spice.accelerator\":\"ca",
+      "group": "sql-protocols"
+    }
+  ],
+  "grouping-result-nullability": [
+    {
+      "run": "grouping-result-nullability",
+      "who": "file",
+      "key": "query: SELECT k,grouping(k) AS gid,count(*) AS n FROM a GROUP BY ROLLUP(k)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"k\", data_type: Int64, nullable: true, metadata: {\"source_type\":\"bigint\"} }, Field { name: \"gid\", data_type: Int32 }, Field { name: \"n\", data_type: Int64 }], metadata: {\"spice.accelerator\":\"cayenne\",\"spice.inferre",
+      "group": "sql-protocols",
+      "pattern": "^Spice rejected the query: Flight SQL advertised schema Schema .*Field \\{ name: \"gid\", data_type: Int32 \\}.*, streamed Schema .*Field \\{ name: \"gid\", data_type: Int32, nullable: true \\}.*$"
     }
   ],
   "operator-values": [
@@ -35,6 +65,24 @@
       "group": "sql-protocols"
     }
   ],
+  "sidecar-types-dictionary-group-by": [
+    {
+      "run": "sidecar-types-dictionary-group-by",
+      "who": "default",
+      "key": "query: SELECT dct, count(*) AS n FROM nested GROUP BY dct",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"Invalid argument error: Dictionary replacement detected when writing IPC file format. Arrow IPC files only support a single dictionary for a given field across all batches.\": code: 'Internal error', message: \"Invalid argument e",
+      "group": "sql-protocols"
+    },
+    {
+      "run": "sidecar-types-dictionary-group-by",
+      "who": "default",
+      "key": "query: SELECT dct, count(*) AS n FROM nested GROUP BY dct #2",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Query execution failed. Tonic error: code: 'Internal error', message: \\\"Invalid argument error: Dictionary replacement detected when writing IPC file format. Arrow IPC files only support a single dictionar",
+      "group": "sql-protocols"
+    }
+  ],
   "sql-surface": [
     {
       "run": "sql-surface-known",
@@ -42,8 +90,8 @@
       "key": "query: SELECT list_min([CAST(1 AS BIGINT), 2, 2, NULL]) AS value",
       "kind": "error",
       "signature": "Spice rejected the query: FlightSql rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Invalid function 'list_min'.\\nDid you mean 'list_zip'?\": code: 'Client specified an invalid argument', message: \"Invalid function 'list_min'.\\nDid you mean 'list_zip'?\"",
-      "pattern": "^Spice rejected the query: FlightSql rejected the query: Tonic error: code: 'Client specified an invalid argument', message: .*Invalid function 'list_min'",
-      "group": "sql-protocols"
+      "group": "sql-protocols",
+      "pattern": "^Spice rejected the query: FlightSql rejected the query: Tonic error: code: 'Client specified an invalid argument', message: .*Invalid function 'list_min'"
     },
     {
       "run": "sql-surface-known",
@@ -51,8 +99,8 @@
       "key": "query: WITH input(id, n, i, d, s, a, dt, ts, j) AS ( VALUES (1, CAST(0.5 AS DOUBLE), CAST(2 AS BIGINT), CAST(1.255 AS DECIMAL(10,3)), 'banana naïve', [CAST(1 AS BIGINT),2,2,NULL], DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56', '{\"text\":\"hello\",\"int\":42,\"float\":1.5,\"bool\":true,\"array\":[1,null,3],\"object\":{\"x\":1}}'), (2, CAST(-0.5 AS DOUBLE), CAST(-2 AS BIGINT), CAST(-1.255 AS DECIMAL(10,3)), '', CAST([] AS BIGINT[]), DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:59', '{}'), (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), (4, CAST(0.5 AS DOUBLE), CAST(2 AS BIGINT), CAST(1.255 AS DECIMAL(10,3)), 'banana naïve', [CAST(1 AS BIGINT),2,2,NULL], DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56', '{\"text\":\"hello\",\"int\":42,\"float\":1.5,\"bool\":true,\"array\":[1,null,3],\"object\":{\"x\":1}}') ) SELECT id, list_min(a) AS value FROM input ORDER BY id",
       "kind": "error",
       "signature": "Spice rejected the query: FlightSql rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Invalid function 'list_min'.\\nDid you mean 'list_zip'?\": code: 'Client specified an invalid argument', message: \"Invalid function 'list_min'.\\nDid you mean 'list_zip'?\"",
-      "pattern": "^Spice rejected the query: FlightSql rejected the query: Tonic error: code: 'Client specified an invalid argument', message: .*Invalid function 'list_min'",
-      "group": "sql-protocols"
+      "group": "sql-protocols",
+      "pattern": "^Spice rejected the query: FlightSql rejected the query: Tonic error: code: 'Client specified an invalid argument', message: .*Invalid function 'list_min'"
     },
     {
       "run": "sql-surface-known",
@@ -60,8 +108,8 @@
       "key": "query: WITH input(id, n, i, d, s, a, dt, ts, j) AS ( VALUES (1, CAST(0.5 AS DOUBLE), CAST(2 AS BIGINT), CAST(1.255 AS DECIMAL(10,3)), 'banana naïve', [CAST(1 AS BIGINT),2,2,NULL], DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56', '{\"text\":\"hello\",\"int\":42,\"float\":1.5,\"bool\":true,\"array\":[1,null,3],\"object\":{\"x\":1}}'), (2, CAST(-0.5 AS DOUBLE), CAST(-2 AS BIGINT), CAST(-1.255 AS DECIMAL(10,3)), '', CAST([] AS BIGINT[]), DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:59', '{}'), (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), (4, CAST(0.5 AS DOUBLE), CAST(2 AS BIGINT), CAST(1.255 AS DECIMAL(10,3)), 'banana naïve', [CAST(1 AS BIGINT),2,2,NULL], DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56', '{\"text\":\"hello\",\"int\":42,\"float\":1.5,\"bool\":true,\"array\":[1,null,3],\"object\":{\"x\":1}}') ) SELECT id, list_min(a) AS value FROM input WHERE id < 0",
       "kind": "error",
       "signature": "Spice rejected the query: FlightSql rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Invalid function 'list_min'.\\nDid you mean 'list_zip'?\": code: 'Client specified an invalid argument', message: \"Invalid function 'list_min'.\\nDid you mean 'list_zip'?\"",
-      "pattern": "^Spice rejected the query: FlightSql rejected the query: Tonic error: code: 'Client specified an invalid argument', message: .*Invalid function 'list_min'",
-      "group": "sql-protocols"
+      "group": "sql-protocols",
+      "pattern": "^Spice rejected the query: FlightSql rejected the query: Tonic error: code: 'Client specified an invalid argument', message: .*Invalid function 'list_min'"
     },
     {
       "run": "sql-surface-known",

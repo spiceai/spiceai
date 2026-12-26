@@ -277,8 +277,7 @@ async fn resolve_client_auth(
         Some(m) => m,
         None => spicepod_tls_config
             .and_then(|c| c.client_auth_mode)
-            .map(ClientAuthMode::from_spicepod)
-            .unwrap_or_default(),
+            .map_or_default(ClientAuthMode::from_spicepod),
     };
 
     // CA material precedence (independently of mode): CLI > spicepod.

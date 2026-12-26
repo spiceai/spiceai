@@ -128,8 +128,10 @@ jobs:
           file: ./build/Dockerfile
           platforms: linux/amd64
           push: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true') }}
+          # Every build is tagged with its commit; only trunk moves `latest`, which scenario
+          # runners resolve, so a branch dispatch publishes a build without replacing it.
           tags: |
             ghcr.io/${{ github.repository_owner }}/otlp-logs-bench:${{ github.sha }}
-            ghcr.io/${{ github.repository_owner }}/otlp-logs-bench:latest
+            ${{ github.ref == 'refs/heads/trunk' && format('ghcr.io/{0}/otlp-logs-bench:latest', github.repository_owner) || '' }}
           cache-from: type=gha,scope=otlp-logs-bench
           cache-to: type=gha,scope=otlp-logs-bench,mode=max

@@ -87,6 +87,26 @@ pub enum Error {
     ))]
     LocalTokenizerNotFound { expected_path: String },
 
+    /// A `file:` model names no weights: its folder and its `files` hold none. The weights can
+    /// still arrive, for example on a volume filled after Spice starts, so it is not a
+    /// configuration error, and the load is retried.
+    #[snafu(display(
+        "Found no model weights at '{path}'. Point `from` at a `.gguf` or `.safetensors` file, or at a folder that holds one. See: https://spiceai.org/docs/components/models/filesystem"
+    ))]
+    LocalWeightsNotFound { path: String },
+
+    /// The weights of a `file:` model need another file, and neither its folder nor its `files`
+    /// hold one. Retried, as [`Error::LocalWeightsNotFound`] is.
+    #[snafu(display(
+        "The model weights '{weights}' need a `{file}`, and the model has none. Put `{file}` beside the weights and point `from` at their folder, or list it in the model's `files`. See: https://spiceai.org/docs/components/models/filesystem"
+    ))]
+    LocalModelFileNotProvided { weights: String, file: &'static str },
+
+    #[snafu(display(
+        "The model weights '{weights}' are in the GGML format, which Spice cannot run. Use a GGUF or safetensors version of the model. See: https://spiceai.org/docs/components/models/filesystem"
+    ))]
+    GgmlWeights { weights: String },
+
     #[snafu(display(
         "Failed to load the model. An error occurred: {source} Report a bug on GitHub: https://github.com/spiceai/spiceai/issues"
     ))]
@@ -162,6 +182,11 @@ pub enum Error {
     #[snafu(display("Invalid value for parameter {param}. {message}"))]
     InvalidParamValueError { param: String, message: String },
 
+    #[snafu(display(
+        "Model '{model}' sets params.{param}, but spiced is running in cluster mode, where the scheduler assigns ranks. Remove distributed_backend, node_rank, nodes, and head_url from '{model}'."
+    ))]
+    ClusterAssignsRanks { model: String, param: &'static str },
+
     #[snafu(display("Expected `param.{param_key}`, but it was not provided"))]
     MissingParamError { param_key: &'static str },
 
@@ -202,7 +227,7 @@ pub enum Error {
     ToolNotFound { tool: String },
 
     #[snafu(display(
-        "Model '{model}' is split across nodes over connections that are neither authenticated nor encrypted, so it loads only when spiced runs with `--allow-insecure-connections`. Start spiced with `--allow-insecure-connections` on every node in `nodes`, and only on a trusted private network: any host that reaches a node's GPU server can use that GPU."
+        "Model '{model}' is split across nodes over connections that are neither authenticated nor encrypted, so it loads only when spiced runs with `--allow-insecure-connections`. Start spiced with `--allow-insecure-connections` on every node in `nodes`, and only on a trusted private network: any host that reaches a node can read and change what the nodes send each other, and with llama.cpp, use the node's GPU."
     ))]
     InsecureConnectionsNotAllowed { model: String },
 
@@ -237,6 +262,7 @@ impl Error {
             Self::LocalModelNotFound { .. }
             | Self::LocalModelConfigNotFound { .. }
             | Self::LocalTokenizerNotFound { .. }
+            | Self::GgmlWeights { .. }
             | Self::UnsupportedModelType { .. }
             | Self::UnsupportedArchitecture { .. }
             | Self::ModelNotProvided { .. }
@@ -244,6 +270,7 @@ impl Error {
             | Self::UnsupportedTaskForModel { .. }
             | Self::EvaluateOnlyModel { .. }
             | Self::InvalidParamValueError { .. }
+            | Self::ClusterAssignsRanks { .. }
             | Self::MissingParamError { .. }
             | Self::ModelMissingWeights { .. }
             | Self::UnsafePickleWeight { .. }
@@ -258,6 +285,8 @@ impl Error {
                 .downcast_ref::<Self>()
                 .is_some_and(Self::is_configuration_error),
             Self::HealthCheckError { .. }
+            | Self::LocalWeightsNotFound { .. }
+            | Self::LocalModelFileNotProvided { .. }
             | Self::FailedToRunModel { .. }
             | Self::ModelNotFound { .. }
             | Self::FailedToLoadTokenizer { .. }
@@ -288,6 +317,8 @@ pub enum ApiErrorKind {
     RateLimited,
     /// The account has no quota left.
     InsufficientQuota,
+    /// The model cannot serve requests now, for example while it loads; a later request may.
+    Unavailable,
 }
 
 impl ApiErrorKind {
@@ -308,6 +339,7 @@ impl ApiErrorKind {
             Self::NotFound => "not_found_error",
             Self::RateLimited => "rate_limit_error",
             Self::InsufficientQuota => "insufficient_quota",
+            Self::Unavailable => "service_unavailable",
         }
     }
 
@@ -319,6 +351,7 @@ impl ApiErrorKind {
             "not_found_error" => Some(Self::NotFound),
             "rate_limit_exceeded" | "rate_limit_error" => Some(Self::RateLimited),
             "insufficient_quota" => Some(Self::InsufficientQuota),
+            "service_unavailable" => Some(Self::Unavailable),
             _ => None,
         }
     }
@@ -755,6 +788,7 @@ mod tests {
             ApiErrorKind::NotFound,
             ApiErrorKind::RateLimited,
             ApiErrorKind::InsufficientQuota,
+            ApiErrorKind::Unavailable,
         ] {
             let error = ApiError {
                 message: String::new(),
@@ -774,6 +808,7 @@ mod tests {
             refusal: None,
             name: None,
             audio: None,
+            reasoning_content: None,
             tool_calls: Some(vec![ChatCompletionMessageToolCalls::Function(
                 ChatCompletionMessageToolCall {
                     id: "call_123".to_string(),
@@ -818,6 +853,7 @@ mod tests {
                 refusal: None,
                 name: None,
                 audio: None,
+                reasoning_content: None,
                 tool_calls: None,
                 function_call: None,
             });

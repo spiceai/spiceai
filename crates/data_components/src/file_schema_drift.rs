@@ -483,8 +483,7 @@ impl FileSchemaDriftGuard {
             missing,
             example_file: files
                 .first()
-                .map(|f| display_source_file(store_url, &f.location))
-                .unwrap_or_default(),
+                .map_or_default(|f| display_source_file(store_url, &f.location)),
             fail_refresh,
         }
     }

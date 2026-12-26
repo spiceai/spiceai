@@ -163,6 +163,7 @@ tier = "foundation"
 [override]
 cayenne-metastore-actions = "foundation"
 cayenne-metastore-model = "foundation"
+cayenne-text-search = "foundation"
 # Local model engines register through `llms::register_local_chat_engine!` and only the
 # binaries link them, as with connectors and accelerators: `runtime` must not depend on one.
 llms-llamacpp = "model-engine"
@@ -283,6 +284,7 @@ object_store_sim = "foundation"
 object_store_spawn = "foundation"
 otel-arrow = "foundation"
 otlp-logs-decode = "foundation"
+otlp-profiles = "foundation"
 duckdb-oracle = "foundation"
 podswatcher = "foundation"
 repl = "foundation"

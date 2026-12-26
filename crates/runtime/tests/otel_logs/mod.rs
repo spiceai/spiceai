@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! OTLP logs stored in a Cayenne `otlp_logs: all` dataset, read back with SQL.
+//! OTLP logs stored in a Cayenne `from: otlp:logs` dataset, read back with SQL.
 //!
 //! The oracle is the export itself: every row the table returns is compared, column by
 //! column, with the log record it came from, rendered here independently of the receiver's
@@ -24,8 +24,8 @@ limitations under the License.
 //! enough to span several write batches. A restart must keep every acknowledged record and
 //! serve it before the next export arrives.
 //!
-//! The dataset names only its param and where Cayenne keeps its files: `access`, the time
-//! column and the rest of the acceleration come from the logs dataset defaults.
+//! The dataset sets what a logs dataset needs today: `access: read_write`, the `timestamp`
+//! time column, and Cayenne in file mode appending, with where Cayenne keeps its files.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -55,15 +55,16 @@ use crate::{
 
 const TABLE: &str = "otel_logs";
 
-/// `otlp_logs: all` and Cayenne's file locations; everything else is the logs defaults.
+/// `from: otlp:logs` with the settings a logs dataset sets, and Cayenne's file locations.
 fn logs_dataset(data_dir: &str, metadata_dir: &str) -> Dataset {
-    let mut ds = Dataset::new(format!("sink:{TABLE}"), TABLE.to_string());
-    ds.params = Some(Params::from_string_map(HashMap::from([(
-        "otlp_logs".to_string(),
-        "all".to_string(),
-    )])));
+    let mut ds = Dataset::new("otlp:logs", TABLE.to_string());
+    ds.access = spicepod::component::access::AccessMode::ReadWrite;
+    ds.time_column = Some("timestamp".to_string());
+    ds.time_format = Some(spicepod::component::dataset::TimeFormat::Timestamptz);
     ds.acceleration = Some(Acceleration {
-        mode: spicepod::acceleration::Mode::File,
+        engine: Some("cayenne".to_string()),
+        mode: Some(spicepod::acceleration::Mode::File),
+        refresh_mode: Some(spicepod::acceleration::RefreshMode::Append),
         params: Some(Params::from_string_map(HashMap::from([
             ("cayenne_file_path".to_string(), data_dir.to_string()),
             ("cayenne_metadata_dir".to_string(), metadata_dir.to_string()),
@@ -670,19 +671,16 @@ async fn json_key_rewrite_reaches_the_logs_dataset() -> Result<(), anyhow::Error
         let got = run_query(&rt, sql).await?;
         let want = oracle.sql(sql).await?.collect().await?;
         let render = |batches: &[RecordBatch]| -> Result<String, anyhow::Error> {
-            let types = batches
-                .first()
-                .map(|b| {
-                    format!(
-                        "{:?}",
-                        b.schema()
-                            .fields()
-                            .iter()
-                            .map(|f| f.data_type().clone())
-                            .collect::<Vec<_>>()
-                    )
-                })
-                .unwrap_or_default();
+            let types = batches.first().map_or_default(|b| {
+                format!(
+                    "{:?}",
+                    b.schema()
+                        .fields()
+                        .iter()
+                        .map(|f| f.data_type().clone())
+                        .collect::<Vec<_>>()
+                )
+            });
             Ok(format!(
                 "{types}\n{}",
                 arrow::util::pretty::pretty_format_batches(batches)?

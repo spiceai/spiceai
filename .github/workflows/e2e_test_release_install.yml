@@ -31,6 +31,10 @@ env:
 permissions:
   contents: read
 
+# Only spiceai/spiceai runs these jobs: they install the releases published from
+# spiceai/spiceai, and install-site and test-install use this repository's own
+# runners. The guard holds for every run in spiceai/spiceai, including a pull
+# request from a fork, whose run belongs to the base repository.
 jobs:
   # install.spiceai.org serves the install scripts of one release, pinned in
   # the install.spiceai.org Worker's repository and moved there by a reviewed
@@ -41,7 +45,7 @@ jobs:
   # and, for a release that publishes SHA256SUMS, it is the attached asset that
   # SHA256SUMS lists. .github/scripts/verify_install_site.py has the details.
   install-site:
-    if: github.event_name == 'workflow_dispatch' && inputs.install_script_branch == ''
+    if: github.repository == 'spiceai/spiceai' && (github.event_name == 'workflow_dispatch' && inputs.install_script_branch == '')
     environment: secret-free
     name: install.spiceai.org serves the latest release
     runs-on: spiceai-dev-runners
@@ -65,7 +69,7 @@ jobs:
     # pipe the fork's install.sh into a shell here. Non-PR events and same-repo
     # PRs still run; test-install-windows-wsl still tests a fork's install.sh on
     # a GitHub-hosted runner.
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    if: ${{ github.repository == 'spiceai/spiceai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     environment: secret-free
     name: install on ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
@@ -302,6 +306,7 @@ jobs:
 
   # Test Windows with WSL - runtime runs in WSL, not native Windows
   test-install-windows-wsl:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: install on Windows x64 (WSL)
     runs-on: windows-latest

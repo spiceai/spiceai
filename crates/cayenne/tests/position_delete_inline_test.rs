@@ -31,6 +31,7 @@ use arrow::array::{Array, Int64Array, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use cayenne::metadata::{CreateTableOptions, VortexConfig};
+use cayenne::provider::InlineDeletionVectors;
 use cayenne::{CayenneTableProvider, MetadataCatalog};
 use datafusion::datasource::TableProvider;
 use datafusion::prelude::SessionContext;
@@ -43,7 +44,9 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 test_on_data_store!(no_pk_delete_removes_inline_rows_without_writing_a_file);
 test_on_data_store!(no_pk_delete_spans_inline_and_file_rows);
 test_on_data_store!(no_pk_position_delete_replaces_the_earlier_vector_of_its_file);
+test_on_data_store!(no_pk_position_delete_replaces_the_earlier_inline_vector_of_its_file);
 test_on_data_store!(no_pk_full_rewrite_removes_the_vector_files_it_clears);
+test_on_data_store!(no_pk_full_rewrite_clears_the_inline_vectors_it_folds);
 test_on_data_store!(no_pk_mutations_match_a_row_model);
 test_on_data_store!(one_segment_limit_checkpoints_the_second_inline_write);
 
@@ -85,11 +88,30 @@ async fn create_table(
     name: &str,
     vortex_config: VortexConfig,
 ) -> Result<(Arc<CayenneTableProvider>, SessionContext, String), Box<dyn std::error::Error>> {
+    create_table_with(
+        fixture,
+        name,
+        vortex_config,
+        InlineDeletionVectors::default(),
+    )
+    .await
+}
+
+/// [`create_table`] whose deletion vectors are written as `deletion_vectors`
+/// says: [`InlineDeletionVectors::Never`] for a test of the vector objects
+/// themselves, which a table in the object-native location otherwise carries
+/// inline in its metastore record when they are small.
+async fn create_table_with(
+    fixture: &common::TestFixture,
+    name: &str,
+    vortex_config: VortexConfig,
+    deletion_vectors: InlineDeletionVectors,
+) -> Result<(Arc<CayenneTableProvider>, SessionContext, String), Box<dyn std::error::Error>> {
     let ctx = SessionContext::new();
     let table = Arc::new(
         fixture
             .data_store
-            .create(
+            .create_with(
                 Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
                 ctx.runtime_env(),
                 CreateTableOptions {
@@ -101,6 +123,7 @@ async fn create_table(
                     partition_column: None,
                     vortex_config,
                 },
+                |builder| builder.with_inline_deletion_vectors(deletion_vectors),
             )
             .await?,
     );
@@ -193,11 +216,13 @@ async fn catalog_vector_files(
     fixture: &common::TestFixture,
     table_id: &str,
 ) -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
+    // An inline vector's path is a name only: the store never holds it.
     Ok(fixture
         .catalog
         .get_table_delete_files(table_id)
         .await?
         .into_iter()
+        .filter(|file| !file.is_inline())
         .map(|file| file.path.rsplit('/').next().unwrap_or_default().to_string())
         .collect())
 }
@@ -365,8 +390,13 @@ async fn no_pk_delete_spans_inline_and_file_rows(fixture: common::TestFixture) -
 async fn no_pk_position_delete_replaces_the_earlier_vector_of_its_file(
     fixture: common::TestFixture,
 ) -> TestResult {
-    let (table, ctx, table_id) =
-        create_table(&fixture, "vector_replace", files_only_config()).await?;
+    let (table, ctx, table_id) = create_table_with(
+        &fixture,
+        "vector_replace",
+        files_only_config(),
+        InlineDeletionVectors::Never,
+    )
+    .await?;
     let all: Vec<Row> = (1..=10).map(|id| row(id, Some("g"), Some(id))).collect();
     common::insert_batch(&table, batch(&all)).await?;
     let (data_files, _) = stored_files(&fixture, &table).await?;
@@ -405,10 +435,11 @@ async fn no_pk_position_delete_replaces_the_earlier_vector_of_its_file(
     let reopened_ctx = SessionContext::new();
     let reopened = fixture
         .data_store
-        .open(
+        .open_with(
             Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
             reopened_ctx.runtime_env(),
             "vector_replace",
+            |builder| builder.with_inline_deletion_vectors(InlineDeletionVectors::Never),
         )
         .await?;
     reopened_ctx.register_table("vector_replace", Arc::new(reopened))?;
@@ -416,10 +447,76 @@ async fn no_pk_position_delete_replaces_the_earlier_vector_of_its_file(
     Ok(())
 }
 
+/// [`no_pk_position_delete_replaces_the_earlier_vector_of_its_file`] with the
+/// deletion vectors at their default: a table in the object-native location
+/// carries each small vector inline in its metastore record, and a later
+/// delete's vector still replaces the earlier one of its file.
+async fn no_pk_position_delete_replaces_the_earlier_inline_vector_of_its_file(
+    fixture: common::TestFixture,
+) -> TestResult {
+    let (table, ctx, table_id) =
+        create_table(&fixture, "inline_vector_replace", files_only_config()).await?;
+    let all: Vec<Row> = (1..=10).map(|id| row(id, Some("g"), Some(id))).collect();
+    common::insert_batch(&table, batch(&all)).await?;
+    let (data_files, _) = stored_files(&fixture, &table).await?;
+    assert_eq!(data_files.len(), 1, "the rows are in one file");
+
+    for id in 1..=3 {
+        assert_eq!(
+            delete(
+                &ctx,
+                &format!("DELETE FROM inline_vector_replace WHERE id = {id}")
+            )
+            .await?,
+            1
+        );
+    }
+
+    let in_location = fixture.data_store.config.is_some();
+    let vectors = fixture.catalog.get_table_delete_files(&table_id).await?;
+    assert_eq!(
+        vectors.len(),
+        1,
+        "one vector row per data file: {vectors:?}"
+    );
+    assert_eq!(vectors[0].delete_count, 3, "it holds all three deletes");
+    assert_eq!(
+        vectors[0].is_inline(),
+        in_location,
+        "the vector is inline exactly when the table is in the object-native location: {vectors:?}"
+    );
+    wait_for_vector_files_to_match_catalog(&fixture, &table).await?;
+    assert_eq!(
+        stored_files(&fixture, &table).await?.1.len(),
+        usize::from(!in_location),
+        "an inline vector writes no object"
+    );
+
+    let expected: Vec<Row> = (4..=10).map(|id| row(id, Some("g"), Some(id))).collect();
+    assert_eq!(rows(&ctx, "inline_vector_replace").await?, expected);
+
+    drop(table);
+    let reopened_ctx = SessionContext::new();
+    let reopened = fixture
+        .data_store
+        .open(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            reopened_ctx.runtime_env(),
+            "inline_vector_replace",
+        )
+        .await?;
+    reopened_ctx.register_table("inline_vector_replace", Arc::new(reopened))?;
+    assert_eq!(
+        rows(&reopened_ctx, "inline_vector_replace").await?,
+        expected
+    );
+    Ok(())
+}
+
 async fn no_pk_full_rewrite_removes_the_vector_files_it_clears(
     fixture: common::TestFixture,
 ) -> TestResult {
-    let (table, ctx, table_id) = create_table(
+    let (table, ctx, table_id) = create_table_with(
         &fixture,
         "rewrite_cleanup",
         VortexConfig {
@@ -427,6 +524,7 @@ async fn no_pk_full_rewrite_removes_the_vector_files_it_clears(
             compaction_max_files_per_pick: 2,
             ..files_only_config()
         },
+        InlineDeletionVectors::Never,
     )
     .await?;
     // Once two files exist, a post-write compaction comes due, and on a slow host
@@ -537,6 +635,86 @@ fn random_delete(rng: &mut Rng, max_id: i64) -> (String, RowMatcher) {
 /// The inline corpus reaches files only the way it does in production: the
 /// write path's checkpoint once the corpus holds a few entries, and the
 /// rewrites compaction runs, all of which hold the table's write lock.
+/// [`no_pk_full_rewrite_removes_the_vector_files_it_clears`] with the deletion
+/// vectors at their default: in the object-native location they are inline in
+/// the metastore record, and the rewrite that folds their deletes into its
+/// output removes them from the catalog.
+async fn no_pk_full_rewrite_clears_the_inline_vectors_it_folds(
+    fixture: common::TestFixture,
+) -> TestResult {
+    let (table, ctx, table_id) = create_table(
+        &fixture,
+        "inline_rewrite_cleanup",
+        VortexConfig {
+            compaction_trigger_files: 2,
+            compaction_max_files_per_pick: 2,
+            ..files_only_config()
+        },
+    )
+    .await?;
+    let held = table.hold_compaction().await;
+    for start in [1_i64, 6, 11] {
+        let rows: Vec<Row> = (start..start + 5)
+            .map(|id| row(id, Some("g"), Some(id)))
+            .collect();
+        common::insert_batch(&table, batch(&rows)).await?;
+    }
+    assert_eq!(stored_files(&fixture, &table).await?.0.len(), 3);
+    assert_eq!(
+        delete(
+            &ctx,
+            "DELETE FROM inline_rewrite_cleanup WHERE id IN (2, 7, 12)"
+        )
+        .await?,
+        3
+    );
+    let in_location = fixture.data_store.config.is_some();
+    let vectors = fixture.catalog.get_table_delete_files(&table_id).await?;
+    assert_eq!(vectors.len(), 3, "one vector per data file: {vectors:?}");
+    assert!(
+        vectors
+            .iter()
+            .all(|vector| vector.is_inline() == in_location),
+        "the vectors are inline exactly when the table is in the object-native location: {vectors:?}"
+    );
+
+    drop(held);
+    assert!(
+        table.maybe_compact_small_files().await?,
+        "the rewrite committed"
+    );
+
+    let vectors = fixture.catalog.get_table_delete_files(&table_id).await?;
+    assert!(
+        vectors.is_empty(),
+        "the rewrite folded every delete into its output, inline or not: {vectors:?}"
+    );
+    wait_for_vector_files_to_match_catalog(&fixture, &table).await?;
+    assert!(stored_files(&fixture, &table).await?.1.is_empty());
+    let expected: Vec<Row> = (1..=15)
+        .filter(|id| ![2, 7, 12].contains(id))
+        .map(|id| row(id, Some("g"), Some(id)))
+        .collect();
+    assert_eq!(rows(&ctx, "inline_rewrite_cleanup").await?, expected);
+
+    drop(table);
+    let reopened_ctx = SessionContext::new();
+    let reopened = fixture
+        .data_store
+        .open(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            reopened_ctx.runtime_env(),
+            "inline_rewrite_cleanup",
+        )
+        .await?;
+    reopened_ctx.register_table("inline_rewrite_cleanup", Arc::new(reopened))?;
+    assert_eq!(
+        rows(&reopened_ctx, "inline_rewrite_cleanup").await?,
+        expected
+    );
+    Ok(())
+}
+
 async fn no_pk_mutations_match_a_row_model(fixture: common::TestFixture) -> TestResult {
     const SEEDS: u64 = 6;
     const STEPS: usize = 40;
@@ -690,13 +868,16 @@ async fn one_segment_limit_checkpoints_the_second_inline_write(
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let mut expected = first.to_vec();
+    expected.extend(second);
+    // The checkpoint's commit removes the inline entries before its file is moved
+    // into the table's directory, and it holds the lock a scan takes across both:
+    // the query returns once the file is in place, so the store is listed after it.
+    assert_eq!(rows(&ctx, "one_segment").await?, expected);
     assert_eq!(
         stored_files(&fixture, &table).await?.0.len(),
         1,
         "the checkpoint wrote one data file"
     );
-    let mut expected = first.to_vec();
-    expected.extend(second);
-    assert_eq!(rows(&ctx, "one_segment").await?, expected);
     Ok(())
 }

@@ -227,6 +227,16 @@ impl Dialect for ClickHouseDialect {
         self.inner.timestamp_at_time_zone_to_sql(input, tz)
     }
 
+    fn timestamp_at_time_zone_to_sql_with_input_type(
+        &self,
+        input: ast::Expr,
+        input_type: Option<&datafusion::arrow::datatypes::DataType>,
+        tz: &str,
+    ) -> Option<ast::Expr> {
+        self.inner
+            .timestamp_at_time_zone_to_sql_with_input_type(input, input_type, tz)
+    }
+
     fn date32_cast_dtype(&self) -> ast::DataType {
         self.inner.date32_cast_dtype()
     }

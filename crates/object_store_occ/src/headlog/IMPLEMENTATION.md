@@ -16,6 +16,8 @@ stores, and optionally S3.
 - Immutable generation-scoped caller uploads with BLAKE3 object references.
 - Caller checkpoints, evidence retention, floor publication on the next commit.
 - Conditional-write enforcement probes for creation and writer construction.
+- A spilled payload of at most `newest_payload_max_bytes` in the head that
+  commits its record, with its own object written beside that head.
 
 - Deletion of batches, spilled payloads and checkpoints below the floor
   (`Collector`, `collect.rs`): each floor is stamped with the store time of a
@@ -86,6 +88,9 @@ advance the reader: the caller must cold-open again. Errors never imply rejectio
 5. Identical CAS retries are bounded at three sends per call. Exhaustion returns
    RetryExhausted, preserving the receipt and pending state. An unreadable head
    returns an error immediately and sends no retry. A caller may resolve later.
+   In commit, a send not answered within HEAD_WRITE_WAIT stays in flight beside
+   the next one, and a head read not answered within HEAD_READ_WAIT counts as
+   unreadable. In resolve, both wait for as long as the store's client does.
 6. The design's phrase "Never retry an attempt until it has resolved as rejected"
    is interpreted as forbidding a NEW logical attempt, not the explicitly
    permitted identical CAS retry in its resolution table.
@@ -95,7 +100,11 @@ advance the reader: the caller must cold-open again. Errors never imply rejectio
    never acceptance/rejection inferred from the replacement log.
 8. A lost takeover response returns an error. Generation arbitration is external;
    after verifying ownership, the caller may resume that generation. This avoids
-   guessing that a competing same-generation candidate was this caller.
+   guessing that a competing same-generation candidate was this caller. A
+   takeover whose CAS is refused reads the head again. A head with a smaller
+   lease cannot be the takeover's own write: the writer it replaces committed
+   first, so the takeover is made again from that head, at most
+   `TAKEOVER_REREADS` times. A head at or past its generation returns the error.
 9. Receipts include prefix, incarnation, generation, base commit, attempt id,
    both version fields, and exact proposed head bytes. They are validated on
    recovery. Registering a recovered receipt as pending must happen before I/O,
@@ -120,6 +129,27 @@ advance the reader: the caller must cold-open again. Errors never imply rejectio
 15. A spilled payload is named `records/<commit>-<attempt id>`, not by its
     digest, so no two records share an object and the collector can tell from
     the name whether it is below a floor. Its digest still verifies the read.
+16. A spilled payload of at most `newest_payload_max_bytes` (4 MiB by default)
+    is also the `newest_payload` of the head that commits its record. The
+    window holds the record's reference from the start, so batches and
+    budgets are as they would be without it: `head_budget_bytes` bounds a head
+    without the payload, and a stored head is at most the bound larger. The
+    payload's object is written beside the head CAS, not before it. A reader
+    takes the newest record's payload from the head that holds it, verified by
+    the reference's length and digest, and never fetches that object. The
+    next head leaves the payload out, and is prepared only once the object
+    exists: `prepare` waits for the write it started, or, when that write
+    failed, or the head is one a stopped writer left, writes the object from
+    the head's copy; `take_over` does the same before its CAS. A batch that
+    ends at such a record may be copied before the object exists, but no head
+    lists it until then. The first head that holds a payload adds
+    `newest-payload` to the head's features, where it stays: a version without
+    it would drop the field on its next head and leave a reference to an
+    object that may never have been written, so it refuses the log instead. A
+    larger payload is written before the CAS, and zero writes every spilled
+    payload that way. An attempt that is prepared and never accepted leaves
+    its object named by no head, for the collector, as a payload written
+    before a CAS does.
 
 ## Design issue exercised by the tests
 

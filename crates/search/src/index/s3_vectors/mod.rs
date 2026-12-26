@@ -208,7 +208,7 @@ impl SearchIndex for S3Vector {
                                 partition_record.num_rows(),
                             );
                             S3VectorIdentifier::Index {
-                                bucket_name: bucket_name.clone(),
+                                bucket_name,
                                 index_name,
                             }
                         }
@@ -301,13 +301,12 @@ impl VectorIndex for S3Vector {
         self.table
             .schema
             .column_with_name(S3_VECTOR_EMBEDDING_NAME)
-            .map(|(_, f)| {
+            .map_or_default(|(_, f)| {
                 match f.data_type() {
                     DataType::FixedSizeList(_, dim) => *dim,
                     _ => unreachable!("S3 vector index schema is missing a 'FixedSizeList' field named '{S3_VECTOR_EMBEDDING_NAME}'")
                 }
             })
-            .unwrap_or_default()
     }
 
     /// Use a [`S3VectorsListTable`] and then:

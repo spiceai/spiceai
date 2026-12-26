@@ -87,6 +87,8 @@ struct Repo {
     branches: HashMap<String, String>,
     commits: HashMap<String, BTreeMap<String, MockFile>>,
     gated: bool,
+    /// What the refusal of a gated repository says, when not the default.
+    gate_answer: Option<(StatusCode, String)>,
 }
 
 /// A request the mock received.
@@ -225,6 +227,17 @@ impl MockHub {
             .gated = true;
     }
 
+    /// Gates `repo`, answering with `status` and `message` as the `x-error-message`.
+    pub fn gate_with(&self, repo: &str, status: StatusCode, message: &str) {
+        self.gate(repo);
+        self.0
+            .lock()
+            .repos
+            .entry(repo.to_string())
+            .or_default()
+            .gate_answer = Some((status, message.to_string()));
+    }
+
     pub fn require_token(&self, token: &str) {
         self.0.lock().token = Some(token.to_string());
     }
@@ -293,8 +306,7 @@ fn record(state: &mut MockState, cdn: bool, request: &Request<Body>) {
         path: request
             .uri()
             .path_and_query()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
+            .map_or_default(ToString::to_string),
         authorization: header("authorization"),
         range: header("range"),
     });
@@ -467,8 +479,7 @@ async fn hub_handler(State(mock): State<MockHub>, request: Request<Body>) -> Res
     let (parts, body) = request.into_parts();
     let form = axum::body::to_bytes(body, usize::MAX)
         .await
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default();
+        .map_or_default(|bytes| String::from_utf8_lossy(&bytes).into_owned());
     let request = Request::from_parts(parts, Body::empty());
     let mut state = mock.0.lock();
     record(&mut state, false, &request);
@@ -649,11 +660,14 @@ async fn hub_handler(State(mock): State<MockHub>, request: Request<Body>) -> Res
                 );
             };
             if repo.gated {
-                return hub_error(
-                    StatusCode::UNAUTHORIZED,
-                    "GatedRepo",
-                    "Access to this repository is restricted.",
-                );
+                return match &repo.gate_answer {
+                    Some((status, message)) => hub_error(*status, "GatedRepo", message),
+                    None => hub_error(
+                        StatusCode::UNAUTHORIZED,
+                        "GatedRepo",
+                        "Access to this repository is restricted.",
+                    ),
+                };
             }
             let file_path = file_path.join("/");
             // A branch resolves to its commit, which every answer names.

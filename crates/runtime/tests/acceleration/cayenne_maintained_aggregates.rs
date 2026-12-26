@@ -404,7 +404,7 @@ async fn integration_cayenne_spicepod_min_max_wiring() -> Result<(), anyhow::Err
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 primary_key: Some("id".into()),
                 maintained_aggregates: vec![MaintainedAggregate {

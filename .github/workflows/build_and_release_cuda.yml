@@ -2,9 +2,9 @@ name: build_and_release_cuda
 
 # CUDA is not part of pull-request CI: a single compute-cap 90 compile takes
 # hours on the large runners, and the workflow is not a required check. Trunk
-# pushes and manual dispatches still build every compute capability. A release
-# build builds CUDA inside build_release, which calls this workflow, so the
-# release's CUDA binaries are artifacts of the same run as every other binary.
+# pushes and manual dispatches still build every compute capability, so the
+# CUDA build keeps compiling. Open source releases publish no CUDA binaries:
+# CUDA is a Spice Cloud and Enterprise distribution.
 on:
   push:
     branches:
@@ -27,13 +27,6 @@ on:
       - 'monitoring/**'
       - 'acknowledgements.md'
       - 'Dockerfile*'
-
-  workflow_call:
-    inputs:
-      release_version:
-        description: Version of the release build calling this workflow
-        required: true
-        type: string
 
   workflow_dispatch:
     inputs:
@@ -67,19 +60,14 @@ on:
         default: 'release'
 
 # A trunk push cancels the CUDA build of any older trunk push, queued or
-# running. Every other run, including a call from build_release, gets a group
-# of its own, so it never cancels or waits on another run. A cancelled
-# build_release run cancels its call with it.
+# running. Every other run gets a group of its own, so it never cancels or
+# waits on another run.
 concurrency:
   group: ${{ format('build-cuda-{0}', (github.event_name == 'push' && github.ref == 'refs/heads/trunk') && 'trunk' || github.run_id) }}
   cancel-in-progress: true
 
 permissions:
   contents: read
-
-env:
-  # Checked against version.txt by get_release_version.py; set only by a release build.
-  RELEASE_VERSION: ${{ inputs.release_version }}
 
 jobs:
   setup-matrix:
@@ -95,10 +83,7 @@ jobs:
         id: setup-matrix
         with:
           script: |
-            // A release build calls this workflow with its version and builds on
-            // GitHub-hosted runners.
-            const isRelease = process.env.RELEASE_VERSION !== '';
-            const runner = isRelease ? "ubuntu-24.04-16core" : "spiceai-dev-large-runners";
+            const runner = "spiceai-dev-large-runners";
 
             const matrix = [
               {
@@ -133,10 +118,8 @@ jobs:
               }
             ];
 
-            // If running via workflow_dispatch, filter based on input. A call from
-            // build_release sees build_release's dispatch inputs, which have no
-            // `compute_cap`, so a missing input means 'all'. Its `platform_option`
-            // keeps every entry, since every CUDA build is Linux.
+            // If running via workflow_dispatch, filter based on input. Every CUDA
+            // build is Linux, so `platform_option` keeps every entry.
             if (context.eventName === 'workflow_dispatch') {
               const platform_option = context.payload.inputs.platform_option ?? 'all';
               const compute_cap = context.payload.inputs.compute_cap ?? 'all';

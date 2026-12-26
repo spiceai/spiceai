@@ -39,8 +39,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use futures::StreamExt;
 use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
 use object_store::{
@@ -55,9 +55,10 @@ use crate::CAYENNE_DOCS_URL as CAYENNE_DOCS;
 pub const DATASET_STORE_SCHEME: &str = "cayenne";
 
 const STORE_NAME: &str = "cayenne";
+const FILE_CHANGED: &str = "it changed after Spice wrote it";
 
-/// Deletes are passed to the inner store in batches of at most this many paths.
-pub(crate) const DELETE_BATCH: usize = 1_000;
+/// Keys per `DeleteObjects` request: small enough that a slow S3-compatible store answers within the client timeout.
+pub const DELETE_BATCH: usize = 250;
 
 /// Which of a dataset's files a [`DataFileError`] is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,8 +136,13 @@ pub fn unreadable_file_message(
     location: &str,
     cause: &str,
 ) -> String {
+    let recovery = if cause == FILE_CHANGED {
+        "Reload with `acceleration.mode: file_create`. A reload loses rows held only in the acceleration. If you restored in place and verified the files, use `cayenne_integrity_checksums: false` to skip this check."
+    } else {
+        "To reload the dataset from its source, start it once with `acceleration.mode: file_create`."
+    };
     format!(
-        "Failed to query dataset '{dataset}' (cayenne): {} '{object}' in '{location}' is unreadable ({cause}), so {}. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: {CAYENNE_DOCS}",
+        "Failed to query dataset '{dataset}' (cayenne): {} '{object}' in '{location}' is unreadable ({cause}), so {}. {recovery} See: {CAYENNE_DOCS}",
         kind.noun(),
         kind.consequence(),
     )
@@ -297,6 +303,9 @@ pub struct DatasetStorage {
     /// dataset in the location: its deletion-vector writes hold their files there
     /// until a commit names them (see [`crate::provider::uncommitted_files`]).
     writer_record: Option<Arc<crate::provider::uncommitted_files::UncommittedFiles>>,
+    /// Whether a small deletion vector may be carried in the metastore record
+    /// instead of an object; see [`Self::inline_deletion_vectors`].
+    inline_deletion_vectors: bool,
     /// The multipart uploads begun through [`Self::store`] and not finished.
     open_uploads: Arc<OpenUploads>,
     /// The dataset's removal count in this process ([`DATA_REMOVALS`]).
@@ -349,7 +358,7 @@ impl DatasetStorage {
         let removals = removals_at(format!("{recorded_authority}/{prefix}"));
         let scoped: Arc<dyn ObjectStore> = Arc::new(DatasetScopedStore {
             inner: store,
-            prefix: prefix.clone(),
+            prefix: Arc::from(prefix.as_ref()),
             authority: recorded_authority.clone(),
             dataset: Arc::clone(&dataset),
             table_path: Arc::clone(&table_path),
@@ -369,8 +378,25 @@ impl DatasetStorage {
             dataset,
             table_path,
             writer_record: None,
+            inline_deletion_vectors: true,
             open_uploads,
         })
+    }
+
+    /// Whether small deletion vectors may be carried inline (the default); tests
+    /// that exercise deletion-vector objects turn it off.
+    #[must_use]
+    pub(crate) fn with_inline_deletion_vectors(mut self, inline: bool) -> Self {
+        self.inline_deletion_vectors = inline;
+        self
+    }
+
+    /// Whether a small deletion vector of this dataset is carried in its
+    /// metastore commit record instead of an object: for a dataset in the
+    /// object-native location, whose metastore records inline vectors.
+    #[must_use]
+    pub(crate) fn inline_deletion_vectors(&self) -> bool {
+        self.in_location && self.inline_deletion_vectors
     }
 
     /// Gives the dataset's deletion-vector writes the table's record of
@@ -410,7 +436,7 @@ impl DatasetStorage {
         DataFileError::Missing {
             dataset: self.dataset.to_string(),
             kind,
-            object: relative_object(&self.prefix, location),
+            object: relative_object(self.prefix.as_ref(), location.as_ref()),
             location: self.table_path.to_string(),
         }
     }
@@ -463,7 +489,13 @@ impl DatasetStorage {
     /// datasets outside the location (S3 Express).
     #[must_use]
     pub(crate) fn uploads_small_files_in_one_put(&self) -> bool {
-        self.in_location && !self.recorded_authority.starts_with("file:")
+        self.in_location && self.is_remote()
+    }
+
+    /// Whether the dataset's files are read over a network.
+    #[must_use]
+    pub(crate) fn is_remote(&self) -> bool {
+        !self.recorded_authority.starts_with("file:")
     }
 
     /// `scheme://host` of the recorded table path (`s3://bucket`, `file://`): which
@@ -547,9 +579,7 @@ pub fn url_of_object_key(root: &url::Url, key: &Path) -> Option<url::Url> {
 
 /// `location` relative to the dataset's `prefix`, as a user finds it under the
 /// dataset's data path.
-fn relative_object(prefix: &Path, location: &Path) -> String {
-    let location = location.as_ref();
-    let prefix = prefix.as_ref();
+fn relative_object(prefix: &str, location: &str) -> String {
     if prefix.is_empty() {
         return location.to_string();
     }
@@ -574,10 +604,9 @@ pub(crate) struct BatchedDelete {
     pub first_error: Option<ObjectStoreError>,
 }
 
-/// Delete `paths` through `store`'s `delete_stream`, which an S3 store sends as
-/// `DeleteObjects` requests of up to [`DELETE_BATCH`] keys each, instead of one
-/// request per object. Every path is attempted; a failure of one does not stop
-/// the others.
+/// Delete `paths` through `store`'s `delete_stream`. The dataset store sends at
+/// most [`DELETE_BATCH`] keys per request. Other stores set their own limits.
+/// Every path is attempted even if one fails.
 pub(crate) async fn delete_in_batches(
     store: &Arc<dyn ObjectStore>,
     paths: Vec<Path>,
@@ -616,14 +645,14 @@ pub(crate) async fn delete_in_batches(
 /// the key, which lists as an unfinished upload until the write finishes.
 ///
 /// A multipart upload stays open from before its first request until its
-/// handle is dropped, after it completes or aborts; a PUT, while its caller
-/// awaits it. A caller that drops a PUT before it returns, like one that
-/// drops an upload's handle, gives up the write: a local directory may still
-/// finish it, and the sweep may abort its stage once it is older than the
-/// floor. A write completes its uploads only when it publishes them, after
-/// the sink has closed every file, so a long write keeps uploads open, and
-/// unnamed by any record of its files, for its whole duration. The orphan
-/// sweep never aborts an upload of a key open here.
+/// handle is dropped, after it completes or aborts, or, dropped before either,
+/// until the abort it starts then ends ([`GatedUpload`]); a PUT, while its
+/// caller awaits it. A caller that drops a PUT before it returns gives up the
+/// write: a local directory may still finish it, and the sweep may abort its
+/// stage once it is older than the floor. A write completes its uploads only
+/// when it publishes them, after the sink has closed every file, so a long
+/// write keeps uploads open, and unnamed by any record of its files, for its
+/// whole duration. The orphan sweep never aborts an upload of a key open here.
 #[derive(Debug, Default)]
 pub struct OpenUploads {
     keys: parking_lot::Mutex<HashMap<String, usize>>,
@@ -668,18 +697,122 @@ impl Drop for OpenUpload {
     }
 }
 
+/// The multipart uploads begun through any dataset's store in this process
+/// that have not ended: neither completed nor aborted, or dropped and their
+/// abort not yet finished ([`GatedUpload`]).
+static UPLOADS_IN_PROCESS: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+/// How long a graceful shutdown waits for the multipart uploads of the writes
+/// it stopped to be aborted ([`wait_for_open_uploads`]). An abort is one
+/// request; the wait is longer only for a write that has not yet noticed it
+/// stopped.
+pub const OPEN_UPLOADS_AT_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One multipart upload counted in [`UPLOADS_IN_PROCESS`] until dropped.
+#[derive(Debug)]
+struct UploadInProcess(());
+
+impl UploadInProcess {
+    fn begin() -> Self {
+        UPLOADS_IN_PROCESS.send_modify(|open| *open += 1);
+        Self(())
+    }
+}
+
+impl Drop for UploadInProcess {
+    fn drop(&mut self) {
+        UPLOADS_IN_PROCESS.send_modify(|open| *open = open.saturating_sub(1));
+    }
+}
+
+/// Waits, for at most `within`, until every multipart upload begun through a
+/// dataset's store in this process has ended, and returns how many have not.
+///
+/// An upload ends when it completes or is aborted. One whose write stopped
+/// (its handle dropped before either, as when a refresh is cancelled) is
+/// aborted by a task on the runtime it was dropped on ([`GatedUpload`]), and
+/// ends when that abort does. A graceful shutdown calls this once the writes
+/// have stopped, so the aborts finish before the process exits instead of
+/// leaving the uploads for the orphan sweep. An upload still open at the bound,
+/// or once the process is gone, stays unfinished until the sweep of the
+/// dataset's writer aborts it once it is older than the age floor
+/// ([`crate::provider::orphan_sweep`]).
+///
+/// It aborts nothing itself, so it never fails an upload a write may still
+/// complete: a write that is still running when this is called keeps its
+/// uploads, and the wait ends when they complete, at the bound, or when the
+/// write stops.
+///
+/// The count is the process's, not one runtime's: a process that runs several
+/// runtimes waits for the uploads of all of them. It counts handles and the
+/// aborts they start, so `0` does not prove every abort reached the store: an
+/// abort spawned on a runtime that is itself shutting down never runs, and a
+/// part still in flight when an abort lands can still be stored (S3 documents
+/// both outcomes for an abort that races a part). The sweep aborts what those
+/// leave once it is older than the floor.
+pub async fn wait_for_open_uploads(within: std::time::Duration) -> usize {
+    let mut open = UPLOADS_IN_PROCESS.subscribe();
+    let _ = tokio::time::timeout(within, open.wait_for(|open| *open == 0)).await;
+    *UPLOADS_IN_PROCESS.borrow()
+}
+
 /// A multipart upload of a dataset's store that sends no further part, and
 /// does not complete, once the instance stops writing the dataset: the upload
 /// then never becomes visible, and its parts are an unfinished upload the
 /// writer's orphan sweep aborts once it is older than the floor. A part already
 /// sent is not recalled. The upload is open in the store's [`OpenUploads`]
-/// while this handle lives.
+/// while this handle lives, and counted for [`wait_for_open_uploads`] until it
+/// completes or is aborted.
+///
+/// Dropped before it completed or was aborted, it aborts the upload from a task
+/// on the current runtime, which keeps the upload open and counted until the
+/// abort ends. Its caller gave the upload up without seeing it complete, so no
+/// commit names its object: a write commits a file only once its upload has
+/// completed.
 #[derive(Debug)]
 struct GatedUpload {
-    inner: Box<dyn MultipartUpload>,
+    /// The store's upload; taken only by [`Drop`].
+    inner: Option<Box<dyn MultipartUpload>>,
     writes: crate::catalog::DataWriteGate,
     dataset: Arc<str>,
-    _open: OpenUpload,
+    /// Whether the upload completed or was aborted.
+    ended: bool,
+    /// Keeps the orphan sweep off the upload's key while this handle lives;
+    /// taken only by [`Drop`].
+    open: Option<OpenUpload>,
+    /// Counts the upload for [`wait_for_open_uploads`] until it ends: released
+    /// when it completes or is aborted, or by the abort [`Drop`] starts.
+    counted: Option<UploadInProcess>,
+}
+
+impl GatedUpload {
+    fn new(
+        inner: Box<dyn MultipartUpload>,
+        writes: crate::catalog::DataWriteGate,
+        dataset: Arc<str>,
+        open: OpenUpload,
+        counted: UploadInProcess,
+    ) -> Self {
+        Self {
+            inner: Some(inner),
+            writes,
+            dataset,
+            ended: false,
+            open: Some(open),
+            counted: Some(counted),
+        }
+    }
+
+    fn inner(&mut self) -> Result<&mut Box<dyn MultipartUpload>, ObjectStoreError> {
+        let dataset = &self.dataset;
+        self.inner
+            .as_mut()
+            .ok_or_else(|| ObjectStoreError::Generic {
+                store: "cayenne",
+                source: format!("the upload of a file of dataset '{dataset}' has ended").into(),
+            })
+    }
 }
 
 #[async_trait]
@@ -689,18 +822,53 @@ impl MultipartUpload for GatedUpload {
             let refused = replica_write(&self.writes, &self.dataset);
             return Box::pin(async move { Err(refused) });
         }
-        self.inner.put_part(data)
+        match self.inner() {
+            Ok(inner) => inner.put_part(data),
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
     }
 
     async fn complete(&mut self) -> Result<PutResult, ObjectStoreError> {
         if !self.writes.allows() {
             return Err(replica_write(&self.writes, &self.dataset));
         }
-        self.inner.complete().await
+        let completed = self.inner()?.complete().await?;
+        self.ended = true;
+        self.counted = None;
+        Ok(completed)
     }
 
     async fn abort(&mut self) -> Result<(), ObjectStoreError> {
-        self.inner.abort().await
+        self.inner()?.abort().await?;
+        self.ended = true;
+        self.counted = None;
+        Ok(())
+    }
+}
+
+impl Drop for GatedUpload {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        let (Some(mut inner), open, counted) =
+            (self.inner.take(), self.open.take(), self.counted.take())
+        else {
+            return;
+        };
+        // With no runtime, the upload is left for the orphan sweep.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let dataset = Arc::clone(&self.dataset);
+        runtime.spawn(async move {
+            if let Err(error) = inner.abort().await {
+                tracing::debug!(
+                    "Failed to abort the multipart upload of a stopped write of dataset '{dataset}'; the orphan sweep aborts it once it is older than the age floor: {error}"
+                );
+            }
+            drop((open, counted));
+        });
     }
 }
 
@@ -750,11 +918,24 @@ fn creatable_without_writing(location: &Path) -> bool {
     DataFileKind::of(location.as_ref()) == Some(DataFileKind::Data)
 }
 
+/// A write refused by the storage of a dataset in a replicated copy.
+#[derive(Debug, snafu::Snafu)]
+#[snafu(display("Dataset '{dataset}' cannot write files to this read replica."))]
+pub struct ReadReplicaWriteError {
+    dataset: Arc<str>,
+}
+
 /// The refusal of a data write on an instance that does not write `dataset`.
 fn replica_write(writes: &crate::catalog::DataWriteGate, dataset: &str) -> ObjectStoreError {
     ObjectStoreError::Generic {
         store: STORE_NAME,
-        source: writes.refusal_during_write(dataset).into(),
+        source: if writes.is_read_only() {
+            Box::new(ReadReplicaWriteError {
+                dataset: Arc::from(dataset),
+            })
+        } else {
+            writes.refusal_during_write(dataset).into()
+        },
     }
 }
 
@@ -839,18 +1020,16 @@ pub(crate) fn note_unscoped_removal() -> DataRemoval {
 #[derive(Debug)]
 struct DatasetScopedStore {
     inner: Arc<dyn ObjectStore>,
-    prefix: Path,
+    prefix: Arc<str>,
     /// `scheme://host` of the recorded table path, for error messages.
     authority: String,
     /// The dataset's name and recorded data path, for the error that names a
     /// committed file the store cannot serve.
     dataset: Arc<str>,
     table_path: Arc<str>,
-    /// Closed while another instance writes the dataset: then this store
-    /// replaces, copies, renames and deletes nothing, and creates only new
-    /// data files ([`creatable_without_writing`]), each with a PUT that fails
-    /// if the object exists, for the writer to commit. A request already sent
-    /// when it closes is not recalled.
+    /// A same-location standby can create new data files only, with PUTs
+    /// that fail if the object exists. A replicated copy refuses all writes.
+    /// A request already sent when a writer's gate closes is not recalled.
     writes: crate::catalog::DataWriteGate,
     /// The multipart uploads begun through this store and not finished.
     open_uploads: Arc<OpenUploads>,
@@ -859,14 +1038,17 @@ struct DatasetScopedStore {
 }
 
 impl DatasetScopedStore {
-    /// The options a PUT of `location` goes with: `opts` while this instance
-    /// writes the dataset; otherwise `opts` made create-only, for a new data
-    /// file only ([`creatable_without_writing`]).
+    /// The writer uses `opts`. A same-location standby can use create-only
+    /// options for a new data file ([`creatable_without_writing`]). A copy
+    /// refuses every PUT.
     fn put_options(
         &self,
         location: &Path,
         opts: PutOptions,
     ) -> Result<PutOptions, ObjectStoreError> {
+        if self.writes.is_read_only() {
+            return Err(replica_write(&self.writes, &self.dataset));
+        }
         if self.writes.allows() {
             return Ok(opts);
         }
@@ -890,10 +1072,23 @@ impl DatasetScopedStore {
         }
     }
 
+    fn changed(object: String, dataset: &str, location: &str) -> ObjectStoreError {
+        ObjectStoreError::Generic {
+            store: STORE_NAME,
+            source: Box::new(DataFileError::Unreadable {
+                dataset: dataset.to_owned(),
+                kind: DataFileKind::Data,
+                object,
+                location: location.to_owned(),
+                cause: FILE_CHANGED.to_owned(),
+            }),
+        }
+    }
+
     /// A failed read of `location` as the dataset sees it: a committed file that is
     /// not in the store keeps its `NotFound` kind, so callers that probe for a file
     /// still recognize it, and carries [`DataFileError::Missing`] as its source; a
-    /// committed file shorter than the read needs is [`DataFileError::Unreadable`].
+    /// changed or truncated data file is [`DataFileError::Unreadable`].
     /// Anything else, including every other file, is returned as it was.
     async fn read_failed(
         &self,
@@ -904,7 +1099,7 @@ impl DatasetScopedStore {
         let Some(kind) = DataFileKind::of(location.as_ref()) else {
             return error;
         };
-        let object = relative_object(&self.prefix, location);
+        let object = relative_object(self.prefix.as_ref(), location.as_ref());
         match error {
             ObjectStoreError::NotFound { path, .. } => ObjectStoreError::NotFound {
                 path,
@@ -915,6 +1110,9 @@ impl DatasetScopedStore {
                     location: self.table_path.to_string(),
                 }),
             },
+            ObjectStoreError::Precondition { .. } if kind == DataFileKind::Data => {
+                Self::changed(object, &self.dataset, &self.table_path)
+            }
             error => {
                 // A read past the end of the object: it is shorter than the file
                 // its commit recorded, so no retry can read it.
@@ -938,7 +1136,7 @@ impl DatasetScopedStore {
             source: Box::new(DataFileError::Unreadable {
                 dataset: self.dataset.to_string(),
                 kind,
-                object: relative_object(&self.prefix, location),
+                object: relative_object(self.prefix.as_ref(), location.as_ref()),
                 location: self.table_path.to_string(),
                 cause: format!(
                     "it has {size} bytes, fewer than the {needed} the read needs, so it was truncated"
@@ -999,7 +1197,7 @@ impl ObjectStore for DatasetScopedStore {
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>, ObjectStoreError> {
         self.check(location)?;
-        if !self.writes.allows() {
+        if self.writes.is_read_only() || !self.writes.allows() {
             let PutMultipartOptions {
                 tags,
                 attributes,
@@ -1023,13 +1221,15 @@ impl ObjectStore for DatasetScopedStore {
             }));
         }
         let open = self.open_uploads.begin(location);
+        let counted = UploadInProcess::begin();
         let upload = self.inner.put_multipart_opts(location, opts).await?;
-        Ok(Box::new(GatedUpload {
-            inner: upload,
-            writes: self.writes.clone(),
-            dataset: Arc::clone(&self.dataset),
-            _open: open,
-        }))
+        Ok(Box::new(GatedUpload::new(
+            upload,
+            self.writes.clone(),
+            Arc::clone(&self.dataset),
+            open,
+            counted,
+        )))
     }
 
     async fn get_opts(
@@ -1043,7 +1243,9 @@ impl ObjectStore for DatasetScopedStore {
             Some(object_store::GetRange::Offset(start)) => Some(start.saturating_add(1)),
             _ => None,
         };
-        let result = match self.inner.get_opts(location, options).await {
+        let pinned = options.if_match.is_some()
+            && DataFileKind::of(location.as_ref()) == Some(DataFileKind::Data);
+        let mut result = match self.inner.get_opts(location, options).await {
             Ok(result) => result,
             Err(error) => return Err(self.read_failed(location, needed_until, error).await),
         };
@@ -1053,6 +1255,23 @@ impl ObjectStore for DatasetScopedStore {
             && DataFileKind::of(location.as_ref()).is_some()
         {
             return Err(self.truncated(location, result.meta.size, needed));
+        }
+        // The warm tier can issue another conditional GET after yielding the first chunk.
+        if pinned && let object_store::GetResultPayload::Stream(stream) = result.payload {
+            let dataset = Arc::clone(&self.dataset);
+            let table = Arc::clone(&self.table_path);
+            let prefix = Arc::clone(&self.prefix);
+            result.payload = object_store::GetResultPayload::Stream(
+                stream
+                    .map_err(move |error| match error {
+                        ObjectStoreError::Precondition { path, .. } => {
+                            let object = relative_object(&prefix, &path);
+                            Self::changed(object, &dataset, &table)
+                        }
+                        other => other,
+                    })
+                    .boxed(),
+            );
         }
         Ok(result)
     }
@@ -1096,7 +1315,7 @@ impl ObjectStore for DatasetScopedStore {
         &self,
         locations: BoxStream<'static, Result<Path, ObjectStoreError>>,
     ) -> BoxStream<'static, Result<Path, ObjectStoreError>> {
-        let prefix = self.prefix.clone();
+        let prefix = Arc::clone(&self.prefix);
         let authority = self.authority.clone();
         let inner = Arc::clone(&self.inner);
         let writes = self.writes.clone();
@@ -1258,6 +1477,16 @@ mod tests {
             "Failed to query dataset 'orders' (cayenne): data file 't/s/a.vortex' in 's3://bucket/state/cayenne/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data' is unreadable (it has 10 bytes, fewer than the 20 the read needs, so it was truncated), so the query fails rather than return partial results. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
         assert_eq!(
+            unreadable_file_message(
+                "orders",
+                DataFileKind::Data,
+                "t/s/a.vortex",
+                location,
+                FILE_CHANGED
+            ),
+            "Failed to query dataset 'orders' (cayenne): data file 't/s/a.vortex' in 's3://bucket/state/cayenne/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data' is unreadable (it changed after Spice wrote it), so the query fails rather than return partial results. Reload with `acceleration.mode: file_create`. A reload loses rows held only in the acceleration. If you restored in place and verified the files, use `cayenne_integrity_checksums: false` to skip this check. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+        assert_eq!(
             missing_file_message(
                 "orders",
                 DataFileKind::Deletion,
@@ -1302,6 +1531,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_changed_between_warm_tier_chunks_keeps_the_recovery_message() {
+        let dir = tempfile::tempdir().expect("cache directory");
+        let cache = object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig {
+            volume: Arc::new(object_store_cache::Space {
+                total: 1 << 40,
+                available: 1 << 40,
+            }),
+            ..object_store_cache::NodeCacheConfig::new(dir.path(), 64 << 20)
+        })
+        .await
+        .expect("open the cache");
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let cached = cache.wrap("s3://bucket/", Arc::clone(&inner), Arc::new(|_| true));
+        let storage = storage("s3://bucket/p/a", &cached);
+        let file = Path::from("p/a/t/s/x.vortex");
+        let size = 9 << 20;
+        let tag = inner
+            .put(&file, vec![1; size].into())
+            .await
+            .expect("write")
+            .e_tag
+            .expect("ETag");
+        // The first chunk has landed. The stream requests the rest when polled.
+        let result = storage
+            .store()
+            .get_opts(&file, GetOptions::new().with_if_match(Some(tag)))
+            .await
+            .expect("first chunk");
+        inner
+            .put(&file, vec![2; size].into())
+            .await
+            .expect("replace");
+        let error = result.bytes().await.expect_err("second chunk must fail");
+        let ObjectStoreError::Generic { source, .. } = error else {
+            panic!("expected an unreadable data file, got {error}");
+        };
+        assert_eq!(
+            source.to_string(),
+            unreadable_file_message(
+                "orders",
+                DataFileKind::Data,
+                "t/s/x.vortex",
+                "s3://bucket/p/a",
+                FILE_CHANGED,
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn a_missing_committed_file_keeps_not_found_and_names_itself() {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let storage = storage("s3://bucket/p/a", &inner);
@@ -1330,6 +1608,61 @@ mod tests {
         assert!(
             !staged.to_string().contains("Failed to query dataset"),
             "a staging file keeps the store's own error: {staged}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::ordinary(false)]
+    #[case::read_replica(true)]
+    #[tokio::test]
+    async fn a_vortex_scan_reports_the_missing_file_message(#[case] read_replica: bool) {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_plan::collect;
+        use datafusion_datasource::file_groups::FileGroup;
+        use vortex::VortexSessionDefault;
+
+        let writes = if read_replica {
+            crate::catalog::DataWriteGate::closed().with_read_only(true)
+        } else {
+            crate::catalog::DataWriteGate::open()
+        };
+        let storage = DatasetStorage::new(
+            "append_rows",
+            "s3://shared/copy",
+            "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0000",
+            Arc::new(InMemory::new()),
+            writes,
+        )
+        .expect("dataset storage");
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.runtime_env()
+            .register_object_store(storage.url(), Arc::clone(storage.store()));
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("OrderId", arrow::datatypes::DataType::Int64, false),
+        ]));
+        let source = Arc::new(vortex_datafusion::VortexSource::new(
+            schema.into(),
+            vortex::session::VortexSession::default(),
+        ));
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse(storage.url().as_str()).expect("store URL"),
+            source,
+        )
+        .with_file_group(FileGroup::new(vec![PartitionedFile::new(
+            "copy/t/s/missing.vortex".to_string(),
+            100,
+        )]))
+        .build();
+        let error = collect(DataSourceExec::from_data_source(config), ctx.task_ctx())
+            .await
+            .expect_err("the file named by the scan is missing");
+
+        assert_eq!(
+            error.strip_backtrace(),
+            "Execution error: Failed to open Vortex file Object at location copy/t/s/missing.vortex not found: Failed to query dataset 'append_rows' (cayenne): data file 't/s/missing.vortex' is missing from 's3://shared/copy', so the query fails rather than return partial results. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
         );
     }
 

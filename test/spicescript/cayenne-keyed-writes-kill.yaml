@@ -1,5 +1,5 @@
 name: cayenne-keyed-writes-kill
-duration: 139s
+duration: 70s
 tags: [long]
 description: >
   SQL writes to a keyed Cayenne acceleration (`access: read_write`,

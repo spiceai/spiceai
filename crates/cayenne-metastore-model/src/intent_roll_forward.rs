@@ -362,8 +362,8 @@ impl Model for Protocol {
         if s.writers.len() <= self.takeovers {
             a.push(Action::Takeover);
         }
-        for ds in 0..2 {
-            if !s.maintained[ds] {
+        for (ds, maintained) in s.maintained.iter().enumerate() {
+            if !maintained {
                 a.push(Action::Maintain(ds));
             }
         }

@@ -372,6 +372,8 @@ mod tests {
             context_window: None,
             max_output_tokens: None,
             node_rank: None,
+            placement: None,
+            route: None,
         }
     }
 

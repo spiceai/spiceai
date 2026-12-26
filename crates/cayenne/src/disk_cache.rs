@@ -14,15 +14,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! The node's disk cache of the data files Cayenne keeps in an object-store
-//! location, which users see as the warm tier: one cache per process, shared
-//! by every table whose data is there.
+//! The node's warm tier for the data files Cayenne keeps in an object-store
+//! location: local-disk copies of those files' blocks, one [`NodeCache`] per
+//! process, shared by every table whose data is there. The location keeps
+//! every byte.
 //!
-//! The runtime registers how to open the cache, or that the warm tier holds
-//! nothing; the first object-native catalog opens it, and concurrent catalogs
-//! wait for that same attempt. The
+//! The runtime registers how to open the warm tier, or that it holds nothing;
+//! the first object-native catalog opens it, and concurrent catalogs wait for
+//! that same attempt. The
 //! accelerator wraps the location's data store with it, and each table keeps
-//! what the cache holds of it in step with its committed state (see
+//! what the warm tier holds of it in step with its committed state (see
 //! `CayenneTableProvider::reconcile_disk_cache`).
 
 use std::fmt;
@@ -37,7 +38,7 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use object_store::ObjectStore;
 use object_store::path::Path;
-use object_store_cache::{Cacheable, NodeCache};
+use object_store_cache::{Cacheable, NodeCache, VolumeRoom};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Notify, OnceCell};
 use tokio_util::sync::CancellationToken;
@@ -47,6 +48,15 @@ use crate::dataset_storage::DataFileKind;
 
 /// How often cache errors since the last report are reported, at most once.
 const ERROR_REPORT_PERIOD: Duration = Duration::from_secs(60);
+
+/// How often the room the volume leaves the cache is checked for a report: as
+/// often as the cache reads its volume.
+const ROOM_CHECK_PERIOD: Duration = Duration::from_secs(5);
+
+/// The checks in a row, 5 minutes of them, that must find the cache's full size
+/// before it is reported as back, so a volume that hovers at the limit does not
+/// log on every check.
+const FULL_AGAIN_CHECKS: u32 = 60;
 
 /// The least time a shutdown gives the cache to close, however little of its
 /// timeout is left: closing writes one index file.
@@ -64,8 +74,6 @@ const RECONCILE_WARN_PERIOD: Duration = Duration::from_secs(60);
 struct Installed {
     cache: Arc<NodeCache>,
     dir: PathBuf,
-    /// The `runtime.state.location` whose data files the cache holds.
-    location: String,
     /// Cancelled once, by [`close_process_disk_cache`] under the write lock of
     /// [`PROCESS_DISK_CACHE`].
     closed: CancellationToken,
@@ -242,15 +250,16 @@ pub fn register_holds_nothing() -> bool {
     register_deferred(DeferredAction::HoldNothing)
 }
 
-/// Make `cache`, opened in `dir` for the data in `location`, the process's
+/// Make `cache`, opened in `dir`, the process's
 /// disk cache, and start reporting its errors. Returns false, and closes
 /// `cache` instead, when an open cache is installed already (a second runtime
 /// in one process keeps the first one's) or the runtime that registered the
 /// open has shut down (an open that outlived the shutdown's wait). A closed
 /// cache is replaced. Warns when the open dropped cache files that failed
 /// their checks, or could not write the index of cache files it kept.
-pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
+pub fn install(cache: Arc<NodeCache>, dir: PathBuf) -> bool {
     let stats = cache.stats();
+    let room_reports = RoomReports::new(cache.volume_room().as_ref());
     let shown = dir.display().to_string();
     if let Some(message) = quarantine_warning(&shown, stats.quarantined_slabs, stats.slabs_at_open)
     {
@@ -264,7 +273,6 @@ pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
     let installed = Arc::new(Installed {
         cache,
         dir,
-        location,
         closed: CancellationToken::new(),
         reporter: Mutex::new(None),
     });
@@ -289,7 +297,7 @@ pub fn install(cache: Arc<NodeCache>, dir: PathBuf, location: String) -> bool {
         *current = Some(Arc::clone(&installed));
     }
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        let reporter = runtime.spawn(report_errors(Arc::clone(&installed)));
+        let reporter = runtime.spawn(report_errors(Arc::clone(&installed), room_reports));
         *installed.reporter.lock() = Some(reporter);
     }
     true
@@ -348,7 +356,7 @@ pub fn process_disk_cache_metrics() -> Option<ProcessDiskCacheMetrics> {
 
 /// Open the process's disk cache on the first call, or wait for the opening
 /// already started by another caller. When the registered action only reports
-/// why the cache is off, report it once and return `None`.
+/// why the cache is disabled, report it once and return `None`.
 pub async fn process_disk_cache_or_open() -> Option<Arc<NodeCache>> {
     if let Some(cache) = process_disk_cache() {
         return Some(cache);
@@ -418,7 +426,7 @@ fn quarantine_warning(dir: &str, dropped: u64, total: u64) -> Option<String> {
     (dropped > 0).then(|| {
         let dir = blocks_dir(dir);
         format!(
-            "The Cayenne warm tier dropped {dropped} of {total} files in '{dir}' at startup because they failed their checks, so their data will be read from the object store again. See: {CAYENNE_DOCS}"
+            "The Cayenne warm tier dropped {dropped} of {total} files in '{dir}' at startup because they failed their checks. Check the disk that holds '{dir}'. See: {CAYENNE_DOCS}"
         )
     })
 }
@@ -430,14 +438,9 @@ fn unindexed_warning(dir: &str, count: u64, cause: Option<&str>) -> Option<Strin
         let root = dir;
         let dir = blocks_dir(dir);
         let cause = cause.unwrap_or("unknown");
-        let (files, them, it) = if count == 1 {
-            ("file", "that file", "it")
-        } else {
-            ("files", "those files", "them")
-        };
+        let files = if count == 1 { "file" } else { "files" };
         format!(
-            "The Cayenne warm tier failed to write the index of {count} {files} in '{dir}' at startup, so it serves {them} from a scan of {its} contents, and every start scans {it} again, which takes longer. Check the disk that holds '{root}'. Cause: {cause}. See: {CAYENNE_DOCS}",
-            its = if count == 1 { "its" } else { "their" },
+            "The Cayenne warm tier failed to write the index of {count} {files} in '{dir}' at startup, so every start takes longer. Check the disk that holds '{root}'. Cause: {cause}. See: {CAYENNE_DOCS}",
         )
     })
 }
@@ -445,27 +448,143 @@ fn unindexed_warning(dir: &str, count: u64, cause: Option<&str>) -> Option<Strin
 /// The WARN for a close that failed with `cause`.
 fn close_failure_warning(dir: &str, cause: &str) -> String {
     format!(
-        "The Cayenne warm tier at '{dir}' failed to close cleanly, so the next start rescans its last file and takes longer; no data is lost. Cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier at '{dir}' did not close cleanly, so the next start takes longer. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
 /// The WARN for a close that did not finish within `waited`.
 fn close_timeout_warning(dir: &str, waited: Duration) -> String {
     format!(
-        "The Cayenne warm tier at '{dir}' failed to close within {:.1} s of shutdown, so the next start rescans its last file and takes longer; no data is lost. See: {CAYENNE_DOCS}",
+        "The Cayenne warm tier at '{dir}' did not close within {:.1} s of shutdown, so the next start takes longer. See: {CAYENNE_DOCS}",
         waited.as_secs_f64()
     )
 }
 
+/// How much of its size the volume leaves the warm tier, from all to nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RoomLeft {
+    Full,
+    Reduced,
+    UnderHalf,
+    Nothing,
+}
+
+impl RoomLeft {
+    fn of(room: &VolumeRoom) -> Self {
+        if room.capacity_bytes == 0 {
+            Self::Nothing
+        } else if room.capacity_bytes < room.budget_bytes / 2 {
+            Self::UnderHalf
+        } else if room.capacity_bytes < room.budget_bytes {
+            Self::Reduced
+        } else {
+            Self::Full
+        }
+    }
+}
+
+/// Which changes of the warm tier's room are reported: each loss once until
+/// the full size is back, and that return once.
+#[derive(Debug)]
+struct RoomReports {
+    /// The greatest loss reported since the size was last reported as full.
+    reported: RoomLeft,
+    /// Checks in a row that found the full size after a loss.
+    full_checks: u32,
+}
+
+impl RoomReports {
+    /// `at_open` is the room the line logged at open names.
+    fn new(at_open: Option<&VolumeRoom>) -> Self {
+        Self {
+            reported: at_open.map_or(RoomLeft::Full, RoomLeft::of),
+            full_checks: 0,
+        }
+    }
+
+    /// The change to report after a check that found `left`.
+    fn check(&mut self, left: RoomLeft) -> Option<RoomLeft> {
+        if left != RoomLeft::Full {
+            self.full_checks = 0;
+            if left <= self.reported {
+                return None;
+            }
+        } else if self.reported == RoomLeft::Full {
+            return None;
+        } else {
+            self.full_checks += 1;
+            if self.full_checks < FULL_AGAIN_CHECKS {
+                return None;
+            }
+            self.full_checks = 0;
+        }
+        self.reported = left;
+        Some(left)
+    }
+}
+
+/// `bytes` for a log line: whole MiB below 1 GiB, then GiB below 1 TiB and
+/// TiB above, with one decimal (truncated, so a size is never overstated).
+#[must_use]
+pub fn format_bytes(bytes: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TIB: u64 = 1 << 40;
+    let tenths = |unit: u64| {
+        let tenths = u128::from(bytes) * 10 / u128::from(unit);
+        format!("{}.{}", tenths / 10, tenths % 10)
+    };
+    if bytes < GIB {
+        format!("{} MiB", bytes / MIB)
+    } else if bytes < TIB {
+        format!("{} GiB", tenths(GIB))
+    } else {
+        format!("{} TiB", tenths(TIB))
+    }
+}
+
+/// The line for a warm tier in `dir` that its volume now leaves `left` of its
+/// size: INFO for the full size, WARN for less.
+fn room_message(dir: &str, left: RoomLeft, room: &VolumeRoom) -> String {
+    const WHAT_TO_DO: &str = "Free space on that volume, or point `runtime.params.cayenne_warm_tier_path` at a disk with room.";
+    let size = format_bytes(room.budget_bytes);
+    let capacity = format_bytes(room.capacity_bytes);
+    let free = format_bytes(room.space.available);
+    let reserve = format_bytes(room.reserve_bytes);
+    let below = match left {
+        RoomLeft::Full => {
+            return format!(
+                "The Cayenne warm tier uses up to its full {size} at '{dir}' again: its volume has {free} free, and the warm tier leaves {reserve} free there. See: {CAYENNE_DOCS}"
+            );
+        }
+        RoomLeft::Nothing => {
+            return format!(
+                "The Cayenne warm tier now holds nothing at '{dir}', of its {size} size, until space frees up: other data fills its volume, which has {free} free, and the warm tier leaves {reserve} free there. Queries read from the object store. {WHAT_TO_DO} See: {CAYENNE_DOCS}"
+            );
+        }
+        RoomLeft::UnderHalf => "less than half of",
+        RoomLeft::Reduced => "below",
+    };
+    format!(
+        "The Cayenne warm tier now uses up to {capacity} at '{dir}', {below} its {size} size: other data fills its volume, which has {free} free, and the warm tier leaves {reserve} free there. Queries read what it does not hold from the object store. {WHAT_TO_DO} See: {CAYENNE_DOCS}"
+    )
+}
+
 /// Until `installed` is closed: one WARN, once, as soon as it turns itself
-/// off, and every minute one WARN when it had errors or block reads that
-/// timed out since the last one.
-async fn report_errors(installed: Arc<Installed>) {
+/// off, every minute one WARN when it had errors or block reads that
+/// timed out since the last one, and a line when its volume leaves it less
+/// room or its full size again ([`RoomReports`]).
+async fn report_errors(installed: Arc<Installed>, mut room_reports: RoomReports) {
     // Errors counted at open were logged by `install`.
     let at_open = installed.cache.stats();
     let mut reported = at_open.read_errors + at_open.fill_errors + at_open.evict_errors;
     let mut reported_timeouts = at_open.lookup_timeouts;
     let mut reported_off = false;
+    let mut every_check = tokio::time::interval_at(
+        tokio::time::Instant::now() + ROOM_CHECK_PERIOD,
+        ROOM_CHECK_PERIOD,
+    );
+    every_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let dir = installed.dir.display().to_string();
     let mut every_period = tokio::time::interval_at(
         tokio::time::Instant::now() + ERROR_REPORT_PERIOD,
@@ -477,7 +596,20 @@ async fn report_errors(installed: Arc<Installed>) {
             () = installed.cache.turned_off(), if !reported_off => {
                 if let Some((_, cause)) = installed.cache.disabled().into_iter().next() {
                     reported_off = true;
-                    tracing::warn!("{}", turned_off_warning(&installed.location, &dir, &cause));
+                    tracing::warn!("{}", turned_off_warning(&dir, &cause));
+                }
+                continue;
+            }
+            _ = every_check.tick(), if !reported_off => {
+                if let Some(room) = installed.cache.volume_room()
+                    && let Some(left) = room_reports.check(RoomLeft::of(&room))
+                {
+                    let message = room_message(&dir, left, &room);
+                    if left == RoomLeft::Full {
+                        tracing::info!("{message}");
+                    } else {
+                        tracing::warn!("{message}");
+                    }
                 }
                 continue;
             }
@@ -502,14 +634,14 @@ async fn report_errors(installed: Arc<Installed>) {
 /// range the warm tier held failed its checksum.
 const UNVERIFIED_RANGE: &str = "a byte range in the warm tier did not verify";
 
-/// The WARN for `count` cache errors in the last report period. An error can
-/// come from a read, a fill or an eviction; only a read that hits one goes to
-/// the object store.
+/// The WARN for `count` warm tier errors in the last report period. An error
+/// can come from reading, storing or removing blocks; only a failed read goes
+/// to the object store.
 fn errors_warning(dir: &str, count: u64, cause: Option<&str>) -> String {
     let cause = cause.unwrap_or(UNVERIFIED_RANGE);
     let errors = if count == 1 { "error" } else { "errors" };
     format!(
-        "The Cayenne warm tier at '{dir}' had {count} {errors} in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '{dir}'. Last cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier at '{dir}' had {count} {errors} in the last minute. Check the disk that holds '{dir}'. Last cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -530,15 +662,15 @@ fn minute_warning(dir: &str, errors: u64, timeouts: u64, cause: Option<&str>) ->
         String::new()
     };
     Some(format!(
-        "The Cayenne warm tier at '{dir}' had {errors} {errors_word} (read, fill or evict) and {timeouts} {reads_word} that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '{dir}'.{cause} See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier at '{dir}' had {errors} {errors_word} and {timeouts} {reads_word} that timed out in the last minute. Check the disk that holds '{dir}'.{cause} See: {CAYENNE_DOCS}"
     ))
 }
 
-/// The WARN, once, for a cache that turned itself off for `location` because
+/// The WARN, once, for a cache that turned itself off because
 /// an eviction could not be made durable.
-fn turned_off_warning(location: &str, dir: &str, cause: &str) -> String {
+fn turned_off_warning(dir: &str, cause: &str) -> String {
     format!(
-        "The Cayenne warm tier for '{location}' serves nothing until restart because a removal could not be saved, so reads of that location that miss memory go to the object store. Restart Spice to use it again, and check the disk that holds '{dir}'. Cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier is disabled until restart: a removal could not be saved. Restart Spice to use it again, and check the disk that holds '{dir}'. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -690,7 +822,7 @@ fn reconcile_warning_due(last: &mut Option<Instant>, now: Instant) -> bool {
 /// not read the files the committed state names, for `cause`.
 fn reconcile_warning(dataset: &str, cause: &str) -> String {
     format!(
-        "The Cayenne warm tier failed to read the committed files of dataset '{dataset}', so it does not remove the files the dataset no longer uses until a later attempt succeeds; query results are unchanged. Cause: {cause}. See: {CAYENNE_DOCS}"
+        "The Cayenne warm tier failed to read the committed files of dataset '{dataset}', so it keeps files the dataset no longer uses until a later attempt succeeds. Cause: {cause}. See: {CAYENNE_DOCS}"
     )
 }
 
@@ -782,16 +914,119 @@ mod tests {
         let installed = Arc::new(Installed {
             cache,
             dir: dir.path().to_path_buf(),
-            location: "s3://bucket/state/".to_string(),
             closed: CancellationToken::new(),
             reporter: Mutex::new(None),
         });
-        let reporter = tokio::spawn(report_errors(Arc::clone(&installed)));
+        let reporter = tokio::spawn(report_errors(
+            Arc::clone(&installed),
+            RoomReports::new(None),
+        ));
         tokio::task::yield_now().await;
         let closed_at = tokio::time::Instant::now();
         installed.closed.cancel();
         reporter.await.expect("the reporter task");
         assert_eq!(closed_at.elapsed(), Duration::ZERO);
+    }
+
+    /// A 10 GiB volume, of which the cache leaves 4 GiB free, with a free space
+    /// the test sets.
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct FillingVolume(std::sync::atomic::AtomicU64);
+
+    #[cfg(unix)]
+    impl object_store_cache::VolumeSpace for FillingVolume {
+        fn space(&self, _dir: &std::path::Path) -> std::io::Result<object_store_cache::Space> {
+            Ok(object_store_cache::Space {
+                total: 10 << 30,
+                available: self.0.load(Ordering::SeqCst),
+            })
+        }
+    }
+
+    /// While other data fills the volume, each loss of the warm tier's room is
+    /// logged once, however often it is checked, a loss that skips the smaller
+    /// ones is one line, and the full size once it has lasted five minutes.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_filling_volume_is_logged_once_a_loss_and_once_when_the_room_is_back() {
+        const MIB: u64 = 1 << 20;
+        const SIZE: u64 = 64;
+        const RESERVE: u64 = 4 << 10;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let volume = Arc::new(FillingVolume(((RESERVE + SIZE) * MIB).into()));
+        let cache = NodeCache::open(object_store_cache::NodeCacheConfig {
+            volume: Arc::clone(&volume) as Arc<dyn object_store_cache::VolumeSpace>,
+            ..object_store_cache::NodeCacheConfig::new(dir.path().join("warm"), SIZE * MIB)
+        })
+        .await
+        .expect("open the cache");
+        let log = dir.path().join("log");
+        let writer = Arc::new(std::fs::File::create(&log).expect("create the log"));
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(writer)
+                .with_ansi(false)
+                .without_time()
+                .with_target(false)
+                .finish(),
+        );
+        // A second dispatcher, so the lines' callsites ask every subscriber
+        // instead of keeping the answer of another test's thread.
+        let _callsites = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+        let installed = Arc::new(Installed {
+            cache,
+            dir: "/srv/warm".into(),
+            closed: CancellationToken::new(),
+            reporter: Mutex::new(None),
+        });
+        let room_reports = RoomReports::new(installed.cache.volume_room().as_ref());
+        let reporter = tokio::spawn(report_errors(Arc::clone(&installed), room_reports));
+        let less = |now: &str| {
+            format!(
+                " WARN The Cayenne warm tier now uses up to {now} its 64 MiB size: other data fills its volume, which has 4.0 GiB free, and the warm tier leaves 4.0 GiB free there. Queries read what it does not hold from the object store. Free space on that volume, or point `runtime.params.cayenne_warm_tier_path` at a disk with room. See: {CAYENNE_DOCS}"
+            )
+        };
+        let nothing = format!(
+            " WARN The Cayenne warm tier now holds nothing at '/srv/warm', of its 64 MiB size, until space frees up: other data fills its volume, which has 3.9 GiB free, and the warm tier leaves 4.0 GiB free there. Queries read from the object store. Free space on that volume, or point `runtime.params.cayenne_warm_tier_path` at a disk with room. See: {CAYENNE_DOCS}"
+        );
+        let full = format!(
+            " INFO The Cayenne warm tier uses up to its full 64 MiB at '/srv/warm' again: its volume has 4.0 GiB free, and the warm tier leaves 4.0 GiB free there. See: {CAYENNE_DOCS}"
+        );
+        let reduced = less("48 MiB at '/srv/warm', below");
+        let half = less("16 MiB at '/srv/warm', less than half of");
+        // The room beside the reserve in MiB, how long it stays, and the line
+        // it logs.
+        for (room, secs, line) in [
+            (64, 60, None),
+            (48, 60, Some(&reduced)),
+            (64, 60, None),
+            (48, 60, None),
+            (16, 60, Some(&half)),
+            (48, 60, None),
+            (16, 60, None),
+            (-8, 60, Some(&nothing)),
+            (16, 60, None),
+            (64, 280, None),
+            (-8, 60, None),
+            (64, 400, Some(&full)),
+            (-8, 60, Some(&nothing)),
+            (64, 400, Some(&full)),
+            (48, 60, Some(&reduced)),
+        ] {
+            let logged = std::fs::read_to_string(&log).expect("read the log").len();
+            let free = RESERVE.checked_add_signed(room).expect("free space") * MIB;
+            volume.0.store(free, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            let text = std::fs::read_to_string(&log).expect("read the log");
+            assert_eq!(
+                text[logged..].lines().collect::<Vec<_>>(),
+                line.map(String::as_str).into_iter().collect::<Vec<_>>(),
+                "{room} MiB for {secs} s"
+            );
+        }
+        installed.closed.cancel();
+        reporter.await.expect("the reporter task");
     }
 
     /// A round runs at once, after each wake, and a period after the last
@@ -831,7 +1066,7 @@ mod tests {
     fn reconcile_warnings_name_the_dataset_and_come_once_a_minute() {
         assert_eq!(
             reconcile_warning("orders", "the head is unreadable"),
-            "The Cayenne warm tier failed to read the committed files of dataset 'orders', so it does not remove the files the dataset no longer uses until a later attempt succeeds; query results are unchanged. Cause: the head is unreadable. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier failed to read the committed files of dataset 'orders', so it keeps files the dataset no longer uses until a later attempt succeeds. Cause: the head is unreadable. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
         let now = Instant::now();
         let mut last = None;
@@ -846,7 +1081,7 @@ mod tests {
     fn close_timeout_warning_names_the_dir_and_the_wait() {
         assert_eq!(
             close_timeout_warning("/data/warm", Duration::from_millis(1500)),
-            "The Cayenne warm tier at '/data/warm' failed to close within 1.5 s of shutdown, so the next start rescans its last file and takes longer; no data is lost. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier at '/data/warm' did not close within 1.5 s of shutdown, so the next start takes longer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 
@@ -855,7 +1090,7 @@ mod tests {
         assert_eq!(
             quarantine_warning("/data/warm", 2, 7).as_deref(),
             Some(
-                "The Cayenne warm tier dropped 2 of 7 files in '/data/warm/blocks' at startup because they failed their checks, so their data will be read from the object store again. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne warm tier dropped 2 of 7 files in '/data/warm/blocks' at startup because they failed their checks. Check the disk that holds '/data/warm/blocks'. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             )
         );
         assert_eq!(quarantine_warning("/data/warm", 0, 7), None);
@@ -866,13 +1101,13 @@ mod tests {
         assert_eq!(
             unindexed_warning("/data/warm", 1, Some("disk full")).as_deref(),
             Some(
-                "The Cayenne warm tier failed to write the index of 1 file in '/data/warm/blocks' at startup, so it serves that file from a scan of its contents, and every start scans it again, which takes longer. Check the disk that holds '/data/warm'. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne warm tier failed to write the index of 1 file in '/data/warm/blocks' at startup, so every start takes longer. Check the disk that holds '/data/warm'. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             )
         );
         assert_eq!(
             unindexed_warning("/data/warm", 3, Some("disk full")).as_deref(),
             Some(
-                "The Cayenne warm tier failed to write the index of 3 files in '/data/warm/blocks' at startup, so it serves those files from a scan of their contents, and every start scans them again, which takes longer. Check the disk that holds '/data/warm'. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne warm tier failed to write the index of 3 files in '/data/warm/blocks' at startup, so every start takes longer. Check the disk that holds '/data/warm'. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             )
         );
         assert_eq!(unindexed_warning("/data/warm", 0, Some("disk full")), None);
@@ -882,7 +1117,7 @@ mod tests {
     fn close_failure_warning_names_the_dir_the_cause_and_the_docs() {
         assert_eq!(
             close_failure_warning("/data/warm", "disk full"),
-            "The Cayenne warm tier at '/data/warm' failed to close cleanly, so the next start rescans its last file and takes longer; no data is lost. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier at '/data/warm' did not close cleanly, so the next start takes longer. Cause: disk full. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 
@@ -890,11 +1125,11 @@ mod tests {
     fn errors_warning_names_the_dir_the_count_and_the_cause() {
         assert_eq!(
             errors_warning("/data/warm", 3, Some("Failed to read warm tier file x")),
-            "The Cayenne warm tier at '/data/warm' had 3 errors in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. Last cause: Failed to read warm tier file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier at '/data/warm' had 3 errors in the last minute. Check the disk that holds '/data/warm'. Last cause: Failed to read warm tier file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
         assert_eq!(
             errors_warning("/data/warm", 1, None),
-            "The Cayenne warm tier at '/data/warm' had 1 error in the last minute (read, fill or evict), so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. Last cause: a byte range in the warm tier did not verify. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier at '/data/warm' had 1 error in the last minute. Check the disk that holds '/data/warm'. Last cause: a byte range in the warm tier did not verify. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 
@@ -915,26 +1150,25 @@ mod tests {
         assert_eq!(
             minute_warning(dir, 0, 5, None).as_deref(),
             Some(
-                "The Cayenne warm tier at '/data/warm' had 0 errors (read, fill or evict) and 5 block reads that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne warm tier at '/data/warm' had 0 errors and 5 block reads that timed out in the last minute. Check the disk that holds '/data/warm'. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             )
         );
         assert_eq!(
             minute_warning(dir, 1, 1, Some("Failed to read warm tier file x")).as_deref(),
             Some(
-                "The Cayenne warm tier at '/data/warm' had 1 error (read, fill or evict) and 1 block read that timed out in the last minute, so the reads it could not serve went to the object store: results are unchanged, but those queries were slower. Check the disk that holds '/data/warm'. Last cause: Failed to read warm tier file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                "The Cayenne warm tier at '/data/warm' had 1 error and 1 block read that timed out in the last minute. Check the disk that holds '/data/warm'. Last cause: Failed to read warm tier file x. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
             )
         );
     }
 
     #[test]
-    fn turned_off_warning_names_the_location_the_dir_and_the_cause() {
+    fn turned_off_warning_names_the_dir_and_the_cause() {
         assert_eq!(
             turned_off_warning(
-                "s3://bucket/state/",
                 "/srv/.spice/data/warm",
                 "Failed to write tombstone: No space left on device (os error 28)"
             ),
-            "The Cayenne warm tier for 's3://bucket/state/' serves nothing until restart because a removal could not be saved, so reads of that location that miss memory go to the object store. Restart Spice to use it again, and check the disk that holds '/srv/.spice/data/warm'. Cause: Failed to write tombstone: No space left on device (os error 28). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "The Cayenne warm tier is disabled until restart: a removal could not be saved. Restart Spice to use it again, and check the disk that holds '/srv/.spice/data/warm'. Cause: Failed to write tombstone: No space left on device (os error 28). See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 }

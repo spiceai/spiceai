@@ -366,8 +366,7 @@ impl Error {
             |error| error.source(),
         )
         .find_map(|error| error.downcast_ref::<object_store_spawn::DestinationRefused>())
-        .map(|refused| format!(": {refused}"))
-        .unwrap_or_default();
+        .map_or_default(|refused| format!(": {refused}"));
         Error::HttpRequest {
             endpoint: endpoint_label(endpoint),
             source: source.without_url(),

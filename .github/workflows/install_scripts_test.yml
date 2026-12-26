@@ -39,9 +39,15 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref_name }}
   cancel-in-progress: true
 
+# Only spiceai/spiceai runs these jobs: the live tests download the releases
+# published from spiceai/spiceai. The guard holds for every run in
+# spiceai/spiceai, including a pull request from a fork, whose run belongs to
+# the base repository, so a fork's change to the install scripts is tested here,
+# static checks included, when it is proposed.
 jobs:
   # Unit tests for install script logic
   test-install-scripts:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: Test Install Scripts (${{ matrix.os }}, ${{ matrix.shell }})
     runs-on: ${{ matrix.runner }}
@@ -98,6 +104,7 @@ jobs:
 
   # Test shell detection and PATH configuration
   test-shell-detection:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: Shell Detection (${{ matrix.os }}, ${{ matrix.shell }})
     runs-on: ${{ matrix.runner }}
@@ -198,6 +205,7 @@ jobs:
 
   # Test custom install directories
   test-custom-install-dir:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: Custom Install Dir (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
@@ -257,6 +265,7 @@ jobs:
 
   # Test all spiced variants across architectures
   test-spiced-variants:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: Spiced Variant (${{ matrix.os }}, ${{ matrix.variant }})
     runs-on: ${{ matrix.runner }}
@@ -301,6 +310,7 @@ jobs:
   # records: its SHA256SUMS and build attestation when it publishes them, otherwise the sha256
   # GitHub recorded for the asset.
   test-specific-version:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: Specific Version Install (${{ matrix.platform.os }}, ${{ matrix.version }})
     runs-on: ${{ matrix.platform.runner }}
@@ -377,6 +387,7 @@ jobs:
   # that is not logged in. A runner shares its address's 60 unauthenticated API requests an hour
   # with other users, so the installs run only when enough are left, and the job says so when not.
   test-no-account:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: No GitHub Account (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
@@ -451,6 +462,7 @@ jobs:
 
   # Test HTTP client fallback (curl vs wget)
   test-http-clients:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: HTTP Client (${{ matrix.client }})
     runs-on: ubuntu-24.04
@@ -543,6 +555,7 @@ jobs:
 
   # Test error handling
   test-error-handling:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: Error Handling (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -591,6 +604,7 @@ jobs:
 
   # Test on Windows with WSL
   test-windows-wsl:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: Windows WSL (${{ matrix.distro }})
     runs-on: windows-latest
@@ -657,6 +671,7 @@ jobs:
 
   # Test native Windows with PowerShell
   test-windows-native:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: Windows Native (PowerShell)
     runs-on: windows-latest
@@ -701,6 +716,7 @@ jobs:
   # Install.ps1 as someone with no GitHub account runs it: no token. The rate limit gate works as
   # in test-no-account.
   test-windows-no-token:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: Windows No GitHub Account (PowerShell)
     runs-on: windows-latest
@@ -753,6 +769,7 @@ jobs:
 
   # Test Windows PowerShell with custom directory
   test-windows-custom-dir:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: Windows Custom Dir (PowerShell)
     runs-on: windows-latest
@@ -793,6 +810,7 @@ jobs:
 
   # Test Windows PowerShell error handling
   test-windows-errors:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: Windows Error Handling (PowerShell)
     runs-on: windows-latest
@@ -858,6 +876,7 @@ jobs:
 
   # Validate scripts with shellcheck
   shellcheck:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: Shellcheck
     runs-on: ubuntu-latest

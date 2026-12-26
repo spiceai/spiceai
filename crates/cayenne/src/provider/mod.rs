@@ -93,6 +93,7 @@ pub(crate) mod file_aggregate_cache;
 pub(crate) mod file_aggregate_exec;
 pub(crate) mod file_digest;
 pub(crate) mod file_pruning;
+mod finish_when_dropped;
 mod first_load_pk;
 pub(crate) mod fsync_tier;
 pub(crate) mod hand_over;
@@ -126,7 +127,9 @@ pub(crate) mod query_admission;
 pub(crate) mod retention;
 pub(crate) mod runtime_restricted_scan;
 pub(crate) mod scan;
+pub(crate) mod scan_cache_store;
 pub(crate) mod scan_file_statistics;
+pub(crate) mod selective_branch;
 #[cfg(test)]
 mod seq_shift_bench;
 pub(crate) mod sink;
@@ -187,20 +190,22 @@ pub use retention::TimeRetentionFilterBuilder;
 pub use scan::CayenneAccelerationExec;
 pub use scan_file_statistics::ScanFileStatisticsCounters;
 pub use staged_files::{
-    StagedBatch, StagedBatchId, StagedCommit, StagedFile,
+    StageAs, StagedBatch, StagedBatchId, StagedCommit, StagedFile, StagedRows, StagedRowsBound,
     check_test_settings as check_staged_test_settings,
 };
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
 pub use table::{
-    CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder, FileDeletionHold,
-    IndexPersistence, LastSmallFileCompactPath, LookupIndexSnapshotHold,
-    PreparedAppendSnapshotPublish, ScanViewReuse, SnapshotDirPins, replica_lags,
+    BeforeBatch, CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder,
+    FileDeletionHold, IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath,
+    LookupIndexSnapshotHold, PartlyVisibleBatch, PreparedAppendSnapshotPublish, ScanViewReuse,
+    SnapshotDirPins, replica_lags, sort_fits_one_merge,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{
     QueryObservations, deregister_query_observations, global_qph, record_global_query,
     record_query_latency, register_query_observations, set_cpu_burstable, set_global_memory_budget,
+    set_scan_cache_budget,
 };
 pub use write_budget::{
     EncodeBudgetSnapshot, cap_global_encode_concurrency, encode_budget_snapshot,
@@ -359,6 +364,11 @@ pub enum Error {
     ))]
     StagedAppendUnsupported { table: String, reason: &'static str },
 
+    /// A batch that cannot be staged carrying its rows, which its caller
+    /// asked for; nothing was staged.
+    #[snafu(display("Failed to stage a batch of dataset '{table}' carrying its rows: {reason}"))]
+    StagedRowsUnsupported { table: String, reason: &'static str },
+
     /// A staged batch that is incomplete or does not match its declaration;
     /// none of its rows were added.
     #[snafu(display(
@@ -438,6 +448,21 @@ pub enum Error {
 impl From<CatalogError> for Error {
     fn from(source: CatalogError) -> Self {
         Error::Catalog { source }
+    }
+}
+
+impl Error {
+    /// Whether this is `DataFusion` running out of memory, under whatever context
+    /// wraps it.
+    pub(crate) fn is_resources_exhausted(&self) -> bool {
+        matches!(
+            self,
+            Self::DataFusion { source }
+                if matches!(
+                    source.find_root(),
+                    datafusion_common::DataFusionError::ResourcesExhausted(_)
+                )
+        )
     }
 }
 
@@ -3279,6 +3304,7 @@ mod tests {
                 statistics_blob: vec![1, 2, 3],
                 num_rows: 1,
                 ndv_sketches: None,
+                sketched_files: Vec::new(),
                 num_rows_exact: true,
             })
             .await

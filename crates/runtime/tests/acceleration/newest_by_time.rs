@@ -125,7 +125,7 @@ async fn load_with(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: mode.clone(),
+        mode: Some(mode.clone()),
         refresh_mode: Some(refresh),
         refresh_append_overlap: Some("7d".to_string()),
         params: (!params.is_empty()).then(|| Params::from_string_map(params)),
@@ -422,8 +422,7 @@ async fn an_append_with_pk_conflict_detection_none_loads() {
                         let mut params = acceleration
                             .params
                             .as_ref()
-                            .map(Params::as_string_map)
-                            .unwrap_or_default();
+                            .map_or_default(Params::as_string_map);
                         params.insert(
                             "cayenne_pk_conflict_detection".to_string(),
                             "none".to_string(),
@@ -638,7 +637,7 @@ async fn a_synchronized_child_keeps_the_same_versions_as_its_parent() {
             parent.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 params: Some(Params::from_string_map(
                     [

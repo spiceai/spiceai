@@ -127,7 +127,10 @@ mod metrics_server;
 pub mod model;
 pub mod opentelemetry;
 pub mod opentelemetry_logs;
+pub mod opentelemetry_profiles;
 pub mod opentelemetry_store;
+pub mod opentelemetry_traces;
+pub mod otlp_datasets;
 mod otlp_staging;
 // Moved to `runtime-otel-push`; re-exported so `runtime::otel_push_exporter` still resolves.
 pub use runtime_otel_push as otel_push_exporter;
@@ -251,6 +254,10 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    /// An embeddings route that the Spicepod sets up wrong. Each problem says what to change.
+    #[snafu(display("{problems}"))]
+    InvalidEmbeddingRoute { problems: String },
+
     #[snafu(display("Failed to initialize LLM tool: {source}"))]
     UnableToInitializeLlmTool {
         source: Box<dyn std::error::Error + Send + Sync>,
@@ -258,7 +265,7 @@ pub enum Error {
 
     #[snafu(display(
         "Unknown data connector '{data_connector}'.{}{} For details, visit: https://spiceai.org/docs/components/data-connectors",
-        suggestion.as_ref().map(|s| format!(" Did you mean '{s}'?")).unwrap_or_default(),
+        suggestion.as_ref().map_or_default(|s| format!(" Did you mean '{s}'?")),
         if available.is_empty() { String::new() } else { format!(" Available: {}.", available.join(", ")) },
     ))]
     UnknownDataConnector {
@@ -269,7 +276,7 @@ pub enum Error {
 
     #[snafu(display(
         "Unknown catalog connector '{catalog_connector}'.{}{} For details, visit: https://spiceai.org/docs/components/catalogs",
-        suggestion.as_ref().map(|s| format!(" Did you mean '{s}'?")).unwrap_or_default(),
+        suggestion.as_ref().map_or_default(|s| format!(" Did you mean '{s}'?")),
         if available.is_empty() { String::new() } else { format!(" Available: {}.", available.join(", ")) },
     ))]
     UnknownCatalogConnector {
@@ -510,10 +517,7 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Dataset names should not include a catalog. Unexpected '{}' in '{}'. Remove '{}' from the dataset name and try again.",
-        catalog,
-        name,
-        catalog,
+        "Dataset names should not include a catalog. Unexpected '{catalog}' in '{name}'. Remove '{catalog}' from the dataset name and try again."
     ))]
     DatasetNameIncludesCatalog { catalog: Arc<str>, name: Arc<str> },
 
@@ -524,6 +528,18 @@ pub enum Error {
     PermanentDatasetFailure {
         dataset: TableReference,
         reason: String,
+    },
+
+    #[snafu(display("{}", status::dataset_waiting_for_arrival_message(&dataset.to_string(), configured_address)))]
+    ReplicaTableNotArrived {
+        dataset: TableReference,
+        configured_address: String,
+    },
+
+    #[snafu(display("Failed to load dataset '{dataset}' (cayenne): {source}"))]
+    StoredReplicaTable {
+        dataset: TableReference,
+        source: data_accelerator_api::StoredReplicaTableError,
     },
 
     #[snafu(display(
@@ -668,10 +684,8 @@ pub enum Error {
         name: String,
     },
 
-    #[snafu(display(
-        "Failed to infer the worker type for the worker '{name}'. Ensure the worker has a valid configuration, and try again. For details, visit: https://spiceai.org/docs/components/workers"
-    ))]
-    FailedToInferWorkerType { name: String },
+    #[snafu(display("{message}"))]
+    InvalidWorker { message: String },
 
     #[snafu(display(
         "Dataset {dataset_name}: acceleration is required for full text search. Ensure the dataset has an acceleration configuration, and try again. For details, visit: https://spiceai.org/docs/reference/spicepod/datasets#acceleration"
@@ -716,6 +730,8 @@ const CLUSTER_INTERNAL_SERVER: &str = "cluster_internal_server";
 const PUBLISHER_SERVER: &str = "publisher_server";
 const CLUSTER_SCHEDULER_REGISTRY: &str = "cluster_scheduler_registry";
 const CLUSTER_PARTITION_ASSIGNMENT_TASK: &str = "cluster_partition_assignment_task";
+#[cfg(feature = "models")]
+const CLUSTER_MODEL_PLACER: &str = "cluster_model_placer";
 const HTTP_SERVER: &str = "http_server";
 const METRICS_SERVER: &str = "metrics_server";
 const FLIGHT_SERVER: &str = "flight_server";
@@ -872,6 +888,8 @@ pub struct Runtime {
     /// an instance that does not write such a dataset stages its writes for
     /// the instance that does.
     cayenne_vnext: bool,
+    /// The `runtime.zero_data_retention` this process started with. A reload does not change it.
+    zero_data_retention: spicepod::component::runtime::ZeroDataRetention,
 }
 
 impl Debug for Runtime {
@@ -970,6 +988,12 @@ impl Runtime {
         self.llm_runtime_stores.completion_llms()
     }
 
+    /// Each chat model without its runtime tools, by name: what a route sends requests to.
+    #[must_use]
+    pub fn chat_models_without_tools(&self) -> Arc<RwLock<LLMChatCompletionsModelStore>> {
+        self.llm_runtime_stores.chat_models_without_tools()
+    }
+
     #[must_use]
     pub fn evaluate_models(&self) -> Arc<RwLock<crate::model::EvaluateModelStore>> {
         self.llm_runtime_stores.evaluate_models()
@@ -1009,7 +1033,7 @@ impl Runtime {
         );
         let through_chat = match &own {
             Err(Refusal::Unsupported(found)) => found.has(Capability::Chat),
-            // A worker router serves chat completions without a capability entry of its own.
+            // A chat model may have no capability entry.
             Err(Refusal::NotFound) => true,
             Ok(_) | Err(Refusal::Unavailable) => false,
         };
@@ -1023,7 +1047,7 @@ impl Runtime {
     }
 
     /// The models `/v1/responses` serves: those [`Self::responses_model`] answers for, of the
-    /// models and the worker routers that serve chat completions.
+    /// models and routes that serve chat completions.
     pub async fn responses_supported_model_names(&self) -> HashSet<String> {
         let names: HashSet<String> = {
             let capabilities = self.llm_runtime_stores.capabilities();
@@ -1091,12 +1115,24 @@ impl Runtime {
         Arc::clone(&self.accelerator_engine_registry)
     }
 
+    /// Whether `runtime.params.cayenne_vnext` is `enabled`, so file
+    /// accelerations keep their state in the object-native metastore.
+    pub(crate) fn cayenne_vnext(&self) -> bool {
+        self.cayenne_vnext
+    }
+
     /// Whether this instance serves `PublisherService` on its internal port,
     /// so other instances can send it staged batches of the datasets it
     /// writes. Only with `runtime.params.cayenne_vnext: enabled`, then see
     /// [`staged_ingest::serves_publisher`]: only an instance that shares
     /// state through `runtime.state.location` is sent batches. Staging and
     /// committing its own batches does not depend on it.
+    /// The `runtime.zero_data_retention` this process started with.
+    #[must_use]
+    pub fn zero_data_retention(&self) -> spicepod::component::runtime::ZeroDataRetention {
+        self.zero_data_retention
+    }
+
     pub(crate) fn serves_publisher(&self) -> bool {
         self.cayenne_vnext
             && staged_ingest::serves_publisher(
@@ -1147,6 +1183,16 @@ impl Runtime {
         Arc::clone(&self.schedulers)
     }
 
+    /// Wakes the model placer of a scheduler, to place the app's models again.
+    pub(crate) fn wake_model_placer(&self) {
+        if let Some(DistributedNode::Scheduler {
+            executor_registry, ..
+        }) = self.distributed.as_ref()
+        {
+            executor_registry.wake_model_placer();
+        }
+    }
+
     #[must_use]
     pub fn scheduler_peers(&self) -> Option<Arc<RwLock<SchedulerPeers>>> {
         match self.distributed.as_ref() {
@@ -1164,6 +1210,91 @@ impl Runtime {
             }) => Some(Arc::clone(partition_assignments)),
             _ => None,
         }
+    }
+
+    /// Where the scheduler placed `model` on this executor, if it did. `None` on a process
+    /// that is no cluster executor.
+    #[must_use]
+    pub fn model_placement(
+        &self,
+        model: &str,
+    ) -> Option<crate::cluster::model_placement::ModelPlacement> {
+        self.model_placements()?.get(model)
+    }
+
+    /// The models the scheduler placed on this executor. `None` on a process that is no cluster
+    /// executor.
+    fn model_placements(&self) -> Option<&crate::cluster::model_placement::ModelPlacements> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Executor {
+                model_placements, ..
+            }) => Some(model_placements),
+            _ => None,
+        }
+    }
+
+    /// The models the scheduler placed on this executor, shared with the Flight server that
+    /// serves the scheduler's forwarded requests. `None` on a process that is no cluster
+    /// executor.
+    #[cfg(feature = "models")]
+    pub(crate) fn model_placements_handle(
+        &self,
+    ) -> Option<Arc<crate::cluster::model_placement::ModelPlacements>> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Executor {
+                model_placements, ..
+            }) => Some(Arc::clone(model_placements)),
+            _ => None,
+        }
+    }
+
+    /// The executors connected to this scheduler. `None` on a process that is no cluster
+    /// scheduler.
+    pub(crate) fn scheduler_executor_registry(
+        &self,
+    ) -> Option<Arc<runtime_cluster::ExecutorRegistry>> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Scheduler {
+                executor_registry, ..
+            }) => Some(Arc::clone(executor_registry)),
+            _ => None,
+        }
+    }
+
+    /// Whether this node forwards each request for `model` in place of loading its weights: a
+    /// scheduler to the executor that holds it as rank 0, and an executor to the scheduler.
+    #[must_use]
+    pub(crate) fn forwards_model(&self, model: &str) -> bool {
+        self.llm_runtime_stores.forwarded().read().contains(model)
+    }
+
+    /// On a cluster scheduler, the placement of each model it forwards to the executors: each
+    /// rank, with the executor that reports holding it and its state. Empty on any other node.
+    #[must_use]
+    pub fn forwarded_model_placements(
+        &self,
+    ) -> HashMap<String, runtime_api_types::v1::ModelPlacement> {
+        #[cfg(feature = "models")]
+        if let Some(registry) = self.scheduler_executor_registry() {
+            let forwarded = self.llm_runtime_stores.forwarded().read().clone();
+            return forwarded
+                .into_iter()
+                .filter_map(|model| {
+                    let group = registry.model_group(&model)?;
+                    let ranks = group
+                        .ranks
+                        .iter()
+                        .map(|rank| runtime_api_types::v1::ModelRank {
+                            rank: u64::try_from(rank.rank).unwrap_or(u64::MAX),
+                            executor: rank.executor.clone(),
+                            status: rank.state().as_str().to_string(),
+                        })
+                        .collect();
+                    Some((model, runtime_api_types::v1::ModelPlacement { ranks }))
+                })
+                .collect();
+        }
+        HashMap::new()
     }
 
     /// Returns the executor outbound broadcaster used to send
@@ -1295,7 +1426,7 @@ impl Runtime {
         for (table_name, partitions) in &new_partitions {
             let table_ref = TableReference::parse_str(table_name)
                 .resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA);
-            let current_partitions = prospective.entry(table_ref.clone()).or_default();
+            let current_partitions = prospective.entry(table_ref).or_default();
             for partition_bytes in partitions {
                 let partition_expr = ::datafusion_expr::Expr::from_bytes_with_ctx(
                     partition_bytes,
@@ -1374,8 +1505,7 @@ impl Runtime {
         };
         let assigned: HashSet<Vec<u8>> = assignments
             .get(&table)
-            .map(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name))
-            .unwrap_or_default()
+            .map_or_default(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name))
             .into_iter()
             .collect();
         if loaded.into_iter().collect::<HashSet<_>>() == assigned {
@@ -1407,8 +1537,7 @@ impl Runtime {
         let loaded: HashSet<&Expr> = loaded.iter().collect();
         let assigned: HashSet<&Expr> = current
             .get(&table)
-            .map(|exprs| exprs.iter().collect())
-            .unwrap_or_default();
+            .map_or_default(|exprs| exprs.iter().collect());
         if loaded == assigned {
             return Ok(());
         }
@@ -1496,8 +1625,7 @@ impl Runtime {
         // key so the encoding is deterministic across re-serialization.
         let partition_expr_bytes: Vec<Vec<u8>> = assignments
             .get(&table)
-            .map(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name))
-            .unwrap_or_default();
+            .map_or_default(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name));
 
         if let (Some(broadcaster), Some(load)) = (broadcaster, load) {
             // Send the ack even when `partition_expr_bytes` is empty — a
@@ -1925,8 +2053,7 @@ impl Runtime {
                     Arc::new(move || {
                         metrics_reader_for_collector
                             .as_ref()
-                            .map(telemetry::metrics_reader::MetricsReader::collect_otlp)
-                            .unwrap_or_default()
+                            .map_or_default(telemetry::metrics_reader::MetricsReader::collect_otlp)
                     });
                 (
                     fut,

@@ -22,13 +22,15 @@ use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, LazyLock};
 use std::time::SystemTime;
 
-use opentelemetry::trace::SpanId;
+use opentelemetry::{KeyValue, Value, trace::SpanId};
 use opentelemetry_sdk::{
+    Resource,
     error::{OTelSdkError, OTelSdkResult},
     trace::{SpanData, SpanExporter},
 };
 use spicepod::component::runtime::{
     TaskHistoryCapturedContext, TaskHistoryCapturedOutput, TaskHistoryCapturedPlan,
+    ZeroDataRetention,
 };
 
 use runtime_query_engine::query_engine::{QueryEngine, QueryRequest};
@@ -102,6 +104,8 @@ pub struct TaskHistoryExporter {
     /// Retention dependency rules consulted during the batch retention
     /// decision. See [`SpanRetention`].
     retentions: Vec<Arc<dyn SpanRetention>>,
+    /// Under `runtime.zero_data_retention: enabled`, a row keeps metadata only: see [`redact_for_zero_retention`].
+    zero_data_retention: bool,
 }
 
 impl Debug for TaskHistoryExporter {
@@ -130,7 +134,23 @@ impl TaskHistoryExporter {
             node_id,
             transforms: Vec::new(),
             retentions: Vec::new(),
+            zero_data_retention: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_zero_data_retention(mut self, zero_data_retention: ZeroDataRetention) -> Self {
+        self.zero_data_retention = zero_data_retention.is_enabled();
+        self
+    }
+
+    /// `value` as this exporter stores it for `task`: `[redacted]` for every task under zero
+    /// retention, otherwise as `captured_context` says.
+    fn shape_content(&self, task: &str, value: Arc<str>) -> Arc<str> {
+        if self.zero_data_retention {
+            return redact_for_zero_retention(value);
+        }
+        Self::process_context_payload(&self.captured_context, task, value)
     }
 
     /// Append a [`SpanTransform`] that will run on every `SpanData`
@@ -192,12 +212,7 @@ impl TaskHistoryExporter {
     fn error_message(events: &[opentelemetry::trace::Event]) -> Option<Arc<str>> {
         events
             .iter()
-            .find(|event| {
-                event
-                    .attributes
-                    .iter()
-                    .any(|kv| kv.key.as_str() == "level" && kv.value.as_str() == "ERROR")
-            })
+            .find(|event| is_error_event(event))
             .map(|event| Self::truncate_context_payload(event.name.clone().into()))
     }
 
@@ -402,8 +417,7 @@ impl TaskHistoryExporter {
                 Some(span.parent_span_id.to_string().into())
             };
         let task: Arc<str> = extract_attr!(span, "task_override").unwrap_or(span.name.into());
-        let input: Arc<str> = Self::process_context_payload(
-            &self.captured_context,
+        let input: Arc<str> = self.shape_content(
             task.as_ref(),
             span.attributes
                 .iter()
@@ -439,11 +453,21 @@ impl TaskHistoryExporter {
         let execution_duration_ms = end_time
             .duration_since(start_time)
             .map_or(0.0, |duration| duration.as_secs_f64() * 1000.0);
-        let error_message = Self::error_message(&span.events);
+        let error_message = Self::error_message(&span.events).map(|message| {
+            if self.zero_data_retention {
+                redact_for_zero_retention(message)
+            } else {
+                message
+            }
+        });
+        let keeps_label = |key: &str| {
+            filter_event_keys(key)
+                && !(self.zero_data_retention && ZERO_RETENTION_LABELS.contains(&key))
+        };
         let mut labels: HashMap<Arc<str>, Arc<str>> = span
             .attributes
             .iter()
-            .filter(|kv| filter_event_keys(kv.key.as_str()))
+            .filter(|kv| keeps_label(kv.key.as_str()))
             .map(|kv| (kv.key.as_str().into(), kv.value.as_str().into()))
             .collect();
 
@@ -455,7 +479,7 @@ impl TaskHistoryExporter {
                 event
                     .attributes
                     .iter()
-                    .filter(|kv| filter_event_keys(kv.key.as_str()))
+                    .filter(|kv| keeps_label(kv.key.as_str()))
                     .map(|kv| (kv.key.as_str().into(), kv.value.as_str().into()))
             })
             .collect();
@@ -482,9 +506,7 @@ impl TaskHistoryExporter {
             .map(|output| {
                 Self::process_output(&self.captured_output, task.as_ref(), output, plan_capture)
             })
-            .map(|output| {
-                Self::process_context_payload(&self.captured_context, task.as_ref(), output)
-            });
+            .map(|output| self.shape_content(task.as_ref(), output));
 
         // Remove trace_id and parent_id from `labels`, if they exist (no issue if they don't).
         labels.remove(&Into::<Arc<str>>::into("trace_id"));
@@ -604,6 +626,156 @@ impl SpanExporter for TaskHistoryExporter {
     }
 }
 
+/// Whether `event` reports an error: its name is the error's message.
+fn is_error_event(event: &opentelemetry::trace::Event) -> bool {
+    event
+        .attributes
+        .iter()
+        .any(|kv| kv.key.as_str() == "level" && kv.value.as_str() == "ERROR")
+}
+
+/// The span and event attributes that hold what a task was given or produced: the `input` and
+/// `captured_output` that fill the columns of the same names, and the [`SENSITIVE_LABELS`] the
+/// `task_history` table leaves out.
+fn is_context_key(key: &str) -> bool {
+    matches!(key, "input" | "captured_output") || SENSITIVE_LABELS.contains(&key)
+}
+
+/// A [`SpanExporter`] that shapes the content of each span as `captured_context` says, in the
+/// same way the `task_history` table does, before it hands the batch to `E`.
+///
+/// The `task_history` exporter shapes content when it converts a span to a row, so a span sent
+/// to any other exporter (Zipkin, OTLP) would carry the prompts, search queries and model
+/// output that `captured_context` is set to keep out. Wrap every such exporter in this one.
+/// A task outside `captured_context` (SQL text, plans) is passed on as it is, as in the table.
+#[derive(Debug)]
+pub struct ContextShapedSpanExporter<E> {
+    exporter: E,
+    captured_context: TaskHistoryCapturedContext,
+    zero_data_retention: bool,
+}
+
+impl<E: SpanExporter> ContextShapedSpanExporter<E> {
+    pub fn new(exporter: E, captured_context: TaskHistoryCapturedContext) -> Self {
+        Self {
+            exporter,
+            captured_context,
+            zero_data_retention: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_zero_data_retention(mut self, zero_data_retention: ZeroDataRetention) -> Self {
+        self.zero_data_retention = zero_data_retention.is_enabled();
+        self
+    }
+
+    /// Under zero retention a span keeps its name, timing and status: every content attribute
+    /// and error message is `[redacted]`, whatever the task.
+    fn shape_zero_retention(span: &mut SpanData) {
+        for event in span
+            .events
+            .events
+            .iter_mut()
+            .filter(|event| is_error_event(event))
+        {
+            event.name = REDACTED_TASK_HISTORY_VALUE.into();
+        }
+        let redact = |attributes: &mut [KeyValue]| {
+            for kv in attributes.iter_mut().filter(|kv| {
+                is_context_key(kv.key.as_str()) || ZERO_RETENTION_LABELS.contains(&kv.key.as_str())
+            }) {
+                let value: Arc<str> = kv.value.as_str().into();
+                if !value.is_empty() {
+                    kv.value = Value::String(REDACTED_TASK_HISTORY_VALUE.into());
+                }
+            }
+        };
+        redact(&mut span.attributes);
+        for event in &mut span.events.events {
+            redact(&mut event.attributes);
+        }
+    }
+
+    fn shape(captured_context: &TaskHistoryCapturedContext, span: &mut SpanData) {
+        // An error's message is cut as the table cuts it, whatever `captured_context` is: the
+        // message can quote a value the task computed.
+        for event in span
+            .events
+            .events
+            .iter_mut()
+            .filter(|event| is_error_event(event))
+        {
+            let message = TaskHistoryExporter::truncate_context_payload(event.name.as_ref().into());
+            if message.as_ref() != event.name.as_ref() {
+                event.name = message.as_ref().to_owned().into();
+            }
+        }
+        if matches!(captured_context, TaskHistoryCapturedContext::Full) {
+            return;
+        }
+        let task: Arc<str> =
+            extract_attr!(span, "task_override").unwrap_or_else(|| span.name.as_ref().into());
+        Self::shape_attributes(captured_context, &task, &mut span.attributes);
+        for event in &mut span.events.events {
+            Self::shape_attributes(captured_context, &task, &mut event.attributes);
+        }
+    }
+
+    fn shape_attributes(
+        captured_context: &TaskHistoryCapturedContext,
+        task: &str,
+        attributes: &mut [KeyValue],
+    ) {
+        for kv in attributes
+            .iter_mut()
+            .filter(|kv| is_context_key(kv.key.as_str()))
+        {
+            let value: Arc<str> = kv.value.as_str().into();
+            let shaped = TaskHistoryExporter::process_context_payload(
+                captured_context,
+                task,
+                Arc::clone(&value),
+            );
+            if shaped != value {
+                kv.value = Value::String(shaped.as_ref().to_owned().into());
+            }
+        }
+    }
+}
+
+impl<E: SpanExporter> SpanExporter for ContextShapedSpanExporter<E> {
+    fn export(
+        &self,
+        mut batch: Vec<SpanData>,
+    ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+        for span in &mut batch {
+            if self.zero_data_retention {
+                Self::shape_zero_retention(span);
+            } else {
+                Self::shape(&self.captured_context, span);
+            }
+        }
+        self.exporter.export(batch)
+    }
+
+    fn shutdown_with_timeout(&self, timeout: std::time::Duration) -> OTelSdkResult {
+        self.exporter.shutdown_with_timeout(timeout)
+    }
+
+    fn shutdown(&self) -> OTelSdkResult {
+        self.exporter.shutdown()
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.exporter.force_flush()
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.exporter.set_resource(resource);
+    }
+}
+
 const AUTOGENERATED_LABELS: [&str; 12] = [
     "thread.id",
     "code.namespace",
@@ -621,6 +793,19 @@ const AUTOGENERATED_LABELS: [&str; 12] = [
 
 const SENSITIVE_LABELS: [&str; 2] = ["prompt", "metadata"];
 
+/// Labels that can carry request data and are kept out under `runtime.zero_data_retention: enabled`:
+/// the end-user identifier a client sends, and the SQL of a refresh.
+const ZERO_RETENTION_LABELS: [&str; 2] = ["user", "sql"];
+
+/// `[redacted]` in place of any content, so a row still shows that a value or an error was there.
+fn redact_for_zero_retention(value: Arc<str>) -> Arc<str> {
+    if value.is_empty() {
+        value
+    } else {
+        Arc::clone(&REDACTED_TASK_HISTORY_VALUE_ARC)
+    }
+}
+
 /// Filters out auto-generated attributes by the tracing/OpenTelemetry instrumentation appearing as labels
 fn filter_event_keys(event_key: &str) -> bool {
     !AUTOGENERATED_LABELS.contains(&event_key) && !SENSITIVE_LABELS.contains(&event_key)
@@ -629,11 +814,25 @@ fn filter_event_keys(event_key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        REDACTED_TASK_HISTORY_VALUE, TRUNCATED_TASK_HISTORY_CONTEXT_CHARS,
-        TRUNCATED_TASK_HISTORY_CONTEXT_SUFFIX, TaskHistoryExporter,
+        ContextShapedSpanExporter, REDACTED_TASK_HISTORY_VALUE,
+        TRUNCATED_TASK_HISTORY_CONTEXT_CHARS, TRUNCATED_TASK_HISTORY_CONTEXT_SUFFIX,
+        TaskHistoryExporter,
     };
-    use spicepod::component::runtime::{TaskHistoryCapturedContext, TaskHistoryCapturedOutput};
+    use opentelemetry::trace::{
+        Event, SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceId, TraceState,
+    };
+    use opentelemetry::{InstrumentationScope, KeyValue};
+    use opentelemetry_sdk::{
+        error::OTelSdkResult,
+        trace::{SpanData, SpanEvents, SpanExporter, SpanLinks},
+    };
+    use runtime_query_engine::query_engine::QueryEngine;
+    use spicepod::component::runtime::{
+        TaskHistoryCapturedContext, TaskHistoryCapturedOutput, TaskHistoryCapturedPlan,
+        ZeroDataRetention,
+    };
     use std::sync::Arc;
+    use std::time::SystemTime;
 
     #[test]
     fn truncated_output_is_cut_outside_captured_context() {
@@ -805,5 +1004,293 @@ mod tests {
             Arc::<str>::from(REDACTED_TASK_HISTORY_VALUE),
             "an evaluation request must not reach task history unredacted"
         );
+    }
+
+    /// Records the batches a [`ContextShapedSpanExporter`] hands on.
+    #[derive(Debug, Clone, Default)]
+    struct Recording(Arc<std::sync::Mutex<Vec<SpanData>>>);
+
+    impl SpanExporter for Recording {
+        fn export(
+            &self,
+            batch: Vec<SpanData>,
+        ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+            self.0.lock().expect("lock").extend(batch);
+            async { Ok(()) }
+        }
+    }
+
+    fn span(name: &'static str, input: &str, captured_output: &str) -> SpanData {
+        let event_attributes = vec![KeyValue::new(
+            "captured_output",
+            captured_output.to_string(),
+        )];
+        let mut events = SpanEvents::default();
+        events.events = vec![Event::new(
+            "event",
+            SystemTime::UNIX_EPOCH,
+            event_attributes,
+            0,
+        )];
+        SpanData {
+            span_context: SpanContext::new(
+                TraceId::from(1),
+                SpanId::from(1),
+                TraceFlags::SAMPLED,
+                false,
+                TraceState::default(),
+            ),
+            parent_span_id: SpanId::INVALID,
+            parent_span_is_remote: false,
+            span_kind: SpanKind::Internal,
+            name: name.into(),
+            start_time: SystemTime::UNIX_EPOCH,
+            end_time: SystemTime::UNIX_EPOCH,
+            attributes: vec![
+                KeyValue::new("input", input.to_string()),
+                KeyValue::new("model", "gpt"),
+                KeyValue::new("prompt", input.to_string()),
+            ],
+            dropped_attributes_count: 0,
+            events,
+            links: SpanLinks::default(),
+            status: Status::Unset,
+            instrumentation_scope: InstrumentationScope::builder("test").build(),
+        }
+    }
+
+    async fn exported(captured_context: TaskHistoryCapturedContext, span: SpanData) -> SpanData {
+        let recording = Recording::default();
+        ContextShapedSpanExporter::new(recording.clone(), captured_context)
+            .export(vec![span])
+            .await
+            .expect("export");
+        recording.0.lock().expect("lock").remove(0)
+    }
+
+    fn attribute(attributes: &[KeyValue], key: &str) -> String {
+        attributes
+            .iter()
+            .find(|kv| kv.key.as_str() == key)
+            .map_or_else(
+                || panic!("no attribute '{key}'"),
+                |kv| kv.value.as_str().into_owned(),
+            )
+    }
+
+    /// Under `redacted` a span sent to another exporter holds neither a prompt nor the model's
+    /// output: not in its attributes, and not in its events (which OTLP exports whole).
+    #[tokio::test]
+    async fn a_redacted_span_exports_no_prompt_or_output() {
+        let span = exported(
+            TaskHistoryCapturedContext::Redacted,
+            span("ai", "ai('secret-value', 'model')", "secret-value-reply"),
+        )
+        .await;
+
+        for key in ["input", "prompt"] {
+            assert_eq!(
+                attribute(&span.attributes, key),
+                REDACTED_TASK_HISTORY_VALUE
+            );
+        }
+        assert_eq!(
+            attribute(&span.events.events[0].attributes, "captured_output"),
+            REDACTED_TASK_HISTORY_VALUE
+        );
+        assert_eq!(attribute(&span.attributes, "model"), "gpt", "not content");
+        assert!(
+            !format!("{span:?}").contains("secret-value"),
+            "no content may survive in {span:?}"
+        );
+    }
+
+    fn with_content(mut span: SpanData) -> SpanData {
+        span.attributes
+            .push(KeyValue::new("user", "end-user@example.com"));
+        span.attributes
+            .push(KeyValue::new("sql", "SELECT 'secret-value'"));
+        span.events.events.push(Event::new(
+            "failed on secret-value",
+            SystemTime::UNIX_EPOCH,
+            vec![KeyValue::new("level", "ERROR")],
+            0,
+        ));
+        span
+    }
+
+    const TASKS_OUTSIDE_CAPTURED_CONTEXT: [&str; 4] =
+        ["sql_query", "plan", "ballista_stage", "ai_decide"];
+
+    /// Under zero retention a row keeps metadata only, for every task type: SQL and plans
+    /// included, which `captured_context` does not cover.
+    #[tokio::test]
+    async fn a_zero_retention_row_keeps_no_content_for_any_task() {
+        let df: Arc<dyn QueryEngine> = Arc::new(
+            crate::datafusion::builder::DataFusionBuilder::new(
+                runtime_status::RuntimeStatus::new(),
+                Arc::new(crate::dataaccelerator::AcceleratorEngineRegistry::default()),
+                tokio::runtime::Handle::current(),
+            )
+            .build(),
+        );
+        let exporter = TaskHistoryExporter::new(
+            df,
+            TaskHistoryCapturedOutput::Truncated,
+            TaskHistoryCapturedContext::Full,
+            None,
+            TaskHistoryCapturedPlan::None,
+            None,
+            None,
+        )
+        .with_zero_data_retention(ZeroDataRetention::Enabled);
+
+        for task in TASKS_OUTSIDE_CAPTURED_CONTEXT
+            .into_iter()
+            .chain(["ai", "ai_completion"])
+        {
+            let row = exporter.span_to_task_span(with_content(span(
+                task,
+                "SELECT ai('secret-value')",
+                "secret-value-reply",
+            )));
+
+            assert_eq!(row.input.as_ref(), REDACTED_TASK_HISTORY_VALUE, "{task}");
+            assert_eq!(
+                row.error_message.as_deref(),
+                Some(REDACTED_TASK_HISTORY_VALUE),
+                "{task}: an error is recorded without its text"
+            );
+            assert_eq!(
+                row.labels.get("model").map(AsRef::as_ref),
+                Some("gpt"),
+                "{task}"
+            );
+            for key in ["user", "sql", "prompt"] {
+                assert!(!row.labels.contains_key(key), "{task}: label {key}");
+            }
+            let kept = format!(
+                "{:?} {:?} {:?} {:?}",
+                row.input, row.captured_output, row.error_message, row.labels
+            );
+            assert!(
+                !kept.contains("secret-value"),
+                "{task}: no content may survive in {kept}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_standard_row_keeps_sql_text_as_before() {
+        let df: Arc<dyn QueryEngine> = Arc::new(
+            crate::datafusion::builder::DataFusionBuilder::new(
+                runtime_status::RuntimeStatus::new(),
+                Arc::new(crate::dataaccelerator::AcceleratorEngineRegistry::default()),
+                tokio::runtime::Handle::current(),
+            )
+            .build(),
+        );
+        let exporter = TaskHistoryExporter::new(
+            df,
+            TaskHistoryCapturedOutput::None,
+            TaskHistoryCapturedContext::Redacted,
+            None,
+            TaskHistoryCapturedPlan::None,
+            None,
+            None,
+        );
+        let row = exporter.span_to_task_span(span("sql_query", "SELECT 1", ""));
+        assert_eq!(row.input.as_ref(), "SELECT 1");
+    }
+
+    /// Under zero retention a span sent to another exporter keeps no content for any task.
+    #[tokio::test]
+    async fn a_zero_retention_span_exports_no_content_for_any_task() {
+        for task in TASKS_OUTSIDE_CAPTURED_CONTEXT.into_iter().chain(["ai"]) {
+            let recording = Recording::default();
+            ContextShapedSpanExporter::new(recording.clone(), TaskHistoryCapturedContext::Full)
+                .with_zero_data_retention(ZeroDataRetention::Enabled)
+                .export(vec![with_content(span(
+                    task,
+                    "SELECT ai('secret-value')",
+                    "secret-value-reply",
+                ))])
+                .await
+                .expect("export");
+            let span = recording.0.lock().expect("lock").remove(0);
+
+            for key in ["input", "prompt", "user", "sql"] {
+                assert_eq!(
+                    attribute(&span.attributes, key),
+                    REDACTED_TASK_HISTORY_VALUE,
+                    "{task}: {key}"
+                );
+            }
+            assert_eq!(attribute(&span.attributes, "model"), "gpt", "{task}");
+            assert!(
+                !format!("{span:?}").contains("secret-value"),
+                "{task}: no content may survive in {span:?}"
+            );
+        }
+    }
+
+    /// An error's message is cut to the length the table cuts it to, under every setting.
+    #[tokio::test]
+    async fn an_exported_error_message_is_cut_as_the_table_cuts_it() {
+        let long = "x".repeat(2 * TRUNCATED_TASK_HISTORY_CONTEXT_CHARS);
+        for captured_context in [
+            TaskHistoryCapturedContext::Redacted,
+            TaskHistoryCapturedContext::Truncated,
+            TaskHistoryCapturedContext::Full,
+        ] {
+            let mut with_error = span("ai", "input", "");
+            with_error.events.events.push(Event::new(
+                long.clone(),
+                SystemTime::UNIX_EPOCH,
+                vec![KeyValue::new("level", "ERROR")],
+                0,
+            ));
+            with_error.events.events.push(Event::new(
+                "short message",
+                SystemTime::UNIX_EPOCH,
+                vec![KeyValue::new("level", "INFO")],
+                0,
+            ));
+
+            let exported = exported(captured_context.clone(), with_error).await;
+
+            let cut = &exported.events.events[1].name;
+            assert!(
+                cut.ends_with(TRUNCATED_TASK_HISTORY_CONTEXT_SUFFIX),
+                "{captured_context:?}: {cut}"
+            );
+            assert!(cut.len() < long.len());
+            assert_eq!(exported.events.events[2].name, "short message");
+        }
+    }
+
+    /// SQL text is outside `captured_context`, as in the `task_history` table.
+    #[tokio::test]
+    async fn a_redacted_span_exports_the_sql_text_whole() {
+        let span = exported(
+            TaskHistoryCapturedContext::Redacted,
+            span("sql_query", "SELECT 1", "rows"),
+        )
+        .await;
+        assert_eq!(attribute(&span.attributes, "input"), "SELECT 1");
+    }
+
+    #[tokio::test]
+    async fn a_truncated_span_is_cut_and_a_full_span_is_not() {
+        let long = "x".repeat(2 * TRUNCATED_TASK_HISTORY_CONTEXT_CHARS);
+
+        let truncated =
+            exported(TaskHistoryCapturedContext::Truncated, span("ai", &long, "")).await;
+        let input = attribute(&truncated.attributes, "input");
+        assert!(input.ends_with(TRUNCATED_TASK_HISTORY_CONTEXT_SUFFIX));
+        assert!(input.len() < long.len());
+
+        let full = exported(TaskHistoryCapturedContext::Full, span("ai", &long, "")).await;
+        assert_eq!(attribute(&full.attributes, "input"), long);
     }
 }

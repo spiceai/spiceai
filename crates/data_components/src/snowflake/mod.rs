@@ -166,12 +166,10 @@ fn information_schema_probe_sql(table_reference: &TableReference) -> String {
     let table = literal(table_reference.table());
     let schema_filter = table_reference
         .schema()
-        .map(|s| format!(" AND c.table_schema = {}", literal(s)))
-        .unwrap_or_default();
+        .map_or_default(|s| format!(" AND c.table_schema = {}", literal(s)));
     let catalog_filter = table_reference
         .catalog()
-        .map(|c| format!(" AND c.table_catalog = {}", literal(c)))
-        .unwrap_or_default();
+        .map_or_default(|c| format!(" AND c.table_catalog = {}", literal(c)));
 
     // When a catalog (database) is specified, qualify `information_schema` with it so
     // Snowflake can resolve the view even when the session has no current database set

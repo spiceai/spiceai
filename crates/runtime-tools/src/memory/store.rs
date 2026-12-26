@@ -36,6 +36,7 @@ const MAX_MEMORY_THOUGHT_BYTES: usize = 4 * 1024;
 const MAX_MEMORY_TOTAL_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct StoreMemoryParams {
     /// A list of details to persist
     thoughts: Vec<String>,

@@ -1,5 +1,5 @@
 name: duckdb-minimum-version
-duration: 1s
+duration: 6s
 description: >
   A `duckdb:` dataset needs DuckDB 1.5.2 or later on the host. With the 1.5.1
   library, the dataset goes to Error with a message that names 1.5.2 as the

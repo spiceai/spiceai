@@ -180,8 +180,7 @@ fn build_client(args: &CommonArgs) -> anyhow::Result<system_adapter_protocol::Cl
         let stdio_args = args
             .system_adapter_stdio_args
             .as_deref()
-            .map(|s| s.split_whitespace().map(str::to_string).collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|s| s.split_whitespace().map(str::to_string).collect::<Vec<_>>());
         let env: HashMap<String, String> = args.system_adapter_env.iter().cloned().collect();
         return system_adapter_protocol::Client::stdio(cmd, stdio_args, env)
             .map_err(|e| anyhow::anyhow!("failed to start stdio system adapter `{cmd}`: {e}"));

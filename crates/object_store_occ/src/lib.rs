@@ -49,6 +49,7 @@ use snafu::Snafu;
 
 pub use capabilities::{
     ConditionalWriteSupport, Enforcement, is_probe_object, probe_conditional_writes,
+    probe_conditional_writes_with_error,
 };
 pub use conditional::{ConditionalWriteError, Expected, conditional_put, refused_as_conflict};
 pub use immutable::put_immutable;

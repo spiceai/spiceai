@@ -1603,7 +1603,7 @@ async fn run_slt(ctx: &SessionContext, script: &str) {
         }
         if let Some(_types) = trimmed.strip_prefix("query ") {
             let sql = next_sql("", &mut lines);
-            let separator = lines.next().map(str::trim).unwrap_or_default();
+            let separator = lines.next().map_or_default(str::trim);
             assert_eq!(separator, "----", "query `{sql}` must be followed by ----");
             let mut expected = Vec::new();
             for row in lines.by_ref() {

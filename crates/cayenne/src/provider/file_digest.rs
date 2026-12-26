@@ -201,6 +201,7 @@ impl VortexWriteObserver for WrittenDigestObserver {
         _footer: &vortex::file::Footer,
         _partition: Option<&[datafusion::scalar::ScalarValue]>,
         digest: Option<u128>,
+        _e_tag: Option<&str>,
     ) {
         if let (Some(name), Some(hash)) = (file_path.filename(), digest) {
             self.digests.insert(&self.snapshot_id, name, hash);

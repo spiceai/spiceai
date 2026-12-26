@@ -34,7 +34,6 @@ use runtime_proto::rrf_nested_query::Query;
 use runtime_proto::udtf_args::Args;
 use runtime_search::full_text_udtf::TextSearchTableFunc;
 use runtime_search::rrf::ReciprocalRankFusion;
-use runtime_search::search_engine::ExplicitPrimaryKeys;
 use runtime_search::udtf::{DistanceMetric, TextSearchTableFuncArgs, VectorSearchTableFuncArgs};
 use search::provider::{SearchQueryProvider, UdtfSource};
 use std::fmt::Debug;
@@ -117,7 +116,9 @@ impl SpiceLogicalCodec {
             Args::VectorSearch(vector_args) => {
                 let udtf = VectorSearchTableFunc::new(
                     Arc::downgrade(&runtime.df),
-                    ExplicitPrimaryKeys::default(), // inferred from the table
+                    // The coordinator's configured keys (e.g. `row_id`), so executors break
+                    // score ties the same way.
+                    runtime.search_primary_keys.clone(),
                 );
                 let exprs = VectorSearchTableFuncArgs {
                     tbl: SqlTableReference::parse_str(&vector_args.table),

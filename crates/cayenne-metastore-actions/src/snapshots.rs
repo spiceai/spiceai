@@ -84,13 +84,17 @@ fn same_file(a: &FileEntry, b: &FileEntry) -> bool {
         min_seq: _,
         max_seq: _,
         digest,
+        e_tag,
         stats,
         partition,
+        // Never stored with an entry.
+        sketch_pending: _,
     } = a;
     *path == b.path
         && *rows == b.rows
         && *size == b.size
         && *digest == b.digest
+        && *e_tag == b.e_tag
         && *stats == b.stats
         && *partition == b.partition
 }
@@ -322,15 +326,6 @@ fn resolve_in(
     None
 }
 
-/// Whether `files` holds a row for `snapshot`.
-pub(crate) fn has_rows(files: &SharedMap<FileKey, Arc<FileEntry>>, snapshot: &str) -> bool {
-    let start: FileKey = (Arc::from(snapshot), Arc::from(""));
-    files
-        .range((Bound::Included(start), Bound::Unbounded))
-        .next()
-        .is_some_and(|((s, _), _)| s.as_ref() == snapshot)
-}
-
 /// The rows `files` holds for `snapshot`.
 pub(crate) fn rows_of(files: &SharedMap<FileKey, Arc<FileEntry>>, snapshot: &str) -> Manifest {
     let start: FileKey = (Arc::from(snapshot), Arc::from(""));
@@ -342,14 +337,6 @@ pub(crate) fn rows_of(files: &SharedMap<FileKey, Arc<FileEntry>>, snapshot: &str
 }
 
 impl TableState {
-    /// Whether the state keeps statistics for `snapshot`'s files: it is live,
-    /// or holds rows (staged). Statistics are a cache of those files; one
-    /// collected for a snapshot replaced or forgotten since is dropped.
-    #[must_use]
-    pub fn keeps_file_stats(&self, snapshot: &str) -> bool {
-        self.live_snapshots().contains(snapshot) || has_rows(&self.files, snapshot)
-    }
-
     /// The manifest of `snapshot`: its rows when it is live or staged, else
     /// its delta resolved through the chain of successors to a live snapshot.
     /// `None` for a snapshot the state does not hold (never written, or
@@ -461,27 +448,10 @@ impl TableState {
             .collect()
     }
 
-    /// Drops `snapshot`'s rows and statistics.
+    /// Drops `snapshot`'s rows.
     fn drop_rows(&mut self, snapshot: &Arc<str>) {
         for path in rows_of(&self.files, snapshot).into_keys() {
             self.files.remove(&(Arc::clone(snapshot), path));
-        }
-        self.drop_file_stats(snapshot);
-    }
-
-    /// Drops `snapshot`'s statistics.
-    pub(crate) fn drop_file_stats(&mut self, snapshot: &Arc<str>) {
-        let stats: Vec<FileKey> = self
-            .file_stats
-            .range((
-                Bound::Included((Arc::clone(snapshot), Arc::from(""))),
-                Bound::Unbounded,
-            ))
-            .take_while(|((s, _), _)| s == snapshot)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in stats {
-            self.file_stats.remove(&key);
         }
     }
 
@@ -989,12 +959,6 @@ mod tests {
                 "seed {seed} step {step}: rows for {snapshot}, which is not live"
             );
         }
-        for (snapshot, _) in table.file_stats.keys() {
-            assert!(
-                oracle.live.contains_key(snapshot.as_ref()),
-                "seed {seed} step {step}: statistics for {snapshot}, which is not live"
-            );
-        }
     }
 
     /// Runs one seeded history; returns how many replaced snapshots it made
@@ -1277,35 +1241,12 @@ mod tests {
                             );
                             // A refused record leaves no usable state: rebuild
                             // it from a checkpoint of the last committed one.
-                            state = last.clone();
+                            state = last;
                         }
                     }
                 }
-                // A scan's statistics for a live or replaced snapshot.
-                11 => {
-                    let snapshots: Vec<String> = oracle
-                        .live
-                        .keys()
-                        .chain(oracle.replaced.keys())
-                        .cloned()
-                        .collect();
-                    let snapshot = &snapshots[rng.below(snapshots.len())];
-                    commit(
-                        &mut state,
-                        vec![Action::new(Kind::SetFileStats(p::SetFileStats {
-                            table_id: TABLE.into(),
-                            stat: Some(p::FileStat {
-                                snapshot_id: snapshot.clone(),
-                                path: format!("stat-{step}"),
-                                size: 1,
-                                rows: 1,
-                                blob: None,
-                            }),
-                        }))],
-                    );
-                }
-                // Stage files and their statistics in a snapshot not yet live,
-                // then clear it, as a write that gives up does.
+                // Stage files in a snapshot not yet live, then clear it, as a
+                // write that gives up does.
                 13 => {
                     let staged = format!("staged{step}");
                     let path = format!("f{next_file}");
@@ -1313,19 +1254,6 @@ mod tests {
                     commit(
                         &mut state,
                         vec![add(&staged, vec![entry(&path, seq)], false)],
-                    );
-                    commit(
-                        &mut state,
-                        vec![Action::new(Kind::SetFileStats(p::SetFileStats {
-                            table_id: TABLE.into(),
-                            stat: Some(p::FileStat {
-                                snapshot_id: staged.clone(),
-                                path,
-                                size: 1,
-                                rows: 1,
-                                blob: None,
-                            }),
-                        }))],
                     );
                     commit(
                         &mut state,
@@ -1819,6 +1747,7 @@ mod tests {
     #[test]
     fn a_replaced_snapshot_keeps_its_own_files_without_statistics() {
         let with_stats = |path: &str, seq: i64| FileEntry {
+            e_tag: Some(format!("etag-{path}")),
             stats: Some(p::RecordedStats {
                 blob: prost::bytes::Bytes::from(format!("stats-{path}")),
                 schema: 7,
@@ -1874,6 +1803,16 @@ mod tests {
             s2.values().all(|e| e.stats.is_some()),
             "the live snapshot keeps every file's statistics"
         );
+        assert_eq!(s1["b"].e_tag.as_deref(), Some("etag-b"));
+        assert_eq!(s2["b"].e_tag, s1["b"].e_tag);
+        assert!(!super::same_file(
+            &s2["b"],
+            &FileEntry {
+                e_tag: None,
+                ..with_stats("b", 2)
+            }
+        ));
+        assert_replays(&state);
         // Everything else about a is kept.
         assert_eq!(
             *s1["a"],
@@ -2240,46 +2179,6 @@ mod tests {
             ]
         );
         assert_eq!(names(&state, "s1"), [("x".to_string(), 1)]);
-        assert_replays(&state);
-    }
-
-    /// Statistics a record stores for a snapshot it makes live and takes out
-    /// of the live set again are dropped with it, as a checkpoint drops them.
-    #[test]
-    fn statistics_of_a_snapshot_live_only_within_a_record_are_dropped() {
-        let mut state = DatasetState::default();
-        create(&mut state);
-        commit(
-            &mut state,
-            vec![
-                Action::new(Kind::SetGroup(p::SetGroup {
-                    table_id: TABLE.into(),
-                    snapshot_id: "s1".into(),
-                    seq: 1,
-                })),
-                Action::new(Kind::SetFileStats(p::SetFileStats {
-                    table_id: TABLE.into(),
-                    stat: Some(p::FileStat {
-                        snapshot_id: "s1".into(),
-                        path: "a".into(),
-                        size: 10,
-                        rows: 1,
-                        blob: None,
-                    }),
-                })),
-                Action::new(Kind::RemoveGroups(p::RemoveGroups {
-                    table_id: TABLE.into(),
-                    select: Select::Listed as i32,
-                    snapshot_ids: vec!["s1".into()],
-                    require_present: true,
-                })),
-            ],
-        );
-        assert!(
-            state.tables[TABLE].file_stats.is_empty(),
-            "{:?}",
-            state.tables[TABLE].file_stats.keys().collect::<Vec<_>>()
-        );
         assert_replays(&state);
     }
 

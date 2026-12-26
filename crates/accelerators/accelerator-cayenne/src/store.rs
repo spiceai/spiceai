@@ -21,18 +21,22 @@ use std::sync::Arc;
 
 use arrow::array::ArrayRef;
 use arrow_schema::SchemaRef;
+use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, WideningPlan, classify};
 use async_trait::async_trait;
 use cayenne::CayenneTransaction;
-use cayenne::{CayenneStagedAppend, CayenneTableProvider};
+use cayenne::{CayenneStagedAppend, CayenneTableProvider, transform_schema_for_vortex};
 use data_accelerator_api::store::BoxError;
 use data_accelerator_api::{
-    AcceleratedStore, EngineTransaction, PublishOutcome, StagedAppend, TransactionCommitError,
+    AcceleratedStore, AccelerationSource, EngineTransaction, PublishOutcome, StageBatchAs,
+    StagedAppend, StagedBatch, StagedBatchForm, StagedRowsBound, TransactionCommitError,
 };
 use datafusion::catalog::TableProvider;
 use datafusion::common::Statistics;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::runtime_env::RuntimeEnv;
+
+use crate::CayenneAccelerator;
 
 #[derive(Debug)]
 pub struct CayenneStore(pub Arc<CayenneTableProvider>);
@@ -69,6 +73,18 @@ impl AcceleratedStore for CayenneStore {
         self.0.refuses_work_until_reload()
     }
 
+    fn opened_before_takeover(&self) -> bool {
+        self.0.write_gate().opened_before_takeover()
+    }
+
+    fn reload_after_failed_change(&self) -> bool {
+        self.0.reload_after_failed_change()
+    }
+
+    async fn settle_before_replacement(&self) -> bool {
+        self.0.settle_before_replacement().await
+    }
+
     async fn begin_staged_append(
         &self,
         data: SendableRecordBatchStream,
@@ -86,30 +102,66 @@ impl AcceleratedStore for CayenneStore {
         self.0.stages_files()
     }
 
+    fn staged_rows_bound(&self) -> Option<StagedRowsBound> {
+        self.0.staged_rows_bound().map(|bound| StagedRowsBound {
+            max_rows: bound.max_rows,
+            max_bytes: bound.max_bytes,
+        })
+    }
+
     async fn stage_batch(
         &self,
         data: SendableRecordBatchStream,
         slice: &str,
         number: u64,
-    ) -> Result<Vec<u8>, BoxError> {
+        stage_as: StageBatchAs,
+        max_rows_bytes: usize,
+    ) -> Result<StagedBatch, BoxError> {
         let batch = self
             .0
-            .stage_append_files(
+            .stage_append(
                 data,
                 cayenne::provider::StagedBatchId {
                     slice: slice.to_string(),
                     number,
                 },
+                match stage_as {
+                    StageBatchAs::EngineChoice => cayenne::provider::StageAs::RowsWhenSmall,
+                    StageBatchAs::Rows => cayenne::provider::StageAs::Rows,
+                    StageBatchAs::Files => cayenne::provider::StageAs::Files,
+                },
+                max_rows_bytes,
             )
             .await?;
-        Ok(batch.encode())
+        let form = if batch.inline.is_some() {
+            StagedBatchForm::Rows
+        } else {
+            StagedBatchForm::Files
+        };
+        Ok(StagedBatch {
+            bytes: batch.encode(),
+            form,
+        })
     }
 
     async fn publish_staged_batch(&self, batch: &[u8]) -> Result<PublishOutcome, BoxError> {
-        staged_batch_outcome(match cayenne::provider::StagedBatch::decode(batch) {
+        let committed = match cayenne::provider::StagedBatch::decode(batch) {
             Ok(batch) => self.0.commit_staged_files(batch).await,
             Err(error) => Err(error),
-        })
+        };
+        // A table that handed the dataset over to its replacement refuses
+        // the batch before anything changed, and for nothing about the
+        // batch: sent again as it is, it commits through the replacement
+        // once that is the table the dataset's batches reach. So its sender
+        // is told to send it again, not to stage its rows again.
+        if matches!(
+            committed,
+            Err(cayenne::provider::Error::WriteConflict { .. })
+        ) && self.0.is_handed_over()
+        {
+            return Ok(PublishOutcome::NotPublisher);
+        }
+        staged_batch_outcome(committed)
     }
 
     fn is_durable_write_back(&self) -> bool {
@@ -159,6 +211,34 @@ impl AcceleratedStore for CayenneStore {
 
     fn table_schema(&self) -> SchemaRef {
         self.0.table_schema()
+    }
+
+    async fn evolve_schema(
+        &self,
+        plan: &WideningPlan,
+        source: &dyn AccelerationSource,
+    ) -> Result<(), BoxError> {
+        // The table stores what the engine makes of each source type: a type it cannot
+        // store is mapped, dropped or refused as the dataset says, as when the table was
+        // created and as registration evolves it.
+        let evolved = transform_schema_for_vortex(
+            plan.evolved_schema.as_ref(),
+            CayenneAccelerator::get_unsupported_type_action(source),
+        )?;
+        // The guard on key and partition columns is applied again by the live evolution.
+        let context = EvolutionContext {
+            constraint_columns: &[],
+        };
+        match classify(&self.0.table_schema(), &evolved, &context) {
+            SchemaEvolution::Identical => Ok(()),
+            SchemaEvolution::Widening(plan) => {
+                self.0.evolve_schema_live(&plan).await?;
+                Ok(())
+            }
+            SchemaEvolution::Incompatible { reason } => Err(Box::new(DataFusionError::Plan(
+                format!("the stored types cannot be widened in place: {reason}"),
+            ))),
+        }
     }
 
     fn runtime_env(&self) -> Arc<RuntimeEnv> {

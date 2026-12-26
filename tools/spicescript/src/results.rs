@@ -156,10 +156,7 @@ impl FailureResult {
         } else {
             format!(" {}", self.who)
         };
-        let query = self
-            .query
-            .map(|q| format!(" query {q}"))
-            .unwrap_or_default();
+        let query = self.query.map_or_default(|q| format!(" query {q}"));
         format!("{}{who} step {} {}{query}", self.run, self.step, self.what)
     }
 }
@@ -228,9 +225,9 @@ impl ScriptResult {
                     message: f.message.clone(),
                 })
                 .collect(),
-            no_longer_failing: verdict.map(|v| v.gone.clone()).unwrap_or_default(),
+            no_longer_failing: verdict.map_or_default(|v| v.gone.clone()),
             problems: problems.to_vec(),
-            notes: verdict.map(|v| v.notes.clone()).unwrap_or_default(),
+            notes: verdict.map_or_default(|v| v.notes.clone()),
             timings: report
                 .timings
                 .iter()

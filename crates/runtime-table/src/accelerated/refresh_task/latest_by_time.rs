@@ -1774,7 +1774,7 @@ mod tests {
             s.seed_into(&mut latest, seed).expect("seeds");
             s.latest = latest;
         }
-        let mut last = seed.map(|b| values(b)[0].clone()).unwrap_or_default();
+        let mut last = seed.map_or_default(|b| values(b)[0].clone());
         let mut total = Superseded::default();
         for b in batches {
             let (out, superseded) = s.select_counted(b).expect("selects");

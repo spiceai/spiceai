@@ -2,11 +2,11 @@
 
 Measures the Cayenne warm tier (local disk) as it ships: `object_store_cache::NodeCache`,
 bound to a location the way `spiced` binds it (`cayenne::disk_cache::DiskCacheBinding`:
-data files and deletion vectors are cached, everything else passes through),
+data files and deletion vectors are held in the warm tier, everything else passes through),
 in front of an object store. Every disk arm runs the shipped code; nothing in
-this crate models the cache.
+this crate models the warm tier.
 
-- `workload <kind>` drives the cache through its `ObjectStore` interface:
+- `workload <kind>` drives the warm tier through its `ObjectStore` interface:
   reads with `get_range`, uploads with `put` and multipart, so read-through and
   write-through both run as in `spiced`. Load is open loop at a fixed offered
   rate. One JSON line per phase.

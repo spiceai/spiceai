@@ -815,8 +815,7 @@ fn configured_full_text_search_columns(
         .filter(|store| store.enabled)
         .and_then(|store| store.engine.clone());
     let dataset_config_primary_key = full_text_search_config(&app_context.columns, table)
-        .map(|config| config.primary_key)
-        .unwrap_or_default();
+        .map_or_default(|config| config.primary_key);
 
     let mut configured = app_context
         .columns
@@ -1119,9 +1118,7 @@ fn dataset_context_from_schema(
         .map(|search| search.column.clone())
         .collect::<BTreeSet<_>>();
 
-    let app_columns = app_context
-        .map(|context| context.columns.as_slice())
-        .unwrap_or_default();
+    let app_columns = app_context.map_or_default(|context| context.columns.as_slice());
     let columns = schema
         .fields()
         .iter()
@@ -2602,8 +2599,7 @@ fn table_allowlist(
         .models
         .iter()
         .find(|m| m.name == model_name)
-        .map(|m| m.datasets.clone())
-        .unwrap_or_default();
+        .map_or_default(|m| m.datasets.clone());
 
     let table_allowlist = if model_datasets.is_empty() {
         None

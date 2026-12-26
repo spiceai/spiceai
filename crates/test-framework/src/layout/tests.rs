@@ -29,7 +29,7 @@ fn accelerated(name: &str, engine: &str, mode: Mode) -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some(engine.to_string()),
-        mode,
+        mode: Some(mode),
         ..Acceleration::default()
     });
     dataset
@@ -40,8 +40,7 @@ fn params(dataset: &Dataset) -> HashMap<String, String> {
         .acceleration
         .as_ref()
         .and_then(|acceleration| acceleration.params.as_ref())
-        .map(spicepod::param::Params::as_string_map)
-        .unwrap_or_default()
+        .map_or_default(spicepod::param::Params::as_string_map)
 }
 
 fn layout(s: &str) -> Layout {

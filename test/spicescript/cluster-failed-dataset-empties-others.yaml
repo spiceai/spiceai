@@ -1,5 +1,5 @@
 name: cluster-failed-dataset-empties-others
-duration: 39s
+duration: 10s
 description: >
   On a cluster, one dataset that cannot load (its source table does not
   exist) does not keep a healthy dataset beside it from being assigned and

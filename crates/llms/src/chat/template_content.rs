@@ -179,7 +179,7 @@ impl TemplateReads {
                 placed.push(message);
                 continue;
             }
-            let text = message.get("content").map(content_text).unwrap_or_default();
+            let text = message.get("content").map_or_default(content_text);
             match placed.last_mut() {
                 Some(before) if role_of(before) == Some(USER) => join_text(before, &text),
                 _ => {

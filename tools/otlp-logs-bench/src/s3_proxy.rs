@@ -193,7 +193,7 @@ impl S3Backend {
         }
         if !ready {
             let _ = Command::new("docker")
-                .args(["rm", "-f", &container_name])
+                .args(["rm", "-fv", &container_name])
                 .output();
             bail!("RustFS did not become healthy at {direct_endpoint}/health");
         }
@@ -224,7 +224,7 @@ impl S3Backend {
         }
         if !created {
             let _ = Command::new("docker")
-                .args(["rm", "-f", &container_name])
+                .args(["rm", "-fv", &container_name])
                 .output();
             bail!("Failed to create bucket '{bucket}' on RustFS: {last_err}");
         }
@@ -317,7 +317,8 @@ impl S3Backend {
     pub fn cleanup(&mut self) {
         self.proxy_task.abort();
         if let Some(name) = self.container_name.take() {
-            let _ = Command::new("docker").args(["rm", "-f", &name]).output();
+            // -v: removing the container by hand would leave its anonymous /data volume behind.
+            let _ = Command::new("docker").args(["rm", "-fv", &name]).output();
         }
     }
 }

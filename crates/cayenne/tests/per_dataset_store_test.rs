@@ -30,7 +30,7 @@ use crate::common;
 use arrow::array::{Array, Int64Array};
 use async_trait::async_trait;
 use bytes::Bytes;
-use cayenne::metadata::{CreateTableOptions, ObjectStoreConfig, VortexConfig};
+use cayenne::metadata::{CreateTableOptions, ObjectStoreConfig, TableStatistics, VortexConfig};
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::TableProvider;
@@ -324,6 +324,193 @@ async fn a_dataset_store_refuses_a_path_outside_the_dataset() -> TestResult {
     assert_eq!(
         error.to_string(),
         "Generic cayenne error: No Cayenne dataset's storage contains 's3://bucket/state/cayenne/v1/datasets/other/data/x.vortex', so it was not accessed. A dataset reads and writes only under its own data path."
+    );
+    Ok(())
+}
+
+/// The keys of `store` under `prefix`, sorted.
+async fn keys_under(store: &Arc<dyn ObjectStore>, prefix: &Path) -> TestResult<Vec<String>> {
+    let mut keys: Vec<String> = store
+        .list(Some(prefix))
+        .map_ok(|meta| meta.location.to_string())
+        .try_collect()
+        .await?;
+    keys.sort();
+    Ok(keys)
+}
+
+/// Whether the blob holding `bytes` is in the log folder `folder`, named by its
+/// digest: `objects/blobs/<blake3>`.
+async fn in_log_folder(
+    store: &Arc<dyn ObjectStore>,
+    folder: &Path,
+    bytes: &[u8],
+) -> TestResult<bool> {
+    let key = folder
+        .clone()
+        .join("objects")
+        .join("blobs")
+        .join(blake3::hash(bytes).to_hex().as_str());
+    match store.head(&key).await {
+        Ok(_) => Ok(true),
+        Err(object_store::Error::NotFound { .. }) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// What a dataset's blobs look like to a test that reads the location's store
+/// directly and the catalog through its API.
+#[derive(Debug, PartialEq, Eq)]
+struct BlobPlacement {
+    /// Objects of the location's store under the dataset's data path, which is
+    /// not in the location.
+    under_data_path: Vec<String>,
+    /// The blob keys a commit of the table names (`blobs/<id>`): keys under a
+    /// table directory in the location's store.
+    named_blob_keys: Vec<String>,
+    /// Whether the statistics, NDV sketch and PK index blobs are in the dataset's
+    /// log folder, by digest.
+    in_log_folder: [bool; 3],
+    /// Whether the catalog reads back the statistics, NDV sketches and PK index
+    /// it stored.
+    reads_back: [bool; 3],
+}
+
+/// A dataset whose data files are not in the location, here in a bucket the
+/// location's store does not hold, has no directory in that store. Its metastore
+/// blobs (schema, statistics, NDV sketches, PK index) are named by their digest
+/// in its log's folder, `objects/blobs/<blake3>`, never stored at its data path's
+/// key in the location's store: on a local directory that key is a path from the
+/// filesystem root, which the upload cannot create (#17674), and on a bucket it is
+/// an object outside every dataset folder, which no sweep and no drop deletes.
+/// Two datasets in one bucket store identical statistics, so each keeps its own
+/// copy: dropping one leaves nothing of it in the location, and the other still
+/// reads its blobs, from a reopened catalog too.
+#[tokio::test]
+async fn blobs_of_a_dataset_outside_the_location_stay_in_its_log_folder() -> TestResult {
+    let (fixture, location) = common::TestFixture::object_native_configured(|config| {
+        config.dropped_grace = std::time::Duration::from_millis(100);
+    })
+    .await?;
+    let catalog: Arc<dyn MetadataCatalog> = Arc::clone(&fixture.catalog);
+    // A prefix of this run's own in the data bucket's keys, so on a store that
+    // other runs share no other run's objects are under these data paths.
+    let run = uuid::Uuid::now_v7().simple().to_string();
+    // Column statistics too large to carry in a record (8 KiB at most), so they
+    // upload, as the NDV sketches and the PK index do.
+    let statistics_blob = vec![b's'; 64 * 1024];
+    let ndv_sketches = b"ndv sketches of both datasets".to_vec();
+    let pk_index = b"pk index of both datasets".to_vec();
+    let mut datasets = Vec::new();
+    for name in ["orders", "events"] {
+        let data_key = Path::from(format!("{run}/state/cayenne/v1/datasets/{name}/data"));
+        let table_id = catalog
+            .create_table(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: schema(),
+                primary_key: vec!["id".to_string()],
+                on_conflict: None,
+                base_path: format!("s3://bucket/{data_key}"),
+                partition_column: None,
+                vortex_config: vortex_config(),
+            })
+            .await?;
+        catalog
+            .upsert_table_statistics(&TableStatistics {
+                table_id: table_id.clone(),
+                statistics_blob: statistics_blob.clone(),
+                num_rows: 7,
+                num_rows_exact: true,
+                ndv_sketches: Some(ndv_sketches.clone()),
+                sketched_files: Vec::new(),
+            })
+            .await?;
+        catalog
+            .upsert_pk_index(&table_id, "snapshot-1", &pk_index)
+            .await?;
+        let folder = fixture
+            .object_native_dataset_folder(name)
+            .await?
+            .ok_or("the registry names no log folder for the dataset")?;
+        datasets.push((name, data_key, table_id, folder));
+    }
+
+    let placement = async |catalog: &Arc<dyn MetadataCatalog>,
+                           data_key: &Path,
+                           table_id: &str,
+                           folder: &Path|
+           -> TestResult<BlobPlacement> {
+        let stored = catalog.get_table_statistics(table_id).await?;
+        Ok(BlobPlacement {
+            under_data_path: keys_under(&location, data_key).await?,
+            named_blob_keys: catalog
+                .committed_file_keys(table_id)
+                .await?
+                .ok_or("the table's committed keys are not settled")?
+                .into_iter()
+                .filter(|key| key.starts_with("blobs/"))
+                .collect(),
+            in_log_folder: [
+                in_log_folder(&location, folder, &statistics_blob).await?,
+                in_log_folder(&location, folder, &ndv_sketches).await?,
+                in_log_folder(&location, folder, &pk_index).await?,
+            ],
+            reads_back: [
+                stored
+                    .as_ref()
+                    .is_some_and(|s| s.statistics_blob == statistics_blob),
+                stored
+                    .as_ref()
+                    .is_some_and(|s| s.ndv_sketches.as_ref() == Some(&ndv_sketches)),
+                catalog.get_pk_index(table_id).await?
+                    == Some(("snapshot-1".to_string(), pk_index.clone())),
+            ],
+        })
+    };
+    let expected = || BlobPlacement {
+        under_data_path: Vec::new(),
+        named_blob_keys: Vec::new(),
+        in_log_folder: [true; 3],
+        reads_back: [true; 3],
+    };
+
+    let mut before = Vec::new();
+    for (_, data_key, table_id, folder) in &datasets {
+        before.push(placement(&catalog, data_key, table_id, folder).await?);
+    }
+    // A catalog opened again from the location reads every blob from storage.
+    let reopened = common::fixture_catalog(fixture.connection_string()).await?;
+    reopened.init().await?;
+    let mut after_reopen = Vec::new();
+    for (_, data_key, table_id, folder) in &datasets {
+        after_reopen.push(placement(&reopened, data_key, table_id, folder).await?);
+    }
+
+    let (_, orders_data, _, orders_folder) = &datasets[0];
+    let (_, events_data, events_id, events_folder) = &datasets[1];
+    assert!(reopened.drop_table("orders").await?, "orders is dropped");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !keys_under(&location, orders_folder).await?.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dropped dataset's folder was not deleted within 30 s: {:?}",
+            keys_under(&location, orders_folder).await?
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let orders_left = keys_under(&location, orders_data).await?;
+    let events_after_drop = placement(&reopened, events_data, events_id, events_folder).await?;
+
+    assert_eq!(
+        (before, after_reopen, orders_left, events_after_drop),
+        (
+            vec![expected(), expected()],
+            vec![expected(), expected()],
+            Vec::<String>::new(),
+            expected(),
+        ),
+        "each dataset's blobs are in its own log folder by digest and nowhere under its data path, \
+         before and after a reopen; a drop leaves nothing of the dataset in the location"
     );
     Ok(())
 }

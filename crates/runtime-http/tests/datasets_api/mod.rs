@@ -20,24 +20,16 @@ use data_connector_api::{
     ConnectorComponent, ConnectorContext, ConnectorParams, DataConnector, DataConnectorError,
     DataConnectorFactory, DataConnectorResult, NewDataConnectorResult,
 };
-use std::{
-    any::Any,
-    future::Future,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    pin::Pin,
-    sync::Arc,
-    time::Duration,
-};
+use std::{any::Any, future::Future, pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
 use datafusion::{
     arrow::datatypes::{DataType, Field, Schema},
     datasource::{MemTable, TableProvider},
 };
-use rand::RngExt;
 use runtime::{
-    Runtime, auth::EndpointAuth, component::dataset::DatasetSpec as RuntimeDataset, config::Config,
-    dataconnector, status::ComponentStatus,
+    Runtime, component::dataset::DatasetSpec as RuntimeDataset, dataconnector,
+    status::ComponentStatus,
 };
 use runtime_api_types::v1::{ComponentError, ComponentErrorCategory, ComponentErrorType};
 use runtime_parameters::ParameterSpec;
@@ -45,12 +37,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use spicepod::component::dataset::Dataset as SpicepodDataset;
 
-use crate::{
-    init_tracing,
-    utils::{test_request_context, wait_until_true},
-};
-
-const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+use crate::{init_tracing, start_servers_on_free_ports, utils::test_request_context};
 
 const PERMISSION_STATUS_CONNECTOR: &str = "permissionstatus";
 
@@ -147,20 +134,6 @@ async fn register_permission_status_provider() {
     .await;
 }
 
-async fn assert_server_ready(http_client: &reqwest::Client, http_port: u16) {
-    assert!(
-        wait_until_true(Duration::from_secs(10), || async {
-            http_client
-                .get(format!("http://127.0.0.1:{http_port}/health"))
-                .send()
-                .await
-                .is_ok()
-        })
-        .await,
-        "Timed out waiting for server health endpoint to become ready on port {http_port}"
-    );
-}
-
 /// Tests that the `/v1/datasets?status=true` endpoint returns the correct status
 /// from `RuntimeStatus` for each dataset.
 #[tokio::test]
@@ -175,16 +148,6 @@ async fn test_datasets_api_returns_correct_status() -> Result<(), anyhow::Error>
             let span = tracing::info_span!("test_datasets_api_returns_correct_status");
             let _span_guard = span.enter();
 
-            let mut rng = rand::rng();
-            let http_port: u16 = rng.random_range(50000..60000);
-            let flight_port: u16 = http_port + 1;
-
-            tracing::debug!("Datasets API Ports: http: {http_port}, flight: {flight_port}");
-
-            let api_config = Config::new()
-                .with_http_bind_address(SocketAddr::new(LOCALHOST, http_port))
-                .with_flight_bind_address(SocketAddr::new(LOCALHOST, flight_port));
-
             let app = app::AppBuilder::new("test_datasets_api")
                 .with_dataset(get_s3_parquet_dataset("test_dataset"))
                 .build();
@@ -196,13 +159,6 @@ async fn test_datasets_api_returns_correct_status() -> Result<(), anyhow::Error>
                     .build()
                     .await,
             );
-            let cloned_rt = Arc::clone(&rt);
-
-            // Start the servers
-            tokio::spawn(async move {
-                Box::pin(cloned_rt.start_servers(api_config, None, EndpointAuth::no_auth())).await
-            });
-
             // Wait for components to load
             tokio::select! {
                 () = tokio::time::sleep(std::time::Duration::from_mins(1)) => {
@@ -213,8 +169,7 @@ async fn test_datasets_api_returns_correct_status() -> Result<(), anyhow::Error>
 
             let http_client = reqwest::Client::builder().build()?;
 
-            tracing::info!("Waiting for servers to start...");
-            assert_server_ready(&http_client, http_port).await;
+            let http_port = start_servers_on_free_ports(&rt).await?;
 
             // Verify the dataset is Ready in RuntimeStatus
             let status = rt.status();
@@ -343,14 +298,6 @@ async fn test_datasets_api_permission_edge_cases_update_statuses() -> Result<(),
                 tracing::info_span!("test_datasets_api_permission_edge_cases_update_statuses");
             let _span_guard = span.enter();
 
-            let mut rng = rand::rng();
-            let http_port: u16 = rng.random_range(50000..60000);
-            let flight_port: u16 = http_port + 1;
-
-            let api_config = Config::new()
-                .with_http_bind_address(SocketAddr::new(LOCALHOST, http_port))
-                .with_flight_bind_address(SocketAddr::new(LOCALHOST, flight_port));
-
             let app = app::AppBuilder::new("test_datasets_api_permission_cases")
                 .with_dataset(get_permission_status_dataset("permission_allowed"))
                 .with_dataset(get_permission_status_dataset("permission_denied"))
@@ -363,12 +310,6 @@ async fn test_datasets_api_permission_edge_cases_update_statuses() -> Result<(),
                     .build()
                     .await,
             );
-            let cloned_rt = Arc::clone(&rt);
-
-            tokio::spawn(async move {
-                Box::pin(cloned_rt.start_servers(api_config, None, EndpointAuth::no_auth())).await
-            });
-
             // Permission-denied datasets are permanent errors so
             // load_components completes without retrying.
             tokio::select! {
@@ -380,7 +321,7 @@ async fn test_datasets_api_permission_edge_cases_update_statuses() -> Result<(),
 
             let http_client = reqwest::Client::builder().build()?;
 
-            assert_server_ready(&http_client, http_port).await;
+            let http_port = start_servers_on_free_ports(&rt).await?;
 
             let http_url = format!("http://127.0.0.1:{http_port}/v1/datasets?status=true");
             let response = http_client
@@ -445,14 +386,6 @@ async fn test_datasets_api_without_status_param() -> Result<(), anyhow::Error> {
             let span = tracing::info_span!("test_datasets_api_without_status_param");
             let _span_guard = span.enter();
 
-            let mut rng = rand::rng();
-            let http_port: u16 = rng.random_range(50000..60000);
-            let flight_port: u16 = http_port + 1;
-
-            let api_config = Config::new()
-                .with_http_bind_address(SocketAddr::new(LOCALHOST, http_port))
-                .with_flight_bind_address(SocketAddr::new(LOCALHOST, flight_port));
-
             let app = app::AppBuilder::new("test_datasets_api_no_status")
                 .with_dataset(get_s3_parquet_dataset("test_dataset_no_status"))
                 .build();
@@ -464,12 +397,6 @@ async fn test_datasets_api_without_status_param() -> Result<(), anyhow::Error> {
                     .build()
                     .await,
             );
-            let cloned_rt = Arc::clone(&rt);
-
-            tokio::spawn(async move {
-                Box::pin(cloned_rt.start_servers(api_config, None, EndpointAuth::no_auth())).await
-            });
-
             tokio::select! {
                 () = tokio::time::sleep(std::time::Duration::from_mins(1)) => {
                     return Err(anyhow::anyhow!("Timed out waiting for datasets to load"));
@@ -479,7 +406,7 @@ async fn test_datasets_api_without_status_param() -> Result<(), anyhow::Error> {
 
             let http_client = reqwest::Client::builder().build()?;
 
-            assert_server_ready(&http_client, http_port).await;
+            let http_port = start_servers_on_free_ports(&rt).await?;
 
             // Call the /v1/datasets API without status=true
             let http_url = format!("http://127.0.0.1:{http_port}/v1/datasets");
@@ -555,14 +482,6 @@ async fn test_datasets_api_csv_format() -> Result<(), anyhow::Error> {
             let span = tracing::info_span!("test_datasets_api_csv_format");
             let _span_guard = span.enter();
 
-            let mut rng = rand::rng();
-            let http_port: u16 = rng.random_range(50000..60000);
-            let flight_port: u16 = http_port + 1;
-
-            let api_config = Config::new()
-                .with_http_bind_address(SocketAddr::new(LOCALHOST, http_port))
-                .with_flight_bind_address(SocketAddr::new(LOCALHOST, flight_port));
-
             let app = app::AppBuilder::new("test_datasets_api_csv")
                 .with_dataset(get_permission_status_dataset("permission_allowed"))
                 .with_dataset(get_permission_status_dataset("permission_denied"))
@@ -575,12 +494,6 @@ async fn test_datasets_api_csv_format() -> Result<(), anyhow::Error> {
                     .build()
                     .await,
             );
-            let cloned_rt = Arc::clone(&rt);
-
-            tokio::spawn(async move {
-                Box::pin(cloned_rt.start_servers(api_config, None, EndpointAuth::no_auth())).await
-            });
-
             tokio::select! {
                 () = tokio::time::sleep(std::time::Duration::from_mins(1)) => {
                     return Err(anyhow::anyhow!("Timed out waiting for components to load"));
@@ -589,7 +502,7 @@ async fn test_datasets_api_csv_format() -> Result<(), anyhow::Error> {
             }
 
             let http_client = reqwest::Client::builder().build()?;
-            assert_server_ready(&http_client, http_port).await;
+            let http_port = start_servers_on_free_ports(&rt).await?;
 
             let csv_url = format!("http://127.0.0.1:{http_port}/v1/datasets?format=csv");
             let (status, body) = fetch_csv(&http_client, &csv_url).await;

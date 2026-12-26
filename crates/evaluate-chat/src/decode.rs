@@ -225,10 +225,7 @@ fn reported_distribution(
 fn choice_answer(options: &[&str], probabilities: &[f64]) -> Answer {
     let chosen = argmax(probabilities);
     Answer::Choice {
-        choice: options
-            .get(chosen)
-            .map(ToString::to_string)
-            .unwrap_or_default(),
+        choice: options.get(chosen).map_or_default(ToString::to_string),
         probabilities: options
             .iter()
             .zip(probabilities)

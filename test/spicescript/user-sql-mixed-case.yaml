@@ -1,5 +1,5 @@
 name: user-sql-mixed-case
-duration: 10s
+duration: 5s
 description: >
   SQL a user writes in a Spicepod names a mixed-case column or argument
   unquoted, as Spice SQL does: a Cayenne maintained aggregate filtered on

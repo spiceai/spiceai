@@ -99,8 +99,7 @@ impl std::fmt::Debug for CayenneTransaction {
             .0
             .tables
             .lock()
-            .map(|t| t.keys().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|t| t.keys().cloned().collect::<Vec<_>>());
         f.debug_struct("CayenneTransaction")
             .field("participants", &participants)
             .finish_non_exhaustive()
@@ -204,8 +203,7 @@ impl CayenneTransaction {
         self.0
             .tables
             .lock()
-            .map(|mut t| std::mem::take(&mut *t).into_values().collect())
-            .unwrap_or_default()
+            .map_or_default(|mut t| std::mem::take(&mut *t).into_values().collect())
     }
 
     /// Discard all transaction state (abort path when nothing was published).

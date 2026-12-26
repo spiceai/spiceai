@@ -119,9 +119,6 @@ struct HeldUploads {
     inner: Arc<dyn ObjectStore>,
     /// Which uploads an armed store holds, by location.
     holds: fn(&ObjectStorePath) -> bool,
-    /// How many of those uploads an armed store lets through before it holds
-    /// the next.
-    skip: std::sync::atomic::AtomicUsize,
     armed: tokio::sync::watch::Sender<bool>,
     /// How many uploads have been held, ever.
     held: tokio::sync::watch::Sender<usize>,
@@ -134,15 +131,6 @@ impl HeldUploads {
         }
         let mut armed = self.armed.subscribe();
         if !*armed.borrow_and_update() {
-            return;
-        }
-        if self
-            .skip
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |skip| {
-                skip.checked_sub(1)
-            })
-            .is_ok()
-        {
             return;
         }
         self.held.send_modify(|held| *held += 1);
@@ -299,10 +287,44 @@ async fn table_and_catalog_in(
     Arc<HeldUploads>,
     Arc<ObjectNativeCatalog>,
 ) {
+    table_and_catalog_with_deletion_vectors_in(
+        name,
+        primary_key,
+        vortex_config,
+        bucket,
+        catalog_store,
+        catalog_config,
+        on_conflict,
+        holds,
+        InlineDeletionVectors::default(),
+    )
+    .await
+}
+
+/// [`table_and_catalog_in`], with the table's deletion vectors as
+/// `deletion_vectors` says.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one part of the table a test builds"
+)]
+async fn table_and_catalog_with_deletion_vectors_in(
+    name: &str,
+    primary_key: Vec<String>,
+    vortex_config: VortexConfig,
+    bucket: Arc<dyn ObjectStore>,
+    catalog_store: Arc<dyn ObjectStore>,
+    catalog_config: NativeCatalogConfig,
+    on_conflict: Option<OnConflict>,
+    holds: fn(&ObjectStorePath) -> bool,
+    deletion_vectors: InlineDeletionVectors,
+) -> (
+    CayenneTableProvider,
+    Arc<HeldUploads>,
+    Arc<ObjectNativeCatalog>,
+) {
     let uploads = Arc::new(HeldUploads {
         inner: bucket,
         holds,
-        skip: std::sync::atomic::AtomicUsize::new(0),
         armed: tokio::sync::watch::Sender::new(false),
         held: tokio::sync::watch::Sender::new(0),
     });
@@ -328,6 +350,7 @@ async fn table_and_catalog_in(
             url: url::Url::parse(&data_url).expect("data url"),
             store: Arc::clone(&uploads) as Arc<dyn ObjectStore>,
         })
+        .with_inline_deletion_vectors(deletion_vectors)
         .create(CreateTableOptions {
             table_name: name.to_string(),
             schema: schema(),
@@ -490,6 +513,10 @@ async fn a_subset_rewrite_commits_while_an_append_writes_into_its_snapshot() {
         .await
         .expect("list the current snapshot");
     assert_eq!(files.len(), 4, "premise: one file per append");
+    let before = provider
+        .snapshot_rows_by_name(&snapshot_id)
+        .await
+        .expect("input manifest");
     let candidate = CompactionCandidate {
         tier: crate::provider::compaction::Tier::Small,
         paths: files[..2].iter().map(|(path, _)| path.as_str()).collect(),
@@ -510,6 +537,14 @@ async fn a_subset_rewrite_commits_while_an_append_writes_into_its_snapshot() {
         1_000..1_050,
     )
     .await;
+    let after = provider
+        .snapshot_rows_by_name(&provider.get_current_snapshot_id())
+        .await
+        .expect("compacted manifest");
+    for (name, _) in &files[2..] {
+        let tag = before[name].e_tag.as_ref().expect("append ETag");
+        assert_eq!(after[name].e_tag.as_ref(), Some(tag));
+    }
 }
 
 /// Installs a pre-commit hook on `provider` that stages a CDC append of
@@ -1309,7 +1344,6 @@ async fn table_checkpointing_each_commit(
     let checkpoints = Arc::new(HeldUploads {
         inner: Arc::clone(&bucket),
         holds: |location| location.as_ref().contains("/checkpoints/"),
-        skip: std::sync::atomic::AtomicUsize::new(0),
         armed: tokio::sync::watch::Sender::new(false),
         held: tokio::sync::watch::Sender::new(0),
     });
@@ -1553,16 +1587,10 @@ async fn cancel_a_compaction_after_its_commit_is_accepted(
     let held_before = *checkpoints.held.borrow();
     let mut held = checkpoints.held.subscribe();
     // Armed once the rewrite is about to commit, so the upload it holds is the
-    // checkpoint of the commit that makes the rewrite's snapshot current. A
-    // subset rewrite first commits the new snapshot's manifest on its own.
-    let skip = match rewrite {
-        Rewrite::Full => 0,
-        Rewrite::Subset => 1,
-    };
+    // checkpoint of the commit that makes the rewrite's snapshot current.
     let arm = Arc::clone(checkpoints);
     *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
         Box::pin(async move {
-            arm.skip.store(skip, Ordering::Release);
             arm.armed.send_replace(true);
         })
     }));
@@ -3114,12 +3142,13 @@ async fn write_into_the_mem_tier(
 /// 100..150 and adds ids 200..250: its next checkpoint writes delete vectors,
 /// nets 50 superseded rows out of its row count, and writes a snapshot. Its
 /// catalog holds back the uploads `holds` names while `uploads.armed` is set.
+/// Its delete vectors are objects, so an upload of one can be held.
 async fn table_whose_next_checkpoint_writes_delete_vectors(
     name: &str,
     holds: fn(&ObjectStorePath) -> bool,
 ) -> (CayenneTableProvider, Arc<HeldUploads>) {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let (provider, uploads, _) = table_and_catalog_in(
+    let (provider, uploads, _) = table_and_catalog_with_deletion_vectors_in(
         name,
         vec!["id".to_string()],
         VortexConfig {
@@ -3137,6 +3166,7 @@ async fn table_whose_next_checkpoint_writes_delete_vectors(
         // In-memory deletes need an upserting table.
         Some(OnConflict::Upsert(ColumnReference::new(vec!["id".into()]))),
         holds,
+        InlineDeletionVectors::Never,
     )
     .await;
     hold_off_scheduled_compaction(&provider);
@@ -4397,6 +4427,300 @@ async fn inline_flushes_of_a_keyless_table_alone_reach_the_compaction_trigger() 
         expected,
         "every row once after a reopen"
     );
+}
+
+/// An inline flush's task, which ends with the flush's outcome as
+/// `(rows, removed)`.
+type OpenInlineFlush = tokio::task::JoinHandle<std::result::Result<(u64, bool), String>>;
+
+/// A keyless table whose appends follow rewrites, holding ids 0..200 in four
+/// files and ids 200..250 inline, with a flush of the inline rows begun as a
+/// write over the flush thresholds begins one: without writers held while the
+/// file encodes. Returns the table, the snapshot the flush wrote its file
+/// into, the flush's task, stopped where its file is written and not yet
+/// published, and the sender that lets it go on to publish.
+async fn inline_flush_open_over_four_files(
+    name: &str,
+) -> (
+    CayenneTableProvider,
+    String,
+    OpenInlineFlush,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, _uploads) = table_in(
+        name,
+        vec![],
+        VortexConfig {
+            inline_max_rows: 100_000,
+            inline_max_bytes: 64 * 1024 * 1024,
+            inline_max_buffer_bytes: 64 * 1024 * 1024,
+            compaction_background_interval_ms: 3_600_000,
+            compaction_trigger_files: 4,
+            compaction_max_files_per_pick: 4,
+            ..VortexConfig::default()
+        },
+        Arc::clone(&bucket),
+        bucket,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    assert!(
+        provider.appends_follow_rewrites(),
+        "premise: the table's appends follow rewrites"
+    );
+    hold_off_scheduled_compaction(&provider);
+    for i in 0..4 {
+        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
+        let flushed = provider
+            .checkpoint_inlined_data()
+            .await
+            .map_err(|error| error.to_string());
+        assert_eq!(
+            flushed,
+            Ok(50),
+            "premise: each flush moves its rows to a file"
+        );
+    }
+    insert_batch(&provider, rows(200..250)).await;
+    let source = provider.get_current_snapshot_id();
+    let files_before = provider
+        .list_snapshot_files_with_sizes(&source)
+        .await
+        .expect("list the current snapshot")
+        .len();
+    assert_eq!(
+        (provider.cached_inlined_row_count(), files_before),
+        (50, 4),
+        "premise: (rows inline, files the snapshot names)"
+    );
+
+    let (wrote, writing) = tokio::sync::oneshot::channel::<()>();
+    let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
+    *provider.test_inline_flush_post_write_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = wrote.send(());
+            let _ = resumed.await;
+        })
+    }));
+    let flushing = {
+        let provider = provider.clone_for_write();
+        tokio::spawn(async move {
+            let guard = provider.write_lock_arc().lock_owned().await;
+            let permit = provider.admit_write().map_err(|error| error.to_string())?;
+            permit
+                .within(
+                    provider.flush_inline_corpus(super::super::InlineFlushLocking::Owned(guard)),
+                )
+                .await
+                .map(|outcome| (outcome.rows, outcome.removed))
+                .map_err(|error| error.to_string())
+        })
+    };
+    let wrote = tokio::time::timeout(std::time::Duration::from_secs(30), writing)
+        .await
+        .is_ok_and(|signal| signal.is_ok());
+    assert!(
+        wrote,
+        "premise: the flush wrote its file and waits to publish it"
+    );
+    (provider, source, flushing, resume)
+}
+
+/// Runs `rewrite` on `provider` while the flush of
+/// [`inline_flush_open_over_four_files`] is open, and requires the pass to
+/// commit rather than yield to the flush. Returns the pass's snapshot.
+async fn assert_the_rewrite_commits_over_the_open_flush(
+    provider: &CayenneTableProvider,
+    source: &str,
+    rewrite: Rewrite,
+) -> String {
+    let compacted = match rewrite {
+        Rewrite::Full => {
+            provider
+                .rewrite_current_snapshot_for_compaction_tracked(None)
+                .await
+        }
+        Rewrite::Subset => rewrite_the_first_two_files(provider).await,
+    }
+    .map_err(|error| error.to_string());
+    let replacement = provider.get_current_snapshot_id();
+    assert_eq!(
+        (compacted, replacement != source),
+        (Ok(true), true),
+        "(the pass commits while the flush's file is unpublished, it replaced the snapshot)"
+    );
+    replacement
+}
+
+/// A pass that replaces the snapshot an inline flush wrote its file into
+/// commits rather than yield to the flush, and the flush ends as the pass
+/// leaves it: a subset rewrite leaves the inline rows alone, so the flush
+/// commits its file into the pass's snapshot without encoding the rows again;
+/// a full rewrite flushes the inline rows itself before it reads the snapshot,
+/// so the flush finds its rows already in a file, discards its own, and has
+/// nothing left to write. Every row is served once, now and after a reopen.
+async fn assert_a_rewrite_commits_while_an_inline_flush_is_open(
+    name: &'static str,
+    rewrite: Rewrite,
+) {
+    let (provider, source, flushing, resume) = inline_flush_open_over_four_files(name).await;
+    let replacement =
+        assert_the_rewrite_commits_over_the_open_flush(&provider, &source, rewrite).await;
+
+    let _ = resume.send(());
+    let flushed = flushing.await.expect("the flush's task ends");
+    let files_after = provider
+        .list_snapshot_files_with_sizes(&replacement)
+        .await
+        .expect("list the pass's snapshot")
+        .len();
+    let (flush_expected, restarts_expected) = match rewrite {
+        Rewrite::Full => (Ok((0, false)), 1),
+        Rewrite::Subset => (Ok((50, true)), 0),
+    };
+    assert_eq!(
+        (
+            flushed,
+            provider.get_current_snapshot_id() == replacement,
+            provider.cached_inlined_row_count(),
+            provider.inline_flush_gates.restarts(),
+        ),
+        (flush_expected, true, 0, restarts_expected),
+        "(the flush's outcome as (rows, removed), the pass's snapshot is still current, rows \
+         left inline, flushes that discarded their file)"
+    );
+    if matches!(rewrite, Rewrite::Subset) {
+        assert_eq!(
+            files_after, 4,
+            "the pass's snapshot names its output, the two files it left and the flush's file"
+        );
+    }
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (0..250).collect();
+    assert_eq!(
+        ids_served(&provider).await,
+        Ok(expected.clone()),
+        "every row once"
+    );
+    assert_eq!(
+        ids_after_reopen(&provider, name).await,
+        expected,
+        "every row once after a reopen"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subset_rewrite_commits_while_an_inline_flush_is_open_and_the_flush_joins_it() {
+    assert_a_rewrite_commits_while_an_inline_flush_is_open(
+        "subset_rewrite_during_inline_flush",
+        Rewrite::Subset,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_rewrite_commits_while_an_inline_flush_is_open() {
+    assert_a_rewrite_commits_while_an_inline_flush_is_open(
+        "full_rewrite_during_inline_flush",
+        Rewrite::Full,
+    )
+    .await;
+}
+
+/// What follows an inline flush that stops with its file written and
+/// unpublished, after a subset rewrite replaced the snapshot it wrote into.
+#[derive(Clone, Copy)]
+enum AfterTheStoppedFlush {
+    /// The table is opened again from its catalog, as after the process ends.
+    Reopen,
+    /// The same table flushes its inline rows again.
+    FlushAgain,
+}
+
+/// A subset rewrite that commits while an inline flush's file is written and
+/// unpublished leaves that file named by no commit. A flush that stops there,
+/// as it does when the process ends, changes nothing: its rows are still
+/// inline and its file is in no snapshot. Every row is served once, by the
+/// table, by a table opened again from the catalog, and once a later flush
+/// has written the rows to a file of its own.
+async fn assert_a_flush_stopped_after_a_rewrite_keeps_its_rows(
+    name: &'static str,
+    then: AfterTheStoppedFlush,
+) {
+    let (provider, source, flushing, _resume) = inline_flush_open_over_four_files(name).await;
+    let replacement =
+        assert_the_rewrite_commits_over_the_open_flush(&provider, &source, Rewrite::Subset).await;
+
+    flushing.abort();
+    let stopped = flushing.await.is_err_and(|error| error.is_cancelled());
+    let files_named = |provider: &CayenneTableProvider| {
+        let provider = provider.clone_for_write();
+        let replacement = replacement.clone();
+        async move {
+            provider
+                .list_snapshot_files_with_sizes(&replacement)
+                .await
+                .expect("list the pass's snapshot")
+                .len()
+        }
+    };
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (0..250).collect();
+    assert_eq!(
+        (
+            stopped,
+            provider.uncommitted_files.held(),
+            provider.cached_inlined_row_count(),
+            files_named(&provider).await,
+            ids_served(&provider).await,
+        ),
+        (true, HashSet::new(), 50, 3, Ok(expected.clone())),
+        "(the flush was stopped, files it still holds, rows inline, files the pass's snapshot \
+         names: its output and the two it left, rows served)"
+    );
+    match then {
+        AfterTheStoppedFlush::Reopen => {}
+        AfterTheStoppedFlush::FlushAgain => {
+            let flushed = provider
+                .checkpoint_inlined_data()
+                .await
+                .map_err(|error| error.to_string());
+            assert_eq!(
+                (
+                    flushed,
+                    provider.cached_inlined_row_count(),
+                    files_named(&provider).await,
+                    ids_served(&provider).await,
+                ),
+                (Ok(50), 0, 4, Ok(expected.clone())),
+                "(a later flush's rows, rows inline, files the pass's snapshot names, rows served)"
+            );
+        }
+    }
+    assert_eq!(
+        ids_after_reopen(&provider, name).await,
+        expected,
+        "every row once after a reopen"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reopen_after_an_inline_flush_stopped_behind_a_subset_rewrite_serves_every_row_once() {
+    assert_a_flush_stopped_after_a_rewrite_keeps_its_rows(
+        "reopen_after_flush_stopped_behind_rewrite",
+        AfterTheStoppedFlush::Reopen,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_after_one_stopped_behind_a_subset_rewrite_writes_its_rows_once() {
+    assert_a_flush_stopped_after_a_rewrite_keeps_its_rows(
+        "flush_after_flush_stopped_behind_rewrite",
+        AfterTheStoppedFlush::FlushAgain,
+    )
+    .await;
 }
 
 /// A seal commits its shadow with its source position; a position store that
@@ -6247,7 +6571,7 @@ async fn an_inline_flush_into_a_snapshot_another_writer_replaced_conflicts_and_k
     );
     let replacement = uuid::Uuid::now_v7().to_string();
     catalog
-        .set_current_snapshot(&table_id, &served, &replacement, None)
+        .set_current_snapshot(&table_id, &served, &replacement, None, None)
         .await
         .expect("another writer replaces the snapshot");
 

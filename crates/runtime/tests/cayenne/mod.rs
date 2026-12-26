@@ -328,7 +328,7 @@ fn make_s3_tpch_dataset(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Full),
         params: Some(Params::from_string_map(HashMap::from([
             (
@@ -536,7 +536,7 @@ async fn test_cayenne_s3_express_multi_zone_live() -> Result<(), String> {
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 primary_key: Some("VendorID".to_string()),
                 on_conflict,
@@ -762,7 +762,7 @@ fn make_datalake_nation_dataset(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(refresh_mode),
         primary_key: Some("n_nationkey".to_string()),
         on_conflict: HashMap::from([("n_nationkey".to_string(), OnConflictBehavior::Upsert)]),

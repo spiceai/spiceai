@@ -33,6 +33,21 @@ pub(crate) fn checkpoint_failed_warning(dataset: &str, error: &impl std::fmt::Di
     )
 }
 
+/// The error a read of `dataset` returns when its write buffer holds more
+/// decoded rows than the query memory pool has room for: `rows` rows in
+/// `stored_bytes` stored, not yet moved into data files.
+pub(crate) fn inline_backlog_over_memory_message(
+    dataset: &str,
+    rows: i64,
+    stored_bytes: i64,
+    cause: &impl std::fmt::Display,
+) -> String {
+    let stored_mib = stored_bytes.max(0) / (1024 * 1024);
+    format!(
+        "Failed to read dataset '{dataset}' (cayenne): its write buffer holds {rows} recently written rows ({stored_mib} MiB stored) that are not in data files yet, more than `runtime.query.memory_limit` has room to read, so queries on it fail until the dataset's writer moves them into data files, which it does on its next write or restart. If this persists, check that the instance writing the dataset is running and that the volume holding its acceleration has free space. See: https://spiceai.org/docs/components/data-accelerators Cause: {cause}"
+    )
+}
+
 /// A step of an inline flush, or of the automatic checkpoint pass that runs
 /// it, a test can hold it in
 /// ([`super::table::CayenneTableProvider::hold_inline_flush_at`]).
@@ -170,7 +185,20 @@ impl InlineFlushHold {
 
 #[cfg(test)]
 mod tests {
-    use super::checkpoint_failed_warning;
+    use super::{checkpoint_failed_warning, inline_backlog_over_memory_message};
+
+    #[test]
+    fn the_backlog_over_memory_error_names_the_dataset_its_backlog_and_the_fix() {
+        assert_eq!(
+            inline_backlog_over_memory_message(
+                "otel_logs",
+                2_000_000,
+                3 * 1024 * 1024 + 1,
+                &"Failed to allocate additional 4.0 MB"
+            ),
+            "Failed to read dataset 'otel_logs' (cayenne): its write buffer holds 2000000 recently written rows (3 MiB stored) that are not in data files yet, more than `runtime.query.memory_limit` has room to read, so queries on it fail until the dataset's writer moves them into data files, which it does on its next write or restart. If this persists, check that the instance writing the dataset is running and that the volume holding its acceleration has free space. See: https://spiceai.org/docs/components/data-accelerators Cause: Failed to allocate additional 4.0 MB"
+        );
+    }
 
     #[test]
     fn the_checkpoint_failed_warning_names_the_dataset_its_impact_and_the_docs() {

@@ -237,7 +237,7 @@ struct RunArgs {
     #[arg(long, default_value_t = 4000)]
     batch_size: usize,
 
-    /// Number of distinct pre-built, pre-encoded batches in the zero-copy ring buffer.
+    /// Number of distinct pre-built, pre-encoded batches. A longer run sends them again, with the time of each send.
     #[arg(long, default_value_t = 64)]
     ring_size: usize,
 

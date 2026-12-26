@@ -223,7 +223,7 @@ impl DatasetDefinition {
                 .iter()
                 .map(|(name, digest)| SettingDigest {
                     name: name.clone(),
-                    digest: digest.map(|digest| digest.to_vec()).unwrap_or_default(),
+                    digest: digest.map_or_default(|digest| digest.to_vec()),
                 })
                 .collect(),
             app: self.app.clone(),

@@ -229,7 +229,7 @@ fn supplier_batch(sf: f64) -> RecordBatch {
         nationkey.push(i32::try_from(s.s_nationkey).expect("s_nationkey fits i32"));
         phone.push(s.s_phone.to_string());
         acctbal.push(i128::from(s.s_acctbal.into_inner()));
-        comment.push(s.s_comment.clone());
+        comment.push(s.s_comment);
     }
     batch(
         vec![

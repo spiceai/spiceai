@@ -55,6 +55,7 @@ const INITIAL_READ_SIZE: u64 = MAX_POSTSCRIPT_SIZE as u64 + EOF_SIZE as u64;
 pub(super) struct RecordingStore {
     inner: InMemory,
     gets: Mutex<Vec<(String, GetRange)>>,
+    conditions: Mutex<Vec<Option<String>>>,
 }
 
 impl RecordingStore {
@@ -62,11 +63,13 @@ impl RecordingStore {
         Self {
             inner: InMemory::new(),
             gets: Mutex::new(Vec::new()),
+            conditions: Mutex::new(Vec::new()),
         }
     }
 
     pub(super) fn clear_gets(&self) {
         self.gets.lock().clear();
+        self.conditions.lock().clear();
     }
 
     pub(super) fn gets(&self) -> Vec<(String, GetRange)> {
@@ -106,6 +109,7 @@ impl ObjectStore for RecordingStore {
     ) -> object_store::Result<GetResult> {
         if let Some(range) = options.range.clone() {
             self.gets.lock().push((location.to_string(), range));
+            self.conditions.lock().push(options.if_match.clone());
         }
         self.inner.get_opts(location, options).await
     }
@@ -267,6 +271,85 @@ async fn setup(ids: &[i64], values: &[i64]) -> (Arc<RecordingStore>, SessionCont
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn first_scan_with_the_written_etag_reuses_the_footer() -> anyhow::Result<()> {
+    use datafusion::datasource::listing::{
+        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+    };
+    use datafusion_datasource::file_format::FileFormat;
+    use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
+    use datafusion_execution::object_store::ObjectStoreUrl;
+    use datafusion_physical_plan::collect;
+    use futures::TryStreamExt;
+    use vortex_datafusion::{VortexFormat, synthetic_object_meta};
+
+    let recording = Arc::new(RecordingStore::new());
+    let store = Arc::clone(&recording) as Arc<dyn ObjectStore>;
+    let ctx = SessionContext::new();
+    ctx.register_object_store(&Url::try_from("file://")?, Arc::clone(&store));
+    let format = Arc::new(VortexFormat::new(VortexSession::default()).with_expected_etags(true));
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let listing = ListingTableConfig::new(ListingTableUrl::parse("file:///data/")?)
+        .with_listing_options(
+            ListingOptions::new(Arc::clone(&format) as _).with_file_extension(".vortex"),
+        )
+        .with_schema(Arc::clone(&schema));
+    ctx.register_table("t", Arc::new(ListingTable::try_new(listing)?))?;
+    ctx.sql("INSERT INTO t VALUES (17), (29)")
+        .await?
+        .collect()
+        .await?;
+
+    let files = recording.list(None).try_collect::<Vec<_>>().await?;
+    assert_eq!(files.len(), 1);
+    let file = &files[0];
+    let mut meta = synthetic_object_meta(file.location.clone(), file.size);
+    meta.e_tag = Some(file.e_tag.clone().expect("in-memory store assigns an ETag"));
+    let config = FileScanConfigBuilder::new(
+        ObjectStoreUrl::local_filesystem(),
+        format.file_source(schema.into()),
+    )
+    .with_file(meta.into())
+    .build();
+    recording.clear_gets();
+    let plan = format.create_physical_plan(&ctx.state(), config).await?;
+    let batches = collect(plan, ctx.task_ctx()).await?;
+    let ids = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("BIGINT column")
+                .iter()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [Some(17), Some(29)]);
+    let gets = recording.gets();
+    assert!(!gets.is_empty(), "the scan must read the data");
+    assert_eq!(
+        *recording.conditions.lock(),
+        vec![file.e_tag.clone(); gets.len()]
+    );
+    for (_, range) in gets {
+        assert!(
+            matches!(&range, GetRange::Bounded(bytes) if bytes.end < file.size),
+            "only a footer read reaches EOF at {}: {range:?}",
+            file.size
+        );
+    }
+    // A manifest from an earlier build supplies no condition, even on the same reader.
+    recording.clear_gets();
+    let older = synthetic_object_meta(file.location.clone(), file.size);
+    let footer = format
+        .file_footer(&ctx.runtime_env(), &store, &older)
+        .await?;
+    assert_eq!(footer.row_count(), 2);
+    assert_eq!(*recording.conditions.lock(), [None]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn small_file_scans_keep_one_full_file_read() {
     let ids = (0..4_096).collect::<Vec<i64>>();
     let values = ids.iter().map(|row| row * 3).collect::<Vec<_>>();
@@ -279,8 +362,13 @@ async fn small_file_scans_keep_one_full_file_read() {
     );
 
     for scan in 1..=2 {
-        recording.gets.lock().clear();
+        recording.clear_gets();
         assert_eq!(aggregate(&ctx).await, expected);
+        assert_eq!(
+            *recording.conditions.lock(),
+            [None],
+            "a listing ETag is not a pin"
+        );
         let gets = recording.gets.lock().clone();
         eprintln!("small-file scan {scan} GETs: {gets:?}");
         assert_eq!(

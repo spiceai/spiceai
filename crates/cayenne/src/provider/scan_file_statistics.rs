@@ -17,19 +17,27 @@ limitations under the License.
 //! Coalescing and publication fencing for per-file scan statistics.
 //!
 //! A scan that collects statistics takes each file's from the provider's
-//! in-memory cache, else from its persisted `cayenne_snapshot_file_statistics`
-//! row, else from the Vortex footer — and a footer read then rewrites the row.
+//! in-memory cache, else from what is stored for the file — the statistics its
+//! writer recorded with it in the table's manifest, or, for a table whose files
+//! carry none, its persisted `cayenne_snapshot_file_statistics` row — else from
+//! the Vortex footer. A footer read rewrites the persisted row of a table that
+//! keeps one, except in a scan of files a rewrite replaced. A scan of a whole
+//! snapshot first takes the statistics of every file the table's previous
+//! cached listing still lists unchanged from that listing.
 //! Scans of one table that miss together — a self-join or a CTE read twice in
 //! one plan, or two concurrent queries — would each read every footer and
 //! upsert every row. [`ScanFileStatisticsFlights`] runs one collection per file
 //! identity and hands its answer to every caller that asked meanwhile.
 //!
-//! The statistics a footer read yields are adjusted for the file's position
-//! deletes, so they describe the deletion state at the moment of the read. Every
-//! change to that state clears the cache, and a collection that a clear overtook
-//! must not publish into the emptied cache. The registry therefore carries a
+//! The cache holds each file's statistics before any delete, read through a
+//! format that attaches none, so they do not depend on the deletes of the scan
+//! that collected them; each scan applies its own deletes to them. A clear (a
+//! schema change, an append or protected snapshot published over the files it
+//! keeps, a delete in the in-memory tier) must still keep a collection it
+//! overtook from publishing into the emptied cache. The registry therefore carries a
 //! generation that each clear advances, and publication checks it under the same
-//! lock the clear takes, so the two cannot interleave.
+//! lock the clear takes, so the two cannot interleave. A cached listing lends
+//! its statistics only while the generation it was built in is current.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -58,7 +66,7 @@ pub(crate) type ScanFileStatisticsCell = OnceCell<Arc<Statistics>>;
 /// The object metadata is the identity the in-memory cache validates against,
 /// the snapshot is the persisted row's key, and the schema fingerprint is the
 /// layout the statistics are computed in. The generation separates a collection
-/// that started before a cache clear — and may have read deletions the clear
+/// that started before a cache clear — and may have read what the clear
 /// invalidated — from every collection that starts after it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ScanFileStatisticsKey {
@@ -219,7 +227,7 @@ impl ScanFileStatisticsFlights {
 /// without the file's footer in the runtime's cache.
 ///
 /// A file's layout is fixed when it is written, so an entry does not depend on
-/// the deletions the statistics cache is cleared for. It is checked against the
+/// what the statistics cache is cleared for. It is checked against the
 /// file's size on every lookup, and dropped when the file is retired.
 #[derive(Default)]
 pub(crate) struct FileDictionaryColumns {

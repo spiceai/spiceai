@@ -364,7 +364,7 @@ impl Connection {
                     let written = pending - (self.from_upstream.len() - self.from_upstream_offset);
                     let written = u64::try_from(written).unwrap_or(u64::MAX);
                     tokio::time::sleep(Duration::from_nanos(
-                        written.saturating_mul(1_000_000_000) / rate.get(),
+                        written.saturating_mul(1_000_000_000) / rate,
                     ))
                     .await;
                 }

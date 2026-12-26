@@ -214,13 +214,11 @@ impl TryFrom<spicepod_catalog::Catalog> for CatalogBuilder {
             params: catalog
                 .params
                 .as_ref()
-                .map(Params::as_string_map)
-                .unwrap_or_default(),
+                .map_or_default(Params::as_string_map),
             dataset_params: catalog
                 .dataset_params
                 .as_ref()
-                .map(Params::as_string_map)
-                .unwrap_or_default(),
+                .map_or_default(Params::as_string_map),
             acceleration: catalog.acceleration.map(CatalogAcceleration::from),
             app: None,
             runtime: None,
@@ -485,13 +483,12 @@ mod tests {
             converted.refresh_mode,
             Some(spicepod::acceleration::RefreshMode::Changes)
         );
-        assert_eq!(converted.mode, spicepod::acceleration::Mode::File);
+        assert_eq!(converted.mode, Some(spicepod::acceleration::Mode::File));
         assert_eq!(
             converted
                 .params
                 .as_ref()
-                .map(spicepod::param::Params::as_string_map)
-                .unwrap_or_default()
+                .map_or_default(spicepod::param::Params::as_string_map)
                 .get("cayenne_file_path")
                 .map(String::as_str),
             Some("/data")

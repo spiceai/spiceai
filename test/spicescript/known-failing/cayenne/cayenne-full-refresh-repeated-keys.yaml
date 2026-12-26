@@ -1,0 +1,82 @@
+# Known failing: a full refresh whose source repeats every primary key, on a
+# Cayenne dataset with position deletes in the object-native metastore, is
+# refused by the dataset's own state ('deletion vector id  is new'); the
+# dataset stops accepting changes, reloads, and then serves the rows from
+# before the refresh until the next one. Issue #17902.
+name: cayenne-full-refresh-repeated-keys
+duration: 24s
+description: >
+  A Cayenne dataset with a primary key and position deletes, in an
+  object-native local state location, loads 4000 distinct keys from a folder of
+  two Parquet files with a full refresh. Each file then holds every key with
+  the same new value, and the dataset is refreshed: it keeps one row per key,
+  with the new value, without the dataset refusing the change. The files then
+  hold distinct keys again, and a refresh still applies them. The one-cpu
+  variant runs the same steps with one declared CPU.
+
+variants:
+  default: {}
+  one-cpu:
+    env:
+      SPICE_CPU_REQUEST_MILLICORES: '1000'
+
+sources:
+  src: { kind: files }
+  state: { kind: files }
+  duck: { kind: duckdb }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-full-refresh-repeated-keys
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: file:${sources.src.path}/items/
+      name: items
+      params: { file_format: parquet }
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        primary_key: id
+        params:
+          cayenne_deletion_mode: position
+
+defaults:
+  expect: { oracle: duck }
+
+steps:
+  - source-exec:
+      src: |
+        items/README.txt: |
+          the source files
+  # The oracle writes the source files and reads them back as `items`.
+  - source-exec:
+      duck: |
+        COPY (SELECT i AS id, i AS val FROM range(0, 2000) t(i)) TO '${sources.src.path}/items/a.parquet' (FORMAT parquet);
+        COPY (SELECT i AS id, i AS val FROM range(2000, 4000) t(i)) TO '${sources.src.path}/items/b.parquet' (FORMAT parquet);
+        CREATE OR REPLACE VIEW items AS SELECT * FROM read_parquet('${sources.src.path}/items/*.parquet');
+  - start: {}
+  - query: SELECT id, val FROM items ORDER BY id
+
+  # Every key in both files, both copies with the same new value.
+  - source-exec:
+      duck: |
+        COPY (SELECT i AS id, -i AS val FROM range(0, 4000) t(i)) TO '${sources.src.path}/items/a.parquet' (FORMAT parquet);
+        COPY (SELECT i AS id, -i AS val FROM range(0, 4000) t(i)) TO '${sources.src.path}/items/b.parquet' (FORMAT parquet);
+  - refresh: items
+  - query: SELECT id, val FROM items ORDER BY id
+    oracle-sql: SELECT DISTINCT id, val FROM items ORDER BY id
+  # The refresh applies without the dataset refusing its own change.
+  - assert-log: { lacks: ['stopped accepting changes', 'deletion vector id .* is new'] }
+
+  # Distinct keys again: the dataset still takes a refresh.
+  - source-exec:
+      duck: |
+        COPY (SELECT i AS id, 3 * i AS val FROM range(0, 2000) t(i)) TO '${sources.src.path}/items/a.parquet' (FORMAT parquet);
+        COPY (SELECT i AS id, 3 * i AS val FROM range(2000, 4000) t(i)) TO '${sources.src.path}/items/b.parquet' (FORMAT parquet);
+  - refresh: items
+  - query: SELECT id, val FROM items ORDER BY id

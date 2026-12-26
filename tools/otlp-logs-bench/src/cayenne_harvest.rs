@@ -821,7 +821,7 @@ mod imp {
         use arrow::datatypes::{Field, Schema};
         use cayenne::metadata::{CreateTableOptions, VortexConfig};
         use cayenne::metastore::object_native::new_dataset_folder;
-        use object_store::memory::InMemory;
+        use object_store_occ::LocalConditionalPut;
         use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
         use prost::Message;
 
@@ -892,9 +892,10 @@ mod imp {
 
         async fn list_store_snapshot(
             store: &Arc<dyn ObjectStore>,
+            prefix: &ObjectPath,
         ) -> Result<Vec<(String, u64, Option<String>)>> {
             let mut items: Vec<_> = store
-                .list(None)
+                .list(Some(prefix))
                 .try_collect::<Vec<_>>()
                 .await?
                 .into_iter()
@@ -925,20 +926,6 @@ mod imp {
             Ok(reqs)
         }
 
-        /// Copies every object from an in-memory store rooted at absolute path keys to the real filesystem.
-        async fn sync_in_memory_to_disk(store: &Arc<dyn ObjectStore>) -> Result<()> {
-            let metas: Vec<_> = store.list(None).try_collect().await?;
-            for meta in metas {
-                let bytes = store.get(&meta.location).await?.bytes().await?;
-                let dest = PathBuf::from(format!("/{}", meta.location.as_ref()));
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&dest, &bytes)?;
-            }
-            Ok(())
-        }
-
         #[tokio::test]
         async fn harvest_cayenne_vnext_filters_scrubs_and_advances_watermark_read_only()
         -> Result<()> {
@@ -947,15 +934,22 @@ mod imp {
             std::fs::create_dir_all(&state_dir)?;
             let state_canonical = state_dir.canonicalize()?;
             let state_prefix = ObjectPath::from_absolute_path(&state_canonical)?;
-            let catalog_prefix = state_prefix.join("cayenne").join("v1").join("catalog");
+            let catalog_prefix = state_prefix
+                .clone()
+                .join("cayenne")
+                .join("v1")
+                .join("catalog");
             let file_url =
                 Url::from_file_path(&state_canonical).map_err(|()| anyhow::anyhow!("file url"))?;
             let location_v1 = format!("{}/cayenne/v1", file_url.as_str().trim_end_matches('/'));
 
-            // Seed a real object-native Cayenne `otel_logs` table with Vortex files.
-            let mem_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            // Seed a real object-native Cayenne `otel_logs` table with Vortex files, through the store
+            // the runtime uses for a local location: a copy would change the files' ETags.
+            let seed_store: Arc<dyn ObjectStore> = Arc::new(
+                LocalConditionalPut::new_durable_keyed_by_absolute_path(&state_canonical)?,
+            );
             let writer_catalog = ObjectNativeCatalog::open_or_create_at_with_config(
-                Arc::clone(&mem_store),
+                Arc::clone(&seed_store),
                 catalog_prefix.clone(),
                 &location_v1,
                 NativeCatalogConfig {
@@ -964,7 +958,7 @@ mod imp {
                 },
             )
             .await?
-            .with_data_store(Arc::clone(&mem_store));
+            .with_data_store(Arc::clone(&seed_store));
             writer_catalog.init().await?;
 
             let data_url_str = format!(
@@ -979,13 +973,13 @@ mod imp {
             let writer_ctx = SessionContext::new();
             writer_ctx
                 .runtime_env()
-                .register_object_store(&data_url, Arc::clone(&mem_store));
+                .register_object_store(&data_url, Arc::clone(&seed_store));
             let writer_catalog_arc: Arc<dyn MetadataCatalog> = Arc::new(writer_catalog);
             let table = Arc::new(
                 CayenneTableProviderBuilder::new(writer_catalog_arc, writer_ctx.runtime_env())
                     .with_object_store(ObjectStoreConfig {
                         url: data_url,
-                        store: Arc::clone(&mem_store),
+                        store: Arc::clone(&seed_store),
                     })
                     .create(CreateTableOptions {
                         table_name: "otel_logs".to_string(),
@@ -1049,11 +1043,8 @@ mod imp {
                 .collect()
                 .await?;
 
-            // Mirror the object-native layout onto real disk so we exercise the file:// reader end-to-end.
-            sync_in_memory_to_disk(&mem_store).await?;
-
-            // Verify s3-style in-memory harvest sends zero writes.
-            let snap_before = list_store_snapshot(&mem_store).await?;
+            // Verify a harvest sends zero writes.
+            let snap_before = list_store_snapshot(&seed_store, &state_prefix).await?;
             let mem_corpus_dir = tmp.path().join("corpus-mem");
             let opts_mem = CayenneHarvestOptions {
                 state_location: "s3://test-bucket/state".to_string(),
@@ -1066,7 +1057,7 @@ mod imp {
                 safety_lag_seconds: 0,
             };
             let resolved_mem = ResolvedLocation {
-                store: Arc::clone(&mem_store),
+                store: Arc::clone(&seed_store),
                 catalog_prefix: catalog_prefix.clone(),
                 location_v1: location_v1.clone(),
                 root_url: "file://".to_string(),
@@ -1083,7 +1074,7 @@ mod imp {
             )
             .await?;
             mem_writer.finish()?;
-            let snap_after = list_store_snapshot(&mem_store).await?;
+            let snap_after = list_store_snapshot(&seed_store, &state_prefix).await?;
             assert_eq!(
                 snap_before, snap_after,
                 "Replica harvest must perform zero writes"
@@ -1175,7 +1166,6 @@ mod imp {
                 .await?
                 .collect()
                 .await?;
-            sync_in_memory_to_disk(&mem_store).await?;
 
             let mut writer2 =
                 ChunkWriter::new(&disk_corpus_dir, "live_cluster", 2_000, 1024 * 1024)?;

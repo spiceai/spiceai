@@ -719,12 +719,14 @@ impl CayenneHarness {
         use cayenne::optimizer_rules::{
             CayenneAntiJoinSortMergeRewriter, CayenneDynamicFilterSharing,
             CayenneMaintainedAggregateRewriter, CayenneStatsAggregateRewriter,
+            CayenneTopKFileOrder,
         };
         use datafusion::execution::session_state::SessionStateBuilder;
 
         let state = SessionStateBuilder::new()
             .with_default_features()
             .with_physical_optimizer_rule(Arc::new(CayenneDynamicFilterSharing::new()))
+            .with_physical_optimizer_rule(Arc::new(CayenneTopKFileOrder::new()))
             .with_physical_optimizer_rule(Arc::new(CayenneMaintainedAggregateRewriter::new()))
             .with_physical_optimizer_rule(Arc::new(CayenneStatsAggregateRewriter::new()))
             .with_physical_optimizer_rule(Arc::new(CayenneAntiJoinSortMergeRewriter::new()))

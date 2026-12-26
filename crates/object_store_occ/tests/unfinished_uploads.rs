@@ -57,6 +57,14 @@ async fn listed(store: &LocalConditionalPut, prefix: &Path) -> Vec<String> {
     keys
 }
 
+/// Every unfinished upload `uploads` lists under `prefix`, in listing order.
+async fn all(
+    uploads: &impl UnfinishedUploads,
+    prefix: &Path,
+) -> object_store::Result<Vec<UnfinishedUpload>> {
+    uploads.list(prefix).try_collect().await
+}
+
 fn locations(uploads: &[UnfinishedUpload]) -> Vec<String> {
     let mut keys: Vec<String> = uploads
         .iter()
@@ -102,7 +110,9 @@ async fn an_upload_a_stopped_writer_left_is_listed_under_its_directory_and_its_a
             key(&root, "t/c.vortex").to_string()
         ]
     );
-    let found = uploads.list(&table).await.expect("list unfinished uploads");
+    let found = all(&uploads, &table)
+        .await
+        .expect("list unfinished uploads");
     assert_eq!(locations(&found), vec![left.to_string()]);
     assert_eq!(found[0].upload_id, "1");
     let staging = root.join("t/a.vortex#1");
@@ -120,7 +130,7 @@ async fn an_upload_a_stopped_writer_left_is_listed_under_its_directory_and_its_a
     uploads.abort(&found[0]).await.expect("abort");
     assert!(!staging.exists(), "the abort removes the staging file");
     assert_eq!(
-        uploads.list(&table).await.expect("list"),
+        all(&uploads, &table).await.expect("list"),
         [] as [object_store_occ::UnfinishedUpload; 0]
     );
     // A second abort of the same upload has nothing left to do.
@@ -128,16 +138,16 @@ async fn an_upload_a_stopped_writer_left_is_listed_under_its_directory_and_its_a
     // The other uploads and objects are untouched.
     assert_eq!(listed(&store, &table).await.len(), 2);
     assert_eq!(
-        locations(&uploads.list(&key(&root, "tx")).await.expect("list")),
+        locations(&all(&uploads, &key(&root, "tx")).await.expect("list")),
         vec![key(&root, "tx/d.vortex").to_string()]
     );
     assert_eq!(
-        locations(&uploads.list(&key(&root, "u")).await.expect("list")),
+        locations(&all(&uploads, &key(&root, "u")).await.expect("list")),
         vec![key(&root, "u/e.vortex").to_string()]
     );
     // A directory that does not exist has no uploads.
     assert_eq!(
-        uploads.list(&key(&root, "missing")).await.expect("list"),
+        all(&uploads, &key(&root, "missing")).await.expect("list"),
         [] as [object_store_occ::UnfinishedUpload; 0]
     );
 }
@@ -157,7 +167,7 @@ async fn an_abort_after_the_upload_completed_leaves_its_object() {
         .put_part(PutPayload::from(vec![5_u8; 1024]))
         .await
         .expect("send part");
-    let found = uploads.list(&key(&root, "t")).await.expect("list");
+    let found = all(&uploads, &key(&root, "t")).await.expect("list");
     assert_eq!(locations(&found), vec![location.to_string()]);
     upload.complete().await.expect("complete upload");
 
@@ -186,7 +196,7 @@ async fn a_lock_file_is_never_an_upload() {
     std::fs::write(&lock, b"").expect("lock file");
 
     assert_eq!(
-        uploads.list(&key(&root, "t")).await.expect("list"),
+        all(&uploads, &key(&root, "t")).await.expect("list"),
         [] as [object_store_occ::UnfinishedUpload; 0]
     );
     let refused = uploads
@@ -212,7 +222,7 @@ async fn names_the_store_encodes_list_and_abort_as_the_keys_they_were_written_at
     let left = key(&root, "t/d%41 é/a%20 ü.vortex");
     leave_unfinished(&store, &left, &[3_u8; 512]).await;
 
-    let listed = uploads.list(&key(&root, "t")).await.expect("list");
+    let listed = all(&uploads, &key(&root, "t")).await.expect("list");
     assert_eq!(locations(&listed), vec![left.to_string()]);
     uploads.abort(&listed[0]).await.expect("abort");
 
@@ -230,7 +240,7 @@ async fn names_the_store_encodes_list_and_abort_as_the_keys_they_were_written_at
     names.sort();
     assert_eq!(names, Vec::<String>::new(), "the staging file is gone");
     assert_eq!(
-        uploads.list(&key(&root, "t")).await.expect("list"),
+        all(&uploads, &key(&root, "t")).await.expect("list"),
         [] as [UnfinishedUpload; 0]
     );
 }
@@ -245,7 +255,7 @@ async fn an_abort_of_an_upload_listed_before_its_number_was_reused_spares_the_ne
     let uploads = store.unfinished_uploads();
     let location = key(&root, "t/a.vortex");
     leave_unfinished(&store, &location, &[1_u8; 256]).await;
-    let stale = uploads.list(&key(&root, "t")).await.expect("list");
+    let stale = all(&uploads, &key(&root, "t")).await.expect("list");
     assert_eq!(locations(&stale), vec![location.to_string()]);
 
     // The listed upload ends, and a new upload of the key takes its number.
@@ -253,7 +263,7 @@ async fn an_abort_of_an_upload_listed_before_its_number_was_reused_spares_the_ne
     std::fs::remove_file(&staging).expect("end the listed upload");
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     leave_unfinished(&store, &location, &[2_u8; 256]).await;
-    let fresh = uploads.list(&key(&root, "t")).await.expect("list");
+    let fresh = all(&uploads, &key(&root, "t")).await.expect("list");
     assert_eq!(fresh.len(), 1);
     assert_eq!(
         fresh[0].upload_id, stale[0].upload_id,
@@ -282,14 +292,51 @@ async fn uploads_list_under_the_root_and_under_any_directory_name() {
     leave_unfinished(&store, &top, &[1_u8; 64]).await;
     leave_unfinished(&store, &nested, &[2_u8; 64]).await;
 
-    let all = uploads.list(&Path::default()).await.expect("list the root");
+    let everything = all(&uploads, &Path::default())
+        .await
+        .expect("list the root");
     assert_eq!(
-        locations(&all),
+        locations(&everything),
         vec!["a.vortex".to_string(), "t#1/b.vortex".to_string()]
     );
-    let under = uploads
-        .list(&Path::parse("t#1").expect("prefix"))
+    let under = all(&uploads, &Path::parse("t#1").expect("prefix"))
         .await
         .expect("list t#1");
     assert_eq!(locations(&under), vec!["t#1/b.vortex".to_string()]);
+}
+
+/// A local listing reads one directory at a time, and the next only once the
+/// uploads of the last are taken: an upload aborted in a directory the listing
+/// has not read yet is never listed. Memory holds one directory's uploads, not
+/// every upload under the prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_listing_reads_the_next_directory_only_once_the_last_ones_uploads_are_taken() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+    let store = LocalConditionalPut::new_durable_keyed_by_absolute_path(&root).expect("store");
+    let uploads = store.unfinished_uploads();
+    let table = key(&root, "t");
+    let planted: Vec<String> = (0..5)
+        .map(|directory| key(&root, &format!("t/d{directory}/a.vortex")).to_string())
+        .collect();
+    for location in &planted {
+        leave_unfinished(&store, &Path::from(location.as_str()), &[1_u8; 64]).await;
+    }
+
+    let mut listing = uploads.list(&table);
+    let first = listing.try_next().await.expect("list").expect("an upload");
+    assert!(planted.contains(&first.location.to_string()), "{first:?}");
+    // Every upload is aborted, from a listing of its own, before the first
+    // listing goes on.
+    let everything = all(&uploads, &table).await.expect("list");
+    assert_eq!(locations(&everything), planted);
+    for upload in &everything {
+        uploads.abort(upload).await.expect("abort");
+    }
+    let rest: Vec<UnfinishedUpload> = listing.try_collect().await.expect("list the rest");
+    assert_eq!(
+        rest,
+        [] as [UnfinishedUpload; 0],
+        "the directories the listing had not read yet are empty by now"
+    );
 }

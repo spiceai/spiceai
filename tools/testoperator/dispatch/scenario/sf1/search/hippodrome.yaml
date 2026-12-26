@@ -1,0 +1,19 @@
+# Log search latency: the 57 Hippodrome queries of searchbench, run with `testoperator run bench`
+# and the scenario query file `search/hippodrome.yaml`. Each size has a Cayenne arm with no
+# full-text index and one with it. The data is read from
+# `s3://benchmarks/searchbench/otel_logs_<size>/`, which `.github/workflows/searchbench_seed_data.yml`
+# writes. Add a size here after its explain snapshots are committed.
+tests:
+  bench:
+    - spicepod_path: search/hippodrome/otel_logs_1m-cayenne[file].yaml
+      query_set: scenario
+      scenario_query_file: search/hippodrome.yaml
+      runner_type: spiceai-dev-runners
+      ready_wait: 3600
+      validate_results: false
+    - spicepod_path: search/hippodrome/otel_logs_1m-full_text_search-cayenne[file].yaml
+      query_set: scenario
+      scenario_query_file: search/hippodrome.yaml
+      runner_type: spiceai-dev-runners
+      ready_wait: 3600
+      validate_results: false
