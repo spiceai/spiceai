@@ -675,43 +675,26 @@ async fn named_options_are_never_confused() {
         run_err(&ctx, "SELECT ai_if(body, model => 'jev') FROM tickets").await,
         "Error during planning: ai_if: missing required argument `condition`. Usage: ai_if(input, condition[, model => 'name'][, on_error => 'fail' | 'null'])"
     );
-    for (call, function, missing) in [
-        ("ai_if(condition => 'refund')", "ai_if", "input"),
-        (
-            "ai_probability(condition => 'refund')",
-            "ai_probability",
-            "input",
-        ),
-        (
-            "ai_classify(labels => '[\"a\", \"b\"]')",
-            "ai_classify",
-            "input",
-        ),
+    for (call, missing) in [
+        ("ai_if(condition => 'refund')", "input"),
+        ("ai_probability(condition => 'refund')", "input"),
+        ("ai_classify(labels => '[\"a\", \"b\"]')", "input"),
         (
             "ai_score(instructions => 'q', levels => '[\"a\", \"b\"]')",
-            "ai_score",
             "input",
         ),
-        (
-            "ai_score(body, levels => '[\"a\", \"b\"]')",
-            "ai_score",
-            "instructions",
-        ),
-        ("ai_decide(questions => '{}')", "ai_decide", "input"),
+        ("ai_score(body, levels => '[\"a\", \"b\"]')", "instructions"),
+        ("ai_decide(questions => '{}')", "input"),
         // Neither a list nor a subquery keeps the name it is passed by.
-        (
-            "ai_classify(labels => ['a', 'b'], model => 'jev')",
-            "ai_classify",
-            "input",
-        ),
-        ("ai_classify(labels => ['a', 'b'])", "ai_classify", "input"),
-        ("ai_if(condition => (SELECT 'refund'))", "ai_if", "input"),
+        ("ai_classify(labels => ['a', 'b'], model => 'jev')", "input"),
+        ("ai_classify(labels => ['a', 'b'])", "input"),
+        ("ai_if(condition => (SELECT 'refund'))", "input"),
         (
             "ai_if(condition => (SELECT 'refund'), model => 'jev')",
-            "ai_if",
             "input",
         ),
     ] {
+        let (function, _) = call.split_once('(').expect("a function call");
         let error = run_err(&ctx, &format!("SELECT {call} FROM tickets")).await;
         let expected =
             format!("Error during planning: {function}: missing required argument `{missing}`. ");
