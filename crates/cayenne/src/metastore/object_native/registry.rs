@@ -2984,8 +2984,8 @@ mod tests {
         let reads = Arc::new(object_store_sim::fault::FaultStore::new(Arc::clone(
             &location.store,
         )));
-        let held = first.clone();
-        reads.gate_reads(move |path| path.prefix_matches(&held));
+        let gated = first.clone();
+        reads.gate_reads(move |path| path.prefix_matches(&gated));
         let slow = Recreated {
             store: Arc::clone(&reads) as Arc<dyn ObjectStore>,
         };
