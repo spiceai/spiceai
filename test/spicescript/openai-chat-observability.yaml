@@ -6,7 +6,9 @@ description: >
   streaming, and in the last chunk of a stream that asks for it with
   `stream_options.include_usage`. Each completion adds one to `llm_requests`
   and adds the provider's token counts to `llm_prompt_tokens_total` and
-  `llm_completion_tokens_total`. runtime.task_history records each completion
+  `llm_completion_tokens_total`. `llm_internal_request_duration_ms` of a
+  streamed answer, on Chat Completions and on Responses, includes the wait for
+  the provider to start it. runtime.task_history records each completion
   as an `ai_completion` task whose parent is the request's `ai_chat` task. A
   mock server stands in for the provider and answers with token
   counts no other request uses, so each number traces back to one answer.
@@ -91,6 +93,7 @@ steps:
         - |
           path: /v1/chat/completions
           times: 1
+          delay-ms: 200
           headers: { content-type: text/event-stream }
           body: "data: {\"id\":\"c-stream\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"stream \"},\"finish_reason\":null}],\"usage\":null}\n\ndata: {\"id\":\"c-stream\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: {\"id\":\"c-stream\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":5,\"total_tokens\":18}}\n\ndata: [DONE]\n\n"
   - mark-metrics: before-stream
@@ -106,6 +109,8 @@ steps:
   - wait-metric: { name: llm_requests, labels: { model: m, stream: 'true' }, increased-by: 1, since: before-stream, timeout: 30s }
   - wait-metric: { name: llm_prompt_tokens_total, labels: { model: m }, increased-by: 13, since: before-stream, timeout: 30s }
   - wait-metric: { name: llm_completion_tokens_total, labels: { model: m }, increased-by: 5, since: before-stream, timeout: 30s }
+  # The provider takes 200 ms to start its answer, and that wait is part of the request's duration.
+  - wait-metric: { name: llm_internal_request_duration_ms_sum, labels: { model: m, stream: 'true' }, above: 150, timeout: 5s }
 
   # Each completion is an `ai_completion` task whose parent is the request's `ai_chat` task.
   - query: >-
@@ -130,6 +135,7 @@ steps:
           path: /v1/responses
           method: POST
           status: 200
+          delay-ms: 200
           headers: { content-type: text/event-stream }
           body: |+
             event: response.created
@@ -147,6 +153,7 @@ steps:
   # event, which the CLI waits for.
   - http: { method: POST, path: /v1/responses, headers: { content-type: application/json }, body: '{"model":"m","input":"hi","stream":true}' }
     expect: { status: 200, body-contains: response.completed }
+  - wait-metric: { name: llm_internal_request_duration_ms_sum, labels: { model: m, stream: 'true', responses_api: 'true' }, above: 150, timeout: 5s }
   # An openai: model supports the Responses API, so the chat goes through it.
   - spice: [chat, --model, m]
     input: "hi\n"
