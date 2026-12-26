@@ -236,7 +236,7 @@ impl ExecutionPlan for CayenneUpdateExec {
                             .ensure_no_incomplete_write()
                             .await
                             .map_err(DataFusionError::from)?;
-                        let keys_left = table.keys_left();
+                        let unknown = table.left_keys().unknown();
                         let count = apply_update(
                             logical_plan,
                             table.clone_for_write(),
@@ -248,7 +248,7 @@ impl ExecutionPlan for CayenneUpdateExec {
                         )
                         .await?;
                         if keeps_keys {
-                            table.take_back_keys_left(keys_left);
+                            table.left_keys().take_back(unknown);
                         }
                         Ok(count)
                     })

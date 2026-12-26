@@ -202,7 +202,7 @@ impl Table {
         if let Some(store) = store {
             builder = builder.with_object_store(store);
         }
-        let key = ColumnReference::new(vec!["id".to_string()]);
+        let key = ColumnReference::new(primary_key.clone());
         let provider = builder
             .create(CreateTableOptions {
                 table_name: TABLE.to_string(),
@@ -349,8 +349,13 @@ impl Table {
                         .await;
                     return applied.expect("apply the change").is_some();
                 }
-                // The filter a change batch deletes by.
-                let filter = col("id").in_list(vec![lit_i64(READ)], false);
+                // The filters a change batch deletes by.
+                let key = self.provider.primary_key_indices().expect("primary key");
+                let filter = if key.is_some_and(|key| key.len() > 1) {
+                    col("id").eq(lit_i64(READ)).and(col("value").eq(lit_i64(9)))
+                } else {
+                    col("id").in_list(vec![lit_i64(READ)], false)
+                };
                 let applied = self.provider.delete_from_cdc_fast(&[filter]).await;
                 return applied.expect("apply the change").is_some();
             }
@@ -370,12 +375,15 @@ impl Table {
         );
         if let Read::Key(id) = read {
             let key = self.provider.primary_key_indices().expect("primary key");
-            let converter = self
-                .provider
-                .build_pk_converter(&key.expect("a primary key"))
-                .expect("key converter");
-            let read = pk_digest_set_for_ids(&converter, &[id]);
-            txn.record_read_keys(&table_id, read.iter_with_digest().map(|(digest, _)| digest));
+            let key = key.expect("a primary key");
+            let columns: Vec<ArrayRef> = [id, 9][..key.len()]
+                .iter()
+                .map(|value| Arc::new(Int64Array::from(vec![*value])) as _)
+                .collect();
+            let converter = self.provider.build_pk_converter(&key);
+            let rows = converter.expect("key converter").convert_columns(&columns);
+            let digest = pk_digest_bytes(rows.expect("the key").row(0).as_ref());
+            txn.record_read_keys(&table_id, [digest]);
         } else {
             txn.mark_footprint_incomplete(&table_id);
         }
@@ -517,9 +525,6 @@ async fn a_transaction_that_read_an_absent_key_commits() {
                     if let Some(deleter) = deleter {
                         assert!(table.delete(deleter).await);
                     }
-                    // The check needs an index built since the last delete: the one
-                    // an upserting table keeps over a delete compares by table.
-                    table.provider.clear_cached_pk_keyset();
                     table.write(&[(KEYS + 1, 1)]).await;
                     let txn = table.begin(Read::Key(read)).await;
                     Box::pin(table.then(then)).await;
@@ -670,6 +675,79 @@ async fn a_transaction_begins_once_a_waiting_change_is_visible() {
     let publish = Box::pin(Waiting::Append.publish(&table, after));
     let (token, ()) = tokio::join!(begins, publish);
     assert!(token.staging_clean(), "conflict");
+}
+
+/// A source's delete is compared by its keys, and one from before the
+/// transaction does not matter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_commits_beside_a_delete_of_another_key() {
+    let mut conflicted = Vec::new();
+    let mut cases = 0;
+    for rows in ROWS {
+        for read in [READ + 1, NEVER] {
+            for deleted_before in [false, true] {
+                let table = Box::pin(Table::create(rows, true, None)).await;
+                table.provider.warm_pk_index().await.expect("index");
+                if deleted_before && !Box::pin(table.delete(Deleter::Source)).await {
+                    continue;
+                }
+                let txn = table.begin(Read::Key(read)).await;
+                if deleted_before {
+                    Box::pin(table.then(Then::InsertsOther)).await;
+                } else if !Box::pin(table.delete(Deleter::Source)).await {
+                    continue;
+                }
+                cases += 1;
+                if !Box::pin(table.commits(txn)).await {
+                    conflicted.push(format!("{rows:?} {read} deleted_before={deleted_before}"));
+                }
+            }
+        }
+    }
+    assert!(
+        conflicted.is_empty(),
+        "{} of {cases} conflicted:\n{}",
+        conflicted.len(),
+        conflicted.join("\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_by_a_key_of_two_columns_conflicts_only_with_its_reader() {
+    for rows in [
+        Rows::Files,
+        Rows::ObjectNativeInline,
+        Rows::ObjectNativeFiles,
+    ] {
+        for (read, commits) in [(READ, false), (READ + 1, true)] {
+            let key = vec!["id".to_string(), "value".to_string()];
+            let table = Box::pin(Table::create_with(rows, key, true, None)).await;
+            let txn = table.begin(Read::Key(read)).await;
+            assert!(Box::pin(table.delete(Deleter::Source)).await);
+            assert!(!table.has(READ).await, "{rows:?}: still there");
+            assert_eq!(
+                Box::pin(table.commits(txn)).await,
+                commits,
+                "{rows:?} {read}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_that_read_an_updated_row_conflicts() {
+    let mut missed = Vec::new();
+    for rows in ROWS {
+        for upsert in [false, true] {
+            let table = Box::pin(Table::create(rows, upsert, None)).await;
+            let txn = table.begin(Read::Key(READ)).await;
+            Box::pin(table.update(READ)).await;
+            if Box::pin(table.commits(txn)).await {
+                missed.push(format!("{rows:?} upsert={upsert}"));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
 }
 
 /// Until then, queries read the table from before the batch.
