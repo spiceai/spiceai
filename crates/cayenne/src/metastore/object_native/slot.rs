@@ -111,7 +111,9 @@ impl StateSlot {
     /// and waits until the commit in flight returns it.
     pub(super) async fn take(self: &Arc<Self>) -> StateLease<'_> {
         let buffers_only = !self.immediate && crate::catalog::commits_deferred();
-        self.take_as(false, buffers_only).await
+        let mut lease = self.take_as(false, buffers_only).await;
+        lease.enter_held_view().await;
+        lease
     }
 
     /// The state for the transaction holding the reservation, which commits.
@@ -366,6 +368,7 @@ impl Drop for StateLease<'_> {
         // A commit that did not finish, including one whose caller was cancelled,
         // leaves the log stopped; a background task brings it back.
         if let Some(inner) = self.inner.as_mut() {
+            inner.leave_held_view();
             self.slot.publish(inner);
             if inner.needs_recovery()
                 && let Ok(runtime) = tokio::runtime::Handle::try_current()

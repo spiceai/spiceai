@@ -7274,9 +7274,39 @@ struct PositionRewriteGuards {
 /// The scan fences a delete is published under
 /// ([`CayenneTableProvider::lock_delete_publish`]); held only for their `Drop`.
 pub(crate) struct DeletePublishFences {
-    _visibility: tokio::sync::OwnedMutexGuard<()>,
-    _fence: tokio::sync::OwnedRwLockWriteGuard<()>,
-    _view: tokio::sync::OwnedRwLockWriteGuard<()>,
+    /// Each `None` when taken inside
+    /// [`CayenneTableProvider::run_under_publish_fences`], whose owner holds it.
+    _visibility: Option<tokio::sync::OwnedMutexGuard<()>>,
+    _fence: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    _view: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    /// Test-only work run right after the fences are released
+    /// ([`DeletePublishFences::on_release`]). Declared last: fields drop in
+    /// declaration order, so it runs after the three guards above.
+    #[cfg(test)]
+    on_release: ReleaseHook,
+}
+
+#[cfg(test)]
+impl DeletePublishFences {
+    /// Run `work` right after these fences are released, before anything
+    /// dropped after them.
+    pub(crate) fn on_release(&self, work: Box<dyn FnOnce() + Send>) {
+        *self.on_release.0.lock() = Some(work);
+    }
+}
+
+/// Work run when dropped ([`DeletePublishFences::on_release`]).
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ReleaseHook(parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+impl Drop for ReleaseHook {
+    fn drop(&mut self) {
+        if let Some(work) = self.0.lock().take() {
+            work();
+        }
+    }
 }
 
 /// Appends reconciled while the subset rewrite holds writers off.
@@ -11318,6 +11348,18 @@ impl CayenneTableProvider {
     /// one elsewhere waits for a restart. A caller outside this crate that
     /// knows the table's view may differ from its catalog marks it the same way.
     pub fn mark_publication_outcome_unknown(&self) {
+        // An UPDATE dropped before its change reached the log leaves the mark
+        // to its scope, which makes it only if a hold is still outstanding.
+        if crate::catalog::defer_outcome_mark(|| {
+            let table = self.clone_for_write();
+            Box::new(move || table.mark_publication_outcome_unknown_now())
+        }) {
+            return;
+        }
+        self.mark_publication_outcome_unknown_now();
+    }
+
+    fn mark_publication_outcome_unknown_now(&self) {
         self.publication_outcome_unknown
             .store(true, Ordering::Release);
         self.request_reopen(false);
@@ -14253,6 +14295,14 @@ impl CayenneTableProvider {
 
     pub(crate) fn data_in_object_native_location(&self) -> bool {
         self.data_in_object_native_location
+    }
+
+    /// Whether the write `write_key` wrote its files at their final keys, so
+    /// committing it names them rather than moving them.
+    pub(crate) fn write_is_at_final_keys(&self, write_key: &str) -> bool {
+        self.uncommitted_files
+            .final_key_directory(write_key)
+            .is_some()
     }
 
     /// Whether `id` names a reserved directory of the table rather than a
@@ -21443,6 +21493,22 @@ impl CayenneTableProvider {
             .max(1)
     }
 
+    /// A writer for an UPDATE's replacement rows, which appends them without
+    /// looking their keys up among the stored rows or resolving them against
+    /// one another. Inside the UPDATE's one change, the stored rows still hold
+    /// the rows its delete leg removes, so a lookup would take each replacement
+    /// for a duplicate of the row it replaces, and an upsert would supersede
+    /// rows the delete leg already removed. Under the write lock, no other row
+    /// can hold a replacement's key: a key-preserving UPDATE writes back
+    /// exactly the keys it matched, and `UpdateKeyCheck` refuses a new key
+    /// that is NULL, repeated, or held by a row the statement leaves in place.
+    pub(crate) fn for_update_replacements(&self) -> Self {
+        let mut writer = self.clone_for_write();
+        writer.table_metadata.vortex_config.pk_conflict_detection = PkConflictDetection::None;
+        writer.table_metadata.on_conflict = None;
+        writer
+    }
+
     /// Create a clone of necessary fields for parallel write tasks.
     ///
     /// This method clones only the Arc references needed for writing,
@@ -27504,10 +27570,80 @@ impl CayenneTableProvider {
     /// Scans of the table wait for such a commit, its retries included.
     pub(crate) async fn lock_delete_publish(&self) -> DeletePublishFences {
         DeletePublishFences {
-            _visibility: self.visibility_lock_arc().lock_owned().await,
-            _fence: self.lock_listing_fence_write_owned().await,
-            _view: Arc::clone(&self.scan_state_lock).write_owned().await,
+            _visibility: self.visibility_for_publish().await,
+            _fence: self.listing_fence_for_publish().await,
+            _view: self.scan_state_for_publish().await,
+            #[cfg(test)]
+            on_release: ReleaseHook::default(),
         }
+    }
+
+    /// Run `publishes`, the deferred publishes of a write whose owner holds
+    /// `fences` across its commit, with those fences: a publish inside it that
+    /// takes them through [`Self::visibility_for_publish`],
+    /// [`Self::listing_fence_for_publish`] or
+    /// [`Self::scan_state_for_publish`] uses the owner's hold instead, so
+    /// every publish of the write lands under one hold and a scan sees all of
+    /// them or none.
+    pub(crate) async fn run_under_publish_fences<F: std::future::Future>(
+        &self,
+        _fences: &DeletePublishFences,
+        publishes: F,
+    ) -> F::Output {
+        PUBLISH_FENCES_HELD
+            .scope(self.publish_fences_identity(), publishes)
+            .await
+    }
+
+    fn publish_fences_identity(&self) -> usize {
+        Arc::as_ptr(&self.visibility_lock) as usize
+    }
+
+    /// Whether the current task runs inside [`Self::run_under_publish_fences`]
+    /// for this table.
+    fn publish_fences_held(&self) -> bool {
+        PUBLISH_FENCES_HELD
+            .try_with(|held| *held == self.publish_fences_identity())
+            .unwrap_or(false)
+    }
+
+    /// The visibility lock for a publish, or `None` when the publish runs
+    /// under its owner's fences ([`Self::run_under_publish_fences`]).
+    pub(crate) async fn visibility_for_publish(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        if self.publish_fences_held() {
+            return None;
+        }
+        Some(self.visibility_lock_arc().lock_owned().await)
+    }
+
+    /// The listing fence, for writing, for a publish, or `None` when the
+    /// publish runs under its owner's fences.
+    pub(crate) async fn listing_fence_for_publish(
+        &self,
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        if self.publish_fences_held() {
+            return None;
+        }
+        Some(self.lock_listing_fence_write_owned().await)
+    }
+
+    /// The scan-state lock, for writing, for a publish, or `None` when the
+    /// publish runs under its owner's fences.
+    pub(crate) async fn scan_state_for_publish(
+        &self,
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        if self.publish_fences_held() {
+            return None;
+        }
+        Some(Arc::clone(&self.scan_state_lock).write_owned().await)
+    }
+
+    /// A turn to publish, after every write that took one before it: an
+    /// UPDATE takes one before its legs take theirs, and waits for it
+    /// ([`OwnerPublishTurn::wait`]) before taking the scan fences, so a
+    /// publish it would wait for never waits on those fences.
+    pub(crate) fn take_publish_turn(&self) -> OwnerPublishTurn {
+        OwnerPublishTurn(PublishTurn::take(&self.publish_order))
     }
 
     /// [`Self::publish_delete`] under `fences`, which the caller took with
@@ -27543,7 +27679,7 @@ impl CayenneTableProvider {
         } else if let Some(removal) = inline_removal {
             self.hide_inline_rows_of_key_delete(removal);
         }
-        self.release_replaced_inlined_entries(awaiting_publish);
+        awaiting_publish.release();
         if !inline_rewrite.is_empty() {
             self.publish_inlined_rewrite(inline_rewrite);
         }
@@ -28472,6 +28608,11 @@ impl CayenneTableProvider {
     /// the replacement is not in the scanned snapshots, so applying it would
     /// drop the key. The publish removes it ([`TombstoneActivation::Committed`]).
     pub(crate) fn hold_tombstone_until_publish(&self, inlined_id: &str) {
+        // Nothing releases this hold when its write is dropped, so a held
+        // UPDATE that takes it keeps the unknown-outcome mark if abandoned.
+        if let Some(count) = crate::catalog::HeldChanges::count_hold() {
+            std::mem::forget(count);
+        }
         self.inlined_tombstones_awaiting_publish
             .lock()
             .insert(inlined_id.to_string());
@@ -50758,6 +50899,7 @@ impl CayenneTableProvider {
             scopes: Arc::clone(&self.held_publishes),
             scope,
             kind: ParkingMutex::new(Some(kind)),
+            _counted: crate::catalog::HeldChanges::count_hold(),
         }
     }
 
@@ -50902,6 +51044,7 @@ impl CayenneTableProvider {
         Some(UnpublishedKeyDeletesHold {
             holds: Arc::clone(&self.unpublished_key_deletes),
             id,
+            _counted: crate::catalog::HeldChanges::count_hold(),
         })
     }
 
@@ -50919,7 +51062,7 @@ impl CayenneTableProvider {
     }
 
     /// Serve `replaced` to inline-view rebuilds in place of the catalog's
-    /// versions until [`Self::release_replaced_inlined_entries`]. An entry an
+    /// versions until [`HeldInlinedEntries::release`]. An entry an
     /// earlier unpublished write already replaced keeps that write's version
     /// first.
     pub(crate) fn hold_replaced_inlined_entries(
@@ -50941,21 +51084,11 @@ impl CayenneTableProvider {
                 entry.inlined_id.clone()
             })
             .collect();
-        HeldInlinedEntries { holder, ids }
-    }
-
-    pub(crate) fn release_replaced_inlined_entries(&self, held: &HeldInlinedEntries) {
-        if held.ids.is_empty() {
-            return;
-        }
-        let mut awaiting = self.inlined_entries_awaiting_publish.lock();
-        for id in &held.ids {
-            if let Some(versions) = awaiting.get_mut(id) {
-                versions.retain(|(holder, _)| *holder != held.holder);
-                if versions.is_empty() {
-                    awaiting.remove(id);
-                }
-            }
+        HeldInlinedEntries {
+            holder,
+            ids,
+            awaiting: Some(Arc::clone(&self.inlined_entries_awaiting_publish)),
+            _counted: crate::catalog::HeldChanges::count_hold(),
         }
     }
 
@@ -51378,7 +51511,7 @@ impl CayenneTableProvider {
         let inlined_commit = match durable {
             Ok(commit) => commit,
             Err(error) => {
-                self.release_replaced_inlined_entries(&awaiting_publish);
+                awaiting_publish.release();
                 outcome.settle();
                 return Err(error.into());
             }
@@ -56203,6 +56336,25 @@ impl CayenneTableProvider {
         if self.is_memory_resident_mode() {
             return Ok(0);
         }
+        // Inside an UPDATE's held change, a checkpoint's commit would be held
+        // with the change while its rows left the tier and its source position
+        // was acknowledged: an UPDATE dropped before its commit would lose the
+        // rows. The UPDATE checkpoints before its change opens and holds the
+        // write lock that change-stream writes take, so the tier is empty here;
+        // if it is not, the UPDATE fails with a write conflict rather than
+        // risk those rows.
+        if crate::catalog::held_changes().is_some() {
+            ensure!(
+                self.mem_tier
+                    .shards()
+                    .iter()
+                    .all(|shard| shard.load().is_empty()),
+                WriteConflictSnafu {
+                    table: self.table_metadata.table_name.clone(),
+                }
+            );
+            return Ok(0);
+        }
         // A staged change-stream upsert that superseded an inline row holds an
         // unpublished tombstone for it until its publication (`CayenneCdcWrite::finish`).
         // Folding the inline corpus before then would write the superseded row into this
@@ -60621,6 +60773,15 @@ impl CayenneTableProvider {
     /// `lock_current_snapshot_for_apply`. Waiting for that registration to clear
     /// under the held lock therefore blocks the publish being waited for, and a
     /// DELETE that raced one could only end in the drain's timeout.
+    /// Whether a change stream holds rows in the table's in-memory tier.
+    pub(crate) fn mem_tier_holds_rows(&self) -> bool {
+        !self
+            .mem_tier
+            .shards()
+            .iter()
+            .all(|shard| shard.load().is_empty())
+    }
+
     pub(crate) async fn checkpoint_mem_tier_for_delete(&self) -> datafusion_common::Result<()> {
         self.checkpoint_mem_tier_holding_write_lock()
             .await
@@ -66808,6 +66969,17 @@ impl TableProvider for CayenneTableProvider {
             && !assigned
                 .iter()
                 .any(|col| metadata.primary_key.iter().any(|pk| pk == col));
+        // Unless the insert leg alone supersedes them, the rows to update are
+        // chosen once to compute their new values and again to delete them; a
+        // condition whose value changes on each call could choose different
+        // rows each time.
+        if !upsert_only
+            && let Some(function) = super::update_exec::first_volatile_function(&filters)
+        {
+            return Err(datafusion_common::DataFusionError::Plan(
+                super::update_exec::volatile_where_message(self.table_name(), &function),
+            ));
+        }
         let exec = Arc::new(super::update_exec::CayenneUpdateExec::new(
             plan,
             self.clone_for_write(),
@@ -67211,11 +67383,13 @@ impl InlinedWritePublish {
         table.run_test_pre_inline_publish_hook().await;
         let statistics_epoch;
         let maintained_aggregate_insert = {
-            let _visibility = table.visibility_lock_arc().lock_owned().await;
-            let _fence = table.lock_listing_fence_write_owned().await;
-            let _view_guard = table.scan_state_lock.write().await;
+            // Through the publish helpers: inside an owner's held fences
+            // ([`Self::run_under_publish_fences`]) they are already held.
+            let _visibility = table.visibility_for_publish().await;
+            let _fence = table.listing_fence_for_publish().await;
+            let _view_guard = table.scan_state_for_publish().await;
             statistics_epoch = table.statistics_epoch();
-            table.release_replaced_inlined_entries(&self.awaiting_publish);
+            self.awaiting_publish.release();
             if let Some(commit) = self.commit {
                 // `inlined_row_count` must reflect the actual number of rows
                 // living in the inline memtable — scan paths use it as a
@@ -67417,6 +67591,23 @@ impl Default for PublishOrder {
     }
 }
 
+tokio::task_local! {
+    /// The table whose publish fences the current task's owner holds
+    /// ([`CayenneTableProvider::run_under_publish_fences`]).
+    static PUBLISH_FENCES_HELD: usize;
+}
+
+/// A turn to publish ([`CayenneTableProvider::take_publish_turn`]); ends when
+/// dropped.
+pub(crate) struct OwnerPublishTurn(PublishTurn);
+
+impl OwnerPublishTurn {
+    /// Wait until every earlier turn has ended.
+    pub(crate) async fn wait(&self) {
+        self.0.wait().await;
+    }
+}
+
 /// An inline entry a committed record added, for a caller that publishes it
 /// under fences it holds
 /// ([`CayenneTableProvider::publish_inline_appends_under_held_fence`]).
@@ -67456,6 +67647,7 @@ pub(crate) struct InlinePublishTurn {
 struct PublishTurn {
     order: Arc<PublishOrder>,
     turn: u64,
+    _counted: Option<crate::catalog::CountedHold>,
 }
 
 impl PublishTurn {
@@ -67463,6 +67655,7 @@ impl PublishTurn {
         Self {
             order: Arc::clone(order),
             turn: order.next.fetch_add(1, Ordering::AcqRel),
+            _counted: crate::catalog::HeldChanges::count_hold(),
         }
     }
 
@@ -67494,6 +67687,7 @@ pub(crate) struct HeldPublish {
     scopes: Arc<tokio::sync::watch::Sender<UnpublishedScopes>>,
     scope: u64,
     kind: ParkingMutex<Option<UnpublishedKind>>,
+    _counted: Option<crate::catalog::CountedHold>,
 }
 
 impl HeldPublish {
@@ -67560,6 +67754,7 @@ impl UnpublishedKeyDeletes {
 pub(crate) struct UnpublishedKeyDeletesHold {
     holds: Arc<ParkingMutex<UnpublishedKeyDeleteHolds>>,
     id: u64,
+    _counted: Option<crate::catalog::CountedHold>,
 }
 
 impl Drop for UnpublishedKeyDeletesHold {
@@ -67574,6 +67769,34 @@ impl Drop for UnpublishedKeyDeletesHold {
 pub(crate) struct HeldInlinedEntries {
     holder: u64,
     ids: Vec<String>,
+    /// Where the entries are held; released from there when this drops, so a
+    /// write dropped before its publish does not keep readers on them.
+    awaiting: Option<Arc<ParkingMutex<AwaitingInlinedEntries>>>,
+    _counted: Option<crate::catalog::CountedHold>,
+}
+
+impl HeldInlinedEntries {
+    /// Stop serving the held entries to readers: the write published them.
+    pub(crate) fn release(&self) {
+        let Some(awaiting) = &self.awaiting else {
+            return;
+        };
+        let mut awaiting = awaiting.lock();
+        for id in &self.ids {
+            if let Some(versions) = awaiting.get_mut(id) {
+                versions.retain(|(holder, _)| *holder != self.holder);
+                if versions.is_empty() {
+                    awaiting.remove(id);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HeldInlinedEntries {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// Whose view of the inline tombstones a read builds.

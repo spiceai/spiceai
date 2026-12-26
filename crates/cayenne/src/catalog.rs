@@ -1432,6 +1432,53 @@ struct LeftForCommit<T> {
     /// Called instead of `run` when the step is not taken: the record did not
     /// commit, an earlier delete failed, or the owner dropped the steps.
     abandon: Box<dyn FnOnce() + Send>,
+    /// The held change of the [`with_one_change_commits`] scope that left the
+    /// step, if any.
+    held: Option<Arc<HeldChanges>>,
+}
+
+impl<T> LeftForCommit<T> {
+    /// A step for the enclosing scope, which is held if the task is in a
+    /// [`with_one_change_commits`] scope.
+    fn new(run: futures::future::BoxFuture<'static, T>, abandon: Box<dyn FnOnce() + Send>) -> Self {
+        Self {
+            run,
+            abandon,
+            held: held_changes(),
+        }
+    }
+
+    /// Call the step's `abandon`, then drop its `run` and what it owns. While
+    /// the scope's held change has not reached the log, both happen as one
+    /// abandon of that change ([`Abandoning::current`]), so a mark of an
+    /// unknown outcome either asks for, the drop of `run` included, waits for
+    /// [`AfterCommit`]'s drop to settle it ([`defer_outcome_mark`]). The
+    /// change never committed then; the mark is still made if a hold of the
+    /// scope ([`HeldChanges::count_hold`]) is still outstanding, since that
+    /// hold keeps the table's in-memory view from matching its catalog.
+    fn abandon(self) {
+        let Self { run, abandon, held } = self;
+        let abandon = move || {
+            abandon();
+            drop(run);
+        };
+        match held {
+            Some(held) if !held.reached_log() => {
+                let set = |current: Option<Arc<HeldChanges>>| {
+                    ABANDONING
+                        .try_with(|abandoning| abandoning.borrow_mut().current = current)
+                        .is_ok()
+                };
+                if set(Some(held)) {
+                    abandon();
+                    set(None);
+                } else {
+                    abandon();
+                }
+            }
+            _ => abandon(),
+        }
+    }
 }
 
 /// Source of [`AfterCommit::scope`] ids.
@@ -1515,6 +1562,57 @@ impl AfterCommit {
             .await
     }
 
+    /// Hand `held`, the change a [`with_one_change_commits`] scope held back,
+    /// to `catalog` as one change of `table_id`'s log ([`MetadataCatalog::commit_held`])
+    /// and commit it, answering for the scope's changes as
+    /// [`Self::commit_pending_for`] does. `Ok(false)`, with nothing applied or
+    /// committed, when the table's state changed since `base`, the
+    /// [`MetadataCatalog::table_change_revision`] the scope's writes read it
+    /// at: the held change was built on a state the table no longer has.
+    ///
+    /// # Errors
+    ///
+    /// The catalog's error when the change is refused or its commit is not
+    /// accepted.
+    pub async fn commit_held(
+        &self,
+        catalog: &dyn MetadataCatalog,
+        table_id: &str,
+        base: u64,
+        held: &Arc<HeldChanges>,
+    ) -> CatalogResult<bool> {
+        // Inside the scope, so the commit can check it against what the
+        // scope read.
+        let commit = HELD_CHANGES.scope(Arc::clone(held), async {
+            match held.take() {
+                Some((_, actions)) => {
+                    // Before the hand-over: applying the change buffers it,
+                    // and a buffer may start the record's upload and head
+                    // write before `commit_held` returns. Only a stale base,
+                    // refused before anything applies, leaves it unsent.
+                    held.reached_log
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    let applied = catalog.commit_held(table_id, base, actions).await;
+                    if matches!(applied, Ok(false)) {
+                        held.reached_log
+                            .store(false, std::sync::atomic::Ordering::Release);
+                    }
+                    applied
+                }
+                None => Ok(true),
+            }
+        });
+        SCOPE_CHANGES
+            .scope(Arc::clone(&self.changes), async {
+                if held.is_stale() || !commit.await? {
+                    return Ok(false);
+                }
+                catalog.commit_pending_for(table_id).await?;
+                Ok(true)
+            })
+            .await
+    }
+
     /// Publish the writes' rows, in the order the writes left them. Call only
     /// once the record holding the writes' changes has committed.
     pub async fn publish(&self) {
@@ -1532,14 +1630,14 @@ impl AfterCommit {
     pub async fn run(self) {
         self.publish().await;
         let mut pending = std::mem::take(&mut *self.deletes.lock()).into_iter();
-        while let Some(delete) = pending.next() {
-            if let Err(error) = delete.run.await {
+        while let Some(LeftForCommit { run, abandon, .. }) = pending.next() {
+            if let Err(error) = run.await {
                 tracing::debug!(
                     "Cayenne could not delete the staging objects of a committed write; the next write's recovery removes them: {error}"
                 );
-                (delete.abandon)();
+                abandon();
                 for rest in pending.by_ref() {
-                    (rest.abandon)();
+                    rest.abandon();
                 }
                 return;
             }
@@ -1591,13 +1689,61 @@ impl AfterCommit {
 
 impl Drop for AfterCommit {
     fn drop(&mut self) {
-        for publish in std::mem::take(&mut *self.publishes.lock()) {
-            (publish.abandon)();
-        }
-        for delete in std::mem::take(&mut *self.deletes.lock()) {
-            (delete.abandon)();
+        let publishes = std::mem::take(&mut *self.publishes.lock());
+        let deletes = std::mem::take(&mut *self.deletes.lock());
+        // Each step's `run`, and whatever its `abandon` owns, is dropped by
+        // the time the abandons return, so the holds they kept are released
+        // before the deferred marks are settled.
+        let deferred = ABANDONING.sync_scope(std::cell::RefCell::default(), || {
+            for publish in publishes {
+                publish.abandon();
+            }
+            for delete in deletes {
+                delete.abandon();
+            }
+            ABANDONING.with(|abandoning| std::mem::take(&mut abandoning.borrow_mut().deferred))
+        });
+        for (held, mark) in deferred {
+            if held.reached_log() || held.outstanding_holds() > 0 {
+                mark();
+            }
         }
     }
+}
+
+/// What the abandons of one dropped [`AfterCommit`] are doing.
+#[derive(Default)]
+struct Abandoning {
+    /// The held change whose step is being abandoned, while its change has
+    /// not reached the log.
+    current: Option<Arc<HeldChanges>>,
+    /// Marks of an unknown outcome the abandons asked for, each with the held
+    /// change it is about, settled once every abandon has run.
+    deferred: Vec<DeferredMark>,
+}
+
+/// A mark of an unknown outcome, with the held change it is about.
+type DeferredMark = (Arc<HeldChanges>, Box<dyn FnOnce() + Send>);
+
+tokio::task_local! {
+    static ABANDONING: std::cell::RefCell<Abandoning>;
+}
+
+/// Leave `mark`, a mark of an unknown outcome, for the dropped
+/// [`AfterCommit`] whose held change is being abandoned before it reached the
+/// log ([`LeftForCommit::abandon`]); `false`, with `mark` not made, outside
+/// such an abandon, where the caller marks now.
+pub(crate) fn defer_outcome_mark(mark: impl FnOnce() -> Box<dyn FnOnce() + Send>) -> bool {
+    ABANDONING
+        .try_with(|abandoning| {
+            let mut abandoning = abandoning.borrow_mut();
+            let Some(held) = abandoning.current.clone() else {
+                return false;
+            };
+            abandoning.deferred.push((held, mark()));
+            true
+        })
+        .unwrap_or(false)
 }
 
 /// Whether the current task is inside [`with_same_record_commits`], whose owner
@@ -1620,7 +1766,7 @@ pub(crate) fn delete_after_commit(
 ) -> Option<futures::future::BoxFuture<'static, Result<(), String>>> {
     match AFTER_COMMIT.try_with(Arc::clone) {
         Ok(after) => {
-            after.deletes.lock().push(LeftForCommit { run, abandon });
+            after.deletes.lock().push(LeftForCommit::new(run, abandon));
             None
         }
         Err(_) => Some(run),
@@ -1637,7 +1783,10 @@ pub(crate) fn publish_after_commit(
 ) -> Option<futures::future::BoxFuture<'static, ()>> {
     match AFTER_COMMIT.try_with(Arc::clone) {
         Ok(after) => {
-            after.publishes.lock().push(LeftForCommit { run, abandon });
+            after
+                .publishes
+                .lock()
+                .push(LeftForCommit::new(run, abandon));
             None
         }
         Err(_) => Some(run),
@@ -1670,6 +1819,244 @@ pub async fn with_deferred_commits<F: std::future::Future>(work: F) -> F::Output
 /// `commit_pending` succeeds.
 pub async fn with_same_record_commits<F: std::future::Future>(work: F) -> (F::Output, AfterCommit) {
     same_record_scope(Arc::new(AfterCommit::default()), work).await
+}
+
+tokio::task_local! {
+    static HELD_CHANGES: Arc<HeldChanges>;
+}
+
+/// The metastore changes of a [`with_one_change_commits`] scope, which its
+/// writes hand to this instead of the dataset's log, so none of them is
+/// buffered or committed until the scope's owner hands them over together
+/// ([`MetadataCatalog::commit_held`]). Dropped unhanded, they never reach the
+/// log. The scope's own reads see them: the catalog keeps here the state with
+/// them applied ([`Self::view`]), which only the scope's tasks are served.
+#[derive(Debug, Default)]
+pub struct HeldChanges {
+    held: parking_lot::Mutex<Option<(String, Vec<cayenne_metastore_actions::Action>)>>,
+    view: parking_lot::Mutex<Option<HeldView>>,
+    stale: std::sync::atomic::AtomicBool,
+    /// Set when the held change is handed to the log, after which its outcome
+    /// is not known here until the commit answers.
+    reached_log: std::sync::atomic::AtomicBool,
+    /// In-memory holds the scope's writes took and have not released
+    /// ([`Self::count_hold`]).
+    outstanding_holds: std::sync::atomic::AtomicUsize,
+    /// Set by an owner that takes the table's delete-publish fences before it
+    /// hands the change over and runs the scope's publishes under them
+    /// ([`Self::publish_under_owner_fences`]).
+    owner_fences: std::sync::atomic::AtomicBool,
+}
+
+/// One in-memory hold of a [`with_one_change_commits`] scope, counted in its
+/// [`HeldChanges`] until this drops. The hold carrying it releases itself on
+/// drop too, so a count left above zero means a hold leaked.
+#[derive(Debug)]
+pub(crate) struct CountedHold(Arc<HeldChanges>);
+
+impl Drop for CountedHold {
+    fn drop(&mut self) {
+        self.0
+            .outstanding_holds
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// A catalog's state before and after the held changes apply, kept opaque so
+/// each catalog keeps its own state type.
+#[derive(Clone)]
+pub(crate) struct HeldView {
+    pub(crate) base: Arc<dyn std::any::Any + Send + Sync>,
+    pub(crate) overlay: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl std::fmt::Debug for HeldView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldView").finish_non_exhaustive()
+    }
+}
+
+impl HeldChanges {
+    /// Hold `actions`, a change to `dataset`'s log.
+    ///
+    /// # Errors
+    ///
+    /// When the scope already holds a change to another dataset: one change
+    /// cannot span two logs.
+    pub(crate) fn hold(
+        &self,
+        dataset: &str,
+        actions: Vec<cayenne_metastore_actions::Action>,
+    ) -> CatalogResult<()> {
+        let mut held = self.held.lock();
+        match held.as_mut() {
+            Some((held_dataset, _)) if held_dataset != dataset => {
+                Err(CatalogError::InvalidOperationNoSource {
+                    message: second_dataset_message(held_dataset, dataset),
+                })
+            }
+            Some((_, held_actions)) => {
+                held_actions.extend(actions);
+                Ok(())
+            }
+            None => {
+                *held = Some((dataset.to_string(), actions));
+                Ok(())
+            }
+        }
+    }
+
+    /// The actions held for `dataset`, oldest first, or `None` when the scope
+    /// holds no change to it.
+    pub(crate) fn actions_for(
+        &self,
+        dataset: &str,
+    ) -> Option<Vec<cayenne_metastore_actions::Action>> {
+        self.held
+            .lock()
+            .as_ref()
+            .filter(|(held_dataset, _)| held_dataset == dataset)
+            .map(|(_, actions)| actions.clone())
+    }
+
+    /// Whether the scope holds a change to `dataset`.
+    pub(crate) fn holds_for(&self, dataset: &str) -> bool {
+        self.held
+            .lock()
+            .as_ref()
+            .is_some_and(|(held_dataset, _)| held_dataset == dataset)
+    }
+
+    /// Take the held change: its dataset and its actions, oldest first. The
+    /// view the scope read stays, for its commit to check.
+    pub(crate) fn take(&self) -> Option<(String, Vec<cayenne_metastore_actions::Action>)> {
+        self.held.lock().take()
+    }
+
+    pub(crate) fn view(&self) -> Option<HeldView> {
+        self.view.lock().clone()
+    }
+
+    pub(crate) fn set_view(&self, view: Option<HeldView>) {
+        *self.view.lock() = view;
+    }
+
+    /// The held change no longer applies to the catalog's state, so it
+    /// cannot commit: the owner reports a write conflict.
+    pub(crate) fn mark_stale(&self) {
+        self.stale.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn is_stale(&self) -> bool {
+        self.stale.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn reached_log(&self) -> bool {
+        self.reached_log.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Declare that the scope's owner takes the table's delete-publish fences
+    /// before it hands the change over ([`AfterCommit::commit_held`]), holds
+    /// them through the commit and runs the scope's publishes under them. A
+    /// delete in the scope may then take whole files out of the snapshot in
+    /// the held record: no scan lists the snapshot between that record's
+    /// commit and the publish of the delete's vectors.
+    pub(crate) fn publish_under_owner_fences(&self) {
+        self.owner_fences
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the owner declared [`Self::publish_under_owner_fences`].
+    pub(crate) fn publishes_under_owner_fences(&self) -> bool {
+        self.owner_fences.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn outstanding_holds(&self) -> usize {
+        self.outstanding_holds
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Count an in-memory hold a write of the current task's
+    /// [`with_one_change_commits`] scope takes, until the returned token
+    /// drops; `None` outside such a scope.
+    pub(crate) fn count_hold() -> Option<CountedHold> {
+        let held = held_changes()?;
+        held.outstanding_holds
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Some(CountedHold(held))
+    }
+}
+
+/// The [`HeldChanges`] of the [`with_one_change_commits`] scope the current
+/// task is in.
+pub(crate) fn held_changes() -> Option<Arc<HeldChanges>> {
+    HELD_CHANGES.try_with(Arc::clone).ok()
+}
+
+/// [`with_same_record_commits`], where the metastore changes of `work` are
+/// held back from the dataset's log entirely ([`HeldChanges`]) instead of
+/// being applied and buffered as they are made. The owner hands them over as
+/// one change with [`AfterCommit::commit_held`], so no other writer's flush
+/// can commit part of them, and dropping the scope's result unhanded drops
+/// them without anything reaching the log. The scope's own reads see them.
+pub async fn with_one_change_commits<F: std::future::Future>(
+    work: F,
+) -> (F::Output, AfterCommit, Arc<HeldChanges>) {
+    let held = Arc::new(HeldChanges::default());
+    let (output, after) = same_record_scope(
+        Arc::new(AfterCommit::default()),
+        HELD_CHANGES.scope(Arc::clone(&held), work),
+    )
+    .await;
+    (output, after, held)
+}
+
+/// The commit scope of the current task, to run a task it spawns in
+/// ([`Self::enter`]): a task-local does not cross `tokio::spawn`, so without
+/// it the spawned part of a write would commit on its own.
+#[derive(Clone)]
+pub(crate) struct CommitScopeHandle {
+    deferred: Option<CommitScope>,
+    changes: Option<Arc<ScopeChanges>>,
+    after: Option<Arc<AfterCommit>>,
+    held: Option<Arc<HeldChanges>>,
+}
+
+impl CommitScopeHandle {
+    /// The current task's commit scope, if any.
+    pub(crate) fn current() -> Self {
+        Self {
+            deferred: DEFERRED_COMMITS.try_with(|scope| *scope).ok(),
+            changes: SCOPE_CHANGES.try_with(Arc::clone).ok(),
+            after: AFTER_COMMIT.try_with(Arc::clone).ok(),
+            held: HELD_CHANGES.try_with(Arc::clone).ok(),
+        }
+    }
+
+    /// Run `work` in this scope.
+    pub(crate) fn enter<'a, F>(self, work: F) -> futures::future::BoxFuture<'a, F::Output>
+    where
+        F: std::future::Future + Send + 'a,
+        F::Output: Send + 'a,
+    {
+        use futures::FutureExt;
+        let work = match self.held {
+            Some(held) => HELD_CHANGES.scope(held, work).boxed(),
+            None => work.boxed(),
+        };
+        let work = match self.after {
+            Some(after) => AFTER_COMMIT.scope(after, work).boxed(),
+            None => work,
+        };
+        let work = match self.changes {
+            Some(changes) => SCOPE_CHANGES.scope(changes, work).boxed(),
+            None => work,
+        };
+        match self.deferred {
+            Some(deferred) => DEFERRED_COMMITS.scope(deferred, work).boxed(),
+            None => work,
+        }
+    }
 }
 
 async fn same_record_scope<F: std::future::Future>(
@@ -1831,6 +2218,26 @@ pub trait MetadataCatalog: Send + Sync {
     /// single dataset's acknowledgement depends on. Changes to other tables may
     /// stay pending. No default, as for [`Self::commit_pending`].
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()>;
+
+    /// A number that changes whenever `table_id`'s state in this catalog
+    /// changes, including a change applied and not committed yet. `None` when
+    /// the catalog commits every change as it is made, so it holds no change
+    /// back for [`Self::commit_held`]. No default, as for
+    /// [`Self::commit_pending`].
+    async fn table_change_revision(&self, table_id: &str) -> Option<u64>;
+
+    /// Apply `actions`, which a [`with_one_change_commits`] scope held back,
+    /// as one change of `table_id`'s log, unless the table's state changed
+    /// since `base` ([`Self::table_change_revision`]): then nothing is applied
+    /// and this returns `Ok(false)`. A change the log refuses is an error for
+    /// this caller alone; it does not stop the log. Commit it with
+    /// [`Self::commit_pending_for`]. No default, as for [`Self::commit_pending`].
+    async fn commit_held(
+        &self,
+        table_id: &str,
+        base: u64,
+        actions: Vec<cayenne_metastore_actions::Action>,
+    ) -> CatalogResult<bool>;
 
     /// Wait until every change this catalog has begun has finished or been
     /// abandoned, a change whose caller stopped waiting for it included, so a
@@ -3174,12 +3581,28 @@ pub trait CatalogFactory: Send + Sync {
     fn create(&self, connection_string: &str) -> CatalogResult<Arc<dyn MetadataCatalog>>;
 }
 
+/// What a held change refuses a change to `dataset` with while it holds one
+/// to `held_dataset`.
+fn second_dataset_message(held_dataset: &str, dataset: &str) -> String {
+    format!(
+        "Failed to update dataset '{held_dataset}': the statement also changed dataset '{dataset}', and an UPDATE can change only one dataset at a time. Nothing was changed. Report this at https://github.com/spiceai/spiceai/issues"
+    )
+}
+
 #[cfg(test)]
 mod current_snapshot_fence_tests;
 
 #[cfg(test)]
 mod after_commit_tests {
     use super::*;
+
+    #[test]
+    fn a_change_to_a_second_dataset_names_both() {
+        assert_eq!(
+            second_dataset_message("a", "b"),
+            "Failed to update dataset 'a': the statement also changed dataset 'b', and an UPDATE can change only one dataset at a time. Nothing was changed. Report this at https://github.com/spiceai/spiceai/issues"
+        );
+    }
 
     /// Two publishes left by writes of one scope, the second by a later step
     /// of the same write ([`AfterCommit::continue_scope`]): what each step saw

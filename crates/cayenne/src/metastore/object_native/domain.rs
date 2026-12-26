@@ -502,7 +502,13 @@ impl Domain {
             return Ok(reader);
         }
         let buffered = crate::catalog::reads_buffered();
-        let published = if buffered {
+        // A scope holding a change to this dataset reads it through the
+        // state's lease, which serves the scope that change.
+        let holds_change =
+            crate::catalog::held_changes().is_some_and(|held| held.holds_for(&self.name));
+        let published = if holds_change {
+            None
+        } else if buffered {
             self.inner.published_buffered()
         } else {
             self.inner.published()
@@ -996,6 +1002,7 @@ impl Inner {
     /// Checkpoint at the newest sealed batch once enough batches are listed. The
     /// root is the floor state with every record up to that batch end applied.
     pub(super) async fn maybe_checkpoint(&mut self) -> CatalogResult<()> {
+        self.leave_held_view();
         if !matches!(self.head, Head::Writer(_)) {
             return Ok(());
         }
@@ -1349,8 +1356,151 @@ impl Inner {
         if let Some(scope) = crate::catalog::scope_changes() {
             scope.ensure_kept()?;
         }
+        let Some(held) = crate::catalog::held_changes() else {
+            return self.commit_applied(actions, false).await;
+        };
+        // Inside a one-change scope the change waits for the scope's owner,
+        // who hands every change of the scope over at once (`commit_held`).
+        // A sequence reservation commits now, to the state without the held
+        // change: it changes no row, and a reservation the log never recorded
+        // would hand the same numbers out again.
+        self.leave_held_view();
+        if actions
+            .iter()
+            .all(|action| matches!(action.kind, Some(Kind::AdvanceSeq(_))))
+        {
+            let committed = self.commit_applied(actions, false).await;
+            self.enter_held_view().await;
+            return committed;
+        }
+        // A later write of the scope that rewrote an inline row or a data
+        // file's deletes an earlier one also rewrote would have built its
+        // rewrite on the state before the earlier one, and committing both
+        // would bring back rows the earlier one removed.
+        let earlier = held_targets(&held.actions_for(&self.dataset).unwrap_or_default());
+        if let Some(target) = held_targets(&actions).intersection(&earlier).next() {
+            return Err(invalid(format!(
+                "Failed to apply a change to dataset '{}', so the change was not made: two writes of one statement rewrote {target}",
+                self.dataset
+            )));
+        }
+        // Stamped once, here: the scope reads the change as it commits.
         let mut actions = actions;
         self.stamp(&mut actions);
+        let mut all = held.actions_for(&self.dataset).unwrap_or_default();
+        all.extend(actions.iter().cloned());
+        let overlay = self.held_overlay(all).await?;
+        held.hold(&self.dataset, actions)?;
+        self.serve_held_view(&held, overlay);
+        Ok(())
+    }
+
+    /// Serve `overlay` to the scope holding `held` until the lease drops.
+    fn serve_held_view(
+        &mut self,
+        held: &crate::catalog::HeldChanges,
+        overlay: Arc<DatasetStateReader>,
+    ) {
+        held.set_view(Some(crate::catalog::HeldView {
+            base: Arc::clone(&self.reader) as _,
+            overlay: Arc::clone(&overlay) as _,
+        }));
+        self.held_base = Some(std::mem::replace(&mut self.reader, overlay));
+    }
+
+    /// The state with `actions`, the changes a one-change scope holds,
+    /// applied: what the scope's later reads and writes see.
+    async fn held_overlay(&self, actions: Vec<Action>) -> CatalogResult<Arc<DatasetStateReader>> {
+        let (_, applied) = self.apply_to_state(actions, false).await?;
+        let state = applied.map_err(|error| {
+            invalid(format!(
+                "Failed to apply a change to dataset '{}', so the change was not made: {error}",
+                self.dataset
+            ))
+        })?;
+        Ok(Arc::new(self.reader.with_state(state)))
+    }
+
+    /// For a task inside a one-change scope that holds a change to this
+    /// dataset, serve the state with that change applied while the task holds
+    /// the state ([`super::slot::StateLease`]), so the scope's later writes
+    /// build on its earlier ones. Made again when the state changed since
+    /// (a sequence reservation, statistics); when the held change no longer
+    /// applies, the scope's commit reports a write conflict.
+    pub(super) async fn enter_held_view(&mut self) {
+        // Only the writer holds changes; a replica's state follows the log.
+        if self.held_base.is_some()
+            || self.stop.is_some()
+            || !matches!(self.head, Head::Writer(_) | Head::Lent)
+        {
+            return;
+        }
+        let Some(held) = crate::catalog::held_changes() else {
+            return;
+        };
+        let Some(actions) = held.actions_for(&self.dataset) else {
+            return;
+        };
+        if let Some(view) = held.view()
+            && let (Ok(base), Ok(overlay)) = (
+                view.base.downcast::<DatasetStateReader>(),
+                view.overlay.downcast::<DatasetStateReader>(),
+            )
+            && Arc::ptr_eq(&base, &self.reader)
+        {
+            self.held_base = Some(std::mem::replace(&mut self.reader, overlay));
+            return;
+        }
+        if let Ok(overlay) = self.held_overlay(actions).await {
+            self.serve_held_view(&held, overlay);
+        } else {
+            held.set_view(None);
+            held.mark_stale();
+        }
+    }
+
+    /// Undo [`Self::enter_held_view`] before the state is returned or
+    /// published, so no other task is served a change that has not committed.
+    pub(super) fn leave_held_view(&mut self) {
+        if let Some(base) = self.held_base.take() {
+            self.reader = base;
+        }
+    }
+
+    /// Apply `actions`, which a one-change scope held back, as one change and
+    /// buffer it. A refused change is this caller's error alone: it never
+    /// applied, so the log goes on.
+    pub(super) async fn commit_held(&mut self, actions: Vec<Action>) -> CatalogResult<()> {
+        self.leave_held_view();
+        self.ensure_accepting()?;
+        if let Some(scope) = crate::catalog::scope_changes() {
+            scope.ensure_kept()?;
+        }
+        // What the scope read, when it read it from the state this commits to.
+        let read = crate::catalog::held_changes()
+            .and_then(|held| held.view())
+            .and_then(|view| {
+                let base = view.base.downcast::<DatasetStateReader>().ok()?;
+                Arc::ptr_eq(&base, &self.reader)
+                    .then(|| view.overlay.downcast::<DatasetStateReader>().ok())
+                    .flatten()
+            });
+        self.commit_applied(actions, true).await?;
+        debug_assert!(
+            read.is_none_or(|read| read.state == self.reader.state),
+            "a held change commits the state its scope read"
+        );
+        Ok(())
+    }
+
+    /// Apply `actions` as the next change and buffer it. A refused change
+    /// stops the log, unless it is a `held` change, stamped when it was held,
+    /// whose refusal is its caller's alone.
+    async fn commit_applied(&mut self, actions: Vec<Action>, held: bool) -> CatalogResult<()> {
+        let mut actions = actions;
+        if !held {
+            self.stamp(&mut actions);
+        }
         // The record applies to this state next, so its files may be named by
         // the snapshots it holds. A transaction's `Prepare` applies later, to
         // a state not known yet, and is not carried. Buffered records publish
@@ -1367,6 +1517,12 @@ impl Inner {
         // A refused record is a guard this catalog's own checks should have
         // caught, so the log stops until the process restarts.
         if let Err(error) = applied {
+            if held {
+                return Err(invalid(format!(
+                    "Failed to apply a change to dataset '{}', so the change was not made: {error}",
+                    self.dataset
+                )));
+            }
             self.stop = Some(Stop::Refused);
             let message = refused_change_message(&self.dataset, &error.to_string());
             tracing::error!("{message}");
@@ -1390,7 +1546,36 @@ impl Inner {
         actions: Vec<Action>,
         carry: bool,
     ) -> CatalogResult<(Record, cayenne_metastore_actions::state::Result<()>)> {
-        let (actions, applied) = if self.apply_bytes(&actions) < OFFLOAD_BYTES {
+        // A record applies to the state the log has, never a scope's view.
+        self.leave_held_view();
+        let (actions, applied) = self.apply_to_state(actions, carry).await?;
+        let applied = applied.map(|state| {
+            self.revision += 1;
+            self.advance_state(state);
+        });
+        if applied.is_ok() {
+            self.note_table_changes(&actions);
+        }
+        Ok((
+            Record {
+                committed_unix_ms: 0,
+                actions,
+            },
+            applied,
+        ))
+    }
+
+    /// Apply `actions` to a copy of the state, on the rayon pool when they are
+    /// large (see [`Self::apply_next`]), and return them with the new state.
+    async fn apply_to_state(
+        &self,
+        actions: Vec<Action>,
+        carry: bool,
+    ) -> CatalogResult<(
+        Vec<Action>,
+        cayenne_metastore_actions::state::Result<DatasetState>,
+    )> {
+        Ok(if self.apply_bytes(&actions) < OFFLOAD_BYTES {
             let mut actions = actions;
             let applied = self.reader.state.applied(&mut actions, carry);
             (actions, applied)
@@ -1426,18 +1611,7 @@ impl Inner {
                     )));
                 }
             }
-        };
-        let applied = applied.map(|state| {
-            self.revision += 1;
-            self.advance_state(state);
-        });
-        Ok((
-            Record {
-                committed_unix_ms: 0,
-                actions,
-            },
-            applied,
-        ))
+        })
     }
 
     /// The bytes of actions `actions` apply: their own, and for a `Resolve`
@@ -1461,6 +1635,10 @@ impl Inner {
     /// writes from. The state readers see stays as it is until the change
     /// commits (see [`Self::committed_record`]).
     fn advance_state(&mut self, state: DatasetState) {
+        debug_assert!(
+            self.held_base.is_none(),
+            "a change applies to the log's state, never a scope's view"
+        );
         if self.committed.is_none() {
             self.committed = Some(Arc::clone(&self.reader));
         }
@@ -1478,7 +1656,10 @@ impl Inner {
 
     /// The committed state, which reads that readers share are served from.
     pub(super) fn readers_state(&self) -> &Arc<DatasetStateReader> {
-        self.committed.as_ref().unwrap_or(&self.reader)
+        self.committed
+            .as_ref()
+            .or(self.held_base.as_ref())
+            .unwrap_or(&self.reader)
     }
 
     /// The state a read of the current task is served: the buffered one inside
@@ -1513,8 +1694,42 @@ impl Inner {
 
     /// Replace the state with `state`, read back from the log.
     fn replace_state(&mut self, state: DatasetState) {
+        self.held_base = None;
         self.committed = None;
         self.reader = Arc::new(self.reader.with_state(state));
+        self.table_changes.clear();
+        self.table_changes_base = super::next_table_change();
+    }
+
+    /// Record that `actions` applied: each table whose rows, files or deletes
+    /// they change gets a new [`Self::table_change_revision`]. Statistics and
+    /// sequence reservations change none of them.
+    fn note_table_changes(&mut self, actions: &[Action]) {
+        for action in actions {
+            match action.kind.as_ref() {
+                None | Some(Kind::SetTableStats(_) | Kind::AdvanceSeq(_)) => {}
+                // A transaction's tables are not named on the action: every
+                // table may have changed.
+                Some(Kind::Prepare(_) | Kind::Resolve(_)) => {
+                    self.table_changes.clear();
+                    self.table_changes_base = super::next_table_change();
+                }
+                Some(_) => {
+                    let table = action.table_id().unwrap_or_default().to_string();
+                    self.table_changes.insert(table, super::next_table_change());
+                }
+            }
+        }
+    }
+
+    /// A number that changes whenever a change to `table_id`'s rows, files
+    /// or deletes applies to this log's state, committed or not, or the state
+    /// is read back.
+    pub(super) fn table_change_revision(&self, table_id: &str) -> u64 {
+        self.table_changes
+            .get(table_id)
+            .copied()
+            .unwrap_or(self.table_changes_base)
     }
 
     /// Set the commit time on the actions that keep one.
@@ -2961,6 +3176,9 @@ impl Inner {
                 committed: None,
                 outcomes: super::group_commit::BufferOutcomes::default(),
                 immediate,
+                table_changes: std::collections::HashMap::new(),
+                table_changes_base: super::next_table_change(),
+                held_base: None,
             },
             opened,
         )
@@ -3021,6 +3239,7 @@ impl Inner {
                 }
                 // A failed replay publishes none of the batch.
                 let published_ms = reader.published_ms();
+                self.leave_held_view();
                 let mut state = self.reader.state.clone();
                 let (oldest, latest) = match Self::apply_followed(&mut state, entries) {
                     Ok(times) => times,
@@ -3114,6 +3333,7 @@ impl Inner {
     }
 
     pub(super) fn adopt_arrived_version(&mut self, state: DatasetState, committed_ms: Option<u64>) {
+        self.leave_held_view();
         Arc::make_mut(&mut self.reader).state = state;
         self.committed = None;
         self.revision += 1;
@@ -3281,6 +3501,32 @@ fn snapshot_file_actions_with(files: &[SnapshotFile], upsert: bool) -> Vec<Actio
         .iter()
         .map(|(table, snapshot, rows)| actions::add_files(table, snapshot, rows, upsert))
         .collect()
+}
+
+/// The inline rows and data files' deletes `actions` rewrite: what a later
+/// write of the same one-change scope must not rewrite again.
+fn held_targets(actions: &[Action]) -> std::collections::BTreeSet<String> {
+    let mut targets = std::collections::BTreeSet::new();
+    for action in actions {
+        match action.kind.as_ref() {
+            Some(Kind::UpdateInlinedData(update)) => {
+                targets.insert(format!("inline row {}", update.id));
+            }
+            Some(Kind::RemoveInlinedData(remove)) => {
+                targets.extend(remove.ids.iter().map(|id| format!("inline row {id}")));
+            }
+            Some(Kind::AddDeleteFiles(add) | Kind::AddInlineDeleteFiles(add)) => {
+                targets.extend(
+                    add.files
+                        .iter()
+                        .filter_map(|file| file.source.as_ref())
+                        .map(|source| format!("the deletes of data file {source}")),
+                );
+            }
+            _ => {}
+        }
+    }
+    targets
 }
 
 #[cfg(test)]

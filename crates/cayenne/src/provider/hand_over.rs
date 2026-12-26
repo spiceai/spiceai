@@ -542,6 +542,22 @@ impl MetadataCatalog for FencedCatalog {
         self.inner.settle_changes().await
     }
 
+    async fn table_change_revision(&self, table_id: &str) -> Option<u64> {
+        self.inner.table_change_revision(table_id).await
+    }
+
+    // A held change has not been applied anywhere, so unlike a flush it is
+    // fenced: refused after a take-over, nothing of it reaches the log.
+    async fn commit_held(
+        &self,
+        table_id: &str,
+        base: u64,
+        actions: Vec<cayenne_metastore_actions::Action>,
+    ) -> CatalogResult<bool> {
+        let _change = self.admit_change()?;
+        self.inner.commit_held(table_id, base, actions).await
+    }
+
     fn commits_source_positions(&self) -> bool {
         self.inner.commits_source_positions()
     }
