@@ -7304,7 +7304,7 @@ mod tests {
                  INSERT INTO orders VALUES (1, 5), (2, 5), (3, 9)",
             )
             .expect("create the table");
-        for plan in [kept.clone(), joined.expect("join orders")] {
+        for plan in [kept, joined.expect("join orders")] {
             let plan = plan
                 .project(vec![col("o.id")])
                 .and_then(LogicalPlanBuilder::build)
