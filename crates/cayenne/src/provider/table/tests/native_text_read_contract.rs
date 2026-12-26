@@ -128,7 +128,10 @@ async fn writer() -> (
             .await
             .expect("insert");
     }
-    table.quiesce().await;
+    table
+        .drain_in_flight_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
     assert_eq!(
         text_runs(&table).await.len(),
         APPENDS.len(),
