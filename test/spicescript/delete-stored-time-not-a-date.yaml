@@ -14,7 +14,10 @@ description: >
   `every` takes one statement for all of them, with the rows in data files,
   and `inline` the same with the rows inline in the log; `each` takes one
   statement for each kind; `no_period`, with no retention period, counts
-  every row.
+  every row. `before` holds two rows whose text is no time and sorts before
+  every time the period keeps (the empty text, and a time after a space): the
+  filter of the period is FALSE for them whatever the text would read as, so a
+  DELETE removes them and counts neither.
 
 sources:
   src: { kind: postgres }
@@ -54,6 +57,7 @@ spicepod:
     - { <<: *every, from: postgres:public.inline_src, name: inline, acceleration: { <<: *acceleration, params: {} } }
     - { <<: *every, from: postgres:public.each_src, name: each }
     - { <<: *every, from: postgres:public.no_period_src, name: no_period, acceleration: { <<: *acceleration, retention_period: null } }
+    - { <<: *every, from: postgres:public.before_src, name: before }
 
 steps:
   - source-exec:
@@ -66,6 +70,8 @@ steps:
         INSERT INTO each_src SELECT * FROM every_src;
         CREATE TABLE no_period_src (LIKE every_src);
         INSERT INTO no_period_src SELECT * FROM every_src;
+        CREATE TABLE before_src (LIKE every_src);
+        INSERT INTO before_src SELECT * FROM every_src;
   - start: {}
   # Ids 1 to 15, the kinds in turn. Id 7 is older than the period; 3 and 11 are
   # newer; 2, 5, 9 and 13 are not dates; the other eight have no time.
@@ -122,3 +128,12 @@ steps:
     expect: { rows: [['15']] }
   - query: SELECT id FROM no_period ORDER BY id
     expect: { rows: [['16']] }
+
+  # A text that is no time and sorts before every time the period keeps: the
+  # two rows are removed and not counted, and the table reads again.
+  - query: INSERT INTO before VALUES (1, '2031-05-01T10:00:00Z'), (2, ''), (3, ' 2031-05-01T12:00:00Z')
+    expect: { rows: [['3']] }
+  - query: DELETE FROM before WHERE id IN (2, 3)
+    expect: { rows: [['0']] }
+  - query: SELECT id FROM before ORDER BY id
+    expect: { rows: [['1'], ['16']] }
