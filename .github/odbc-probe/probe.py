@@ -24,8 +24,9 @@ P = {
  "numeric_38_10": ("numeric(38,10)", ["1234567890123456789012345678.0123456789"]),
  "numeric_plain": ("numeric", ["0.1234567891", "123456789012345678901234567890.5"]),
  "numeric_50_5": ("numeric(50,5)", ["1234567890123456789012345678901234567890.12345"]),
- "real": ("real", ["1.5", "3.4e38"]), "double": ("double precision", ["0.1", "1.7976931348623157e308"]),
- "money": ("money", ["12.34"]), "boolean": ("boolean", ["true", "false"]),
+ "real": ("real", ["1.5", "3.4e38"]), "double": ("double precision", ["0.1", "123456789.123", "1.7976931348623157e308"]),
+ "float8_big": ("double precision", ["16777217"]), "numeric_digits": ("numeric", ["0.1234567891", "2.5"]),
+ "money": ("money", ["123456789.12"]), "boolean": ("boolean", ["true", "false"]),
  "char_5": ("char(5)", ["'ab'"]), "varchar_20": ("varchar(20)", ["'é漢字😀'", "''"]),
  "varchar_plain": ("varchar", ["'abc'"]), "text": ("text", ["'é漢字😀'", "''", "'a'||chr(10)||'b'"]),
  "varchar_300": ("varchar(300)", [long(300)]),
@@ -45,7 +46,7 @@ M = {
  "bigint": ("bigint", ["-9223372036854775808"]), "bigint_u": ("bigint unsigned", ["1", "18446744073709551615"]),
  "decimal_10_2": ("decimal(10,2)", ["12345678.91"]), "decimal_38_10": ("decimal(38,10)", ["1234567890123456789012345678.0123456789"]),
  "decimal_65_0": ("decimal(65,0)", ["12345678901234567890123456789012345678901234567890"]),
- "float": ("float", ["1.5"]), "double": ("double", ["0.1"]), "boolean": ("boolean", ["true"]), "bit_1": ("bit(1)", ["b'1'"]), "bit_8": ("bit(8)", ["b'10101010'"]),
+ "float": ("float", ["1.5"]), "double": ("double", ["0.1"]), "boolean": ("boolean", ["true"]), "bit_1": ("bit(1)", ["b'1'","b'0'"]), "bit_8": ("bit(8)", ["b'10101010'"]),
  "char_5": ("char(5)", ["'ab'"]), "varchar_20": ("varchar(20)", ["'é漢字😀'", "''"]), "text": ("text", ["'é漢字😀'"]),
  "longtext": ("longtext", ["'abc'"]), "text_60k": ("text", [long(60000)]), "longtext_100k": ("longtext", [long(100000)]),
  "binary_4": ("binary(4)", ["x'00ff'"]), "varbinary_8": ("varbinary(8)", ["x'00ff10'"]), "blob": ("blob", ["x'00ff10'"]), "longblob": ("longblob", ["x'00ff10'"]),
@@ -55,7 +56,7 @@ M = {
  "json": ("json", ["'{\"a\":1}'"]), "enum": ("enum('a','b')", ["'b'"]), "set": ("set('a','b')", ["'a,b'"]),
 }
 L = {
- "integer": ("integer", ["9223372036854775807"]), "int": ("int", ["1", "3000000000"]), "bigint": ("bigint", ["9223372036854775807"]), "real": ("real", ["0.1"]),
+ "integer": ("integer", ["9223372036854775807"]), "int": ("int", ["1", "3000000000"]), "smallint": ("smallint", ["70000"]), "blob_300": ("blob", ["zeroblob(300)"]), "bigint": ("bigint", ["9223372036854775807"]), "real": ("real", ["0.1"]),
  "text": ("text", ["'é漢字😀'", "''"]), "text_100k": ("text", ["replace(hex(zeroblob(50000)),'0','x')"]), "varchar_5": ("varchar(5)", ["'longer than five'"]),
  "blob": ("blob", ["x'00ff10'"]), "date": ("date", ["'2024-02-29'"]), "datetime": ("datetime", ["'2024-02-29 23:59:59.123'"]), "timestamp": ("timestamp", ["'2024-02-29 23:59:59.123'"]),
  "time": ("time", ["'23:59:59'"]), "decimal_10_2": ("decimal(10,2)", ["12.34"]), "numeric": ("numeric", ["12.34"]), "boolean": ("boolean", ["1"]), "text_in_int": ("integer", ["'abc'"]), "untyped": ("", ["1.5", "'abc'"]),
@@ -86,6 +87,11 @@ pg("grant all on all tables in schema public to u; grant usage on schema s2 to u
 add("p_wide", "wide", PG); add("m_wide", "wide", MY); add("p_mixed", '"MixedCase"', PG); add("p_schema", "s2.t", PG)
 add("p_cap", "t_text_100k", PG, {"odbc_max_text_size": 10}); add("p_cap_ok", "t_text_100k", PG, {"odbc_max_text_size": 200000}); add("p_drvmax", "t_text_100k", PG + ";MaxLongVarcharSize=200000")
 add("p_small_batch", "big", PG, {"odbc_max_num_rows_per_batch": 100})
+add("w_numeric_varchar", "t_numeric_digits", PG + ";NumericAs=12"); add("w_bytea_long", "t_bytea", PG + ";ByteaAsLongVarBinary=1"); add("w_bytea_size", "t_bytea", PG, {"odbc_max_binary_size": 1000000})
+add("w_longtext", "t_longtext_100k", MY, {"odbc_max_text_size": 1000000}); add("w_longblob", "t_longblob", MY, {"odbc_max_binary_size": 1000000}); add("w_json", "t_json", MY, {"odbc_max_text_size": 1000000})
+my("create view v_bit as select id, cast(v as unsigned) v from t_bit_1"); add("w_bit", "v_bit", MY)
+add("w_tz", "t_timestamptz", PG + ";ConnSettings=SET timezone TO 'America/New_York'")
+DS.append(DS[[i for i, d in enumerate(DS) if "name: m_int_u\n" in d][0]].replace("name: m_int_u", "name: acc_int_u") + "\n    acceleration:\n      enabled: true")
 add("f_missing_table", "nope", PG); add("f_bad_password", "a", PG.replace("Pwd=p", "Pwd=hunter2secret")); add("f_refused", "a", PG.replace("5432", "5999"))
 add("f_unknown_host", "a", PG.replace("127.0.0.1", "no-such-host.invalid")); add("f_no_driver", "a", PG.replace("PostgreSQL Unicode", "Nope"))
 add("f_dsn_only", "a", "DSN=probe;Uid=u;Pwd=p"); add("f_space_driver", "a", PG.replace("Driver=", "Uid=u; Driver="))
@@ -128,6 +134,10 @@ for e in "pml":
 for s in ("select * from p_int_u", "select id from m_int_u where v > 5", "select id from m_bigint_u where v = 1", "select count(*) n from p_a a join m_a b on a.id=b.id", "select sum(v) s from p_numeric_plain where id=1", "select id from p_numeric_plain where v = 0.1234567891",
           "select id from p_timestamptz where v = timestamp '2024-02-29 18:59:59.5'", "select id from p_timestamptz where v >= timestamptz '2024-02-29T18:59:59.5Z'", "select * from p_mixed", 'select "Id" from p_mixed where "UPPER"=3', "select * from p_schema", "select id from l_date where v = date '2024-02-29'",
           "select octet_length(v) n from p_cap where id=1", "select octet_length(v) n from p_cap_ok where id=1", "select octet_length(v) n from p_drvmax where id=1", "select c0, c1599 from p_wide", "select c999 from m_wide"): print(s, "->", short(q(s)))
+for s in ("select id from m_int_u where v = 4294967295", "select id from m_int_u where v+0 = 4294967295", "select max(v) m, sum(v) s from m_int_u", "select id from m_bigint_u where v = 18446744073709551615", "select max(v) m from m_bigint_u", "select cast(v as varchar) c from m_bigint_u order by id",
+          "select id from p_double where v = 123456789.123", "select sum(v) s from p_double where id < 3", "select cast(v as varchar) c from p_numeric_digits order by id", "select cast(v as varchar) c from w_numeric_varchar order by id", "select id, v from w_bytea_long order by id", "select id, v from w_bytea_size order by id",
+          "select id, octet_length(v) n from w_longtext order by id", "select id, v from w_longblob order by id", "select id, v from w_json order by id", "select id, v from w_bit order by id", "select id, v from w_tz order by id", "select id, v from acc_int_u order by id", "select id from l_int where v = 3000000000", "select sum(v) s from l_int", "select id, v from l_int where v > 5",
+          "select id, v from l_datetime order by id", "select id, octet_length(cast(v as varchar)) n from l_blob_300 order by id"): print(s, "->", short(q(s)))
 for t in ("p_wide", "m_wide"): r = q("select * from " + t); print(t, "columns", len(r[0]) if isinstance(r, list) else short(r))
 print("\n== FAILURES (startup log, first line per dataset)")
 lt = logtext()
@@ -137,7 +147,7 @@ print("password in log:", "hunter2secret" in lt)
 print("\n== WARN/ERROR lines naming no dataset"); seen = set()
 for x in lt.splitlines():
     if re.search(r"WARN|ERROR", x) and not re.search(r"\b[pmlf]_\w+", x):
-        k = re.sub(r"^\S+\s+", "", x)
+        k = re.sub(r"trace_id=\w+", "trace_id=*", re.sub(r"^\S+\s+", "", x))
         if k not in seen: seen.add(k); print("   ", short(k, 300))
 print("\n== CONNECTIONS (50 concurrent)")
 peak = [0]; stop = []

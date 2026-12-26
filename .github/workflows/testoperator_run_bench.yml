@@ -9,9 +9,55 @@ on:
         description: 'spiced build commit'
         required: false
         type: string
+      fix_commit:
+        description: 'commit to build with the odbc feature and probe'
+        required: false
+        type: string
 permissions: {}
 jobs:
+  fix:
+    if: ${{ github.event.inputs.fix_commit != '' }}
+    environment: ci
+    runs-on: spiceai-dev-runners
+    permissions:
+      contents: read
+      id-token: write  # RustFS credentials
+    timeout-minutes: 240
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_NET_GIT_FETCH_WITH_CLI: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.inputs.fix_commit }}
+          path: fix
+      - uses: $/.github/actions/setup-rust
+      - uses: $/.github/actions/setup-make
+      - uses: $/.github/actions/setup-cc
+      - uses: $/.github/actions/install-protoc
+      - name: Unit tests and lint of the crate
+        working-directory: fix
+        run: |
+          cargo test --locked -p connector-odbc --lib 2>&1 | tail -60
+          cargo clippy --locked -p connector-odbc --lib --tests --no-deps -- -D warnings 2>&1 | tail -40
+          cargo fmt -p connector-odbc -- --check
+        shell: bash -euo pipefail {0}
+      - name: Build spiced with ODBC
+        working-directory: fix/bin/spiced
+        run: |
+          cargo build --locked --features release,models,odbc -p spiced --target-dir ../../target 2>&1 | tail -20
+          cp ../../target/debug/spiced "$GITHUB_WORKSPACE/.github/odbc-probe/spiced"
+        shell: bash -euo pipefail {0}
+      - name: Probe
+        run: docker run --rm --name "odbc-probe-fix-$GITHUB_RUN_ID" -v "$PWD/.github/odbc-probe:/probe:ro" ubuntu:26.04 bash /probe/run.sh
   probe:
+    if: ${{ github.event.inputs.spiced_commit != '' }}
     environment: ci
     runs-on: spiceai-dev-runners
     permissions:
