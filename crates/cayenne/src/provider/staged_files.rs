@@ -5040,7 +5040,7 @@ mod tests {
         for (format, runs, expected) in [
             (
                 STAGED_BATCH_FORMAT,
-                vec![one.clone()],
+                vec![one],
                 "carries no full-text runs, and declares some",
             ),
             (

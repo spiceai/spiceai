@@ -291,40 +291,6 @@
       "group": "cayenne"
     }
   ],
-  "cayenne-native-fts-staged-batches": [
-    {
-      "run": "cayenne-native-fts-staged-batches",
-      "who": "a",
-      "key": "query: SELECT \"DocId\" FROM text_search(docs, 'apple OR jam') ORDER BY \"DocId\"",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-native-fts-staged-batches",
-      "who": "b",
-      "key": "query: SELECT \"DocId\" FROM text_search(docs, 'apple OR jam') ORDER BY \"DocId\"",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-native-fts-staged-batches",
-      "who": "a",
-      "key": "query: SELECT \"DocId\", \"_score\" FROM text_search(docs, 'tart')",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-native-fts-staged-batches",
-      "who": "b",
-      "key": "query: SELECT \"DocId\", \"_score\" FROM text_search(docs, 'tart')",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
-      "group": "cayenne"
-    }
-  ],
   "clickhouse-literals": [
     {
       "run": "clickhouse-literals",

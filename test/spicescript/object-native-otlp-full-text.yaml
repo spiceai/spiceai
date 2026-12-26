@@ -1,5 +1,5 @@
 name: object-native-otlp-full-text
-duration: 30s
+duration: 15s
 tags: []
 description: >
   One instance with an object-native state location stores the OTLP/HTTP log
@@ -31,6 +31,9 @@ spicepod:
       full_text_search:
         enabled: true
       columns:
+        - name: timestamp
+        - name: service_name
+        - name: severity_text
         - name: body
           full_text_search:
             enabled: true
