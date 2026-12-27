@@ -1,0 +1,208 @@
+name: mssql-catalog
+duration: 120s
+tags: [long]
+description: >
+  A Microsoft SQL Server catalog registers exactly the tables and views its
+  include and exclude patterns select, in every schema they name, answers each
+  one with the rows inserted (mixed-case and spaced names, a dot, a bracket and
+  a quote in a name, a reserved word as a column, the same table name in two
+  schemas), skips a table that has no column it can read without losing the
+  others, and follows tables, schemas and grants added and removed at the
+  source on its own refresh, without a restart. A second catalog on the same
+  database connects as a login that may read one table, and lists only that one.
+
+sources:
+  mssql:
+    kind: docker
+    image: mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04
+    ports: [1433]
+    env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: '1StrongPwd!!' }
+    ready: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q 'SELECT 1'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mssql-catalog
+  catalogs:
+    - from: mssql
+      name: ms
+      include: ['dbo.*', 'sales*.*']
+      exclude: ['dbo.secret', '*.tmp_*']
+      params:
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: sa
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+    - from: mssql
+      name: limited
+      params:
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: r_${sources.mssql.namespace}
+        mssql_password: 'Reader!Pwd1'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+
+steps:
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b <<'SQL'
+        CREATE DATABASE [${sources.mssql.namespace}];
+        GO
+        USE [${sources.mssql.namespace}];
+        GO
+        CREATE SCHEMA sales;
+        GO
+        CREATE SCHEMA sales_eu;
+        GO
+        CREATE SCHEMA ignored;
+        GO
+        CREATE TABLE items (id INT PRIMARY KEY, name NVARCHAR(40) NOT NULL, price DECIMAL(10, 2));
+        WITH s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 50)
+        INSERT INTO items SELECT i, CONCAT('item ', i), i * 2.5 FROM s;
+        CREATE TABLE orders (id INT PRIMARY KEY, item_id INT, qty INT, note NVARCHAR(20));
+        WITH s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 500)
+        INSERT INTO orders SELECT i, 1 + i % 50, i % 7, IIF(i % 5 = 0, NULL, CONCAT('n', i)) FROM s OPTION (MAXRECURSION 500);
+        CREATE TABLE typed (id INT PRIMARY KEY, big BIGINT, amount DECIMAL(20, 6), d DATE, flag BIT, v NVARCHAR(10));
+        INSERT INTO typed VALUES (1, 9223372036854775807, -12345678901234.567890, '2024-02-29', 1, 'x'), (2, NULL, NULL, NULL, NULL, NULL);
+        CREATE TABLE [Order Lines] ([OrderId] INT PRIMARY KEY, [select] INT, [Unit Price] DECIMAL(8, 2));
+        INSERT INTO [Order Lines] VALUES (1, 10, 1.25), (2, NULL, 99.99), (3, 30, NULL);
+        CREATE TABLE [we]]ird "name.v1] (id INT, [a]]b"c] INT);
+        INSERT INTO [we]]ird "name.v1] VALUES (1, 11), (2, NULL);
+        CREATE TABLE secret (id INT);
+        CREATE TABLE tmp_load (id INT);
+        CREATE TABLE empty_t (id INT PRIMARY KEY, v NVARCHAR(10));
+        CREATE TABLE variants (v SQL_VARIANT);
+        CREATE TABLE sales.orders (id INT, v NVARCHAR(10));
+        INSERT INTO sales.orders VALUES (1, 'one'), (2, NULL);
+        CREATE TABLE sales_eu.regions (id INT);
+        INSERT INTO sales_eu.regions VALUES (7);
+        CREATE TABLE ignored.x (id INT);
+        GO
+        CREATE VIEW item_totals AS SELECT item_id, COUNT(*) AS orders, SUM(qty) AS qty FROM dbo.orders GROUP BY item_id;
+        GO
+        CREATE LOGIN [r_${sources.mssql.namespace}] WITH PASSWORD = 'Reader!Pwd1', CHECK_POLICY = OFF;
+        CREATE USER [r_${sources.mssql.namespace}] FOR LOGIN [r_${sources.mssql.namespace}];
+        GRANT SELECT ON dbo.typed TO [r_${sources.mssql.namespace}];
+        GO
+        SQL
+  - start: {}
+
+  - query: &main >
+      SELECT table_schema, table_name FROM information_schema.tables
+      WHERE table_catalog = 'ms' AND table_schema <> 'information_schema' ORDER BY 1, 2
+    expect:
+      rows:
+        - [dbo, Order Lines]
+        - [dbo, empty_t]
+        - [dbo, item_totals]
+        - [dbo, items]
+        - [dbo, orders]
+        - [dbo, typed]
+        - [dbo, 'we]ird "name.v1']
+        - [sales, orders]
+        - [sales_eu, regions]
+  - query: &limited >
+      SELECT table_name FROM information_schema.tables
+      WHERE table_catalog = 'limited' AND table_schema <> 'information_schema' ORDER BY 1
+    expect: { rows: [[typed]] }
+  - assert-log: { contains: ['dbo.variants'] }
+
+  - query: SELECT count(*) AS n, count(note) AS notes, sum(qty) AS qty, min(id) AS lo, max(id) AS hi FROM ms.dbo.orders
+    expect: { rows: [['500', '400', '1497', '1', '500']] }
+  - query: SELECT id, v FROM ms.sales.orders
+    expect: { rows: [['1', one], ['2', null]] }
+  - query: SELECT id FROM ms.sales_eu.regions
+    expect: { rows: [['7']] }
+  - query: SELECT item_id, orders, qty FROM ms.dbo.item_totals WHERE item_id = 2
+    expect: { rows: [['2', '10', '27']] }
+  - query: SELECT * FROM ms.dbo.typed
+    expect:
+      rows:
+        - ['1', '9223372036854775807', '-12345678901234.567890', '2024-02-29', 'true', x]
+        - ['2', null, null, null, null, null]
+  - query: SELECT id, big FROM limited.dbo.typed
+    expect: { rows: [['1', '9223372036854775807'], ['2', null]] }
+  - query: SELECT * FROM ms.dbo."Order Lines"
+    expect: { rows: [['1', '10', '1.25'], ['2', null, '99.99'], ['3', '30', null]] }
+  - query: SELECT "OrderId", "select" FROM ms.dbo."Order Lines" WHERE "Unit Price" > 1 AND "select" IS NOT NULL
+    expect: { rows: [['1', '10']] }
+  - query: SELECT id, "a]b""c" FROM ms.dbo."we]ird ""name.v1"
+    expect: { rows: [['1', '11'], ['2', null]] }
+  - query: SELECT count(*) AS n, sum(id) AS total FROM ms.dbo.empty_t
+    expect: { rows: [['0', null]] }
+  - query: >
+      SELECT i.name, count(*) AS n, sum(o.qty) AS qty FROM ms.dbo.orders o
+      JOIN ms.dbo.items i ON o.item_id = i.id WHERE o.note IS NOT NULL AND i.id <= 3 GROUP BY i.name
+    expect: { rows: [[item 2, '10', '27'], [item 3, '10', '30']] }
+  - query: >
+      SELECT o.id, o.note, p.v FROM ms.dbo.orders o
+      LEFT JOIN ms.sales.orders p ON o.id = p.id WHERE o.id IN (1, 2, 5)
+    expect: { rows: [['1', n1, one], ['2', n2, null], ['5', null, null]] }
+  - query: SELECT * FROM ms.dbo.secret
+    expect-error: not found
+  - query: SELECT * FROM ms.dbo.tmp_load
+    expect-error: not found
+  - query: SELECT * FROM ms.ignored.x
+    expect-error: not found
+  - query: SELECT * FROM limited.dbo.orders
+    expect-error: not found
+
+  # Source DDL and grants reach the catalogs on their own periodic refresh. Each query below has
+  # text not asked before: schema-evolution/catalog-refresh-repeated-query.yaml covers a repeated one.
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -d '${sources.mssql.namespace}' <<'SQL'
+        CREATE TABLE later (id INT PRIMARY KEY, v NVARCHAR(10));
+        INSERT INTO later VALUES (1, 'new'), (2, NULL);
+        DROP VIEW item_totals;
+        DROP TABLE items;
+        EXEC sp_rename 'dbo.orders', 'orders_v2';
+        ALTER TABLE typed ADD added INT NOT NULL DEFAULT 7;
+        DROP TABLE sales_eu.regions;
+        GO
+        DROP SCHEMA sales_eu;
+        GO
+        CREATE SCHEMA sales_us;
+        GO
+        CREATE TABLE sales_us.t2 (id INT);
+        INSERT INTO sales_us.t2 VALUES (42);
+        GRANT SELECT ON dbo.later TO [r_${sources.mssql.namespace}];
+        REVOKE SELECT ON dbo.typed FROM [r_${sources.mssql.namespace}];
+        GO
+        SQL
+  - query: *main
+    expect:
+      rows:
+        - [dbo, Order Lines]
+        - [dbo, empty_t]
+        - [dbo, later]
+        - [dbo, orders_v2]
+        - [dbo, typed]
+        - [dbo, 'we]ird "name.v1']
+        - [sales, orders]
+        - [sales_us, t2]
+    eventually: 150s
+  - query: *limited
+    expect: { rows: [[later]] }
+    eventually: 150s
+  - query: SELECT * FROM ms.dbo.later
+    expect: { rows: [['1', new], ['2', null]] }
+  - query: SELECT * FROM limited.dbo.later
+    expect: { rows: [['1', new], ['2', null]] }
+  - query: SELECT count(*) AS n, sum(qty) AS qty FROM ms.dbo.orders_v2
+    expect: { rows: [['500', '1497']] }
+  - query: SELECT id, flag, added FROM ms.dbo.typed
+    expect: { rows: [['1', 'true', '7'], ['2', null, '7']] }
+  - query: SELECT id FROM ms.sales_us.t2
+    expect: { rows: [['42']] }
+  - query: SELECT id FROM ms.dbo.orders
+    expect-error: not found
+  - query: SELECT id AS region FROM ms.sales_eu.regions
+    expect-error: not found
+  - query: SELECT id FROM limited.dbo.typed
+    expect-error: not found
