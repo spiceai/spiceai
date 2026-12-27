@@ -48258,8 +48258,8 @@ impl CayenneTableProvider {
             self.follow_head_within_deadline(previous).await?
         };
         let revision = followed.revision;
-        // This table's own writes move the revision and change its caches, so an
-        // unchanged committed state is not enough either.
+        // The commit of a buffered change keeps the revision, so the state is
+        // compared too. A follow while this table may write returns no state.
         let holds_state = loaded == revision
             && view.as_ref().is_none_or(|view| {
                 self.loaded_state
