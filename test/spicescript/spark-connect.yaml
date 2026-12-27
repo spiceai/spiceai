@@ -67,6 +67,10 @@ spicepod:
       name: e
       params: &spark { spark_remote: 'sc://${sources.spark.host}:${sources.spark.port.15002}' }
     - { from: 'spark:default.e', name: copy, params: *spark, acceleration: { enabled: true } }
+    - from: spark:default.e
+      name: filtered
+      params: *spark
+      acceleration: { enabled: true, refresh_sql: SELECT * FROM filtered WHERE k / v = 2 }
     - { from: 'spark:default.none', name: nothing, params: *spark }
     - { from: 'spark:default.scalars', name: scalars, params: *spark }
     - { from: 'spark:default.nested', name: nested, params: *spark }
@@ -91,6 +95,7 @@ steps:
           (4, NULL, 3, 'abab', -3.25, NULL, '2024-12-30'),
           (5, 10, 4, 'Ünï xx', 10.10, 1.0, '1969-12-31');
         CREATE TABLE copy AS SELECT * FROM e;
+        CREATE TABLE filtered AS SELECT * FROM e WHERE k / v = 2;
         CREATE TABLE nothing (id int, s text);
   - start: { ready: false }
   - query: SELECT * FROM e
@@ -105,6 +110,8 @@ steps:
   # Operators and functions with one meaning in Spice and PostgreSQL.
   - query: SELECT id, k / v AS q FROM e
   - query: SELECT id FROM e WHERE k / v = 2
+  - query: SELECT * FROM filtered
+    eventually: 30s
   - query: SELECT sum(k) / count(*) AS q FROM e
   - query: SELECT id, k % v AS r FROM e
   - query: SELECT id, k / 30000.0 AS q FROM e
