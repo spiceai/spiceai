@@ -118831,6 +118831,7 @@ mod tests {
     mod object_native_append_during_compaction;
     mod object_native_follow_during_capture;
     mod object_native_index_run_reload;
+    mod object_native_interrupted_reload;
     mod object_native_listing_statistics;
     mod object_native_replica_inline;
     mod object_native_scan_consistency;

@@ -1,0 +1,334 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! A table that another table of its instance replaced, and that something still
+//! queries, serves what its replacement commits: also after a late renewal of the
+//! writer lease, and after a reload that was dropped or failed part way.
+
+use super::*;
+use crate::metadata::ObjectStoreConfig;
+use crate::metastore::object_native::{
+    NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
+};
+use arrow::array::Int64Array;
+use object_store::memory::InMemory;
+use object_store_sim::Op;
+use object_store_sim::fault::FaultStore;
+
+const TABLE: &str = "orders";
+const IN_TIME: Duration = Duration::from_secs(30);
+
+/// A table and the one that replaced it, as a reload of the dataset opens it.
+struct Tables {
+    session: SessionContext,
+    table: Arc<CayenneTableProvider>,
+    other_session: SessionContext,
+    other: Arc<CayenneTableProvider>,
+    requests: Arc<FaultStore>,
+}
+
+fn builder(
+    bucket: &Arc<dyn ObjectStore>,
+    catalog: &Arc<ObjectNativeCatalog>,
+    data_url: &str,
+) -> CayenneTableProviderBuilder {
+    CayenneTableProviderBuilder::new(
+        Arc::clone(catalog) as Arc<dyn MetadataCatalog>,
+        SessionContext::new().runtime_env(),
+    )
+    .with_object_store(ObjectStoreConfig {
+        url: url::Url::parse(data_url).expect("data url"),
+        store: Arc::clone(bucket),
+    })
+}
+
+fn session_of(table: &Arc<CayenneTableProvider>) -> SessionContext {
+    let session = SessionContext::new();
+    session
+        .register_table(TABLE, Arc::clone(table) as Arc<dyn TableProvider>)
+        .expect("register the table");
+    session
+}
+
+async fn ids(ctx: &SessionContext) -> Vec<i64> {
+    let query = async {
+        ctx.sql(&format!("SELECT id FROM {TABLE} ORDER BY id"))
+            .await
+            .expect("plan the query")
+            .collect()
+            .await
+            .expect("query")
+    };
+    tokio::time::timeout(IN_TIME, query)
+        .await
+        .expect("the query ends in time")
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("int64 ids")
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
+async fn insert(ctx: &SessionContext, values: &str) {
+    let insert = async {
+        ctx.sql(&format!("INSERT INTO {TABLE} VALUES {values}"))
+            .await
+            .expect("plan the insert")
+            .collect()
+            .await
+            .expect("insert")
+    };
+    tokio::time::timeout(IN_TIME, insert)
+        .await
+        .expect("the insert ends in time");
+}
+
+async fn flush(table: &CayenneTableProvider) -> u64 {
+    tokio::time::timeout(IN_TIME, table.checkpoint_inlined_data())
+        .await
+        .expect("the flush ends in time")
+        .expect("flush")
+}
+
+/// Both tables have served ids 1 to 5, which wait inline.
+async fn tables() -> Tables {
+    let requests = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let bucket: Arc<dyn ObjectStore> = Arc::clone(&requests) as _;
+    let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
+        Arc::clone(&bucket),
+        ObjectStorePath::from("state/cayenne/v1/catalog"),
+        "s3://bucket/state/cayenne/v1",
+        NativeCatalogConfig::default(),
+    )
+    .await
+    .expect("open the object-native catalog");
+    catalog.init().await.expect("init the catalog");
+    let catalog = Arc::new(catalog);
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder(TABLE)
+    );
+    let table = builder(&bucket, &catalog, &data_url)
+        .create(CreateTableOptions {
+            table_name: TABLE.to_string(),
+            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            primary_key: vec!["id".to_string()],
+            on_conflict: Some(OnConflict::Upsert(
+                datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                    "id".to_string(),
+                ]),
+            )),
+            base_path: data_url.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                cdc_durability: crate::metadata::CdcDurability::File,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create the table");
+    table.set_replica_view_lag(Duration::ZERO);
+    let table = Arc::new(table);
+    let session = session_of(&table);
+    insert(&session, "(1), (2), (3), (4), (5)").await;
+    assert_eq!(ids(&session).await, [1, 2, 3, 4, 5], "of the table");
+
+    let other = Arc::new(
+        builder(&bucket, &catalog, &data_url)
+            .with_snapshot_dir_pins(table.snapshot_dir_pins())
+            .open(TABLE)
+            .await
+            .expect("open the replacement"),
+    );
+    assert!(table.is_handed_over());
+    let other_session = session_of(&other);
+    assert_eq!(ids(&other_session).await, [1, 2, 3, 4, 5], "of the other");
+    Tables {
+        session,
+        table,
+        other_session,
+        other,
+        requests,
+    }
+}
+
+/// Who follows the head while the renewal is late.
+#[derive(Clone, Copy)]
+enum Follower {
+    Query,
+    Index,
+}
+
+/// How its reload ends, between the files and the inline rows.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    FollowerDropped,
+    Fails,
+}
+
+/// The replacement moves the inline rows to a file. While the renewal is late, the
+/// replaced table reloads. Then the renewal lands.
+async fn resumed_after_a_late_reload(follower: Follower, end: End) -> Tables {
+    let t = tables().await;
+    assert_eq!(flush(&t.other).await, 5);
+    assert!(t.table.table_writes.suspend(), "the gate was open");
+    let (reached, at_inline) = tokio::sync::oneshot::channel();
+    let (go_on, held) = tokio::sync::oneshot::channel::<()>();
+    *t.table.test_followed_inline_entries_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = reached.send(());
+            let _ = held.await;
+            assert!(end != End::Fails, "the reload fails here");
+        })
+    }));
+    let (session, table) = (t.session.clone(), Arc::clone(&t.table));
+    let following = tokio::spawn(async move {
+        match follower {
+            Follower::Query => assert_eq!(ids(&session).await, [1, 2, 3, 4, 5], "while late"),
+            Follower::Index => {
+                table.follow_committed_revision().await.expect("follow");
+            }
+        }
+    });
+    tokio::time::timeout(IN_TIME, at_inline)
+        .await
+        .expect("the reload reaches the inline rows in time")
+        .expect("the reload reaches the inline rows");
+    assert!(unfinished(&t.table), "the reload is part way");
+    if end == End::FollowerDropped {
+        following.abort();
+        assert!(following.await.is_err_and(|error| error.is_cancelled()));
+        t.table.table_writes.set(true);
+        // Nothing waits for this if dropping the follower dropped its reload.
+        let _ = go_on.send(());
+    } else {
+        go_on.send(()).expect("the reload waits");
+        assert!(following.await.is_err_and(|error| error.is_panic()));
+        assert!(unfinished(&t.table), "the reload failed part way");
+        t.table.table_writes.set(true);
+    }
+    assert!(t.table.writes_dataset(), "the renewal landed");
+    t
+}
+
+fn unfinished(table: &CayenneTableProvider) -> bool {
+    table
+        .replica_catalog_reload_incomplete
+        .load(Ordering::Acquire)
+}
+
+async fn serves_each_row_once_after_the_renewal(follower: Follower, end: End) {
+    let t = resumed_after_a_late_reload(follower, end).await;
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5]);
+    assert!(!unfinished(&t.table), "the reload finished");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_whose_query_was_dropped_serves_each_row_once() {
+    serves_each_row_once_after_the_renewal(Follower::Query, End::FollowerDropped).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_whose_index_follower_was_dropped_serves_each_row_once() {
+    serves_each_row_once_after_the_renewal(Follower::Index, End::FollowerDropped).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_that_failed_part_way_serves_each_row_once() {
+    serves_each_row_once_after_the_renewal(Follower::Query, End::Fails).await;
+}
+
+/// The store fails the reload's read of the schema, which follows the swap of the
+/// table's files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_whose_read_the_store_failed_serves_each_row_once() {
+    let t = tables().await;
+    assert_eq!(flush(&t.other).await, 5);
+    assert!(t.table.table_writes.suspend(), "the gate was open");
+    t.requests
+        .fail_while(Op::Get, |path| path.as_ref().contains("/blobs/"));
+    let session = t.session.clone();
+    let following = tokio::spawn(async move { ids(&session).await });
+    assert!(following.await.is_err_and(|error| error.is_panic()));
+    t.requests.clear_rules();
+    assert!(unfinished(&t.table), "the reload is part way");
+    t.table.table_writes.set(true);
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5]);
+    assert!(!unfinished(&t.table), "the reload finished");
+}
+
+/// The renewal lands while the table reloads, and the replacement moves an inline
+/// row to a file after the reload read the files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_that_the_replacements_flush_overtakes_serves_each_row_once() {
+    let t = tables().await;
+    assert_eq!(flush(&t.other).await, 5);
+    insert(&t.other_session, "(6)").await;
+    assert!(t.table.table_writes.suspend(), "the gate was open");
+    let (table, other) = (Arc::clone(&t.table), Arc::clone(&t.other));
+    let (flushed, taken) = tokio::sync::oneshot::channel();
+    *t.table.test_followed_inline_entries_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            table.table_writes.set(true);
+            let _ = flushed.send(flush(&other).await);
+        })
+    }));
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6], "meanwhile");
+    assert_eq!(taken.await.expect("the flush ran"), 1);
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6], "afterwards");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_table_serves_what_its_replacement_commits() {
+    let t = tables().await;
+    insert(&t.other_session, "(6)").await;
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6], "inline");
+    assert_eq!(flush(&t.other).await, 6);
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6], "in a file");
+    insert(&t.other_session, "(5), (7)").await;
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6, 7], "in both");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_table_follows_its_replacement_between_queries() {
+    let t = tables().await;
+    let refresh = tokio::spawn(CayenneTableProvider::run_replica_view_refresh(
+        Arc::downgrade(&t.table),
+    ));
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5]);
+    let served = t.table.loaded_revision.load(Ordering::Acquire);
+    insert(&t.other_session, "(6)").await;
+    let followed = tokio::time::timeout(IN_TIME / 2, async {
+        while t.table.loaded_revision.load(Ordering::Acquire) == served {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    refresh.abort();
+    assert!(
+        followed.is_ok(),
+        "no query ran, and the table stayed behind"
+    );
+}
