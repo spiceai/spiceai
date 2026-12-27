@@ -11,10 +11,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    sync::{Arc, OnceLock},
+};
 
 use snafu::prelude::*;
-use tokio::{runtime::Handle, sync::Notify};
+use tokio::{
+    runtime::{Builder, Handle, Runtime},
+    sync::Notify,
+};
 
 pub mod cancellable_task;
 
@@ -25,9 +31,36 @@ pub enum Error {
 
     #[snafu(display("Expected a result from the task, but nothing was returned"))]
     TaskExecution,
+
+    #[snafu(display("A runtime build hook is already installed"))]
+    RuntimeBuildHookInstalled,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Runs on each worker thread as it starts.
+pub type ThreadStartFn = Box<dyn Fn() + Send + Sync>;
+
+/// Builds a [`ManagedTokioRuntime`]'s Tokio runtime in place of [`Builder::build`].
+///
+/// A profiler that records runtimes takes over the builder's callbacks, so the
+/// thread-start callback is passed beside the builder rather than set on it. The
+/// hook must run it on every worker thread: it applies the runtime's nice value.
+pub type RuntimeBuildHook =
+    fn(Builder, thread_name: Option<&str>, Option<ThreadStartFn>) -> std::io::Result<Runtime>;
+
+static RUNTIME_BUILD_HOOK: OnceLock<RuntimeBuildHook> = OnceLock::new();
+
+/// Build every later [`ManagedTokioRuntime`] in this process through `hook`.
+///
+/// # Errors
+///
+/// Returns [`Error::RuntimeBuildHookInstalled`] if a hook is already installed.
+pub fn install_runtime_build_hook(hook: RuntimeBuildHook) -> Result<()> {
+    RUNTIME_BUILD_HOOK
+        .set(hook)
+        .map_err(|_| Error::RuntimeBuildHookInstalled)
+}
 
 /// Creates a separate Tokio [`Runtime`] to isolate latency-sensitive tasks
 ///
@@ -150,7 +183,7 @@ impl ManagedTokioRuntimeBuilder {
     ///
     /// Returns [`Error::RuntimeCreation`] if the Tokio runtime cannot be constructed.
     pub fn build(self) -> Result<ManagedTokioRuntime> {
-        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        let mut builder = Builder::new_multi_thread();
         builder
             // Reserve one core for the primary Tokio runtime handling HTTP and control-plane work.
             .worker_threads(
@@ -165,16 +198,25 @@ impl ManagedTokioRuntimeBuilder {
 
         // Set the worker threads' nice value if requested (Unix only)
         #[cfg(unix)]
-        if let Some(nice) = self.nice {
-            builder.on_thread_start(move || {
+        let on_thread_start = self.nice.map(|nice| -> ThreadStartFn {
+            Box::new(move || {
                 // SAFETY: setpriority is safe to call with PRIO_PROCESS and 0 (current thread)
                 unsafe {
                     libc::setpriority(libc::PRIO_PROCESS, 0, nice);
                 }
-            });
-        }
+            })
+        });
+        #[cfg(not(unix))]
+        let on_thread_start: Option<ThreadStartFn> = None;
 
-        let runtime = builder.build()?;
+        let runtime = if let Some(hook) = RUNTIME_BUILD_HOOK.get() {
+            hook(builder, self.thread_name.as_deref(), on_thread_start)?
+        } else {
+            if let Some(on_thread_start) = on_thread_start {
+                builder.on_thread_start(on_thread_start);
+            }
+            builder.build()?
+        };
         let handle = runtime.handle().clone();
         let notify_shutdown = Arc::new(Notify::new());
         let notify_shutdown_captured = Arc::clone(&notify_shutdown);
@@ -275,6 +317,58 @@ mod tests {
             (worker_nice, nice_of_this_thread()),
             (5, before),
             "the worker runs at nice 5 and the thread that built the runtime keeps its own"
+        );
+    }
+
+    /// The hook builds the runtime and is handed the thread-start callback that
+    /// applies the nice value. The hook stays installed for the process, so it
+    /// reports only the runtime this test names.
+    #[test]
+    fn an_installed_hook_builds_the_runtime_from_its_name_and_thread_start_callback() {
+        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+        fn hook(
+            mut builder: Builder,
+            thread_name: Option<&str>,
+            on_thread_start: Option<ThreadStartFn>,
+        ) -> std::io::Result<Runtime> {
+            let count = thread_name == Some("hooked");
+            if let Some(on_thread_start) = on_thread_start {
+                builder.on_thread_start(move || {
+                    on_thread_start();
+                    if count {
+                        STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+            builder.build()
+        }
+
+        install_runtime_build_hook(hook).expect("no hook is installed yet");
+        assert!(matches!(
+            install_runtime_build_hook(hook),
+            Err(Error::RuntimeBuildHookInstalled)
+        ));
+
+        let runtime = ManagedTokioRuntime::builder()
+            .with_thread_name("hooked")
+            .with_nice(0)
+            .with_worker_threads(1)
+            .build()
+            .expect("the hook builds the runtime");
+        let worker_name = futures::executor::block_on(
+            runtime
+                .handle()
+                .spawn(async { std::thread::current().name().map(ToString::to_string) }),
+        )
+        .expect("the worker runs the task");
+
+        assert_eq!(
+            (
+                worker_name.as_deref(),
+                STARTED.load(std::sync::atomic::Ordering::SeqCst)
+            ),
+            (Some("hooked"), 1)
         );
     }
 

@@ -22,6 +22,7 @@ limitations under the License.
 //! scan/update plumbing. The provider drives these from its insert/delete path.
 
 use super::delete::CayenneDeletionSink;
+use super::inlined_cache::InlineStoredDelta;
 use super::pk_index::{
     CachedPkIndex, CheckedOutShardedPkIndex, PendingPkExistence, PkCheckoutGuard, PkDigestSet,
     PkExistenceRef,
@@ -426,6 +427,23 @@ impl InlinedDataRewrite {
     pub(crate) fn is_empty(&self) -> bool {
         self.updated_data.is_empty() && self.deleted_inlined_ids.is_empty()
     }
+
+    /// How the rewrite moves the stored entries: the entries it deletes, and
+    /// the payload bytes of the entries it stores less those of every entry
+    /// it replaces. The bytes can grow: a replaced entry may be stored
+    /// compressed ([`crate::inline_payload`]), and the rows kept of it are
+    /// stored as a raw stream.
+    #[must_use]
+    pub(crate) fn stored_delta(&self) -> InlineStoredDelta {
+        let stored = |entries: &mut dyn Iterator<Item = usize>| {
+            entries.fold(0_i64, |sum, bytes| {
+                sum.saturating_add(i64::try_from(bytes).unwrap_or(i64::MAX))
+            })
+        };
+        let replaced = stored(&mut self.replaced.iter().map(|entry| entry.data_ipc.len()));
+        let kept = stored(&mut self.updated_data.iter().map(|entry| entry.data_ipc.len()));
+        InlineStoredDelta::rewritten(self.deleted_inlined_ids.len(), replaced, kept)
+    }
 }
 
 /// Where [`InlineAwareDeletionSink`] gets the deletion-vector sink it publishes
@@ -776,6 +794,15 @@ impl DeletionSink for InlineAwareDeletionSink {
         };
 
         if !inline_rewrite.is_empty() || prepared_file_delete.is_some() {
+            match &prepared_file_delete {
+                Some(prepared) if inline_rewrite.is_empty() => {
+                    self.table.note_tombstoned_keys(prepared)?;
+                }
+                // The keys of rewritten inline rows are not known.
+                _ => {
+                    self.table.left_keys().note_unknown();
+                }
+            }
             let delete_files = prepared_file_delete
                 .as_ref()
                 .map_or_else(Vec::new, |prepared| prepared.delete_files().to_vec());
@@ -928,13 +955,9 @@ impl DeletionSink for InlineAwareDeletionSink {
             // the clear and avoid the O(live-rows) `load_existing_pk_index` rebuild
             // the next insert batch would pay. `DoNothing` tables need exactness
             // (a stale entry would wrongly drop a new row) and keep the full clear.
-            if self.table.upsert_bloom_eligible() {
-                // Upsert stale-superset keyset: retained deleted keys keep their
-                // pre-delete per-key OCC stamps — degrade to the per-table
-                // fallback until rebuild (see the twin site in
-                // `PkKeysetInvalidatingDeletionSink::delete_from`).
-                self.table.mark_pk_keyset_occ_degraded();
-            } else {
+            // A transaction does not need it either: it learns of the delete from
+            // `LeftKeys`.
+            if !self.table.upsert_bloom_eligible() {
                 self.table.clear_cached_pk_keyset();
             }
         }

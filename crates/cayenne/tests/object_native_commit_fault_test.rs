@@ -2260,7 +2260,7 @@ mod data_path {
         ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
             .expect("register");
         Placed {
-            data_url,
+            data_url: table.table_path_str().to_string(),
             ctx,
             table,
         }
@@ -2277,7 +2277,7 @@ mod data_path {
             let token = table.transaction_write_token().await;
             txn.register(
                 table.table_id().to_string(),
-                token,
+                token.clone(),
                 table.clone_for_write_operations(),
             );
             let ids: Vec<i64> = (first..=last).collect();
