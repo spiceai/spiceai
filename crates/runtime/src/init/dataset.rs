@@ -2370,11 +2370,12 @@ impl Runtime {
             let Some(app) = this.read_app().await else {
                 continue;
             };
+            let datasets = Arc::clone(&this).get_valid_datasets(&app, LogErrors(false));
             // A catalog's tables are synthesized, not declared in the Spicepod.
-            let Some(dataset) = Arc::clone(&this)
-                .get_valid_datasets(&app, LogErrors(false))
-                .into_iter()
+            let Some(dataset) = datasets
+                .iter()
                 .find(|ds| ds.name == name)
+                .cloned()
                 .or_else(|| this.synthesized_datasets.read().get(&name).cloned())
             else {
                 continue;
@@ -2401,15 +2402,18 @@ impl Runtime {
                     .dataset_loads
                     .begin(&dataset.name, stored_signal(&dataset));
                 tokio::spawn(async move {
-                    runtime
-                        .load_dataset(dataset, bootstrap, load_semaphore, load)
+                    Arc::clone(&runtime)
+                        .load_dataset(Arc::clone(&dataset), bootstrap, load_semaphore, load)
                         .await;
+                    runtime.move_passthroughs_of(&dataset, &datasets).await;
                 });
             } else if let Some(served) = served
                 && this.df.table_instance_is_current(&served).await
             {
                 let at = tokio::time::Instant::now() + WRITER_ROLE_RELOAD_RETRY;
                 kept.insert(name.clone(), (at, served));
+            } else {
+                this.move_passthroughs_of(&dataset, &datasets).await;
             }
             // Requests for this dataset that arrived during its reload were
             // made by the table it replaced (a table still serving the wrong
@@ -2427,6 +2431,58 @@ impl Runtime {
                 queued.push_back(next);
             }
         }
+    }
+
+    /// Move the datasets that read `parent`'s table through `localpod`, with no
+    /// acceleration of their own ([`reads_its_parents_table`]), to the table
+    /// registered for it now: each holds the one it was registered with. One that
+    /// cannot be moved keeps that table, which serves what its replacement commits.
+    async fn move_passthroughs_of(&self, parent: &Arc<Dataset>, datasets: &[Arc<Dataset>]) {
+        let passthroughs: Vec<_> = datasets
+            .iter()
+            .filter(|ds| reads_its_parents_table(ds))
+            .cloned()
+            .collect();
+        let moving = with_localpod_dependents(vec![Arc::clone(parent)], &passthroughs);
+        for ds in moving.into_iter().skip(1) {
+            if !self.df.table_exists(&ds.name) {
+                continue;
+            }
+            match self.move_passthrough(&ds).await {
+                Ok(true) => {
+                    tracing::debug!(
+                        "Dataset {} reads the table that replaced the one of its parent {}",
+                        ds.name,
+                        parent.name
+                    );
+                    self.df.clear_cached_plans().await;
+                    self.invalidate_cached_results_for(&ds.name).await;
+                }
+                Ok(false) => {}
+                Err(error) => tracing::debug!(
+                    "Dataset {} keeps reading the table its parent {} replaced: {error}",
+                    ds.name,
+                    parent.name
+                ),
+            }
+        }
+    }
+
+    async fn move_passthrough(&self, ds: &Arc<Dataset>) -> Result<bool> {
+        let registered = self.df.capture_table_instance(&ds.name).await;
+        let connector = self.get_dataconnector_from_dataset(Arc::clone(ds)).await?;
+        let provider = connector
+            .read_provider(&RuntimeConnectorContext::for_dataset(ds), ds)
+            .await
+            .boxed()
+            .context(UnableToInitializeDataConnectorSnafu)?;
+        self.df
+            .replace_federated_table(&registered, ds, &connector, provider)
+            .await
+            .context(UnableToAttachDataConnectorSnafu {
+                data_connector: ds.source(),
+                connector_component: ConnectorComponent::from(ds.as_ref()),
+            })
     }
 
     async fn update_dataset_with_bootstrap(
@@ -4799,6 +4855,16 @@ fn localpod_chain_pending(
 fn localpod_parent(ds: &Dataset) -> Option<ResolvedTableReference> {
     (ds.source() == LOCALPOD_DATACONNECTOR)
         .then(|| resolve_table_reference(TableReference::parse_str(ds.path())))
+}
+
+/// Whether `ds` answers its queries from the table its `localpod` parent has registered. One
+/// with an acceleration reads its own, and one with search columns also has an index over the
+/// table it was registered with.
+fn reads_its_parents_table(ds: &Dataset) -> bool {
+    localpod_parent(ds).is_some()
+        && !ds.is_accelerated()
+        && !ds.has_embeddings()
+        && !ds.has_full_text_column()
 }
 
 /// Whether `name` is a `localpod` dataset queued in `localpod_by_parent`. A queued dataset
@@ -9003,6 +9069,13 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
         /// A runtime that has loaded the accelerated dataset `orders`.
         async fn serving_orders() -> (Arc<crate::Runtime>, Arc<Reopening>) {
+            serving(Vec::new()).await
+        }
+
+        /// [`serving_orders`], with `others` declared before it.
+        async fn serving(
+            others: Vec<spicepod::component::dataset::Dataset>,
+        ) -> (Arc<crate::Runtime>, Arc<Reopening>) {
             let reopening = Arc::new(Reopening::default());
             register_connector_factory(
                 "reopening",
@@ -9016,7 +9089,12 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 enabled: true,
                 ..spicepod::acceleration::Acceleration::default()
             });
-            let app = app::AppBuilder::new("writer_change_reload")
+            let app = others
+                .into_iter()
+                .fold(
+                    app::AppBuilder::new("writer_change_reload"),
+                    app::AppBuilder::with_dataset,
+                )
                 .with_dataset(dataset)
                 .build();
             let runtime = Arc::new(crate::Runtime::builder().with_app(app).build().await);
@@ -9026,11 +9104,33 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             (runtime, reopening)
         }
 
+        /// The accelerator's table that queries on `name` read.
+        async fn table_under(runtime: &crate::Runtime, name: &str) -> Arc<dyn TableProvider> {
+            let registered = runtime
+                .df
+                .get_accelerated_table_provider(name)
+                .await
+                .expect("an accelerated table");
+            spice_table::find_layer::<runtime_table::accelerated::AcceleratedTable>(
+                registered.as_ref(),
+                spice_table::LayerWalk::Read,
+            )
+            .expect("an accelerated table")
+            .get_accelerator()
+        }
+
         async fn ids(runtime: &crate::Runtime) -> std::result::Result<Vec<i64>, String> {
+            ids_of(runtime, "orders").await
+        }
+
+        async fn ids_of(
+            runtime: &crate::Runtime,
+            table: &str,
+        ) -> std::result::Result<Vec<i64>, String> {
             let batches = runtime
                 .df
                 .ctx
-                .sql("SELECT id FROM orders ORDER BY id")
+                .sql(&format!("SELECT id FROM {table} ORDER BY id"))
                 .await
                 .map_err(|error| error.to_string())?
                 .collect()
@@ -9221,6 +9321,99 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 "the table the reload replaced must have handed the dataset over to its replacement"
             );
             expect_orders(&runtime).await;
+
+            runtime.status.mark_shutdown();
+        }
+
+        /// A `localpod` dataset with no acceleration reads the table its parent
+        /// had registered when it loaded. A change of writer replaces that
+        /// table, so the datasets that read it, directly or through one another,
+        /// move to its replacement, and no query finds them missing meanwhile.
+        #[tokio::test]
+        async fn a_change_of_writer_moves_the_datasets_that_read_the_replaced_table() {
+            const READERS: [&str; 2] = ["reader", "readers_reader"];
+            let (runtime, reopening) = serving(vec![
+                spicepod_dataset("localpod:reader", "readers_reader"),
+                spicepod_dataset("localpod:orders", "reader"),
+            ])
+            .await;
+            let loaded =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    READERS
+                        .iter()
+                        .all(|name| runtime.df.table_exists(&TableReference::bare(*name)))
+                })
+                .await;
+            assert!(loaded, "the readers must load");
+            let first = table_under(&runtime, "orders").await;
+            for name in READERS {
+                assert!(
+                    Arc::ptr_eq(&first, &table_under(&runtime, name).await),
+                    "premise: {name} reads the table of orders"
+                );
+            }
+            let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                Arc::downgrade(&runtime),
+                requests,
+            ));
+            let stop = tokio_util::sync::CancellationToken::new();
+            let queries = tokio::spawn({
+                let (runtime, stop) = (Arc::clone(&runtime), stop.clone());
+                async move {
+                    let mut answered = 0;
+                    while !stop.is_cancelled() {
+                        for name in READERS {
+                            if let Err(error) = ids_of(&runtime, name).await {
+                                panic!("{name}: {error}");
+                            }
+                            answered += 1;
+                        }
+                    }
+                    answered
+                }
+            });
+
+            // The parent does not reopen: its table stays, and so do its readers.
+            reopening.unreadable.store(true, Ordering::SeqCst);
+            changes
+                .send(WriterRoleChange::Dataset(orders()))
+                .expect("the reload loop runs");
+            let failed =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    matches!(
+                        status_of_orders(&runtime),
+                        Some(status::ComponentStatus::Error(_))
+                    )
+                })
+                .await;
+            assert!(failed, "premise: {:?}", status_of_orders(&runtime));
+            for name in ["orders", "reader", "readers_reader"] {
+                assert!(
+                    Arc::ptr_eq(&first, &table_under(&runtime, name).await),
+                    "{name} must keep the table while its replacement cannot open"
+                );
+            }
+
+            reopening.unreadable.store(false, Ordering::SeqCst);
+            changes
+                .send(WriterRoleChange::Dataset(orders()))
+                .expect("the reload loop runs");
+            let moved = test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                let now = table_under(&runtime, "orders").await;
+                !Arc::ptr_eq(&first, &now)
+                    && Arc::ptr_eq(&now, &table_under(&runtime, "reader").await)
+                    && Arc::ptr_eq(&now, &table_under(&runtime, "readers_reader").await)
+            })
+            .await;
+            stop.cancel();
+            let answered = queries.await.expect("no query may fail");
+            assert!(moved, "the readers must move to the table that replaced it");
+            expect_orders(&runtime).await;
+            for name in READERS {
+                assert_eq!(ids_of(&runtime, name).await, Ok(vec![1, 2, 3]), "{name}");
+            }
+            assert!(answered > 0, "premise: queries ran meanwhile");
 
             runtime.status.mark_shutdown();
         }

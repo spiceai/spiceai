@@ -627,7 +627,10 @@ same way; see
   committed is the head, and a confirmation reads nothing. Until the replacement
   has opened or changes the dataset, the replaced table answers from the state it
   loaded, which is still the committed one while the instance holds the lease, so
-  an open that the store fails does not by itself fail its queries. On a replicated copy, only the
+  an open that the store fails does not by itself fail its queries. Once the
+  replacement is registered, each `localpod` dataset that read the replaced table
+  directly is registered over the replacement in one step. One that has its own
+  acceleration, embeddings or full-text search is not. On a replicated copy, only the
   follower reads the dataset head. Queries use the version it last published.
   Freshness on the copy depends on the follow period. Lag behind the writer
   can be longer while objects replicate ([Future: multi-region](#future-multi-region)).
