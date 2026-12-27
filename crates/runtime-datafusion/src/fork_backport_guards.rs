@@ -80,6 +80,26 @@ fn rendered(batches: &[arrow::array::RecordBatch]) -> Result<Vec<String>, String
     Ok(rows)
 }
 
+/// [`answer`], and how often the operators of the plan spilled.
+async fn answer_and_spills(
+    ctx: &SessionContext,
+    sql: &str,
+) -> (Result<Vec<String>, String>, usize) {
+    fn spills(plan: &dyn datafusion::physical_plan::ExecutionPlan) -> usize {
+        let own = plan.metrics().and_then(|metrics| metrics.spill_count());
+        let inputs = plan.children().into_iter();
+        own.unwrap_or(0) + inputs.map(|input| spills(input.as_ref())).sum::<usize>()
+    }
+
+    let query = ctx.sql(sql).await.expect("plan the query");
+    let plan = query.create_physical_plan().await.expect("plan the query");
+    let answer = datafusion::physical_plan::collect(std::sync::Arc::clone(&plan), ctx.task_ctx())
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|batches| rendered(&batches));
+    (answer, spills(plan.as_ref()))
+}
+
 /// [`answer`], sorted, for a query whose row order SQL does not fix.
 async fn sorted_answer(ctx: &SessionContext, sql: &str) -> Result<Vec<String>, String> {
     let mut rows = answer(ctx, sql).await?;
@@ -2217,8 +2237,8 @@ async fn files_grouped_by_partition_are_not_regrouped_by_statistics() {
     );
 }
 
-/// apache/datafusion#25228. When a row group had no minimum and maximum, the file was given
-/// those of its other row groups. The smallest and largest rows are in the group without them.
+/// apache/datafusion#25228. A file has no known minimum and maximum if one of its row groups
+/// has none. The smallest and largest rows are in that group.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_row_group_without_bounds_leaves_the_bounds_of_the_file_unknown() {
     use datafusion::parquet::file::statistics::Statistics;
@@ -3274,9 +3294,8 @@ async fn a_limit_in_a_subquery_picks_its_rows_before_an_outer_sort_or_filter() {
     }
 }
 
-/// A source whose rows are sorted by `v` in each of its partitions. It says so when it is
-/// asked for that order, and leaves a limit to the plan above it. It can report how many rows
-/// it has and nothing about its column.
+/// A source whose rows are sorted by `v` in each partition, which it says only when it is
+/// asked for that order. It leaves a limit to the plan above it.
 mod sorted_leaf {
     use std::sync::Arc;
 
@@ -3414,8 +3433,8 @@ mod sorted_leaf {
     }
 }
 
-/// spiceai/datafusion#121. A filter, a join, or the bounds of a grouped column panicked over a
-/// source that reports statistics for fewer columns than it has.
+/// spiceai/datafusion#121. A source can report statistics for fewer columns than it has. The
+/// others count as unknown in a filter, a join and the bounds of a grouped column.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_source_without_column_statistics_can_be_filtered_joined_and_grouped() {
     use std::sync::Arc;
@@ -3466,9 +3485,14 @@ async fn a_source_without_column_statistics_can_be_filtered_joined_and_grouped()
     // The source has the rows 0, 10, 20 and 30.
     for (plan, expected) in [(filter(), 1), (join(), 4), (group(), 4)] {
         let plan = plan.expect("build the plan");
-        StatisticsContext::new()
+        let statistics = StatisticsContext::new()
             .compute(plan.as_ref(), &StatisticsArgs::new())
             .expect("estimate the plan");
+        for column in &statistics.column_statistics {
+            let bounds = [&column.min_value, &column.max_value];
+            assert!(bounds.iter().all(|bound| bound.is_exact() != Some(true)));
+            assert_ne!(column.null_count.is_exact(), Some(true));
+        }
         let batches = collect(plan, SessionContext::new().task_ctx())
             .await
             .expect("the plan runs");
@@ -4452,7 +4476,7 @@ async fn a_single_grouping_set_over_an_endless_sorted_input_is_planned() {
     );
 }
 
-/// spiceai/datafusion#357. `array_position` did not find a NULL among lists, structs or maps.
+/// spiceai/datafusion#357. `array_position` finds a NULL among lists, structs and maps.
 /// `DuckDB` returns the same positions.
 #[tokio::test(flavor = "multi_thread")]
 async fn array_position_finds_a_null_among_lists_structs_and_maps() {
@@ -4565,6 +4589,7 @@ async fn a_limit_keeps_a_nan_that_the_parquet_bounds_leave_out() {
 
     // A writer that does not count NaN values leaves it unknown whether the bounds omit one.
     // Pages are skipped by the numbers of the files read before, so that case has two files.
+    // One partition reads them in the order of their names, which the first query checks.
     let first = "(1, 3), (2, 3)";
     let second = "(3, CAST('NaN' AS DOUBLE)), (4, 2), (5, 1)";
     let both = format!("{first}, {second}");
@@ -4622,6 +4647,11 @@ async fn a_limit_keeps_a_nan_that_the_parquet_bounds_leave_out() {
             replace_statistics(&path, &bounds.collect::<Vec<_>>());
         }
         create_parquet_table(&ctx, "uncounted_nan", dir.path()).await;
+        assert_eq!(
+            answer(&ctx, "SELECT a FROM uncounted_nan").await,
+            Ok(owned(&["3.0", "3.0", "NaN", "2.0", "1.0"])),
+            "{statistics}"
+        );
         assert_eq!(
             answer(
                 &ctx,
@@ -4763,11 +4793,12 @@ async fn not_equal_to_all_of_an_array_is_the_negation_of_equal_to_any() {
 /// name on an alias around it, where Spice's table functions read it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_table_function_reads_the_name_of_an_argument_that_is_not_a_literal() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
     use datafusion::common::{Result, plan_err};
     use datafusion::logical_expr::Expr;
+    use parking_lot::Mutex;
 
     #[derive(Debug, Default)]
     struct Names(Arc<Mutex<Vec<Option<String>>>>);
@@ -4782,7 +4813,7 @@ async fn a_table_function_reads_the_name_of_an_argument_that_is_not_a_literal() 
                 }?;
                 metadata.inner().get("spice.parameter_name").cloned()
             };
-            *self.0.lock().expect("the names") = args.exprs().iter().map(name).collect();
+            *self.0.lock() = args.exprs().iter().map(name).collect();
             plan_err!("the names are read")
         }
     }
@@ -4798,7 +4829,7 @@ async fn a_table_function_reads_the_name_of_an_argument_that_is_not_a_literal() 
     .expect_err("the function returns no table");
     assert!(error.contains("the names are read"), "{error}");
     assert_eq!(
-        *names.lock().expect("the names"),
+        *names.lock(),
         [None, Some("labels".to_string()), Some("top".to_string())]
     );
 }
@@ -5111,7 +5142,7 @@ fn a_long_chain_of_predicates_does_not_overflow_the_stack() {
 }
 
 /// spiceai/datafusion#199. A query whose tasks are cancelled, as when their runtime shuts
-/// down, reached an arm that was taken for unreachable, and panicked.
+/// down, returns an error.
 #[test]
 fn a_query_whose_runtime_shuts_down_returns_an_error() {
     use datafusion::physical_plan::collect_partitioned;
@@ -5146,10 +5177,9 @@ fn a_query_whose_runtime_shuts_down_returns_an_error() {
 /// A memory pool that another operator shares. When the pool first refuses a request, that
 /// operator takes what is left of it, and then every byte that is freed.
 mod contended_pool {
-    use std::sync::Mutex;
-
     use datafusion::common::{Result, resources_err};
     use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
+    use parking_lot::Mutex;
 
     #[derive(Debug)]
     pub(super) struct ContendedPool(Mutex<State>);
@@ -5171,7 +5201,7 @@ mod contended_pool {
         }
 
         pub(super) fn was_full(&self) -> bool {
-            self.0.lock().expect("lock the pool").was_full
+            self.0.lock().was_full
         }
     }
 
@@ -5187,11 +5217,11 @@ mod contended_pool {
         }
 
         fn grow(&self, _: &MemoryReservation, bytes: usize) {
-            self.0.lock().expect("lock the pool").used += bytes;
+            self.0.lock().used += bytes;
         }
 
         fn shrink(&self, _: &MemoryReservation, bytes: usize) {
-            let mut state = self.0.lock().expect("lock the pool");
+            let mut state = self.0.lock();
             state.used -= bytes;
             if state.was_full {
                 state.limit = state.limit.saturating_sub(bytes);
@@ -5199,7 +5229,7 @@ mod contended_pool {
         }
 
         fn try_grow(&self, _: &MemoryReservation, bytes: usize) -> Result<()> {
-            let mut state = self.0.lock().expect("lock the pool");
+            let mut state = self.0.lock();
             if state.used + bytes > state.limit {
                 state.was_full = true;
                 state.limit = state.used;
@@ -5214,13 +5244,13 @@ mod contended_pool {
         }
 
         fn reserved(&self) -> usize {
-            self.0.lock().expect("lock the pool").used
+            self.0.lock().used
         }
     }
 }
 
-/// spiceai/datafusion#366. A sort that spills freed the memory of its sorted runs and asked
-/// for it again. If another operator took it in between, the query failed.
+/// spiceai/datafusion#366. A sort that spills hands over the memory of its sorted runs
+/// without freeing it, because another operator could take it in between.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sort_spills_although_another_operator_takes_the_memory_it_frees() {
     use std::sync::Arc;
@@ -5243,6 +5273,8 @@ async fn a_sort_spills_although_another_operator_takes_the_memory_it_frees() {
                repeat(CAST(value % 10 AS VARCHAR), 100) AS pad \
                FROM generate_series(0, 65536)) ORDER BY k, pad";
     let keys: Vec<String> = (0..65537).map(|key| key.to_string()).collect();
-    assert_eq!(answer(&ctx, sql).await, Ok(keys));
+    let (sorted, spills) = answer_and_spills(&ctx, sql).await;
+    assert_eq!(sorted, Ok(keys));
     assert!(pool.was_full(), "the sort fills the pool");
+    assert!(spills > 0, "the sort spills");
 }
