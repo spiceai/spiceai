@@ -5,7 +5,10 @@ description: >
   hold what PostgreSQL holds: `time(3)` beside `time`, `numeric` of more than
   38 digits, and arrays of dates, times, timestamps, numbers and bytes. Each
   type has a table of its own, read from the snapshot, after inserts, updates
-  and deletes, and after spiced restarts. The dataset declares no columns.
+  and deletes, and after spiced restarts. These datasets declare no columns. One more
+  declares `time` columns: Debezium sends `time(3)` as milliseconds and `time`
+  as microseconds, and both load as the time of day PostgreSQL holds. Its
+  `numeric(20, 4)` source loads the same values into a `numeric(30, 6)` column.
 
 sources:
   src: { kind: postgres }
@@ -63,6 +66,15 @@ spicepod:
       name: bins
       params: *kafka
       acceleration: *file
+    - from: debezium:${sources.src.namespace}.public.declared
+      name: declared
+      params: *kafka
+      columns:
+        - { name: id, type: bigint }
+        - { name: ms, type: time }
+        - { name: us, type: time }
+        - { name: n, type: "numeric(30, 6)" }
+      acceleration: *file
 
 defaults:
   expect: { oracle: src }
@@ -75,6 +87,8 @@ steps:
           (1, '12:34:56.789', '12:34:56', '12:34:56.789012', '00:00:00.001'),
           (2, '00:00:00', '00:00:00', '00:00:00', '23:59:59.999'),
           (3, NULL, NULL, NULL, '12:00:00');
+        CREATE TABLE declared (id bigint PRIMARY KEY, ms time(3), us time, n numeric(20, 4));
+        INSERT INTO declared VALUES (1, '12:34:56.789', '12:34:56.789012', 12.3456), (2, '00:00:00.001', '00:00:00.000001', -0.0001), (3, NULL, NULL, NULL);
         CREATE TABLE wide (id bigint PRIMARY KEY, n50 numeric(50, 10), n76 numeric(76, 0), n39 numeric(39, 39), n38 numeric(38, 2));
         INSERT INTO wide VALUES
           (1, 1234567890123456789012345678901234567890.0123456789, 9999999999999999999999999999999999999999999999999999999999999999999999999999, 0.123456789012345678901234567890123456789, 123456789012345678901234567890123456.78),
@@ -114,7 +128,7 @@ steps:
         DEBEZIUM_SOURCE_DATABASE_PASSWORD=${sources.src.params.pg_pass}
         DEBEZIUM_SOURCE_DATABASE_DBNAME=${sources.src.params.pg_db}
         DEBEZIUM_SOURCE_TOPIC_PREFIX=${sources.src.namespace}
-        DEBEZIUM_SOURCE_TABLE_INCLUDE_LIST=public.tm,public.wide,public.dates,public.times,public.stamps,public.nums,public.bins
+        DEBEZIUM_SOURCE_TABLE_INCLUDE_LIST=public.tm,public.wide,public.dates,public.times,public.stamps,public.nums,public.bins,public.declared
         DEBEZIUM_SOURCE_PLUGIN_NAME=pgoutput
         DEBEZIUM_SOURCE_SLOT_NAME=dbz_${sources.src.namespace}
         DEBEZIUM_SOURCE_PUBLICATION_NAME=dbz_${sources.src.namespace}
@@ -123,8 +137,8 @@ steps:
         QUARKUS_HTTP_PORT=${instance.port}
         QUARKUS_LOG_FILE_ENABLE=false
         nohup /debezium/run.sh > /proc/1/fd/1 2>&1 < /dev/null &
-  - source-query: { kafka: "rpk topic list | awk '{ print $1 }' | grep -cxE '${sources.src.namespace}[.]public[.](tm|wide|dates|times|stamps|nums|bins)'" }
-    expect: { rows: [['7']] }
+  - source-query: { kafka: "rpk topic list | awk '{ print $1 }' | grep -cxE '${sources.src.namespace}[.]public[.](tm|wide|dates|times|stamps|nums|bins|declared)'" }
+    expect: { rows: [['8']] }
     eventually: 60s
   - start: {}
   - query: SELECT * FROM tm
@@ -141,6 +155,8 @@ steps:
     eventually: 60s
   - query: SELECT * FROM bins
     eventually: 60s
+  - query: SELECT * FROM declared
+    eventually: 60s
   # The stored values answer a filter as PostgreSQL's do.
   - query: SELECT id FROM tm WHERE ms > TIME '12:00:00'
   - query: SELECT id FROM wide WHERE n50 < 0
@@ -151,6 +167,9 @@ steps:
         UPDATE tm SET ms = '01:00:00.5', need = '00:00:00' WHERE id = 3;
         UPDATE tm SET ms = NULL WHERE id = 1;
         DELETE FROM tm WHERE id = 2;
+        INSERT INTO declared VALUES (4, '23:59:59.999', '23:59:59.999999', 9999999999999999.9999);
+        UPDATE declared SET ms = '01:00:00.5', us = '01:00:00.5', n = 7 WHERE id = 3;
+        DELETE FROM declared WHERE id = 2;
         INSERT INTO wide VALUES (6, 42.5, 170141183460469231731687303715884105728, 0.000000000000000000000000000000000000001, 7);
         UPDATE wide SET n50 = -n50, n76 = 12 WHERE id = 1;
         DELETE FROM wide WHERE id = 2;
@@ -183,6 +202,8 @@ steps:
     eventually: 60s
   - query: SELECT * FROM bins
     eventually: 60s
+  - query: SELECT * FROM declared
+    eventually: 60s
 
   - restart: {}
   - query: SELECT * FROM tm
@@ -198,4 +219,6 @@ steps:
   - query: SELECT * FROM nums
     eventually: 60s
   - query: SELECT * FROM bins
+    eventually: 60s
+  - query: SELECT * FROM declared
     eventually: 60s
