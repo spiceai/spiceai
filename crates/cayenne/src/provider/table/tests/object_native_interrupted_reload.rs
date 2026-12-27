@@ -269,9 +269,19 @@ async fn a_reload_whose_read_the_store_failed_serves_each_row_once() {
     assert!(t.table.table_writes.suspend(), "the gate was open");
     t.requests
         .fail_while(Op::Get, |path| path.as_ref().contains("/blobs/"));
-    let session = t.session.clone();
-    let following = tokio::spawn(async move { ids(&session).await });
-    assert!(following.await.is_err_and(|error| error.is_panic()));
+    let query = async {
+        t.session
+            .sql(&format!("SELECT id FROM {TABLE}"))
+            .await
+            .expect("plan the query")
+            .collect()
+            .await
+    };
+    let error = tokio::time::timeout(IN_TIME, query)
+        .await
+        .expect("the query ends in time")
+        .expect_err("the store fails the read");
+    assert!(error.to_string().contains("failed before I/O"), "{error}");
     t.requests.clear_rules();
     assert!(unfinished(&t.table), "the reload is part way");
     t.table.table_writes.set(true);
@@ -318,10 +328,25 @@ async fn a_replaced_table_follows_its_replacement_between_queries() {
         Arc::downgrade(&t.table),
     ));
     assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5]);
-    let served = t.table.loaded_revision.load(Ordering::Acquire);
     insert(&t.other_session, "(6)").await;
+    let table_id = t.other.table_id();
+    let committed = t
+        .other
+        .metadata_catalog()
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("an object-native catalog")
+        .current_state(table_id)
+        .await
+        .expect("the committed state");
     let followed = tokio::time::timeout(IN_TIME / 2, async {
-        while t.table.loaded_revision.load(Ordering::Acquire) == served {
+        while !t
+            .table
+            .replica_catalog_view
+            .load()
+            .as_ref()
+            .is_some_and(|view| Arc::ptr_eq(&view.reader, &committed))
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -331,4 +356,5 @@ async fn a_replaced_table_follows_its_replacement_between_queries() {
         followed.is_ok(),
         "no query ran, and the table stayed behind"
     );
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6]);
 }

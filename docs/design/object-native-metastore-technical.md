@@ -621,7 +621,10 @@ same way; see
   own acknowledged writes. A confirmation is a conditional GET
   (`If-None-Match`); a 304 means nothing changed, and a 200 carries the window. A
   node further behind fetches the listed batches it needs, in parallel. The
-  writer never polls its own datasets. On a replicated copy, only the
+  writer never polls its own datasets. A table that a reload of the dataset
+  replaced follows the same way, so what still queries it serves the
+  replacement's commits; while the instance holds the lease, the state it
+  committed is the head, and a confirmation reads nothing. On a replicated copy, only the
   follower reads the dataset head. Queries use the version it last published.
   Freshness on the copy depends on the follow period. Lag behind the writer
   can be longer while objects replicate ([Future: multi-region](#future-multi-region)).
