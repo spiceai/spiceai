@@ -87,6 +87,8 @@ struct Repo {
     branches: HashMap<String, String>,
     commits: HashMap<String, BTreeMap<String, MockFile>>,
     gated: bool,
+    /// What the refusal of a gated repository says, when not the default.
+    gate_answer: Option<(StatusCode, String)>,
 }
 
 /// A request the mock received.
@@ -223,6 +225,17 @@ impl MockHub {
             .entry(repo.to_string())
             .or_default()
             .gated = true;
+    }
+
+    /// Gates `repo`, answering with `status` and `message` as the `x-error-message`.
+    pub fn gate_with(&self, repo: &str, status: StatusCode, message: &str) {
+        self.gate(repo);
+        self.0
+            .lock()
+            .repos
+            .entry(repo.to_string())
+            .or_default()
+            .gate_answer = Some((status, message.to_string()));
     }
 
     pub fn require_token(&self, token: &str) {
@@ -647,11 +660,14 @@ async fn hub_handler(State(mock): State<MockHub>, request: Request<Body>) -> Res
                 );
             };
             if repo.gated {
-                return hub_error(
-                    StatusCode::UNAUTHORIZED,
-                    "GatedRepo",
-                    "Access to this repository is restricted.",
-                );
+                return match &repo.gate_answer {
+                    Some((status, message)) => hub_error(*status, "GatedRepo", message),
+                    None => hub_error(
+                        StatusCode::UNAUTHORIZED,
+                        "GatedRepo",
+                        "Access to this repository is restricted.",
+                    ),
+                };
             }
             let file_path = file_path.join("/");
             // A branch resolves to its commit, which every answer names.

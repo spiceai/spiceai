@@ -117,7 +117,6 @@ use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::Buffer;
 use vortex::dtype::Nullability;
-use vortex::file::OpenOptionsSessionExt;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex_datafusion::{
     VortexAccessPlan, VortexAccessPlanProvider, VortexConjunctEvaluator,
@@ -399,12 +398,6 @@ pub(crate) struct FileSetVersion {
     pub(crate) listing_epoch: u64,
     /// A digest of the protected snapshots whose files are part of the set.
     pub(crate) protected: u64,
-}
-
-/// A data file of the indexed snapshot, recorded exactly as the scan lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct IndexedFile {
-    pub(crate) path: String,
 }
 
 /// One key column, resolved against the table schema.
@@ -3125,6 +3118,7 @@ impl vortex_datafusion::VortexWriteObserver for RunObserver {
         _footer: &vortex::file::Footer,
         _partition: Option<&[datafusion::scalar::ScalarValue]>,
         _digest: Option<u128>,
+        _e_tag: Option<&str>,
     ) {
     }
 
@@ -4593,7 +4587,7 @@ pub(crate) type ListLive =
 pub(crate) fn spawn_build(
     claim: BuildClaim,
     store: Arc<dyn ObjectStore>,
-    files: Vec<IndexedFile>,
+    files: Vec<ObjectMeta>,
     list_live: ListLive,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -4653,7 +4647,7 @@ pub(crate) fn spawn_build(
 async fn read_back(
     state: &Arc<LookupIndexState>,
     store: &Arc<dyn ObjectStore>,
-    files: &[IndexedFile],
+    files: &[ObjectMeta],
 ) -> Result<Option<Vec<RunBuilder>>, String> {
     let (state, store, files) = (Arc::clone(state), Arc::clone(store), files.to_vec());
     let runtime = tokio::runtime::Handle::current();
@@ -4665,7 +4659,7 @@ async fn read_back(
 async fn read_back_files(
     state: &LookupIndexState,
     store: &Arc<dyn ObjectStore>,
-    files: &[IndexedFile],
+    files: &[ObjectMeta],
 ) -> Result<Option<Vec<RunBuilder>>, String> {
     use vortex::expr::{get_item, pack, root};
 
@@ -4702,27 +4696,25 @@ async fn read_back_files(
     );
 
     for file in files {
-        let name = file_name(&file.path);
+        let name = file_name(file.location.as_ref());
         // Covered even when it holds no row, or only NULL keys.
         for builder in &mut builders {
             builder.add_file(name).map_err(|e| e.to_string())?;
         }
-        let vxf = session
-            .open_options()
-            .open_object_store(store, object_store::path::Path::from(file.path.as_str()))
+        let vxf = vortex_datafusion::open_object_meta(&session, store, file)
             .await
-            .map_err(|e| format!("open {}: {e}", file.path))?;
+            .map_err(|e| format!("open {}: {e}", file.location))?;
         let file_projection = projection
             .bind(vxf.dtype())
-            .map_err(|e| format!("bind projection {}: {e}", file.path))?;
+            .map_err(|e| format!("bind projection {}: {e}", file.location))?;
         let mut stream = vxf
             .scan()
-            .map_err(|e| format!("scan {}: {e}", file.path))?
+            .map_err(|e| format!("scan {}: {e}", file.location))?
             .with_projection(file_projection)
             .into_stream()
-            .map_err(|e| format!("stream {}: {e}", file.path))?;
+            .map_err(|e| format!("stream {}: {e}", file.location))?;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| format!("read {}: {e}", file.path))?;
+            let chunk = chunk.map_err(|e| format!("read {}: {e}", file.location))?;
             if chunk.is_empty() {
                 continue;
             }
@@ -4730,16 +4722,16 @@ async fn read_back_files(
             let array = session
                 .arrow()
                 .execute_arrow(chunk, Some(&target), &mut ctx)
-                .map_err(|e| format!("to arrow {}: {e}", file.path))?;
+                .map_err(|e| format!("to arrow {}: {e}", file.location))?;
             let batch = RecordBatch::from(
                 array
                     .as_struct_opt()
-                    .ok_or_else(|| format!("{}: scan did not return a struct", file.path))?,
+                    .ok_or_else(|| format!("{}: scan did not return a struct", file.location))?,
             );
             let positions = batch
                 .column_by_name(READ_BACK_POSITION_COLUMN)
                 .and_then(|column| column.as_primitive_opt::<UInt64Type>())
-                .ok_or_else(|| format!("{}: row positions are not UInt64", file.path))?;
+                .ok_or_else(|| format!("{}: row positions are not UInt64", file.location))?;
             for (builder, shape) in builders.iter_mut().zip(shapes.iter()) {
                 let key_columns = shape.key_columns(&batch)?;
                 builder
@@ -4872,17 +4864,21 @@ pub(crate) async fn verify_against_read_back(
     view: Arc<LookupIndexView>,
     snapshot_id: String,
     store: &Arc<dyn ObjectStore>,
-    files: Vec<IndexedFile>,
+    files: Vec<ObjectMeta>,
 ) -> Result<LookupIndexVerification, String> {
-    let (covered, uncovered): (Vec<IndexedFile>, Vec<IndexedFile>) =
-        files.into_iter().partition(|file| view.covers(&file.path));
+    let (covered, uncovered): (Vec<ObjectMeta>, Vec<ObjectMeta>) = files
+        .into_iter()
+        .partition(|file| view.covers(file.location.as_ref()));
     let builders = read_back(state, store, &covered)
         .await?
         .ok_or_else(|| "the memory pool refused the read-back build".to_string())?;
     let read = finish_runs(builders).await?;
     // Decoding every entry of both is CPU work, like building them.
     tokio::task::spawn_blocking(move || {
-        let names: HashSet<&str> = covered.iter().map(|file| file_name(&file.path)).collect();
+        let names: HashSet<&str> = covered
+            .iter()
+            .map(|file| file_name(file.location.as_ref()))
+            .collect();
         let mut report = LookupIndexVerification {
             snapshot_id,
             files: covered.len(),

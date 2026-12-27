@@ -2222,6 +2222,52 @@ mod test {
         );
     }
 
+    /// Guard for spiceai/arrow-rs#26: a `Decimal` -> `Float32` cast rounds once, from the
+    /// exact digits. Going through `f64` first rounds twice and returns the neighbouring
+    /// `f32` for a value this close to the midpoint of two of them.
+    #[test]
+    fn decimal_to_float32_cast_is_correctly_rounded() {
+        use arrow::array::{Decimal128Array, Float32Array};
+
+        let decimal = Decimal128Array::from(vec![
+            Some(4_750_000_190_734_863_281_251), // just above a midpoint: up
+            Some(1_788_234_233_856_201_000_000), // just below a midpoint: down
+            Some(-4_750_000_190_734_863_281_251),
+            None,
+        ])
+        .with_precision_and_scale(38, 20)
+        .expect("a valid Decimal128(38, 20) array");
+
+        let cast = cast_with_options(
+            &decimal,
+            &DataType::Float32,
+            &CastOptions {
+                safe: false,
+                ..Default::default()
+            },
+        )
+        .expect("decimal to float cast should succeed");
+
+        let bits: Vec<Option<u32>> = cast
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .expect("cast result is a Float32Array")
+            .iter()
+            .map(|value| value.map(f32::to_bits))
+            .collect();
+
+        // The IEEE 754 single nearest to each exact decimal value.
+        assert_eq!(
+            bits,
+            vec![
+                Some(0x423e_0001),
+                Some(0x418f_0f09),
+                Some(0xc23e_0001),
+                None
+            ]
+        );
+    }
+
     /// The count is a property of the type, not of the rows — which is what
     /// makes charging per buffer meaningful rather than a proxy for size.
     ///

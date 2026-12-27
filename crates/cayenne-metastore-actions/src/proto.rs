@@ -126,6 +126,9 @@ pub struct FileEntry {
     /// entry; a checkpoint states the unsketched set with `MarkUnsketched`.
     #[prost(bool, tag = "9")]
     pub sketch_pending: bool,
+    /// Writers that get no `ETag` leave the file unchecked, as do earlier builds.
+    #[prost(string, optional, tag = "10")]
+    pub e_tag: Option<String>,
 }
 
 /// The values of a data file's partition fields.
@@ -1095,6 +1098,37 @@ mod tests {
                 None => assert!(!declared.contains(&tag), "tag {tag} decodes to no kind"),
             }
         }
+    }
+
+    #[test]
+    fn an_earlier_file_entry_has_no_expected_etag() {
+        #[derive(Clone, PartialEq, Message)]
+        struct EarlierFile {
+            #[prost(string, tag = "1")]
+            path: String,
+            #[prost(string, optional, tag = "6")]
+            digest: Option<String>,
+            #[prost(bool, tag = "9")]
+            sketch_pending: bool,
+        }
+        let earlier = EarlierFile {
+            path: "a.vortex".into(),
+            digest: Some("xxh3-128:abcd".into()),
+            sketch_pending: true,
+        };
+        let mut file =
+            super::FileEntry::decode(earlier.encode_to_vec().as_slice()).expect("earlier file");
+        assert_eq!(file.e_tag, None);
+        file.e_tag = Some("v1".into());
+        let bytes = file.encode_to_vec();
+        assert!(
+            bytes.ends_with(&[0x52, 2, b'v', b'1']),
+            "optional string tag 10"
+        );
+        assert_eq!(
+            EarlierFile::decode(bytes.as_slice()).expect("older reader"),
+            earlier
+        );
     }
 
     /// [`RecordedStats`] as a build that predates its dictionary columns reads it.

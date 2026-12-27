@@ -566,8 +566,9 @@ async fn backlog_that_fits_is_counted(location: Location) {
     );
 }
 
+/// The table is quiet: only the read can notice that its view takes the pool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_inline_tier_within_its_flush_caps_is_read_as_before_whatever_the_pool() {
+async fn a_read_within_the_flush_caps_works_whatever_the_pool_and_has_its_rows_flushed() {
     let location = Location::sqlite().await;
     let (_writer, _table_id, _backlog) = write_backlog(&location).await;
     let (pool, runtime_env) = small_pool();
@@ -579,16 +580,89 @@ async fn an_inline_tier_within_its_flush_caps_is_read_as_before_whatever_the_poo
         (0..ENTRIES * ROWS_PER_ENTRY).collect::<Vec<i64>>(),
         "every row once"
     );
-    let held = view_bytes(&reopened).await;
     assert!(
-        held > POOL_BYTES,
-        "premise: the view holds more than the pool: {held} bytes"
+        pool.view.peak() > POOL_BYTES,
+        "premise: the view held more than the pool, which counted it"
     );
+    wait_until_idle(&reopened).await;
     assert_eq!(
-        pool.view.now(),
-        held,
-        "a view within its caps is read whatever the pool holds, and the pool counts it"
+        scan_sorted_ids(&reopened).await,
+        (0..ENTRIES * ROWS_PER_ENTRY).collect::<Vec<i64>>(),
+        "every row once after the flush"
     );
+    assert!(
+        pool.view.now() < POOL_BYTES / 4,
+        "the next read finds most of the pool free: {} bytes held",
+        pool.view.now()
+    );
+}
+
+/// Waits until no automatic flush runs.
+async fn wait_until_idle(provider: &CayenneTableProvider) {
+    let idle = async {
+        while provider.inline_checkpoint_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), idle)
+        .await
+        .expect("the flushes end");
+}
+
+/// Logs arrive, stop, and the table is queried, eight times over, or for the first
+/// time after six of them, while its flush caps allow every row to wait inline:
+/// queries find most of the pool free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quiet_table_answers_queries_however_few_rows_its_flush_caps_move() {
+    use arrow::array::AsArray;
+    const POOL: usize = 16 * 1024 * 1024;
+    const ROUND: i64 = ENTRIES / 8;
+    for (location, first_read) in [
+        (Location::sqlite().await, 1),
+        (Location::sqlite().await, 6),
+        (Location::object_native().await, 1),
+    ] {
+        let (_pool, runtime_env) = pool_of(POOL);
+        let provider = Arc::new(create_table(&location, Arc::clone(&runtime_env), i64::MAX).await);
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            runtime_env,
+        );
+        ctx.register_table("logs", Arc::clone(&provider) as Arc<dyn TableProvider>)
+            .expect("register the table");
+        let mut written = 0;
+        for round in first_read..=8 {
+            for entry in written..round * ROUND {
+                insert_batch(&provider, entry_batch(entry)).await;
+            }
+            written = round * ROUND;
+            wait_until_idle(&provider).await;
+            let newest = ctx
+                .sql("SELECT id, payload FROM logs ORDER BY id DESC LIMIT 20")
+                .await
+                .expect("plan")
+                .collect()
+                .await
+                .unwrap_or_else(|error| panic!("round {round}: the quiet table refused: {error}"));
+            let ids: Vec<i64> = newest
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            let end = round * ROUND * ROWS_PER_ENTRY;
+            assert_eq!(ids, (end - 20..end).rev().collect::<Vec<i64>>());
+        }
+        assert_eq!(
+            scan_sorted_ids(&provider).await,
+            (0..ENTRIES * ROWS_PER_ENTRY).collect::<Vec<i64>>(),
+            "every row once"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -854,4 +928,540 @@ async fn a_read_the_pool_refuses_part_way_returns_what_it_decoded() {
         (0, 0),
         "the refused read returns every charge and caches nothing"
     );
+}
+
+/// Rows per entry of a log over one flush's capture: more than a scan's batch, so
+/// a scan of an entry would hand it on in slices.
+const WIDE_ENTRY_ROWS: i64 = 10_000;
+const WIDE_ENTRIES: i64 = 8;
+const WIDE_PAYLOAD_BYTES: usize = 4_096;
+
+fn wide_config() -> VortexConfig {
+    VortexConfig {
+        sort_columns: vec!["id DESC".to_string()],
+        inline_max_bytes: 1024 * 1024 * 1024,
+        inline_max_buffer_bytes: 1024 * 1024 * 1024,
+        ..config(i64::MAX)
+    }
+}
+
+/// A table sorted by descending id, whose log of [`WIDE_ENTRIES`] entries decodes
+/// into more than one flush takes, in a runtime that cannot spill: a sort that
+/// needs to fails its flush.
+async fn wide_log(location: &Location) -> (CayenneTableProvider, Arc<RuntimeEnv>) {
+    use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    let runtime_env = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024 * 1024)))
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        )
+        .build_arc()
+        .expect("runtime env");
+    let provider = location
+        .builder(Arc::clone(&runtime_env))
+        .create(CreateTableOptions {
+            table_name: NAME.to_string(),
+            schema: schema(),
+            primary_key: vec![],
+            on_conflict: None,
+            base_path: location.base_path.clone(),
+            partition_column: None,
+            vortex_config: wide_config(),
+        })
+        .await
+        .expect("table created");
+    let payload = "x".repeat(WIDE_PAYLOAD_BYTES);
+    let mut decoded = 0;
+    for entry in 0..WIDE_ENTRIES {
+        let ids: Vec<i64> = (entry * WIDE_ENTRY_ROWS..(entry + 1) * WIDE_ENTRY_ROWS).collect();
+        let batch = RecordBatch::try_new(
+            schema(),
+            vec![
+                Arc::new(arrow::array::Int64Array::from(ids)),
+                Arc::new(arrow::array::StringArray::from_iter_values(
+                    std::iter::repeat_n(
+                        payload.as_str(),
+                        usize::try_from(WIDE_ENTRY_ROWS).expect("fits usize"),
+                    ),
+                )),
+            ],
+        )
+        .expect("wide batch");
+        decoded += arrow_tools::batch_bytes::RetainedBytes::of(std::slice::from_ref(&batch));
+        insert_batch(&provider, batch).await;
+    }
+    assert!(
+        decoded > util::stream_utils::MAX_MEASURED_WRITE_SORT_BYTES / 2,
+        "premise: the log decodes into more than one sort keeps in memory: {decoded} bytes"
+    );
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        WIDE_ENTRIES * WIDE_ENTRY_ROWS,
+        "premise: every append stayed inline"
+    );
+    (provider, runtime_env)
+}
+
+/// One flush that owns the write lock, as the automatic pass runs it.
+async fn flush_once(provider: &CayenneTableProvider) -> InlineFlushOutcome {
+    let guard = provider.write_lock_arc().lock_owned().await;
+    provider
+        .flush_inline_corpus(InlineFlushLocking::Owned(guard))
+        .await
+        .expect("the flush sorts its rows in memory")
+}
+
+/// A log of more than one capture is flushed oldest rows first, one capture at a
+/// time, each sorted without spilling; the rows a flush leaves are read from the
+/// log, survive a restart, and go with the next flushes; a delete then takes rows
+/// from files and log alike. Every file records its order.
+async fn a_log_over_one_capture_flushes_in_parts(location: Location, cached_view: bool) {
+    let (provider, runtime_env) = wide_log(&location).await;
+    let rows = WIDE_ENTRIES * WIDE_ENTRY_ROWS;
+    let every: Vec<i64> = (0..rows).collect();
+    if cached_view {
+        provider.cached_inlined_view().await.expect("view");
+    }
+    assert_eq!(
+        provider.inlined_cache.load().generation != u64::MAX,
+        cached_view,
+        "premise: whether a view is cached"
+    );
+
+    let first = flush_once(&provider).await;
+    let left = provider.cached_inlined_row_count();
+    assert!(
+        first.partial && first.rows > 0 && left == rows - i64::try_from(first.rows).expect("rows"),
+        "the first flush took part of the log: {first:?}, {left} rows left"
+    );
+    let left_ids: Vec<i64> = provider
+        .read_inlined_batches()
+        .await
+        .expect("the rows left")
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .expect("ids")
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(
+        left_ids,
+        (rows - left..rows).collect::<Vec<i64>>(),
+        "the oldest rows were flushed and the newest are left, in order"
+    );
+    assert_eq!(scan_sorted_ids(&provider).await, every, "after one flush");
+
+    provider.quiesce().await;
+    let context = CayenneContext::new(&wide_config(), Arc::clone(&runtime_env), NAME);
+    let reopened = location
+        .builder(runtime_env)
+        .with_context(context)
+        .open(NAME)
+        .await
+        .expect("the table reopens between two flushes");
+    assert_eq!(scan_sorted_ids(&reopened).await, every, "after a restart");
+
+    let second = flush_once(&reopened).await;
+    assert!(second.rows > 0, "the next flush takes rows the first left");
+    assert_eq!(scan_sorted_ids(&reopened).await, every, "after two flushes");
+
+    let ctx = SessionContext::new();
+    let delete = {
+        use datafusion_expr::{col, lit};
+        reopened
+            .delete_from(
+                &ctx.state(),
+                vec![col("id").lt(lit(5_i64)).or(col("id").gt_eq(lit(rows - 5)))],
+            )
+            .await
+            .expect("delete plan")
+    };
+    datafusion::physical_plan::collect(delete, ctx.task_ctx())
+        .await
+        .expect("delete");
+    reopened
+        .checkpoint_inlined_data()
+        .await
+        .expect("flush what is left");
+    assert_eq!(
+        reopened.cached_inlined_row_count(),
+        0,
+        "nothing is left inline"
+    );
+    assert_eq!(
+        scan_sorted_ids(&reopened).await,
+        (5..rows - 5).collect::<Vec<i64>>(),
+        "after a delete from both ends"
+    );
+    let plan = reopened
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .expect("scan plan");
+    assert!(
+        plan.properties().output_ordering().is_some(),
+        "every flushed file records its order"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_object_native_log_over_one_capture_flushes_its_cached_view_in_parts() {
+    a_log_over_one_capture_flushes_in_parts(Location::object_native().await, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_log_over_one_capture_with_no_cached_view_flushes_in_parts() {
+    a_log_over_one_capture_flushes_in_parts(Location::sqlite().await, false).await;
+}
+
+/// A flush publishes while the cached view is behind the log: the view keeps the
+/// entries the flush left, and the next read decodes only the ones above it.
+/// `base_holds` of the four entries A, B, C and D are in the cached view; the
+/// flush took A and B.
+async fn a_flush_carries_a_view_behind_the_log(base_holds: usize, decoded_after: u64) {
+    let location = Location::object_native().await;
+    let provider = create_table(&location, SessionContext::new().runtime_env(), i64::MAX).await;
+    let mut views = Vec::new();
+    for entry in 0..2 {
+        insert_batch(&provider, entry_batch(entry)).await;
+        provider.cached_inlined_view().await.expect("view");
+        views.push(provider.inlined_cache.load_full());
+    }
+    let mut hold = provider.hold_inline_flush_encode().await;
+    let flush = tokio::spawn({
+        let provider = provider.clone_for_write();
+        async move { flush_once(&provider).await }
+    });
+    hold.wait_until_encoding().await.expect("the flush encodes");
+    for entry in 2..4 {
+        insert_batch(&provider, entry_batch(entry)).await;
+        provider.cached_inlined_view().await.expect("view");
+        views.push(provider.inlined_cache.load_full());
+    }
+    let base = Arc::clone(&views[base_holds - 1]);
+    provider.inlined_cache.store(Arc::clone(&base));
+    drop(hold);
+    let flushed = flush.await.expect("flush task");
+    assert_eq!(flushed.rows, 2 * ROWS_PER_ENTRY as u64, "it took A and B");
+
+    let before = provider.inline_entries_decoded();
+    let every: Vec<i64> = (0..4 * ROWS_PER_ENTRY).collect();
+    assert_eq!(scan_sorted_ids(&provider).await, every, "each row once");
+    assert_eq!(
+        provider.inline_entries_decoded() - before,
+        decoded_after,
+        "the read after the flush decodes only entries the view did not hold"
+    );
+    let rest = flush_once(&provider).await;
+    assert_eq!(
+        rest.rows,
+        2 * ROWS_PER_ENTRY as u64,
+        "the next takes C and D"
+    );
+    assert_eq!(scan_sorted_ids(&provider).await, every, "and each row once");
+}
+
+/// B was published after the view and flushed; C and D after it and not flushed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_of_entries_above_the_cached_view_leaves_the_rest_readable_once() {
+    a_flush_carries_a_view_behind_the_log(1, 2).await;
+}
+
+/// C is in the view and not flushed, D above it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_keeps_the_unflushed_entries_of_a_view_behind_the_log() {
+    a_flush_carries_a_view_behind_the_log(3, 1).await;
+}
+
+/// The view is current.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_keeps_the_unflushed_entries_of_a_current_view() {
+    a_flush_carries_a_view_behind_the_log(4, 0).await;
+}
+
+/// Appends, flushes and readers that extend the view race: a reader sees every row
+/// acknowledged before it started, once, and no gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn flushes_racing_view_extensions_lose_and_repeat_no_row() {
+    const APPENDS: i64 = 300;
+    const ROWS: i64 = 10;
+    let location = Location::object_native().await;
+    let provider = create_table(&location, SessionContext::new().runtime_env(), i64::MAX).await;
+    let acknowledged = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut tasks = Vec::new();
+    for reader in 0..3 {
+        let (provider, acknowledged, done) = (
+            provider.clone_for_write(),
+            Arc::clone(&acknowledged),
+            Arc::clone(&done),
+        );
+        tasks.push(tokio::spawn(async move {
+            let mut reads = 0_u64;
+            while !done.load(Ordering::Acquire) {
+                let at_least = acknowledged.load(Ordering::Acquire);
+                if reader == 0 {
+                    provider.cached_inlined_view().await.expect("view");
+                    tokio::task::yield_now().await;
+                }
+                let ids = scan_sorted_ids(&provider).await;
+                let seen = i64::try_from(ids.len()).expect("fits i64");
+                assert!(seen >= at_least, "{seen} rows of {at_least} acknowledged");
+                assert_eq!(ids, (0..seen).collect::<Vec<i64>>(), "each row once");
+                reads += 1;
+            }
+            reads
+        }));
+    }
+    let flusher = tokio::spawn({
+        let (provider, done) = (provider.clone_for_write(), Arc::clone(&done));
+        async move {
+            let mut flushes = 0_u64;
+            while !done.load(Ordering::Acquire) {
+                flushes += u64::from(flush_once(&provider).await.rows > 0);
+                tokio::task::yield_now().await;
+            }
+            flushes
+        }
+    });
+    for append in 0..APPENDS {
+        let ids: Vec<i64> = (append * ROWS..(append + 1) * ROWS).collect();
+        let payloads: Vec<String> = ids.iter().map(ToString::to_string).collect();
+        let batch = RecordBatch::try_new(
+            schema(),
+            vec![
+                Arc::new(arrow::array::Int64Array::from(ids)),
+                Arc::new(arrow::array::StringArray::from(payloads)),
+            ],
+        )
+        .expect("batch");
+        insert_batch(&provider, batch).await;
+        acknowledged.store((append + 1) * ROWS, Ordering::Release);
+    }
+    done.store(true, Ordering::Release);
+    for task in tasks {
+        assert!(task.await.expect("reader") > 0, "premise: it read");
+    }
+    assert!(
+        flusher.await.expect("flusher") > 1,
+        "premise: flushes ran beside the appends"
+    );
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (0..APPENDS * ROWS).collect::<Vec<i64>>()
+    );
+}
+
+/// A scan brings the view up to date before it takes the listing fence, and a flush
+/// publishes before the scan stores that view: the view the flush left stays
+/// cached, so the scan rebuilds none while it holds the fence, for which every
+/// commit waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_that_a_flush_overtook_rebuilds_no_view_under_the_listing_fence() {
+    use std::sync::atomic::AtomicBool;
+    let location = Location::object_native().await;
+    let provider = create_table(&location, SessionContext::new().runtime_env(), i64::MAX).await;
+    insert_batch(&provider, entry_batch(0)).await;
+    provider.cached_inlined_view().await.expect("view");
+    let behind = provider.inlined_cache.load_full();
+    insert_batch(&provider, entry_batch(1)).await;
+    provider.inlined_cache.store(behind);
+
+    let (built, is_built) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    *provider.test_before_inline_store_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = built.send(());
+            let _ = released.await;
+        })
+    }));
+    let scan = tokio::spawn({
+        let provider = provider.clone_for_write();
+        async move { scan_sorted_ids(&provider).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), is_built)
+        .await
+        .expect("premise: the scan brings a view behind the log up to date")
+        .expect("the scan built its view");
+
+    let mut hold = provider.hold_inline_flush_encode().await;
+    let flush = tokio::spawn({
+        let provider = provider.clone_for_write();
+        async move { flush_once(&provider).await }
+    });
+    hold.wait_until_encoding().await.expect("the flush encodes");
+    insert_batch(&provider, entry_batch(2)).await;
+    provider.cached_inlined_view().await.expect("view");
+    drop(hold);
+    let flushed = flush.await.expect("flush task");
+    assert_eq!(flushed.rows, 2 * ROWS_PER_ENTRY as u64, "it left one entry");
+
+    let under_fence = Arc::new(AtomicBool::new(false));
+    *provider.test_before_inline_store_hook.lock() = Some(Box::new({
+        let (provider, under_fence) = (provider.clone_for_write(), Arc::clone(&under_fence));
+        move || {
+            Box::pin(async move {
+                under_fence.store(
+                    provider.listing_fence.try_write().is_err(),
+                    Ordering::Release,
+                );
+            })
+        }
+    }));
+    release.send(()).expect("the scan waits");
+    assert_eq!(
+        scan.await.expect("scan"),
+        (0..3 * ROWS_PER_ENTRY).collect::<Vec<i64>>(),
+        "each row once"
+    );
+    assert!(
+        !under_fence.load(Ordering::Acquire),
+        "the scan rebuilt the view while it held the listing fence"
+    );
+}
+
+/// Appends made while a flush encodes, before it stops holding back the others.
+const LATER_ENTRIES: i64 = 8;
+
+/// Another consumer's memory: all of a pool of `bytes` but `free`, so nothing
+/// else in it is granted more than `free`, whatever the table gives back.
+fn occupy(pool: &Arc<InlinePool>, bytes: usize, free: usize) -> MemoryReservation {
+    let pool = Arc::clone(pool) as Arc<dyn MemoryPool>;
+    let query = MemoryConsumer::new("a_query").register(&pool);
+    query.grow(bytes - free);
+    query
+}
+
+/// Waits, without writing to the table, until its automatic flushes have brought
+/// its inline corpus under its flush caps.
+async fn wait_until_drained(location: &Location, provider: &CayenneTableProvider) {
+    let drained = async {
+        loop {
+            let left = location
+                .catalog
+                .get_inlined_data_stats(provider.table_id())
+                .await
+                .expect("inline stats");
+            if left.ipc_bytes < FLUSH_MAX_BYTES {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), drained)
+        .await
+        .expect("the automatic flushes bring the inline corpus under its caps");
+}
+
+async fn assert_read_refused(provider: &CayenneTableProvider) {
+    let error = try_scan_ids(provider)
+        .await
+        .expect_err("premise: the pool has no room to bring the view up to date");
+    assert!(
+        matches!(
+            error.find_root(),
+            datafusion_common::DataFusionError::ResourcesExhausted(_)
+        ),
+        "premise: the read is refused for memory: {error}"
+    );
+}
+
+/// The view is cached and the pool full while a flush encodes and appends go on:
+/// the flushes that follow cannot extend the view, and still move every
+/// acknowledged row into files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn appends_behind_a_held_flush_drain_from_a_cached_view_a_full_pool_cannot_extend() {
+    let location = Location::object_native().await;
+    let (pool, runtime_env) = small_pool();
+    let provider = create_table(&location, runtime_env, FLUSH_MAX_BYTES).await;
+    insert_batch(&provider, entry_batch(0)).await;
+    provider.cached_inlined_view().await.expect("view");
+    let query = occupy(&pool, POOL_BYTES, 0);
+    let mut hold = provider.hold_inline_flush_encode().await;
+    for entry in 1..ENTRIES {
+        insert_batch(&provider, entry_batch(entry)).await;
+    }
+    hold.wait_until_encoding().await.expect("a flush encodes");
+    assert_read_refused(&provider).await;
+
+    drop(hold);
+    wait_until_drained(&location, &provider).await;
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (0..ENTRIES * ROWS_PER_ENTRY).collect::<Vec<i64>>(),
+        "every acknowledged row once, while the pool is still full"
+    );
+    drop(query);
+}
+
+/// No view is cached and the pool has one page free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn appends_behind_a_held_flush_drain_with_no_cached_view_and_one_page_free() {
+    let location = Location::object_native().await;
+    let (_writer, _table_id, _backlog) = write_backlog(&location).await;
+    let pool_bytes = 2 * INLINE_FLUSH_PAGE_BYTES;
+    let (pool, runtime_env) = pool_of(pool_bytes);
+    let provider = open_without_drain(&location, runtime_env, FLUSH_MAX_BYTES).await;
+    let query = occupy(&pool, pool_bytes, INLINE_FLUSH_PAGE_BYTES);
+    assert_eq!(
+        provider.inlined_cache.load().generation,
+        u64::MAX,
+        "premise: no view is cached"
+    );
+    let mut hold = provider.hold_inline_flush_encode().await;
+    insert_batch(&provider, entry_batch(ENTRIES)).await;
+    hold.wait_until_encoding().await.expect("a flush encodes");
+    for entry in ENTRIES + 1..ENTRIES + LATER_ENTRIES {
+        insert_batch(&provider, entry_batch(entry)).await;
+    }
+
+    drop(hold);
+    wait_until_drained(&location, &provider).await;
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (0..(ENTRIES + LATER_ENTRIES) * ROWS_PER_ENTRY).collect::<Vec<i64>>(),
+        "every acknowledged row once, with one page free"
+    );
+    drop(query);
+}
+
+/// The pool refuses to extend the cached view before any flush has captured it,
+/// and no append follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backlog_drains_when_the_first_flush_cannot_extend_the_cached_view() {
+    let location = Location::object_native().await;
+    let (pool, runtime_env) = small_pool();
+    let provider = create_table(&location, runtime_env, FLUSH_MAX_BYTES).await;
+    assert!(
+        coalesced_task_try_claim(&provider.inline_checkpoint_state),
+        "premise: no automatic flush runs before the appends end"
+    );
+    insert_batch(&provider, entry_batch(0)).await;
+    provider.cached_inlined_view().await.expect("view");
+    let query = occupy(&pool, POOL_BYTES, 0);
+    for entry in 1..ENTRIES {
+        insert_batch(&provider, entry_batch(entry)).await;
+    }
+    assert_read_refused(&provider).await;
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        ENTRIES * ROWS_PER_ENTRY,
+        "premise: nothing was flushed"
+    );
+
+    provider
+        .inline_checkpoint_state
+        .store(COALESCED_TASK_IDLE, Ordering::Release);
+    provider.schedule_inline_checkpoint_if_memtable_pressure_exceeded();
+    wait_until_drained(&location, &provider).await;
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (0..ENTRIES * ROWS_PER_ENTRY).collect::<Vec<i64>>(),
+        "every row once, while the pool is still full"
+    );
+    drop(query);
 }

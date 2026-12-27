@@ -106,6 +106,16 @@ pub enum Error {
     #[snafu(display("Failed to process GraphQL response: {source}"))]
     ArrowInternal { source: ArrowError },
 
+    /// A row holds a value that the type inferred from the first response cannot hold.
+    #[snafu(display(
+        "Failed to read the GraphQL response for {dataset}: {source}. Column types are set from the values returned when the dataset loads. If the field was null or a whole number then, declare its type in `columns[*].type`, for example `Float64`. See: https://spiceai.org/docs/components/data-connectors/graphql#types"
+    ))]
+    ValueDoesNotFitColumn {
+        /// `dataset 'name'`, or `this dataset` when the client has no dataset name.
+        dataset: String,
+        source: ArrowError,
+    },
+
     /// The endpoint says more rows follow the ones read, but gives no way to request them.
     #[snafu(display(
         "Failed to read every row of {dataset} ({connector}): after {rows} rows the endpoint reported that more follow, but {stall}. Check the `pageInfo` the endpoint returns for this query. See: https://spiceai.org/docs/components/data-connectors/{connector}"

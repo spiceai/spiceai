@@ -36,6 +36,22 @@ use cayenne_metastore_actions::{DatasetState, ObjRef, TableState, proto, state::
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::{collections::HashMap, sync::Arc};
 
+/// The inline entries one state holds for a table: the payload digest of each,
+/// by id. An append leaves the held ones as they are; a rewrite keeps an entry's
+/// id and changes its digest.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct InlineEntryDigests(HashMap<String, Vec<u8>>);
+
+impl InlineEntryDigests {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn contains(&self, inlined_id: &str) -> bool {
+        self.0.contains_key(inlined_id)
+    }
+}
+
 /// Metadata reads over one replayed [`DatasetState`].
 /// Data files remain in the locations recorded by the writer.
 #[derive(Clone)]
@@ -480,6 +496,31 @@ impl DatasetStateReader {
             .cloned()
             .collect()
     }
+    /// See [`crate::catalog::MetadataCatalog::row_count_misses_rows`].
+    pub(crate) fn row_count_misses_rows(&self, table_id: &str) -> CatalogResult<bool> {
+        let t = self.rows(table_id);
+        let (claimed, exact) = t
+            .stats
+            .as_ref()
+            .map_or((0, true), |stats| (stats.num_rows, stats.exact));
+        // The entries still list the rows a deletion hides, and the count
+        // leaves them out.
+        if !exact || !t.delete_files.is_empty() || !t.inlined_deletes.is_empty() {
+            return Ok(false);
+        }
+        let live = t.live_snapshots();
+        let files = t
+            .files
+            .iter()
+            .filter(|((snapshot, _), _)| live.contains(snapshot.as_ref()))
+            .map(|(_, file)| file.rows)
+            .chain(t.cold.values().map(|file| file.rows));
+        let mut unknown = false;
+        // A file recorded with 0 rows is one whose count is unknown.
+        let files = files.inspect(|rows| unknown |= *rows <= 0);
+        let held = sum(files.chain(t.inlined_data.values().map(|entry| entry.count)))?;
+        Ok(held > claimed || (held < claimed && !unknown))
+    }
     /// Every snapshot's files: the rows of live and staged snapshots, and
     /// each replaced snapshot the state keeps, resolved through its delta.
     pub(crate) fn get_all_snapshot_files(&self, table_id: &str) -> Vec<SnapshotFile> {
@@ -574,6 +615,36 @@ impl DatasetStateReader {
             .collect();
         rows.sort_by_key(|r| r.sequence_number);
         rows
+    }
+    /// The table's inline entries, and the ones added since a state that held
+    /// `held`, in sequence order: `None` when an entry of `held` is gone or
+    /// rewritten, or without a `held`. Copies the payloads of the added entries
+    /// only.
+    pub(crate) fn inlined_data_since(
+        &self,
+        table_id: &str,
+        held: Option<&InlineEntryDigests>,
+    ) -> (InlineEntryDigests, Option<Vec<InlinedData>>) {
+        let rows = &self.rows(table_id).inlined_data;
+        let kept = held.filter(|held| {
+            held.0
+                .iter()
+                .all(|(id, digest)| rows.get(id).is_some_and(|r| r.payload.digest == *digest))
+        });
+        let added = kept.map(|held| {
+            let mut added: Vec<_> = rows
+                .iter()
+                .filter(|(id, _)| !held.contains(id))
+                .map(|(id, r)| inlined_entry(table_id, id, r))
+                .collect();
+            added.sort_by_key(|r| r.sequence_number);
+            added
+        });
+        let entries = rows
+            .iter()
+            .map(|(id, r)| (id.clone(), r.payload.digest.clone()))
+            .collect();
+        (InlineEntryDigests(entries), added)
     }
     /// [`crate::catalog::MetadataCatalog::get_inlined_data_range`]: copies the
     /// payloads of the page's entries only.
@@ -762,6 +833,7 @@ fn snapshot_file(table_id: &str, snapshot_id: &str, f: &proto::FileEntry) -> Sna
         min_sequence: f.min_seq,
         max_sequence: f.max_seq,
         digest: f.digest.clone(),
+        e_tag: f.e_tag.clone(),
         recorded_statistics: f.stats.as_ref().map(|recorded| RecordedFileStatistics {
             rows: f.rows,
             blob: recorded.blob.clone(),

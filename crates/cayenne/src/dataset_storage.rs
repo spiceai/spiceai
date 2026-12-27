@@ -39,8 +39,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use futures::StreamExt;
 use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
 use object_store::{
@@ -55,6 +55,7 @@ use crate::CAYENNE_DOCS_URL as CAYENNE_DOCS;
 pub const DATASET_STORE_SCHEME: &str = "cayenne";
 
 const STORE_NAME: &str = "cayenne";
+const FILE_CHANGED: &str = "it changed after Spice wrote it";
 
 /// Keys per `DeleteObjects` request: small enough that a slow S3-compatible store answers within the client timeout.
 pub const DELETE_BATCH: usize = 250;
@@ -135,8 +136,13 @@ pub fn unreadable_file_message(
     location: &str,
     cause: &str,
 ) -> String {
+    let recovery = if cause == FILE_CHANGED {
+        "Reload with `acceleration.mode: file_create`. A reload loses rows held only in the acceleration. If you restored in place and verified the files, use `cayenne_integrity_checksums: false` to skip this check."
+    } else {
+        "To reload the dataset from its source, start it once with `acceleration.mode: file_create`."
+    };
     format!(
-        "Failed to query dataset '{dataset}' (cayenne): {} '{object}' in '{location}' is unreadable ({cause}), so {}. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: {CAYENNE_DOCS}",
+        "Failed to query dataset '{dataset}' (cayenne): {} '{object}' in '{location}' is unreadable ({cause}), so {}. {recovery} See: {CAYENNE_DOCS}",
         kind.noun(),
         kind.consequence(),
     )
@@ -352,7 +358,7 @@ impl DatasetStorage {
         let removals = removals_at(format!("{recorded_authority}/{prefix}"));
         let scoped: Arc<dyn ObjectStore> = Arc::new(DatasetScopedStore {
             inner: store,
-            prefix: prefix.clone(),
+            prefix: Arc::from(prefix.as_ref()),
             authority: recorded_authority.clone(),
             dataset: Arc::clone(&dataset),
             table_path: Arc::clone(&table_path),
@@ -430,7 +436,7 @@ impl DatasetStorage {
         DataFileError::Missing {
             dataset: self.dataset.to_string(),
             kind,
-            object: relative_object(&self.prefix, location),
+            object: relative_object(self.prefix.as_ref(), location.as_ref()),
             location: self.table_path.to_string(),
         }
     }
@@ -483,7 +489,13 @@ impl DatasetStorage {
     /// datasets outside the location (S3 Express).
     #[must_use]
     pub(crate) fn uploads_small_files_in_one_put(&self) -> bool {
-        self.in_location && !self.recorded_authority.starts_with("file:")
+        self.in_location && self.is_remote()
+    }
+
+    /// Whether the dataset's files are read over a network.
+    #[must_use]
+    pub(crate) fn is_remote(&self) -> bool {
+        !self.recorded_authority.starts_with("file:")
     }
 
     /// `scheme://host` of the recorded table path (`s3://bucket`, `file://`): which
@@ -567,9 +579,7 @@ pub fn url_of_object_key(root: &url::Url, key: &Path) -> Option<url::Url> {
 
 /// `location` relative to the dataset's `prefix`, as a user finds it under the
 /// dataset's data path.
-fn relative_object(prefix: &Path, location: &Path) -> String {
-    let location = location.as_ref();
-    let prefix = prefix.as_ref();
+fn relative_object(prefix: &str, location: &str) -> String {
     if prefix.is_empty() {
         return location.to_string();
     }
@@ -1010,7 +1020,7 @@ pub(crate) fn note_unscoped_removal() -> DataRemoval {
 #[derive(Debug)]
 struct DatasetScopedStore {
     inner: Arc<dyn ObjectStore>,
-    prefix: Path,
+    prefix: Arc<str>,
     /// `scheme://host` of the recorded table path, for error messages.
     authority: String,
     /// The dataset's name and recorded data path, for the error that names a
@@ -1062,10 +1072,23 @@ impl DatasetScopedStore {
         }
     }
 
+    fn changed(object: String, dataset: &str, location: &str) -> ObjectStoreError {
+        ObjectStoreError::Generic {
+            store: STORE_NAME,
+            source: Box::new(DataFileError::Unreadable {
+                dataset: dataset.to_owned(),
+                kind: DataFileKind::Data,
+                object,
+                location: location.to_owned(),
+                cause: FILE_CHANGED.to_owned(),
+            }),
+        }
+    }
+
     /// A failed read of `location` as the dataset sees it: a committed file that is
     /// not in the store keeps its `NotFound` kind, so callers that probe for a file
     /// still recognize it, and carries [`DataFileError::Missing`] as its source; a
-    /// committed file shorter than the read needs is [`DataFileError::Unreadable`].
+    /// changed or truncated data file is [`DataFileError::Unreadable`].
     /// Anything else, including every other file, is returned as it was.
     async fn read_failed(
         &self,
@@ -1076,7 +1099,7 @@ impl DatasetScopedStore {
         let Some(kind) = DataFileKind::of(location.as_ref()) else {
             return error;
         };
-        let object = relative_object(&self.prefix, location);
+        let object = relative_object(self.prefix.as_ref(), location.as_ref());
         match error {
             ObjectStoreError::NotFound { path, .. } => ObjectStoreError::NotFound {
                 path,
@@ -1087,6 +1110,9 @@ impl DatasetScopedStore {
                     location: self.table_path.to_string(),
                 }),
             },
+            ObjectStoreError::Precondition { .. } if kind == DataFileKind::Data => {
+                Self::changed(object, &self.dataset, &self.table_path)
+            }
             error => {
                 // A read past the end of the object: it is shorter than the file
                 // its commit recorded, so no retry can read it.
@@ -1110,7 +1136,7 @@ impl DatasetScopedStore {
             source: Box::new(DataFileError::Unreadable {
                 dataset: self.dataset.to_string(),
                 kind,
-                object: relative_object(&self.prefix, location),
+                object: relative_object(self.prefix.as_ref(), location.as_ref()),
                 location: self.table_path.to_string(),
                 cause: format!(
                     "it has {size} bytes, fewer than the {needed} the read needs, so it was truncated"
@@ -1217,7 +1243,9 @@ impl ObjectStore for DatasetScopedStore {
             Some(object_store::GetRange::Offset(start)) => Some(start.saturating_add(1)),
             _ => None,
         };
-        let result = match self.inner.get_opts(location, options).await {
+        let pinned = options.if_match.is_some()
+            && DataFileKind::of(location.as_ref()) == Some(DataFileKind::Data);
+        let mut result = match self.inner.get_opts(location, options).await {
             Ok(result) => result,
             Err(error) => return Err(self.read_failed(location, needed_until, error).await),
         };
@@ -1227,6 +1255,23 @@ impl ObjectStore for DatasetScopedStore {
             && DataFileKind::of(location.as_ref()).is_some()
         {
             return Err(self.truncated(location, result.meta.size, needed));
+        }
+        // The warm tier can issue another conditional GET after yielding the first chunk.
+        if pinned && let object_store::GetResultPayload::Stream(stream) = result.payload {
+            let dataset = Arc::clone(&self.dataset);
+            let table = Arc::clone(&self.table_path);
+            let prefix = Arc::clone(&self.prefix);
+            result.payload = object_store::GetResultPayload::Stream(
+                stream
+                    .map_err(move |error| match error {
+                        ObjectStoreError::Precondition { path, .. } => {
+                            let object = relative_object(&prefix, &path);
+                            Self::changed(object, &dataset, &table)
+                        }
+                        other => other,
+                    })
+                    .boxed(),
+            );
         }
         Ok(result)
     }
@@ -1270,7 +1315,7 @@ impl ObjectStore for DatasetScopedStore {
         &self,
         locations: BoxStream<'static, Result<Path, ObjectStoreError>>,
     ) -> BoxStream<'static, Result<Path, ObjectStoreError>> {
-        let prefix = self.prefix.clone();
+        let prefix = Arc::clone(&self.prefix);
         let authority = self.authority.clone();
         let inner = Arc::clone(&self.inner);
         let writes = self.writes.clone();
@@ -1432,6 +1477,16 @@ mod tests {
             "Failed to query dataset 'orders' (cayenne): data file 't/s/a.vortex' in 's3://bucket/state/cayenne/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data' is unreadable (it has 10 bytes, fewer than the 20 the read needs, so it was truncated), so the query fails rather than return partial results. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
         assert_eq!(
+            unreadable_file_message(
+                "orders",
+                DataFileKind::Data,
+                "t/s/a.vortex",
+                location,
+                FILE_CHANGED
+            ),
+            "Failed to query dataset 'orders' (cayenne): data file 't/s/a.vortex' in 's3://bucket/state/cayenne/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data' is unreadable (it changed after Spice wrote it), so the query fails rather than return partial results. Reload with `acceleration.mode: file_create`. A reload loses rows held only in the acceleration. If you restored in place and verified the files, use `cayenne_integrity_checksums: false` to skip this check. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+        assert_eq!(
             missing_file_message(
                 "orders",
                 DataFileKind::Deletion,
@@ -1473,6 +1528,55 @@ mod tests {
         assert_eq!(DataFileKind::of("p/t/_staging_s/a.vortex"), None);
         assert_eq!(DataFileKind::of("p/t/_staging_s/_wal.json"), None);
         assert_eq!(DataFileKind::of("p/t/s/other.arrow"), None);
+    }
+
+    #[tokio::test]
+    async fn a_file_changed_between_warm_tier_chunks_keeps_the_recovery_message() {
+        let dir = tempfile::tempdir().expect("cache directory");
+        let cache = object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig {
+            volume: Arc::new(object_store_cache::Space {
+                total: 1 << 40,
+                available: 1 << 40,
+            }),
+            ..object_store_cache::NodeCacheConfig::new(dir.path(), 64 << 20)
+        })
+        .await
+        .expect("open the cache");
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let cached = cache.wrap("s3://bucket/", Arc::clone(&inner), Arc::new(|_| true));
+        let storage = storage("s3://bucket/p/a", &cached);
+        let file = Path::from("p/a/t/s/x.vortex");
+        let size = 9 << 20;
+        let tag = inner
+            .put(&file, vec![1; size].into())
+            .await
+            .expect("write")
+            .e_tag
+            .expect("ETag");
+        // The first chunk has landed. The stream requests the rest when polled.
+        let result = storage
+            .store()
+            .get_opts(&file, GetOptions::new().with_if_match(Some(tag)))
+            .await
+            .expect("first chunk");
+        inner
+            .put(&file, vec![2; size].into())
+            .await
+            .expect("replace");
+        let error = result.bytes().await.expect_err("second chunk must fail");
+        let ObjectStoreError::Generic { source, .. } = error else {
+            panic!("expected an unreadable data file, got {error}");
+        };
+        assert_eq!(
+            source.to_string(),
+            unreadable_file_message(
+                "orders",
+                DataFileKind::Data,
+                "t/s/x.vortex",
+                "s3://bucket/p/a",
+                FILE_CHANGED,
+            )
+        );
     }
 
     #[tokio::test]

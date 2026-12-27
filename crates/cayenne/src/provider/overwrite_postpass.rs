@@ -77,7 +77,6 @@ use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
 use vortex::dtype::Nullability;
-use vortex::file::OpenOptionsSessionExt;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex_session::VortexSession;
 
@@ -721,8 +720,8 @@ impl RecordBatchStream for ArrivalStream {
     }
 }
 
-/// `(file id, path)` of one file a [`ReadBack`] reads.
-type ReadBackFile = (u32, String);
+/// `(file id, metadata)` of one file a [`ReadBack`] reads.
+type ReadBackFile = (u32, ObjectMeta);
 
 /// Reads one group of written files back: each row's key columns, arrival
 /// ordinal, row position and file, keeping only the rows whose key falls in one
@@ -730,7 +729,7 @@ type ReadBackFile = (u32, String);
 #[derive(Debug)]
 struct ReadBack {
     store: Arc<dyn ObjectStore>,
-    /// `(file id, path)` of each file this partition reads.
+    /// `(file id, metadata)` of each file this partition reads.
     files: Vec<ReadBackFile>,
     key_names: Arc<[String]>,
     /// Key columns, arrival ordinal and physical row position, then the version
@@ -879,19 +878,14 @@ impl PartitionStream for ReadBack {
         let schema = Arc::clone(&this.schema);
         let files = this.files.clone();
         let stream = futures::stream::iter(files)
-            .then(move |(file, path)| {
+            .then(move |(file, meta)| {
                 let this = Arc::clone(&this);
                 let projection = projection.clone();
                 let range_filter = range_filter.clone();
                 async move {
                     let external = |e| datafusion_common::DataFusionError::External(Box::new(e));
                     let session = VortexSession::default();
-                    let vxf = session
-                        .open_options()
-                        .open_object_store(
-                            &this.store,
-                            object_store::path::Path::from(path.as_str()),
-                        )
+                    let vxf = vortex_datafusion::open_object_meta(&session, &this.store, &meta)
                         .await
                         .map_err(external)?;
                     let mut scan = vxf.scan().map_err(external)?;
@@ -918,7 +912,8 @@ impl PartitionStream for ReadBack {
                             })?;
                         let stored = RecordBatch::from(array.as_struct_opt().ok_or_else(|| {
                             datafusion_common::DataFusionError::Internal(format!(
-                                "{path}: read back did not return a struct"
+                                "{}: read back did not return a struct",
+                                meta.location
                             ))
                         })?);
                         this.batch(file, &stored)
@@ -988,14 +983,14 @@ impl CayenneTableProvider {
         &self,
         plan: &mut ChunkPlan,
         store: &Arc<dyn ObjectStore>,
-        paths: &[String],
+        objects: &[ObjectMeta],
         file_rows: &[u64],
         column_name: &str,
         column: usize,
     ) {
         for (files, slices, group) in std::mem::take(&mut plan.to_sample) {
             if let Some(cuts) =
-                sample_cut_points(store, paths, &files, file_rows, column_name, slices).await
+                sample_cut_points(store, objects, &files, file_rows, column_name, slices).await
             {
                 plan.specs.extend(cut_specs(&files, column, &cuts, group));
                 continue;
@@ -1121,10 +1116,6 @@ impl CayenneTableProvider {
         let (bounds, file_rows) = self
             .written_key_bounds(&state, &store, &files, key_columns)
             .await;
-        let paths: Vec<String> = files
-            .into_iter()
-            .map(|file| file.location.to_string())
-            .collect();
         let key_names: Arc<[String]> = key_columns.to_vec().into();
         // A chunk sized from the bytes and rows written can still outgrow a small
         // memory pool; then the query runs again with the key space cut finer and
@@ -1143,7 +1134,7 @@ impl CayenneTableProvider {
                 self.sample_key_ranges(
                     &mut plan,
                     &store,
-                    &paths,
+                    &files,
                     rows,
                     &key_columns[column],
                     column,
@@ -1163,7 +1154,7 @@ impl CayenneTableProvider {
             let query = DuplicateQuery {
                 ctx: &query_ctx,
                 store: &store,
-                paths: &paths,
+                objects: &files,
                 key_names: &key_names,
                 stored: &stored,
                 schema: &schema,
@@ -1202,7 +1193,7 @@ impl CayenneTableProvider {
             .enumerate()
             .filter(|(_, positions)| !positions.is_empty())
             .map(|(file, mut positions)| {
-                let path = paths[file].clone();
+                let path = files[file].location.to_string();
                 tokio::task::spawn_blocking(move || {
                     positions.sort_unstable();
                     (path, positions)
@@ -1302,7 +1293,7 @@ impl MemoryPool for QueryPool {
 struct DuplicateQuery<'a> {
     ctx: &'a datafusion::prelude::SessionContext,
     store: &'a Arc<dyn ObjectStore>,
-    paths: &'a [String],
+    objects: &'a [ObjectMeta],
     key_names: &'a Arc<[String]>,
     stored: &'a Arc<Field>,
     schema: &'a SchemaRef,
@@ -1328,14 +1319,14 @@ impl DuplicateQuery<'_> {
         let partitions = ctx.state().config().target_partitions().max(1);
         // Positions of superseded copies, by file id; each copy is emitted once,
         // since the join's build side holds each repeated key once.
-        let mut superseded: Vec<Vec<u32>> = vec![Vec::new(); self.paths.len()];
+        let mut superseded: Vec<Vec<u32>> = vec![Vec::new(); self.objects.len()];
         let mut reasons = [0_u64; SupersededReason::ALL.len()];
         let mut group_read: Vec<u64> = vec![0; self.group_rows.len()];
         for spec in specs {
             let rows_read = Arc::new(AtomicU64::new(0));
             let mut groups: Vec<Vec<ReadBackFile>> = vec![Vec::new(); partitions];
             for (slot, &id) in spec.files.iter().enumerate() {
-                groups[slot % partitions].push((id, self.paths[id as usize].clone()));
+                groups[slot % partitions].push((id, self.objects[id as usize].clone()));
             }
             let streams: Vec<Arc<dyn PartitionStream>> = groups
                 .into_iter()
@@ -1472,7 +1463,7 @@ const SAMPLE_ROWS_PER_FILE: u64 = 1024;
 /// usable value.
 async fn sample_cut_points(
     store: &Arc<dyn ObjectStore>,
-    paths: &[String],
+    objects: &[ObjectMeta],
     files: &[u32],
     file_rows: &[u64],
     column: &str,
@@ -1492,12 +1483,7 @@ async fn sample_cut_points(
             (0..take).map(|i| i * rows / take).collect(),
         )
         .ok()?;
-        let vxf = session
-            .open_options()
-            .open_object_store(
-                store,
-                object_store::path::Path::from(paths[file as usize].as_str()),
-            )
+        let vxf = vortex_datafusion::open_object_meta(&session, store, &objects[file as usize])
             .await
             .ok()?;
         let projection = get_item(column, root()).bind(vxf.dtype()).ok()?;

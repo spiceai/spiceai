@@ -632,7 +632,9 @@ the one less tested, and the interface itself adds no measurable cost.
 **D4. The table path in the metastore is the placement record, stored
 relative to the location.** A dataset in the location records
 `datasets/<folder>/data`, which is resolved against `runtime.state.location`
-when it opens, so a copied or restored location stays self-contained. A data
+when it opens, so a copied or restored location stays self-contained. A restore
+in place can change file ETags. After checking the restored files, use
+`cayenne_integrity_checksums: false` to read them without the ETag check. A data
 path outside the location is recorded as given and keeps working where it is;
 it is never moved. Every table entry already holds its path, and a second field
 could disagree with it.

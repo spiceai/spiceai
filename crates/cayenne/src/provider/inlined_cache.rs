@@ -67,7 +67,7 @@ pub(crate) struct InlinedViewEntry {
     /// It lives as long as the entry does, so every view, extension, flush
     /// capture and scan that shares the entry keeps its bytes counted, and
     /// the last one to drop it returns them.
-    pub(crate) _memory: Arc<MemoryReservation>,
+    pub(crate) memory: Arc<MemoryReservation>,
 }
 
 /// An inline entry decoded and filtered, before the query memory pool counts
@@ -97,7 +97,7 @@ impl DecodedInlinedEntry {
             batches: self.batches,
             json_keys: self.json_keys,
             statistics: self.statistics,
-            _memory: Arc::new(memory),
+            memory: Arc::new(memory),
         }
     }
 }

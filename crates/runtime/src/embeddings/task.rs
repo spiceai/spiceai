@@ -22,10 +22,11 @@ use async_openai::types::embeddings::{
 use async_trait::async_trait;
 use cache::key::CacheKey;
 use chunking::{Chunker, ChunkingConfig};
-use llms::embeddings::{Embed, Result as EmbedResult, get_or_infer_size};
+use llms::embeddings::{Embed, Error as EmbedError, Result as EmbedResult, get_or_infer_size};
 use parking_lot::Mutex;
 use runtime_request_context::{AsyncMarker, RequestContext};
 use tokio::sync::OnceCell;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{Instrument, Span};
 
 use super::metrics::{handle_metrics, request_labels, simple_labels};
@@ -73,10 +74,7 @@ impl TaskEmbed {
         };
 
         let result = cell
-            .get_or_try_init(|| {
-                let input = input.clone();
-                async move { self.inner.embed(input).await }
-            })
+            .get_or_try_init(|| request(Arc::clone(&self.inner), input.clone()))
             .await
             .cloned();
 
@@ -90,33 +88,22 @@ impl TaskEmbed {
 
         result
     }
-}
 
-#[deny(clippy::missing_trait_methods)]
-#[async_trait]
-impl Embed for TaskEmbed {
-    async fn embed<'b>(
-        &'b self,
-        input: EmbeddingInput,
+    /// Runs `request` and records it in the metrics and the task history, where `input_text` is its
+    /// input.
+    async fn recorded(
+        &self,
+        num_items: usize,
+        input_text: String,
+        request: impl Future<Output = EmbedResult<std::sync::Arc<Vec<Vec<f32>>>>>,
     ) -> EmbedResult<std::sync::Arc<Vec<Vec<f32>>>> {
         let request_context = RequestContext::current(AsyncMarker::new().await);
         telemetry::track_text_embedding(&request_context.to_dimensions());
 
-        let num_items = match &input {
-            EmbeddingInput::StringArray(arr) => arr.len(),
-            EmbeddingInput::ArrayOfIntegerArray(arr) => arr.len(),
-            EmbeddingInput::String(_) => 1,
-            EmbeddingInput::IntegerArray(arr) => arr.len(),
-        };
-
         let start = std::time::Instant::now();
-        let span = tracing::span!(target: "task_history", tracing::Level::INFO, "text_embed", input = to_truncated_string(&input));
+        let span = tracing::span!(target: "task_history", tracing::Level::INFO, "text_embed", input = input_text);
 
-        let result = match self
-            .embed_with_coalescing(input)
-            .instrument(span.clone())
-            .await
-        {
+        let result = match request.instrument(span.clone()).await {
             Ok(response) => {
                 tracing::info!(target: "task_history", parent: &span, outputs_produced = response.len(), "labels");
                 Ok(response)
@@ -139,6 +126,48 @@ impl Embed for TaskEmbed {
             &simple_labels(self.name.as_str(), &EncodingFormat::default()),
         );
         result
+    }
+}
+
+/// Asks `model` to embed `input`, in a task of its own for a model that has no sync path.
+///
+/// Such a model can limit how many requests run at once. [`Embed::embed_sync`] blocks the thread
+/// of the task that calls it, and that task can hold other requests. In a task of its own, each of
+/// them still finishes and gives its place to the next.
+/// Dropping the returned future cancels the request.
+async fn request(
+    model: Arc<dyn Embed>,
+    input: EmbeddingInput,
+) -> EmbedResult<std::sync::Arc<Vec<Vec<f32>>>> {
+    if model.supports_sync_embeddings() {
+        return model.embed(input).await;
+    }
+    let task = AbortOnDropHandle::new(RequestContext::spawn_current(
+        async move { model.embed(input).await }.instrument(Span::current()),
+    ));
+    match task.await {
+        Ok(result) => result,
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // The runtime is shutting down.
+            Err(e) => Err(EmbedError::FailedToCreateEmbedding { source: e.into() }),
+        },
+    }
+}
+
+#[deny(clippy::missing_trait_methods)]
+#[async_trait]
+impl Embed for TaskEmbed {
+    async fn embed<'b>(
+        &'b self,
+        input: EmbeddingInput,
+    ) -> EmbedResult<std::sync::Arc<Vec<Vec<f32>>>> {
+        self.recorded(
+            num_items(&input),
+            to_truncated_string(&input),
+            self.embed_with_coalescing(input),
+        )
+        .await
     }
 
     async fn health<'b>(&'b self) -> EmbedResult<()> {
@@ -170,7 +199,19 @@ impl Embed for TaskEmbed {
     }
 
     fn embed_sync(&self, input: EmbeddingInput) -> EmbedResult<std::sync::Arc<Vec<Vec<f32>>>> {
-        self.inner.embed_sync(input)
+        // A model with a sync path of its own computes in process, and these calls are not recorded.
+        if self.inner.supports_sync_embeddings() {
+            return self.inner.embed_sync(input);
+        }
+        // Not coalesced: this blocks its thread, and the request it would wait for may belong to
+        // the task it blocks, which then could never finish it.
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(self.recorded(
+                num_items(&input),
+                to_truncated_string(&input),
+                self.inner.embed(input),
+            ))
+        })
     }
 
     async fn embed_request<'b>(
@@ -224,6 +265,15 @@ impl Embed for TaskEmbed {
         value: cache::result::embeddings::CachedEmbeddingResult,
     ) {
         self.inner.put_cached_embed(key, value).await;
+    }
+}
+
+fn num_items(input: &EmbeddingInput) -> usize {
+    match input {
+        EmbeddingInput::StringArray(arr) => arr.len(),
+        EmbeddingInput::ArrayOfIntegerArray(arr) => arr.len(),
+        EmbeddingInput::String(_) => 1,
+        EmbeddingInput::IntegerArray(arr) => arr.len(),
     }
 }
 
@@ -377,5 +427,136 @@ mod tests {
             .expect("a later embed should succeed");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(*again, vec![vec![1.0, 2.0]]);
+    }
+
+    /// Answers its first request once `release` is notified, and every other one at once.
+    #[derive(Debug)]
+    struct FirstWaitsEmbed {
+        calls: Arc<AtomicUsize>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Embed for FirstWaitsEmbed {
+        async fn embed(
+            &self,
+            _input: EmbeddingInput,
+        ) -> EmbedResult<std::sync::Arc<Vec<Vec<f32>>>> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.release.notified().await;
+            }
+            Ok(std::sync::Arc::new(vec![vec![1.0, 2.0]]))
+        }
+
+        fn size(&self) -> i32 {
+            2
+        }
+    }
+
+    /// Runs `test` on a runtime in a thread of its own, because a blocked call cannot be cancelled,
+    /// and fails if it does not finish.
+    fn finishes<F>(test: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("a runtime")
+                // On the only worker, as a query is, so blocking it must hand the others' work on.
+                .block_on(async { tokio::spawn(test).await })
+                .expect("the test should not panic");
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the test should finish without an error or a hang");
+    }
+
+    /// `embed_sync` blocks its thread, so it must not wait for a request that only the task it
+    /// blocks can finish.
+    #[test]
+    fn a_sync_embed_does_not_wait_for_its_own_tasks_request() {
+        finishes(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let release = Arc::new(tokio::sync::Notify::new());
+            let task_embed = TaskEmbed::new(
+                "test_model",
+                Arc::new(FirstWaitsEmbed {
+                    calls: Arc::clone(&calls),
+                    release: Arc::clone(&release),
+                }),
+            )
+            .await
+            .expect("task embed should initialize");
+            let input = EmbeddingInput::String("same query".to_string());
+
+            let mut in_flight = Box::pin(task_embed.embed(input.clone()));
+            assert!(futures::poll!(&mut in_flight).is_pending());
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+
+            let sync = task_embed.embed_sync(input).expect("sync embed");
+            assert_eq!(*sync, vec![vec![1.0, 2.0]]);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+            release.notify_one();
+            let first = in_flight.await.expect("the first embed");
+            assert_eq!(*first, vec![vec![1.0, 2.0]]);
+        });
+    }
+
+    /// Runs one request at a time, as a provider with a concurrency limit of one does.
+    #[derive(Debug)]
+    struct OneAtATimeEmbed {
+        permit: tokio::sync::Semaphore,
+    }
+
+    #[async_trait]
+    impl Embed for OneAtATimeEmbed {
+        async fn embed(&self, input: EmbeddingInput) -> EmbedResult<std::sync::Arc<Vec<Vec<f32>>>> {
+            let _permit = self.permit.acquire().await.expect("the limit stays open");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let first = matches!(&input, EmbeddingInput::String(text) if text == "first");
+            Ok(std::sync::Arc::new(vec![vec![if first {
+                1.0
+            } else {
+                2.0
+            }]]))
+        }
+
+        fn size(&self) -> i32 {
+            1
+        }
+    }
+
+    /// A request finishes, and gives its place to the next one, while the task that waits for it
+    /// is blocked.
+    #[test]
+    fn a_request_finishes_while_its_task_is_blocked() {
+        finishes(async {
+            let task_embed = TaskEmbed::new(
+                "test_model",
+                Arc::new(OneAtATimeEmbed {
+                    permit: tokio::sync::Semaphore::new(1),
+                }),
+            )
+            .await
+            .expect("task embed should initialize");
+
+            let mut in_flight = Box::pin(task_embed.embed(EmbeddingInput::String("first".into())));
+            assert!(futures::poll!(&mut in_flight).is_pending());
+
+            let sync = task_embed
+                .embed_sync(EmbeddingInput::String("second".into()))
+                .expect("sync embed");
+            assert_eq!(*sync, vec![vec![2.0]]);
+            let first = in_flight.await.expect("the first embed");
+            assert_eq!(*first, vec![vec![1.0]]);
+        });
     }
 }

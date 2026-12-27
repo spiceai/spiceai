@@ -1,0 +1,61 @@
+# Known failing: these filters are sent to SQL Server, which rejects them, so
+# the query fails instead of being answered by Spice's own evaluation. SQL
+# Server cannot compare `TEXT`, `NTEXT` or `XML` with a string, converts a
+# string compared with a `UNIQUEIDENTIFIER` to one, and accepts no number of
+# more than 128 digits (a float literal is sent without an exponent).
+name: mssql-filters
+duration: 40s
+description: >
+  Filters on `TEXT`, `NTEXT`, `XML`, `UNIQUEIDENTIFIER` and `FLOAT` columns of
+  Microsoft SQL Server return the rows the condition selects.
+
+sources:
+  mssql:
+    kind: docker
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    ports: [1433]
+    env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: '1StrongPwd!!' }
+    ready: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q 'SELECT 1'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mssql-filters
+  datasets:
+    - from: mssql:f
+      name: f
+      params:
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: sa
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+
+steps:
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -I <<'SQL'
+        CREATE DATABASE [${sources.mssql.namespace}];
+        GO
+        USE [${sources.mssql.namespace}];
+        CREATE TABLE f (id INT PRIMARY KEY, tx TEXT, nt NTEXT, x XML, g UNIQUEIDENTIFIER, v FLOAT);
+        INSERT INTO f VALUES
+          (1, 'one', N'one', '<a>1</a>', '6F9619FF-8B86-D011-B42D-00C04FC964FF', 1.5),
+          (2, 'two', N'two', '<b/>', NULL, -1.5);
+        GO
+        SQL
+  - start: {}
+  - query: SELECT id FROM f WHERE tx = 'one'
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM f WHERE nt = 'one'
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM f WHERE x = '<a>1</a>'
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM f WHERE g IN ('none', '6f9619ff-8b86-d011-b42d-00c04fc964ff')
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM f WHERE v < 1e300 ORDER BY id
+    expect: { rows: [['1'], ['2']] }
+  - query: SELECT id FROM f WHERE v > 1e-300
+    expect: { rows: [['1']] }

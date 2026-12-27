@@ -1,0 +1,46 @@
+# Known failing: `MONEY` is read as a 64-bit float, which cannot hold its 19
+# digits.
+name: mssql-money
+duration: 40s
+description: >
+  A `MONEY` column of Microsoft SQL Server is served with the values SQL
+  Server holds.
+
+sources:
+  mssql:
+    kind: docker
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    ports: [1433]
+    env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: '1StrongPwd!!' }
+    ready: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q 'SELECT 1'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mssql-money
+  datasets:
+    - from: mssql:v
+      name: v
+      params:
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: sa
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+
+steps:
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -I <<'SQL'
+        CREATE DATABASE [${sources.mssql.namespace}];
+        GO
+        USE [${sources.mssql.namespace}];
+        CREATE TABLE v (id INT PRIMARY KEY, m MONEY);
+        INSERT INTO v VALUES (1, 922337203685477.5807), (2, 1.5);
+        GO
+        SQL
+  - start: {}
+  - query: SELECT id, CAST(m AS VARCHAR) AS m FROM v ORDER BY id
+    expect: { rows: [['1', '922337203685477.5807'], ['2', '1.5000']] }
