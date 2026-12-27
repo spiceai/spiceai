@@ -585,9 +585,7 @@ async fn a_late_reload_that_ended_part_way_serves_each_row_once_after_a_failed_o
         let (original, rows) =
             writer_resumed_after_a_late_reload(wrote, End::FollowerDropped).await;
         failed_to_open(&original).await;
-        if let Ok(batches) = query(&original.session).await {
-            assert_eq!(ids_in(&batches), rows, "{wrote:?}: meanwhile");
-        }
+        assert_eq!(ids(&original.session).await, rows, "{wrote:?}: meanwhile");
         original.requests.clear_rules();
         assert_eq!(ids(&original.session).await, rows, "{wrote:?}: afterwards");
     }
