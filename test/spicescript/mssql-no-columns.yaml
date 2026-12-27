@@ -1,0 +1,72 @@
+name: mssql-no-columns
+duration: 30s
+description: >
+  A query that needs no column of a Microsoft SQL Server table still counts
+  that table's rows and returns the other tables' own values: cross joins with
+  either side unused, a literal per row, EXISTS, a limit and a filter.
+
+sources:
+  mssql:
+    kind: docker
+    image: mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04
+    ports: [1433]
+    env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: '1StrongPwd!!' }
+    ready: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q 'SELECT 1'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mssql-no-columns
+  datasets:
+    - from: mssql:a
+      name: a
+      params: &params
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: sa
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+    - from: mssql:b
+      name: b
+      params: *params
+
+steps:
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b <<'SQL'
+        CREATE DATABASE [${sources.mssql.namespace}];
+        GO
+        USE [${sources.mssql.namespace}];
+        CREATE TABLE a (id INT, n INT);
+        INSERT INTO a VALUES (1, 10), (2, NULL);
+        CREATE TABLE b (id INT, n INT);
+        INSERT INTO b VALUES (100, 7), (200, 8), (300, NULL);
+        GO
+        SQL
+  - start: {}
+
+  # The first side contributes rows but no column, so its columns must not take the place of the second's.
+  - query: SELECT b.id + 0 AS id FROM a CROSS JOIN b
+    expect: { rows: [['100'], ['100'], ['200'], ['200'], ['300'], ['300']] }
+  - query: SELECT b.id FROM a CROSS JOIN b
+    expect: { rows: [['100'], ['100'], ['200'], ['200'], ['300'], ['300']] }
+  - query: SELECT a.id + 0 AS id FROM a CROSS JOIN b
+    expect: { rows: [['1'], ['1'], ['1'], ['2'], ['2'], ['2']] }
+  - query: SELECT b.id * 2 AS id FROM a, b WHERE b.n = 8
+    expect: { rows: [['400'], ['400']] }
+  - query: SELECT CASE WHEN b.id > 50 THEN 'b' ELSE 'a' END AS side, count(*) AS n FROM a CROSS JOIN b GROUP BY 1
+    expect: { rows: [[b, '6']] }
+  - query: SELECT sum(b.id) AS total FROM a CROSS JOIN b
+    expect: { rows: [['1200']] }
+  - query: SELECT count(*) AS n FROM a CROSS JOIN b
+    expect: { rows: [['6']] }
+  - query: SELECT 'x' AS x FROM b
+    expect: { rows: [[x], [x], [x]] }
+  - query: SELECT count(*) AS n FROM b WHERE n IS NOT NULL
+    expect: { rows: [['2']] }
+  - query: SELECT 'x' AS x FROM b LIMIT 2
+    expect: { rows: [[x], [x]] }
+  - query: SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b)
+    expect: { rows: [['1'], ['2']] }
