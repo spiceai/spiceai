@@ -27,16 +27,6 @@
       "group": "cayenne"
     }
   ],
-  "partitioned-in-subquery": [
-    {
-      "run": "partitioned-in-subquery",
-      "who": "default",
-      "key": "query: SELECT id,s FROM t WHERE s IN (SELECT s FROM keys)",
-      "kind": "error",
-      "signature": "Spice rejected the query: Flight rejected the query: Query execution failed. Unsupported Query. Physical plan does not support logical expression InSubquery(InSubquery { expr: Column(Column { relation: None, name: \"s\" }), subquery: <subquery>, negated: false }): Unsupported Query. Physical plan does",
-      "group": "cayenne"
-    }
-  ],
   "cayenne-keyless-transaction-restart": [
     {
       "run": "cayenne-keyless-transaction-restart",

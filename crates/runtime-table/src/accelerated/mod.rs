@@ -3458,55 +3458,51 @@ impl TableLayer for AcceleratedTable {
         _below: &Arc<dyn TableProvider>,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
-        // In caching mode, we handle filters ourselves (not pushed to accelerator)
-        // Return Inexact to indicate we'll use the filters but they shouldn't be optimized away
-        if self.refresh_mode == RefreshMode::Caching {
-            return Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()]);
-        }
-
-        match self.zero_results_action {
-            ZeroResultsAction::ReturnEmpty => {
-                let mut results = self.accelerator.supports_filters_pushdown(filters)?;
-                let function_support = deny_spice_specific_functions();
-                for (i, filter) in filters.iter().enumerate() {
-                    if !matches!(results[i], TableProviderFilterPushDown::Unsupported)
-                        // No scope: this policy is name-based only
-                        // (`deny_spice_specific_functions` installs no per-call
-                        // check), so nothing here reads an operand's type.
-                        && !function_support.supports(filter, None)
-                    {
-                        results[i] = TableProviderFilterPushDown::Unsupported;
+        let mut results = if self.refresh_mode == RefreshMode::Caching {
+            // In caching mode, we handle filters ourselves (not pushed to accelerator)
+            // Return Inexact to indicate we'll use the filters but they shouldn't be optimized away
+            vec![TableProviderFilterPushDown::Inexact; filters.len()]
+        } else {
+            match self.zero_results_action {
+                ZeroResultsAction::ReturnEmpty => {
+                    let mut results = self.accelerator.supports_filters_pushdown(filters)?;
+                    let function_support = deny_spice_specific_functions();
+                    for (i, filter) in filters.iter().enumerate() {
+                        if !matches!(results[i], TableProviderFilterPushDown::Unsupported)
+                            // No scope: this policy is name-based only
+                            // (`deny_spice_specific_functions` installs no per-call
+                            // check), so nothing here reads an operand's type.
+                            && !function_support.supports(filter, None)
+                        {
+                            results[i] = TableProviderFilterPushDown::Unsupported;
+                        }
                     }
+                    results
                 }
-                Ok(results)
-            }
-            ZeroResultsAction::UseSource => {
                 // In UseSource mode, row filters must still flow into scan() so that
                 // FallbackOnZeroResultsScanExec receives the full predicate set and can use
                 // its internal filter_plan to evaluate those predicates before making a
                 // correct fallback decision. Unsupported-function filters are therefore kept
                 // out of accelerator SQL pushdown, but still participate in the fallback check.
-                //
-                // An expression the scan cannot evaluate is the exception: the
-                // federation analyzer runs its filter pushdown over the whole plan as
-                // soon as *any* table in the statement is federated, which is before
-                // decorrelation, so a subquery accepted here is written into this
-                // scan's filters and then fails physical planning. Declining it leaves
-                // it above the scan, which is where decorrelation puts it anyway.
-                // Consequence: such a predicate is absent from the fallback check, so
-                // the zero-results decision is made without it.
-                Ok(filters
-                    .iter()
-                    .map(|filter| {
-                        if util::expr::cannot_be_evaluated_at_scan(filter) {
-                            TableProviderFilterPushDown::Unsupported
-                        } else {
-                            TableProviderFilterPushDown::Inexact
-                        }
-                    })
-                    .collect())
+                ZeroResultsAction::UseSource => {
+                    vec![TableProviderFilterPushDown::Inexact; filters.len()]
+                }
+            }
+        };
+
+        // The federation analyzer runs its filter pushdown over the whole plan as
+        // soon as *any* table in the statement is federated, which is before
+        // decorrelation, so a subquery accepted here is written into this scan's
+        // filters and then fails physical planning. Declining it leaves it above the
+        // scan, which is where decorrelation puts it anyway.
+        // Consequence in UseSource mode: such a predicate is absent from the fallback
+        // check, so the zero-results decision is made without it.
+        for (filter, result) in filters.iter().zip(&mut results) {
+            if util::expr::cannot_be_evaluated_at_scan(filter) {
+                *result = TableProviderFilterPushDown::Unsupported;
             }
         }
+        Ok(results)
     }
 
     async fn insert_into(
@@ -4214,6 +4210,8 @@ mod replica_refresh_message_tests {
 mod tests {
     use super::*;
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use datafusion::datasource::ViewTable;
+    use datafusion::logical_expr::LogicalPlan;
     use datafusion::logical_expr::expr::ScalarFunction;
     use datafusion::prelude::{SessionContext, col, lit};
     use datafusion_functions_json::udfs::json_get_str_udf;
@@ -5009,6 +5007,81 @@ mod tests {
                 .await
                 .expect("the insert runs");
             assert_eq!(accelerator_row_count(&accelerator).await, 3, "{case}");
+        }
+    }
+
+    /// How a table answers for `filters` over an accelerator that accepts every
+    /// filter, as a view does.
+    async fn pushdown_of(
+        refresh_mode: RefreshMode,
+        zero_results_action: ZeroResultsAction,
+        filters: &[&Expr],
+    ) -> Vec<TableProviderFilterPushDown> {
+        let source = Arc::new(
+            data_components::arrow::write::MemTable::try_new(
+                write_lock_test_schema(),
+                vec![vec![]],
+            )
+            .expect("source table builds"),
+        );
+        let accelerator =
+            Arc::new(ViewTable::new(ids_above_zero("accelerator"), None)) as Arc<dyn TableProvider>;
+        let mut builder = Builder::new(
+            status::RuntimeStatus::new(),
+            TableReference::bare("pushdown_test"),
+            Arc::new(FederatedTable::new_unchecked(source)),
+            "view".to_string(),
+            Arc::clone(&accelerator),
+            refresh::Refresh::new(refresh_mode),
+            Handle::current(),
+        );
+        builder.zero_results_action(zero_results_action);
+        let table = builder.build().await.expect("accelerated table builds");
+        TableLayer::supports_filters_pushdown(&table, &accelerator, filters)
+            .expect("the filters are classified")
+    }
+
+    fn ids_above_zero(table: &str) -> LogicalPlan {
+        datafusion::logical_expr::table_scan(Some(table), &write_lock_test_schema(), None)
+            .and_then(|scan| scan.filter(col("id").gt(lit(0_i64))))
+            .and_then(datafusion::logical_expr::LogicalPlanBuilder::build)
+            .expect("the plan builds")
+    }
+
+    #[tokio::test]
+    async fn a_filter_the_scan_cannot_evaluate_is_never_accepted() {
+        use TableProviderFilterPushDown::{Exact, Inexact, Unsupported};
+        use datafusion::logical_expr::{exists, in_subquery, not_in_subquery, scalar_subquery};
+
+        let subquery = || Arc::new(ids_above_zero("other"));
+        let filters = [
+            col("id").eq(lit(1_i64)),
+            in_subquery(col("id"), subquery()),
+            not_in_subquery(col("id"), subquery()),
+            exists(subquery()),
+            col("id").eq(scalar_subquery(subquery())),
+            col("id")
+                .eq(lit(1_i64))
+                .or(in_subquery(col("id"), subquery())),
+        ];
+        let filters: Vec<&Expr> = filters.iter().collect();
+
+        for (refresh_mode, zero_results_action, plain) in [
+            (RefreshMode::Disabled, ZeroResultsAction::ReturnEmpty, Exact),
+            (RefreshMode::Disabled, ZeroResultsAction::UseSource, Inexact),
+            (
+                RefreshMode::Caching,
+                ZeroResultsAction::ReturnEmpty,
+                Inexact,
+            ),
+        ] {
+            let mut expected = vec![Unsupported; filters.len()];
+            expected[0] = plain;
+            assert_eq!(
+                pushdown_of(refresh_mode, zero_results_action.clone(), &filters).await,
+                expected,
+                "{refresh_mode:?}, {zero_results_action:?}"
+            );
         }
     }
 
