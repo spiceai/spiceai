@@ -24,6 +24,7 @@ use std::sync::{Arc, RwLock};
 
 use super::{DuckLakePool, execute_sql, query_strings};
 use crate::catalog_filter::TableSelector;
+use crate::skipped_table::SkippedTable;
 use adbc_driver_manager::ManagedDatabase;
 use arrow::datatypes::{DataType, Schema, TimeUnit};
 use async_trait::async_trait;
@@ -93,6 +94,11 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    #[snafu(display("{source}"))]
+    TableNotOpened {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     #[snafu(display("Failed to get DuckDB connection: {source}"))]
     ConnectionFailed {
         source: Box<dyn std::error::Error + Send + Sync>,
@@ -153,6 +159,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// A catalog provider for `DuckLake` that discovers schemas and tables
 /// using a dedicated `DuckDB` instance with the `ducklake` extension.
 pub struct DuckLakeCatalogProvider {
+    /// The catalog's name in the Spicepod
+    name: String,
     /// `DuckDB` connection pool with `ducklake` extension loaded and catalog attached
     pool: Arc<DuckLakePool>,
     /// `DuckDB` table factory for creating table providers (uses the same pool)
@@ -215,6 +223,7 @@ impl DuckLakeCatalogProvider {
     /// The pool should already have the `ducklake` extension loaded and the catalog attached.
     ///
     /// # Arguments
+    /// * `name` - The catalog's name in the Spicepod
     /// * `pool` - `DuckDB` connection pool with `ducklake` extension loaded
     /// * `writable` - Whether write operations (INSERT, UPDATE, DELETE) are allowed
     /// * `ddl_enabled` - Whether DDL operations (CREATE TABLE, DROP TABLE) are allowed
@@ -229,6 +238,7 @@ impl DuckLakeCatalogProvider {
     /// # Errors
     /// Returns an error if the connection pool is closed.
     pub fn new(
+        name: String,
         pool: Arc<DuckLakePool>,
         writable: bool,
         ddl_enabled: bool,
@@ -254,6 +264,7 @@ impl DuckLakeCatalogProvider {
             dialect: federation.dialect,
         });
         Ok(Self {
+            name,
             pool,
             duckdb_factory,
             catalog_name,
@@ -314,6 +325,7 @@ impl DuckLakeCatalogProvider {
 
     fn schema_provider(&self, schema_name: String) -> DuckLakeSchemaProvider {
         DuckLakeSchemaProvider::new(
+            self.name.clone(),
             Arc::clone(&self.pool),
             Arc::clone(&self.duckdb_factory),
             self.catalog_name.clone(),
@@ -737,6 +749,7 @@ impl CatalogProvider for DuckLakeCatalogProvider {
         let schema_provider =
             if let Some(ducklake_schema) = schema.downcast_ref::<DuckLakeSchemaProvider>() {
                 Arc::new(DuckLakeSchemaProvider::new(
+                    ducklake_schema.name.clone(),
                     Arc::clone(&ducklake_schema.pool),
                     Arc::clone(&ducklake_schema.duckdb_factory),
                     ducklake_schema.catalog_name.clone(),
@@ -748,6 +761,7 @@ impl CatalogProvider for DuckLakeCatalogProvider {
                 ))
             } else {
                 Arc::new(DuckLakeSchemaProvider::new(
+                    self.name.clone(),
                     Arc::clone(&self.pool),
                     Arc::clone(&self.duckdb_factory),
                     self.catalog_name.clone(),
@@ -837,6 +851,8 @@ impl RefreshableCatalogProvider for DuckLakeCatalogProvider {
 
 /// A schema provider for `DuckLake` that discovers tables within a schema.
 pub struct DuckLakeSchemaProvider {
+    /// The catalog's name in the Spicepod
+    name: String,
     /// `DuckDB` connection pool for querying catalog metadata
     pool: Arc<DuckLakePool>,
     /// `DuckDB` table factory for creating table providers
@@ -875,6 +891,7 @@ impl DuckLakeSchemaProvider {
     /// Creates a new `DuckLakeSchemaProvider` for the given schema.
     ///
     /// # Arguments
+    /// * `name` - The catalog's name in the Spicepod
     /// * `pool` - `DuckDB` connection pool
     /// * `duckdb_factory` - `DuckDB` table factory for creating table providers
     /// * `catalog_name` - The catalog name as attached in `DuckDB`
@@ -888,6 +905,7 @@ impl DuckLakeSchemaProvider {
         reason = "schema provider requires all these configuration parameters"
     )]
     pub fn new(
+        name: String,
         pool: Arc<DuckLakePool>,
         duckdb_factory: Arc<DuckLakeTableFactory>,
         catalog_name: String,
@@ -898,6 +916,7 @@ impl DuckLakeSchemaProvider {
         write_lock: Arc<Mutex<()>>,
     ) -> Self {
         Self {
+            name,
             pool,
             duckdb_factory,
             catalog_name,
@@ -942,11 +961,15 @@ impl DuckLakeSchemaProvider {
                 }
                 Err(e) => {
                     tracing::warn!(
-                        catalog = %self.catalog_name,
-                        schema = %self.schema_name,
-                        table = %table_name,
-                        error = %e,
-                        "Failed to create table provider for DuckLake table, skipping"
+                        "{}",
+                        SkippedTable {
+                            source: "DuckLake",
+                            catalog: &self.name,
+                            schema: &self.schema_name,
+                            table: &table_name,
+                            docs_page: "ducklake",
+                        }
+                        .warning(&e.to_string())
                     );
                 }
             }
@@ -982,7 +1005,7 @@ impl DuckLakeSchemaProvider {
                 Some(Arc::clone(&self.duckdb_factory.dialect)),
             )
             .await
-            .context(QueryFailedSnafu)?;
+            .context(TableNotOpenedSnafu)?;
         if !self.writable {
             return Ok(provider);
         }
