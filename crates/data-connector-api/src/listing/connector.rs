@@ -10172,6 +10172,40 @@ mod tests {
         }
     }
 
+    /// Ranges that lie close together are fetched with one request, as
+    /// `ObjectStore::get_ranges` does, so a scan does not make one per column chunk.
+    #[tokio::test]
+    #[expect(
+        deprecated,
+        reason = "guards the Spice patches to arrow-rs's `ParquetObjectReader`, which is deprecated upstream but still carries them (docs/dev/fork_patches.md)"
+    )]
+    async fn a_versioned_parquet_read_fetches_nearby_ranges_with_one_request() {
+        use datafusion::parquet::arrow::async_reader::{
+            AsyncFileReader, ObjectVersionType, ParquetObjectReader,
+        };
+
+        let store = Arc::new(VersionRecordingStore::new("v1"));
+        let location = Path::from("ranges.parquet");
+        store
+            .put(&location, bytes::Bytes::from_static(b"0123456789").into())
+            .await
+            .expect("stores the file");
+        let meta = store.head(&location).await.expect("heads the file");
+        store.forget_reads();
+
+        let mut reader =
+            ParquetObjectReader::new_with_meta(Arc::clone(&store) as Arc<dyn ObjectStore>, meta)
+                .with_object_versioning_type(Some(ObjectVersionType::Version));
+        let parts = reader
+            .get_byte_ranges(vec![0..2, 4..6, 8..10])
+            .await
+            .expect("reads the ranges");
+        assert_eq!(parts, ["01", "45", "89"]);
+
+        let ranges: Vec<_> = store.reads().into_iter().map(|read| read.range).collect();
+        assert_eq!(ranges, [Some(object_store::GetRange::Bounded(0..10))]);
+    }
+
     /// A truncated range body has to come back as an error the reader can act on,
     /// not take the thread down.
     ///

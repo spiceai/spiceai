@@ -12048,6 +12048,7 @@ dependencies = [
  "cc",
  "cmake",
  "llama-cpp-src",
+ "nix 0.30.1",
  "snafu",
  "tempfile",
  "tracing",
@@ -13575,6 +13576,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]

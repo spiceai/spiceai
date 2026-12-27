@@ -546,7 +546,7 @@ Their tests stay: `connector.rs::a_short_range_body_is_a_parquet_error_and_not_a
 |---|---|---|---|
 | `ParquetObjectReader::new_with_meta` — take `ObjectMeta` so the file size is known up front. The deprecated `new` goes through it with a size of 0, where upstream leaves the size unknown, so its caller has to add `with_file_size` | A caller that has the file's metadata but does not pass its size falls back to suffix range requests, which Azure Blob Storage does not support | build (constructor) | `crates/data-connector-api/src/listing/connector.rs::a_versioned_parquet_read_pins_every_request_to_one_object_version`, which builds the reader with it and refuses any suffix range. `crates/runtime/tests/abfs/mod.rs::test_azure_parquet_reading_with_object_meta` reads through DataFusion's reader, so it does not exercise this patch |
 | `with_object_versioning_type` — attach `if_match`/`version` to every metadata, byte-range and suffix fetch; a `Version` pin with no version id falls back to `If-Match` on the listed ETag; `set_object_version` applies a `HEAD` version id to later page reads. The ETag fallback and `set_object_version` came with [spiceai/arrow-rs#24](https://github.com/spiceai/arrow-rs/pull/24), and upstream has neither | The reader stops pinning the object version. A file replaced between the metadata read and the data reads is read as a mixture of both — the footer of one file, the pages of another. Losing the ETag fallback is quieter still: unversioned buckets never carry a version id, so the pin becomes a no-op | build (API) + silent (behaviour) | `crates/data-connector-api/src/listing/connector.rs::a_versioned_parquet_read_pins_every_request_to_one_object_version`, `…::a_versioned_parquet_read_pins_by_etag_when_the_listing_has_no_version_id`; the pin on a suffix fetch by `…::a_versioned_parquet_suffix_read_pins_the_object_version`, and `set_object_version` by `…::a_parquet_version_set_after_the_footer_pins_the_page_reads` |
-| `get_byte_ranges` override — coalesce ranges through `get_opts` rather than `ObjectStore::get_ranges` | With upstream's override instead, version pinning is dropped for the data reads specifically (the metadata read keeps it). With no override, the reads stay pinned but range coalescing is lost, so a scan issues one request per column chunk | silent | as above for the pinning; **GAP** for the coalescing, which no test counts |
+| `get_byte_ranges` override — coalesce ranges through `get_opts` rather than `ObjectStore::get_ranges` | With upstream's override instead, version pinning is dropped for the data reads specifically (the metadata read keeps it). With no override, the reads stay pinned but range coalescing is lost, so a scan issues one request per column chunk | silent | as above for the pinning; `crates/data-connector-api/src/listing/connector.rs::tests::a_versioned_parquet_read_fetches_nearby_ranges_with_one_request` for the coalescing |
 | `ParquetObjectReader::get_metadata` applies the column-index and offset-index policies of the read options one at a time (commit `0bb8862b4`); upstream replaces both as soon as either is set | A read whose options ask for one index, on a reader told to preload the other, no longer loads the other, so it can skip fewer pages. The rows are the same. No Spice path sets the two apart today: Delta Kernel, the one user of this reader, sets neither | silent (perf) | **GAP** |
 | `decode_page` rejects a page whose header declares more than `max(64 MiB, 1000 × its compressed bytes)` uncompressed, before it allocates ([spiceai/arrow-rs#31](https://github.com/spiceai/arrow-rs/pull/31), apache/arrow-rs#10734) | The reader allocates whatever size a page header declares, up to ~2 GiB per page. A Parquet file of a few KiB whose pages each declare hundreds of MiB makes every scan of it allocate that much per page, and concurrent scans of it can exhaust the runtime's memory | silent (memory) | `crates/data-connector-api/src/listing/connector.rs::tests::a_page_declaring_more_than_its_compressed_bytes_can_back_is_an_error` |
 | `decode_page` rejects a dictionary page whose header declares more values than its PLAIN body can hold (body bytes over the value width, or over the 4-byte length prefix for `BYTE_ARRAY`), and `DictDecoder::set_dict` grows the dictionary as values decode ([spiceai/arrow-rs#39](https://github.com/spiceai/arrow-rs/pull/39)) | The reader sizes a dictionary from the count in its page header before decoding a value: `DictDecoder::set_dict` resizes to it, and the arrow byte-array readers reserve one offset or view per declared value. A Parquet file of a few KiB whose dictionary pages each declare up to `i32::MAX` values makes every scan of it allocate that much per column chunk, outside `runtime.query.memory_limit` | silent (memory) | `crates/data-connector-api/src/listing/connector.rs::tests::a_dictionary_page_declaring_more_values_than_its_body_holds_is_an_error` |
@@ -1010,7 +1010,7 @@ Upstream [gengteng/clickhouse-rs](https://github.com/gengteng/clickhouse-rs), br
 | `Tuple` columns — `SqlType`/`Value`/`ValueRef::Tuple` and `TupleColumnData` | ClickHouse `Tuple` columns fail to decode (`Unsupported column type`) | build (variant) | compile-guarded by `crates/data-connectors/connector-clickhouse/src/block_to_arrow.rs`; `crates/runtime/tests/clickhouse/mod.rs::clickhouse_reads_every_mapped_type_federated_and_accelerated` reads named and unnamed tuples from a real server |
 | `ValueRef::Map` holds its entries as a `Vec` in server order | Map entries lose their order and duplicate keys, and a key type the driver cannot hash (`Date`, `UUID`, `Enum`) panics while decoding | silent (wrong values) + crash | `crates/runtime/tests/clickhouse/mod.rs::clickhouse_reads_every_mapped_type_federated_and_accelerated` reads `{'b': 2, 'a': 1, 'b': 3}` from a real server and asserts all three entries in that order; decoding through a map keyed by entry collapses the duplicate key and fails it on every run |
 | `ReadEx::read_string` refuses a string longer than 1 MiB with a protocol error; it reads the handshake's server name, time zone and display name, column names and types, and exception text | A server, or anyone who can change its traffic when `clickhouse_secure` is off, declares a string far larger than memory and the client's allocation aborts `spiced`. The handshake reads the server name, so this runs at dataset load and on every reconnect | silent (crash) | `crates/data-connectors/connector-clickhouse/src/lib.rs::tests::a_server_name_longer_than_the_limit_fails_the_connection`, whose local server declares a server name one byte over the limit and which asserts the protocol error, so it fails if `read_string` loses the limit; without the patch the connection waits for the bytes until it times out |
-| Data packets and compressed frames are bounded by the bytes the server sends: `ReadEx::skip_string` refuses a temporary table name longer than 1 MiB; column values, row counts and offsets reserve at most 1 MiB before their bytes arrive, grow with the bytes read, and keep no spare capacity once loaded; decreasing array offsets, `FixedString(0)`, a `LowCardinality` key count that differs from the row count, and an LZ4 frame that declares more than LZ4 can decode, more than 64 MiB at over 255 times its compressed size, or a size other than the one it decodes to are refused | A data block or compressed frame declares a row count, value length, offset or decoded size that its bytes do not back, and the client's allocation aborts `spiced` at dataset load (schema inference reads a block), during a query or during an acceleration refresh. Losing only the trim lets a loaded column keep up to twice its size while `spiced` holds it | silent (crash / memory) | **GAP** — a guard needs a local server that answers a query with a crafted data block or compressed frame. The refusals show as a protocol error; the 1 MiB reservation shows only as the size of an allocation. The fork's boundary tests (`src/binary/read_ex.rs`, `src/types/block/mod.rs`, `src/types/block/compressed.rs`) measure it there |
+| Data packets and compressed frames are bounded by the bytes the server sends: `ReadEx::skip_string` refuses a temporary table name longer than 1 MiB; column values, row counts and offsets reserve at most 1 MiB before their bytes arrive, grow with the bytes read, and keep no spare capacity once loaded; decreasing array offsets, `FixedString(0)`, a `LowCardinality` key count that differs from the row count, and an LZ4 frame that declares more than LZ4 can decode, more than 64 MiB at over 255 times its compressed size, or a size other than the one it decodes to are refused | A data block or compressed frame declares a row count, value length, offset or decoded size that its bytes do not back, and the client's allocation aborts `spiced` at dataset load (schema inference reads a block), during a query or during an acceleration refresh. Losing only the trim lets a loaded column keep up to twice its size while `spiced` holds it | silent (crash / memory) | `crates/data-connectors/connector-clickhouse/src/lib.rs::tests::a_block_its_bytes_do_not_back_fails_the_query` for the refusals in an uncompressed block: the table name, a row count that overflows the size of `UInt64` values, decreasing array offsets, `FixedString(0)` and the `LowCardinality` key count. **GAP** for compressed frames, which Spice does not ask a server for unless the connection string does, and for the 1 MiB reservation and the trim, which show only as the size of an allocation. The fork's boundary tests (`src/binary/read_ex.rs`, `src/types/block/mod.rs`, `src/types/block/compressed.rs`) measure it there |
 
 ## rusqlite and tokio-rusqlite
 
@@ -1147,19 +1147,19 @@ rather than by taking them. A re-cut cannot lose what the fork does not carry.
 | `mistral.rs`: candle dependency re-pointed at `spiceai/candle` | Two candle versions in the graph | build | compile-guarded |
 | `mistral.rs`: ring all-reduce rotates `world_size - 1` hops, and tensor-parallel shards may be uneven | At world size 3, every token is computed from two of the three shards with no error, or a model whose heads or experts do not divide by 3 refuses to load | silent (wrong text) | **GAP** |
 | `mistral.rs`: GGUF graphs for `qwen4exp`, `deepseek41` and `glm5-next` | Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash and GLM-5.3-Flash fail to load, naming the architecture as not implemented | load failure | **GAP** |
-| `mistral.rs`: chat templates render with Jinja loop controls (`minijinja` `loop_controls`) | A template that uses `{% break %}` or `{% continue %}` fails to render, so every chat request to that model returns HTTP 500; GLM-5.3-Flash's uses `break` seven times | request failure | **GAP** |
-| `mistral.rs`: a request that sets neither `enable_thinking` nor `reasoning_effort` leaves `enable_thinking` undefined in the chat template, so each template applies its own default | Every template is rendered with thinking on; DeepSeek-V4.1 then keeps its whole reply inside an unclosed `<think>` block and `content` comes back empty | silent (wrong text) | **GAP** |
+| `mistral.rs`: chat templates render with Jinja loop controls (`minijinja` `loop_controls`) | A template that uses `{% break %}` or `{% continue %}` fails to render, so every chat request to that model returns HTTP 500; GLM-5.3-Flash's uses `break` seven times | request failure | `crates/llms-llamacpp/src/prompt.rs::tests::a_chat_template_can_break_out_of_a_loop_and_continue_it`, which renders a `break` and a `continue` with the code both engines use |
+| `mistral.rs`: a request that sets neither `enable_thinking` nor `reasoning_effort` leaves `enable_thinking` undefined in the chat template, so each template applies its own default | Every template is rendered with thinking on; DeepSeek-V4.1 then keeps its whole reply inside an unclosed `<think>` block and `content` comes back empty | silent (wrong text) | `crates/llms-llamacpp/src/prompt.rs::tests::a_request_silent_about_thinking_gets_the_template_s_own_default`, which renders a template that thinks by default and one that does not, with the setting absent, on and off |
 | `mistral.rs`: `deepseek41` decode computes what its prefill and the reference graph compute: one rope rotation per tensor on CUDA, window keys at their own positions, the compressor's rope base on compressed layers, the indexer's top-k, and the routed experts' SwiGLU clamp, with each SwiGLU limit read as one value or one per layer (spiceai/mistral.rs#48) | DeepSeek-V4.1-Flash degenerates after its first few tokens (`Count from 1 to 40` gives `1, 2, 2, 2 2 2…`), and drifts from the reference past 128 and 512 tokens | silent (wrong text) | **GAP** — guarded in the fork, not here: `decoding_a_token_matches_prefilling_through_it` and its `_on_cuda` twin, `a_compressed_layer_rotates_with_the_compressor_base`, `an_index_source_attends_to_only_the_compressed_rows_it_picked`, `the_picked_rows_restrict_the_compressed_keys_and_not_the_window`, `the_gather_path_clamps_swiglu_inputs_to_the_limit` and `the_swiglu_limits_load_as_one_value_or_one_per_layer` |
 | `mistral.rs`: `deepseek41` and `glm5-next` decode run fewer, larger kernels: the hyper-connection sinkhorn as one CUDA kernel, the hyper-connection and engram projections oriented once at load with the engram projection kept quantized, the attention heads folded into one matmul over the key they share (DeepSeek-V4.1's MQA, GLM-5.3's MLA latent), and GLM-5.3's KDA causal convolution on the device (spiceai/mistral.rs#49) | DeepSeek-V4.1-Flash decodes at about 5.3 tokens/s on the 3-node ring instead of 10.5, and GLM-5.3-Flash at 5.8 instead of 8.6 on one node | silent (perf) | **GAP** — a perf-only row; the fork guards that each fast path computes what it replaced, and only runs there: `hyper_coeff_takes_the_gguf_out_in_matrix_oriented_at_load`, `an_engram_layer_runs_through_its_quantized_projection`, `folding_the_heads_into_one_matmul_matches_broadcasting_the_keys`, `the_fused_sinkhorn_matches_the_tensor_ops_on_cuda` and `the_device_convolution_matches_the_host_loop` |
 | `mistral.rs`: `apply_chat_template_to` and `ChatTemplateValue` exported from `mistralrs-core` (spiceai/mistral.rs#50), so the llama.cpp engine renders a prompt with the same code as the mistral.rs engine | The llama.cpp engine fails to build | build | compile-guarded |
 | `mistral.rs`: `ToolCallingMatcher` and `ToolCallFormat` exported from `mistralrs-core` (spiceai/mistral.rs#52), so the llama.cpp engine reads tool calls out of generated text with the same parser as the mistral.rs engine | `crates/llms-llamacpp` fails to build | build | compile-guarded |
 | `mistral.rs`: the ring backend's collectives (`SumAllReduce`, `AllGather`) exchange over RDMA (RoCE v2) when every link of the ring has an RDMA device on both ends, and over TCP otherwise (spiceai/mistral.rs#53; the `ring` feature of `mistralrs-quant`) | A ring whose links all have RDMA sends every collective over TCP: each hop is slower, with no error | silent (perf) | **GAP** — a perf-only row; the fork's PR records the measurement |
-| `mistral.rs`: `ToolCallFormat::DeepSeekDsml` and its parser read DeepSeek-V4's DSML tool-call markup (spiceai/mistral.rs#54) | A DeepSeek-V4 reply to a request with tools comes back as DSML markup in `content`, with no tool call, from both the mistral.rs and llama.cpp engines | silent (wrong text) | **GAP** — guarded in the fork, not here: `mistralrs-core/src/tools/parsers/dsml.rs` and the cases in `mistralrs-core/src/tools/testdata/tool_call_parse_oracle.json` |
+| `mistral.rs`: `ToolCallFormat::DeepSeekDsml` and its parser read DeepSeek-V4's DSML tool-call markup (spiceai/mistral.rs#54) | A DeepSeek-V4 reply to a request with tools comes back as DSML markup in `content`, with no tool call, from both the mistral.rs and llama.cpp engines | silent (wrong text) | `crates/llms-llamacpp/src/lib.rs::tests::deepseek_v4_1_replies_read_back_as_their_encoder_was_given_them` and `::a_deepseek_reply_s_text_loses_only_the_separators_of_its_calls`; in the fork, `mistralrs-core/src/tools/parsers/dsml.rs` and the cases in `mistralrs-core/src/tools/testdata/tool_call_parse_oracle.json` |
 | `mistral.rs`: Mistral's `[THINK]…[/THINK]` reasoning tokens are a reasoning format: `TagReasoningContext::new_mistral_think` and `new_in_mistral_think_block`, `is_mistral_think_template`, and the mistral.rs engine's parser choice (spiceai/mistral.rs#58) | Magistral's and Mistral Large 4's reasoning comes back as content, `[THINK]` tags included, with `reasoning_content` empty; losing the constructors fails the build | silent (wrong text) | `mistral_reasoning_is_split_at_its_think_tokens` (`crates/llms-llamacpp/src/lib.rs`) for the llama.cpp engine; the mistral.rs engine's branch is guarded in the fork by `mistral_think_block_splits_reasoning_from_content` and `mistral_think_block_opened_by_the_prompt` |
-| `mistral.rs`: GGUF `eot_token_id` and `eom_token_id` stop generation, as `eos_token_id` does | GLM-5.3-Flash's reply runs past `<|user|>` into an invented next turn until `max_tokens` | silent (wrong text) | **GAP** |
+| `mistral.rs`: GGUF `eot_token_id` and `eom_token_id` stop generation, as `eos_token_id` does | GLM-5.3-Flash's reply runs past `<|user|>` into an invented next turn until `max_tokens` | silent (wrong text) | `crates/llms/tests/local_model_files.rs::a_gguf_s_end_of_turn_tokens_end_the_reply`, which loads a small `glm-dsa` GGUF that always writes one token, and declares that token, another one or none under each key, with the tokenizer in the GGUF and in a `tokenizer.json`. The architectures with a graph of their own (`glm-dsa`, `deepseek41`, `glm5-next`) share the code it reaches |
 | `mistral.rs`: a `distributed` build serves a single-node model, and a ring head keeps a second request queued while one runs | A model without `distributed_backend` never finishes loading in a `distributed` build, and a second request to a ring deadlocks every rank at the next all-reduce | load failure / hang | **GAP** |
 | `mistral.rs`: Gemma and Gemma 2 configs without `tie_word_embeddings` tie `lm_head` to the token embeddings, as Hugging Face's `GemmaConfig` and `Gemma2Config` default it (spiceai/mistral.rs#59) | `google/gemma-2-2b-it` and `google/gemma-2b-it`, whose `config.json` omits the key and which ship no `lm_head.weight`, fail to load with ``Missing required tensor(s) for replicated_linear at prefix `lm_head` `` | load failure | guarded in the fork, not here: `a_config_without_tie_word_embeddings_ties_lm_head_to_the_embeddings` in `models/gemma.rs` and `models/gemma2.rs`; here, `models::hf::huggingface_test_gemma_chat_completion` in the nightly `integration tests (models)` |
-| `mistral.rs`: sysinfo 0.38.4, whose available memory on macOS does not subtract compressed pages as 0.36.1 does (spiceai/mistral.rs#62) | On a Mac with much compressed memory no model loads on the CPU: `cannot fit … within 0 MB of usable capacity` | load failure | **GAP** — `local_model_files` in `crates/llms` fails only on such a machine |
+| `mistral.rs`: sysinfo 0.38.4, whose available memory on macOS does not subtract compressed pages as 0.36.1 does (spiceai/mistral.rs#62) | On a Mac with much compressed memory no model loads on the CPU: `cannot fit … within 0 MB of usable capacity` | load failure | `crates/llms/tests/local_model_files.rs::every_linked_sysinfo_counts_a_mac_s_available_memory`, which reads the versions in `Cargo.lock`, since the load fails only on such a machine |
 | `text-embeddings-inference`: Spice integration + candle re-pointing | Local embedding models fail to load | build | compile-guarded |
 | `text-embeddings-inference`: pooling/model-loading fixes | Embeddings differ from the reference implementation | silent (wrong vectors) | **GAP** |
 
@@ -1204,7 +1204,7 @@ release, follow `spiceai/README.md` in the fork.
 | Decode and prompt levers for a split model: graph slots, backend sampling, sampler reuse, RPC read pipelining and async reads, deferred and stream-queued all-reduce, prompt-sized KV padding (`LLAMA_KV_PROMPT_PAD`), `n_kv` padding past 256 cells (`LLAMA_KV_PAD`) and a BF16 NCCL all-reduce wire (`GGML_NCCL_WIRE_BF16`) (spiceai/llama.cpp#7, #8, #12, #15). Four of them are on by default for a tensor split: two graph slots, one input wait per split, the stream-queued all-reduce and deferred sends (spiceai/llama.cpp#19, carried into `spiceai-b11999` by #22). The rest stay off unless their environment variable is set | Losing a lever only loses its speed. Losing #19's defaults leaves a tensor split without the four, since Spice sets none of them: DeepSeek-V4.1 with its DSpark drafter split across three DGX Sparks decoded at 37.4–38.2 tok/s without them against 40.9–41.1 with them, at 255 RPC synchronize calls per step against 33, with the same replies | silent (perf) | `split::tensor_split_reuses_two_graph_shapes` (`crates/llama-cpp/tests/split.rs`) guards #19's default of two graph slots: a tensor split over local RPC servers going between a prompt chunk and a one-token decode reuses both graphs, and reuses none of them with one slot. **GAP** for the other levers and defaults, perf-only; see [Open gaps](#open-gaps) |
 | The RPC dispatcher reports a lost server through `GGML_STATUS_FAILED` and `ggml_backend_rpc_connection_failed`. It keeps the failed connection while a client holds it. It discards incomplete replies about operation support. The meta backend refuses a buffer if a device cannot allocate it. The scheduler fails a graph split if a failed backend prevents an in-place update or leaves an operation without a fallback (spiceai/llama.cpp#56) | A lost rank can abort the head process in the RPC dispatcher, during buffer allocation, or when the scheduler assigns a KV cache update. The build also requires `ggml_backend_rpc_connection_failed`. | crash | `distributed::a_lost_rank_fails_the_request_and_not_the_head` (`crates/llms-llamacpp/tests/distributed.rs`): rank 1 of Qwen3-0.6B split across two local ranks stops, and the head lives, fails the next request, and names rank 1 in every later request and in `health()`; in the fork, `test-rpc-lost-server` |
 | The RPC backend checks the device index before it creates a backend or buffer type (spiceai/llama.cpp#56) | An unknown device index can abort the head process | crash | `rpc::tests::rpc_rejects_an_unknown_device_and_keeps_the_served_device` (`crates/llama-cpp/src/rpc.rs`) checks both calls against a local RPC server and then uses device 0. |
-| Every RPC connection, connected or accepted, has TCP keepalive: an idle connection is probed after 60 s and fails after 6 unanswered probes 10 s apart (spiceai/llama.cpp#56) | A rank whose host stops answering without closing the connection (power loss, a network break) leaves the head's request waiting for its reply with no end | hang | **GAP** — see [Open gaps](#open-gaps); in the fork, `test-rpc-transport` checks the setting on both ends |
+| Every RPC connection, connected or accepted, has TCP keepalive: an idle connection is probed after 60 s and fails after 6 unanswered probes 10 s apart (spiceai/llama.cpp#56) | A rank whose host stops answering without closing the connection (power loss, a network break) leaves the head's request waiting for its reply with no end | hang | `split::both_ends_of_a_split_s_connection_probe_a_silent_peer` (`crates/llama-cpp/tests/split.rs`) reads the settings of both sockets of a split model's connection; in the fork, `test-rpc-transport` checks that keepalive is on, with its idle time, on both ends |
 | The meta backend's graph-slot state and its device and buffer-type registries take locks, and a freed compute buffer drops the graph split parked under it (spiceai/llama.cpp#9; the same PR's backend-sampling fix is in `llama-server`, which Spice does not run) | Two models split across nodes that load or compute on threads of their own, as each of Spice's models does, race on the registries; with graph slots on, every recreated scheduler leaves a parked split behind | crash (race) / silent (memory) | **GAP** — races, which the fork's `test-meta-graph-slots` catches under ThreadSanitizer; see [Open gaps](#open-gaps) |
 | CUDA `mul_mat_vec_q` guards its last block of rows by the rows of `dst`, so a one-token `MUL_MAT_ID` whose expert row count is not a multiple of the rows per block is computed once (spiceai/llama.cpp#11; the defect is upstream's) | On CUDA, decoding one token of such a mixture-of-experts model reads past an expert's rows and overwrites the next expert's first rows, racing that expert's own block, so its logits are wrong and differ from run to run. The models served from this fork have expert rows that are multiples of four and never reach it | silent (wrong data, CUDA only) | **GAP** — CUDA only; the fork's `test-backend-ops -o MUL_MAT_ID` case (`n_mats` 8, `n_used` 6, `m` 66, `n` 1, `k` 768) covers it; see [Open gaps](#open-gaps) |
 | RPC graphs are serialized on the head and rebuilt on a rank without an allocation per tensor: open-addressing sets and indexes replace per-tensor hash-map nodes, and the tensor vectors are reused across graphs, with the bytes sent unchanged (spiceai/llama.cpp#14) | Each graph a split model has not sent before costs more CPU to serialize on the head and to rebuild on every rank, which a prompt that needs new graphs pays before it computes | silent (perf) | **GAP** — a perf-only row; see [Open gaps](#open-gaps) |
@@ -1280,7 +1280,7 @@ row below is carried unchanged.
 | Arrow 60 (spiceai/spark-connect-rs#19) and `tonic`/`prost` 0.14 | The batches a Spark query returns are of another Arrow version than the rest of Spice | build | compile-guarded by `crates/data_components/src/spark_connect.rs`, which returns them to DataFusion |
 | A TLS endpoint is dialled with a TLS configuration — `ClientTlsConfig::new().with_native_roots()` — and `use_ssl` is exposed to ask (fork PR #7) | `Endpoint::connect` attaches no TLS configuration of its own, so without this a `use_ssl=true` endpoint is either dialled in the clear, which the server rejects, or refused by `tonic` for having no TLS configuration. Every dataset on a Databricks endpoint fails to load either way. The counterpart to the `http`-scheme row above: that one decides the scheme, this one supplies the TLS | build (the `use_ssl` accessor) + silent (connection failure) | `crates/data_components/src/spark_connect.rs::a_tls_spark_endpoint_is_dialled_with_a_tls_handshake`, which dials a listener that speaks no TLS and requires the first bytes to be a TLS handshake record. It pins that TLS is configured at all, not *which* root store was chosen — the roots a client trusts are not observable from its `ClientHello` — so `with_native_roots` itself is a **GAP**. Only test code calls the accessor, in `::a_non_tls_connection_string_resolves_to_an_http_endpoint`, so losing it fails `cargo test` rather than `cargo check` |
 | `SparkSession::set_token`, so a session's bearer token can be replaced without rebuilding it (fork PR #8) | A rotated Databricks token cannot be applied to a live session, so every session has to be torn down and rebuilt when a token refreshes | build | compile-guarded by `crates/data_components/src/spark_connect.rs`, which calls `session.set_token(Some(token))` on refresh |
-| `user_agent` replaces the library's own string rather than extending it (fork PR #10), and is also read from the connection URL's query (fork PR #9); the `;user_agent=` option Spice sends is upstream's | A Spark Connect client identifies itself to the server by user agent, and Databricks meters and attributes traffic by it. Without #10 the client sends the value followed by the library's own `os/… spark_connect_rs/…`, so it no longer matches what Spice configured. This is live on every production Databricks connection: `DatabricksSparkConnect::new_with_rate_controller` formats `user_agent=` into the connection string, `SparkSessionFactory::from_connection` keeps it in `base_options` (only `token` and `session_id` are dropped), and `render_connection` puts it back for `SparkSessionBuilder::remote` | build (the parser's fourth value, #9) + silent (attribution) | `crates/data_components/src/spark_connect.rs::a_connection_string_user_agent_replaces_the_client_default`, which reads the value back off the `ChannelBuilder` and requires the default's `_SPARK_CONNECT_RUST` marker to be *gone*. **GAP** for #10: upstream drops that marker too, and the test does not look for the appended `os/… spark_connect_rs/…`. Its control asserts that default is what appears when the option is absent, so the replacement assertion cannot be met by a builder carrying no user agent. Read through `Debug` because the value's only other appearance is the `client_type` field of an outgoing request, which needs a gRPC server to observe |
+| `user_agent` replaces the library's own string rather than extending it (fork PR #10), and is also read from the connection URL's query (fork PR #9); the `;user_agent=` option Spice sends is upstream's | A Spark Connect client identifies itself to the server by user agent, and Databricks meters and attributes traffic by it. Without #10 the client sends the value followed by the library's own `os/… spark_connect_rs/…`, so it no longer matches what Spice configured. This is live on every production Databricks connection: `DatabricksSparkConnect::new_with_rate_controller` formats `user_agent=` into the connection string, `SparkSessionFactory::from_connection` keeps it in `base_options` (only `token` and `session_id` are dropped), and `render_connection` puts it back for `SparkSessionBuilder::remote` | build (the parser's fourth value, #9) + silent (attribution) | `crates/data_components/src/spark_connect.rs::a_connection_string_user_agent_replaces_the_client_default`, which reads the value back off the `ChannelBuilder` and requires it to be exactly the configured one, with nothing appended, from the `;user_agent=` option and from the query of a URL that has no `;` options (with any, the query's is not used). Its control asserts that default is what appears when the option is absent, so the replacement assertion cannot be met by a builder carrying no user agent. Read through `Debug` because the value's only other appearance is the `client_type` field of an outgoing request, which needs a gRPC server to observe |
 
 ## tiberius
 
@@ -1291,7 +1291,7 @@ enables `tiberius`'s `rustls` feature.
 
 | Patch | What breaks if it is lost | Loss | Guard |
 |---|---|---|---|
-| Nothing reserved up front from a declared `MAX` or `XML` value length and at most 1 MiB from a declared `IMAGE`, `TEXT` or `NTEXT` length; the buffer then grows toward the declared length to at most twice the data that has arrived, or 8 elements if that is more (spiceai/tiberius#3) | A SQL Server that declares a value longer than it sends makes `spiced` reserve the declared length before any data arrives; a length the host cannot allocate aborts the process. Losing only the growth toward the declared length lets honest `VARBINARY(MAX)` values of any size, and `IMAGE` values over 1 MiB, keep up to twice their size while `spiced` holds them | silent (crash / memory) | **GAP** — the fork's `plp`, `image`, `text` and `column_data` decode tests guard it there. The decoders are private to the crate, so a guard here needs a TDS endpoint that declares more than it sends |
+| Nothing reserved up front from a declared `MAX` or `XML` value length and at most 1 MiB from a declared `IMAGE`, `TEXT` or `NTEXT` length; the buffer then grows toward the declared length to at most twice the data that has arrived, or 8 elements if that is more (spiceai/tiberius#3) | A SQL Server that declares a value longer than it sends makes `spiced` reserve the declared length before any data arrives; a length the host cannot allocate aborts the process. Losing only the growth toward the declared length lets honest `VARBINARY(MAX)` values of any size, and `IMAGE` values over 1 MiB, keep up to twice their size while `spiced` holds them | silent (crash / memory) | `crates/data_components/src/mssql/connection_manager.rs::tests::a_value_shorter_than_its_declared_length_is_read` for a `MAX` value, whose local server declares a length no host can allocate. **GAP** for `IMAGE`, `TEXT` and `NTEXT`, whose declared length is at most 4 GiB, and for the growth toward the declared length: both show only as the size of an allocation, which the fork's `plp`, `image`, `text` and `column_data` decode tests measure |
 
 ## Dependency-only forks
 
@@ -1308,7 +1308,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**104 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**96 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1332,14 +1332,10 @@ They are not equal in consequence; this is the order to close them in.
    re-cut that drops the rotation computes every token from two of three shards
    at world size 3, with no error. A guard needs either a 3-rank ring in a test
    or the collective run over a fake transport from this repo.
-3. `mistral.rs` chat-template defaults, GGUF end-of-turn tokens, the
-   `deepseek41` decode fixes, and the DSML tool-call parser — four rows. Losing the
-   first renders every template with thinking on, so DeepSeek-V4.1 returns an empty
-   `content`; losing the second lets GLM-5.3-Flash run past the end of its turn;
-   losing the third makes DeepSeek-V4.1 degenerate after a few tokens; losing the
-   fourth returns DeepSeek-V4's tool calls as markup in `content`. The fork's own
-   tests guard the third and fourth, and only run there. A guard needs a GGUF-loaded model in a test here; today's
-   evidence is the three models served on the 3-node DGX Spark cluster.
+3. `mistral.rs` `deepseek41` decode fixes, one row. Losing them makes DeepSeek-V4.1 degenerate
+   after a few tokens. The fork's own tests guard them, and only run there. A guard needs a
+   `deepseek41` GGUF small enough for a test here; today's
+   evidence is the model served on the 3-node DGX Spark cluster.
 4. `snowflake-rs` chunked JSON responses and the order of a streamed result's batches, two rows —
    a large JSON-format result comes back truncated, or a result comes back in the wrong order.
    Neither needs a Snowflake account: `SnowflakeApiBuilder::with_client` takes a client with
@@ -1387,10 +1383,9 @@ They are not equal in consequence; this is the order to close them in.
     ends. A guard needs a peer that answers a keepalive late, and one that stops part-way in a block transfer.
 12. `datafusion-ballista` shuffle-fetch clients pooled per peer (fork PR #57). Spice does not use the pool
     today, so losing it changes nothing until Spice passes an execution engine that has one.
-13. `mistral.rs` GGUF graphs for `qwen4exp`, `deepseek41` and `glm5-next`, Jinja
-   loop controls in chat templates, and single-node loads plus the ring head's
-   request queue in a `distributed` build — three rows. Each fails loudly (a load
-   error, an HTTP 500, or a hang), never with wrong text. A guard needs a GGUF of
+13. `mistral.rs` GGUF graphs for `qwen4exp`, `deepseek41` and `glm5-next`, and
+   single-node loads plus the ring head's request queue in a `distributed` build —
+   two rows. Each fails loudly (a load error or a hang), never with wrong text. A guard needs a GGUF of
    each architecture small enough for CI; today's evidence is those models served
    on the 3-node DGX Spark cluster. The same holds for `llama.cpp`'s
    `glm5-next` layer inputs for a DFlash drafter, an abort of the draft if lost,
@@ -1416,43 +1411,34 @@ They are not equal in consequence; this is the order to close them in.
    (spiceai/llama.cpp#33) would be an abort with one graph slot if lost, covered by
    the fork's `test-meta-shared-views`; a guard here would need a model split by
    tensor across devices, and Spice's default of two graph slots does not reach it.
-   Its TCP keepalive on RPC connections (spiceai/llama.cpp#56) would leave a request to a
-   split whose rank's host stopped answering, without closing the connection, waiting with
-   no end if lost. The fork's `test-rpc-transport` checks the setting on both ends; a guard
-   here would need a peer that stops answering with its socket open, which needs root to
-   simulate.
-   The same holds for `mistral.rs`'s sysinfo 0.38.4 (spiceai/mistral.rs#62): without it a model that runs on the CPU
-   of a Mac with much compressed memory fails to load, which a guard here would need such a Mac for.
-14. `tiberius`'s bound on the memory reserved up front from a declared `MAX`,
-    `XML`, `IMAGE`, `TEXT` or `NTEXT` value length has no guard here at all:
-    losing it lets a declared length reserve that much memory before any data
-    arrives. The fork's decode tests guard it there; a guard here needs a TDS
-    endpoint that declares more than it sends.
+14. `tiberius`'s bound on the memory reserved up front from a declared `IMAGE`,
+    `TEXT` or `NTEXT` value length, and every value's growth toward its declared
+    length, one row in part. Losing either costs memory while the value is held. The
+    fork's decode tests guard both; a guard here needs a memory measurement around the query.
 
-18. `clickhouse-rs` bounds on data packets and compressed frames — losing them lets a
-   ClickHouse server declare a temporary table name, row count, value length, offset
-   or decoded size that aborts `spiced` on its allocation. A guard needs a local
-   server that answers a query with a crafted data packet or compressed frame: the
-   refusals show as a protocol error, and the 1 MiB reservation needs a memory
-   measurement around the query. The `read_string` limit is guarded.
+15. `clickhouse-rs` bounds on compressed frames, and the 1 MiB reservation and the trim of
+   a loaded column, one row in part. Losing them lets a ClickHouse server declare a
+   decoded size or a row count that aborts `spiced` on its allocation. A guard needs a
+   local server that answers with a crafted compressed frame, and a memory measurement
+   around the query. The refusals in an uncompressed block and the `read_string` limit are guarded.
 
-19. `vortex` one-shot result channels on the single-runtime path and for segment reads, two rows —
+16. `vortex` one-shot result channels on the single-runtime path and for segment reads, two rows —
     a cancelled query can crash `spiced`, the hazard `crates/cayenne/tests/vortex_task_cancellation.rs`
     guards for tasks spawned on Tokio. That test reaches neither: Spice does not use the
     single runtime, so a guard for it needs the same test on that runtime, and one for segment
     reads needs reads cancelled after their first poll, under load.
-20. `snowflake-rs` async query responses, and `spark-connect-rs` trusting the
+17. `snowflake-rs` async query responses, and `spark-connect-rs` trusting the
     operating system's root certificates, two rows. Losing the first fails every long-running
     Snowflake query, and hides the message of an error that carries no `queryId` or `sqlState`; a
     guard needs the middleware of the `snowflake-rs` item above. Losing the second
     can fail a TLS connection whose certificate authority only the operating system trusts, as behind
     a proxy with a private one. That a Spark endpoint is dialled over TLS at all is guarded; a guard
     for the roots needs a TLS server whose authority is only in the operating system's store.
-21. `datafusion-federation` moving `UNNEST` columns to the remote table's name (PRs #21 and #28), one row:
+18. `datafusion-federation` moving `UNNEST` columns to the remote table's name (PRs #21 and #28), one row:
     a query over a dataset named differently from its source table names a relation the source does not
     have. A guard needs a federated `UNNEST` over such a dataset whose SQL differs without the patch; the
     general rewrite of names already covers a plain `UNNEST` of a column.
-22. `datafusion-table-providers` connections, schemas and generated SQL, eight rows:
+19. `datafusion-table-providers` connections, schemas and generated SQL, eight rows:
     - queries after the first one on a stopped PostgreSQL server fail as fast (PR #140), one row in part: with
       the pool's own retry on, each waits longer than the last. A guard needs several queries in a row.
     - an ADBC query that returns two columns of one name keeps both in its schema (PR #146), one row in part.
@@ -1472,7 +1458,7 @@ They are not equal in consequence; this is the order to close them in.
 
 **Security.** Queries answer as before; what is lost is protection:
 
-23. `datafusion-ballista` metadata, such as an API key, on the calls of Ballista's own client to a
+20. `datafusion-ballista` metadata, such as an API key, on the calls of Ballista's own client to a
     scheduler (fork PR #3, upstream's now). Spice does not use that client, and its executors dial the
     scheduler without the interceptor, so there is no behaviour of ours to assert on. Losing the TLS
     settings fails the build, and their use by a shuffle fetch is guarded.
@@ -1480,17 +1466,17 @@ They are not equal in consequence; this is the order to close them in.
 **Blocked, not merely undone.** These have been looked at and cannot be closed by
 writing a test; each says what would unblock it:
 
-25. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
+21. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
    that counts registered splits; a guard here needs the same count through the
    scan the opener builds, which the opener does not expose.
-26. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
+22. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
    there is no behaviour of ours to assert on. The same holds for the volatility of a `datafusion`
    `CREATE FUNCTION` function: nothing here registers a function factory. And for three `datafusion-ballista`
    rows: jobs refused while the scheduler shuts down, which needs Spice to drain its scheduler; the
    in-memory shuffle output removed when a job succeeds, which needs an executor that serves the
    scheduler's calls instead of polling; and the status loop that stops on a closed channel, which
    `poll_loop` keeps open.
-27. The patches only the SQLite accelerator reached, removed in v2.5 (six rows):
+23. The patches only the SQLite accelerator reached, removed in v2.5 (six rows):
    `rusqlite` `bundled-decimal`, the `sea-query` SQLite decimal declared type, and
    `datafusion-table-providers`' `SQLite` row reader (PR #87), interval rewrite (PR #88),
    `Unnest` refusal (PR #105) and nested columns stored as JSON (PR #90). Nothing in this
@@ -1499,7 +1485,7 @@ writing a test; each says what would unblock it:
 
 **Reported late rather than wrongly.** The right answer, after an avoidable wait:
 
-28. `async-openai` a 404 ends the retry loop instead of being retried — a mistyped
+24. `async-openai` a 404 ends the retry loop instead of being retried — a mistyped
    `endpoint` is retried through the whole backoff budget before reporting, so a
    configuration error looks like a slow provider. What changes is *when* the
    error arrives, and asserting that is a timing test.
@@ -1507,19 +1493,15 @@ writing a test; each says what would unblock it:
 **Diagnostics only.** The query is unaffected; what is lost is the ability to see
 how it ran:
 
-29. `datafusion-ballista` distributed `EXPLAIN ANALYZE` (fork PR #34, now
+25. `datafusion-ballista` distributed `EXPLAIN ANALYZE` (fork PR #34, now
    upstream's; `EXPLAIN FORMAT TREE` is not carried) — only the planner of Ballista's own client builds
    it, and Spice does not use that planner, so there is no behaviour of ours to assert on. Plain `EXPLAIN`
    is guarded through the cluster harness.
-30. `datafusion` renaming an expression that already has an alias, and `spark-connect-rs` sending only
-    the configured user agent (fork PR #10), and `datafusion`'s `GROUP BY` error, three rows. Losing the first shows two aliases in
+26. `datafusion` renaming an expression that already has an alias, and its `GROUP BY` error, two rows. Losing the first shows two aliases in
     `EXPLAIN`, as in `count(Int64(1)) AS count(*) AS count`; a guard needs a check of what
-    `Expr::alias` returns. Losing the second appends the library's own `os/… spark_connect_rs/…`, so
-    Databricks attributes the traffic to another client string than the one Spice configured.
-    `a_connection_string_user_agent_replaces_the_client_default` passes either way; a guard needs it
-    to require exactly the configured value. Losing the third names a wildcard in the error of a query
+    `Expr::alias` returns. Losing the second names a wildcard in the error of a query
     that has none; a guard needs an assertion on that text.
-31. `datafusion-table-providers` text that explains a query, one row. A PostgreSQL error shows the
+27. `datafusion-table-providers` text that explains a query, one row. A PostgreSQL error shows the
     server's own message instead of `db error`; a guard needs an error whose text differs without the patch.
 
 **Performance only.** A lost patch here costs throughput, not correctness. These are
@@ -1528,7 +1510,7 @@ the scheduled TPC-H/TPC-DS jobs), which already trend these numbers over time an
 will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
-32. `vortex` OnPair `LIKE` on the codes, a sample's winner
+28. `vortex` OnPair `LIKE` on the codes, a sample's winner
     compressed once and a dictionary run's search on the CPU pool;
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
     `mistral.rs` `deepseek41` and `glm5-next` decode kernels (spiceai/mistral.rs#49), which
@@ -1564,10 +1546,9 @@ without becoming a flaky timing test:
     (the `status by path` query of `crates/cayenne/benches/json_key_logs_queries.rs`;
     spiceai/datafusion#325).
 
-33. Seven rows not to leave to those suites: a test here could see the loss without timing anything,
+29. Six rows not to leave to those suites: a test here could see the loss without timing anything,
     in a plan, an estimate or a count:
-    - `arrow-rs`, two rows: `get_byte_ranges` coalescing, without which a scan issues one request per
-      column chunk, needs the requests counted in the recording store of the version-pinning tests; the
+    - `arrow-rs`, one row: the
       column-index and offset-index policies applied one at a time, without which a read can skip fewer
       pages, needs a read that asks for one index on a reader told to preload the other. No Spice path
       sets the two apart today.
@@ -1583,7 +1564,7 @@ without becoming a flaky timing test:
 **Unoptimised builds only.** No query answers anything differently; what is lost
 is stack headroom in a debug build (release builds were not measured):
 
-34. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
+30. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
     it keeps the unparser's opt-level-0 frame from growing with #233 and #234, which
     without it push the fork's `roundtrip_statement` past the 2 MiB default test
     thread (it needs 2,112 KiB without the refactor, 1,984 KiB with it). This repo's
