@@ -11024,6 +11024,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ingest-wal"
+version = "2.5.0-unstable"
+dependencies = [
+ "snafu",
+ "tempfile",
+ "tokio",
+ "twox-hash",
+ "uuid 1.23.2",
+]
+
+[[package]]
 name = "inherent"
 version = "1.0.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"

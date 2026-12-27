@@ -1,0 +1,21 @@
+[package]
+description = "A write-ahead log on a local directory with group commit: checksummed, numbered records in preallocated, reused segment files"
+edition.workspace = true
+homepage.workspace = true
+license-file.workspace = true
+name = "ingest-wal"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+snafu.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+twox-hash.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

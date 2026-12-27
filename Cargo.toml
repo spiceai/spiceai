@@ -47,6 +47,7 @@ members = [
     "crates/redact",
     "crates/google-genai",
     "crates/hash-index",
+    "crates/ingest-wal",
     "crates/huggingface-hub",
     "crates/key-index",
     "crates/llama-cpp",
