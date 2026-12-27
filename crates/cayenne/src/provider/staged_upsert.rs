@@ -448,7 +448,7 @@ pub struct PreparedTxnCommit {
     /// The deferred on-conflict publish (trunk's `durable_payload` model): its
     /// `durable_payload` carries the delete-vector files, protected-snapshot
     /// sequence, inline tombstone, and deferred flips, applied in the shared
-    /// transaction by [`Self::apply_in_txn`]. Its `Drop` cleans up the staged
+    /// transaction as [`Self::catalog_publication`]. Its `Drop` cleans up the staged
     /// deletion-vector files unless [`Self::mark_committed`] disarms it.
     publish: super::on_conflict::PreparedOnConflictDeletionPublish,
     /// The staged files' manifest rows, named in the shared commit that makes

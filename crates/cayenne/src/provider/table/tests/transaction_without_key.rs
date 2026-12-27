@@ -355,7 +355,7 @@ async fn a_publication_into_a_replaced_snapshot_is_refused() {
 }
 
 /// The stored row count covers the rows from before a restart as well as those a
-/// transaction adds after it, and is not exact until those are counted.
+/// transaction adds after it, and the transaction's commit marks it inexact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transaction_after_a_restart_adds_to_the_stored_row_count() {
     const NAME: &str = "counted";
