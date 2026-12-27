@@ -17,22 +17,31 @@ limitations under the License.
 //! Unscored matching for `text_match`: the rows of each live file that match
 //! a query, read file by file.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
+use roaring::RoaringBitmap;
 use tantivy::tokenizer::TextAnalyzer;
 
-use super::candidates::find_candidates;
-use super::postings::{candidate_rows, read_postings};
-use super::{Result, RunHeaderCache, RunObject, SearchRequest, Snapshot, count_live_rows, plan};
+use super::candidates::{PhraseCounts, find_candidates};
+use super::plan::Plan;
+use super::postings::{DecodeShape, FilePostings, FileRead, Scoring, load_file_then, plan_reads};
+use super::row_sets::{Matched, evaluate};
+use super::{
+    Error, Result, RunHeaderCache, RunObject, SearchRequest, Snapshot, count_live_rows, plan,
+};
 
-/// A row that matches a query: its table-relative file and physical row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MatchedRow {
+/// The rows of one data file that match a query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileMatches {
     /// Table-relative data file path.
     pub file: String,
-    /// Physical row number in the file.
-    pub row: u64,
+    /// Physical row numbers in the file. Never empty.
+    pub rows: RoaringBitmap,
 }
 
 const DEFAULT_MATCH_BATCH_SIZE: NonZeroUsize = match NonZeroUsize::new(16_384) {
@@ -45,15 +54,33 @@ const DEFAULT_READ_CONCURRENCY: NonZeroUsize = match NonZeroUsize::new(16) {
     None => panic!("the default read concurrency is nonzero"),
 };
 
+const DEFAULT_INDEX_READ_BYTES: NonZeroUsize = match NonZeroUsize::new(1 << 20) {
+    Some(bytes) => bytes,
+    None => panic!("the default index read size is nonzero"),
+};
+
+const DEFAULT_EAGER_POSITIONS_BYTES: NonZeroUsize = match NonZeroUsize::new(1 << 20) {
+    Some(bytes) => bytes,
+    None => panic!("the default eager positions size is nonzero"),
+};
+
 /// Tuning for [`matches`] and [`search`](super::search).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextSearchConfig {
-    /// Candidate rows per position read in [`matches`]. Larger than the scored search's batch
-    /// because [`matches`] reads no row lengths, so each batch costs at most one round trip,
-    /// for the positions of its phrase candidates.
+    /// Rows per position read in [`matches`], among the rows that only phrase positions can
+    /// decide. Larger than the scored search's batch because [`matches`] reads no row
+    /// lengths, so each batch costs one round trip, for the positions of its rows.
     pub match_batch_size: NonZeroUsize,
-    /// Object reads in flight at once while run headers and postings are read.
+    /// Object reads in flight at once while run headers, dictionary blocks and postings are
+    /// read. [`matches`] also reads and decodes up to this many files ahead of the file it
+    /// matches.
     pub read_concurrency: NonZeroUsize,
+    /// A phrase term's POSITIONS slice up to this size is read in the same request as its
+    /// ROWS slice. A larger slice is read later, only for the blocks that hold candidates.
+    pub eager_positions_bytes: NonZeroUsize,
+    /// Bytes of a run read first to find the end of its dictionary index. Most indexes end
+    /// within this read; a longer one takes a second read.
+    pub index_read_bytes: NonZeroUsize,
 }
 
 impl Default for TextSearchConfig {
@@ -61,14 +88,16 @@ impl Default for TextSearchConfig {
         Self {
             match_batch_size: DEFAULT_MATCH_BATCH_SIZE,
             read_concurrency: DEFAULT_READ_CONCURRENCY,
+            eager_positions_bytes: DEFAULT_EAGER_POSITIONS_BYTES,
+            index_read_bytes: DEFAULT_INDEX_READ_BYTES,
         }
     }
 }
 
-/// The rows that match `request.query`, unscored, in file and row order, up to
-/// `request.limit`. It accepts the same query syntax as [`search`](super::search) and returns the same
-/// rows, but reads no row lengths and computes no scores, so a query of terms only reads
-/// nothing after the postings.
+/// The rows that match `request.query`, unscored, per file in file path order, up to
+/// `request.limit` rows in all. It accepts the same query syntax as [`search`](super::search)
+/// and returns the same rows, but reads no row lengths and computes no scores, so a query of
+/// terms only reads nothing after the postings.
 ///
 /// # Errors
 /// As for [`search`](super::search).
@@ -80,7 +109,50 @@ pub async fn matches(
     analyzer: &mut TextAnalyzer,
     request: &SearchRequest<'_>,
     config: &TextSearchConfig,
-) -> Result<Vec<MatchedRow>> {
+) -> Result<Vec<FileMatches>> {
+    if request.limit == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(plan) =
+        plan_matches(store, headers, runs, snapshot, analyzer, request, config).await?
+    else {
+        return Ok(Vec::new());
+    };
+    let files = plan.files().map(str::to_owned).collect();
+    let mut stream = plan.stream(
+        store,
+        runs,
+        files,
+        Arc::new(|_: &str| true),
+        config.read_concurrency.get(),
+    );
+    let mut matched = Matches {
+        files: Vec::new(),
+        remaining: request.limit,
+    };
+    while let Some(file) = stream.try_next().await? {
+        if matched.add(&file.file, file.rows) {
+            break;
+        }
+    }
+    Ok(matched.files)
+}
+
+/// Plan a `text_match` once over `snapshot`: read the run headers and dictionaries, and list
+/// what to read of every live file that can match. `None` when the query matches nothing.
+/// `request.limit` is not used: [`MatchPlan::stream`] returns every match of its files.
+///
+/// # Errors
+/// As for [`search`](super::search), for errors before any posting is read.
+pub async fn plan_matches(
+    store: &dyn ObjectStore,
+    headers: &RunHeaderCache,
+    runs: &[RunObject],
+    snapshot: &Snapshot<'_>,
+    analyzer: &mut TextAnalyzer,
+    request: &SearchRequest<'_>,
+    config: &TextSearchConfig,
+) -> Result<Option<MatchPlan>> {
     let Some(mut plan) = plan::plan(
         request.query,
         request.column,
@@ -88,35 +160,201 @@ pub async fn matches(
         analyzer,
     )?
     else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    if request.limit == 0 {
-        return Ok(Vec::new());
-    }
     count_live_rows(snapshot)?;
-    let files = read_postings(store, headers, runs, snapshot, &mut plan, config).await?;
-    let mut matched = Vec::new();
-    for (name, file) in &files {
-        let path = &runs[file.run_id].path;
-        let mut rows = candidate_rows(file, &plan);
-        loop {
-            let batch = rows
-                .by_ref()
-                .take(config.match_batch_size.get())
-                .collect::<Vec<_>>();
-            if batch.is_empty() {
-                break;
-            }
-            for hit in find_candidates(store, path, file, &plan, &batch, None).await? {
-                matched.push(MatchedRow {
-                    file: name.clone(),
-                    row: hit.row,
-                });
-                if matched.len() == request.limit {
-                    return Ok(matched);
+    let (reads, shape) = plan_reads(
+        store,
+        headers,
+        runs,
+        snapshot,
+        &mut plan,
+        config,
+        Scoring::Unscored,
+    )
+    .await?;
+    Ok(Some(MatchPlan {
+        plan: Arc::new(plan),
+        shape: Arc::new(shape),
+        reads: reads
+            .into_iter()
+            .map(|read| (read.name().to_owned(), read))
+            .collect(),
+        match_batch_size: config.match_batch_size.get(),
+    }))
+}
+
+/// A `text_match` planned once over a snapshot: what to read of every live file that can
+/// match. Parts of a scan stream the matches of their own files from one plan.
+pub struct MatchPlan {
+    plan: Arc<Plan>,
+    shape: Arc<DecodeShape>,
+    /// By file path. A file that cannot match is not here.
+    reads: BTreeMap<String, FileRead>,
+    match_batch_size: usize,
+}
+
+impl MatchPlan {
+    /// The files that can match, in path order.
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        self.reads.keys().map(String::as_str)
+    }
+
+    /// The matches of `files`, in that order. Up to `concurrency` files are read and decoded
+    /// ahead of the file the stream returns. `keep` is asked for each file just before its
+    /// read starts, so a caller can rule out later files with what it learned from earlier
+    /// ones. Files that `keep` rules out, files not in [`Self::files`], and files without a
+    /// match are left out. Dropping the stream stops the reads.
+    pub fn stream<'a>(
+        &'a self,
+        store: &'a dyn ObjectStore,
+        runs: &'a [RunObject],
+        files: Vec<String>,
+        keep: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+        concurrency: usize,
+    ) -> BoxStream<'a, Result<FileMatches>> {
+        // Futures are built up front: a stream whose closure borrows `store` makes callers'
+        // futures fail `Send` inside `async_trait`.
+        let loads = files
+            .into_iter()
+            .filter_map(|name| self.reads.get(&name).cloned())
+            .map(move |read| {
+                let keep = Arc::clone(&keep);
+                async move {
+                    if !keep(read.name()) {
+                        return Ok(None);
+                    }
+                    let path = &runs[read.run_id()].path;
+                    let plan = Arc::clone(&self.plan);
+                    let decided =
+                        load_file_then(store, path, read, Arc::clone(&self.shape), move |file| {
+                            Ok(decide(file, &plan))
+                        })
+                        .await?;
+                    let (file, rows) = self.verify(store, runs, decided).await?;
+                    Ok::<_, Error>((!rows.is_empty()).then_some(FileMatches { file, rows }))
                 }
+            })
+            .collect::<Vec<_>>();
+        futures::stream::iter(loads)
+            .buffered(concurrency.max(1))
+            .try_filter_map(|file| std::future::ready(Ok(file)))
+            .boxed()
+    }
+
+    /// A file's matching rows: the decided rows, and the unsure rows whose phrases match.
+    async fn verify(
+        &self,
+        store: &dyn ObjectStore,
+        runs: &[RunObject],
+        decided: Decided,
+    ) -> Result<(String, RoaringBitmap)> {
+        match decided {
+            Decided::Rows { name, rows } => Ok((name, rows)),
+            // Only the rows that a phrase decides read positions, a batch at a time.
+            Decided::Unsure {
+                file,
+                yes: mut rows,
+                unsure,
+            } => {
+                let path = &runs[file.run_id].path;
+                let mut unsure = unsure.iter().map(u64::from);
+                loop {
+                    let batch = unsure
+                        .by_ref()
+                        .take(self.match_batch_size)
+                        .collect::<Vec<_>>();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for hit in find_candidates(
+                        store,
+                        path,
+                        &file,
+                        &self.plan,
+                        &batch,
+                        None,
+                        PhraseCounts::First,
+                    )
+                    .await?
+                    {
+                        rows.insert(u32::try_from(hit.row).map_err(|_| Error::Overflow)?);
+                    }
+                }
+                Ok((file.name, rows))
             }
         }
     }
-    Ok(matched)
+}
+
+/// A file's rows as the posting lists decide them.
+enum Decided {
+    /// Every matching row.
+    Rows { name: String, rows: RoaringBitmap },
+    /// Rows in `yes` match; rows in `unsure` match only if their phrases do.
+    Unsure {
+        file: Box<FilePostings>,
+        yes: RoaringBitmap,
+        unsure: RoaringBitmap,
+    },
+}
+
+/// Evaluate `plan` on `file` by set operations. The postings are dropped unless a phrase
+/// needs them.
+fn decide(file: FilePostings, plan: &Plan) -> Decided {
+    let (yes, unsure) = {
+        let universe = file.universe();
+        match evaluate(&plan.expr, plan, &file, &universe) {
+            Matched::Sure(rows) => (rows.into_rows(&universe).into_owned(), None),
+            Matched::Unsure { yes, possible } => {
+                let yes = yes.into_rows(&universe).into_owned();
+                let mut unsure = possible.into_rows(&universe).into_owned();
+                unsure -= &yes;
+                (yes, Some(unsure))
+            }
+        }
+    };
+    match unsure {
+        Some(unsure) if !unsure.is_empty() => Decided::Unsure {
+            file: Box::new(file),
+            yes,
+            unsure,
+        },
+        _ => Decided::Rows {
+            name: file.name,
+            rows: yes,
+        },
+    }
+}
+
+/// Matched rows per file, up to a limit in all.
+struct Matches {
+    files: Vec<FileMatches>,
+    /// Rows the limit still allows.
+    remaining: usize,
+}
+
+impl Matches {
+    /// Add a file's matched rows, cut to the limit; whether the limit is reached.
+    fn add(&mut self, file: &str, mut rows: RoaringBitmap) -> bool {
+        let remaining = u64::try_from(self.remaining).unwrap_or(u64::MAX);
+        if rows.len() > remaining {
+            // `select(n)` is the row of rank `n`: the first row past the limit.
+            if let Some(first_cut) = u32::try_from(remaining)
+                .ok()
+                .and_then(|rank| rows.select(rank))
+            {
+                rows.remove_range(first_cut..);
+            }
+        }
+        let added = usize::try_from(rows.len()).unwrap_or(usize::MAX);
+        self.remaining = self.remaining.saturating_sub(added);
+        if !rows.is_empty() {
+            self.files.push(FileMatches {
+                file: file.to_owned(),
+                rows,
+            });
+        }
+        self.remaining == 0
+    }
 }
