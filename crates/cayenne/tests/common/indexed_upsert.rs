@@ -214,7 +214,7 @@ pub async fn commit(table: &Arc<CayenneTableProvider>, batch: RecordBatch) -> Te
     let token = table.transaction_write_token().await;
     txn.register(
         table.table_id().to_string(),
-        token,
+        token.clone(),
         table.clone_for_write_operations(),
     );
     let staged = table

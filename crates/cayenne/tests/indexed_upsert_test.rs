@@ -217,12 +217,12 @@ async fn indexed_upsert_conflicting_transactions_preserve_one_version() -> TestR
     for txn in [&a, &b] {
         txn.register(
             table.table_id().to_string(),
-            token,
+            token.clone(),
             table.clone_for_write_operations(),
         );
     }
     let first = table
-        .begin_staged_upsert_occ(token, stream(rows(&[(1, 11)])), 1)
+        .begin_staged_upsert_occ(token.clone(), stream(rows(&[(1, 11)])), 1)
         .await?;
     a.set_staged(table.table_id(), first);
     let second = table
