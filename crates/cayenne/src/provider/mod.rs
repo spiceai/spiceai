@@ -97,6 +97,7 @@ mod finish_when_dropped;
 mod first_load_pk;
 pub(crate) mod fsync_tier;
 pub(crate) mod hand_over;
+pub(crate) mod held_rows;
 pub(crate) mod inline_flush;
 pub(crate) mod inlined_cache;
 pub(crate) mod key_conflicts;
@@ -167,6 +168,7 @@ pub use compaction::{
 };
 pub use context::CayenneContext;
 pub use hand_over::WritePermit;
+pub use held_rows::{HeldRows, INGEST_LOG_CHECKPOINT};
 pub use inline_flush::{InlineFlushHold, InlineFlushStep};
 pub use mem_tier::SlotAdvancer;
 pub use mem_tier_budget::{
@@ -200,7 +202,7 @@ pub use table::{
     BeforeBatch, CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder,
     FileDeletionHold, IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath,
     LookupIndexSnapshotHold, PartlyVisibleBatch, PreparedAppendSnapshotPublish, ScanViewReuse,
-    SnapshotDirPins, replica_lags, sort_fits_one_merge,
+    SnapshotDirPins, commit_lags, replica_lags, sort_fits_one_merge,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{

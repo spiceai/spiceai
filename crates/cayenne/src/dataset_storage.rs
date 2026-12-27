@@ -477,6 +477,22 @@ impl DatasetStorage {
         self.local_root.is_some()
     }
 
+    /// The dataset's folder on this host, for a dataset in an object-native
+    /// location that is a local directory: the directory its data path and
+    /// its log are in. `None` for a location in a bucket or in memory, and
+    /// for a data path outside the location.
+    #[must_use]
+    pub fn local_dataset_folder(&self) -> Option<std::path::PathBuf> {
+        if !self.in_location {
+            return None;
+        }
+        let recorded = url::Url::parse(&self.table_path).ok()?;
+        if recorded.scheme() != "file" {
+            return None;
+        }
+        Some(recorded.to_file_path().ok()?.parent()?.to_path_buf())
+    }
+
     /// The URL the store is registered under: `cayenne://<id>/`.
     #[must_use]
     pub fn url(&self) -> &url::Url {

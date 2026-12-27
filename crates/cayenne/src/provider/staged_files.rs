@@ -216,6 +216,7 @@ use snafu::ensure;
 
 use super::column_stats::ColumnStatsAccumulator;
 use super::delta_encoding::WritePolicy;
+use super::held_rows::{HeldRows, INGEST_LOG_CHECKPOINT};
 use super::table::{
     CayenneTableProvider, EncodeFanOut, RecordedInlineAppend, record_cayenne_write_phase,
 };
@@ -243,6 +244,10 @@ const STAGED_SLICE_ACTIVITY_KEY: &str = "spice_sys_staged_slice_activity";
 /// its checkpoints ([`StagedCheckpoint`]): the furthest position committed
 /// for each name, one counter per name.
 const STAGED_CHECKPOINTS_KEY: &str = "spice_sys_staged_checkpoints";
+
+/// The directory of a dataset's ingest write-ahead log, in the dataset's
+/// folder ([`CayenneTableProvider::ingest_log_dir`]).
+const INGEST_LOG_DIR: &str = "ingest-wal";
 
 /// The bookkeeping key, before `/<dataset>`, under which a dataset's log keeps
 /// its retirement mark ([`RETIRED_BEFORE`]).
@@ -421,6 +426,18 @@ impl CheckpointStep {
     fn name(&self) -> &str {
         let [(name, _)] = &self.counter;
         name
+    }
+
+    /// The writes of the dataset's ingest log the step commits: those past
+    /// the first position through the second. `None` for another source's.
+    fn ingest_log_writes(&self) -> Option<(u64, u64)> {
+        let [(name, position)] = &self.counter;
+        (name == INGEST_LOG_CHECKPOINT).then(|| {
+            (
+                u64::try_from(self.after).unwrap_or(0),
+                u64::try_from(*position).unwrap_or(0),
+            )
+        })
     }
 }
 
@@ -1244,6 +1261,14 @@ enum RecordKind {
 impl AcceptedBatch {
     /// What the batch adds to a record; `None` for a batch of no rows, which
     /// only moves its slice's position.
+    /// The writes of the dataset's ingest log the batch commits
+    /// ([`CheckpointStep::ingest_log_writes`]).
+    fn ingest_log_writes(&self) -> Option<(u64, u64)> {
+        self.checkpoint
+            .as_ref()
+            .and_then(CheckpointStep::ingest_log_writes)
+    }
+
     fn record_kind(&self) -> Option<RecordKind> {
         if self.rows == 0 {
             None
@@ -3304,6 +3329,19 @@ impl CayenneTableProvider {
             self,
             buffered.iter().any(|(_, batch, _)| batch.inline.is_some()),
         );
+        // A scan lists a batch's data files once this commit is accepted,
+        // ahead of their publish below: one that does reads the batch's
+        // writes from them, not from the dataset's held rows.
+        if let Some(held) = self.held_rows() {
+            for (_, batch, _) in &buffered {
+                if batch.inline.is_none()
+                    && let Some((after, position)) = batch.ingest_log_writes()
+                    && let Some((file, _)) = batch.files.first()
+                {
+                    held.committing(after, position, file.clone());
+                }
+            }
+        }
         let commit_started = Instant::now();
         let flushed = receipts
             .within(self.catalog().commit_pending_for(self.table_id()))
@@ -3347,7 +3385,14 @@ impl CayenneTableProvider {
                     }
                     published.push((reply, batch, reserved_delta));
                 }
-                Err(error) => recorded.answers.push((reply, Err(error))),
+                Err(error) => {
+                    if let Some(held) = self.held_rows()
+                        && let Some((_, position)) = batch.ingest_log_writes()
+                    {
+                        held.not_committed(position);
+                    }
+                    recorded.answers.push((reply, Err(error)));
+                }
             }
         }
         match &flushed {
@@ -3393,6 +3438,14 @@ impl CayenneTableProvider {
         let inline_published = self
             .publish_inline_appends_under_held_fence(appended, !published_files)
             .await;
+        if let Some(position) = published
+            .iter()
+            .filter_map(|(_, batch, _)| batch.ingest_log_writes())
+            .map(|(_, position)| position)
+            .max()
+        {
+            self.publish_held_rows_under_held_fence(position);
+        }
         inline_publish.disarm();
         // As an inline append does: the feed may wait for the applier, so it
         // runs under the write lock alone.
@@ -3688,7 +3741,7 @@ impl CayenneTableProvider {
     }
 
     /// The key under which the dataset's log keeps its checkpoints.
-    fn staged_checkpoints_key(&self) -> String {
+    pub(super) fn staged_checkpoints_key(&self) -> String {
         format!("{STAGED_CHECKPOINTS_KEY}/{}", self.table_name())
     }
 
@@ -4081,6 +4134,33 @@ impl CayenneTableProvider {
     #[must_use]
     pub fn stages_files(&self) -> bool {
         self.ensure_stages_files().is_ok()
+    }
+
+    /// Where the dataset's ingest write-ahead log lies, for a table that can
+    /// keep one: it takes staged batches, and the dataset's folder is a local
+    /// directory, where the log lies beside the data path.
+    pub(super) fn ingest_log_place(&self) -> Option<std::path::PathBuf> {
+        if !self.stages_files() {
+            return None;
+        }
+        let folder = self.dataset_storage()?.local_dataset_folder()?;
+        Some(folder.join(INGEST_LOG_DIR))
+    }
+
+    /// The dataset's ingest write-ahead log, on the instance that writes the
+    /// dataset: its directory, and where the rows of the writes acknowledged
+    /// from it are held for queries until they commit. A stager appends a
+    /// write to the log and holds its rows by its position there before it
+    /// answers it, then commits it in a staged batch whose checkpoint
+    /// ([`StagedCheckpoint`], named [`INGEST_LOG_CHECKPOINT`]) covers that
+    /// position.
+    #[must_use]
+    pub fn ingest_log(&self) -> Option<(std::path::PathBuf, Arc<HeldRows>)> {
+        if !self.writes_dataset() {
+            return None;
+        }
+        let held = self.held_rows()?;
+        Some((self.ingest_log_place()?, Arc::clone(held.rows())))
     }
 
     /// Refuse a table whose appends cannot be staged on one instance and

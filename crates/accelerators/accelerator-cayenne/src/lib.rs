@@ -1086,6 +1086,25 @@ pub fn register_cayenne_telemetry() {
         })
         .build();
 
+    // --- Ingest logs: how long the oldest acknowledged export of a dataset has
+    // waited for its commit. Only a dataset whose exports are acknowledged at an
+    // ingest log reports, so the series is absent for every other dataset.
+    let _ = meter
+        .u64_observable_gauge("dataset_acceleration_commit_lag_ms")
+        .with_description(
+            "Age of the oldest export acknowledged at the dataset's ingest log and not yet committed; 0 when none waits.",
+        )
+        .with_unit("ms")
+        .with_callback(|obs| {
+            for (dataset, lag) in cayenne::commit_lags() {
+                obs.observe(
+                    u64::try_from(lag.as_millis()).unwrap_or(u64::MAX),
+                    &[opentelemetry::KeyValue::new("dataset", dataset)],
+                );
+            }
+        })
+        .build();
+
     // --- Process-global encode-concurrency budget ---
     let _ = meter
         .u64_observable_gauge("cayenne_encode_permits_available")
@@ -9250,6 +9269,7 @@ mod tests {
                     1,
                     data_accelerator_api::store::StageBatchAs::EngineChoice,
                     usize::MAX,
+                    None,
                 )
                 .await
                 .expect("stage a batch through the registered table")

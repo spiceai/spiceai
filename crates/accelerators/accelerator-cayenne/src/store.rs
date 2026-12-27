@@ -19,7 +19,7 @@ limitations under the License.
 use std::any::Any;
 use std::sync::Arc;
 
-use arrow::array::ArrayRef;
+use arrow::array::{ArrayRef, RecordBatch};
 use arrow_schema::SchemaRef;
 use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, WideningPlan, classify};
 use async_trait::async_trait;
@@ -27,8 +27,9 @@ use cayenne::CayenneTransaction;
 use cayenne::{CayenneStagedAppend, CayenneTableProvider, transform_schema_for_vortex};
 use data_accelerator_api::store::BoxError;
 use data_accelerator_api::{
-    AcceleratedStore, AccelerationSource, EngineTransaction, PublishOutcome, StageBatchAs,
-    StagedAppend, StagedBatch, StagedBatchForm, StagedRowsBound, TransactionCommitError,
+    AcceleratedStore, AccelerationSource, EngineTransaction, HeldRows, IngestLogHome,
+    PublishOutcome, StageBatchAs, StagedAppend, StagedBatch, StagedBatchForm, StagedCheckpoint,
+    StagedRowsBound, TransactionCommitError,
 };
 use datafusion::catalog::TableProvider;
 use datafusion::common::Statistics;
@@ -116,8 +117,9 @@ impl AcceleratedStore for CayenneStore {
         number: u64,
         stage_as: StageBatchAs,
         max_rows_bytes: usize,
+        checkpoint: Option<StagedCheckpoint>,
     ) -> Result<StagedBatch, BoxError> {
-        let batch = self
+        let mut batch = self
             .0
             .stage_append(
                 data,
@@ -133,6 +135,11 @@ impl AcceleratedStore for CayenneStore {
                 max_rows_bytes,
             )
             .await?;
+        batch.checkpoint = checkpoint.map(|checkpoint| cayenne::provider::StagedCheckpoint {
+            name: checkpoint.name,
+            after: checkpoint.after,
+            position: checkpoint.position,
+        });
         let form = if batch.inline.is_some() {
             StagedBatchForm::Rows
         } else {
@@ -142,6 +149,19 @@ impl AcceleratedStore for CayenneStore {
             bytes: batch.encode(),
             form,
         })
+    }
+
+    fn ingest_log(&self) -> Option<IngestLogHome> {
+        let (dir, held) = self.0.ingest_log()?;
+        Some(IngestLogHome {
+            dir,
+            checkpoint: cayenne::provider::INGEST_LOG_CHECKPOINT.to_string(),
+            held: Arc::new(Held(held)),
+        })
+    }
+
+    async fn staged_checkpoints(&self) -> Result<Vec<(String, u64)>, BoxError> {
+        Ok(self.0.staged_checkpoints().await?)
     }
 
     async fn publish_staged_batch(&self, batch: &[u8]) -> Result<PublishOutcome, BoxError> {
@@ -318,6 +338,24 @@ fn staged_batch_outcome(
             reason: error.to_string(),
         }),
         Err(error) => Err(Box::new(error)),
+    }
+}
+
+/// A Cayenne dataset's held rows, as a stager holds and releases them.
+#[derive(Debug)]
+struct Held(Arc<cayenne::provider::HeldRows>);
+
+impl HeldRows for Held {
+    fn hold(&self, position: u64, rows: Vec<RecordBatch>) {
+        self.0.hold(position, rows);
+    }
+
+    fn release_through(&self, position: u64) {
+        self.0.release_through(position);
+    }
+
+    fn log_attached(&self) {
+        self.0.log_attached();
     }
 }
 

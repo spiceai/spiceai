@@ -29,7 +29,8 @@ use crate::metastore::object_native::{
     Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
 };
 use crate::provider::{
-    StageAs, StagedBatch, StagedBatchId, StagedCheckpoint, StagedCommit, StagedFile, StagedRows,
+    INGEST_LOG_CHECKPOINT, StageAs, StagedBatch, StagedBatchId, StagedCheckpoint, StagedCommit,
+    StagedFile, StagedRows,
 };
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use object_store::ObjectStoreExt;
@@ -11680,5 +11681,529 @@ async fn a_checkpoint_the_dataset_cannot_record_is_refused() {
     assert_eq!(
         collect_id_value_pairs(&ctx, provider, fixture.name).await,
         rows_of([1])
+    );
+}
+
+/// A table in an object-native location that is a local directory, where a
+/// dataset keeps its ingest log beside its data path. Its catalog is in
+/// memory.
+struct OnDisk {
+    _root: tempfile::TempDir,
+    data: std::path::PathBuf,
+    prefix: String,
+    catalog: Arc<dyn ObjectStore>,
+    name: &'static str,
+    provider: CayenneTableProvider,
+}
+
+impl OnDisk {
+    /// A table with exactly `config` and no background compaction.
+    async fn with_config(name: &'static str, ctx: &SessionContext, config: VortexConfig) -> Self {
+        let root = tempfile::tempdir_in(std::env::current_dir().expect("the working directory"))
+            .expect("a directory");
+        let location = root.path().join("state").join("cayenne").join("v1");
+        let data = location
+            .join("datasets")
+            .join(new_dataset_folder(name))
+            .join("data");
+        let prefix = format!("{}/catalog", location.to_string_lossy().trim_matches('/'));
+        let catalog: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let opened = ObjectNativeCatalog::create_with_config(
+            Arc::clone(&catalog),
+            ObjectStorePath::from(prefix.as_str()),
+            NativeCatalogConfig::default(),
+        )
+        .await
+        .expect("create the catalog");
+        let provider = Self::builder(&data, opened, ctx)
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: url::Url::from_file_path(&data)
+                    .expect("the data path as a URL")
+                    .to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    compaction_background_interval_ms: 3_600_000,
+                    ..config
+                },
+            })
+            .await
+            .expect("create the table");
+        Self {
+            _root: root,
+            data,
+            prefix,
+            catalog,
+            name,
+            provider,
+        }
+    }
+
+    fn builder(
+        data: &std::path::Path,
+        catalog: ObjectNativeCatalog,
+        ctx: &SessionContext,
+    ) -> CayenneTableProviderBuilder {
+        CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env()).with_object_store(
+            ObjectStoreConfig {
+                url: url::Url::from_directory_path(data).expect("the data directory as a URL"),
+                store: crate::dataset_storage::local_directory_store(),
+            },
+        )
+    }
+
+    /// The table as the process opens it again: a new catalog read from the
+    /// store, and a new provider.
+    async fn reopen(&self, ctx: &SessionContext) -> CayenneTableProvider {
+        self.provider.quiesce().await;
+        let catalog = ObjectNativeCatalog::open_with_config(
+            Arc::clone(&self.catalog),
+            ObjectStorePath::from(self.prefix.as_str()),
+            NativeCatalogConfig::default(),
+        )
+        .await
+        .expect("open the catalog");
+        Self::builder(&self.data, catalog, ctx)
+            .open(self.name)
+            .await
+            .expect("reopen the table")
+    }
+}
+
+/// The rows of ids `ids`, as a stager holds an acknowledged write's.
+fn held_write(ids: &[i64]) -> Vec<RecordBatch> {
+    let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+    vec![id_value_batch(schema(), ids, &values)]
+}
+
+/// The ids an ordered scan on a cold listing read each time a staged round
+/// was between a record's commit and its publish.
+fn ids_read(scans: &ScansBeforePublish) -> Vec<Vec<i64>> {
+    std::mem::take(&mut *scans.lock().expect("the scans' results"))
+        .into_iter()
+        .map(|(ids, _, _)| ids)
+        .collect()
+}
+
+/// Rows a stager acknowledged and holds for the dataset are read beside the
+/// table's rows, each row once: before their batch commits, between its
+/// commit and its publish whether the batch holds data files or carries its
+/// rows, and after it, when the table reads them from its own state. A table
+/// opened afterwards reads the writes its dataset has not committed from the
+/// same held rows, and only those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acknowledged_rows_are_read_once_before_and_after_their_batch_commits() {
+    const NAME: &str = "held_rows_read";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(NAME, &ctx, VortexConfig::default()).await;
+    let provider = &disk.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let (dir, held) = provider
+        .ingest_log()
+        .expect("a table that writes a dataset in a local directory keeps an ingest log");
+    assert_eq!(
+        dir,
+        disk.data
+            .parent()
+            .expect("the dataset's folder")
+            .join("ingest-wal")
+    );
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![],
+        "precondition: the dataset has committed none of its log"
+    );
+
+    held.hold(1, held_write(&[10, 11]));
+    held.hold(2, held_write(&[12]));
+    held.hold(3, held_write(&[13]));
+    let all = rows_of([1, 10, 11, 12, 13]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        all,
+        "acknowledged rows are read before their batch commits"
+    );
+    assert_eq!(held.rows(), 4);
+
+    let files = holding(
+        stage_as(provider, &[10, 11], "a", 1).await,
+        INGEST_LOG_CHECKPOINT,
+        0,
+        1,
+    );
+    assert!(
+        files.inline.is_none() && !files.files.is_empty(),
+        "precondition: the first batch declares data files"
+    );
+    let rows = holding(
+        rows_batch(provider, &[12], "a", 2, Some(STAGED_AT)).await,
+        INGEST_LOG_CHECKPOINT,
+        1,
+        2,
+    );
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    let scans = scans_between_commit_and_publish(provider, NAME);
+
+    assert_eq!(
+        commit_encoded(provider, &files.encode())
+            .await
+            .expect("commit the batch of files"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        ids_read(&scans),
+        vec![vec![1, 10, 11, 12, 13]],
+        "between the commit of a batch of files and its publish, a scan that lists the files \
+         reads the batch's rows from them and not from the held rows as well"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        all,
+        "after the publish"
+    );
+    assert_eq!(
+        held.rows(),
+        2,
+        "the publish released the write the batch holds"
+    );
+
+    assert_eq!(
+        commit_encoded(provider, &rows.encode())
+            .await
+            .expect("commit the batch that carries its rows"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!(
+        ids_read(&scans),
+        vec![vec![1, 10, 11, 12, 13]],
+        "between the commit of a batch that carries its rows and its publish, a scan reads \
+         the rows from the held rows: the table does not read them before the publish"
+    );
+    *provider.test_staged_round_committed_hook.lock() = None;
+    assert_eq!(collect_id_value_pairs(&ctx, provider, NAME).await, all);
+    assert_eq!(held.rows(), 1);
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![(INGEST_LOG_CHECKPOINT.to_string(), 2)]
+    );
+
+    // A stager that replays its log holds again what it had acknowledged: the
+    // writes the dataset committed are not held twice.
+    held.hold(1, held_write(&[10, 11]));
+    held.hold(2, held_write(&[12]));
+    assert_eq!(held.rows(), 1);
+    let reopened = disk.reopen(&ctx).await;
+    let (_, shared) = reopened
+        .ingest_log()
+        .expect("the reopened table keeps the log");
+    assert!(
+        Arc::ptr_eq(&held, &shared),
+        "the tables of a dataset read the same held rows"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, NAME).await,
+        all,
+        "a table opened later reads the committed writes from its own rows and the rest from \
+         the held rows"
+    );
+}
+
+/// While a dataset's stager holds acknowledged rows, the table's statistics
+/// are not exact: a count is read from the rows, and counts the held ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_count_reads_the_acknowledged_rows_the_statistics_do_not_hold() {
+    use datafusion_common::stats::Precision;
+    const NAME: &str = "held_rows_count";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(
+        NAME,
+        &ctx,
+        Fixture::staging_every_append(VortexConfig::default()),
+    )
+    .await;
+    let provider = &disk.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1, 2], &[10, 20])).await;
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the write's maintenance");
+    let count = || async {
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(provider.clone_for_write()))
+            .expect("register the table");
+        let counted = ctx
+            .sql("SELECT count(*) FROM t")
+            .await
+            .expect("plan the count")
+            .collect()
+            .await
+            .expect("run the count");
+        counted[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("an Int64 column")
+            .value(0)
+    };
+    let row_count = || {
+        TableProvider::statistics(provider)
+            .expect("the table has statistics")
+            .num_rows
+    };
+    assert_eq!(
+        row_count(),
+        Precision::Exact(2),
+        "precondition: the table's row count is exact with no row held"
+    );
+    assert_eq!(count().await, 2);
+
+    let (_, held) = provider
+        .ingest_log()
+        .expect("the table keeps an ingest log");
+    held.hold(1, held_write(&[10, 11, 12]));
+    assert!(
+        !matches!(row_count(), Precision::Exact(_)),
+        "the row count is not exact while rows are held: {:?}",
+        row_count()
+    );
+    assert_eq!(count().await, 5);
+
+    // Once the batch that holds them commits, the table's statistics count them.
+    let batch = holding(
+        stage_as(provider, &[10, 11, 12], "a", 1).await,
+        INGEST_LOG_CHECKPOINT,
+        0,
+        1,
+    );
+    assert_eq!(
+        commit_encoded(provider, &batch.encode())
+            .await
+            .expect("commit the batch"),
+        StagedCommit::Committed { rows: 3 }
+    );
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the commit's maintenance");
+    assert_eq!(held.rows(), 0);
+    assert_eq!(row_count(), Precision::Exact(5));
+    assert_eq!(count().await, 5);
+}
+
+/// A delete that starts while its dataset's stager holds acknowledged rows
+/// waits until the table has committed them, then runs against them too: it
+/// deletes the matching rows among them. Rows acknowledged after it started
+/// are not waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_waits_for_the_rows_acknowledged_before_it() {
+    const NAME: &str = "held_rows_delete";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(NAME, &ctx, VortexConfig::default()).await;
+    let provider = &disk.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1, 100], &[10, 1000])).await;
+    let (_, held) = provider
+        .ingest_log()
+        .expect("the table keeps an ingest log");
+    held.hold(1, held_write(&[101, 2]));
+    let batch = holding(
+        stage_as(provider, &[101, 2], "a", 1).await,
+        INGEST_LOG_CHECKPOINT,
+        0,
+        1,
+    )
+    .encode();
+
+    let delete = tokio::spawn({
+        let provider = provider.clone_for_write();
+        async move {
+            let ctx = SessionContext::new();
+            let plan = provider
+                .delete_from(&ctx.state(), vec![col("id").gt_eq(lit_i64(100))])
+                .await
+                .expect("plan the delete");
+            let deleted = collect(plan, ctx.task_ctx())
+                .await
+                .expect("execute the delete");
+            deleted[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt64Array>()
+                .expect("a count of deleted rows")
+                .value(0)
+        }
+    });
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert_eq!(
+            collect_id_value_pairs(&ctx, provider, NAME).await,
+            rows_of([1, 2, 100, 101]),
+            "while the delete waits for the acknowledged rows to commit"
+        );
+    }
+    assert!(
+        !delete.is_finished(),
+        "precondition: the delete waits for the acknowledged rows"
+    );
+    held.hold(2, held_write(&[102]));
+    assert_eq!(
+        commit_encoded(provider, &batch)
+            .await
+            .expect("commit the acknowledged rows"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    let deleted = soon("the delete finishes", delete)
+        .await
+        .expect("the delete task");
+    assert_eq!(
+        deleted, 2,
+        "the delete removes the matching row among those acknowledged before it"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([1, 2, 102]),
+        "a row acknowledged after the delete started is kept"
+    );
+}
+
+/// A retention pass applies to the rows acknowledged before it: it is put off,
+/// and deletes nothing, until they are committed, and then deletes the ones
+/// its filter matches among them. Rows acknowledged while it is put off are
+/// not waited for; the pass after their commit deletes those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retention_pass_runs_once_the_rows_acknowledged_before_it_are_committed() {
+    const NAME: &str = "held_rows_retention";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(NAME, &ctx, VortexConfig::default()).await;
+    let provider = &disk.provider;
+    // Only this table deletes, and only when the test tells it to.
+    let mut retaining = provider.clone_for_write();
+    retaining.retention_filters = vec![col("id").gt_eq(lit_i64(100))];
+    insert_batch(provider, id_value_batch(schema(), &[1, 100], &[10, 1000])).await;
+    let (_, held) = provider
+        .ingest_log()
+        .expect("the table keeps an ingest log");
+    held.hold(1, held_write(&[101, 2]));
+    let first = holding(
+        stage_as(provider, &[101, 2], "a", 1).await,
+        INGEST_LOG_CHECKPOINT,
+        0,
+        1,
+    )
+    .encode();
+
+    assert_eq!(
+        retaining
+            .apply_retention_filters()
+            .await
+            .expect("a retention pass"),
+        RetentionPass::DeferredUntilCommitted,
+        "the pass waits for the rows acknowledged before it"
+    );
+    held.hold(2, held_write(&[102]));
+    assert_eq!(
+        retaining
+            .apply_retention_filters()
+            .await
+            .expect("a retention pass"),
+        RetentionPass::DeferredUntilCommitted,
+        "the pass still waits for the rows acknowledged before it was put off"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([1, 2, 100, 101, 102]),
+        "a pass that is put off deletes nothing"
+    );
+
+    assert_eq!(
+        commit_encoded(provider, &first)
+            .await
+            .expect("commit the acknowledged rows"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        retaining
+            .apply_retention_filters()
+            .await
+            .expect("a retention pass"),
+        RetentionPass::Deleted(2),
+        "the pass deletes the matching row among those acknowledged before it"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([1, 2, 102]),
+        "a row acknowledged while the pass was put off is kept"
+    );
+
+    let second = holding(
+        stage_as(provider, &[102], "a", 2).await,
+        INGEST_LOG_CHECKPOINT,
+        1,
+        2,
+    )
+    .encode();
+    assert_eq!(
+        commit_encoded(provider, &second)
+            .await
+            .expect("commit the row acknowledged later"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!(
+        retaining
+            .apply_retention_filters()
+            .await
+            .expect("a retention pass"),
+        RetentionPass::Deleted(1),
+        "the next pass deletes the row acknowledged later"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([1, 2]),
+    );
+}
+
+/// A table's scan reads the writes its dataset's held rows gave up from the
+/// table. When another table of the dataset released writes this table has
+/// not published, its scans are refused until it is reloaded, and never
+/// answer without those rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_is_refused_when_held_rows_were_released_past_what_the_table_published() {
+    const NAME: &str = "held_rows_released_elsewhere";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(NAME, &ctx, VortexConfig::default()).await;
+    let provider = &disk.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let (_, held) = provider
+        .ingest_log()
+        .expect("the table keeps an ingest log");
+    held.hold(1, held_write(&[10]));
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([1, 10])
+    );
+
+    held.release_through(1);
+    let registered = SessionContext::new();
+    registered
+        .register_table("t", Arc::new(provider.clone_for_write()))
+        .expect("register the table");
+    let error = registered
+        .sql("SELECT id FROM t")
+        .await
+        .expect("plan the read")
+        .collect()
+        .await
+        .expect_err("the scan is refused");
+    assert!(
+        error.to_string().contains(
+            "an earlier write could not confirm whether it committed, so writes and queries \
+             are refused until the dataset reloads"
+        ),
+        "{error}"
     );
 }

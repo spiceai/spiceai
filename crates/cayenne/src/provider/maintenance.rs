@@ -283,6 +283,11 @@ pub(crate) enum RetentionPass {
     /// retention itself (see `checkpoint_mem_tier_inner`), so waiting for it costs one
     /// checkpoint of latency and no polling.
     DeferredUntilCheckpoint,
+    /// Deferred behind writes that the dataset's ingest log acknowledged and the table has
+    /// not committed: the pass applies to the rows acknowledged before it, so it runs once
+    /// they are in the table. Not re-armed: the commit that adds them requests retention
+    /// itself, and a pass before it would find the same writes waiting.
+    DeferredUntilCommitted,
 }
 
 /// Spacing between background retention passes after consecutive failures.
