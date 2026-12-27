@@ -44,6 +44,8 @@ pub use arrow_tools::metadata_keys::{
 pub type FieldMetadata = HashMap<String, HashMap<String, String>>;
 
 #[cfg(feature = "adbc")]
+pub mod adbc_database;
+#[cfg(feature = "adbc")]
 pub mod adbc_helpers;
 pub mod arrow;
 #[cfg(feature = "databricks")]
