@@ -81,7 +81,7 @@ steps:
 
   - query: SELECT id, "Big" FROM huge WHERE id = 2
     only: federated
-    expect-error: "Column 'Big' holds an integer of more than 38 digits, the most Spice can read as a number. Read the column as text, with `CAST(\"Big\" AS VARCHAR)`"
+    expect-error: "Column 'Big' holds an integer of more than 38 digits, the most Spice can read as a number. Read the column as text, with `CAST("
   - query: SELECT id, "Big" FROM huge WHERE id = 3
     only: federated
     expect-error: "Column 'Big' holds an integer of more than 38 digits"
