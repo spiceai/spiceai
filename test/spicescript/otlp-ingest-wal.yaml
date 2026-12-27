@@ -57,6 +57,9 @@ steps:
   - assert-log: { contains: "Staged batch \\d+ of staged slice '[^']+' of dataset 'otel_logs', records \\d+ to \\d+ of its ingest log" }
     eventually: 30s
   - *first_read
+  # How far the commits are behind the acknowledgements is published for the
+  # dataset, and is 0 once no export waits.
+  - wait-metric: { name: dataset_acceleration_commit_lag_ms, labels: { dataset: otel_logs }, below: 1, timeout: 30s }
 
   # Killed while it takes exports, 8 at a time.
   - background: { id: load, otlp-logs: { exports: 4000, records: 20 }, concurrency: 8 }
