@@ -922,3 +922,61 @@ async fn a_late_renewal_serves_another_tables_write_that_commits_after_it_was_bu
     assert!(written.table_writes.suspend(), "the gate was open");
     assert_each_once(&ids(&writer).await, 50, "after the write commits");
 }
+
+/// As above, but the table loaded the state while it could still write, so that
+/// follow gave it no state to compare.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_renewal_serves_a_write_buffered_when_the_table_followed_as_a_writer() {
+    let Pair {
+        writer,
+        written,
+        successor,
+        ..
+    } = writer_and_replica().await;
+    written.set_replica_view_lag(Duration::ZERO);
+    let other = Arc::new(successor.open().await);
+    let session = SessionContext::new();
+    register(&session, &other);
+    // Reserves the sequence numbers the buffered write takes one of.
+    insert(&session, 31, 40).await;
+    let ((), commit) = crate::catalog::with_same_record_commits(insert(&session, 41, 50)).await;
+    written.follow_committed_revision().await.expect("follow");
+    commit
+        .commit_pending_for(successor.catalog.as_ref(), other.table_id())
+        .await
+        .expect("commit");
+    commit.publish().await;
+    commit.run().await;
+    assert!(written.table_writes.suspend(), "the gate was open");
+    assert_each_once(&ids(&writer).await, 50, "after the write commits");
+}
+
+/// A table buffers a write of its own between two late renewals. Until the write
+/// commits, a query during the second one does not serve it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_renewal_does_not_serve_the_tables_own_uncommitted_write() {
+    let Pair {
+        writer,
+        written,
+        successor,
+        ..
+    } = writer_and_replica().await;
+    written.set_replica_view_lag(Duration::ZERO);
+    // Reserves the sequence numbers the buffered write takes one of.
+    insert(&writer, 31, 40).await;
+    assert!(written.table_writes.suspend(), "the gate was open");
+    assert_each_once(&ids(&writer).await, 40, "during the first late renewal");
+    written.table_writes.set(true);
+    let ((), commit) = crate::catalog::with_same_record_commits(insert(&writer, 41, 50)).await;
+    assert!(written.table_writes.suspend(), "the gate was open");
+    assert_each_once(&ids(&writer).await, 40, "before the write commits");
+    written.table_writes.set(true);
+    commit
+        .commit_pending_for(successor.catalog.as_ref(), written.table_id())
+        .await
+        .expect("commit");
+    commit.publish().await;
+    commit.run().await;
+    assert!(written.table_writes.suspend(), "the gate was open");
+    assert_each_once(&ids(&writer).await, 50, "after the write commits");
+}

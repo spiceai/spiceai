@@ -4016,8 +4016,8 @@ pub struct CayenneTableProvider {
     /// ([`Self::confirm_head`]); `u64::MAX` until it has. Shared across all
     /// clones for the same table.
     loaded_revision: Arc<AtomicU64>,
-    /// The committed state this table last reloaded its caches from. A revision
-    /// does not name one: it moves when a change is buffered, not when it commits.
+    /// The committed state this table last reloaded its caches from, if known. A
+    /// revision does not name one: a buffered change moves it, its commit does not.
     loaded_state: Arc<ParkingMutex<Option<Weak<DatasetStateReader>>>>,
     /// Lag baseline for a replica opened without a pinned catalog view.
     initial_catalog_revision: u64,
@@ -48164,8 +48164,8 @@ impl CayenneTableProvider {
     /// Bring this table up to the commits the instance that writes it has
     /// made. A same-location replica reads the dataset head. A copy uses the
     /// revision its follower published. In both cases, reload the table's
-    /// caches when the catalog's revision differs from the one it last loaded:
-    /// after the head moved,
+    /// caches when the catalog's revision or committed state differs from the
+    /// one it last loaded: after the head moved,
     /// after a reload of its own that failed, and after another table on the
     /// same log followed the writer or the log was handed over. Called while
     /// building a scan view, under its build admission, so concurrent queries
@@ -48258,12 +48258,16 @@ impl CayenneTableProvider {
             self.follow_head_within_deadline(previous).await?
         };
         let revision = followed.revision;
-        let holds_state = match (&*self.loaded_state.lock(), &view) {
-            (Some(state), Some(view)) => Weak::ptr_eq(state, &Arc::downgrade(&view.reader)),
-            _ => loaded == revision,
-        };
+        // This table's own writes move the revision and change its caches, so an
+        // unchanged committed state is not enough either.
+        let holds_state = loaded == revision
+            && view.as_ref().is_none_or(|view| {
+                self.loaded_state
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|state| Weak::ptr_eq(state, &Arc::downgrade(&view.reader)))
+            });
         if holds_state && !reload_incomplete && !self.lacks_catalog_view() {
-            self.loaded_revision.store(revision, Ordering::Release);
             self.note_replica_current(read);
             return Ok(HeadConfirmation::Current);
         }
@@ -48282,11 +48286,11 @@ impl CayenneTableProvider {
             let runs = load.runs.lock().take();
             self.adopt_followed(Some(&load.target), load.target.followed, runs)
                 .await?;
-            let holds_state = view.as_ref().map_or_else(
-                || load.target.followed.revision == revision,
-                |view| Arc::ptr_eq(&load.target.reader, &view.reader),
-            );
-            if holds_state {
+            if load.target.followed.revision == revision
+                && view
+                    .as_ref()
+                    .is_none_or(|view| Arc::ptr_eq(&load.target.reader, &view.reader))
+            {
                 self.note_replica_current(read);
                 return Ok(HeadConfirmation::Current);
             }
