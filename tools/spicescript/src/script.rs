@@ -3727,7 +3727,7 @@ fn pause_lock(arg: &Value) -> Result<Option<PauseLock>> {
     };
     let timeout = match options.get("timeout") {
         None => Duration::from_mins(2),
-        Some(value) => humantime::parse_duration(value.as_str().context(USAGE)?)
+        Some(value) => util::humantime::parse_duration(value.as_str().context(USAGE)?)
             .context("`pause-spiced` has an invalid `timeout`")?,
     };
     Ok(Some(PauseLock {
