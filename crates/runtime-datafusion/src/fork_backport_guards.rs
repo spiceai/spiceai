@@ -6437,3 +6437,69 @@ async fn a_sort_over_slices_of_one_batch_of_string_views_does_not_spill() {
     assert_eq!(sorted, Ok((0..8192).map(text).collect()));
     assert_eq!(spills, 0);
 }
+
+/// The error for a selected column that is not grouped names the column, and no wildcard,
+/// which the query does not have.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_error_for_an_ungrouped_column_names_only_the_column() {
+    let ctx = spice_session(|_| {});
+    run_statements(&ctx, &["CREATE TABLE ungrouped(a INT, b INT)"]).await;
+    let error = answer(&ctx, "SELECT a, b FROM ungrouped GROUP BY a")
+        .await
+        .expect_err("`b` is not grouped");
+    assert!(
+        error.contains(r#"column "ungrouped.b" must appear in the GROUP BY clause"#),
+        "{error}"
+    );
+    assert!(!error.contains("wildcard"), "{error}");
+}
+
+/// A new name for an expression that has an alias takes the place of that alias, with its
+/// qualifier, in each of the four methods that give a name.
+#[test]
+fn renaming_an_aliased_expression_replaces_its_alias() {
+    use datafusion::common::TableReference;
+    use datafusion::common::metadata::FieldMetadata;
+    use datafusion::logical_expr::{Expr, col};
+    use std::collections::HashMap;
+
+    let named = || col("a").alias_qualified(Some("t"), "first");
+    let metadata = Some(FieldMetadata::from(HashMap::from([(
+        "key".to_string(),
+        "value".to_string(),
+    )])));
+    let cases = [
+        ("alias", named().alias("second"), None, None),
+        (
+            "alias_with_metadata",
+            named().alias_with_metadata("second", metadata.clone()),
+            None,
+            metadata.clone(),
+        ),
+        (
+            "alias_qualified",
+            named().alias_qualified(Some("u"), "second"),
+            Some("u"),
+            None,
+        ),
+        (
+            "alias_qualified_with_metadata",
+            named().alias_qualified_with_metadata(Some("u"), "second", metadata.clone()),
+            Some("u"),
+            metadata,
+        ),
+    ];
+    for (method, renamed, relation, metadata) in cases {
+        let Expr::Alias(alias) = renamed else {
+            panic!("{method}: a renamed expression is an alias");
+        };
+        assert_eq!(*alias.expr, col("a"), "{method}");
+        assert_eq!(alias.name, "second", "{method}");
+        assert_eq!(
+            alias.relation,
+            relation.map(TableReference::bare),
+            "{method}"
+        );
+        assert_eq!(alias.metadata, metadata, "{method}");
+    }
+}
