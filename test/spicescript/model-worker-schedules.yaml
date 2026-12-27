@@ -1,0 +1,193 @@
+name: model-worker-schedules
+duration: 45s
+description: >
+  Scheduled prompts run against a direct model and a route. The next run
+  follows a reloaded route. SQL still runs. Zero retention keeps inputs
+  and responses out of logs and task history.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: model-worker-schedules
+  runtime: { zero_data_retention: enabled }
+  models:
+    - &hosted
+      name: hosted
+      from: openai:gpt-4o-mini
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test, zero_data_retention: true }
+    - &second
+      name: second
+      from: openai:gpt-4o-mini
+      params: { endpoint: '${sources.api.url}/second/v1', openai_api_key: test, zero_data_retention: true }
+    - name: chat
+      route: { targets: [hosted] }
+  workers:
+    - name: scheduled
+      model: chat
+      cron: '*/2 * * * * *'
+      params: { prompt: 'worker-fixture-prompt' }
+    - name: direct
+      model: second
+      cron: '*/2 * * * * *'
+      params: { prompt: 'worker-fixture-direct' }
+    - name: marker
+      cron: '*/2 * * * * *'
+      sql: SELECT 'worker-fixture-sql' AS marker
+
+defaults:
+  spiced-args: [-vv, --pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"worker-fixture-answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /v1/chat/completions
+          body-contains: '"stream":true'
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"l1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"l1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"worker-fixture-answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        - |
+          path: /second/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"worker-fixture-answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /second/v1/chat/completions
+          body-contains: '"stream":true'
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"l1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"l1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"worker-fixture-answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+  - start: {}
+  - mark-metrics: started
+  - wait-metric: { name: model_route_requests, labels: { model: chat, target: hosted, outcome: ok }, increased-by: 2, since: started, timeout: 30s }
+  - http: { path: /v1/workers }
+    expect:
+      status: 200
+      body-matches: [scheduled, direct, marker]
+      body-lacks: [worker-fixture]
+  - query: >
+      SELECT count(DISTINCT labels['worker']) = 3 FROM runtime.task_history
+      WHERE task = 'scheduled_worker' AND labels['worker'] IN ('scheduled', 'direct', 'marker')
+      AND input = '[redacted]' AND error_message IS NULL
+    expect: { rows: [['true']] }
+    eventually: 30s
+  - query: >
+      SELECT count(*) > 0 FROM runtime.task_history
+      WHERE task = 'ai_completion' AND input = '[redacted]' AND error_message IS NULL
+    expect: { rows: [['true']] }
+    eventually: 30s
+  - source-query: { api: json /v1/chat/completions /messages/0/content last }
+    expect: { rows: [['["worker-fixture-prompt"]']] }
+    eventually: 30s
+  - source-query: { api: json /v1/chat/completions /store last }
+    expect: { rows: [['[false]']] }
+  - source-query: { api: json /second/v1/chat/completions /messages/0/content last }
+    expect: { rows: [['["worker-fixture-direct"]']] }
+    eventually: 30s
+  - source-query: { api: json /second/v1/chat/completions /store last }
+    expect: { rows: [['[false]']] }
+  - source-query: { api: json /second/v1/chat/completions /model last }
+    expect: { rows: [['["gpt-4o-mini"]']] }
+  - source-exec:
+      api:
+        - |
+          path: /second/v1/chat/completions
+          times: 1
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"worker-fixture-direct","type":"invalid_request_error","param":null,"code":null}}'
+  - query: >
+      SELECT count(*) = 1 FROM runtime.task_history
+      WHERE task = 'scheduled_worker' AND labels['worker'] = 'direct'
+      AND input = '[redacted]' AND error_message IS NOT NULL
+    expect: { rows: [['true']] }
+    eventually: 30s
+  - query: >
+      SELECT max(start_time) FILTER (WHERE error_message IS NULL) >
+             max(start_time) FILTER (WHERE error_message IS NOT NULL)
+      FROM runtime.task_history
+      WHERE task = 'scheduled_worker' AND labels['worker'] = 'direct'
+    expect: { rows: [['true']] }
+    eventually: 30s
+  - edit-spicepod:
+      spicepod:
+        models:
+          - *hosted
+          - *second
+          - name: chat
+            route: { targets: [second] }
+  - wait-metric: { name: model_route_requests, labels: { model: chat, target: second, outcome: ok }, increased-by: 2, since: started, timeout: 30s }
+  - mark-metrics: switched
+  - wait-metric: { name: model_route_requests, labels: { model: chat, target: second, outcome: ok }, increased-by: 2, since: switched, timeout: 15s }
+  - wait-metric: { name: model_route_requests, labels: { model: chat, target: hosted }, increased-at-most: 0, since: switched, timeout: 4s }
+  - assert-log:
+      lacks: ['worker-fixture']
+  - query: >
+      SELECT count(*) AS kept FROM runtime.task_history
+      WHERE strpos(concat(input, captured_output, error_message, array_to_string(map_values(labels), ' ')), 'worker-fixture') > 0
+    expect: { rows: [['0']] }
+  - edit-spicepod:
+      spicepod:
+        models: [*hosted, *second]
+  - http: { path: /v1/workers }
+    expect: { status: 200, body-matches: [direct, marker], body-lacks: [scheduled] }
+    eventually: 15s
+  - edit-spicepod:
+      spicepod:
+        models:
+          - *hosted
+          - *second
+          - name: chat
+            route: { targets: [hosted] }
+  - mark-metrics: restored
+  - wait-metric: { name: model_route_requests, labels: { model: chat, target: hosted, outcome: ok }, increased-by: 2, since: restored, timeout: 30s }
+  - edit-spicepod:
+      spicepod:
+        workers:
+          - name: chat
+            model: chat
+            cron: '*/2 * * * * *'
+            params: { prompt: 'worker-fixture-first' }
+          - name: marker
+            cron: '*/2 * * * * *'
+            sql: SELECT 'worker-fixture-sql' AS marker
+  - source-query: { api: json /v1/chat/completions /messages/0/content last }
+    expect: { rows: [['["worker-fixture-first"]']] }
+    eventually: 30s
+  - edit-spicepod:
+      spicepod:
+        workers:
+          - name: chat
+            model: chat
+            cron: '*/3 * * * * *'
+            params: { prompt: 'worker-fixture-replaced' }
+          - name: marker
+            cron: '*/2 * * * * *'
+            sql: SELECT 'worker-fixture-sql' AS marker
+  - source-query: { api: json /v1/chat/completions /messages/0/content last }
+    expect: { rows: [['["worker-fixture-replaced"]']] }
+    eventually: 30s
+  - assert-log:
+      lacks: ['worker-fixture']
+  - restart:
+      patch:
+        spicepod: { runtime: { zero_data_retention: disabled, task_history: { captured_output: truncated } } }
+  - query: >
+      SELECT count(*) > 0 FROM runtime.task_history
+      WHERE task = 'sql_query' AND input LIKE ('%worker-' || 'fixture-sql%') AND error_message IS NULL
+    expect: { rows: [['true']] }
+    eventually: 30s
+  - query: >
+      SELECT count(*) > 0 FROM runtime.task_history
+      WHERE task = 'scheduled_worker' AND labels['worker'] = 'chat' AND input = 'worker-fixture-replaced'
+    expect: { rows: [['true']] }
+    eventually: 30s
+  - query: >
+      SELECT count(*) > 0 FROM runtime.task_history
+      WHERE task = 'ai_completion' AND strpos(captured_output, 'worker-fixture-answer') > 0
+    expect: { rows: [['true']] }
+    eventually: 30s

@@ -1204,3 +1204,368 @@ async fn native_text_match_returns_every_match_and_evaluates_regexes() {
         "{error}"
     );
 }
+
+/// Text queries leave out the rows an ordinary scan hides as past the retention period, before
+/// retention deletes them: neither the limit nor a score counts them, and a row with no time
+/// stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_query_leaves_out_expired_rows_that_retention_has_not_deleted() {
+    use arrow::array::AsArray;
+    use arrow::datatypes::{Float64Type, Int64Type};
+    use cayenne::TimeRetentionFilterBuilder;
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+
+    const LIVE: i64 = 4_000_000_000;
+    const EXPIRED: i64 = 1_000_000_000;
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let datasets = native.datasets_prefix().to_string();
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let table_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+        Field::new("At", DataType::Int64, true),
+    ]));
+    let create = async |name: &str, retention: bool| {
+        let data_url = format!("{root}/{datasets}/{}/data", new_dataset_folder(name));
+        let mut options = placed_options(name, &data_url, false, SettingsChangeAction::default());
+        options.schema = Arc::clone(&table_schema);
+        // Every insert stays its own file.
+        options.vortex_config.compaction_trigger_files = 1_000;
+        let mut builder = crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_full_text_write(FullTextWrite::for_local_search("body".to_string()));
+        if retention {
+            builder = builder.with_time_retention_filter_builder(
+                TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                    "At",
+                    86_400,
+                    &table_schema,
+                    Some(1_000_000_000),
+                )
+                .expect("retention on a unix_seconds column"),
+            );
+        }
+        let table = Arc::new(builder.create(options).await.expect("create indexed table"));
+        ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+            .expect("register table");
+        table
+    };
+    // `(id, score)` of each hit, best first, ties by id.
+    let search = async |table: &Arc<CayenneTableProvider>, limit: Option<usize>| {
+        let found = table
+            .local_text_search("apple", limit, true)
+            .expect("plan text search");
+        let batches = ctx
+            .read_table(found)
+            .expect("read search")
+            .select_columns(&["id", "_score"])
+            .expect("select")
+            .collect()
+            .await
+            .expect("run text search");
+        let mut hits: Vec<(i64, f64)> = batches
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch.column(0).as_primitive::<Int64Type>().values();
+                let scores = batch.column(1).as_primitive::<Float64Type>().values();
+                ids.iter().copied().zip(scores.iter().copied())
+            })
+            .collect();
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        hits
+    };
+
+    let live_rows = [
+        format!("(1, 'apple pie with cream', {LIVE})"),
+        "(2, 'one apple in a long list of fruit', NULL)".to_string(),
+        format!("(3, 'pear', {LIVE})"),
+        format!("(4, 'apple', {LIVE})"),
+    ];
+    // The oracle never held an expired row.
+    let oracle = create("oracle", false).await;
+    let table = create("notes", true).await;
+    run(
+        &ctx,
+        &format!("INSERT INTO oracle VALUES {}", live_rows.join(", ")),
+    )
+    .await;
+    for rows in [
+        // A file of expired and live rows, and a row with no time.
+        format!(
+            "{}, (10, 'apple apple apple', {EXPIRED}), {}, (11, 'apple apple', {EXPIRED})",
+            live_rows[0], live_rows[1]
+        ),
+        // A file whose rows have all expired.
+        format!("(12, 'apple apple apple', {EXPIRED}), (13, 'plum', {EXPIRED})"),
+        // A file whose rows are all live.
+        format!("{}, {}", live_rows[2], live_rows[3]),
+    ] {
+        run(&ctx, &format!("INSERT INTO notes VALUES {rows}")).await;
+    }
+    assert_eq!(
+        vortex_files(directory.path()).len(),
+        4,
+        "one file for the oracle and three for the table, which still hold the expired rows"
+    );
+
+    let expected = search(&oracle, None).await;
+    assert_eq!(
+        expected.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![4, 1, 2]
+    );
+    assert_eq!(search(&table, None).await, expected);
+    assert_eq!(search(&table, Some(2)).await, expected[..2]);
+
+    let matched = ctx
+        .read_table(table.local_text_match("apple").expect("plan text match"))
+        .expect("read match")
+        .select_columns(&["id"])
+        .expect("select")
+        .collect()
+        .await
+        .expect("run text match");
+    let mut matched: Vec<i64> = matched
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    matched.sort_unstable();
+    assert_eq!(matched, vec![1, 2, 4]);
+
+    // Recorded statistics settle the files whose rows are all expired or all live: a search for
+    // a word only an expired file holds opens only the mixed file, to read its times.
+    table.drain_in_flight_maintenance().await.expect("drain");
+    let opened = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let seen = Arc::clone(&opened);
+    store.gate_reads(move |path: &Path| {
+        if path.as_ref().ends_with(".vortex") {
+            seen.lock().expect("opened files").insert(path.to_string());
+        }
+        false
+    });
+    let plum = ctx
+        .read_table(
+            table
+                .local_text_search("plum", None, false)
+                .expect("plan text search"),
+        )
+        .expect("read search")
+        .count()
+        .await
+        .expect("run text search");
+    store.open_reads();
+    assert_eq!(plum, 0);
+    let opened = opened.lock().expect("opened files").clone();
+    assert_eq!(opened.len(), 1, "only the mixed file is read: {opened:?}");
+
+    // With every row expired, there is nothing to find.
+    let expired = create("expired", true).await;
+    run(
+        &ctx,
+        &format!("INSERT INTO expired VALUES (1, 'apple', {EXPIRED})"),
+    )
+    .await;
+    assert_eq!(search(&expired, None).await, Vec::new());
+}
+
+/// A text query returns the rows an ordinary scan of the same table returns, for each type of
+/// time column a retention period can be set on, and reads the times of only the files whose
+/// recorded statistics leave some row in doubt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_query_and_a_scan_agree_on_expired_rows_for_every_time_column_type() {
+    use arrow::array::AsArray;
+    use arrow::datatypes::{Int64Type, TimeUnit};
+    use cayenne::TimeRetentionFilterBuilder;
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let datasets = native.datasets_prefix().to_string();
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+
+    let utc = Some(Arc::from("UTC"));
+    // Each type, its unix scale, an expired and a live value, and the files whose times are
+    // read. A bound on text is not a bound on the instants it names, so the live text file is
+    // read too.
+    let cases = [
+        (
+            DataType::Int64,
+            Some(1_000_000_000),
+            "1000000000",
+            "4000000000",
+            2,
+        ),
+        (
+            DataType::Float64,
+            Some(1_000_000_000),
+            "1000000000.5",
+            "4000000000.5",
+            2,
+        ),
+        (
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            None,
+            "'2001-01-01T00:00:00'",
+            "'2096-01-01T00:00:00'",
+            2,
+        ),
+        (
+            DataType::Timestamp(TimeUnit::Millisecond, utc),
+            None,
+            "'2001-01-01T00:00:00Z'",
+            "'2096-01-01T00:00:00Z'",
+            2,
+        ),
+        (DataType::Date32, None, "'2001-01-01'", "'2096-01-01'", 2),
+        (
+            DataType::Utf8,
+            None,
+            "'2001-01-01T00:00:00+02:00'",
+            "'2096-01-01 00:00:00'",
+            3,
+        ),
+    ];
+    for (case, (time_type, scale, expired, live, doubtful)) in cases.into_iter().enumerate() {
+        let name = format!("t{case}");
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::Utf8, true),
+            Field::new("At", time_type.clone(), true),
+        ]));
+        let data_url = format!("{root}/{datasets}/{}/data", new_dataset_folder(&name));
+        let mut options = placed_options(&name, &data_url, false, SettingsChangeAction::default());
+        options.schema = Arc::clone(&table_schema);
+        // Every insert stays its own file.
+        options.vortex_config.compaction_trigger_files = 1_000;
+        let table = Arc::new(
+            crate::common::table_builder_on_store(
+                Arc::clone(&catalog),
+                ctx.runtime_env(),
+                object_store_config(&store, &data_url),
+            )
+            .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+            .with_time_retention_filter_builder(
+                TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                    "At",
+                    86_400,
+                    &table_schema,
+                    scale,
+                )
+                .expect("retention on the time column"),
+            )
+            .create(options)
+            .await
+            .expect("create indexed table"),
+        );
+        ctx.register_table(&name, Arc::clone(&table) as Arc<dyn TableProvider>)
+            .expect("register table");
+
+        let mut files = vec![
+            // Read: expired and live rows; an expired row and one with no time.
+            vec![(1, expired), (2, live), (3, "NULL")],
+            vec![(4, expired), (5, "NULL")],
+            // Settled by statistics: all expired, all live, no times.
+            vec![(6, expired), (7, expired)],
+            vec![(8, live), (9, live)],
+            vec![(10, "NULL"), (11, "NULL")],
+        ];
+        let mut kept = vec![2, 3, 5, 8, 9, 10, 11];
+        let mut doubtful = doubtful;
+        if time_type == DataType::Float64 {
+            files.push(vec![(12, "'NaN'"), (13, expired)]);
+            // NaN sorts after every number, so it never expires.
+            kept.push(12);
+            doubtful += 1;
+        }
+        for rows in &files {
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|(id, at)| format!("({id}, 'apple', arrow_cast({at}, '{time_type}'))"))
+                .collect();
+            run(
+                &ctx,
+                &format!("INSERT INTO {name} VALUES {}", rows.join(", ")),
+            )
+            .await;
+        }
+
+        let ids = async |frame: datafusion::prelude::DataFrame| {
+            let batches = frame
+                .select_columns(&["id"])
+                .expect("select id")
+                .collect()
+                .await
+                .expect("run query");
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let scanned = ids(ctx.table(&name).await.expect("table")).await;
+        assert_eq!(scanned, kept, "{time_type}: an ordinary scan");
+        let searched = table
+            .local_text_search("apple", None, false)
+            .expect("search");
+        assert_eq!(
+            ids(ctx.read_table(searched).expect("read search")).await,
+            kept,
+            "{time_type}: text_search"
+        );
+        let matched = table.local_text_match("apple").expect("match");
+        assert_eq!(
+            ids(ctx.read_table(matched).expect("read match")).await,
+            kept,
+            "{time_type}: text_match"
+        );
+
+        table.drain_in_flight_maintenance().await.expect("drain");
+        let opened = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let seen = Arc::clone(&opened);
+        store.gate_reads(move |path: &Path| {
+            if path.as_ref().ends_with(".vortex") {
+                seen.lock().expect("opened files").insert(path.to_string());
+            }
+            false
+        });
+        let nothing = table
+            .local_text_search("pear", None, false)
+            .expect("search");
+        let nothing = ids(ctx.read_table(nothing).expect("read search")).await;
+        store.open_reads();
+        assert_eq!(nothing, Vec::<i64>::new());
+        let opened = opened.lock().expect("opened files").clone();
+        assert_eq!(
+            opened.len(),
+            doubtful,
+            "{time_type}: files whose times are read: {opened:#?}"
+        );
+    }
+}

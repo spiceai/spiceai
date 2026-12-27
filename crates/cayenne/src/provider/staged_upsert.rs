@@ -36,6 +36,7 @@ use super::Result;
 use super::append_stage::{StagedAppend, ValidationScope};
 use super::column_stats::ColumnStatsAccumulator;
 use super::delta_encoding::WritePolicy;
+use super::left_keys::Began;
 use super::on_conflict::{OnConflictDeletions, PostValidationState, TombstoneActivation};
 use super::pk_index::PkDigestSet;
 use super::table::CayenneTableProvider;
@@ -44,17 +45,21 @@ use super::table::CayenneTableProvider;
 ///
 /// Captured at transaction **begin** (before the gate read) under a brief
 /// `write_lock` hold, and re-checked at commit under `write_lock`. It is the
-/// per-table sequence high-water plus a "no staging append in flight" bit —
-/// together, everything that changes key liveness on the table either advances
-/// the sequence or sets the staging bit, so an unchanged token at commit proves
+/// per-table sequence high-water, the point from which deletes are noted for it, and
+/// a "no write in flight" bit — together, everything that changes key
+/// liveness on the table moves one of them, so an unchanged token at commit proves
 /// no intervening commit touched the table (see the module docs).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TransactionWriteToken {
     /// The table's sequence high-water at capture (`allocator.next - 1`).
     stage_seq: i64,
-    /// Whether no pipelined staging append was in flight at capture. A staging
-    /// append's Stage-B finalize publishes without drawing a sequence, so it is
-    /// covered by this bit rather than by `stage_seq`.
+    /// From when on [`LeftKeys`](super::left_keys::LeftKeys) keeps what leaves
+    /// the table for this transaction.
+    began: Began,
+    /// Whether no pipelined staging append was in flight at capture, and every
+    /// write captured was visible soon after it. A staging append's Stage-B
+    /// finalize publishes without drawing a sequence, so it is covered by this bit
+    /// rather than by `stage_seq`.
     staging_clean: bool,
 }
 
@@ -66,7 +71,12 @@ impl TransactionWriteToken {
         self.stage_seq
     }
 
-    /// Whether no staging append was in flight at capture.
+    pub(crate) fn began(&self) -> &Began {
+        &self.began
+    }
+
+    /// Whether no staging append was in flight at capture and every write captured
+    /// was visible soon after it.
     #[must_use]
     pub fn staging_clean(&self) -> bool {
         self.staging_clean
@@ -295,6 +305,7 @@ impl CayenneStagedUpsert {
         if !self.token.staging_clean
             || self.table.transaction_has_conflict(
                 self.token.stage_seq,
+                &self.token.began,
                 &footprint,
                 footprint_complete,
                 &self.validated_keys,
@@ -551,15 +562,24 @@ impl CayenneTableProvider {
     /// Must be called at transaction **begin**, before the gate read — a commit
     /// landing between the gate read and staging would otherwise be invisible to
     /// the staged validation while making the gate verdict stale (a lost update).
-    /// Holds `write_lock` only long enough to read the sequence high-water and
-    /// the staging-append flag (the documented soundness condition on
-    /// `sequence_high_water`).
+    /// Holds `write_lock` only long enough to read the sequence high-water, note
+    /// where it began and read the in-flight flags (the documented soundness
+    /// condition on `sequence_high_water`), then waits until the writes it captured
+    /// are visible.
     pub async fn transaction_write_token(&self) -> TransactionWriteToken {
-        let _guard = self.write_lock_arc().lock_owned().await;
+        let guard = self.write_lock_arc().lock_owned().await;
         let stage_seq = self.sequence_high_water().await;
+        let began = self.left_keys().begin();
         let staging_clean = !self.has_inflight_staging_appends();
+        let earlier_writes = self.writes_so_far_published();
+        drop(guard);
+        // A write that waits for its record's commit is from before this token. The
+        // transaction reads once that write is visible, or it would take the rows
+        // from before the write for the ones after it.
+        let staging_clean = staging_clean && earlier_writes.await;
         TransactionWriteToken {
             stage_seq,
+            began,
             staging_clean,
         }
     }
