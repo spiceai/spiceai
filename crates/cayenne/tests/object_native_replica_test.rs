@@ -694,7 +694,7 @@ async fn a_replica_serves_one_row_per_key_after_a_transaction_replaces_an_inline
         let token = table.transaction_write_token().await;
         txn.register(
             table.table_id().to_string(),
-            token,
+            token.clone(),
             table.clone_for_write_operations(),
         );
         let batch = arrow::array::RecordBatch::try_new(
