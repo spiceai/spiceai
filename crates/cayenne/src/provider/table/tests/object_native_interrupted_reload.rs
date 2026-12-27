@@ -159,6 +159,17 @@ async fn tables() -> Tables {
 
 /// It has served ids 1 to 5, which wait inline.
 async fn original() -> Original {
+    let original = empty(crate::metadata::CdcDurability::File).await;
+    insert(&original.session, "(1), (2), (3), (4), (5)").await;
+    assert_eq!(
+        ids(&original.session).await,
+        [1, 2, 3, 4, 5],
+        "of the table"
+    );
+    original
+}
+
+async fn empty(cdc_durability: crate::metadata::CdcDurability) -> Original {
     let requests = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let bucket: Arc<dyn ObjectStore> = Arc::clone(&requests) as _;
     let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
@@ -189,7 +200,8 @@ async fn original() -> Original {
             base_path: data_url.clone(),
             partition_column: None,
             vortex_config: VortexConfig {
-                cdc_durability: crate::metadata::CdcDurability::File,
+                cdc_durability,
+                cdc_mem_tier_min_flush_bytes: 0,
                 deletion_mode: crate::metadata::DeletionMode::Key,
                 compaction_background_interval_ms: 0,
                 ..VortexConfig::default()
@@ -200,8 +212,6 @@ async fn original() -> Original {
     table.set_replica_view_lag(Duration::ZERO);
     let table = Arc::new(table);
     let session = session_of(&table);
-    insert(&session, "(1), (2), (3), (4), (5)").await;
-    assert_eq!(ids(&session).await, [1, 2, 3, 4, 5], "of the table");
     Original {
         bucket,
         catalog,
@@ -522,6 +532,14 @@ async fn writer_resumed_after_a_late_reload(wrote: Wrote, end: End) -> (Original
         rows.push(6);
     }
     assert!(original.table.table_writes.suspend(), "the gate was open");
+    cut_off_reload(&original, end).await;
+    original.table.table_writes.set(true);
+    assert!(original.table.writes_dataset(), "the renewal landed");
+    (original, rows)
+}
+
+/// A query's reload is dropped or fails between the files and the inline rows.
+async fn cut_off_reload(original: &Original, end: End) {
     let (reached, at_inline) = tokio::sync::oneshot::channel();
     *original.table.test_followed_inline_entries_hook.lock() = Some(Box::new(move || {
         Box::pin(async move {
@@ -542,9 +560,6 @@ async fn writer_resumed_after_a_late_reload(wrote: Wrote, end: End) -> (Original
         .await
         .expect_err("the reload does not finish");
     assert!(unfinished(&original.table), "the reload is part way");
-    original.table.table_writes.set(true);
-    assert!(original.table.writes_dataset(), "the renewal landed");
-    (original, rows)
 }
 
 /// The table holds each row once, and goes on writing.
@@ -575,5 +590,63 @@ async fn a_late_reload_that_ended_part_way_serves_each_row_once_after_a_failed_o
         }
         original.requests.clear_rules();
         assert_eq!(ids(&original.session).await, rows, "{wrote:?}: afterwards");
+    }
+}
+
+/// The table's checkpoint has committed its rows to a file and still holds them in
+/// memory. Its renewal is late then, a query reloads the table, and the renewal
+/// lands. Returns what queries served: while late, after the renewal and after the
+/// checkpoint.
+async fn served_around_a_checkpoint(end: Option<End>) -> [Vec<i64>; 3] {
+    let original = Arc::new(empty(crate::metadata::CdcDurability::Memory).await);
+    let rows = int64_id_batch(&[1, 2, 3]);
+    let bytes = rows.get_array_memory_size() as u64;
+    original
+        .table
+        .append_to_mem_tier(vec![rows], &OnConflictDeletions::default(), bytes, 0)
+        .await
+        .expect("append");
+    assert_eq!(ids(&original.session).await, [1, 2, 3], "in memory");
+    let (served, during) = tokio::sync::oneshot::channel();
+    let writer = Arc::clone(&original);
+    *original
+        .table
+        .test_pre_checkpoint_deletion_publish_hook
+        .lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            assert!(writer.table.table_writes.suspend(), "the gate was open");
+            let late = if let Some(end) = end {
+                cut_off_reload(&writer, end).await;
+                Vec::new()
+            } else {
+                ids(&writer.session).await
+            };
+            writer.table.table_writes.set(true);
+            assert!(writer.table.writes_dataset(), "the renewal landed");
+            let _ = served.send((late, ids(&writer.session).await));
+        })
+    }));
+    in_time("the checkpoint", original.table.checkpoint_mem_tier())
+        .await
+        .expect("checkpoint");
+    let (late, landed) = during.await.expect("the checkpoint reached the hook");
+    [late, landed, ids(&original.session).await]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_during_a_checkpoint_serves_each_row_once() {
+    let rows = vec![1, 2, 3];
+    assert_eq!(
+        served_around_a_checkpoint(None).await,
+        [rows.clone(), rows.clone(), rows]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_cut_off_during_a_checkpoint_serves_each_row_once() {
+    for end in [End::FollowerDropped, End::Fails] {
+        let [_, landed, afterwards] = served_around_a_checkpoint(Some(end)).await;
+        assert_eq!(landed, [1, 2, 3], "after the renewal");
+        assert_eq!(afterwards, [1, 2, 3], "after the checkpoint");
     }
 }
