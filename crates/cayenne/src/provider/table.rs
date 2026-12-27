@@ -6298,8 +6298,9 @@ impl CayenneTableProviderBuilder {
         .await?;
         let catalog = Arc::clone(&taken_over.catalog);
         // A create of a table the catalog holds opens it (a restart creates
-        // every table again); an error reading it counts as a new table, which
-        // only skips the orphan sweep at open.
+        // every table again). One the catalog does not hold is another table than
+        // the one taken over from. An error reading it counts as a new table only
+        // for the orphan sweep at open, which is skipped.
         let stored = catalog.get_table(&table_name).await;
         if matches!(stored, Err(CatalogError::TableNotFound { .. })) {
             taken_over.admission.mark_replaced();
