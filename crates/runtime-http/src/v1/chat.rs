@@ -24,7 +24,7 @@ use std::{
 #[cfg(feature = "openapi")]
 use async_openai::types::chat::CreateChatCompletionResponse;
 use async_openai::{
-    error::{OpenAIError, StreamError},
+    error::OpenAIError,
     types::chat::{
         ChatChoice, ChatChoiceStream, ChatCompletionResponseMessage, ChatCompletionResponseStream,
         ChatCompletionStreamResponseDelta, CreateChatCompletionRequest,
@@ -249,12 +249,8 @@ async fn handle_streaming(
         let mut events = match get_event_stream() {
             Ok(o) => o,
             Err(e) => {
-                return openai_error_to_response(
-                    &req.model,
-                    OpenAIError::StreamError(Box::new(StreamError::EventStream(format!(
-                        "An error occurred in reading progress: {e}"
-                    )))),
-                );
+                tracing::error!(target: "runtime::http::v1::chat", "Failed to report the progress of a chat completion for model '{}': {e}", req.model);
+                return internal_error_response(INTERNAL_ERROR);
             }
         };
 
@@ -310,6 +306,7 @@ async fn handle_streaming(
     });
 
     create_sse_response(
+        model_id,
         Box::pin(ReceiverStream::new(rx)),
         time::Duration::from_secs(KEEP_ALIVE_INTERVAL),
         span,
@@ -359,6 +356,7 @@ pub(crate) fn create_working_stream_payload(
 /// A stream that completes ends with `data: [DONE]`, the Chat Completions API's
 /// terminator; one that fails ends with the error event instead.
 fn create_sse_response(
+    model: String,
     mut strm: ChatCompletionResponseStream,
     keep_alive_interval: Duration,
     span: Span,
@@ -401,7 +399,7 @@ fn create_sse_response(
                 Err(e) => {
                     tracing::error!(target: "task_history", parent: &span, "{e}");
                     tracing::error!(target: "runtime::http::v1::chat", "Error encountered in chat completion stream: {}", super::loggable_model_error(zero_data_retention, &e));
-                    yield Ok(to_openai_error_event(e.to_string()));
+                    yield Ok(to_openai_error_event(endpoint_failure_message(&model, &e).unwrap_or_else(|| e.to_string())));
                     errored = true;
                     break;
                 }
@@ -506,17 +504,23 @@ pub fn openai_error_to_response(model: &str, e: OpenAIError) -> Response {
 
             (status_code, Json(error_response)).into_response()
         }
-        e => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": endpoint_failure_message(model, &e).unwrap_or_else(|| {
-                    "An internal server error occurred while processing the chat completion."
-                        .to_string()
-                })
-            })),
-        )
-            .into_response(),
+        e => internal_error_response(
+            endpoint_failure_message(model, &e)
+                .as_deref()
+                .unwrap_or(INTERNAL_ERROR),
+        ),
     }
+}
+
+const INTERNAL_ERROR: &str =
+    "An internal server error occurred while processing the chat completion.";
+
+fn internal_error_response(message: &str) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": message })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

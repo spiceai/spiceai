@@ -3,8 +3,9 @@ duration: 1s
 description: >
   A model endpoint that closes a streamed answer before it is whole cannot
   pass the part it sent off as a complete answer: the client gets an
-  `event: error` and no end-of-answer marker, the log names the endpoint, and
-  the model answers the next request. An answer is whole once the endpoint
+  `event: error` that names the model and no end-of-answer marker, the log names
+  the endpoint, and the model answers the next request. An event Spice cannot
+  read ends the answer the same way, and is not quoted to the client. An answer is whole once the endpoint
   sends its API's terminator: `data: [DONE]` for Chat Completions,
   `response.completed` for Responses, and `message_stop` for Messages. A Chat
   Completions endpoint may leave `[DONE]` out: a `finish_reason` also ends the
@@ -66,9 +67,9 @@ steps:
       headers: { content-type: application/json }
       body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "cut mid-event"}]}'
     expect:
-      body-contains: '"content":"partial "'
+      body-contains: '"message":"Failed to run model ''m'': the connection to the model''s endpoint failed before its answer was complete. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"'
+      body-matches: '(?s)"content":"partial ".*event: error'
       body-lacks: 'data: \[DONE\]'
-      body-matches: '(?s)event: error.*error decoding response body'
 
   # Chat Completions, cut between events, after a chunk with no finish_reason.
   - source-exec:
@@ -84,9 +85,9 @@ steps:
       headers: { content-type: application/json }
       body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "cut between events"}]}'
     expect:
-      body-contains: '"content":"half an "'
+      body-contains: '"message":"Failed to run model ''m'': the connection to the model''s endpoint failed before its answer was complete. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"'
+      body-matches: '(?s)"content":"half an ".*event: error'
       body-lacks: 'data: \[DONE\]'
-      body-matches: '(?s)event: error.*error decoding response body'
   - assert-log:
       contains:
         - "Failed to read a streamed answer from the model endpoint '.*/v1/chat/completions', so the answer was cut short. Cause: the endpoint closed the stream before the answer was complete"
@@ -123,18 +124,18 @@ steps:
       headers: { content-type: application/json }
       body: '{"model": "r", "stream": true, "input": "cut"}'
     expect:
-      body-contains: 'half a response'
+      body-contains: '"message":"Failed to run model ''r'': the connection to the model''s endpoint failed before its answer was complete. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"'
+      body-matches: '(?s)half a response.*event: error'
       body-lacks: 'response.completed'
-      body-matches: '(?s)event: error.*error decoding response body'
   - http:
       method: POST
       path: /v1/chat/completions
       headers: { content-type: application/json }
       body: '{"model": "r", "stream": true, "messages": [{"role": "user", "content": "cut"}]}'
     expect:
-      body-contains: '"content":"half a response"'
+      body-contains: '"message":"Failed to run model ''r'': the connection to the model''s endpoint failed before its answer was complete. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"'
+      body-matches: '(?s)"content":"half a response".*event: error'
       body-lacks: 'data: \[DONE\]'
-      body-matches: '(?s)event: error.*error decoding response body'
 
   # Messages, cut after a text delta: on the Messages API, and on Chat Completions.
   - source-exec:
@@ -168,9 +169,9 @@ steps:
       headers: { content-type: application/json }
       body: '{"model": "claude", "stream": true, "messages": [{"role": "user", "content": "cut"}]}'
     expect:
-      body-contains: '"content":"half a message"'
+      body-contains: '"message":"Failed to run model ''claude'': the connection to the model''s endpoint failed before its answer was complete. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"'
+      body-matches: '(?s)"content":"half a message".*event: error'
       body-lacks: 'data: \[DONE\]'
-      body-matches: '(?s)event: error.*error decoding response body'
 
   # A response the provider ends itself, with its reason.
   - source-exec:
@@ -214,6 +215,57 @@ steps:
       body-contains: 'marker-reason'
       body-matches: 'event: error'
 
+  # An event the endpoint sends that is not one of its API's: it can hold anything, so it is
+  # not quoted to the client, and the answer ends at it.
+  - source-exec:
+      api:
+        - |+
+          path: /v1/chat/completions
+          times: 2
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"id":"c-bad","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"role":"assistant","content":"half read "},"finish_reason":null}]}
+
+            data: {"unexpected":"marker-upstream"}
+
+        - |+
+          path: /v1/responses
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: |+
+            event: response.output_text.delta
+            data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_bad","output_index":0,"content_index":0,"delta":"half read","logprobs":[]}
+
+            data: {"unexpected":"marker-upstream"}
+
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "unreadable"}]}'
+    expect:
+      body-contains: '"message":"Failed to run model ''m'': the model''s endpoint sent a response that Spice could not read. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"'
+      body-matches: '(?s)"content":"half read ".*event: error'
+      body-lacks: ['marker-upstream', 'data: \[DONE\]']
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json, anthropic-version: '2023-06-01' }
+      body: '{"model": "m", "max_tokens": 64, "stream": true, "messages": [{"role": "user", "content": "unreadable"}]}'
+    expect:
+      body-contains: '"message":"Failed to run model ''m'': the model''s endpoint sent a response that Spice could not read. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"'
+      body-matches: '(?s)half read .*event: error'
+      body-lacks: ['marker-upstream', 'event: message_stop']
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "r", "stream": true, "input": "unreadable"}'
+    expect:
+      body-contains: '"message":"Failed to run model ''r'': the model''s endpoint sent a response that Spice could not read. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"'
+      body-matches: '(?s)half read.*event: error'
+      body-lacks: ['marker-upstream', '(?s)event: error.*event: error']
+
   # The model still answers.
   - http:
       method: POST
@@ -230,9 +282,9 @@ steps:
   # have none.
   - query: >-
       SELECT c.task AS call, p.labels['model'] AS model,
-        coalesce(regexp_match(p.input, 'cut mid-event|cut between events|no terminator|provider failure|provider error event|after the cuts|cut')[1], p.input) AS input,
-        coalesce(regexp_match(p.error_message, 'marker-reason|error decoding response body|message is incomplete')[1], p.error_message) AS request_error,
-        coalesce(regexp_match(c.error_message, 'marker-reason|error decoding response body|message is incomplete')[1], c.error_message) AS call_error,
+        coalesce(regexp_match(p.input, 'cut mid-event|cut between events|no terminator|provider failure|provider error event|unreadable|after the cuts|cut')[1], p.input) AS input,
+        coalesce(regexp_match(p.error_message, 'marker-reason|marker-upstream|error decoding response body|message is incomplete|Spice could not read')[1], p.error_message) AS request_error,
+        coalesce(regexp_match(c.error_message, 'marker-reason|marker-upstream|error decoding response body|message is incomplete|Spice could not read')[1], c.error_message) AS call_error,
         p.captured_output AS output
       FROM runtime.task_history c JOIN runtime.task_history p ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id
       WHERE p.task = 'ai_chat' AND c.task IN ('ai_completion', 'responses') ORDER BY c.start_time
@@ -248,4 +300,7 @@ steps:
         - [ai_completion, claude, cut, error decoding response body, error decoding response body, half a message]
         - [responses, r, provider failure, marker-reason, marker-reason, half a failure]
         - [responses, r, provider error event, marker-reason, marker-reason, '']
+        - [ai_completion, m, unreadable, marker-upstream, marker-upstream, 'half read ']
+        - [ai_completion, m, unreadable, Spice could not read, marker-upstream, 'half read ']
+        - [responses, r, unreadable, marker-upstream, marker-upstream, half read]
         - [ai_completion, m, after the cuts, null, null, healthy answer]
