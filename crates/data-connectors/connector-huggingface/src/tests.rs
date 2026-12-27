@@ -961,6 +961,220 @@ async fn a_single_file_and_a_glob_select_their_files() {
     );
 }
 
+/// Files at every depth, some under Hive-style folders and with names a glob could misread.
+const GLOB_TREE: [&str; 12] = [
+    "data/.hid.parquet",
+    "data/[z].parquet",
+    "data/a.parquet",
+    "data/ab.parquet",
+    "data/b.parquet",
+    "data/k=v.parquet",
+    "data/lang=en/x.parquet",
+    "data/lang=fr/part=1/y.parquet",
+    "data/lang=fr/x.parquet",
+    "data/old/c.parquet",
+    "data/old/deep/d.parquet",
+    "top.parquet",
+];
+
+/// The files of [`GLOB_TREE`] each glob selects, as `DuckDB` 2.0.1's `glob()` and
+/// `HfFileSystem`'s matcher (`fsspec`) both list them over the same tree.
+const GLOBS: [(&str, &[&str]); 11] = [
+    ("*.parquet", &["top.parquet"]),
+    (
+        "data/*.parquet",
+        &[
+            "data/.hid.parquet",
+            "data/[z].parquet",
+            "data/a.parquet",
+            "data/ab.parquet",
+            "data/b.parquet",
+            "data/k=v.parquet",
+        ],
+    ),
+    ("data/?.parquet", &["data/a.parquet", "data/b.parquet"]),
+    ("data/[!a].parquet", &["data/b.parquet"]),
+    (
+        "data/*/*.parquet",
+        &[
+            "data/lang=en/x.parquet",
+            "data/lang=fr/x.parquet",
+            "data/old/c.parquet",
+        ],
+    ),
+    ("**/*.parquet", &GLOB_TREE),
+    (
+        "data/lang=*/x.parquet",
+        &["data/lang=en/x.parquet", "data/lang=fr/x.parquet"],
+    ),
+    (
+        "data/lang=*/**/*.parquet",
+        &[
+            "data/lang=en/x.parquet",
+            "data/lang=fr/part=1/y.parquet",
+            "data/lang=fr/x.parquet",
+        ],
+    ),
+    ("data/*=*.parquet", &["data/k=v.parquet"]),
+    (
+        "data/*/x.parquet",
+        &["data/lang=en/x.parquet", "data/lang=fr/x.parquet"],
+    ),
+    ("d*/a.parquet", &["data/a.parquet"]),
+];
+
+/// `path` as the one-row file that names itself.
+fn named_file(path: &str) -> File {
+    parquet(
+        &RecordBatch::try_from_iter([(
+            "src",
+            Arc::new(arrow::array::StringArray::from(vec![path])) as arrow::array::ArrayRef,
+        )])
+        .expect("one column"),
+    )
+}
+
+/// The values of the one text column of `sql`'s answer.
+async fn names(ctx: &SessionContext, sql: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for batch in query(ctx, sql).await {
+        let column =
+            arrow::compute::cast(batch.column(0), &arrow::datatypes::DataType::Utf8).expect("text");
+        let column = column
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .expect("cast to Utf8");
+        names.extend(column.iter().map(|name| name.unwrap_or("NULL").to_string()));
+    }
+    names
+}
+
+/// A glob reads exactly the files `DuckDB` and `HfFileSystem` read for it, since the docs say
+/// a path copied from either works unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_glob_selects_the_files_duckdb_and_hf_file_system_select() {
+    let mock = Mock::start().await;
+    mock.commit(
+        "o/globs",
+        C1,
+        GLOB_TREE
+            .iter()
+            .map(|path| (*path, named_file(path)))
+            .collect(),
+    );
+    mock.branch("o/globs", "main", C1);
+    let connector = connector(&mock, None, &[]);
+    for (glob, expected) in GLOBS {
+        let dataset = DatasetSpec::new(
+            format!("hf://datasets/o/globs/{glob}"),
+            TableReference::bare("t"),
+        );
+        let ctx = session();
+        ctx.register_table(
+            "t",
+            connector
+                .table(&dataset, &unbounded_pool())
+                .await
+                .unwrap_or_else(|e| panic!("{glob} registers: {e}")),
+        )
+        .expect("registered");
+        assert_eq!(
+            names(&ctx, "SELECT src FROM t ORDER BY src").await,
+            expected,
+            "{glob}"
+        );
+    }
+}
+
+/// A `_location` predicate reads a named file without listing, so it applies the glob itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_location_predicate_reads_only_files_the_glob_selects() {
+    let mock = Mock::start().await;
+    mock.commit(
+        "o/located",
+        C1,
+        vec![
+            ("data/a.parquet", named_file("data/a.parquet")),
+            ("data/old/c.parquet", named_file("data/old/c.parquet")),
+        ],
+    );
+    mock.branch("o/located", "main", C1);
+    let connector = connector(&mock, None, &[]);
+    let located = async |path: &str| {
+        let mut dataset = DatasetSpec::new(
+            format!("hf://datasets/o/located/{path}"),
+            TableReference::bare("t"),
+        );
+        dataset
+            .metadata
+            .insert("_location".to_string(), serde_json::json!("enabled"));
+        let ctx = session();
+        ctx.register_table(
+            "t",
+            connector
+                .table(&dataset, &unbounded_pool())
+                .await
+                .expect("registers"),
+        )
+        .expect("registered");
+        ctx
+    };
+    let all = located("data/").await;
+    let locations = names(&all, "SELECT _location FROM t ORDER BY src").await;
+    assert_eq!(locations.len(), 2);
+
+    let globbed = located("data/*.parquet").await;
+    for (location, expected) in locations.iter().zip([vec!["data/a.parquet"], vec![]]) {
+        assert_eq!(
+            names(
+                &globbed,
+                &format!("SELECT src FROM t WHERE _location = '{location}'")
+            )
+            .await,
+            expected,
+            "{location}"
+        );
+    }
+}
+
+/// A glob that selects no file fails registration and says how to reach files in subfolders.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_glob_that_selects_nothing_fails_registration() {
+    let mock = Mock::start().await;
+    mock.commit(
+        "o/nomatch",
+        C1,
+        vec![("cola/train.parquet", named_file("cola/train.parquet"))],
+    );
+    mock.branch("o/nomatch", "main", C1);
+    let connector = connector(&mock, None, &[]);
+    let mut messages = Vec::new();
+    for glob in ["*.parquet", "**/test-*.parquet"] {
+        let dataset = DatasetSpec::new(
+            format!("hf://datasets/o/nomatch/{glob}"),
+            TableReference::bare("t"),
+        );
+        messages.push(
+            connector
+                .table(&dataset, &unbounded_pool())
+                .await
+                .expect_err("the glob selects no file")
+                .to_string(),
+        );
+    }
+    assert!(
+        messages[0].contains(&format!("No data files match '*.parquet' in dataset 'o/nomatch' at commit {C1}. Check the path in `from`. '*' matches within one folder; to read subfolders too, use '**/*.parquet'.")),
+        "{}",
+        messages[0]
+    );
+    assert!(
+        messages[1].contains("No data files match '**/test-*.parquet'")
+            && !messages[1].contains("subfolders"),
+        "{}",
+        messages[1]
+    );
+}
+
 /// A glob infers its schema from a file it selects, not from any file in its folder.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_glob_infers_its_schema_from_the_files_it_selects() {

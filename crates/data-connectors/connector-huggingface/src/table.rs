@@ -25,7 +25,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use data_connector_api::listing::ListingTableTemplate;
+use data_connector_api::listing::{FileSelection, ListingTableTemplate};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result as DFResult, Statistics};
@@ -38,13 +38,62 @@ use object_store::ObjectStore;
 use parking_lot::RwLock;
 
 use crate::location::DatasetLocation;
-use crate::store::HuggingFaceStore;
+use crate::store::{HuggingFaceStore, path_in_repo};
+
+/// The files a location's glob selects, matched as `HfFileSystem` and `DuckDB` match it: `*`,
+/// `?` and `[...]` stay within one folder or file name, and `**` spans any number of folders.
+///
+/// A [`ListingTableUrl`]'s own glob matches neither way: its `*` spans folders, and it leaves
+/// every path segment holding a `=` out of the path it matches.
+#[derive(Debug, Clone)]
+pub struct Glob {
+    folder: String,
+    pattern: glob::Pattern,
+}
+
+impl Glob {
+    const OPTIONS: glob::MatchOptions = glob::MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    };
+
+    /// The glob of `location`, `None` when it has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the glob is not a valid pattern.
+    pub fn of(location: &DatasetLocation) -> Result<Option<Self>, glob::PatternError> {
+        location
+            .glob()
+            .map(|(folder, pattern)| {
+                Ok(Self {
+                    folder: folder.to_string(),
+                    pattern: glob::Pattern::new(pattern)?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Whether the glob selects the file at `path`, a path inside the repository.
+    #[must_use]
+    pub fn matches(&self, path: &str) -> bool {
+        let relative = if self.folder.is_empty() {
+            Some(path)
+        } else {
+            path.strip_prefix(&self.folder)
+                .and_then(|relative| relative.strip_prefix('/'))
+        };
+        relative.is_some_and(|relative| self.pattern.matches_with(relative, Self::OPTIONS))
+    }
+}
 
 /// The listing location of `location` at `commit`, under the URL of the store that reads it.
+/// A location with a glob lists the folder before the glob, whose files [`Glob`] selects.
 ///
 /// # Errors
 ///
-/// Returns an error if the location's glob is not a valid pattern.
+/// Returns an error if the location is not a valid listing URL.
 pub fn listing_url(
     store_url: &url::Url,
     location: &DatasetLocation,
@@ -52,9 +101,9 @@ pub fn listing_url(
 ) -> DFResult<ListingTableUrl> {
     let repo = location.repo();
     let mut url = store_url.clone();
-    let (folder, glob) = match location.glob() {
-        Some((folder, glob)) => (folder, Some(glob)),
-        None => (location.path(), None),
+    let (folder, has_glob) = match location.glob() {
+        Some((folder, _)) => (folder, true),
+        None => (location.path(), false),
     };
     {
         let mut segments = url
@@ -68,20 +117,25 @@ pub fn listing_url(
             segments.extend(folder.split('/'));
         }
         // A folder or a glob lists the objects under the location; a file is read directly.
-        if location.is_folder() || glob.is_some() {
+        if location.is_folder() || has_glob {
             segments.push("");
         }
     }
-    let pattern = glob
-        .map(|glob| {
-            glob::Pattern::new(glob).map_err(|e| {
-                DataFusionError::Configuration(format!(
-                    "Invalid glob '{glob}' in the location of Hugging Face dataset '{repo}': {e}"
-                ))
-            })
-        })
-        .transpose()?;
-    ListingTableUrl::try_new(url, pattern)
+    ListingTableUrl::try_new(url, None)
+}
+
+/// Builds the table of the files `glob` selects, or of every file at `table_path`.
+fn build(
+    template: &ListingTableTemplate,
+    table_path: ListingTableUrl,
+    glob: Option<&Glob>,
+) -> DFResult<Arc<dyn TableProvider>> {
+    let Some(glob) = glob.cloned() else {
+        return template.build(table_path);
+    };
+    let selection =
+        FileSelection::new(move |file| path_in_repo(file).is_some_and(|path| glob.matches(path)));
+    template.build_selected(table_path, &selection)
 }
 
 /// Checks, before the first scan of a commit, that the commit's files can be read with the
@@ -94,6 +148,7 @@ pub struct HuggingFaceTable {
     location: DatasetLocation,
     store: Arc<HuggingFaceStore>,
     template: ListingTableTemplate,
+    glob: Option<Glob>,
     schema: SchemaRef,
     /// The table at the commit the latest scan read.
     pinned: RwLock<Pinned>,
@@ -124,14 +179,20 @@ impl HuggingFaceTable {
         location: DatasetLocation,
         store: Arc<HuggingFaceStore>,
         template: ListingTableTemplate,
+        glob: Option<Glob>,
         commit: String,
         commit_check: Option<CommitCheck>,
     ) -> DFResult<Self> {
-        let table = template.build(listing_url(store.url(), &location, &commit)?)?;
+        let table = build(
+            &template,
+            listing_url(store.url(), &location, &commit)?,
+            glob.as_ref(),
+        )?;
         Ok(Self {
             location,
             store,
             template,
+            glob,
             schema: table.schema(),
             pinned: RwLock::new(Pinned { commit, table }),
             commit_check,
@@ -163,9 +224,11 @@ impl HuggingFaceTable {
         if let Some(check) = &self.commit_check {
             check(commit.sha.clone()).await?;
         }
-        let table =
-            self.template
-                .build(listing_url(self.store.url(), &self.location, &commit.sha)?)?;
+        let table = build(
+            &self.template,
+            listing_url(self.store.url(), &self.location, &commit.sha)?,
+            self.glob.as_ref(),
+        )?;
         tracing::debug!(
             "Hugging Face dataset '{}' at revision '{}' moved to commit {}",
             self.location.repo(),
