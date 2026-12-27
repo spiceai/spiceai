@@ -389,9 +389,10 @@ impl Iso8601Text<'_> {
     /// The comparisons decide for a value spelled `YYYY-MM-DD?hh:mm:ss` with any
     /// separator: its local time is no earlier than its UTC time, so it sorts at or
     /// after the bound. Not so for one with a negative offset (a `-` after the date)
-    /// or a zone name west of UTC (each has a `/`, an `S` or an `a`), so those are all
-    /// selected, as is every other spelling. The bound is a whole second, one second
-    /// early, because second `60` is the first of the next minute.
+    /// or the name of a zone behind UTC at any time since 1970 (each has a `/`, an `S`
+    /// or an `a`), so those are all selected, as is every other spelling. The bound is a
+    /// whole second, one second early, because second `60` is the first of the next
+    /// minute.
     fn at_or_after(&self, timestamp_in_nanos: i128) -> Expr {
         let bound = chrono::DateTime::from_timestamp_nanos(saturating_i64(timestamp_in_nanos))
             - chrono::TimeDelta::seconds(1);
@@ -713,7 +714,9 @@ impl TimestampFilterConvert {
     }
 
     /// A further conjunct for the filter an append or a data window reads its source
-    /// with, from `from_in_nanos` on; `None` when the time column is not ISO 8601 text.
+    /// with, from `from_in_nanos` on; `None` when the time column is not ISO 8601 text,
+    /// and before 1970, when zones whose name [`Iso8601Text::at_or_after`] does not
+    /// recognise (`Eire`, `GB`) were behind UTC.
     ///
     /// A source runs only the text conjuncts of the filter on such a column, and the one
     /// [`Self::convert`] writes lets the last one to two days before the bound through.
@@ -722,7 +725,7 @@ impl TimestampFilterConvert {
     #[must_use]
     pub fn source_text_bound(&self, from_in_nanos: i128) -> Option<Expr> {
         match &self.time_format {
-            TimestampFormat::Iso8601(string_type) => Some(
+            TimestampFormat::Iso8601(string_type) if from_in_nanos >= 0 => Some(
                 Iso8601Text {
                     column: &self.time_column,
                     string_type,
@@ -2298,6 +2301,33 @@ mod tests {
                         "{text} is read again at {mark}"
                     );
                 }
+            }
+        }
+    }
+
+    /// A source returns a row after the mark whose zone was behind UTC at the time,
+    /// although its local time is before the mark and its name does not show it.
+    #[test]
+    fn a_source_returns_rows_of_zones_that_were_behind_utc_before_1970() {
+        let converter = iso_converter(&DataType::Utf8);
+        for (mark, row) in [
+            ("1900-01-02T12:00:00Z", "1900-01-02T11:45:00 Eire"),
+            ("1800-01-02T12:00:00Z", "1800-01-02T11:59:30 GB"),
+        ] {
+            let mark = parse_iso8601_to_nanos(mark).expect("a mark parses");
+            let filter = converter.convert_high_water_mark(mark, PartitionMark::Unbounded);
+            let source_filter = text_conjuncts(
+                converter
+                    .source_text_bound(mark)
+                    .into_iter()
+                    .fold(filter.clone(), Expr::and),
+            );
+            for filter in [&filter, &source_filter] {
+                assert_eq!(
+                    surviving_iso_rows(&DataType::Utf8, &[Some(row)], filter),
+                    [Some(row.to_string())],
+                    "{filter}"
+                );
             }
         }
     }
