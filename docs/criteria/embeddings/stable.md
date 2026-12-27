@@ -14,7 +14,7 @@ All criteria must be met for the embedding component to be considered Stable.
 | File                    | ➖             |              |
 | Hugging Face            | ➖             |              |
 | Model2Vec               | ➖             |              |
-| OpenAI                  | ➖             |              |
+| OpenAI                  | ✅             | @ewgenius    |
 | Spice.ai Cloud Platform | ➖             |              |
 
 ## Stable Release Criteria

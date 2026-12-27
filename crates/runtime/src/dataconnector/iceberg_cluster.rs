@@ -34,6 +34,7 @@ use spice_table::{LayerWalk, SpiceTable, TableLayer};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use data_components::iceberg::access::name_refused_table;
 use datafusion::catalog::{ScanArgs, ScanResult, Session, TableProvider};
 use datafusion::common::Result as DFResult;
 use datafusion::common::TableReference;
@@ -99,7 +100,11 @@ impl IcebergClusterTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        let plan = self.inner.scan(state, projection, filters, limit).await?;
+        let plan = self
+            .inner
+            .scan(state, projection, filters, limit)
+            .await
+            .map_err(|e| name_refused_table(&self.table_ref, e))?;
 
         // Only wrap for distributed planning. In a single-node session the scan
         // is returned unchanged, so non-distributed plans are untouched. The
