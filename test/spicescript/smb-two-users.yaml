@@ -1,0 +1,76 @@
+name: smb-two-users
+duration: 15s
+description: >
+  Two datasets on one Samba server that log in as different users each read the share
+  their own user may read.
+
+sources:
+  nas:
+    kind: docker
+    image: docker.io/crazymax/samba:4.23.15
+    ports: [4450]
+    # The image serves its own share on port 445. This smbd has its own state and port.
+    command:
+      - sh
+      - -c
+      - |
+        mkdir -p /srv/state /srv/ann /srv/bob
+        cat > /srv/smb.conf <<'EOF'
+        [global]
+        server role = standalone server
+        server min protocol = SMB3_11
+        disable netbios = yes
+        map to guest = never
+        load printers = no
+        private dir = /srv/state
+        lock directory = /srv/state
+        state directory = /srv/state
+        cache directory = /srv/state
+        pid directory = /srv/state
+        ncalrpc dir = /srv/state/ncalrpc
+        [ann]
+        path = /srv/ann
+        valid users = ann
+        [bob]
+        path = /srv/bob
+        valid users = bob
+        EOF
+        for u in ann bob; do
+          id $u >/dev/null 2>&1 || adduser -D $u
+          printf "$u-pw\n$u-pw\n" | smbpasswd -c /srv/smb.conf -a -s $u
+        done
+        exec smbd -F --configfile=/srv/smb.conf --port=4450 --debug-stdout --no-process-group
+    ready: smbclient //127.0.0.1/bob -p 4450 -U bob%bob-pw -m SMB3_11 -c ls
+
+defaults:
+  query-timeout: 60s
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: smb-two-users
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: smb://127.0.0.1/ann/rows/
+      name: anns
+      params: &smb { file_format: csv, smb_user: ann, smb_pass: ann-pw, smb_port: '${sources.nas.port.4450}' }
+    - from: smb://127.0.0.1/bob/rows/
+      name: bobs
+      params: { <<: *smb, smb_user: bob, smb_pass: bob-pw }
+
+steps:
+  - source-exec:
+      nas: |
+        mkdir -p /srv/ann/rows /srv/bob/rows
+        printf 'id\n1\n2\n' > /srv/ann/rows/a.csv
+        printf 'id\n3\n' > /srv/bob/rows/b.csv
+        chmod -R a+rX /srv/ann /srv/bob
+  - start: { ready: false }
+  - query: SELECT id FROM anns ORDER BY id
+    eventually: 30s
+    expect: { rows: [['1'], ['2']] }
+  - query: SELECT id FROM bobs ORDER BY id
+    eventually: 30s
+    expect: { rows: [['3']] }

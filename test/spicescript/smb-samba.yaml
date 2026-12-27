@@ -1,0 +1,166 @@
+name: smb-samba
+duration: 60s
+description: >
+  A folder on a Samba server returns the rows of every file below it, whatever the
+  names of its files and folders, and keeps returning them after queries that stop
+  early, after the server closes idle connections, disconnects the share, or restarts.
+  A refused login, an unknown share and a stopped server each say so.
+
+sources:
+  nas:
+    kind: docker
+    image: docker.io/crazymax/samba:4.23.15
+    ports: [4450]
+    # The image serves its own share on port 445. This smbd has its own state and port.
+    command:
+      - sh
+      - -c
+      - |
+        mkdir -p /srv/state /srv/data
+        cat > /srv/smb.conf <<'EOF'
+        [global]
+        server role = standalone server
+        server min protocol = SMB3_11
+        disable netbios = yes
+        map to guest = never
+        load printers = no
+        private dir = /srv/state
+        lock directory = /srv/state
+        state directory = /srv/state
+        cache directory = /srv/state
+        pid directory = /srv/state
+        ncalrpc dir = /srv/state/ncalrpc
+        [data]
+        path = /srv/data
+        read only = yes
+        EOF
+        id ann >/dev/null 2>&1 || adduser -D ann
+        printf 'pw\npw\n' | smbpasswd -c /srv/smb.conf -a -s ann
+        exec smbd -F --configfile=/srv/smb.conf --port=4450 --debug-stdout --no-process-group
+    ready: smbclient //127.0.0.1/data -p 4450 -U ann%pw -m SMB3_11 -c ls
+
+defaults:
+  query-timeout: 60s
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: smb-samba
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: smb://127.0.0.1/data/orders/
+      name: orders
+      params: &smb
+        file_format: csv
+        smb_user: ann
+        smb_pass: pw
+        smb_port: '${sources.nas.port.4450}'
+    - from: smb://127.0.0.1/data/orders/
+      name: orders_loaded
+      params: *smb
+      acceleration: { enabled: true, engine: cayenne, refresh_mode: full }
+    - from: smb://127.0.0.1/data/named/
+      name: named
+      params: *smb
+    - from: smb://127.0.0.1/data/named/a%C3%B1o%202026/
+      name: named_folder
+      params: *smb
+    - from: smb://127.0.0.1/data/many/
+      name: many
+      params: *smb
+    - from: smb://127.0.0.1/data/large/
+      name: large
+      params: *smb
+    - from: smb://127.0.0.1/data/regions/
+      name: regions
+      params: { <<: *smb, hive_partitioning_enabled: 'true' }
+    - from: smb://127.0.0.1/nowhere/
+      name: no_share
+      params: *smb
+    # Another name for the host, because the datasets of one host share its login.
+    - from: smb://localhost/data/orders/
+      name: wrong_password
+      params: { <<: *smb, smb_pass: wrong }
+
+steps:
+  - source-exec:
+      nas: |
+        cd /srv/data
+        mkdir -p orders/2026/east orders/2026/west orders/empty 'named/año 2026' 'named/100% [final]' many large regions/region=eu regions/region=us
+        printf 'id,amount\n1,10\n2,20\n' > orders/2026/east/a.csv
+        printf 'id,amount\n3,30\n4,40\n5,50\n' > orders/2026/west/b.csv
+        printf 'id,amount\n6,60\n' > orders/top.csv
+        printf 'id,amount\n1,1\n' > named/plain.csv
+        printf 'id,amount\n2,2\n' > 'named/with space.csv'
+        printf 'id,amount\n3,4\n' > 'named/report #2.csv'
+        printf 'id,amount\n4,8\n' > 'named/budget~1 {draft}.csv'
+        printf 'id,amount\n5,16\n' > 'named/año 2026/données.csv'
+        printf 'id,amount\n6,32\n' > 'named/100% [final]/注文.csv'
+        for i in $(seq 1 1200); do printf 'id\n%s\n' $i > many/order-line-extract-$i.csv; done
+        for f in $(seq 0 15); do awk -v f=$f 'BEGIN { print "id,amount,note"; for (i = 1; i <= 20000; i++) printf "%d,%d,file-%02d-row-%05d\n", f * 20000 + i, f + 1, f, i }' > large/$f.csv; done
+        printf 'id\n1\n2\n' > regions/region=eu/a.csv
+        printf 'id\n3\n' > regions/region=us/a.csv
+        chmod -R a+rX /srv/data
+  # no_share and wrong_password never load, so /v1/ready stays false.
+  - start: { ready: false }
+
+  - query: &orders SELECT count(*) AS n, sum(amount) AS s FROM orders
+    eventually: 60s
+    expect: &orders_rows { rows: [['6', '210']] }
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM orders_loaded
+    eventually: 60s
+    expect: *orders_rows
+  - query: SELECT id, amount FROM named ORDER BY id
+    expect: { rows: [['1', '1'], ['2', '2'], ['3', '4'], ['4', '8'], ['5', '16'], ['6', '32']] }
+  - query: SELECT id, amount FROM named_folder
+    expect: { rows: [['5', '16']] }
+  # More files than one directory response holds.
+  - query: SELECT count(*) AS n, sum(id) AS s FROM many
+    expect: { rows: [['1200', '720600']] }
+  - query: SELECT region, count(*) AS n, sum(id) AS s FROM regions GROUP BY region ORDER BY region
+    expect: { rows: [[eu, '2', '3'], [us, '1', '3']] }
+
+  # A query that stops early leaves reads unfinished on the connections others use.
+  - background: { id: early, query: SELECT id FROM large LIMIT 1, concurrency: 8 }
+  - background:
+      id: sums
+      query: &large SELECT count(*) AS n, sum(id) AS ids, sum(amount) AS s, count(DISTINCT note) AS notes FROM large
+      concurrency: 4
+      expect: &large_rows { rows: [['320000', '51200160000', '2720000', '320000']] }
+  - sleep: 10s
+  - stop-background: { id: early }
+  - stop-background: { id: sums }
+  - query: *large
+    expect: *large_rows
+
+  # The server closes every connection, as Windows does with idle ones.
+  - source-exec:
+      nas: |
+        for p in $(smbstatus --configfile=/srv/smb.conf -p -f | awk '$1 ~ /^[0-9]+$/ { print $1 }' | sort -u); do kill $p; done
+  - query: *orders
+    expect: *orders_rows
+  - source-exec:
+      nas: smbcontrol --configfile=/srv/smb.conf smbd close-share data
+  - query: *orders
+    expect: *orders_rows
+
+  - query: SELECT * FROM no_share
+    expect-error: nowhere
+  - query: SELECT * FROM wrong_password
+    expect-error: wrong_password
+
+  - stop-source: nas
+  - query: *orders
+    expect-error: Connection refused
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM orders_loaded
+    expect: *orders_rows
+  - start-source: nas
+  - query: *orders
+    expect: *orders_rows
+  - source-exec:
+      nas: printf 'id,amount\n7,70\n' > /srv/data/orders/empty/c.csv && chmod a+r /srv/data/orders/empty/c.csv
+  - refresh: orders_loaded
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM orders_loaded
+    expect: { rows: [['7', '280']] }
