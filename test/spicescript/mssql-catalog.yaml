@@ -121,6 +121,7 @@ steps:
   - query: SELECT item_id, orders, qty FROM ms.dbo.item_totals WHERE item_id = 2
     expect: { rows: [['2', '10', '27']] }
   - query: SELECT * FROM ms.dbo.typed
+    comparison: exact
     expect:
       rows:
         - ['1', '9223372036854775807', '-12345678901234.567890', '2024-02-29', 'true', x]
@@ -128,6 +129,7 @@ steps:
   - query: SELECT id, big FROM limited.dbo.typed
     expect: { rows: [['1', '9223372036854775807'], ['2', null]] }
   - query: SELECT * FROM ms.dbo."Order Lines"
+    comparison: exact
     expect: { rows: [['1', '10', '1.25'], ['2', null, '99.99'], ['3', '30', null]] }
   - query: SELECT "OrderId", "select" FROM ms.dbo."Order Lines" WHERE "Unit Price" > 1 AND "select" IS NOT NULL
     expect: { rows: [['1', '10']] }
