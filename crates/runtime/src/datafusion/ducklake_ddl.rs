@@ -30,8 +30,8 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_ddl::{
-    CatalogDdlHandler, CreateSchemaParams, CreateTableParams, DatasetOptions, DropSchemaParams,
-    DropTableParams, ddl_output_schema,
+    CatalogDdlHandler, CreateSchemaParams, CreateTableParams, DropSchemaParams, DropTableParams,
+    ddl_output_schema,
 };
 
 use super::composed_catalog::ComposedCatalogProvider;
