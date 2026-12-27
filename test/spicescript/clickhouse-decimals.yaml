@@ -46,18 +46,34 @@ steps:
         CREATE TABLE neg (id Int32, d Nullable(Decimal(18, 6))) ENGINE = MergeTree ORDER BY id;
         INSERT INTO neg VALUES (1, -0.5), (2, -0.05), (3, -0.012345), (4, -0.000001), (5, -0.1), (6, NULL);
   - start: {}
+  # Compared exactly: the default allows a difference of 1e-12, more than the
+  # smallest value here.
   - query: SELECT id, d, n FROM wide ORDER BY id
+    comparison: exact
   - query: SELECT id, a FROM wide ORDER BY id
+    comparison: exact
   - query: SELECT id FROM wide WHERE d > 0 ORDER BY id
+    comparison: exact
   - query: SELECT id FROM wide WHERE d = 2.5 OR n < 0 ORDER BY id
+    comparison: exact
   - query: SELECT id FROM wide ORDER BY d, id LIMIT 2
+    comparison: exact
   - query: SELECT min(d) AS lo, max(d) AS hi, count(d) AS n FROM wide
+    comparison: exact
   - query: SELECT d, count(*) AS n FROM wide GROUP BY d ORDER BY d
+    comparison: exact
   - query: SELECT id, d, n FROM widest ORDER BY id
+    comparison: exact
   - query: SELECT id FROM widest WHERE d > 0 ORDER BY id
+    comparison: exact
   - query: SELECT min(d) AS lo, max(d) AS hi, count(d) AS n FROM widest
+    comparison: exact
   - query: SELECT w.id FROM wide w JOIN widest x ON w.id = x.id WHERE w.d IS NOT NULL ORDER BY w.id
+    comparison: exact
   - query: SELECT id, map_keys(m) AS k, map_values(m) AS v FROM maps ORDER BY id
     oracle-sql: SELECT id, mapKeys(m) AS k, mapValues(m) AS v FROM maps ORDER BY id
+    comparison: exact
   - query: SELECT id, d FROM neg ORDER BY id
+    comparison: exact
   - query: SELECT id FROM neg WHERE d < -0.01 ORDER BY id
+    comparison: exact
