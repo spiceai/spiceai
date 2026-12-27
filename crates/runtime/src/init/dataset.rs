@@ -9556,13 +9556,13 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 .expect("the new definition is loaded");
             {
                 let mut app = runtime.app.write().await;
-                let mut changed = app.as_deref().expect("an app").clone();
-                for dataset in &mut changed.datasets {
+                let mut new_app = app.as_deref().expect("an app").clone();
+                for dataset in &mut new_app.datasets {
                     if dataset.name == "edited" {
                         dataset.from = "reopening:any".to_string();
                     }
                 }
-                *app = Some(Arc::new(changed));
+                *app = Some(Arc::new(new_app));
             }
             drop(applying);
 
