@@ -55,7 +55,7 @@ use scoring::Weights;
 use top_hits::TopHits;
 
 pub use headers::{RunFile, RunHeaderCache, RunIndex};
-pub use matching::{MatchedRow, TextSearchConfig, matches};
+pub use matching::{FileMatches, MatchPlan, TextSearchConfig, match_files, matches, plan_matches};
 
 /// One immutable run object named by the index metastore.
 pub struct RunObject {
@@ -179,6 +179,9 @@ pub enum Error {
     /// A payload value or aggregate cannot be represented.
     #[snafu(display("Full-text query value overflow"))]
     Overflow,
+    /// The runtime shut down while a search was decoding postings.
+    #[snafu(display("Full-text search was cancelled"))]
+    Cancelled,
 }
 
 /// Result of executing a full-text search.
@@ -261,7 +264,7 @@ pub async fn search(
                 break;
             }
             let cutoff = top.threshold().map(|threshold| (&weights, threshold));
-            let hits = find_candidates(store, path, file, &plan, &batch, cutoff).await?;
+            let hits = find_candidates(file, &plan, &batch, cutoff)?;
             let ranges = row_length_ranges(file.lengths.start, hits.iter().map(|hit| hit.row));
             let buffers = read_ranges(store, path, &ranges).await?;
             let lengths = buffers
@@ -309,12 +312,14 @@ fn count_live_rows(snapshot: &Snapshot<'_>) -> Result<u64> {
     })
 }
 
-async fn read_prefix(store: &dyn ObjectStore, run: &RunObject) -> Result<Bytes> {
+/// The first `len` bytes of `run`, at least [`PREFIX_BYTES`].
+async fn read_prefix(store: &dyn ObjectStore, run: &RunObject, len: u64) -> Result<Bytes> {
     // Checking the range response's object size also detects truncation in
     // payload ranges that this query can safely skip.
     let path = &run.path;
+    let len = len.max(PREFIX_BYTES);
     let response = store
-        .get_opts(path, GetOptions::new().with_range(Some(0..PREFIX_BYTES)))
+        .get_opts(path, GetOptions::new().with_range(Some(0..len)))
         .await
         .with_context(|_| ReadSnafu { path: path.clone() })?;
     ensure!(
@@ -329,8 +334,8 @@ async fn read_prefix(store: &dyn ObjectStore, run: &RunObject) -> Result<Bytes> 
         .bytes()
         .await
         .with_context(|_| ReadSnafu { path: path.clone() })?;
-    if bytes.len() as u64 != PREFIX_BYTES {
-        return Err(invalid_payload("short range read"));
+    if bytes.len() as u64 != len {
+        return Err(short_read(path));
     }
     Ok(bytes)
 }
@@ -342,7 +347,7 @@ async fn read_range(store: &dyn ObjectStore, path: &Path, range: Range<u64>) -> 
         .await
         .with_context(|_| ReadSnafu { path: path.clone() })?;
     if bytes.len() as u64 != expected {
-        return Err(invalid_payload("short range read"));
+        return Err(short_read(path));
     }
     Ok(bytes)
 }
@@ -365,9 +370,21 @@ async fn read_ranges(
             .zip(ranges)
             .any(|(bytes, range)| bytes.len() as u64 != range.end - range.start)
     {
-        return Err(invalid_payload("short range read"));
+        return Err(short_read(path));
     }
     Ok(result)
+}
+
+/// A range read that returned fewer bytes than asked: the object is shorter than the size
+/// its record gives, so it is reported as a read failure of that object.
+fn short_read(path: &Path) -> Error {
+    Error::Read {
+        path: path.clone(),
+        source: object_store::Error::Generic {
+            store: "cayenne-text-search",
+            source: "the object is shorter than its recorded size".into(),
+        },
+    }
 }
 
 fn invalid_payload(reason: &'static str) -> Error {

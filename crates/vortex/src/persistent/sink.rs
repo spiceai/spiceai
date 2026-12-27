@@ -846,6 +846,7 @@ impl FileSink for VortexSink {
                     path,
                     dtype,
                     None,
+                    None,
                 ));
                 let mut rows: u64 = 0;
                 while let Some(batch) = rx.recv().await {
@@ -2045,6 +2046,7 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
             path,
             self.write.dtype.clone(),
             Some(Arc::clone(&self.taken)),
+            self.write.write_observer.clone(),
         );
         self.aborts.push(writer.task.abort_handle());
         self.open.insert(
@@ -2642,6 +2644,7 @@ async fn run_shard_writer(
                         file_path,
                         dtype.clone(),
                         None,
+                        write_observer.clone(),
                     ));
                 }
 
@@ -2765,6 +2768,7 @@ fn start_file_writer(
     path: Path,
     dtype: DType,
     encoders: Option<Arc<TakenEncoders>>,
+    observer: Option<Arc<dyn VortexWriteObserver>>,
 ) -> ActiveFileWriter {
     // Use a small bounded channel to enforce backpressure and avoid unbounded buffering.
     let (sender, receiver) = futures::channel::mpsc::channel::<RecordBatch>(1);
@@ -2829,6 +2833,9 @@ fn start_file_writer(
                 exec_datafusion_err!("Failed to stage Vortex file '{}': {e}", path_for_task)
             })?;
         let digest = object_writer.digest(summary.size());
+        if let Some(observer) = &observer {
+            observer.file_staged(&path_for_task, summary.footer());
+        }
         Ok(StagedFile {
             path: path_for_task,
             summary,
@@ -6444,6 +6451,9 @@ mod tests {
     struct RecordingObserver {
         batches: parking_lot::Mutex<Vec<(String, u64, usize)>>,
         files: parking_lot::Mutex<Vec<RecordedFile>>,
+        /// Each staged file's path and rows, and the number of files reported written
+        /// when it was staged.
+        staged: parking_lot::Mutex<Vec<(String, u64, usize)>>,
     }
 
     /// A closed file as a write reported it: its path, rows and partition key.
@@ -6470,6 +6480,13 @@ mod tests {
                 footer.row_count(),
                 partition.map(<[ScalarValue]>::to_vec),
             ));
+        }
+
+        fn file_staged(&self, file_path: &Path, footer: &vortex::file::Footer) {
+            let written = self.files.lock().len();
+            self.staged
+                .lock()
+                .push((file_path.to_string(), footer.row_count(), written));
         }
     }
 
@@ -8560,6 +8577,24 @@ mod tests {
                 file.path
             );
         }
+
+        // Each file is reported staged once, with its rows, before any file is reported
+        // written: an observer can finish a file's state as the file closes.
+        let staged = observer.staged.lock().clone();
+        assert_eq!(staged.len(), files.len(), "every file is staged once");
+        for file in &files {
+            let path = file.path.to_string();
+            let rows: Vec<u64> = staged
+                .iter()
+                .filter(|(staged, ..)| *staged == path)
+                .map(|(_, rows, _)| *rows)
+                .collect();
+            assert_eq!(rows, vec![file.summary.row_count()], "{path} staged once");
+        }
+        assert!(
+            staged.iter().all(|(.., written)| *written == 0),
+            "files are staged before the write reports them written"
+        );
         Ok(())
     }
 

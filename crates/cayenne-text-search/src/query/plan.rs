@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 use std::collections::{BTreeSet, HashMap};
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 
 use snafu::{OptionExt, ensure};
 use tantivy::query_grammar::{
@@ -96,6 +96,69 @@ impl Expr {
         }
     }
 
+    /// Term ids such that every matching row contains at least one of them, chosen to have
+    /// few postings by `postings` (a term's posting count), or `None` when a row can match
+    /// with none of the query's terms (match-all, or only excluded clauses). An empty cover
+    /// means that no row matches.
+    pub(super) fn cover(
+        &self,
+        plan: &Plan,
+        postings: &impl Fn(usize) -> usize,
+    ) -> Option<Vec<usize>> {
+        let rarest = |terms: &[(usize, u64)]| {
+            terms
+                .iter()
+                .map(|&(term, _)| term)
+                .min_by_key(|&term| postings(term))
+        };
+        match self {
+            Self::Leaf(Leaf::Term(term)) => Some(vec![*term]),
+            Self::Leaf(Leaf::Phrase(id)) => rarest(&plan.phrases[*id].terms).map(|term| vec![term]),
+            Self::Leaf(Leaf::PrefixPhrase(id)) => {
+                let prefix = &plan.prefix_phrases[*id];
+                match rarest(&prefix.terms) {
+                    Some(term) => Some(vec![term]),
+                    None => Some(plan.expansions[prefix.suffixes].terms.clone()),
+                }
+            }
+            Self::Leaf(Leaf::Expansion(id)) => Some(plan.expansions[*id].terms.clone()),
+            Self::Leaf(Leaf::All) => None,
+            Self::Boost(child, _) => child.cover(plan, postings),
+            Self::Clause(children) => {
+                let size = |terms: &Vec<usize>| -> usize {
+                    terms.iter().map(|&term| postings(term)).sum()
+                };
+                let musts: Vec<Vec<usize>> = children
+                    .iter()
+                    .filter(|(occur, _)| *occur == Occur::Must)
+                    .filter_map(|(_, expr)| expr.cover(plan, postings))
+                    .collect();
+                if let Some(best) = musts.into_iter().min_by_key(size) {
+                    // Every Must child matches: any one's cover covers the clause.
+                    return Some(best);
+                }
+                if children.iter().any(|(occur, _)| *occur == Occur::Must) {
+                    return None;
+                }
+                // At least one Should child matches: the union of their covers.
+                let mut union = Vec::new();
+                let mut any = false;
+                for (occur, expr) in children {
+                    if *occur == Occur::Should {
+                        any = true;
+                        union.extend(expr.cover(plan, postings)?);
+                    }
+                }
+                if !any {
+                    return None;
+                }
+                union.sort_unstable();
+                union.dedup();
+                Some(union)
+            }
+        }
+    }
+
     fn has_scoring_term(&self) -> bool {
         match self {
             Self::Leaf(Leaf::Term(_)) => true,
@@ -143,6 +206,9 @@ pub(super) struct Phrase {
     pub(super) slop: u32,
 }
 
+/// A (lower, upper) byte range of dictionary terms.
+type TermRange<'a> = (Bound<&'a [u8]>, Bound<Vec<u8>>);
+
 /// Selects dictionary terms. Bounds and elements are already analyzed.
 pub(super) enum Pattern {
     Range {
@@ -150,51 +216,83 @@ pub(super) enum Pattern {
         upper: Bound<String>,
     },
     Set(Vec<String>),
-    Regex(Regex),
+    /// Every matching term starts with `prefix`, the regex's literal prefix.
+    Regex {
+        regex: Regex,
+        prefix: Vec<u8>,
+    },
     /// The first `MAX_PREFIX_EXPANSIONS` terms that start with the prefix.
     Prefix(String),
 }
 
 impl Pattern {
-    /// The entries of one sorted dictionary that this pattern selects.
-    pub(super) fn select<'d, T>(&self, entries: &'d [T], term: impl Fn(&T) -> &str) -> Vec<&'d T> {
-        let lower_index = |bound: Bound<&str>| match bound {
-            Bound::Included(value) => entries.partition_point(|entry| term(entry) < value),
-            Bound::Excluded(value) => entries.partition_point(|entry| term(entry) <= value),
-            Bound::Unbounded => 0,
-        };
-        let upper_index = |bound: Bound<&str>| match bound {
-            Bound::Included(value) => entries.partition_point(|entry| term(entry) <= value),
-            Bound::Excluded(value) => entries.partition_point(|entry| term(entry) < value),
-            Bound::Unbounded => entries.len(),
-        };
+    /// The term ranges this pattern reads, as (lower, upper) byte bounds.
+    fn ranges(&self) -> Vec<TermRange<'_>> {
+        fn bound(bound: &Bound<String>) -> Bound<&[u8]> {
+            bound.as_ref().map(String::as_bytes)
+        }
         match self {
             Self::Range { lower, upper } => {
-                let from = lower_index(lower.as_ref().map(String::as_str));
-                let to = upper_index(upper.as_ref().map(String::as_str));
-                entries.get(from..to).unwrap_or_default().iter().collect()
+                vec![(bound(lower), bound(upper).map(<[u8]>::to_vec))]
             }
             Self::Set(elements) => elements
                 .iter()
-                .filter_map(|element| {
-                    let index = lower_index(Bound::Included(element.as_str()));
-                    entries
-                        .get(index)
-                        .filter(|entry| term(entry) == element.as_str())
+                .map(|element| {
+                    let element = element.as_bytes();
+                    (Bound::Included(element), Bound::Included(element.to_vec()))
                 })
                 .collect(),
-            Self::Regex(regex) => entries
-                .iter()
-                .filter(|entry| regex_matches(regex, term(entry)))
-                .collect(),
-            Self::Prefix(prefix) => {
-                let from = lower_index(Bound::Included(prefix.as_str()));
-                let to = from
-                    + entries[from..]
-                        .partition_point(|entry| term(entry).starts_with(prefix.as_str()));
-                entries[from..to].iter().collect()
+            Self::Regex { prefix, .. } => vec![prefix_range(prefix)],
+            Self::Prefix(prefix) => vec![prefix_range(prefix.as_bytes())],
+        }
+    }
+
+    /// The dictionary blocks this pattern reads.
+    pub(super) fn blocks(&self, index: &crate::DictionaryIndex) -> Vec<std::ops::Range<usize>> {
+        self.ranges()
+            .iter()
+            .map(|(lower, upper)| index.blocks_between(*lower, upper.as_ref().map(Vec::as_slice)))
+            .collect()
+    }
+
+    /// The terms of a run dictionary that this pattern selects and `keep` accepts, in
+    /// order, up to `limit`. Needs the blocks from [`Pattern::blocks`].
+    pub(super) fn select_from<B: crate::DictionaryBlocks + ?Sized>(
+        &self,
+        dictionary: &crate::Dictionary<'_, B>,
+        mut keep: impl FnMut(&[crate::PostingList]) -> bool,
+        limit: usize,
+    ) -> crate::Result<Vec<String>> {
+        let mut selected = Vec::new();
+        if limit == 0 {
+            return Ok(selected);
+        }
+        let regex = match self {
+            Self::Regex { regex, .. } => Some(regex),
+            _ => None,
+        };
+        for (lower, upper) in self.ranges() {
+            let mut done = false;
+            dictionary.for_each_between(
+                lower,
+                upper.as_ref().map(Vec::as_slice),
+                |term, listings| {
+                    if regex.is_none_or(|regex| regex_matches(regex, term)) && keep(listings) {
+                        selected.push(term.to_owned());
+                    }
+                    if selected.len() == limit {
+                        done = true;
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                },
+            )?;
+            if done {
+                break;
             }
         }
+        Ok(selected)
     }
 
     /// The most terms this pattern may expand to across all dictionaries.
@@ -204,6 +302,44 @@ impl Pattern {
             _ => usize::MAX,
         }
     }
+}
+
+// The bytes between `prefix` and the next string that does not start with it.
+fn prefix_range(prefix: &[u8]) -> (Bound<&[u8]>, Bound<Vec<u8>>) {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last < u8::MAX {
+            end.push(last + 1);
+            return (Bound::Included(prefix), Bound::Excluded(end));
+        }
+    }
+    (Bound::Included(prefix), Bound::Unbounded)
+}
+
+// The bytes every term that `regex` matches starts with: follow the automaton while exactly
+// one next byte can lead to a match and the term so far is not a match itself.
+fn literal_prefix(regex: &Regex) -> Vec<u8> {
+    const MAX_PREFIX: usize = 256;
+    let mut prefix = Vec::new();
+    let mut state = regex.start();
+    while prefix.len() < MAX_PREFIX && !regex.is_match(&state) {
+        let mut only = None;
+        for byte in 0..=u8::MAX {
+            let next = regex.accept(&state, byte);
+            if regex.can_match(&next) {
+                if only.is_some() {
+                    return prefix;
+                }
+                only = Some((byte, next));
+            }
+        }
+        let Some((byte, next)) = only else {
+            return prefix;
+        };
+        prefix.push(byte);
+        state = next;
+    }
+    prefix
 }
 
 // Tantivy runs the regex automaton over the whole term, so it is anchored.
@@ -256,6 +392,50 @@ impl Plan {
             Leaf::All => Match::Yes,
             _ => Match::No,
         }) == Match::Yes
+    }
+
+    /// Per term id, whether matching or scoring reads the term's positions: the terms of
+    /// phrases and prefix phrases, and the terms a prefix expands to. Call after
+    /// [`Self::expand`].
+    pub(super) fn positional_terms(&self) -> Vec<bool> {
+        let mut positional = vec![false; self.terms.len()];
+        let phrase_terms = self.phrases.iter().flat_map(|phrase| &phrase.terms);
+        let prefix_terms = self.prefix_phrases.iter().flat_map(|prefix| &prefix.terms);
+        for &(term, _) in phrase_terms.chain(prefix_terms) {
+            positional[term] = true;
+        }
+        for prefix in &self.prefix_phrases {
+            for &term in &self.expansions[prefix.suffixes].terms {
+                positional[term] = true;
+            }
+        }
+        positional
+    }
+
+    /// Per term id, whether the query names the term as a leaf, rather than only as part of a
+    /// phrase or an expansion.
+    pub(super) fn leaf_terms(&self) -> Vec<bool> {
+        fn visit(expr: &Expr, leaves: &mut [bool]) {
+            match expr {
+                Expr::Leaf(Leaf::Term(term)) => leaves[*term] = true,
+                Expr::Leaf(_) => {}
+                Expr::Boost(child, _) => visit(child, leaves),
+                Expr::Clause(children) => {
+                    for (_, child) in children {
+                        visit(child, leaves);
+                    }
+                }
+            }
+        }
+        let mut leaves = vec![false; self.terms.len()];
+        visit(&self.expr, &mut leaves);
+        leaves
+    }
+
+    /// Whether matching needs no positions: the query has no phrase or prefix phrase, so set
+    /// operations on its rows decide it.
+    pub(super) fn matches_by_rows(&self) -> bool {
+        self.phrases.is_empty() && self.prefix_phrases.is_empty()
     }
 
     /// Resolve each expansion to term ids, given the terms it selected from
@@ -433,7 +613,10 @@ impl<'a> Planner<'a> {
                     return Ok(self.reject());
                 }
                 match Regex::new(&pattern) {
-                    Ok(regex) => Ok(Some(self.expansion(Pattern::Regex(regex)))),
+                    Ok(regex) => {
+                        let prefix = literal_prefix(&regex);
+                        Ok(Some(self.expansion(Pattern::Regex { regex, prefix })))
+                    }
                     Err(_) => Ok(self.reject()),
                 }
             }
@@ -574,4 +757,49 @@ fn bag_of_words(query: &str) -> UserInputAst {
         ));
     }
     UserInputAst::Clause(clauses)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Bound;
+
+    use tantivy_fst::Regex;
+
+    use super::{literal_prefix, prefix_range};
+
+    #[test]
+    fn regex_literal_prefixes() {
+        let prefix = |pattern: &str| {
+            String::from_utf8(literal_prefix(&Regex::new(pattern).expect("regex"))).expect("utf8")
+        };
+        assert_eq!(prefix("charg.*"), "charg");
+        assert_eq!(prefix("conn.*"), "conn");
+        assert_eq!(prefix("c.che"), "c");
+        assert_eq!(prefix(".*tion"), "");
+        assert_eq!(prefix("(error|errors)"), "error");
+        assert_eq!(prefix("ab?c"), "a");
+        assert_eq!(prefix("abc"), "abc");
+    }
+
+    #[test]
+    fn prefix_ranges_end_at_the_next_prefix() {
+        assert_eq!(
+            prefix_range(b"conn"),
+            (
+                Bound::Included(&b"conn"[..]),
+                Bound::Excluded(b"cono".to_vec())
+            )
+        );
+        assert_eq!(
+            prefix_range(&[b'a', u8::MAX]),
+            (
+                Bound::Included(&[b'a', u8::MAX][..]),
+                Bound::Excluded(b"b".to_vec())
+            )
+        );
+        assert_eq!(
+            prefix_range(b""),
+            (Bound::Included(&b""[..]), Bound::Unbounded)
+        );
+    }
 }
