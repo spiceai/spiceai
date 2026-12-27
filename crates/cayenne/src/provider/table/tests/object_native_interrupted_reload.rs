@@ -63,18 +63,28 @@ fn session_of(table: &Arc<CayenneTableProvider>) -> SessionContext {
     session
 }
 
-async fn ids(ctx: &SessionContext) -> Vec<i64> {
-    let query = async {
+async fn in_time<F: std::future::Future>(what: &str, work: F) -> F::Output {
+    tokio::time::timeout(IN_TIME, work)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not end in time"))
+}
+
+async fn query(ctx: &SessionContext) -> datafusion_common::Result<Vec<RecordBatch>> {
+    in_time("the query", async {
         ctx.sql(&format!("SELECT id FROM {TABLE} ORDER BY id"))
-            .await
-            .expect("plan the query")
+            .await?
             .collect()
             .await
-            .expect("query")
-    };
-    tokio::time::timeout(IN_TIME, query)
-        .await
-        .expect("the query ends in time")
+    })
+    .await
+}
+
+async fn ids(ctx: &SessionContext) -> Vec<i64> {
+    ids_in(&query(ctx).await.expect("query"))
+}
+
+fn ids_in(batches: &[RecordBatch]) -> Vec<i64> {
+    batches
         .iter()
         .flat_map(|batch| {
             batch
@@ -89,28 +99,66 @@ async fn ids(ctx: &SessionContext) -> Vec<i64> {
 }
 
 async fn insert(ctx: &SessionContext, values: &str) {
-    let insert = async {
+    in_time("the insert", async {
         ctx.sql(&format!("INSERT INTO {TABLE} VALUES {values}"))
             .await
             .expect("plan the insert")
             .collect()
             .await
             .expect("insert")
-    };
-    tokio::time::timeout(IN_TIME, insert)
-        .await
-        .expect("the insert ends in time");
+    })
+    .await;
 }
 
 async fn flush(table: &CayenneTableProvider) -> u64 {
-    tokio::time::timeout(IN_TIME, table.checkpoint_inlined_data())
+    in_time("the flush", table.checkpoint_inlined_data())
         .await
-        .expect("the flush ends in time")
         .expect("flush")
+}
+
+/// A table that writes its dataset, before a reload.
+struct Original {
+    bucket: Arc<dyn ObjectStore>,
+    catalog: Arc<ObjectNativeCatalog>,
+    data_url: String,
+    session: SessionContext,
+    table: Arc<CayenneTableProvider>,
+    requests: Arc<FaultStore>,
+}
+
+impl Original {
+    async fn open_replacement(&self) -> Result<CayenneTableProvider> {
+        in_time(
+            "opening the replacement",
+            builder(&self.bucket, &self.catalog, &self.data_url)
+                .with_snapshot_dir_pins(self.table.snapshot_dir_pins())
+                .open(TABLE),
+        )
+        .await
+    }
+
+    async fn replaced(self) -> Tables {
+        let other = Arc::new(self.open_replacement().await.expect("open the replacement"));
+        assert!(self.table.is_handed_over());
+        let other_session = session_of(&other);
+        assert_eq!(ids(&other_session).await, [1, 2, 3, 4, 5], "of the other");
+        Tables {
+            session: self.session,
+            table: self.table,
+            other_session,
+            other,
+            requests: self.requests,
+        }
+    }
 }
 
 /// Both tables have served ids 1 to 5, which wait inline.
 async fn tables() -> Tables {
+    original().await.replaced().await
+}
+
+/// It has served ids 1 to 5, which wait inline.
+async fn original() -> Original {
     let requests = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let bucket: Arc<dyn ObjectStore> = Arc::clone(&requests) as _;
     let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
@@ -154,22 +202,12 @@ async fn tables() -> Tables {
     let session = session_of(&table);
     insert(&session, "(1), (2), (3), (4), (5)").await;
     assert_eq!(ids(&session).await, [1, 2, 3, 4, 5], "of the table");
-
-    let other = Arc::new(
-        builder(&bucket, &catalog, &data_url)
-            .with_snapshot_dir_pins(table.snapshot_dir_pins())
-            .open(TABLE)
-            .await
-            .expect("open the replacement"),
-    );
-    assert!(table.is_handed_over());
-    let other_session = session_of(&other);
-    assert_eq!(ids(&other_session).await, [1, 2, 3, 4, 5], "of the other");
-    Tables {
+    Original {
+        bucket,
+        catalog,
+        data_url,
         session,
         table,
-        other_session,
-        other,
         requests,
     }
 }
@@ -219,13 +257,21 @@ async fn resumed_after_a_late_reload(follower: Follower, end: End) -> Tables {
     assert!(unfinished(&t.table), "the reload is part way");
     if end == End::FollowerDropped {
         following.abort();
-        assert!(following.await.is_err_and(|error| error.is_cancelled()));
+        assert!(
+            in_time("the follower", following)
+                .await
+                .is_err_and(|error| error.is_cancelled())
+        );
         t.table.table_writes.set(true);
         // Nothing waits for this if dropping the follower dropped its reload.
         let _ = go_on.send(());
     } else {
         go_on.send(()).expect("the reload waits");
-        assert!(following.await.is_err_and(|error| error.is_panic()));
+        assert!(
+            in_time("the follower", following)
+                .await
+                .is_err_and(|error| error.is_panic())
+        );
         assert!(unfinished(&t.table), "the reload failed part way");
         t.table.table_writes.set(true);
     }
@@ -269,17 +315,8 @@ async fn a_reload_whose_read_the_store_failed_serves_each_row_once() {
     assert!(t.table.table_writes.suspend(), "the gate was open");
     t.requests
         .fail_while(Op::Get, |path| path.as_ref().contains("/blobs/"));
-    let query = async {
-        t.session
-            .sql(&format!("SELECT id FROM {TABLE}"))
-            .await
-            .expect("plan the query")
-            .collect()
-            .await
-    };
-    let error = tokio::time::timeout(IN_TIME, query)
+    let error = query(&t.session)
         .await
-        .expect("the query ends in time")
         .expect_err("the store fails the read");
     assert!(error.to_string().contains("failed before I/O"), "{error}");
     t.requests.clear_rules();
@@ -321,12 +358,21 @@ async fn a_replaced_table_serves_what_its_replacement_commits() {
     assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6, 7], "in both");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// The refresh already waits for the table to stop writing when it is replaced. On
+/// one thread, a refresh that watches for that has reached its wait.
+#[tokio::test]
 async fn a_replaced_table_follows_its_replacement_between_queries() {
-    let t = tables().await;
+    let original = original().await;
     let refresh = tokio::spawn(CayenneTableProvider::run_replica_view_refresh(
-        Arc::downgrade(&t.table),
+        Arc::downgrade(&original.table),
     ));
+    in_time("starting the refresh", async {
+        while original.table.write_admission.replaced_watchers() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let t = original.replaced().await;
     assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5]);
     insert(&t.other_session, "(6)").await;
     let table_id = t.other.table_id();
@@ -370,13 +416,73 @@ async fn a_replaced_table_serves_a_write_it_first_found_buffered() {
     let ((), commit) =
         crate::catalog::with_same_record_commits(insert(&t.other_session, "(7)")).await;
     assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6], "while buffered");
-    commit
-        .commit_pending_for(t.other.metadata_catalog().as_ref(), t.other.table_id())
-        .await
-        .expect("commit");
-    commit.publish().await;
-    commit.run().await;
+    in_time("the commit", async {
+        commit
+            .commit_pending_for(t.other.metadata_catalog().as_ref(), t.other.table_id())
+            .await
+            .expect("commit");
+        commit.publish().await;
+        commit.run().await;
+    })
+    .await;
     let all = [1, 2, 3, 4, 5, 6, 7];
     assert_eq!(ids(&t.other_session).await, all, "of the replacement");
     assert_eq!(ids(&t.session).await, all, "of the replaced table");
+}
+
+/// The table last captured its view longer ago than a query of another instance's
+/// files may read them. A reload replaces it once a query has chosen that view.
+#[tokio::test]
+async fn a_query_that_a_replacement_overtakes_is_not_stopped() {
+    let retention = Duration::from_secs(5);
+    let _restore = crate::metastore_layout::test_retention::set(retention);
+    let original = Arc::new(original().await);
+    tokio::time::sleep(retention + Duration::from_millis(100)).await;
+    let (reloading, replacement) = (Arc::clone(&original), Arc::new(ParkingMutex::new(None)));
+    let opened = Arc::clone(&replacement);
+    *original.table.test_post_scan_view_selection_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            *opened.lock() = Some(reloading.open_replacement().await);
+        })
+    }));
+    assert_eq!(ids(&original.session).await, [1, 2, 3, 4, 5]);
+    replacement
+        .lock()
+        .take()
+        .expect("the reload ran")
+        .expect("open the replacement");
+}
+
+/// Its instance writes the dataset, so it is no replica of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_table_reports_no_replica_lag() {
+    let t = tables().await;
+    insert(&t.other_session, "(6)").await;
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(t.table.replica_lag(), None);
+    assert!(t.table.table_writes.suspend(), "the gate was open");
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6], "while late");
+    assert!(t.table.replica_lag().is_some(), "while late");
+}
+
+/// The table has handed its dataset over, and nothing replaces it: the store fails
+/// the open. A query then fails or serves each row once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_whose_replacement_failed_to_open_serves_again_with_the_store() {
+    let original = original().await;
+    original
+        .requests
+        .fail_while(Op::Get, |path| path.as_ref().contains("/blobs/"));
+    let error = original
+        .open_replacement()
+        .await
+        .expect_err("the store fails the open");
+    assert!(error.to_string().contains("failed before I/O"), "{error}");
+    assert!(original.table.is_handed_over());
+    match query(&original.session).await {
+        Ok(rows) => assert_eq!(ids_in(&rows), [1, 2, 3, 4, 5], "meanwhile"),
+        Err(error) => assert!(error.to_string().contains("failed before I/O"), "{error}"),
+    }
+    original.requests.clear_rules();
+    assert_eq!(ids(&original.session).await, [1, 2, 3, 4, 5]);
 }

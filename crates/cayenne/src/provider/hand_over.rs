@@ -111,7 +111,7 @@ pub(crate) struct WriteAdmission {
     maintenance_close: Arc<tokio::sync::watch::Sender<bool>>,
     /// Set once a take-over has waited for this instance's writes to end, and
     /// never cleared: only a replacement changes the table from then on.
-    replaced: AtomicBool,
+    replaced: tokio::sync::watch::Sender<bool>,
     /// Test-only: told when [`Self::drained`] waits for a write still running
     /// ([`HandOver::on_wait_for_writes`]).
     #[cfg(test)]
@@ -147,7 +147,7 @@ impl WriteAdmission {
             idle: tokio::sync::Notify::new(),
             maintenance_closed,
             maintenance_close,
-            replaced: AtomicBool::new(false),
+            replaced: tokio::sync::watch::channel(false).0,
             #[cfg(test)]
             on_wait: ParkingMutex::new(None),
         })
@@ -233,7 +233,18 @@ impl WriteAdmission {
     /// Whether a replacement took the table over and every write of this
     /// instance has ended, so that it never writes the table again.
     pub(crate) fn is_replaced(&self) -> bool {
-        self.replaced.load(Ordering::Acquire)
+        *self.replaced.borrow()
+    }
+
+    /// How many wait in [`Self::watch_replaced`].
+    #[cfg(test)]
+    pub(crate) fn replaced_watchers(&self) -> usize {
+        self.replaced.receiver_count()
+    }
+
+    /// Told when [`Self::is_replaced`] becomes true.
+    pub(crate) fn watch_replaced(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.replaced.subscribe()
     }
 
     /// Refuse every write from now on. Returns whether this call closed it,
@@ -442,7 +453,7 @@ impl HandOver {
         reopen.closed_here = None;
         // Drained once is drained for good: closed, nothing new is let through.
         for admission in &replaced {
-            admission.replaced.store(true, Ordering::Release);
+            admission.replaced.send_replace(true);
             admission.close_maintenance();
         }
         self.admissions

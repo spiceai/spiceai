@@ -15650,7 +15650,7 @@ impl CayenneTableProvider {
     /// compacts nor deletes files: following the head is when it learns of a
     /// retirement. Spawned, since the caller holds the write lock.
     fn schedule_followed_retirement_release(&self) {
-        if !self.serves_from_writer() {
+        if !self.serves_another_instance() {
             return;
         }
         let table = self.clone_for_write();
@@ -15660,8 +15660,7 @@ impl CayenneTableProvider {
     }
 
     async fn release_followed_retirements(&self) {
-        // An instance out of maintenance reads no more of the catalog; the
-        // instance replacing it follows the head from here.
+        // The instance replacing one out of maintenance releases the files.
         if !self.maintenance_still_admitted() {
             return;
         }
@@ -48067,8 +48066,14 @@ impl CayenneTableProvider {
     /// [`Self::confirm_head`]), and are reused for [`Self::replica_view_lag`]
     /// whatever the table's own reuse mode.
     fn serves_from_writer(&self) -> bool {
-        (!self.table_writes.allows() || self.write_admission.is_replaced())
-            && self.data_in_object_native_location()
+        self.serves_another_instance()
+            || (self.write_admission.is_replaced() && self.data_in_object_native_location())
+    }
+
+    /// Whether this instance may not write the dataset now, whichever of its
+    /// tables serves it.
+    fn serves_another_instance(&self) -> bool {
+        !self.table_writes.allows() && self.data_in_object_native_location()
     }
 
     /// Whether this table serves writes made elsewhere and never writes
@@ -48578,7 +48583,7 @@ impl CayenneTableProvider {
     /// `dataset_acceleration_replica_lag_ms`.
     #[must_use]
     pub fn replica_lag(&self) -> Option<Duration> {
-        if !self.serves_from_writer() {
+        if !self.serves_another_instance() {
             return None;
         }
         if self.follows_late_arrival() {
@@ -53830,7 +53835,7 @@ impl CayenneTableProvider {
     async fn run_replica_view_refresh(weak: std::sync::Weak<Self>) {
         let mut last_idle_confirm: Option<Instant> = None;
         loop {
-            let (period, writes, replaced) = {
+            let (period, writes, mut replaced) = {
                 let Some(provider) = weak.upgrade() else {
                     return;
                 };
@@ -53843,15 +53848,16 @@ impl CayenneTableProvider {
                 (
                     period,
                     provider.table_writes.clone(),
-                    provider.write_admission.is_replaced(),
+                    provider.write_admission.watch_replaced(),
                 )
             };
-            if writes.allows() && !replaced {
+            if writes.allows() && !*replaced.borrow() {
                 // The writer's table has nothing to refresh: wait until it
                 // stops writing, waking now and then to notice a teardown.
                 let mut role = writes.watch();
                 tokio::select! {
                     _ = role.wait_for(|allowed| !*allowed) => {}
+                    _ = replaced.wait_for(|replaced| *replaced) => {}
                     () = tokio::time::sleep(Self::WRITER_REFRESH_RECHECK) => {}
                 }
                 continue;
@@ -54141,6 +54147,12 @@ impl CayenneTableProvider {
     /// Why a scan of the table this instance writes got no view once the
     /// instance stopped writing it.
     fn stopped_writing(&self) -> DataFusionError {
+        if self.write_admission.is_replaced() {
+            return Error::WriteConflict {
+                table: self.table_metadata.table_name.clone(),
+            }
+            .into();
+        }
         DataFusionError::Execution(
             self.table_writes
                 .refusal_during_write(&self.table_metadata.table_name),
@@ -66548,7 +66560,24 @@ impl CayenneTableProvider {
             self.last_query_ns
                 .store(scan_view_instant_as_ns(Instant::now()), Ordering::Relaxed);
         }
-        let scan_view = self.scan_view_for_query(state, reuse, confirm_head).await?;
+        let mut scan_view = self.scan_view_for_query(state, reuse, confirm_head).await?;
+        #[cfg(test)]
+        {
+            let hook = self.test_post_scan_view_selection_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
+        let follows = self.serves_from_writer();
+        let overtaken = !confirm_head
+            && self.data_in_object_native_location()
+            && self.write_admission.is_replaced();
+        if overtaken {
+            // Replaced since the scan chose how to read: its view may have been
+            // confirmed too long ago for the read deadline, so it reads the head.
+            let now = ScanViewReuse::WithinLag(Duration::ZERO);
+            scan_view = self.scan_view_for_query(state, now, true).await?;
+        }
         // A commit that held the listing fence marks the table before releasing
         // it when it was cancelled or could not learn its outcome, and a view
         // captured on that fence may hold state the catalog no longer has.
@@ -66563,20 +66592,13 @@ impl CayenneTableProvider {
         // are reused until a write replaces them, and its sweep is its own.
         // Decided for this scan alone: the view may be cached across a change
         // of role, and a scan planned earlier keeps the deadline it got.
-        let read_deadline = self.serves_from_writer().then(|| {
+        let read_deadline = (follows || overtaken).then(|| {
             crate::provider::scan::ReadDeadline::new(
                 crate::metastore_layout::data_file_retention(),
                 Arc::from(self.table_metadata.table_name.as_str()),
             )
         });
         let captured_schema = Arc::clone(&scan_view.raw.read_schema);
-        #[cfg(test)]
-        {
-            let hook = self.test_post_scan_view_selection_hook.lock().take();
-            if let Some(hook) = hook {
-                hook().await;
-            }
-        }
         let plan = self
             .plan_scan_from_view(
                 state,
