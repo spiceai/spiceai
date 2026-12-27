@@ -330,7 +330,8 @@ impl DuckLakeCatalogProvider {
             .context(SchemaNotFoundSnafu { schema_name })
     }
 
-    /// Creates a table in the lake with `columns` and lists it. Returns whether it was
+    /// Creates a table in the lake with `columns` and lists it. The statement `DuckDB` gets
+    /// keeps its condition, as another writer can create the table after the check. Returns whether it was
     /// created: `false` when it exists and `if_not_exists` is set.
     ///
     /// # Errors
@@ -391,7 +392,8 @@ impl DuckLakeCatalogProvider {
             return Ok(false);
         }
         self.execute(format!(
-            "CREATE TABLE {} ({columns})",
+            "CREATE TABLE {}{} ({columns})",
+            if if_not_exists { "IF NOT EXISTS " } else { "" },
             self.quoted_table(schema_name, table_name)
         ))
         .await?;
@@ -427,7 +429,8 @@ impl DuckLakeCatalogProvider {
                 .is_empty();
         if exists {
             self.execute(format!(
-                "DROP TABLE {}",
+                "DROP TABLE {}{}",
+                if if_exists { "IF EXISTS " } else { "" },
                 self.quoted_table(schema_name, table_name)
             ))
             .await?;
@@ -466,8 +469,12 @@ impl DuckLakeCatalogProvider {
             ensure!(if_not_exists, SchemaAlreadyExistsSnafu { schema_name });
             return Ok(false);
         }
-        self.execute(format!("CREATE SCHEMA {}", self.quoted_schema(schema_name)))
-            .await?;
+        self.execute(format!(
+            "CREATE SCHEMA {}{}",
+            if if_not_exists { "IF NOT EXISTS " } else { "" },
+            self.quoted_schema(schema_name)
+        ))
+        .await?;
         let mut guard = match self.schemas.write() {
             Ok(guard) => guard,
             Err(e) => e.into_inner(),
@@ -511,8 +518,12 @@ impl DuckLakeCatalogProvider {
                     count: tables.len()
                 }
             );
-            self.execute(format!("DROP SCHEMA {}", self.quoted_schema(schema_name)))
-                .await?;
+            self.execute(format!(
+                "DROP SCHEMA {}{}",
+                if if_exists { "IF EXISTS " } else { "" },
+                self.quoted_schema(schema_name)
+            ))
+            .await?;
         }
         {
             let mut guard = match self.schemas.write() {
