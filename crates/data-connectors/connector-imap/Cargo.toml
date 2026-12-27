@@ -19,6 +19,8 @@ imap.workspace = true
 imap-proto.workspace = true
 mailparse.workspace = true
 linkme.workspace = true
+native-tls.workspace = true
+parking_lot.workspace = true
 paste.workspace = true
 regex.workspace = true
 runtime-component = { path = "../../runtime-component" }
@@ -28,6 +30,7 @@ snafu.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
 runtime = { path = "../../runtime" }
 
 [lints]

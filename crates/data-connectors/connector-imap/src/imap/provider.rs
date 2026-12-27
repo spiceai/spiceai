@@ -34,7 +34,7 @@ use data_components::arrow::write::MemTable;
 
 use super::{
     EmailMessage, Error, FailedToLogoutSnafu, FetchMessagesSnafu, GetMailboxStatusSnafu,
-    ImapTableProvider, SearchMessagesSnafu, search, session::ImapSession,
+    ImapTableProvider, SearchMessagesSnafu, search, session::ImapSession, session::SocketHandle,
 };
 
 /// Longest identifier set to send in a single fetch.
@@ -240,11 +240,12 @@ fn addresses(list: &[Address<'_>]) -> Vec<Option<String>> {
 /// Fetch the messages a scan needs, blocking the calling thread until the server has answered.
 fn fetch_messages(
     connection: &ImapSession,
+    socket: &SocketHandle,
     criteria: Option<String>,
     limit: Option<usize>,
     fetch_content: bool,
 ) -> Result<Vec<EmailMessage>, Error> {
-    let mut session = connection.connect()?;
+    let mut session = connection.connect(socket)?;
 
     // Let the server pick the candidate messages where the filters allow it,
     // so refresh cost tracks new mail rather than mailbox size (#11548).
@@ -415,9 +416,12 @@ impl TableProvider for ImapTableProvider {
         let fetch_content = self.fetch_content;
 
         // The IMAP client blocks on its socket. On a query thread, a server that stops
-        // answering would stop every other query too.
+        // answering would stop every other query too. A blocking task outlives a cancelled
+        // query, so the query closes the socket to end it.
+        let socket = SocketHandle::default();
+        let _close = socket.close_on_drop();
         let messages = tokio::task::spawn_blocking(move || {
-            fetch_messages(&session, criteria, limit, fetch_content)
+            fetch_messages(&session, &socket, criteria, limit, fetch_content)
         })
         .await
         .map_err(|source| DataFusionError::External(Box::new(source)))??;
