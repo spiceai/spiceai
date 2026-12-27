@@ -12215,11 +12215,17 @@ impl CayenneTableProvider {
     }
 
     /// Apply a prepared append snapshot while the caller holds this table's
-    /// `listing_fence` write guard.
+    /// `listing_fence` write guard. The snapshot is a clone of the current one, so
+    /// the position deletes of the current one's files are keyed at the clones, as
+    /// [`crate::CayenneCatalog::set_current_snapshots_in_txn`] pointed their rows.
     pub(crate) fn publish_append_snapshot_under_held_fence(
         &self,
         prepared: PreparedAppendSnapshotPublish,
     ) {
+        self.retire_position_deletes(
+            &HashSet::new(),
+            Some((&self.get_current_snapshot_id(), &prepared.snapshot_id)),
+        );
         self.update_current_snapshot_id(&prepared.snapshot_id);
         self.listing_table.store(prepared.listing_table);
         self.current_dir_generation.fetch_add(1, Ordering::Relaxed);
