@@ -2520,7 +2520,7 @@ dependencies = [
 [[package]]
 name = "ballista-api-types"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=f9add604d723394b42b6467097e76d74faf30b72#f9add604d723394b42b6467097e76d74faf30b72"
+source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=c53301730e73817108c4520e137100795149b9cb#c53301730e73817108c4520e137100795149b9cb"
 dependencies = [
  "serde",
  "utoipa 6.0.0",
@@ -2529,7 +2529,7 @@ dependencies = [
 [[package]]
 name = "ballista-core"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=f9add604d723394b42b6467097e76d74faf30b72#f9add604d723394b42b6467097e76d74faf30b72"
+source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=c53301730e73817108c4520e137100795149b9cb#c53301730e73817108c4520e137100795149b9cb"
 dependencies = [
  "arrow-flight",
  "async-trait",
@@ -2567,7 +2567,7 @@ dependencies = [
 [[package]]
 name = "ballista-executor"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=f9add604d723394b42b6467097e76d74faf30b72#f9add604d723394b42b6467097e76d74faf30b72"
+source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=c53301730e73817108c4520e137100795149b9cb#c53301730e73817108c4520e137100795149b9cb"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -2603,7 +2603,7 @@ dependencies = [
 [[package]]
 name = "ballista-history"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=f9add604d723394b42b6467097e76d74faf30b72#f9add604d723394b42b6467097e76d74faf30b72"
+source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=c53301730e73817108c4520e137100795149b9cb#c53301730e73817108c4520e137100795149b9cb"
 dependencies = [
  "ballista-api-types",
  "log",
@@ -2615,7 +2615,7 @@ dependencies = [
 [[package]]
 name = "ballista-scheduler"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=f9add604d723394b42b6467097e76d74faf30b72#f9add604d723394b42b6467097e76d74faf30b72"
+source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=c53301730e73817108c4520e137100795149b9cb#c53301730e73817108c4520e137100795149b9cb"
 dependencies = [
  "arrow-flight",
  "async-trait",
@@ -6980,7 +6980,7 @@ dependencies = [
 [[package]]
 name = "datafusion-federation"
 version = "0.4.2"
-source = "git+https://github.com/spiceai/datafusion-federation.git?rev=d48ffd1503ec173b2e3c0baf7f89013d35568b52#d48ffd1503ec173b2e3c0baf7f89013d35568b52"
+source = "git+https://github.com/spiceai/datafusion-federation.git?rev=f1e0272ca9dd032dc2f2d4b43430afa4d5691832#f1e0272ca9dd032dc2f2d4b43430afa4d5691832"
 dependencies = [
  "arrow-json",
  "async-stream",
@@ -7498,7 +7498,7 @@ dependencies = [
 [[package]]
 name = "datafusion-table-providers"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/datafusion-table-providers.git?rev=801ba378635b9b89c2933f285884821b4f6089b0#801ba378635b9b89c2933f285884821b4f6089b0"
+source = "git+https://github.com/spiceai/datafusion-table-providers.git?rev=cc41b5b779ae7860152c70445419305592bbb892#cc41b5b779ae7860152c70445419305592bbb892"
 dependencies = [
  "adbc_core",
  "adbc_driver_manager",
@@ -10639,7 +10639,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=13b47a5d785dc04c6bc4edf2196909c0c0def8fe#13b47a5d785dc04c6bc4edf2196909c0c0def8fe"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad#f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -10698,7 +10698,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-glue"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=13b47a5d785dc04c6bc4edf2196909c0c0def8fe#13b47a5d785dc04c6bc4edf2196909c0c0def8fe"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad#f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10713,7 +10713,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=13b47a5d785dc04c6bc4edf2196909c0c0def8fe#13b47a5d785dc04c6bc4edf2196909c0c0def8fe"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad#f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -10736,7 +10736,7 @@ dependencies = [
 [[package]]
 name = "iceberg-datafusion"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=13b47a5d785dc04c6bc4edf2196909c0c0def8fe#13b47a5d785dc04c6bc4edf2196909c0c0def8fe"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad#f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10752,7 +10752,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=13b47a5d785dc04c6bc4edf2196909c0c0def8fe#13b47a5d785dc04c6bc4edf2196909c0c0def8fe"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad#f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10762,7 +10762,7 @@ dependencies = [
 [[package]]
 name = "iceberg-storage-opendal"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=13b47a5d785dc04c6bc4edf2196909c0c0def8fe#13b47a5d785dc04c6bc4edf2196909c0c0def8fe"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad#f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10781,7 +10781,7 @@ dependencies = [
 [[package]]
 name = "iceberg_test_utils"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=13b47a5d785dc04c6bc4edf2196909c0c0def8fe#13b47a5d785dc04c6bc4edf2196909c0c0def8fe"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad#f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad"
 dependencies = [
  "iceberg",
  "tracing-subscriber",
@@ -14937,7 +14937,7 @@ dependencies = [
 [[package]]
 name = "orc-rust"
 version = "0.9.0"
-source = "git+https://github.com/spiceai/orc-rust.git?rev=2c18ed2ef00a4e4adc4b49e2d4840323cb83a64d#2c18ed2ef00a4e4adc4b49e2d4840323cb83a64d"
+source = "git+https://github.com/spiceai/orc-rust.git?rev=521eed360a537f3691029bfe6386a8b91901995b#521eed360a537f3691029bfe6386a8b91901995b"
 dependencies = [
  "arrow",
  "async-trait",
