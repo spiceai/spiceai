@@ -949,35 +949,34 @@ async fn a_replaced_table_whose_index_loads_across_a_commit_serves_the_committed
     assert_each_once(&ids(&indexed.queries).await, 30, "after the write commits");
 }
 
-/// A table follows a saved index run as a writer, which loads no run. A query of a
-/// late lease renewal then finds no state to compare, and the renewal lands and the
-/// table writes before the run could load. The write stays served.
+/// A table follows a saved index run as a writer, which loads no run. A follow
+/// during a late lease renewal then finds no state to compare, and the renewal
+/// lands and the table writes before the run could load. The write stays served.
+/// A query could reuse the view the write captured, and not finish the load.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_write_after_a_late_renewal_outlives_a_query_that_found_an_index_run() {
+async fn a_write_after_a_late_renewal_outlives_a_follow_that_found_an_index_run() {
     let indexed = IndexedTable::create().await;
     let table = &indexed.table;
     indexed.save_gated_run().await;
     table.follow_committed_revision().await.expect("follow");
     assert!(table.table_writes.suspend(), "the gate was open");
-    let session = indexed.queries.clone();
-    let mut query = tokio::spawn(async move { ids(&session).await });
-    let answered = tokio::time::timeout(LOAD_LIMIT, async {
-        tokio::select! {
-            served = &mut query => Some(served.expect("query")),
-            () = indexed.requests.wait_gated(1) => None,
+    let follower = Arc::clone(table);
+    let follow = tokio::spawn(async move { follower.follow_committed_revision().await });
+    tokio::time::timeout(LOAD_LIMIT, async {
+        while !follow.is_finished() && table.replica_index_load.lock().is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
-    .expect("the query answers or loads the run");
+    .expect("the follow ends or loads the run");
     table.table_writes.set(true);
     insert_versions(&indexed.queries, 11, 20).await;
     indexed.requests.open_reads();
-    match answered {
-        Some(served) => assert_each_once(&served, 10, "during the late renewal"),
-        None => {
-            query.await.expect("query");
-        }
-    }
+    tokio::time::timeout(LOAD_LIMIT, follow)
+        .await
+        .expect("the follow ends in time")
+        .expect("join")
+        .expect("follow");
     assert_each_once(&ids(&indexed.queries).await, 20, "after the write");
 }
 
