@@ -260,6 +260,19 @@ steps:
   - query: SELECT v, "x y" FROM dl.other.orders
     expect: { rows: [['7', seven]] }
 
+  # What another writer created is there already, and can be used at once.
+  - source-exec:
+      lake: |
+        CREATE SCHEMA beside;
+        CREATE TABLE beside.t (id INTEGER);
+  - query: CREATE SCHEMA IF NOT EXISTS rw.beside
+    expect: { rows: [["Schema 'rw.beside' already exists"]] }
+  - query: CREATE TABLE IF NOT EXISTS rw.beside.t (id INT)
+    expect: { rows: [["Table 'rw.beside.t' already exists"]] }
+  - spice-exec: INSERT INTO rw.beside.t VALUES (1)
+  - query: SELECT id FROM rw.beside.t
+    expect: { rows: [['1']] }
+
   # Emptied, the schema can go.
   - query: DROP TABLE rw.analytics.events
     expect: { rows: [["Table 'rw.analytics.events' dropped"]] }

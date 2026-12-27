@@ -371,33 +371,45 @@ impl DuckLakeCatalogProvider {
 
         let _listing = self.listing_lock.lock().await;
         let schema = self.listed_schema(schema_name)?;
-        // `DuckDB` compares names without regard to case.
-        let existing = self
-            .query(format!(
-                "SELECT table_name FROM information_schema.tables WHERE table_catalog = {} AND table_schema = {} AND lower(table_name) = lower({})",
-                literal(&self.catalog_name),
-                literal(schema_name),
-                literal(table_name)
-            ))
+        let mut created = !self
+            .table_exists(schema_name, table_name, Case::Ignored)
             .await?;
-        if !existing.is_empty() {
-            ensure!(
-                if_not_exists,
-                TableAlreadyExistsSnafu {
-                    table_name,
-                    schema_name
-                }
-            );
-            return Ok(false);
+        ensure!(
+            created || if_not_exists,
+            TableAlreadyExistsSnafu {
+                table_name,
+                schema_name
+            }
+        );
+        if created
+            && let Err(error) = self
+                .execute(format!(
+                    "CREATE TABLE {} ({columns})",
+                    self.quoted_table(schema_name, table_name)
+                ))
+                .await
+        {
+            // Another writer can create the table after the check above.
+            created = false;
+            if !if_not_exists
+                || !self
+                    .table_exists(schema_name, table_name, Case::Ignored)
+                    .await?
+            {
+                return Err(error);
+            }
         }
-        self.execute(format!(
-            "CREATE TABLE {} ({columns})",
-            self.quoted_table(schema_name, table_name)
-        ))
-        .await?;
-        let provider = schema.load_table(table_name).await?;
-        schema.list_table(table_name.to_string(), provider);
-        Ok(true)
+        // A table another writer created may not be listed yet.
+        if created
+            || (!schema.table_exist(table_name)
+                && self
+                    .table_exists(schema_name, table_name, Case::Exact)
+                    .await?)
+        {
+            let provider = schema.load_table(table_name).await?;
+            schema.list_table(table_name.to_string(), provider);
+        }
+        Ok(created)
     }
 
     /// Drops a table from the lake and from the catalog's list. Returns whether it was
@@ -415,22 +427,25 @@ impl DuckLakeCatalogProvider {
         ensure!(self.ddl_enabled, DdlNotAllowedSnafu);
         let _listing = self.listing_lock.lock().await;
         // A table the patterns leave out is not in the catalog, so it is not dropped.
-        let exists = self.selector.selects_table(schema_name, table_name)
-            && !self
-                .query(format!(
-                    "SELECT table_name FROM information_schema.tables WHERE table_catalog = {} AND table_schema = {} AND table_name = {}",
-                    literal(&self.catalog_name),
-                    literal(schema_name),
-                    literal(table_name)
-                ))
-                .await?
-                .is_empty();
+        let mut exists = self.selector.selects_table(schema_name, table_name)
+            && self
+                .table_exists(schema_name, table_name, Case::Exact)
+                .await?;
         if exists {
-            self.execute(format!(
-                "DROP TABLE {}",
-                self.quoted_table(schema_name, table_name)
-            ))
-            .await?;
+            let dropped = self
+                .execute(format!(
+                    "DROP TABLE {}",
+                    self.quoted_table(schema_name, table_name)
+                ))
+                .await;
+            if let Err(error) = dropped {
+                exists = self
+                    .table_exists(schema_name, table_name, Case::Exact)
+                    .await?;
+                if exists || !if_exists {
+                    return Err(error);
+                }
+            }
         }
         if let Ok(schema) = self.listed_schema(schema_name) {
             schema.unlist_table(table_name);
@@ -455,28 +470,34 @@ impl DuckLakeCatalogProvider {
         ensure!(self.ddl_enabled, DdlNotAllowedSnafu);
         ensure_supported_name(schema_name)?;
         let _listing = self.listing_lock.lock().await;
-        let existing = self
-            .query(format!(
-                "SELECT schema_name FROM information_schema.schemata WHERE catalog_name = {} AND lower(schema_name) = lower({})",
-                literal(&self.catalog_name),
-                literal(schema_name)
-            ))
-            .await?;
-        if !existing.is_empty() {
-            ensure!(if_not_exists, SchemaAlreadyExistsSnafu { schema_name });
-            return Ok(false);
-        }
-        self.execute(format!("CREATE SCHEMA {}", self.quoted_schema(schema_name)))
-            .await?;
-        let mut guard = match self.schemas.write() {
-            Ok(guard) => guard,
-            Err(e) => e.into_inner(),
-        };
-        guard.insert(
-            schema_name.to_string(),
-            Arc::new(self.schema_provider(schema_name.to_string())),
+        let mut created = !self.schema_exists(schema_name, Case::Ignored).await?;
+        ensure!(
+            created || if_not_exists,
+            SchemaAlreadyExistsSnafu { schema_name }
         );
-        Ok(true)
+        if created
+            && let Err(error) = self
+                .execute(format!("CREATE SCHEMA {}", self.quoted_schema(schema_name)))
+                .await
+        {
+            created = false;
+            if !if_not_exists || !self.schema_exists(schema_name, Case::Ignored).await? {
+                return Err(error);
+            }
+        }
+        if created
+            || (self.listed_schema(schema_name).is_err()
+                && self.schema_exists(schema_name, Case::Exact).await?)
+        {
+            let schema = self.schema_provider(schema_name.to_string());
+            schema.refresh().await?;
+            let mut guard = match self.schemas.write() {
+                Ok(guard) => guard,
+                Err(e) => e.into_inner(),
+            };
+            guard.insert(schema_name.to_string(), Arc::new(schema));
+        }
+        Ok(created)
     }
 
     /// Drops an empty schema from the lake and from the catalog's list. Returns whether it
@@ -488,14 +509,7 @@ impl DuckLakeCatalogProvider {
     pub async fn drop_schema(&self, schema_name: &str, if_exists: bool) -> Result<bool> {
         ensure!(self.ddl_enabled, DdlNotAllowedSnafu);
         let _listing = self.listing_lock.lock().await;
-        let exists = !self
-            .query(format!(
-                "SELECT schema_name FROM information_schema.schemata WHERE catalog_name = {} AND schema_name = {}",
-                literal(&self.catalog_name),
-                literal(schema_name)
-            ))
-            .await?
-            .is_empty();
+        let mut exists = self.schema_exists(schema_name, Case::Exact).await?;
         if exists {
             let tables = self
                 .query(format!(
@@ -511,8 +525,15 @@ impl DuckLakeCatalogProvider {
                     count: tables.len()
                 }
             );
-            self.execute(format!("DROP SCHEMA {}", self.quoted_schema(schema_name)))
-                .await?;
+            let dropped = self
+                .execute(format!("DROP SCHEMA {}", self.quoted_schema(schema_name)))
+                .await;
+            if let Err(error) = dropped {
+                exists = self.schema_exists(schema_name, Case::Exact).await?;
+                if exists || !if_exists {
+                    return Err(error);
+                }
+            }
         }
         {
             let mut guard = match self.schemas.write() {
@@ -523,6 +544,29 @@ impl DuckLakeCatalogProvider {
         }
         ensure!(exists || if_exists, SchemaNotFoundSnafu { schema_name });
         Ok(exists)
+    }
+
+    async fn table_exists(&self, schema_name: &str, table_name: &str, case: Case) -> Result<bool> {
+        let tables = self
+            .query(format!(
+                "SELECT table_name FROM information_schema.tables WHERE table_catalog = {} AND table_schema = {} AND {}",
+                literal(&self.catalog_name),
+                literal(schema_name),
+                case.names("table_name", table_name)
+            ))
+            .await?;
+        Ok(!tables.is_empty())
+    }
+
+    async fn schema_exists(&self, schema_name: &str, case: Case) -> Result<bool> {
+        let schemas = self
+            .query(format!(
+                "SELECT schema_name FROM information_schema.schemata WHERE catalog_name = {} AND {}",
+                literal(&self.catalog_name),
+                case.names("schema_name", schema_name)
+            ))
+            .await?;
+        Ok(!schemas.is_empty())
     }
 
     fn quoted_schema(&self, schema_name: &str) -> String {
@@ -557,6 +601,23 @@ impl DuckLakeCatalogProvider {
             source: Box::new(e),
         })?
         .context(QueryFailedSnafu)
+    }
+}
+
+/// How a name is looked up. `DuckDB` refuses to create a name that differs from another only
+/// in case, while Spice finds a table or schema by its exact name.
+#[derive(Clone, Copy)]
+enum Case {
+    Exact,
+    Ignored,
+}
+
+impl Case {
+    fn names(self, column: &str, name: &str) -> String {
+        match self {
+            Self::Exact => format!("{column} = {}", literal(name)),
+            Self::Ignored => format!("lower({column}) = lower({})", literal(name)),
+        }
     }
 }
 
