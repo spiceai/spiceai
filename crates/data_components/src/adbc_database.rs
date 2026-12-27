@@ -185,17 +185,28 @@ impl Checked {
         if !message.contains("Could not cast value") || !message.contains("DECIMAL(38,0)") {
             return None;
         }
-        let column = match message.split_once(&format!("from source column {COLUMN}")) {
+        let named = message.split_once(&format!("from source column {COLUMN}"));
+        let columns = match named {
             Some((_, after)) => {
                 let digits = after.chars().take_while(char::is_ascii_digit).count();
-                self.columns.get(after[..digits].parse::<usize>().ok()?)?
+                let index = after[..digits].parse::<usize>().ok()?;
+                std::slice::from_ref(self.columns.get(index)?)
             }
             None if message.contains("from source column") => return None,
-            None => self.nested.first()?,
+            // DuckDB names no column when the value is inside another type.
+            None => self.nested.as_slice(),
+        };
+        let subject = match columns {
+            [] => return None,
+            [column] => format!("Column '{column}'"),
+            columns => format!("One of the columns '{}'", columns.join("', '")),
         };
         Some(format!(
-            "Column '{column}' holds an integer of more than 38 digits, the most Spice can read as a number. Read the column as text, with `CAST({} AS VARCHAR)`, or store it in DuckDB as VARCHAR. For details, visit: https://spiceai.org/docs/components/data-connectors/duckdb",
-            quoted(column)
+            "{subject} holds an integer of more than 38 digits, the most Spice can read as a number. Read the column as text, with `CAST({} AS VARCHAR)`, or store it in DuckDB as VARCHAR. For details, visit: https://spiceai.org/docs/components/data-connectors/duckdb",
+            match columns {
+                [column] => quoted(column),
+                _ => "<column>".into(),
+            }
         ))
     }
 }
@@ -673,6 +684,8 @@ mod tests {
                 format!("SELECT map([1], [{OVER_MAX}::HUGEINT]) AS m"),
                 failed("m"),
             ),
+            (format!("SELECT [1::HUGEINT] AS ok, [{OVER_MAX}::HUGEINT] AS bad"), Err("One of the columns 'ok', 'bad' holds an integer of more than 38 digits, the most Spice can read as a number. Read the column as text, with `CAST(<column> AS VARCHAR)`".into())),
+            (format!("SELECT [1::HUGEINT] AS ok, {OVER_MAX}::HUGEINT AS bad"), failed("bad")),
             // A cast of the query's own keeps DuckDB's message.
             (
                 format!(
