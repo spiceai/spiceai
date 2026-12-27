@@ -6516,16 +6516,12 @@ impl DataFusion {
     /// queries of an accelerated table run on the executors, it forwards writes and
     /// refreshes to them, and a scan that reaches it reads the source
     /// (`ScanReadiness::Scheduler`), so it keeps no copy, in its own directory or in
-    /// the object-store state location its executors share. A scheduler on a
-    /// `file://` location, which its executors do not share, keeps its own copy.
+    /// the state location the executors may share.
     fn holds_no_acceleration(&self) -> bool {
         matches!(
             self.cluster_config.effective_role(),
             Some(crate::config::ClusterRole::Scheduler)
-        ) && self
-            .state_location_check
-            .get()
-            .is_some_and(|check| crate::state_location::location_is_shared(check.location()))
+        )
     }
 
     /// Creates `source`'s accelerator table through the engine registry. On an
