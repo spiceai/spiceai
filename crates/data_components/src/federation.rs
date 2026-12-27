@@ -7453,6 +7453,12 @@ mod tests {
                 true,
                 vec![],
             ),
+            // The NULL is only on the left.
+            (
+                "SELECT k, v FROM o WHERE v NOT IN (SELECT i.v FROM i WHERE i.v IS NOT NULL)",
+                true,
+                vec!["1,10"],
+            ),
         ] {
             let query = ctx.sql(sql).await.expect("the query plans");
             let plan = if optimized {
@@ -7620,29 +7626,29 @@ mod tests {
             "INSERT INTO t VALUES (3, 1), (3, 2), (1, 4), (2, 8)",
         )])
         .await;
-        let query = "SELECT (k + 1) * 2 AS d, max(v) AS top FROM t GROUP BY k + 1 ORDER BY k + 1";
+        let query = "SELECT (k + 1) * -2 AS d, max(v) AS top FROM t GROUP BY k + 1 ORDER BY k + 1";
         let plan = written_plan(&ctx, query).await;
         let sent = unparse_with("bigquery", &BigQueryDialect::new(), &plan);
         let order_by = &sent[last_offset_of(&sent, " ORDER BY ")..];
         assert!(!order_by.contains("`t`."), "{sent}");
+        assert!(sent.contains("FROM (SELECT"), "{sent}");
         let expected = ordered_sqlite_answer(&sqlite, query);
         assert_eq!(expected.len(), 3, "{query}");
         assert_eq!(ordered_sqlite_answer(&sqlite, &sent), expected, "{sent}");
     }
 
-    /// spiceai/datafusion#357. A NULL list, struct or map was written as an empty list, which a
-    /// source does not treat as NULL. In an `UNNEST` a NULL list is `[]`: both have no rows.
+    /// spiceai/datafusion#357. A NULL list, struct or map is written as `NULL`. In an `UNNEST` a
+    /// NULL list is written as `[]`: both have no rows.
     #[test]
     fn a_null_list_is_written_as_null() {
         use datafusion::logical_expr::expr::Unnest;
 
         let item = Arc::new(Field::new("item", DataType::Int64, true));
-        let null_list = DataType::List(Arc::clone(&item));
         let key = Field::new("key", DataType::Utf8, false);
         let entries =
             DataType::Struct(vec![key, Field::new("value", DataType::Int64, true)].into());
         for data_type in [
-            null_list.clone(),
+            DataType::List(Arc::clone(&item)),
             DataType::LargeList(Arc::clone(&item)),
             DataType::FixedSizeList(Arc::clone(&item), 2),
             DataType::ListView(Arc::clone(&item)),
@@ -7655,12 +7661,14 @@ mod tests {
                 .expr_to_sql(&lit(null))
                 .unwrap_or_else(|error| panic!("{data_type}: {error}"));
             assert_eq!(sql.to_string(), "NULL", "{data_type}");
+            if data_type.is_list() {
+                let null = lit(ScalarValue::try_from(&data_type).expect("a NULL of the type"));
+                let sql = Unparser::new(&BigQueryDialect::new())
+                    .expr_to_sql(&Expr::Unnest(Unnest::new(null)))
+                    .unwrap_or_else(|error| panic!("{data_type}: {error}"));
+                assert_eq!(sql.to_string(), "UNNEST([])", "{data_type}");
+            }
         }
-        let null = lit(ScalarValue::try_from(&null_list).expect("a NULL of the type"));
-        let sql = Unparser::new(&BigQueryDialect::new())
-            .expr_to_sql(&Expr::Unnest(Unnest::new(null)))
-            .expect("write the UNNEST");
-        assert_eq!(sql.to_string(), "UNNEST([])");
     }
 
     /// spiceai/datafusion#128. A column kept the name of a table that no `FROM` beside it holds.
@@ -7704,16 +7712,17 @@ mod tests {
                 .and_then(LogicalPlanBuilder::table_scan)
                 .expect("scan orders")
         };
-        let plan = orders(vec![col("orders.id").gt(lit(1))])
+        let kept = orders(vec![col("orders.id").gt(lit(1))])
             .filter(col("orders.amount").lt(lit(9)))
-            .expect("filter")
-            .alias("o")
-            .expect("alias")
-            .project(vec![col("o.id")])
-            .expect("project")
-            .build()
-            .expect("build");
-        let sent = unparse_with("default", &DefaultDialect {}, &plan);
+            .and_then(|filter| filter.alias("o"))
+            .expect("filter orders");
+        let joined = orders(vec![])
+            .alias("other")
+            .and_then(LogicalPlanBuilder::build)
+            .and_then(|other| {
+                let on = (vec!["o.id"], vec!["other.id"]);
+                kept.clone().join(other, JoinType::Inner, on, None)
+            });
         let sqlite = rusqlite::Connection::open_in_memory().expect("open SQLite");
         sqlite
             .execute_batch(
@@ -7721,7 +7730,14 @@ mod tests {
                  INSERT INTO orders VALUES (1, 5), (2, 5), (3, 9)",
             )
             .expect("create the table");
-        assert_eq!(sqlite_answer(&sqlite, &sent), ["Integer(2)"], "{sent}");
+        for plan in [kept, joined.expect("join orders")] {
+            let plan = plan
+                .project(vec![col("o.id")])
+                .and_then(LogicalPlanBuilder::build)
+                .expect("build the plan");
+            let sent = unparse_with("default", &DefaultDialect {}, &plan);
+            assert_eq!(sqlite_answer(&sqlite, &sent), ["Integer(2)"], "{sent}");
+        }
     }
 
     /// spiceai/datafusion#177, #181 and #184. `PostgreSQL` resolves an output alias in

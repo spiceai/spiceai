@@ -1507,7 +1507,7 @@ mod tests {
                 .expect("the insert commits");
         }
 
-        let query = "SELECT category, count(*) AS n FROM t GROUP BY category";
+        let query = "SELECT category IS NULL AS no_value, count(*) AS n FROM t GROUP BY category";
         let plan = sql(&ctx, &format!("EXPLAIN FORMAT INDENT {query}"))
             .await
             .expect("the groups plan");
@@ -1520,9 +1520,9 @@ mod tests {
             groups,
             [
                 "+----------+---+",
-                "| category | n |",
+                "| no_value | n |",
                 "+----------+---+",
-                "|          | 8 |",
+                "| true     | 8 |",
                 "+----------+---+",
             ]
             .join("\n")
@@ -1585,13 +1585,42 @@ mod tests {
         ctx.register_table("changed", Arc::new(provider_for(&catalog, &changed).await))
             .expect("provider registers");
 
+        let join = "SELECT changed.id FROM changed JOIN other ON changed.region = other.region";
+        let plan = sql(&ctx, &format!("EXPLAIN FORMAT INDENT {join}"))
+            .await
+            .expect("the join plans");
+        assert!(plan.contains("mode=Partitioned"), "{plan}");
         assert_eq!(
-            ids(
-                &ctx,
-                "SELECT changed.id FROM changed JOIN other ON changed.region = other.region"
-            )
-            .await,
-            (0..100).collect::<Vec<i64>>()
+            plan.matches("RepartitionExec: partitioning=Hash").count(),
+            2,
+            "both sides are repartitioned:\n{plan}"
         );
+        assert_eq!(ids(&ctx, join).await, (0..100).collect::<Vec<i64>>());
+    }
+
+    /// A scan of several files is several partitions, so the work on their rows can be spread
+    /// over cores.
+    #[tokio::test]
+    async fn a_scan_of_several_files_has_several_partitions() {
+        let (catalog, ident) = catalog_with_empty_table().await;
+        let config = SessionConfig::new().with_target_partitions(2);
+        let ctx = session_over(&catalog, &ident, config).await;
+        for id in 0..3 {
+            sql(&ctx, &format!("INSERT INTO t VALUES ({id})"))
+                .await
+                .expect("the insert commits");
+        }
+
+        let plan = provider_for(&catalog, &ident)
+            .await
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect("the scan plans");
+        assert_eq!(
+            datafusion::physical_plan::ExecutionPlanProperties::output_partitioning(&plan)
+                .partition_count(),
+            2
+        );
+        assert_eq!(ids(&ctx, "SELECT id FROM t").await, [0, 1, 2]);
     }
 }
