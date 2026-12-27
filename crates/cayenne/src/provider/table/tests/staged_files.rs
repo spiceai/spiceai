@@ -11521,6 +11521,127 @@ async fn batches_of_a_round_move_one_checkpoint_in_turn() {
     );
 }
 
+/// A batch's rows and its checkpoint are in one record of the dataset's log.
+/// A record the store refuses adds no rows and leaves the checkpoint where it
+/// was, so the batch sent again still follows it and commits. A record that
+/// lands with its answer lost moves the checkpoint with the rows, so the same
+/// part staged again is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_and_its_checkpoint_commit_together() {
+    use object_store_sim::Op;
+    use object_store_sim::fault::{Fault, FaultStore};
+
+    let ctx = SessionContext::new();
+    let faults = Arc::new(FaultStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
+    ));
+    let fixture = Fixture::in_bucket(
+        "staged_checkpoint_atomic",
+        &ctx,
+        VortexConfig::default(),
+        Arc::clone(&faults) as Arc<dyn ObjectStore>,
+        // No retry: the commit's first answer is its outcome.
+        NativeCatalogConfig {
+            publish_attempts: 0,
+            ..NativeCatalogConfig::default()
+        },
+    )
+    .await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let first = holding(stage_as(provider, &[10, 11], "a", 1).await, "log", 0, 5).encode();
+    let second = holding(stage_as(provider, &[12], "a", 2).await, "log", 5, 6).encode();
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    let is_head = |path: &ObjectStorePath| path.as_ref().ends_with("/head");
+    let refused_heads = || {
+        faults
+            .blocked()
+            .iter()
+            .filter(|(path, _, _)| is_head(path))
+            .count()
+    };
+
+    // The log's writer sends a record's head three times before it gives
+    // up: refuse all three.
+    let refused_before = refused_heads();
+    for _ in 0..3 {
+        faults.arm(Op::Cas, is_head, Fault::Fail);
+    }
+    let error = commit_encoded(provider, &first)
+        .await
+        .expect_err("a commit the store refused fails");
+    assert_eq!(
+        refused_heads() - refused_before,
+        3,
+        "precondition: the batch's record was refused, got: {error}"
+    );
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![],
+        "a refused record moves no checkpoint"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([1]),
+        "a refused record adds no rows"
+    );
+    assert_eq!(
+        commit_encoded(provider, &first).await.expect("send again"),
+        StagedCommit::Committed { rows: 2 },
+        "the batch sent again still follows the dataset's position"
+    );
+    assert_eq!(checkpoints(provider).await, vec![("log".to_string(), 5)]);
+
+    // The record lands and its answer is lost, and the log writer's own read
+    // of the head fails too, so the commit reads its outcome back.
+    let seen = faults.log().len();
+    faults.arm(Op::Cas, is_head, Fault::DropResponse);
+    faults.arm(Op::Get, is_head, Fault::Fail);
+    assert_eq!(
+        commit_encoded(provider, &second)
+            .await
+            .expect("a record that landed commits"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!(
+        faults.log()[seen..]
+            .iter()
+            .find(|applied| applied.op == Op::Cas && is_head(&applied.path))
+            .map(|applied| applied.result.is_ok()),
+        Some(true),
+        "precondition: the batch's record was applied and its answer lost"
+    );
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![("log".to_string(), 6)],
+        "the checkpoint landed with the rows"
+    );
+    let again = holding(stage_as(provider, &[12], "b", 1).await, "log", 5, 6).encode();
+    assert_eq!(
+        refusal(commit_encoded(provider, &again).await),
+        "its checkpoint follows position 5 of 'log', and the dataset has committed that source through 6",
+        "the same part, staged again after its answer was lost"
+    );
+    let expected = rows_of([1, 10, 11, 12]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        expected,
+        "each part's rows once"
+    );
+
+    let restart_ctx = SessionContext::new();
+    let restarted = fixture.reopen(&restart_ctx).await;
+    assert_eq!(checkpoints(&restarted).await, vec![("log".to_string(), 6)]);
+    assert_eq!(
+        collect_id_value_pairs(&restart_ctx, &restarted, name).await,
+        expected
+    );
+}
+
 /// A checkpoint the dataset cannot record is refused before anything of its
 /// batch is checked, and nothing changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
