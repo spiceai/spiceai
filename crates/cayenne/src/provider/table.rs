@@ -12316,11 +12316,17 @@ impl CayenneTableProvider {
     }
 
     /// Apply a prepared append snapshot while the caller holds this table's
-    /// `listing_fence` write guard.
+    /// `listing_fence` write guard. The snapshot is a clone of the current one, so
+    /// the position deletes of the current one's files are keyed at the clones, as
+    /// [`crate::CayenneCatalog::set_current_snapshots_in_txn`] pointed their rows.
     pub(crate) fn publish_append_snapshot_under_held_fence(
         &self,
         prepared: PreparedAppendSnapshotPublish,
     ) {
+        self.retire_position_deletes(
+            &HashSet::new(),
+            Some((&self.get_current_snapshot_id(), &prepared.snapshot_id)),
+        );
         self.update_current_snapshot_id(&prepared.snapshot_id);
         self.listing_table.store(prepared.listing_table);
         self.current_dir_generation.fetch_add(1, Ordering::Relaxed);
@@ -14736,10 +14742,41 @@ impl CayenneTableProvider {
             .collect::<Result<Vec<_>>>()?;
         let search_config = config.search_config();
         let target_rows = search_config.run_target_rows.get();
+        // Files whose run was uploaded as they were staged, and the rest, in file order.
+        let mut early = Vec::new();
+        let mut rest = Vec::new();
+        for (key, observed) in inputs {
+            match observed.content() {
+                crate::full_text_index::ObservedContent::Run {
+                    key: run_key,
+                    upload,
+                    ..
+                } => {
+                    // The run names the file by the key it was written at.
+                    if *run_key != key {
+                        return Err(Error::Internal {
+                            table: table.to_owned(),
+                            message: format!(
+                                "Full-text run of '{run_key}' was built for another key than '{key}'"
+                            ),
+                        });
+                    }
+                    early.push(upload.clone());
+                }
+                crate::full_text_index::ObservedContent::Rows { .. } => rest.push((key, observed)),
+            }
+        }
+        // An early run's upload can be awaited again, so a retried publication reuses it.
+        let mut records = futures::future::try_join_all(early)
+            .await
+            .map_err(|message| Error::Internal {
+                table: table.to_owned(),
+                message,
+            })?;
         // Consecutive files, about `target_rows` rows per group; a file is never split.
         let mut groups: Vec<Vec<(String, Arc<crate::full_text_index::ObservedFile>)>> = Vec::new();
         let mut group_rows = 0_usize;
-        for input in inputs {
+        for input in rest {
             if groups.is_empty() || group_rows >= target_rows {
                 groups.push(Vec::new());
                 group_rows = 0;
@@ -14758,7 +14795,6 @@ impl CayenneTableProvider {
         let encode_and_upload =
             |group: Vec<(String, Arc<crate::full_text_index::ObservedFile>)>| {
                 let pool = Arc::clone(&self.context.runtime_env().memory_pool);
-                let worker_config = Arc::clone(config);
                 let store = Arc::clone(&store);
                 let prefix = url.prefix().clone();
                 let table_id = self.table_id().to_owned();
@@ -14767,7 +14803,7 @@ impl CayenneTableProvider {
                     let (send, receive) = tokio::sync::oneshot::channel();
                     rayon::spawn(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            crate::full_text_index::encode_observed(&worker_config, &group, &pool)
+                            crate::full_text_index::encode_observed(&group, &pool)
                         }))
                         .unwrap_or_else(|_| {
                             Err("Full-text index encoding task panicked".to_owned())
@@ -14808,11 +14844,39 @@ impl CayenneTableProvider {
         let parallelism = cpu_budget::cpu_budget()
             .cayenne_write_concurrency_ceiling()
             .min(search_config.run_max_parallel.get());
-        futures::stream::iter(groups)
+        let grouped: Vec<_> = futures::stream::iter(groups)
             .map(encode_and_upload)
             .buffered(parallelism)
             .try_collect()
-            .await
+            .await?;
+        records.extend(grouped);
+        Ok(records)
+    }
+
+    /// Where a write into `snapshot_id` uploads a large file's run as the file is staged:
+    /// only when the files it writes there keep their names as their final keys (a flat
+    /// table), so the run is the one the publication would build. `None` otherwise.
+    fn early_full_text_runs(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<crate::full_text_index::EarlyRuns>> {
+        if !Self::is_flat(&self.table_metadata.path, snapshot_id) {
+            return Ok(None);
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Ok(None);
+        };
+        let url = ListingTableUrl::parse(Self::snapshot_dir_url(
+            self.data_root(),
+            self.table_id(),
+            snapshot_id,
+        ))?;
+        Ok(Some(crate::full_text_index::EarlyRuns {
+            store: self.context.runtime_env().object_store(&url)?,
+            prefix: url.prefix().clone(),
+            table_id: self.table_id().to_owned(),
+            runtime,
+        }))
     }
 
     pub(super) fn require_object_store(&self) -> Result<&crate::metadata::ObjectStoreConfig> {
@@ -19690,6 +19754,16 @@ impl CayenneTableProvider {
                     observer.file_written(file_path, size, footer, partition, digest, e_tag);
                 }
             }
+
+            fn file_staged(
+                &self,
+                file_path: &object_store::path::Path,
+                footer: &vortex::file::Footer,
+            ) {
+                for observer in &self.0 {
+                    observer.file_staged(file_path, footer);
+                }
+            }
         }
 
         let super::delta_encoding::WritePolicy {
@@ -20090,6 +20164,7 @@ impl CayenneTableProvider {
                 snapshot_id.to_owned(),
                 Arc::clone(&self.uncommitted_files),
                 &self.context.runtime_env().memory_pool,
+                self.early_full_text_runs(snapshot_id)?,
             ));
         }
         let observer = match observers.len() {
