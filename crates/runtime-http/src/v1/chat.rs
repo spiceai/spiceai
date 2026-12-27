@@ -138,12 +138,15 @@ pub(crate) async fn post(
 ) -> Response {
     let zero_data_retention = zero_data_retention.map_or_default(|Extension(mode)| mode);
     if super::refuses_store(zero_data_retention, req.store) {
-        return openai_error_to_response(OpenAIError::ApiError(async_openai::error::ApiError {
-            message: super::ZERO_RETENTION_STORE_REFUSAL.to_string(),
-            r#type: Some("invalid_request_error".to_string()),
-            param: Some("store".to_string()),
-            code: Some("invalid_value".to_string()),
-        }));
+        return openai_error_to_response(
+            &req.model,
+            OpenAIError::ApiError(async_openai::error::ApiError {
+                message: super::ZERO_RETENTION_STORE_REFUSAL.to_string(),
+                r#type: Some("invalid_request_error".to_string()),
+                param: Some("store".to_string()),
+                code: Some("invalid_value".to_string()),
+            }),
+        );
     }
     let context = RequestContext::current(AsyncMarker::new().await);
 
@@ -200,7 +203,7 @@ pub(crate) async fn post(
                             tracing::error!(target: "task_history", parent: &span_clone, "{e}");
                             tracing::error!(target: "runtime::http::v1::chat", "Error from v1/chat: {}", super::loggable_model_error(zero_data_retention, &e));
 
-                            openai_error_to_response(e)
+                            openai_error_to_response(&model_id, e)
                         }
                     }
                 }
@@ -246,9 +249,12 @@ async fn handle_streaming(
         let mut events = match get_event_stream() {
             Ok(o) => o,
             Err(e) => {
-                return openai_error_to_response(OpenAIError::StreamError(Box::new(
-                    StreamError::EventStream(format!("An error occurred in reading progress: {e}")),
-                )));
+                return openai_error_to_response(
+                    &req.model,
+                    OpenAIError::StreamError(Box::new(StreamError::EventStream(format!(
+                        "An error occurred in reading progress: {e}"
+                    )))),
+                );
             }
         };
 
@@ -268,6 +274,7 @@ async fn handle_streaming(
     }
 
     let cancelled = scopeguard::guard(&span, record_chat_cancellation);
+    let model_id = req.model.clone();
     let result = model.chat_stream(req).await;
     scopeguard::ScopeGuard::into_inner(cancelled);
     let mut stream = match result {
@@ -276,7 +283,7 @@ async fn handle_streaming(
             tracing::error!(target: "task_history", parent: &span, "{e}");
             tracing::error!(target: "runtime::http::v1::chat", "Error from v1/chat: {}", super::loggable_model_error(zero_data_retention, &e));
 
-            return openai_error_to_response(e);
+            return openai_error_to_response(&model_id, e);
         }
     };
 
@@ -451,12 +458,15 @@ fn evaluate_only_chat_response(model_id: &str) -> Response {
         model: model_id.to_string(),
     }
     .to_string();
-    openai_error_to_response(OpenAIError::ApiError(async_openai::error::ApiError {
-        message,
-        r#type: Some("invalid_request_error".to_string()),
-        param: Some("model".to_string()),
-        code: Some("invalid_request_error".to_string()),
-    }))
+    openai_error_to_response(
+        model_id,
+        OpenAIError::ApiError(async_openai::error::ApiError {
+            message,
+            r#type: Some("invalid_request_error".to_string()),
+            param: Some("model".to_string()),
+            code: Some("invalid_request_error".to_string()),
+        }),
+    )
 }
 
 /// The HTTP status an `OpenAI` API error answers with.
@@ -476,8 +486,11 @@ pub(crate) fn api_error_status(api_error: &async_openai::error::ApiError) -> Sta
 
 /// Converts `OpenAI` errors to HTTP responses
 /// Preserve the original `OpenAI` error structure to maintain compatibility with `OpenAI` documentation
+///
+/// An error that did not come from the model's endpoint has no such structure. Its body is the
+/// one the API documents for a 500, `{"error": "..."}`.
 #[must_use]
-pub fn openai_error_to_response(e: OpenAIError) -> Response {
+pub fn openai_error_to_response(model: &str, e: OpenAIError) -> Response {
     match e {
         OpenAIError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         OpenAIError::ApiError(api_error) => {
@@ -492,8 +505,36 @@ pub fn openai_error_to_response(e: OpenAIError) -> Response {
 
             (status_code, Json(error_response)).into_response()
         }
-        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        e => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": unanswered_message(model, &e) })),
+        )
+            .into_response(),
     }
+}
+
+/// What a client is told when a model's endpoint gave no answer to pass on.
+///
+/// The runtime log has the whole error. It can name the endpoint's address, which a client of
+/// this runtime may not know, so the message leaves the error's own text out.
+fn unanswered_message(model: &str, e: &OpenAIError) -> String {
+    let cause = match e {
+        OpenAIError::Reqwest(e) if e.is_timeout() => "the model's endpoint did not answer in time",
+        OpenAIError::Reqwest(e) if e.is_connect() => "Spice could not reach the model's endpoint",
+        OpenAIError::Reqwest(_) => {
+            "the connection to the model's endpoint failed before its answer was complete"
+        }
+        OpenAIError::JSONDeserialize(..) => {
+            "the model's endpoint sent a response that Spice could not read"
+        }
+        _ => {
+            return "An internal server error occurred while processing the chat completion."
+                .to_string();
+        }
+    };
+    format!(
+        "Failed to run model '{model}': {cause}. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"
+    )
 }
 
 #[cfg(test)]
@@ -815,11 +856,66 @@ mod tests {
         ] {
             let described = format!("{error:?}");
             assert_eq!(
-                openai_error_to_response(error).status(),
+                openai_error_to_response("m", error).status(),
                 status,
                 "{described}"
             );
         }
+    }
+
+    async fn error_body(error: OpenAIError) -> (StatusCode, serde_json::Value) {
+        let response = openai_error_to_response("m", error);
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("the body is read")
+            .to_bytes();
+        (status, serde_json::from_slice(&body).expect("a JSON body"))
+    }
+
+    /// The client is told which model failed and why, in the body the API documents for a 500,
+    /// and not the address of the endpoint.
+    #[tokio::test]
+    async fn an_endpoint_without_an_answer_is_named_by_its_model() {
+        // A port that was free a moment ago, so that nothing listens on it.
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port");
+        let refused = reqwest::Client::new()
+            .get(format!("http://{address}/v1"))
+            .send()
+            .await
+            .expect_err("nothing listens on the port");
+        assert_eq!(
+            error_body(OpenAIError::Reqwest(refused)).await,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "Failed to run model 'm': Spice could not reach the model's endpoint. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"})
+            )
+        );
+
+        let unreadable = serde_json::from_str::<serde_json::Value>("<html>").expect_err("not JSON");
+        assert_eq!(
+            error_body(OpenAIError::JSONDeserialize(
+                unreadable,
+                "<html>".to_string()
+            ))
+            .await,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "Failed to run model 'm': the model's endpoint sent a response that Spice could not read. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"})
+            )
+        );
+
+        assert_eq!(
+            error_body(OpenAIError::FileReadError("/etc/private".to_string())).await,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "An internal server error occurred while processing the chat completion."})
+            )
+        );
     }
 
     #[tokio::test]
