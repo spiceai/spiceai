@@ -124,6 +124,8 @@ fn quoted(name: &str) -> String {
 struct Checked {
     sql: String,
     columns: Vec<String>,
+    /// How many columns `sql` casts.
+    cast: usize,
     /// The columns that hold wide integers inside another type.
     nested: Vec<String>,
 }
@@ -133,13 +135,16 @@ impl Checked {
     /// column holds wide integers inside another type.
     fn new(sql: &str, schema: &Schema, types: &[String]) -> Result<Self> {
         let mut nested = Vec::new();
+        let mut cast = 0;
         let mut selected = String::new();
         for (index, field) in schema.fields().iter().enumerate() {
             let separator = if index == 0 { "" } else { ", " };
             let name = quoted(field.name());
             let column = if is_wide_integer(field.data_type()) {
+                cast += 1;
                 format!("CAST({COLUMN}{index} AS DECIMAL(38, 0))")
             } else if holds_wide_integer(field.data_type()) {
+                cast += 1;
                 nested.push(field.name().clone());
                 let data_type = types.get(index).ok_or_else(changed)?;
                 format!("CAST({COLUMN}{index} AS {})", narrowed(data_type))
@@ -157,6 +162,7 @@ impl Checked {
                 names.join(", ")
             ),
             columns: schema.fields().iter().map(|f| f.name().clone()).collect(),
+            cast,
             nested,
         })
     }
@@ -187,6 +193,18 @@ fn changed() -> Error {
         "The types of the query's columns changed in DuckDB while the query was starting. Run the query again",
         Status::InvalidState,
     )
+}
+
+/// Fails unless every wide integer in the result comes from one of the `cast`
+/// columns: another column's type can have changed since the query was described.
+fn ensure_checked(reader: &Reader, cast: usize) -> Result<()> {
+    let schema = reader.schema();
+    let wide = schema
+        .fields()
+        .iter()
+        .filter(|field| holds_wide_integer(field.data_type()))
+        .count();
+    if wide == cast { Ok(()) } else { Err(changed()) }
 }
 
 struct CheckedReader {
@@ -446,14 +464,7 @@ impl Statement for AdbcStatement {
         };
         let Some(checked) = checked else {
             let reader = self.inner.execute()?;
-            let schema = reader.schema();
-            if schema
-                .fields()
-                .iter()
-                .any(|f| holds_wide_integer(f.data_type()))
-            {
-                return Err(changed());
-            }
+            ensure_checked(&reader, 0)?;
             return Ok(reader);
         };
         self.inner.set_sql_query(&checked.sql)?;
@@ -463,6 +474,7 @@ impl Statement for AdbcStatement {
             }
             error
         })?;
+        ensure_checked(&inner, checked.cast)?;
         Ok(Box::new(CheckedReader { inner, checked }))
     }
 
@@ -678,8 +690,8 @@ mod tests {
         );
     }
 
-    fn create_view(connection: &mut AdbcConnection, data_type: &str, value: &str) {
-        let sql = format!("CREATE OR REPLACE VIEW c AS SELECT {value}::{data_type} AS h");
+    fn create_view(connection: &mut AdbcConnection, columns: &str) {
+        let sql = format!("CREATE OR REPLACE VIEW c AS SELECT {columns}");
         statement(connection, &sql)
             .execute_update()
             .expect("create the view");
@@ -688,18 +700,28 @@ mod tests {
     #[test]
     fn a_type_that_changes_after_the_query_was_described_is_no_wrong_value() {
         let mut connection = duckdb();
-        for (first, then) in [("HUGEINT", "UHUGEINT"), ("BIGINT", "UHUGEINT")] {
-            let query = "SELECT h FROM c";
-            create_view(&mut connection, first, "1");
+        for (first, then, expected) in [
+            ("1::HUGEINT AS h", "@::UHUGEINT AS h", "more than 38 digits"),
+            ("1::BIGINT AS h", "@::UHUGEINT AS h", "Run the query again"),
+            (
+                "1::HUGEINT AS a, 1::BIGINT AS h",
+                "1::HUGEINT AS a, @::UHUGEINT AS h",
+                "Run the query again",
+            ),
+            (
+                "{'u': 1::HUGEINT} AS s, 1::BIGINT AS h",
+                "{'u': 1::HUGEINT} AS s, [@::UHUGEINT] AS h",
+                "Run the query again",
+            ),
+        ] {
+            let query = "SELECT * FROM c";
+            create_view(&mut connection, first);
             statement(&mut connection, query)
                 .execute_schema()
                 .expect("describe the query");
-            create_view(&mut connection, then, MAX_UHUGEINT);
+            create_view(&mut connection, &then.replace('@', MAX_UHUGEINT));
             let error = read(&mut connection, query).expect_err("refuse the value");
-            assert!(
-                error.contains("more than 38 digits") || error.contains("Run the query again"),
-                "{first} to {then}: {error}"
-            );
+            assert!(error.contains(expected), "{first} to {then}: {error}");
         }
     }
 
