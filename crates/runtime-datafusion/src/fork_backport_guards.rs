@@ -25,8 +25,12 @@ limitations under the License.
 
 use std::path::Path;
 
+use arrow::array::RecordBatch;
 use arrow::util::display::array_value_to_string;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
 
 use crate::session_config::get_df_default_config;
 
@@ -58,8 +62,13 @@ async fn answer(ctx: &SessionContext, sql: &str) -> Result<Vec<String>, String> 
         .collect()
         .await
         .map_err(|error| error.to_string())?;
+    render(&batches)
+}
+
+/// The rows of `batches`, rendered as in [`answer`].
+fn render(batches: &[RecordBatch]) -> Result<Vec<String>, String> {
     let mut rows = Vec::new();
-    for batch in &batches {
+    for batch in batches {
         for row in 0..batch.num_rows() {
             let mut rendered = Vec::with_capacity(batch.num_columns());
             for column in batch.columns() {
@@ -513,7 +522,6 @@ fn join_selection_keeps_the_order_of_a_join_with_a_dynamic_filter() {
     use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
     use datafusion::physical_optimizer::join_selection::JoinSelection;
-    use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
     use std::sync::Arc;
 
@@ -1891,7 +1899,6 @@ async fn grouped_count_distinct_through_a_spilling_repartition()
 -> datafusion::error::Result<(usize, usize)> {
     use std::sync::Arc;
 
-    use datafusion::common::tree_node::{Transformed, TreeNode};
     use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -1931,23 +1938,30 @@ async fn grouped_count_distinct_through_a_spilling_repartition()
         .create_physical_plan()
         .await?;
     let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
-    let mut spills = 0;
-    plan.transform_down(|node| {
-        if node.is::<RepartitionExec>() {
-            spills += node
-                .metrics()
-                .and_then(|metrics| metrics.spill_count())
-                .unwrap_or(0);
-        }
-        Ok(Transformed::no(node))
-    })?;
     Ok((
         batches
             .iter()
             .map(arrow::array::RecordBatch::num_rows)
             .sum(),
-        spills,
+        spills_of::<RepartitionExec>(&plan)?,
     ))
+}
+
+/// The spills that the operators of type `T` in an executed plan made.
+fn spills_of<T: ExecutionPlan>(
+    plan: &std::sync::Arc<dyn ExecutionPlan>,
+) -> datafusion::error::Result<usize> {
+    let mut spills = 0;
+    plan.apply(|node| {
+        if node.is::<T>() {
+            spills += node
+                .metrics()
+                .and_then(|metrics| metrics.spill_count())
+                .unwrap_or(0);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(spills)
 }
 
 /// spiceai/datafusion#335, a backport of apache/datafusion#26434. Pushing a
@@ -2039,6 +2053,167 @@ async fn a_try_cast_that_gives_null_does_not_count_for_a_limit() {
         )
         .await,
         Ok(owned(&["2"]))
+    );
+}
+
+/// spiceai/datafusion#361. The optimizer moved the cast of a comparison from the
+/// column to the literal and dropped the literal's zone without its offset.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_on_a_cast_to_a_time_zone_counts_the_offset() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &["CREATE TABLE zones(id INT, ts TIMESTAMP) AS VALUES \
+             (1, TIMESTAMP '2025-01-01 10:00:00'), (2, TIMESTAMP '2025-01-01 12:00:00')"],
+    )
+    .await;
+    for (filter, expected) in [
+        ("> '2025-01-01T11:00:00+02:00'", "2"),
+        ("< '2025-01-01T11:00:00+02:00'", "1"),
+        ("= '2025-01-01T10:00:00+02:00'", "1"),
+    ] {
+        let sql =
+            format!("SELECT id FROM zones WHERE ts AT TIME ZONE '+02:00' {filter} ORDER BY id");
+        assert_eq!(answer(&ctx, &sql).await, Ok(owned(&[expected])), "{sql}");
+    }
+}
+
+/// spiceai/datafusion#361, a backport of apache/datafusion#26280. Files were
+/// ordered by their smallest and largest values without NULL, so the NULL of one
+/// file came before the values of the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn sorted_parquet_files_with_null_stay_in_order() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    for (file, rows) in [("0", "(1), (2), (NULL)"), ("1", "(3), (4)")] {
+        let path = dir.path().join(format!("{file}.parquet"));
+        write_parquet(
+            &ctx,
+            &format!("SELECT * FROM (VALUES {rows}) AS t(b)"),
+            &path,
+        )
+        .await;
+    }
+    run_statements(
+        &ctx,
+        &[&format!(
+            "CREATE EXTERNAL TABLE sorted_nulls (b BIGINT) STORED AS PARQUET \
+             WITH ORDER (b ASC NULLS LAST) LOCATION '{}/'",
+            dir.path().display()
+        )],
+    )
+    .await;
+    assert_eq!(
+        answer(&ctx, "SELECT b FROM sorted_nulls ORDER BY b LIMIT 4").await,
+        Ok(owned(&["1", "2", "3", "4"]))
+    );
+}
+
+/// spiceai/datafusion#361. Files that are grouped by partition were regrouped by
+/// their bounds, so the files of one partition were read in two groups and
+/// `GROUP BY` returned the partition twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_grouped_by_partition_are_not_regrouped_by_statistics() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|config| {
+        let options = config.options_mut();
+        options.execution.target_partitions = 2;
+        options.execution.split_file_groups_by_statistics = true;
+        options.optimizer.preserve_file_partitions = 1;
+    });
+    for (partition, file, value) in [(1, "0", 1), (1, "1", 2), (2, "0", 3), (2, "1", 4)] {
+        let partition = dir.path().join(format!("d={partition}"));
+        std::fs::create_dir_all(&partition).expect("partition directory");
+        write_parquet(
+            &ctx,
+            &format!("SELECT CAST({value} AS BIGINT) AS b"),
+            &partition.join(format!("{file}.parquet")),
+        )
+        .await;
+    }
+    run_statements(
+        &ctx,
+        &[&format!(
+            "CREATE EXTERNAL TABLE regrouped (b BIGINT, d INT) STORED AS PARQUET \
+             PARTITIONED BY (d) WITH ORDER (b ASC) LOCATION '{}/'",
+            dir.path().display()
+        )],
+    )
+    .await;
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT d, count(*) FROM regrouped GROUP BY d ORDER BY d"
+        )
+        .await,
+        Ok(owned(&["1,2", "2,2"]))
+    );
+}
+
+/// spiceai/datafusion#361, a backport of apache/datafusion#25228. A row group of
+/// only `NaN` has no minimum and maximum, and the file was given those of its
+/// other row groups.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_group_without_bounds_leaves_the_bounds_of_the_file_unknown() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("t.parquet");
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "COPY (SELECT b FROM (VALUES (1, 1.0::DOUBLE), (2, 2.0::DOUBLE), \
+                 (3, 'NaN'::DOUBLE), (4, 'NaN'::DOUBLE)) v(i, b) ORDER BY i) TO '{}' \
+                 STORED AS PARQUET OPTIONS ('format.max_row_group_size' '2')",
+                path.display()
+            ),
+            &format!(
+                "CREATE EXTERNAL TABLE no_bounds STORED AS PARQUET LOCATION '{}'",
+                path.display()
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        answer(&ctx, "SELECT max(b) FROM no_bounds").await,
+        Ok(owned(&["NaN"]))
+    );
+}
+
+/// spiceai/datafusion#360 and spiceai/datafusion#361. The bounds of a file that
+/// stores a column as another type than the table were compared without a cast,
+/// or left out. They go through the cast of the scan, so a footer answers `max`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bounds_of_a_file_of_another_type_are_cast() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|_| {});
+    for (file, rows, r#type) in [("0", "(10), (20)", "BIGINT"), ("1", "(5), (200)", "INT")] {
+        write_parquet(
+            &ctx,
+            &format!("SELECT CAST(b AS {type}) AS b FROM (VALUES {rows}) AS t(b)"),
+            &dir.path().join(format!("{file}.parquet")),
+        )
+        .await;
+    }
+    run_statements(
+        &ctx,
+        &[&format!(
+            "CREATE EXTERNAL TABLE other_type (b BIGINT) STORED AS PARQUET LOCATION '{}/'",
+            dir.path().display()
+        )],
+    )
+    .await;
+    let sql = "SELECT min(b), max(b) FROM other_type";
+    assert_eq!(answer(&ctx, sql).await, Ok(owned(&["5,200"])));
+    let plan = answer(&ctx, &format!("EXPLAIN {sql}"))
+        .await
+        .expect("explain runs")
+        .join("\n");
+    assert!(
+        !plan.contains("DataSourceExec"),
+        "the footers answer the query:\n{plan}"
     );
 }
 
@@ -2280,7 +2455,6 @@ async fn a_dropped_join_partition_does_not_strand_the_build_it_shares() {
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::execution::{SendableRecordBatchStream, TaskContext};
     use datafusion::physical_expr::expressions::Column;
-    use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
@@ -2622,7 +2796,6 @@ async fn a_sort_key_with_a_stale_position_is_not_pushed_through_a_projection() {
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
     use datafusion::physical_optimizer::pushdown_sort::PushdownSort;
-    use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::sorts::sort::SortExec;
@@ -2776,4 +2949,305 @@ async fn eager_aggregation_keeps_the_type_of_a_decimal_sum() {
         sorted_answer(&ctx, &eager_sum("d.name")).await,
         Ok(owned(&["n1,125.00", "n2,125.00"]))
     );
+}
+
+/// spiceai/datafusion#365. Without it, a `LIMIT` above nested windows keeps too few
+/// rows below them: only as many as one of the frames reaches ahead, not both, and
+/// too few for a `LAG` or `LEAD` that the planner reverses.
+#[tokio::test]
+async fn a_limit_over_nested_windows_keeps_the_rows_that_all_frames_reach() {
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 4;
+    });
+    run_statements(
+        &ctx,
+        &["CREATE TABLE few(id BIGINT) AS SELECT value FROM generate_series(1, 40)"],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT id, max(m) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS r \
+             FROM (SELECT id, max(id) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS m \
+               FROM few) \
+             ORDER BY id LIMIT 1",
+            "1,3",
+        ),
+        (
+            "SELECT id, lag(m, 2) OVER (ORDER BY id DESC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS r \
+             FROM (SELECT id, max(id) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS m \
+               FROM few) \
+             ORDER BY id LIMIT 1",
+            "1,4",
+        ),
+    ] {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(&[expected])), "{sql}");
+    }
+}
+
+/// spiceai/datafusion#369, a backport of apache/datafusion#27207. Without it, a
+/// window in a plan that is sent to another process loses its `FILTER`, its
+/// `IGNORE NULLS` and that the planner reversed it, so an async query on a
+/// cluster returns other values than the same query on one node.
+#[tokio::test]
+async fn a_window_keeps_its_modifiers_in_a_serialized_plan() {
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    run_statements(
+        &ctx,
+        &["CREATE TABLE t(id BIGINT) AS SELECT value FROM generate_series(1, 40)"],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT id, count(*) FILTER (WHERE id > 38) OVER (ORDER BY id) FROM t \
+             ORDER BY id DESC LIMIT 1",
+            "40,2",
+        ),
+        (
+            "SELECT id, lag(CASE WHEN id = 4 THEN id END) IGNORE NULLS OVER (ORDER BY id) FROM t \
+             ORDER BY id DESC LIMIT 1",
+            "40,4",
+        ),
+        (
+            "SELECT id, lead(m) OVER (ORDER BY id DESC) \
+             FROM (SELECT id, max(id) OVER (ORDER BY id) AS m FROM t) \
+             ORDER BY id LIMIT 1 OFFSET 1",
+            "2,1",
+        ),
+    ] {
+        let plan = ctx
+            .sql(sql)
+            .await
+            .expect("query plans")
+            .create_physical_plan()
+            .await
+            .expect("physical plan");
+        let bytes = physical_plan_to_bytes(plan).expect("plan serializes");
+        let plan = physical_plan_from_bytes(&bytes, &ctx.task_ctx()).expect("plan deserializes");
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("query runs");
+        assert_eq!(render(&batches), Ok(owned(&[expected])), "{sql}");
+    }
+}
+
+/// spiceai/datafusion#373, a backport of apache/datafusion#27118. Without it, the
+/// filter that a `TopK` pushes into a scan reads other columns when one sort key
+/// contains another, and the scan drops rows of the answer. One row per row group
+/// lets the `TopK` tighten the filter while the file is read.
+#[tokio::test]
+async fn a_top_k_whose_sort_key_contains_another_reads_the_right_columns() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    let file = dir.path().join("t.parquet");
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "COPY (SELECT CASE WHEN value < 19 THEN 100 ELSE 200 END AS g, 19 - value AS n, \
+                 value AS id, value % 2 AS k FROM generate_series(0, 19)) TO '{}' \
+                 STORED AS PARQUET OPTIONS ('format.max_row_group_size' '1')",
+                file.display()
+            ),
+            &format!(
+                "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '{}'",
+                file.display()
+            ),
+        ],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT id, x FROM (SELECT n + k AS x, id FROM t) t ORDER BY x + id % 7, id LIMIT 3",
+            ["14,5", "16,3", "18,1"],
+        ),
+        (
+            "SELECT n, g FROM t ORDER BY g, n + g LIMIT 3",
+            ["1,100", "2,100", "3,100"],
+        ),
+    ] {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(&expected)), "{sql}");
+    }
+}
+
+/// spiceai/datafusion#374, backports of apache/datafusion#27222 and
+/// apache/datafusion#27066. Without the first, an `=` above a join on
+/// `IS NOT DISTINCT FROM` matches NULL with NULL. Without the second, inner joins
+/// of three tables lose an equality over two cross-joined tables, or stop matching
+/// NULL with NULL.
+#[tokio::test]
+async fn rebuilt_inner_joins_keep_each_condition_and_its_null_semantics() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE l(id INT, a INT, x INT) AS VALUES (1, NULL, NULL), (2, 1, 1), (3, 1, NULL)",
+            "CREATE TABLE r(k INT, b INT) AS VALUES (NULL, NULL), (1, 1), (NULL, 1)",
+            "CREATE TABLE t1(a INT, b INT) AS VALUES (NULL, 1), (5, 2)",
+            "CREATE TABLE t2(a INT) AS VALUES (NULL), (5)",
+            "CREATE TABLE t3(b INT) AS VALUES (1), (2)",
+            "CREATE TABLE wide(t INT, x INT, y INT) AS VALUES (1, 17, 18)",
+            "CREATE TABLE pick(k INT) AS VALUES (0), (1)",
+            "CREATE TABLE many(t INT, id INT) AS VALUES (1, 16), (1, 17), (1, 18), (1, 19)",
+        ],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT l.id, r.k FROM l JOIN r ON l.a IS NOT DISTINCT FROM r.b WHERE l.x = r.k",
+            &["2,1"][..],
+        ),
+        (
+            "SELECT id, k FROM (SELECT l.id, l.x, r.k FROM l JOIN r ON l.a IS NOT DISTINCT FROM r.b) t \
+             WHERE x = k",
+            &["2,1"],
+        ),
+        (
+            "SELECT t1.a, t1.b, t2.a, t3.b FROM t1 JOIN t2 ON t1.a IS NOT DISTINCT FROM t2.a \
+             JOIN t3 ON t1.b = t3.b ORDER BY t1.b",
+            &["NULL,1,NULL,1", "5,2,5,2"],
+        ),
+        (
+            "SELECT pick.k, many.id FROM wide CROSS JOIN pick JOIN many ON many.t = wide.t \
+             AND many.id = CASE pick.k WHEN 0 THEN wide.x ELSE wide.y END ORDER BY pick.k",
+            &["0,17", "1,18"],
+        ),
+    ] {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(expected)), "{sql}");
+    }
+}
+
+/// spiceai/datafusion#376. Without it, a `GROUP BY` that spills returns its groups
+/// in the order of its keys, not in the order that the plan declares and that the
+/// `LIMIT` above relies on. It cannot keep an order by an expression, so over a
+/// bounded input the plan has a sort there.
+#[tokio::test]
+async fn groups_that_spill_keep_the_order_that_the_plan_declares() {
+    use std::sync::Arc;
+
+    use datafusion::physical_plan::{aggregates::AggregateExec, collect};
+
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    let file = dir.path().join("ordered.csv");
+    let table = |name: &str, order: &str| {
+        format!(
+            "CREATE EXTERNAL TABLE {name}(a BIGINT, c BIGINT, k BIGINT) STORED AS CSV \
+             WITH ORDER ({order}) LOCATION '{}' OPTIONS ('format.has_header' 'true')",
+            file.display()
+        )
+    };
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "COPY (SELECT 2 - value / 10000 AS a, value % 10000 AS c, 9999 - value % 10000 AS k \
+                 FROM generate_series(0, 19999) ORDER BY value) TO '{}' \
+                 STORED AS CSV OPTIONS ('format.has_header' 'true')",
+                file.display()
+            ),
+            &table("by_columns", "a DESC, c"),
+            &table("by_expression", "c - 10000 * a"),
+            // Small batches let an aggregate spill and still fit into the limit.
+            "SET datafusion.execution.batch_size = 1024",
+            "SET datafusion.runtime.memory_limit = '600K'",
+        ],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT a, count(*) FROM by_columns GROUP BY k, a ORDER BY a DESC LIMIT 3",
+            ["2,1", "2,1", "2,1"],
+        ),
+        (
+            "SELECT c - 10000 * a AS s, count(*) FROM by_expression GROUP BY c, a \
+             ORDER BY c - 10000 * a LIMIT 3",
+            ["-20000,1", "-19999,1", "-19998,1"],
+        ),
+    ] {
+        let frame = ctx.sql(sql).await.expect("query plans");
+        let plan = frame.create_physical_plan().await.expect("query plans");
+        let batches = collect(Arc::clone(&plan), ctx.task_ctx())
+            .await
+            .expect("query runs");
+        assert_eq!(render(&batches), Ok(owned(&expected)), "{sql}");
+        let spills = spills_of::<AggregateExec>(&plan).expect("plan is walked");
+        assert!(spills > 0, "the aggregate has to spill: {sql}");
+    }
+}
+
+/// Backports of apache/datafusion#27597 and apache/datafusion#27620. Without the
+/// first, the planner takes another column for the unique one after a projection
+/// and drops the sort keys behind it. Without the second, it does the same behind
+/// the columns of a `UNIQUE` constraint in which several rows have a NULL.
+#[tokio::test]
+async fn sort_keys_behind_a_column_that_is_not_unique_are_kept() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let file = dir.path().join("o.csv");
+    std::fs::write(&file, "a,b,c,v\n1,1,0,3\n1,,0,2\n1,,0,1\n").expect("file is written");
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE s(k INT NOT NULL) AS VALUES (7), (3), (5), (1), (3), (5), (1), (7), (2), (2), (2)",
+            &format!(
+                "CREATE EXTERNAL TABLE o(a INT NOT NULL, b INT, c INT NOT NULL, v INT NOT NULL, UNIQUE (a, b)) \
+                 STORED AS CSV WITH ORDER (a, b, c) LOCATION '{}' OPTIONS ('format.has_header' 'true')",
+                file.display()
+            ),
+        ],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT c, k FROM (SELECT k, count(*) AS c FROM s GROUP BY k ORDER BY c LIMIT 10) \
+             ORDER BY c, k",
+            &["2,1", "2,3", "2,5", "2,7", "3,2"][..],
+        ),
+        (
+            "SELECT v, row_number() OVER (ORDER BY a, b, c, v) AS n FROM o ORDER BY n",
+            &["3,1", "1,2", "2,3"],
+        ),
+    ] {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(expected)), "{sql}");
+    }
+}
+
+/// spiceai/datafusion#382. The results cache makes its key from the logical plan.
+/// Without the change, the plan of a `LATERAL` call that uses no column of another
+/// table has only the name of the function, and nested arguments lose their
+/// parentheses, so a call is answered with the rows of another one. A call that uses
+/// such a column has other plans without the change too, but the same hash, which
+/// `results-cache-table-functions.yaml` covers.
+#[tokio::test]
+async fn calls_of_a_table_function_with_other_arguments_have_other_plans() {
+    let state = spice_session(|_| {}).state();
+    let plan = async |call: &str| {
+        state
+            .create_logical_plan(&format!(
+                "SELECT g.value FROM (VALUES (1)) AS a(i) CROSS JOIN {call} AS g"
+            ))
+            .await
+            .expect("query plans")
+    };
+    for (call, other) in [
+        (
+            "LATERAL generate_series(1, 2)",
+            "LATERAL generate_series(1, 3)",
+        ),
+        (
+            "generate_series(1, (5 - 2) - 1)",
+            "generate_series(1, 5 - (2 - 1))",
+        ),
+    ] {
+        assert_eq!(plan(call).await, plan(call).await, "{call}");
+        assert_ne!(plan(call).await, plan(other).await, "{call} and {other}");
+    }
 }

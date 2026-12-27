@@ -167,7 +167,7 @@ fn transaction_held_after_commit(
         let token = table.transaction_write_token().await;
         txn.register(
             table.table_id().to_string(),
-            token,
+            token.clone(),
             table.clone_for_write_operations(),
         );
         let batch = RecordBatch::try_new(
@@ -329,7 +329,7 @@ async fn an_unknown_outcome_keeps_serving_the_rows_before_the_write() {
             let token = provider.transaction_write_token().await;
             txn.register(
                 provider.table_id().to_string(),
-                token,
+                token.clone(),
                 provider.clone_for_write_operations(),
             );
             let staged = provider

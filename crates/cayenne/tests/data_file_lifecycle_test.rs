@@ -783,6 +783,8 @@ impl Location {
                 .await
                 .expect("create the table"),
         );
+        location.data_url = table.table_path_str().to_string();
+        location.data_prefix = crate::common::data_prefix_in("s3://bucket", &table);
         // As the runtime does: a cached scan view pins the snapshots it read
         // until a later scan replaces it or it goes idle.
         table.init_scan_view_cache();
@@ -2684,7 +2686,7 @@ impl Step {
                 let token = table.transaction_write_token().await;
                 txn.register(
                     table.table_id().to_string(),
-                    token,
+                    token.clone(),
                     table.clone_for_write_operations(),
                 );
                 match table
@@ -3051,7 +3053,7 @@ async fn an_aborted_transaction_deletes_the_files_it_staged() {
     let token = table.transaction_write_token().await;
     txn.register(
         table.table_id().to_string(),
-        token,
+        token.clone(),
         table.clone_for_write_operations(),
     );
     let staged = table
