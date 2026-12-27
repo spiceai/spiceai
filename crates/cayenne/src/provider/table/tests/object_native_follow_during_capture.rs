@@ -82,6 +82,15 @@ async fn insert(ctx: &SessionContext, first: i64, last: i64) {
     .expect("insert");
 }
 
+async fn delete(ctx: &SessionContext, id: i64) {
+    ctx.sql(&format!("DELETE FROM {TABLE} WHERE id = {id}"))
+        .await
+        .expect("plan the delete")
+        .collect()
+        .await
+        .expect("delete");
+}
+
 async fn int64s(ctx: &SessionContext, query: &str) -> Vec<i64> {
     ctx.sql(query)
         .await
@@ -596,6 +605,43 @@ async fn a_former_writers_running_flush_leaves_the_adopted_state_whole() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_former_writers_write_leaves_the_adopted_state_whole() {
     serves_every_row_once_past(Checkpoint::OfAWrite).await;
+}
+
+/// A delete the former writer committed is published only while its table takes
+/// over the next writer's delete. The table then serves neither deleted row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_former_writers_late_publish_leaves_no_deleted_row() {
+    let Pair {
+        writer,
+        written,
+        successor,
+        ..
+    } = writer_and_replica().await;
+    written.set_replica_view_lag(Duration::ZERO);
+    let ((), after_commit) = crate::catalog::with_same_record_commits(delete(&writer, 1)).await;
+    after_commit
+        .commit_pending_for(successor.catalog.as_ref(), written.table_id())
+        .await
+        .expect("commit the delete");
+
+    let next = Arc::new(successor.open_elsewhere().await);
+    let next_writer = SessionContext::new();
+    register(&next_writer, &next);
+    insert(&next_writer, 31, 40).await;
+    assert!(written.table_writes.suspend(), "the gate was open");
+    assert_eq!(ids(&writer).await.last(), Some(&40), "a view to go on from");
+    assert!(written.table_writes.ended(), "the instance lost its lease");
+
+    delete(&next_writer, 11).await;
+    *written.test_followed_inline_entries_hook.lock() =
+        Some(Box::new(move || Box::pin(after_commit.run())));
+    let expected: Vec<i64> = (2..=40).filter(|id| *id != 11).collect();
+    assert_eq!(ids(&writer).await, expected, "as the delete is published");
+    assert!(
+        written.test_followed_inline_entries_hook.lock().is_none(),
+        "the delete was published meanwhile"
+    );
+    assert_eq!(ids(&writer).await, expected, "the next query");
 }
 
 /// The table as a change batch keeps it for the queries that must not read

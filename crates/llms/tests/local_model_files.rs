@@ -208,18 +208,24 @@ async fn a_safetensors_model_answers() {
 }
 
 #[tokio::test]
-async fn ggml_weights_are_refused() {
+async fn ggml_without_a_chat_template_is_not_retried() {
+    crate::require_process_per_test("the local model loader configures the process-wide ring");
     let dir = ModelDir::new();
-    std::fs::write(dir.path("model.ggml"), "unread").expect("writes the weights");
+    std::fs::remove_file(dir.path("tokenizer_config.json")).expect("removes the template");
+    let weights = crate::ggml_fixture::part(*b"tjgg", 3, None, b"D");
+    std::fs::write(dir.path("model.ggml"), weights).expect("writes the weights");
 
     let error = dir.load_error("model.ggml").await;
 
     assert_eq!(
         error.to_string(),
         format!(
-            "The model weights '{}' are in the GGML format, which Spice cannot run. Use a GGUF or safetensors version of the model. See: https://spiceai.org/docs/components/models/filesystem",
+            "Invalid value for parameter chat_template. GGML model '{}' has no chat template. Set `params.chat_template` or supply a `tokenizer_config.json` with a chat template in `files`.",
             dir.path("model.ggml").display()
         )
+    );
+    assert!(
+        matches!(&error, Error::InvalidParamValueError { param, .. } if param == "chat_template")
     );
     assert!(error.is_configuration_error(), "no retry can clear it");
 }
