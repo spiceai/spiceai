@@ -28,7 +28,9 @@ use crate::metadata::ObjectStoreConfig;
 use crate::metastore::object_native::{
     Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
 };
-use crate::provider::{StageAs, StagedBatch, StagedBatchId, StagedCommit, StagedFile, StagedRows};
+use crate::provider::{
+    StageAs, StagedBatch, StagedBatchId, StagedCheckpoint, StagedCommit, StagedFile, StagedRows,
+};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
@@ -11304,5 +11306,258 @@ async fn a_table_behind_its_flushes_retries_a_failed_flush_from_file_batches() {
         collect_id_value_pairs(&ctx, provider, name).await,
         rows_of([10, 11, 12, 20, 21, 22, 30, 31, 400, 401]),
         "every row reads back once"
+    );
+}
+
+/// The position the dataset has committed for each checkpoint name, sorted by
+/// name.
+async fn checkpoints(provider: &CayenneTableProvider) -> Vec<(String, u64)> {
+    let mut checkpoints = provider
+        .staged_checkpoints()
+        .await
+        .expect("read the dataset's checkpoints");
+    checkpoints.sort();
+    checkpoints
+}
+
+/// `batch`, holding the rows of the source `name` past `after` through
+/// `position`.
+fn holding(mut batch: StagedBatch, name: &str, after: u64, position: u64) -> StagedBatch {
+    batch.checkpoint = Some(StagedCheckpoint {
+        name: name.to_string(),
+        after,
+        position,
+    });
+    batch
+}
+
+/// Why `answer` refused its batch.
+fn refusal(answer: Result<StagedCommit>) -> String {
+    match answer {
+        Err(Error::StagedBatchRefused { reason, .. }) => reason,
+        other => panic!("expected a refused batch, got: {other:?}"),
+    }
+}
+
+/// A batch that holds a part of a source commits only while the dataset is at
+/// the position the part follows, and moves the dataset to the part's end in
+/// the same commit. The same part staged again as another batch, and a part
+/// past a gap, are refused and change nothing; the part that follows commits.
+/// Each source has a position of its own, and a restart reads them back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_commits_only_where_its_checkpoint_follows_the_datasets() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_checkpoint", &ctx).await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![],
+        "no batch has committed a checkpoint"
+    );
+
+    let plain = stage_as(provider, &[2], "plain", 1).await.encode();
+    assert_eq!(&plain[..2], &[0x08, 1], "a batch without a checkpoint");
+    let first = holding(stage_as(provider, &[10, 11], "a", 1).await, "log", 0, 7).encode();
+    assert_eq!(
+        &first[..2],
+        &[0x08, 2],
+        "a batch with a checkpoint is written in the format that carries one"
+    );
+    assert_eq!(
+        commit_encoded(provider, &first).await.expect("commit"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(checkpoints(provider).await, vec![("log".to_string(), 7)]);
+    assert_eq!(
+        commit_encoded(provider, &first).await.expect("send again"),
+        StagedCommit::AlreadyCommitted { position: 1 },
+        "the batch sent again is held by its slice"
+    );
+
+    let again = holding(stage_as(provider, &[10, 11], "b", 1).await, "log", 0, 7).encode();
+    assert_eq!(
+        refusal(commit_encoded(provider, &again).await),
+        "its checkpoint follows position 0 of 'log', and the dataset has committed that source through 7",
+        "the same part of the source, staged again as another slice's batch"
+    );
+    let gap = holding(stage_as(provider, &[14], "b", 1).await, "log", 9, 12).encode();
+    assert_eq!(
+        refusal(commit_encoded(provider, &gap).await),
+        "its checkpoint follows position 9 of 'log', and the dataset has committed that source through 7",
+        "a part past one the dataset has not committed"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([1, 10, 11]),
+        "a refused batch adds no row"
+    );
+    assert_eq!(checkpoints(provider).await, vec![("log".to_string(), 7)]);
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("a", 1)],
+        "a refused batch leaves its slice where it was"
+    );
+
+    let next = holding(stage_as(provider, &[12, 13], "b", 1).await, "log", 7, 9).encode();
+    assert_eq!(
+        commit_encoded(provider, &next)
+            .await
+            .expect("the part that follows"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    let other = holding(stage_as(provider, &[20], "c", 1).await, "traces", 0, 3).encode();
+    assert_eq!(
+        commit_encoded(provider, &other)
+            .await
+            .expect("another source"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    let committed = vec![("log".to_string(), 9), ("traces".to_string(), 3)];
+    assert_eq!(checkpoints(provider).await, committed);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([1, 10, 11, 12, 13, 20])
+    );
+
+    let reopened = fixture.reopen(&ctx).await;
+    let restart_ctx = SessionContext::new();
+    assert_eq!(
+        checkpoints(&reopened).await,
+        committed,
+        "a restart reads the checkpoints back"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&restart_ctx, &reopened, name).await,
+        rows_of([1, 10, 11, 12, 13, 20])
+    );
+}
+
+/// Batches of one round that hold parts of one source commit in the order the
+/// round takes them, each checked against the position the batches ahead of
+/// it in the round leave: consecutive parts commit in one record, and a part
+/// the round reaches before the one it follows is refused and commits when
+/// sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batches_of_a_round_move_one_checkpoint_in_turn() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::keeping_rows_inline(
+        "staged_checkpoint_round",
+        &ctx,
+        Arc::new(InMemory::new()),
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let rows = |ids: &'static [i64], slice: &'static str, after: u64, position: u64| async move {
+        holding(
+            rows_batch(provider, ids, slice, 1, Some(STAGED_AT)).await,
+            "log",
+            after,
+            position,
+        )
+        .encode()
+    };
+
+    // A round takes its batches by slice name: a, b, then c.
+    let first = rows(&[10, 11], "a", 0, 5).await;
+    let second = rows(&[12], "b", 5, 8).await;
+    let past_gap = rows(&[13], "c", 9, 11).await;
+    let mut answers = commit_together(provider, &[past_gap, second, first])
+        .await
+        .into_iter();
+    assert_eq!(
+        refusal(answers.next().expect("the answer past the gap")),
+        "its checkpoint follows position 9 of 'log', and the dataset has committed that source through 8",
+        "a part past a gap is checked against what the round's earlier batches leave"
+    );
+    for rows in [1, 2] {
+        assert_eq!(
+            answers
+                .next()
+                .expect("an answer")
+                .expect("the consecutive parts commit"),
+            StagedCommit::Committed { rows }
+        );
+    }
+    assert_eq!(checkpoints(provider).await, vec![("log".to_string(), 8)]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([1, 10, 11, 12])
+    );
+
+    // Slice d holds the part after slice e's, and the round reaches it first.
+    let later = rows(&[16], "d", 10, 12).await;
+    let earlier = rows(&[14, 15], "e", 8, 10).await;
+    let mut answers = commit_together(provider, &[later.clone(), earlier])
+        .await
+        .into_iter();
+    assert_eq!(
+        refusal(answers.next().expect("the later part's answer")),
+        "its checkpoint follows position 10 of 'log', and the dataset has committed that source through 8"
+    );
+    assert_eq!(
+        answers
+            .next()
+            .expect("the earlier part's answer")
+            .expect("the earlier part commits"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(checkpoints(provider).await, vec![("log".to_string(), 10)]);
+    assert_eq!(
+        commit_encoded(provider, &later)
+            .await
+            .expect("the later part, sent again"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!(checkpoints(provider).await, vec![("log".to_string(), 12)]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([1, 10, 11, 12, 14, 15, 16]),
+        "each committed part's rows read back once"
+    );
+}
+
+/// A checkpoint the dataset cannot record is refused before anything of its
+/// batch is checked, and nothing changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpoint_the_dataset_cannot_record_is_refused() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_checkpoint_refused", &ctx).await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+
+    let empty = holding(stage_as(provider, &[], "e", 1).await, "log", 0, 1);
+    assert_eq!(
+        refusal(provider.commit_staged_files(empty).await),
+        "it carries a checkpoint and no rows for the checkpoint to commit with"
+    );
+    let unnamed = holding(stage_as(provider, &[5], "u", 1).await, "", 0, 1);
+    assert_eq!(
+        refusal(provider.commit_staged_files(unnamed).await),
+        "its checkpoint names no source"
+    );
+    let still = holding(stage_as(provider, &[6], "s", 1).await, "log", 4, 4);
+    assert_eq!(
+        refusal(provider.commit_staged_files(still).await),
+        "its checkpoint reaches position 4, which is not past 4, the position it follows"
+    );
+    let over = holding(stage_as(provider, &[7], "o", 1).await, "log", 0, u64::MAX);
+    assert_eq!(
+        refusal(provider.commit_staged_files(over).await),
+        format!(
+            "its checkpoint, from position 0 to {}, is over {}",
+            u64::MAX,
+            i64::MAX
+        )
+    );
+    assert_eq!(checkpoints(provider).await, vec![]);
+    assert_eq!(slice_positions(provider).await, vec![]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([1])
     );
 }

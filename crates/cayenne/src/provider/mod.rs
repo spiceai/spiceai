@@ -191,8 +191,8 @@ pub use retention::TimeRetentionFilterBuilder;
 pub use scan::CayenneAccelerationExec;
 pub use scan_file_statistics::ScanFileStatisticsCounters;
 pub use staged_files::{
-    StageAs, StagedBatch, StagedBatchId, StagedCommit, StagedFile, StagedRows, StagedRowsBound,
-    check_test_settings as check_staged_test_settings,
+    StageAs, StagedBatch, StagedBatchId, StagedCheckpoint, StagedCommit, StagedFile, StagedRows,
+    StagedRowsBound, check_test_settings as check_staged_test_settings,
 };
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};

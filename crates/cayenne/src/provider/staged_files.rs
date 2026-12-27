@@ -240,6 +240,11 @@ const STAGED_BATCHES_KEY: &str = "spice_sys_staged_batches";
 const STAGED_SLICE_ACTIVITY_KEY: &str = "spice_sys_staged_slice_activity";
 
 /// The bookkeeping key, before `/<dataset>`, under which a dataset's log keeps
+/// its checkpoints ([`StagedCheckpoint`]): the furthest position committed
+/// for each name, one counter per name.
+const STAGED_CHECKPOINTS_KEY: &str = "spice_sys_staged_checkpoints";
+
+/// The bookkeeping key, before `/<dataset>`, under which a dataset's log keeps
 /// its retirement mark ([`RETIRED_BEFORE`]).
 const STAGED_SLICES_RETIRED_KEY: &str = "spice_sys_staged_slices_retired";
 
@@ -399,6 +404,63 @@ pub(crate) struct SlicePosition<'a> {
     /// that carries its rows, recorded as its slice's file time in the same
     /// commit; `None` for a batch of no rows.
     written_ms: Option<i64>,
+    /// The batch's checkpoint, when it carries one, advanced in the same
+    /// commit.
+    checkpoint: Option<&'a CheckpointStep>,
+}
+
+/// A batch's checkpoint ([`StagedCheckpoint`]) as its commit applies it: the
+/// position the dataset must be at for the batch to commit, and the counter
+/// the commit moves.
+struct CheckpointStep {
+    after: i64,
+    counter: [(String, i64); 1],
+}
+
+impl CheckpointStep {
+    fn name(&self) -> &str {
+        let [(name, _)] = &self.counter;
+        name
+    }
+}
+
+impl SlicePosition<'_> {
+    /// The counters the batch's commit advances, by the key each is kept
+    /// under: its slice's position (`number`), its slice's file time
+    /// (`written`) and, when it carries one, its checkpoint.
+    fn counters<'k>(
+        &'k self,
+        activity_key: &'k str,
+        written: &'k [(String, i64)],
+        number: &'k [(String, i64)],
+        checkpoints_key: &'k str,
+    ) -> Vec<(&'k str, &'k [(String, i64)])> {
+        let mut groups = vec![(self.key.as_str(), number), (activity_key, written)];
+        if let Some(step) = self.checkpoint {
+            groups.push((checkpoints_key, step.counter.as_slice()));
+        }
+        groups
+    }
+}
+
+/// The part of a source that a [`StagedBatch`] holds: the rows of the source
+/// named `name` past position `after`, through `position`. The dataset's log
+/// keeps the position committed for each name, `0` before any, and moves it to
+/// `position` in the commit that adds the batch's rows: neither commits
+/// without the other. A batch commits only while the dataset is at `after`,
+/// and is refused otherwise, so a source's rows commit once each and in
+/// order, whatever stopped their stager between a commit and its answer. A
+/// stager whose batch was not committed reads the position back
+/// ([`CayenneTableProvider::staged_checkpoints`]) and stages what lies past
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedCheckpoint {
+    /// The source, by a name that is the same each time it is read.
+    pub name: String,
+    /// The position the batch's rows follow.
+    pub after: u64,
+    /// The position the batch's rows reach, past `after`.
+    pub position: u64,
 }
 
 /// One data file of a [`StagedBatch`].
@@ -526,6 +588,9 @@ pub struct StagedBatch {
     /// The batch's rows, when it carries them in place of files: it then
     /// declares no file.
     pub inline: Option<StagedRows>,
+    /// The part of its source the batch holds, when its stager tracks one.
+    /// Only a batch with rows carries one.
+    pub checkpoint: Option<StagedCheckpoint>,
     /// The stager's hold on the files, until the batch is handed off.
     hold: Option<StagedHold>,
 }
@@ -539,6 +604,7 @@ impl std::fmt::Debug for StagedBatch {
             .field("rows", &self.rows)
             .field("written_not_before_ms", &self.written_not_before_ms)
             .field("inline", &self.inline)
+            .field("checkpoint", &self.checkpoint)
             .field("held", &self.hold.is_some())
             .finish_non_exhaustive()
     }
@@ -995,6 +1061,8 @@ struct QueuedBatch {
     /// arrived, outside the write lock, or why they were refused
     /// ([`CayenneTableProvider::check_staged_rows`]).
     inline: Option<Result<CheckedRows>>,
+    /// Its checkpoint, as the counter its commit advances.
+    checkpoint: Option<CheckpointStep>,
     /// The batch's admission as a write of the table
     /// ([`CayenneTableProvider::admit_write`]), which the round that commits
     /// it takes and holds until it has answered every batch.
@@ -1115,6 +1183,8 @@ struct AcceptedBatch {
     discard_on_failure: bool,
     /// Its rows, when it carries them in place of files.
     inline: Option<Box<AcceptedRows>>,
+    /// Its checkpoint, as the counter its commit advances.
+    checkpoint: Option<CheckpointStep>,
     /// `None` for a batch that carries its rows: it holds no file.
     _commit_hold: Option<CommitHold>,
 }
@@ -1373,6 +1443,10 @@ impl Drop for DeclaredHold<'_> {
 /// The format of an encoded [`StagedBatch`] this build writes and reads.
 const STAGED_BATCH_FORMAT: u32 = 1;
 
+/// The format of an encoded [`StagedBatch`] that carries a checkpoint
+/// ([`StagedCheckpoint`]).
+const STAGED_BATCH_FORMAT_CHECKPOINT: u32 = 2;
+
 /// A [`StagedBatch`] on the wire. Numbered fields are a contract between
 /// instances of a cluster. Tag 2 once named the snapshot the batch was staged
 /// into; a commit no longer depends on it, so a record that carries it still
@@ -1408,6 +1482,21 @@ struct StagedBatchRecord {
     written_not_before_ms: Option<i64>,
     #[prost(message, optional, tag = "11")]
     inline: Option<StagedRowsRecord>,
+    /// Written only in [`STAGED_BATCH_FORMAT_CHECKPOINT`], which a build that
+    /// does not know the tag refuses: it would otherwise commit the rows and
+    /// leave the checkpoint where it was.
+    #[prost(message, optional, tag = "12")]
+    checkpoint: Option<StagedCheckpointRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct StagedCheckpointRecord {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(uint64, tag = "2")]
+    after: u64,
+    #[prost(uint64, tag = "3")]
+    position: u64,
 }
 
 /// [`StagedRows`] on the wire. `encoding` is the entry's recorded
@@ -1498,11 +1587,16 @@ impl StagedBatch {
             partition_spec,
             written_not_before_ms,
             inline,
+            checkpoint,
             hold,
         } = self;
         drop(hold);
         StagedBatchRecord {
-            format: STAGED_BATCH_FORMAT,
+            format: if checkpoint.is_some() {
+                STAGED_BATCH_FORMAT_CHECKPOINT
+            } else {
+                STAGED_BATCH_FORMAT
+            },
             write_key,
             files: files
                 .into_iter()
@@ -1551,6 +1645,11 @@ impl StagedBatch {
                 ipc_len: rows.ipc_len,
                 schema: rows.schema,
             }),
+            checkpoint: checkpoint.map(|checkpoint| StagedCheckpointRecord {
+                name: checkpoint.name,
+                after: checkpoint.after,
+                position: checkpoint.position,
+            }),
         }
         .encode_to_vec()
     }
@@ -1567,7 +1666,7 @@ impl StagedBatch {
                 reason: format!("it is not an encoded batch: {error}"),
             })?;
         ensure!(
-            record.format == STAGED_BATCH_FORMAT,
+            record.format == STAGED_BATCH_FORMAT || record.format == STAGED_BATCH_FORMAT_CHECKPOINT,
             super::StagedBatchUndecodableSnafu {
                 reason: format!(
                     "it has format {}, which this version of Spice cannot read",
@@ -1624,6 +1723,11 @@ impl StagedBatch {
                 encoding: crate::inline_payload::Encoding::from_recorded(rows.encoding),
                 ipc_len: rows.ipc_len,
                 schema: rows.schema,
+            }),
+            checkpoint: record.checkpoint.map(|checkpoint| StagedCheckpoint {
+                name: checkpoint.name,
+                after: checkpoint.after,
+                position: checkpoint.position,
             }),
             hold: None,
         })
@@ -1835,6 +1939,7 @@ impl CayenneTableProvider {
         }
         Ok(Ok(StagedBatch {
             hold: None,
+            checkpoint: None,
             id: id.clone(),
             write_key: Self::new_staging_snapshot_id(),
             files: Vec::new(),
@@ -2012,6 +2117,7 @@ impl CayenneTableProvider {
             self.discard_staged_files(&write_key).await;
             return Ok(StagedBatch {
                 hold: None,
+                checkpoint: None,
                 id,
                 write_key,
                 files: Vec::new(),
@@ -2049,6 +2155,7 @@ impl CayenneTableProvider {
         // The batch's hold ends the write from here.
         write.disarm();
         Ok(StagedBatch {
+            checkpoint: None,
             hold: Some(StagedHold {
                 files: Some(self.uncommitted_files_shared()),
                 write_key: write_key.clone(),
@@ -2129,6 +2236,7 @@ impl CayenneTableProvider {
             partition_spec,
             written_not_before_ms,
             inline,
+            checkpoint,
             hold,
         } = batch;
         // Until the batch is checked, a stager's hold ends whenever this
@@ -2141,6 +2249,7 @@ impl CayenneTableProvider {
         // changed, for its sender to send to the replacement.
         let admitted = self.admit_write()?;
         let number = self.staged_batch_number(&id, rows)?;
+        let checkpoint = self.staged_checkpoint_counter(checkpoint, rows)?;
         // Staged by this table, under the key it declares, and still held by
         // its stager: the files are the ones this process wrote for it. Bound
         // to the hold's own key, so a declaration naming another write's key
@@ -2190,6 +2299,7 @@ impl CayenneTableProvider {
             sizes,
             written_not_before_ms,
             inline,
+            checkpoint,
             admitted: Some(admitted),
             reply,
         };
@@ -2303,6 +2413,7 @@ impl CayenneTableProvider {
         for queued in round {
             let reply = queued.reply;
             let id = queued.id.clone();
+            let checkpoint = queued.checkpoint;
             let batch_started = Instant::now();
             let checked = self
                 .check_staged_batch(
@@ -2325,7 +2436,10 @@ impl CayenneTableProvider {
             match checked {
                 Checked::Answered(answer) => answers.push((reply, answer)),
                 Checked::InRound { position } => in_round.push((reply, id, position)),
-                Checked::Accepted(batch) => accepted.push((reply, batch)),
+                Checked::Accepted(mut batch) => {
+                    batch.checkpoint = checkpoint;
+                    accepted.push((reply, batch));
+                }
             }
         }
         record_cayenne_write_phase(self.table_name(), "staged_round_check", check_started);
@@ -2550,6 +2664,7 @@ impl CayenneTableProvider {
             written,
             committed_position: committed,
             discard_on_failure: discards_on_failure(staged_here, written_not_before_ms.is_some()),
+            checkpoint: None,
             inline: None,
             _commit_hold: commit_hold,
         })
@@ -2824,6 +2939,7 @@ impl CayenneTableProvider {
             stats,
             written,
             discard_on_failure: false,
+            checkpoint: None,
             inline: Some(Box::new(AcceptedRows {
                 entry_id: entry.inlined_id.clone(),
                 entry: Some(entry),
@@ -3081,10 +3197,14 @@ impl CayenneTableProvider {
                         number: batch.position_number,
                         rows: batch.rows,
                         written_ms: batch.written.map(|written| written.newest_ms),
+                        checkpoint: batch.checkpoint.as_ref(),
                     };
                     let reserved_delta = self.reserve_live_rows_delta();
                     let batch_started = Instant::now();
-                    let added = if batch.rows == 0 {
+                    let added = if let Err(error) = self.staged_checkpoint_follows(&position).await
+                    {
+                        Err(error)
+                    } else if batch.rows == 0 {
                         match self.native_catalog() {
                             Ok(catalog) => catalog
                                 .advance_sidecar_counters(
@@ -3440,7 +3560,9 @@ impl CayenneTableProvider {
             .fail();
         };
         let activity_key = self.staged_slice_activity_key();
+        let checkpoints_key = self.staged_checkpoints_key();
         let written = [(position.slice.to_string(), written_ms)];
+        let number = [(position.slice.to_string(), position.number)];
         let rows = self
             .snapshot_file_rows(snapshot_id, files, sequence)
             .await?;
@@ -3449,13 +3571,7 @@ impl CayenneTableProvider {
             .add_new_snapshot_files_and_advance_counters_under(
                 &rows,
                 full_text_runs,
-                &[
-                    (
-                        position.key.as_str(),
-                        &[(position.slice.to_string(), position.number)],
-                    ),
-                    (activity_key.as_str(), written.as_slice()),
-                ],
+                &position.counters(&activity_key, &written, &number, &checkpoints_key),
                 // The files' checks were made by this table: a takeover since
                 // it opened, which its gate refuses, may have let another
                 // instance's orphan sweep remove them.
@@ -3504,19 +3620,15 @@ impl CayenneTableProvider {
             .fail();
         };
         let activity_key = self.staged_slice_activity_key();
+        let checkpoints_key = self.staged_checkpoints_key();
         let written = [(position.slice.to_string(), written_ms)];
+        let number = [(position.slice.to_string(), position.number)];
         let held = self
             .native_catalog()?
             .add_inlined_data_and_advance_counters_under(
                 vec![entry],
                 sequence,
-                &[
-                    (
-                        position.key.as_str(),
-                        &[(position.slice.to_string(), position.number)],
-                    ),
-                    (activity_key.as_str(), written.as_slice()),
-                ],
+                &position.counters(&activity_key, &written, &number, &checkpoints_key),
                 // The entry's checks were made by this table: after a takeover
                 // since it opened, which its gate refuses, another instance
                 // may have committed the batch and flushed its rows to a file.
@@ -3573,6 +3685,107 @@ impl CayenneTableProvider {
     /// newest file of each slice's last batch with files.
     fn staged_slice_activity_key(&self) -> String {
         format!("{STAGED_SLICE_ACTIVITY_KEY}/{}", self.table_name())
+    }
+
+    /// The key under which the dataset's log keeps its checkpoints.
+    fn staged_checkpoints_key(&self) -> String {
+        format!("{STAGED_CHECKPOINTS_KEY}/{}", self.table_name())
+    }
+
+    /// The position the dataset has committed for each checkpoint name
+    /// ([`StagedCheckpoint`]), as its log holds it; a name no batch has
+    /// committed is absent.
+    /// # Errors
+    /// Returns an error when the table's metastore keeps no checkpoints, or
+    /// its log cannot be read.
+    pub async fn staged_checkpoints(&self) -> Result<Vec<(String, u64)>> {
+        let stored = self
+            .native_catalog()?
+            .sidecar_counters(&self.staged_checkpoints_key())
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        // A checkpoint's position is taken from a `u64` no larger than
+        // `i64::MAX`, so it is never negative.
+        Ok(stored
+            .into_iter()
+            .map(|(name, position)| (name, u64::try_from(position).unwrap_or(0)))
+            .collect())
+    }
+
+    /// `checkpoint` as its batch's commit applies it, once it is one this
+    /// dataset can record.
+    fn staged_checkpoint_counter(
+        &self,
+        checkpoint: Option<StagedCheckpoint>,
+        rows: u64,
+    ) -> Result<Option<CheckpointStep>> {
+        let Some(StagedCheckpoint {
+            name,
+            after,
+            position,
+        }) = checkpoint
+        else {
+            return Ok(None);
+        };
+        let refused = |reason: String| {
+            StagedBatchRefusedSnafu {
+                table: self.table_name(),
+                rows,
+                reason,
+            }
+            .build()
+        };
+        if rows == 0 {
+            return Err(refused(
+                "it carries a checkpoint and no rows for the checkpoint to commit with".to_string(),
+            ));
+        }
+        if name.is_empty() {
+            return Err(refused("its checkpoint names no source".to_string()));
+        }
+        let (Ok(after), Ok(position)) = (i64::try_from(after), i64::try_from(position)) else {
+            return Err(refused(format!(
+                "its checkpoint, from position {after} to {position}, is over {}",
+                i64::MAX
+            )));
+        };
+        if position <= after {
+            return Err(refused(format!(
+                "its checkpoint reaches position {position}, which is not past {after}, the position it follows"
+            )));
+        }
+        Ok(Some(CheckpointStep {
+            after,
+            counter: [(name, position)],
+        }))
+    }
+
+    /// Refuse a batch whose checkpoint does not follow the dataset's, read
+    /// with the changes of the record being built: the batches recorded ahead
+    /// of it in the round have moved it.
+    async fn staged_checkpoint_follows(&self, position: &SlicePosition<'_>) -> Result<()> {
+        let Some(step) = position.checkpoint else {
+            return Ok(());
+        };
+        let committed = self
+            .native_catalog()?
+            .sidecar_counter(&self.staged_checkpoints_key(), step.name())
+            .await
+            .map_err(|source| Error::Catalog { source })?
+            .unwrap_or(0);
+        ensure!(
+            committed == step.after,
+            StagedBatchRefusedSnafu {
+                table: self.table_name(),
+                rows: position.rows,
+                reason: format!(
+                    "its checkpoint follows position {} of '{}', and the dataset has committed that source through {committed}",
+                    step.after,
+                    step.name()
+                ),
+            }
+        );
+        Ok(())
     }
 
     /// The key under which the dataset's log keeps its retirement mark.
