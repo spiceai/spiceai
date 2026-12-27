@@ -28708,11 +28708,7 @@ impl CayenneTableProvider {
         // this (backgrounded) publish, raising the global max past `snapshot_sequence`
         // and skipping a delete the reloaded threshold would apply.
         if prepared.publish_as_protected_snapshot {
-            self.protected_snapshots.rcu(|current| {
-                let mut new_map = (**current).clone();
-                new_map.insert(prepared.target_snapshot_id.clone(), snapshot_sequence);
-                Arc::new(new_map)
-            });
+            self.install_protected_snapshot(&[], &prepared.target_snapshot_id, snapshot_sequence);
         }
 
         tracing::debug!(
@@ -43444,15 +43440,26 @@ impl CayenneTableProvider {
         merged_id: &str,
         max_delete_seq: i64,
     ) {
+        self.install_protected_snapshot(input_ids, merged_id, max_delete_seq);
+        self.notify_scan_input_change();
+    }
+
+    /// Install a committed upsert or compaction output under the listing fence.
+    /// The caller invalidates the scan view as part of the same publication.
+    fn install_protected_snapshot(&self, input_ids: &[String], output_id: &str, threshold: i64) {
         self.protected_snapshots.rcu(|current| {
+            // A successor may already have merged this output. Recheck on every
+            // retry because a follow replaces the map before taking the fence.
+            if self.only_follows() {
+                return Arc::clone(current);
+            }
             let mut protected = (**current).clone();
             for id in input_ids {
                 protected.remove(id);
             }
-            protected.insert(merged_id.to_owned(), max_delete_seq);
+            protected.insert(output_id.to_owned(), threshold);
             Arc::new(protected)
         });
-        self.notify_scan_input_change();
     }
 
     /// Seq-prefix BAKE (Stage 2): consolidate the OLD protected snapshots that
