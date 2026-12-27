@@ -9403,6 +9403,8 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                                 panic!("{name}: {error}");
                             }
                             answered += 1;
+                            // The test has one thread, which these queries need not yield.
+                            tokio::task::yield_now().await;
                         }
                     }
                     answered
