@@ -3824,7 +3824,7 @@ impl InPlaceFixture {
             faults,
             bucket,
             name,
-            data_url,
+            data_url: provider.table_path_str().to_string(),
             provider,
             ctx,
         }
@@ -3843,7 +3843,8 @@ impl InPlaceFixture {
             .collect()
     }
 
-    /// Every data object under the table's directory, by file name.
+    /// Every data object under the table's directory, by file name. The table
+    /// always holds rows, so an empty listing means the prefix is wrong.
     async fn data_objects(&self) -> BTreeSet<String> {
         use futures::TryStreamExt as _;
         let path = url::Url::parse(&self.data_url)
@@ -3852,7 +3853,8 @@ impl InPlaceFixture {
             .trim_matches('/')
             .to_string();
         let prefix = ObjectStorePath::from(format!("{path}/{}", self.provider.table_id()));
-        self.bucket
+        let objects = self
+            .bucket
             .list(Some(&prefix))
             .map_ok(|meta| meta.location.filename().unwrap_or_default().to_string())
             .try_collect::<BTreeSet<String>>()
@@ -3860,7 +3862,9 @@ impl InPlaceFixture {
             .expect("list the table's objects")
             .into_iter()
             .filter(|name| name.ends_with(".vortex"))
-            .collect()
+            .collect::<BTreeSet<String>>();
+        assert!(!objects.is_empty(), "no data object under {prefix}");
+        objects
     }
 
     async fn reopened_ids(&self) -> Vec<i64> {
