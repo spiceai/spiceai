@@ -48,8 +48,8 @@ use datafusion::{
     },
 };
 use git2::{
-    Cred, CredentialType, FetchOptions, Oid, RemoteCallbacks, Repository, TreeWalkMode,
-    TreeWalkResult, build::RepoBuilder,
+    Cred, CredentialType, FetchOptions, Oid, RemoteCallbacks, Repository, TreeWalkResult,
+    build::RepoBuilder,
 };
 use std::path::PathBuf;
 use tokio::{sync::Semaphore, task};
@@ -131,6 +131,8 @@ const MAX_BATCH_CONTENT_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
 const DEFAULT_BATCH_ROWS: usize = 8192;
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 4;
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
+/// The hexadecimal digits of a full commit SHA.
+const FULL_SHA_LEN: usize = 40;
 const RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -844,9 +846,8 @@ impl GitClient {
 
     /// Fetch options for the configured remote. While the connector has an HTTP(S) user name
     /// and password or token, libgit2 follows no redirect to another host: it would answer that
-    /// host's authentication challenge with the remote's credentials, and its credentials
-    /// callback is not told the request moved. A redirect within the remote's host, such as a
-    /// renamed repository, is still followed.
+    /// host's authentication challenge with the remote's credentials. A redirect within the
+    /// remote's host, such as a renamed repository, is still followed.
     fn fetch_options<'cb>(
         callbacks: RemoteCallbacks<'cb>,
         credentials: &GitCredentials,
@@ -1041,8 +1042,15 @@ impl GitClient {
             let make_callbacks = || {
                 let mut callbacks = RemoteCallbacks::new();
                 let creds = credentials.clone();
-                callbacks.credentials(move |_url, username_from_url, allowed_types| {
-                    Self::resolve_credentials(&creds, username_from_url, allowed_types)
+                let mut offered_to = None;
+                callbacks.credentials(move |url, username_from_url, allowed_types| {
+                    let cred = Self::resolve_credentials(&creds, username_from_url, allowed_types)?;
+                    if let Some(server) = http_server(url)
+                        && offered_to.replace(server.to_string()).as_deref() == Some(server)
+                    {
+                        return Err(rejected_credentials());
+                    }
+                    Ok(cred)
                 });
                 // Intentionally no `certificate_check` override: libgit2's
                 // default verification is used, which validates TLS
@@ -1059,12 +1067,15 @@ impl GitClient {
                 // Fetch latest changes
                 {
                     let mut fetch_options = Self::fetch_options(make_callbacks(), &credentials);
+                    // libgit2 follows tags by itself unless told not to, and then never replaces a
+                    // tag the clone has, so a tag moved on the remote would keep its old commit.
+                    fetch_options.download_tags(git2::AutotagOption::None);
                     let mut remote = repo.find_remote("origin").context(GitSnafu)?;
                     remote
                         .fetch(
                             &[
-                                "refs/heads/*:refs/remotes/origin/*",
-                                "refs/tags/*:refs/tags/*",
+                                "+refs/heads/*:refs/remotes/origin/*",
+                                "+refs/tags/*:refs/tags/*",
                             ],
                             Some(&mut fetch_options),
                             None,
@@ -1228,7 +1239,7 @@ impl GitClient {
         let mut failure = None;
         let objects = repo.odb().context(GitSnafu)?;
 
-        tree.walk(TreeWalkMode::PreOrder, |root, entry| {
+        walk_tree(repo, tree, |raw_path, entry| {
             if stopped() {
                 return TreeWalkResult::Abort;
             }
@@ -1245,12 +1256,11 @@ impl GitClient {
                 return TreeWalkResult::Ok;
             }
 
-            let entry_name = entry.name().unwrap_or("");
-            let full_path = if root.is_empty() {
-                entry_name.to_string()
-            } else {
-                format!("{root}{entry_name}")
-            };
+            // Git does not require names to be UTF-8, and the columns are, so any other byte is
+            // replaced with U+FFFD.
+            let entry_name = String::from_utf8_lossy(entry.name_bytes());
+            let full_path = String::from_utf8_lossy(raw_path).into_owned();
+            let file_path = path_from_git(raw_path);
 
             // Apply glob filtering
             if let Some(glob_set) = &options.include
@@ -1281,7 +1291,7 @@ impl GitClient {
             // rejects tracked symlinks so a malicious repository cannot
             // coerce us into reading host files outside `cache_path`.
             let lfs_on_disk_size = if let Some(root) = options.lfs_content_root.as_ref() {
-                match std::fs::symlink_metadata(root.join(&full_path)) {
+                match std::fs::symlink_metadata(root.join(&file_path)) {
                     Ok(meta) if meta.file_type().is_symlink() => {
                         tracing::debug!(
                             "Skipping LFS-tracked symlink {} to avoid reading files outside the repository cache",
@@ -1344,7 +1354,7 @@ impl GitClient {
 
             let content = if options.fetch_content {
                 if let Some(root) = options.lfs_content_root.as_ref() {
-                    let candidate = root.join(&full_path);
+                    let candidate = root.join(&file_path);
                     // Re-check symlink-ness immediately before reading to
                     // narrow the TOCTOU window and ensure we never open a
                     // symlink that points outside the repository cache.
@@ -1391,14 +1401,14 @@ impl GitClient {
 
             // Get commit history for this file to determine created/updated times
             let (created_at, updated_at) = if options.fetch_timestamps {
-                Self::get_file_timestamps(repo, &full_path, commit_oid, stopped)
+                Self::get_file_timestamps(repo, &file_path, commit_oid, stopped)
             } else {
                 (None, None)
             };
             content_bytes += content.as_ref().map_or(0, String::len);
 
             entries.push(GitFileEntry {
-                name: entry_name.to_string(),
+                name: entry_name.into_owned(),
                 path: full_path,
                 size,
                 sha,
@@ -1428,15 +1438,6 @@ impl GitClient {
                 }
             }
         })
-        .or_else(|err| {
-            // A user-initiated abort (the configured limit is reached, or
-            // the query stopped reading) is a normal termination, not an error.
-            if matches!(err.code(), git2::ErrorCode::User) {
-                Ok(())
-            } else {
-                Err(err)
-            }
-        })
         .context(GitSnafu)?;
 
         if let Some(err) = failure {
@@ -1463,8 +1464,11 @@ impl GitClient {
                 .map(|c| c.id());
         }
 
-        // Try to resolve as a short or full commit SHA
-        if let Ok(oid) = Oid::from_str(reference) {
+        // Only a full SHA names a commit. `Oid::from_str` also takes fewer digits and pads them with
+        // zeros, so it would read a tag such as `20241201` as a commit that does not exist.
+        if reference.len() == FULL_SHA_LEN
+            && let Ok(oid) = Oid::from_str(reference)
+        {
             return Ok(oid);
         }
 
@@ -1503,7 +1507,7 @@ impl GitClient {
     /// Get timestamps for a file by walking its commit history, until `stopped` returns `true`
     fn get_file_timestamps(
         repo: &Repository,
-        path: &str,
+        path: &Path,
         start_commit: Oid,
         stopped: &dyn Fn() -> bool,
     ) -> (Option<i64>, Option<i64>) {
@@ -1531,7 +1535,7 @@ impl GitClient {
             };
 
             // Check if this commit contains the file
-            if tree.get_path(Path::new(path)).is_ok() {
+            if tree.get_path(path).is_ok() {
                 let timestamp = commit.time().seconds() * 1000; // Convert to milliseconds
 
                 if last_commit_time.is_none() {
@@ -1631,6 +1635,58 @@ impl GitClient {
     }
 }
 
+/// Calls `visit` with each entry of `tree` and its path from the root, in the order `git ls-tree -r -t`
+/// lists them, until it returns [`TreeWalkResult::Abort`].
+///
+/// [`git2::Tree::walk`] fails on a directory whose name is not UTF-8, so it cannot be used here.
+fn walk_tree(
+    repo: &Repository,
+    tree: git2::Tree<'_>,
+    mut visit: impl FnMut(&[u8], &git2::TreeEntry<'_>) -> TreeWalkResult,
+) -> std::result::Result<(), git2::Error> {
+    let mut path = Vec::new();
+    // Each open directory, its next entry, and the length of its path. A stack of its own, because a
+    // repository chooses how deep its directories go.
+    let mut open = vec![(tree, 0, 0)];
+    while let Some((tree, next, path_len)) = open.last_mut() {
+        path.truncate(*path_len);
+        let Some(entry) = tree.get(*next) else {
+            open.pop();
+            continue;
+        };
+        *next += 1;
+        path.extend_from_slice(entry.name_bytes());
+        match visit(&path, &entry) {
+            TreeWalkResult::Abort => return Ok(()),
+            TreeWalkResult::Skip => continue,
+            TreeWalkResult::Ok => {}
+        }
+        let directory = (entry.kind() == Some(git2::ObjectType::Tree)).then(|| entry.id());
+        drop(entry);
+        if let Some(directory) = directory {
+            let directory = repo.find_tree(directory)?;
+            path.push(b'/');
+            let path_len = path.len();
+            open.push((directory, 0, path_len));
+        }
+    }
+    Ok(())
+}
+
+/// The path of a file in the working tree from its bytes in a Git tree.
+#[cfg(unix)]
+fn path_from_git(path: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt as _;
+    PathBuf::from(std::ffi::OsStr::from_bytes(path))
+}
+
+/// The path of a file in the working tree from its bytes in a Git tree. Windows paths cannot hold
+/// arbitrary bytes.
+#[cfg(not(unix))]
+fn path_from_git(path: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(path).into_owned())
+}
+
 /// The repository a Git URL names: the URL without HTTP(S) credentials, which can change while the
 /// repository does not, or trailing slashes.
 ///
@@ -1708,6 +1764,31 @@ fn holds_files(cache_path: &Path) -> std::io::Result<bool> {
         Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => Ok(true),
         Err(err) => Err(err),
     }
+}
+
+/// The part of an HTTP(S) URL before its path, as written. `None` for any other URL.
+///
+/// Compared as text because libgit2 does so when it decides whether a server has the credentials
+/// already: to it, `LOCALHOST` and `localhost` are two servers. It also writes an IPv6 address
+/// without brackets, which a URL parser refuses.
+fn http_server(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host_len = rest.find('/').unwrap_or(rest.len());
+    matches!(scheme, "http" | "https").then(|| &url[..scheme.len() + "://".len() + host_len])
+}
+
+/// The error for an HTTP server that asks for credentials twice in a row in one clone or fetch.
+/// libgit2 sends the credentials it was given with every later request to the same scheme, host and
+/// port, so a second challenge from there means the server refused them. After a redirect to another
+/// port, or to HTTPS, that server's first challenge is not a refusal; libgit2 1.9.8 and later name
+/// the server that asks. Left to itself, libgit2 offers refused credentials until its replay limit,
+/// and then reports an error that does not say authentication failed.
+fn rejected_credentials() -> git2::Error {
+    git2::Error::new(
+        git2::ErrorCode::Auth,
+        git2::ErrorClass::Http,
+        "the server rejected the credentials",
+    )
 }
 
 fn classify_remote_error(err: git2::Error, repo_url: &str) -> Error {
@@ -2335,6 +2416,165 @@ mod tests {
 
     fn credtype_bits(kind: CredentialType) -> i64 {
         i64::from(kind.bits())
+    }
+
+    /// Reads one request's head from `stream`. `None` when the client goes away.
+    fn read_request_head(stream: &mut std::net::TcpStream) -> Option<String> {
+        use std::io::Read;
+
+        let mut request_bytes = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        while !request_bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+            let received = stream.read(&mut chunk).ok()?;
+            if received == 0 {
+                return None;
+            }
+            request_bytes.extend_from_slice(&chunk[..received]);
+        }
+        Some(String::from_utf8_lossy(&request_bytes).to_ascii_lowercase())
+    }
+
+    const BASIC_CHALLENGE: &str = concat!(
+        "HTTP/1.1 401 Unauthorized\r\n",
+        "WWW-Authenticate: Basic realm=\"spice-test\"\r\n",
+        "Content-Length: 0\r\n\r\n",
+    );
+
+    /// Answers a request without credentials with a `401` Basic challenge, and one that carries them
+    /// with `response`. Returns the URL of a repository on it, and the number of requests received
+    /// that carried credentials. The thread serves until the test process ends.
+    fn start_auth_server(response: String) -> (String, Arc<AtomicU64>) {
+        use std::io::Write;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+        let addr = listener.local_addr().expect("the server's address");
+        let offers = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&offers);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                while let Some(head) = read_request_head(&mut stream) {
+                    let answer = if head.contains("\r\nauthorization:") {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        response.as_str()
+                    } else {
+                        BASIC_CHALLENGE
+                    };
+                    if stream.write_all(answer.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}/owner/repo.git"), offers)
+    }
+
+    fn client_with_token(
+        repo_url: &str,
+        cache: &Path,
+        disable_on_permanent_error: bool,
+    ) -> GitClient {
+        GitClient::new(
+            repo_url,
+            None,
+            Arc::new(TestRateLimiter),
+            Some(cache.to_path_buf()),
+            DEFAULT_MAX_FILE_BYTES,
+            GitCredentials {
+                token: Some("wrong".to_string()),
+                ..GitCredentials::default()
+            },
+            false,
+            GitResilienceConfig {
+                disable_on_permanent_error,
+                ..GitResilienceConfig::default()
+            },
+        )
+        .expect("a client")
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_disables_the_connector() {
+        let (repo_url, offers) = start_auth_server(BASIC_CHALLENGE.to_string());
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let client = client_with_token(&repo_url, &cache.path().join("cache"), true);
+
+        let Err(error) = client.get_repository().await else {
+            panic!("the server rejects every token");
+        };
+        assert!(
+            matches!(&error, Error::AuthenticationFailed { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Authentication failed for Git repository {repo_url}: the server rejected the credentials; class=Http (34); code=Auth (-16). Verify the credentials and ensure the host is reachable."
+            )
+        );
+        assert_eq!(offers.load(Ordering::SeqCst), 1);
+
+        assert!(matches!(
+            client.get_repository().await,
+            Err(Error::ConnectorDisabled)
+        ));
+        assert_eq!(offers.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_is_offered_again_by_the_next_scan_when_disabling_is_off() {
+        let (repo_url, offers) = start_auth_server(BASIC_CHALLENGE.to_string());
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let client = client_with_token(&repo_url, &cache.path().join("cache"), false);
+
+        for scan in 1..=2 {
+            assert!(matches!(
+                client.get_repository().await,
+                Err(Error::AuthenticationFailed { .. })
+            ));
+            assert_eq!(offers.load(Ordering::SeqCst), scan);
+        }
+    }
+
+    #[test]
+    fn http_server_is_the_url_before_its_path_as_written() {
+        for (url, server) in [
+            ("http://LOCALHOST:9418/r.git", Some("http://LOCALHOST:9418")),
+            ("http://localhost:9418/r.git", Some("http://localhost:9418")),
+            ("https://localhost/r.git", Some("https://localhost")),
+            ("http://::1:9418/r.git", Some("http://::1:9418")),
+            ("https://host", Some("https://host")),
+            ("ssh://git@host/r.git", None),
+            ("git@host:r.git", None),
+        ] {
+            assert_eq!(http_server(url), server, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn each_server_of_a_redirect_chain_is_offered_the_credentials() {
+        let redirect_to = |target: &str| {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target}/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\n\r\n"
+            )
+        };
+        let (last, last_offers) =
+            start_auth_server("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string());
+        let (middle, middle_offers) = start_auth_server(redirect_to(&last));
+        let (repo_url, offers) = start_auth_server(redirect_to(&middle));
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let mut client = client_with_token(&repo_url, &cache.path().join("cache"), true);
+        client.resilience.max_retries = 0;
+
+        let Err(error) = client.get_repository().await else {
+            panic!("the last server has no repository");
+        };
+        assert_eq!(
+            error.to_string(),
+            "Failed to access Git repository: unexpected http status code: 404; class=Http (34)"
+        );
+        for offers in [offers, middle_offers, last_offers] {
+            assert_eq!(offers.load(Ordering::SeqCst), 1);
+        }
     }
 
     /// A local HTTP server that answers every request with a `401` Basic
@@ -3186,5 +3426,205 @@ mod tests {
         ] {
             assert_eq!(repository_identity(url), identity);
         }
+    }
+
+    /// Writes a commit of `files` to a bare `repo` without a working tree, so a name can hold bytes
+    /// the file system refuses, and returns it.
+    fn commit_files(repo: &Repository, files: &[(&[u8], &[u8])]) -> Oid {
+        let mut root = repo.treebuilder(None).expect("start the root tree");
+        let mut directories = std::collections::BTreeMap::<&[u8], git2::TreeBuilder<'_>>::new();
+        for (path, content) in files {
+            let blob = repo.blob(content).expect("write the file");
+            let mut parts = path.rsplitn(2, |byte| *byte == b'/');
+            let name = parts.next().expect("a path has a name");
+            let builder = match parts.next() {
+                Some(directory) => directories
+                    .entry(directory)
+                    .or_insert_with(|| repo.treebuilder(None).expect("start a directory")),
+                None => &mut root,
+            };
+            builder.insert(name, blob, 0o100_644).expect("add the file");
+        }
+        for (name, directory) in directories {
+            let tree = directory.write().expect("write the directory");
+            root.insert(name, tree, 0o040_000)
+                .expect("add the directory");
+        }
+        let tree = root.write().expect("write the root tree");
+        let tree = repo.find_tree(tree).expect("find the root tree");
+        let author = git2::Signature::new(
+            "Spice Test",
+            "test@example.com",
+            &git2::Time::new(1_700_000_000, 0),
+        )
+        .expect("build the commit signature");
+        repo.commit(None, &author, &author, "Commit", &tree, &[])
+            .expect("write the commit")
+    }
+
+    /// Scans the files of `reference`, cloning `remote` into `cache_path` the first time.
+    async fn load_reference(
+        remote: &LocalRemote,
+        cache_path: &Path,
+        reference: &str,
+    ) -> Result<RecordBatch> {
+        let provider = GitTableProvider::new(
+            &remote.url(),
+            Some(reference),
+            None,
+            GitTableConfig {
+                fetch_content: true,
+                rate_limiter: Arc::new(TestRateLimiter),
+                cache_path: Some(cache_path.to_path_buf()),
+                max_files: DEFAULT_MAX_FILES,
+                max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+                credentials: GitCredentials::default(),
+                enable_lfs: false,
+                resilience: GitResilienceConfig {
+                    max_retries: 0,
+                    ..GitResilienceConfig::default()
+                },
+            },
+        )
+        .await?;
+        let batches = provider
+            .client
+            .fetch_files(None, None, true, Arc::clone(&provider.schema))
+            .await?;
+        Ok(arrow::compute::concat_batches(&provider.schema, &batches)
+            .expect("batches of one schema"))
+    }
+
+    fn strings<'a>(batch: &'a RecordBatch, column: &str) -> Vec<&'a str> {
+        batch
+            .column_by_name(column)
+            .and_then(|c| c.as_any().downcast_ref::<arrow::array::StringArray>())
+            .expect("a Utf8 column")
+            .iter()
+            .map(|value| value.expect("a value"))
+            .collect()
+    }
+
+    /// `git rev-parse` resolves each of these names to the branch or tag.
+    #[tokio::test]
+    async fn a_branch_or_tag_named_with_hex_digits_is_not_read_as_a_commit() {
+        let remote = LocalRemote::missing();
+        let repo = Repository::init_bare(remote.path()).expect("create the remote repository");
+        let main = commit_files(&repo, &[(b"main.txt", b"")]);
+        let tagged = commit_files(&repo, &[(b"tagged.txt", b"")]);
+        let branched = commit_files(&repo, &[(b"branched.txt", b"")]);
+        let reference = |name: &str, commit| {
+            repo.reference(name, commit, true, "test")
+                .expect("write the reference");
+        };
+        reference("refs/heads/main", main);
+        repo.set_head("refs/heads/main").expect("set HEAD");
+        reference("refs/tags/20241201", tagged);
+        reference("refs/heads/2024", branched);
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let clone = cache.path().join("clone");
+
+        for (name, file) in [
+            ("20241201", "tagged.txt"),
+            ("2024", "branched.txt"),
+            (tagged.to_string().as_str(), "tagged.txt"),
+        ] {
+            let batch = load_reference(&remote, &clone, name)
+                .await
+                .expect("the reference exists");
+            assert_eq!(strings(&batch, "path"), [file], "{name}");
+        }
+        let error = load_reference(&remote, &clone, "20241202")
+            .await
+            .expect_err("no such reference")
+            .to_string();
+        assert!(
+            error.contains("Could not resolve reference '20241202' to a commit"),
+            "{error}"
+        );
+    }
+
+    /// A clone made before a reference was rewritten returns what a new clone does.
+    #[tokio::test]
+    async fn a_moved_tag_and_a_rewritten_branch_are_read_at_their_new_commit() {
+        let remote = LocalRemote::missing();
+        let repo = Repository::init_bare(remote.path()).expect("create the remote repository");
+        let old = commit_files(&repo, &[(b"old.txt", b"")]);
+        let new = commit_files(&repo, &[(b"new.txt", b"")]);
+        let names = ["refs/heads/main", "refs/heads/dev", "refs/tags/stable"];
+        let point_at = |commit| {
+            for name in names {
+                repo.reference(name, commit, true, "test")
+                    .expect("write the reference");
+            }
+        };
+        point_at(old);
+        repo.set_head("refs/heads/main").expect("set HEAD");
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let clone = cache.path().join("clone");
+
+        for (commit, file) in [(old, "old.txt"), (new, "new.txt")] {
+            point_at(commit);
+            for name in ["refs/remotes/origin/main", "dev", "stable"] {
+                let batch = load_reference(&remote, &clone, name)
+                    .await
+                    .expect("the reference exists");
+                assert_eq!(strings(&batch, "path"), [file], "{name}");
+            }
+        }
+    }
+
+    /// The order is the one `git ls-tree -r` lists.
+    #[tokio::test]
+    async fn a_name_that_is_not_utf8_keeps_its_row_and_its_directory() {
+        let remote = LocalRemote::missing();
+        let repo = Repository::init_bare(remote.path()).expect("create the remote repository");
+        let commit = commit_files(
+            &repo,
+            &[
+                (b"a.txt", b"1"),
+                (b"caf\xe9.txt", b"2"),
+                (b"d\xe9p/in.txt", b"3"),
+                (b"d\xe9p/na\xefve.txt", b"4"),
+                (b"z.txt", b"5"),
+            ],
+        );
+        // Not the default branch: a first clone checks that one out, and macOS refuses these names.
+        let main = commit_files(&repo, &[(b"main.txt", b"")]);
+        for (name, commit) in [("refs/heads/main", main), ("refs/heads/latin", commit)] {
+            repo.reference(name, commit, true, "test")
+                .expect("write the branch");
+        }
+        repo.set_head("refs/heads/main").expect("set HEAD");
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+
+        let batch = load_reference(&remote, &cache.path().join("clone"), "latin")
+            .await
+            .expect("the branch exists");
+        assert_eq!(
+            strings(&batch, "path"),
+            [
+                "a.txt",
+                "caf\u{fffd}.txt",
+                "d\u{fffd}p/in.txt",
+                "d\u{fffd}p/na\u{fffd}ve.txt",
+                "z.txt"
+            ]
+        );
+        assert_eq!(
+            strings(&batch, "name"),
+            [
+                "a.txt",
+                "caf\u{fffd}.txt",
+                "in.txt",
+                "na\u{fffd}ve.txt",
+                "z.txt"
+            ]
+        );
+        assert_eq!(strings(&batch, "content"), ["1", "2", "3", "4", "5"]);
+        let created_at = batch
+            .column_by_name("created_at")
+            .expect("the column exists");
+        assert_eq!(created_at.null_count(), 0, "every file has a history");
     }
 }

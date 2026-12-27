@@ -28,21 +28,26 @@ use cayenne_text_search::query::{
     FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, matches, search,
 };
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::Statistics;
+use datafusion::common::stats::Precision;
 use datafusion::datasource::TableType;
+use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::Expr;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
-use vortex::file::OpenOptionsSessionExt;
 
 use super::CayenneTableProvider;
 use crate::full_text_index::{NativeTextSearchConfig, SIMPLE_ANALYZER, demo_analyzer};
+use crate::metadata::RecordedFileStatistics;
 use crate::provider::delete::{InsertRecordHandling, is_pk_visible_i64, is_pk_visible_row_key};
+use crate::provider::file_pruning::{build_listing_pruning_predicate, should_prune_statistics};
 use crate::provider::on_conflict::PkDeletionSnapshot;
 
 #[derive(Debug)]
@@ -174,8 +179,7 @@ fn invalid(message: &str) -> DataFusionError {
 
 /// One data file of a scan view, as the native search reads it.
 struct LiveFile {
-    /// The file's object path in the table's store.
-    location: Path,
+    meta: ObjectMeta,
     /// Its physical row count, from the manifest.
     row_count: u64,
     /// Its deleted physical row numbers, ascending.
@@ -184,7 +188,8 @@ struct LiveFile {
 
 impl NativeTextQuery {
     /// The files a scan of the table reads now, by the name the index runs and
-    /// the manifest give them, with the rows of each that a scan hides.
+    /// the manifest give them, with the rows of each that a scan hides. Leaves
+    /// out a file whose every row is past the retention period.
     ///
     /// They come from the same scan view an ordinary scan plans from: the
     /// current snapshot and every protected snapshot, captured together with
@@ -238,26 +243,43 @@ impl NativeTextQuery {
             .map(|file| (file.file_path, file.row_count))
             .collect();
 
+        let expiry = RowExpiry::of(table)?;
         let mut live = BTreeMap::new();
         for (files, rule) in captured {
             for file in files.files.iter() {
-                let location = file.object_meta.location.clone();
-                let name = relative_name(&root, &location)?;
+                let location = &file.object_meta.location;
+                let name = relative_name(&root, location)?;
                 let row_count = row_counts.get(&name).ok_or_else(|| {
                     invalid("Native text search found a data file its manifest does not name")
                 })?;
                 let row_count = u64::try_from(*row_count).map_err(external)?;
+                let expired = match &expiry {
+                    Some(expiry) => expiry.expired_rows(table, store, file, row_count).await?,
+                    None => ExpiredRows::Some(Vec::new()),
+                };
+                let expired = match expired {
+                    ExpiredRows::All => continue,
+                    ExpiredRows::Some(rows) => rows,
+                };
                 let mut deleted: Vec<u64> = files
                     .positions
                     .get(&location.to_string())
                     .map_or_default(|vector| vector.to_bitmap().iter().map(u64::from).collect());
                 deleted.extend(
-                    key_deleted_rows(table, store, &location, &view.merged_deletions, rule).await?,
+                    key_deleted_rows(
+                        table,
+                        store,
+                        &file.object_meta,
+                        &view.merged_deletions,
+                        rule,
+                    )
+                    .await?,
                 );
+                deleted.extend(expired);
                 deleted.sort_unstable();
                 deleted.dedup();
                 let file = LiveFile {
-                    location,
+                    meta: file.object_meta.clone(),
                     row_count,
                     deleted,
                 };
@@ -287,7 +309,9 @@ impl NativeTextQuery {
         // The view pins the files it captured until it is dropped, after the
         // hits are read back.
         let (reuse, confirm_head) = table.prepare_scan(state, &[]).await?;
-        let view = table.scan_view_confirming_head(reuse, confirm_head).await?;
+        let view = table
+            .scan_view_for_query(state, reuse, confirm_head)
+            .await?;
         let (live, runs) = self.live_files(&view, catalog, store).await?;
         let root = table
             .data_files_prefix(&view.raw.current_snapshot_id)
@@ -427,22 +451,22 @@ impl NativeTextQuery {
         }
         let mut reads = Vec::with_capacity(groups.len());
         for (name, rows) in groups {
-            let location = live
+            let meta = live
                 .get(&name)
                 .ok_or_else(|| invalid("Native text hit names a file the scan does not read"))?
-                .location
+                .meta
                 .clone();
-            reads.push((name, location, rows));
+            reads.push((name, meta, rows));
         }
         let kept: Vec<Vec<(String, u64, Option<f32>)>> = futures::stream::iter(reads)
-            .map(|(name, location, rows)| {
+            .map(|(name, meta, rows)| {
                 let table = Arc::clone(&self.table);
                 let store = Arc::clone(store);
                 let fields = fields.clone();
                 let schema = Arc::clone(&filter_schema);
                 let physical = Arc::clone(&physical);
                 async move {
-                    let batches = read_file_rows(&table, &store, &location, &fields, &rows).await?;
+                    let batches = read_file_rows(&table, &store, &meta, &fields, &rows).await?;
                     let batch = arrow::compute::concat_batches(&schema, &batches)?;
                     if batch.num_rows() != rows.len() {
                         return Err(invalid("Native text hit points outside its Vortex file"));
@@ -548,20 +572,20 @@ impl NativeTextQuery {
         // Owned inputs: a stream of futures that borrow trips the async_trait lifetimes.
         let mut reads = Vec::with_capacity(by_file.len());
         for (name, rows) in &by_file {
-            let location = live
+            let meta = live
                 .get(*name)
                 .ok_or_else(|| invalid("Native text hit names a file the scan does not read"))?
-                .location
+                .meta
                 .clone();
-            reads.push(((*name).to_owned(), location, rows.clone()));
+            reads.push(((*name).to_owned(), meta, rows.clone()));
         }
         let files: Vec<(String, RecordBatch)> = futures::stream::iter(reads)
-            .map(|(name, location, rows)| {
+            .map(|(name, meta, rows)| {
                 let table = Arc::clone(&self.table);
                 let store = Arc::clone(store);
                 let fields = fields.clone();
                 async move {
-                    let batches = read_file_rows(&table, &store, &location, &fields, &rows).await?;
+                    let batches = read_file_rows(&table, &store, &meta, &fields, &rows).await?;
                     let schema = Arc::new(Schema::new(fields));
                     let batch = arrow::compute::concat_batches(&schema, &batches)?;
                     if batch.num_rows() != rows.len() {
@@ -635,13 +659,119 @@ fn relative_name(root: &Path, location: &Path) -> Result<String> {
         .join("/"))
 }
 
-/// The physical rows of the file at `location` that the key tombstones in
+/// The rows of a data file past the table's retention period.
+enum ExpiredRows {
+    All,
+    /// These physical rows, ascending; possibly none.
+    Some(Vec<u64>),
+}
+
+/// Which rows a scan starting now hides as past the table's retention period, whether or not
+/// retention has deleted them.
+struct RowExpiry {
+    table_schema: Arc<super::LiveSchema>,
+    /// The time column's index in `table_schema`.
+    column: usize,
+    /// The time column alone: what `keep` and `expired` read.
+    schema: SchemaRef,
+    /// True for the rows a scan returns.
+    keep: Arc<dyn PhysicalExpr>,
+    /// The negation of `keep`, which a file with no expired row is proven never to match.
+    expired: Arc<dyn PhysicalExpr>,
+}
+
+impl RowExpiry {
+    /// `None` when the table has no retention period.
+    fn of(table: &CayenneTableProvider) -> Result<Option<Self>> {
+        let Some(builder) = &table.time_retention_filter_builder else {
+            return Ok(None);
+        };
+        let table_schema = table.table_schema.load_full();
+        let column = table_schema.schema.index_of(builder.column_name())?;
+        let schema = Arc::new(table_schema.schema.project(&[column])?);
+        let keep = builder.keep_filter();
+        let physical = |filter: Expr| -> Result<Arc<dyn PhysicalExpr>> {
+            let filter = util::expr::simplify_expr(filter, &schema)?;
+            build_listing_pruning_predicate(&schema, &[filter])?
+                .ok_or_else(|| invalid("Native text search lost the retention filter"))
+        };
+        Ok(Some(Self {
+            table_schema,
+            column,
+            keep: physical(keep.clone())?,
+            expired: physical(!keep)?,
+            schema,
+        }))
+    }
+
+    /// Reads the time column of `file` only when the statistics its writer recorded do not
+    /// show that all or none of its rows have expired.
+    async fn expired_rows(
+        &self,
+        table: &CayenneTableProvider,
+        store: &Arc<dyn ObjectStore>,
+        file: &PartitionedFile,
+        row_count: u64,
+    ) -> Result<ExpiredRows> {
+        if let Some(statistics) = self.recorded_statistics(file) {
+            if should_prune_statistics(&statistics, &self.schema, &self.keep) {
+                return Ok(ExpiredRows::All);
+            }
+            if should_prune_statistics(&statistics, &self.schema, &self.expired) {
+                return Ok(ExpiredRows::Some(Vec::new()));
+            }
+        }
+        let batches = read_file(table, store, &file.object_meta, self.schema.fields()).await?;
+        let mut expired = Vec::new();
+        let mut row = 0_u64;
+        for batch in &batches {
+            let keep = self.keep.evaluate(batch)?.into_array(batch.num_rows())?;
+            let keep = keep
+                .as_boolean_opt()
+                .ok_or_else(|| invalid("Native text retention filter is not a boolean"))?;
+            for keep in keep {
+                if keep != Some(true) {
+                    expired.push(row);
+                }
+                row += 1;
+            }
+        }
+        if row != row_count {
+            return Err(invalid(
+                "Native text search read a data file whose row count disagrees with the manifest",
+            ));
+        }
+        Ok(ExpiredRows::Some(expired))
+    }
+
+    /// The time column's statistics as `file`'s writer recorded them, when it laid them out as
+    /// `table_schema`.
+    fn recorded_statistics(&self, file: &PartitionedFile) -> Option<Statistics> {
+        let recorded = file.extensions.get::<RecordedFileStatistics>()?;
+        if self.table_schema.identity != Some(recorded.schema) {
+            return None;
+        }
+        let statistics = crate::stats::restore_persisted_statistics(
+            &recorded.blob,
+            &self.table_schema.schema,
+            recorded.rows,
+        )?
+        .statistics;
+        Some(Statistics {
+            num_rows: statistics.num_rows,
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![statistics.column_statistics.get(self.column)?.clone()],
+        })
+    }
+}
+
+/// The physical rows of the file that the key tombstones in
 /// `deletions` hide under `rule`. Reads only the key columns, and only when
 /// the table has tombstones.
 async fn key_deleted_rows(
     table: &CayenneTableProvider,
     store: &Arc<dyn ObjectStore>,
-    location: &Path,
+    meta: &ObjectMeta,
     deletions: &PkDeletionSnapshot,
     (handling, min_sequence): KeyRule,
 ) -> Result<Vec<u64>> {
@@ -664,7 +794,7 @@ async fn key_deleted_rows(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-    let batches = read_file(table, store, location, &Fields::from(key_fields)).await?;
+    let batches = read_file(table, store, meta, &Fields::from(key_fields)).await?;
     let mut deleted = Vec::new();
     let mut row = 0_u64;
     for batch in &batches {
@@ -781,19 +911,17 @@ async fn live_field_bytes(
     Ok(sum)
 }
 
-/// The rows `rows` (physical, ascending, unique) of `fields` of the Vortex file at `path`,
+/// The rows `rows` (physical, ascending, unique) of `fields` of the Vortex file,
 /// in row order. Vortex reads only the segments that hold those rows.
 async fn read_file_rows(
     table: &CayenneTableProvider,
     store: &Arc<dyn ObjectStore>,
-    path: &Path,
+    meta: &ObjectMeta,
     fields: &Fields,
     rows: &[u64],
 ) -> Result<Vec<RecordBatch>> {
     let session = table.context.file_format().session().clone();
-    let file = session
-        .open_options()
-        .open_object_store(store, path.clone())
+    let file = vortex_datafusion::open_object_meta(&session, store, meta)
         .await
         .map_err(external)?;
     let projection = vortex::expr::pack(
@@ -831,19 +959,17 @@ async fn read_file_rows(
     Ok(batches)
 }
 
-/// The `fields` (table columns, by name) of every row of the Vortex file at
-/// `path`. Files may carry trailing columns the table schema does not name,
+/// The `fields` (table columns, by name) of every row of the Vortex file.
+/// Files may carry trailing columns the table schema does not name,
 /// such as each row's arrival, which this does not read.
 async fn read_file(
     table: &CayenneTableProvider,
     store: &Arc<dyn ObjectStore>,
-    path: &Path,
+    meta: &ObjectMeta,
     fields: &Fields,
 ) -> Result<Vec<RecordBatch>> {
     let session = table.context.file_format().session().clone();
-    let file = session
-        .open_options()
-        .open_object_store(store, path.clone())
+    let file = vortex_datafusion::open_object_meta(&session, store, meta)
         .await
         .map_err(external)?;
     let projection = vortex::expr::pack(

@@ -30,6 +30,7 @@ use async_openai::types::chat::{
     CreateChatCompletionRequestArgs,
 };
 use chat_api::{ApiErrorKind, Chat};
+use futures::StreamExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -148,4 +149,69 @@ async fn a_server_error_is_unchanged() {
     let error = refusal(503, "overloaded").await;
     assert_eq!(error.message, "overloaded");
     assert_eq!(ApiErrorKind::of(&error), None);
+}
+
+/// What a streamed answer that begins with one chunk and goes on with `event` ends with.
+async fn stream_error(event: &str) -> OpenAIError {
+    let server = MockServer::start().await;
+    let chunk = r#"{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}"#;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {chunk}\n\n{event}\n\n"), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let model =
+        llms::spiceai::new_spiceai_chat_client("m".to_string(), Some(&server.uri()), Some("key"));
+    let mut stream = model
+        .chat_stream(chat_request(true))
+        .await
+        .expect("the stream opens");
+    let first = stream
+        .next()
+        .await
+        .expect("the first chunk")
+        .expect("the first chunk is read");
+    assert_eq!(first.choices[0].delta.content.as_deref(), Some("partial"));
+    stream
+        .next()
+        .await
+        .expect("an item for the event")
+        .expect_err("the event is an error")
+}
+
+/// An error sent as an event of the answer is the endpoint's error, not one of reading a chunk.
+#[tokio::test]
+async fn an_error_event_is_the_endpoints_error() {
+    for (event, expected) in [
+        (
+            r#"data: {"error":{"message":"Overloaded","type":"server_error","param":null,"code":null}}"#,
+            "server_error: Overloaded",
+        ),
+        // What a Spice runtime sends.
+        (
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"Overloaded\"}}",
+            "Overloaded",
+        ),
+    ] {
+        let error = stream_error(event).await;
+        assert!(
+            matches!(&error, OpenAIError::ApiError(e) if e.message == "Overloaded"),
+            "{event}: {error:?}"
+        );
+        assert_eq!(error.to_string(), expected, "{event}");
+    }
+}
+
+/// An event that is neither a chunk nor an error still says that it could not be read.
+#[tokio::test]
+async fn an_unreadable_event_is_not_an_endpoint_error() {
+    let error = stream_error(r#"data: {"unexpected":true}"#).await;
+    assert!(
+        matches!(&error, OpenAIError::JSONDeserialize(_, event) if event == r#"{"unexpected":true}"#),
+        "{error:?}"
+    );
 }

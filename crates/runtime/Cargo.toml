@@ -118,6 +118,7 @@ opentelemetry-proto = { version = "0.32", default-features = false, features = [
     "gen-tonic",
     "logs",
     "metrics",
+    "profiles",
     "trace",
 ] }
 # OTLP/HTTP JSON bodies only (`POST /v1/metrics`, `POST /v1/logs`, `POST /v1/traces`). 0.33.1
@@ -133,6 +134,7 @@ opentelemetry-proto-json = { package = "opentelemetry-proto", version = "0.33.1"
 opentelemetry_sdk.workspace = true
 otel-arrow = { path = "../otel-arrow" }
 otlp-logs-decode = { path = "../otlp-logs-decode" }
+otlp-profiles = { path = "../otlp-profiles" }
 parking_lot.workspace = true
 paste.workspace = true
 percent-encoding.workspace = true

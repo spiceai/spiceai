@@ -76,6 +76,7 @@ use vortex::array::{ExecutionCtx, IntoArray};
 use vortex::dtype::{DType, FieldPath};
 use vortex::error::VortexResult;
 use vortex::file::WriteStrategyBuilder;
+use vortex::io::session::RuntimeSessionExt as _;
 use vortex::layout::LayoutStrategy;
 use vortex::layout::layouts::compressed::CompressorPlugin;
 use vortex::utils::aliases::hash_set::HashSet;
@@ -92,7 +93,13 @@ use vortex_session::VortexSession;
 /// and fails the write on any other (`Serialized array ID … not permitted by
 /// ctx`). Every compressor below starts from this session, which keeps only the
 /// schemes whose encodings those editions permit.
-static WRITE_SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::default);
+///
+/// Its writes spawn on the Tokio runtime current where they run, so a write must run inside
+/// one; every Cayenne write does. A default session instead binds the runtime found on the
+/// thread that first touches it, and has none when that thread is outside Tokio, which fails
+/// every later write with `Runtime handle not configured`.
+static WRITE_SESSION: LazyLock<VortexSession> =
+    LazyLock::new(|| VortexSession::default().with_tokio());
 
 /// The session every Cayenne write format uses: the one its write strategies are built from.
 pub(crate) fn write_session() -> VortexSession {
@@ -110,16 +117,31 @@ fn default_compressor() -> BtrBlocksCompressorBuilder {
 /// A data block is the smallest unit Vortex reads, and without a cap a string column's block holds
 /// 8,192 rows whatever their width: about 12.5 MiB for ~3 KB JSON documents, all of which a
 /// one-row lookup reads and copies (spiceai/spiceai#15323). Over the cap a block is split into
-/// power-of-two row counts; encodings are still chosen once per 8,192 rows. At 4 MiB a ~3 KB/row
-/// column reads ~7.5x fewer bytes per lookup for ~7% more bytes on disk; a column whose blocks
-/// are under the cap (rows under 512 bytes) is written exactly as without it.
-const DATA_BLOCK_MAX_BYTES: u64 = 4 << 20;
+/// power-of-two row counts. Each block, split or not, replays the encodings its column chose for
+/// earlier blocks while they still fit, rather than searching again (Vortex's per-column plan
+/// reuse). At 4 MiB a ~3 KB/row column reads ~7.5x fewer bytes per lookup for ~7% more bytes on
+/// disk; a column whose blocks are under the cap (rows under 512 bytes) is written exactly as
+/// without it.
+const DATA_BLOCK_MAX_BYTES: usize = 4 << 20;
+
+/// About the most uncompressed bytes a data block of a string or binary column holds,
+/// from the average size of its rows: the writer adds 8,192 rows at a time until a block
+/// has 1 MiB, then splits one over [`DATA_BLOCK_MAX_BYTES`], down to a single row.
+pub(super) fn text_data_block_bytes(row_bytes: Option<usize>) -> usize {
+    row_bytes.map_or(DATA_BLOCK_MAX_BYTES, |row_bytes| {
+        row_bytes
+            .saturating_mul(8192)
+            .saturating_add(1 << 20)
+            .min(DATA_BLOCK_MAX_BYTES)
+            .max(row_bytes)
+    })
+}
 
 /// A write strategy that compresses with `compressor`.
 fn write_strategy(compressor: BtrBlocksCompressorBuilder) -> WriteStrategyBuilder {
     WriteStrategyBuilder::from_session(&WRITE_SESSION)
         .with_btrblocks_builder(compressor)
-        .with_data_block_max_bytes(Some(DATA_BLOCK_MAX_BYTES))
+        .with_data_block_max_bytes(Some(DATA_BLOCK_MAX_BYTES as u64))
 }
 
 /// Build a [`BtrBlocksCompressorBuilder`] restricted to the schemes `ids` name.
@@ -1211,6 +1233,275 @@ mod tests {
         );
         assert!(full_file.len() > default_file.len() / 2);
         assert_eq!(read_file(full_file, &batch).await, batch);
+    }
+
+    /// String-column searches of the array itself (not of a sample) seen by
+    /// [`StringSearchCounter`].
+    static STRING_SEARCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A scheme that never wins and counts how often a write searches a string column.
+    #[derive(Debug)]
+    struct StringSearchCounter;
+
+    impl vortex::compressor::Scheme for StringSearchCounter {
+        fn scheme_name(&self) -> &'static str {
+            "spice.test.string_search_counter"
+        }
+
+        fn matches(&self, canonical: &vortex::array::Canonical) -> bool {
+            matches!(canonical, vortex::array::Canonical::VarBinView(_))
+        }
+
+        fn produced_encodings(&self) -> Vec<vortex::array::ArrayId> {
+            Vec::new()
+        }
+
+        fn expected_compression_ratio(
+            &self,
+            _data: &vortex_btrblocks::ArrayAndStats,
+            compress_ctx: vortex_btrblocks::CompressorContext,
+            _exec_ctx: &mut ExecutionCtx,
+        ) -> vortex_compressor::scheme::CompressionEstimate {
+            if !compress_ctx.is_sample() {
+                STRING_SEARCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            vortex_compressor::scheme::CompressionEstimate::Verdict(
+                vortex_compressor::scheme::EstimateVerdict::Skip,
+            )
+        }
+
+        fn compress(
+            &self,
+            _compressor: &vortex_btrblocks::CascadingCompressor,
+            _data: &vortex_btrblocks::ArrayAndStats,
+            _compress_ctx: vortex_btrblocks::CompressorContext,
+            _exec_ctx: &mut ExecutionCtx,
+        ) -> VortexResult<vortex::array::ArrayRef> {
+            unreachable!("a skipped scheme is never compressed with")
+        }
+    }
+
+    /// Writes `batch` with the full tier plus [`StringSearchCounter`], with or without plan reuse,
+    /// and returns the file and how many times its string column was searched. The count is shared
+    /// by every write of the process, so one such write runs at a time.
+    async fn write_counting_string_searches(
+        batch: &arrow::array::RecordBatch,
+        plan_reuse: bool,
+    ) -> (vortex::buffer::ByteBuffer, usize) {
+        static ONE_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        let _one_write = ONE_WRITE.lock().await;
+        let mut strategy = write_strategy(
+            full_compressor_for(&CompressionStrategy::Btrblocks)
+                .with_new_scheme(&StringSearchCounter),
+        );
+        if !plan_reuse {
+            strategy = strategy.with_plan_reuse(None);
+        }
+        let before = STRING_SEARCHES.load(std::sync::atomic::Ordering::Relaxed);
+        let (file, _) = write_file(Some(strategy), batch).await;
+        let searches = STRING_SEARCHES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        (file, searches)
+    }
+
+    /// A maintenance write (the full tier) chooses a column's encodings on its first data block
+    /// and replays them on the next ones while they fit, instead of searching every block: the
+    /// Vortex fork's per-column plan reuse (`docs/dev/fork_patches.md`, vortex). Each 8,192-row
+    /// block of ~200-byte strings is a data block of its own (over the 1 MiB target, under the
+    /// 4 MiB cap), so the same write without reuse searches each of the 40. Both files read back
+    /// as written, are compressed, and the reusing one is no more than 5% larger.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_maintenance_write_reuses_encoding_choices_across_data_blocks() {
+        let blocks = 40;
+        let width = 200;
+        let batch = keyed_strings(blocks * 8192, width);
+
+        let (file_without_reuse, searches_without_reuse) =
+            write_counting_string_searches(&batch, false).await;
+        assert!(
+            searches_without_reuse >= blocks,
+            "without plan reuse {blocks} data blocks of one string column were searched only \
+             {searches_without_reuse} times, so the counter does not see each block's search"
+        );
+        let (file_with_reuse, searches_with_reuse) =
+            write_counting_string_searches(&batch, true).await;
+        assert!(
+            searches_with_reuse <= blocks / 2,
+            "{blocks} data blocks of one string column searched {searches_with_reuse} times"
+        );
+
+        let raw_string_bytes = blocks * 8192 * width;
+        for (name, file) in [
+            ("reusing", &file_with_reuse),
+            ("searching", &file_without_reuse),
+        ] {
+            assert!(
+                file.len() * 2 < raw_string_bytes,
+                "the {name} write is {} bytes for {raw_string_bytes} bytes of strings, so it did \
+                 not compress them",
+                file.len()
+            );
+        }
+        assert!(
+            file_with_reuse.len() * 100 <= file_without_reuse.len() * 105,
+            "the reusing write is {} bytes against {} for searching every block",
+            file_with_reuse.len(),
+            file_without_reuse.len()
+        );
+        assert_eq!(read_file(file_with_reuse, &batch).await, batch);
+        assert_eq!(read_file(file_without_reuse, &batch).await, batch);
+    }
+
+    /// A dictionary-encoded column is written as runs, one dictionary each, and a maintenance write
+    /// searches for the encoding of a run's values in every ninth run and replays it on the others
+    /// (the Vortex fork's shared choice for dictionary runs: `docs/dev/fork_patches.md`, vortex).
+    /// Without that a run's values are a one-block column of their own, so every run is searched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_maintenance_write_reuses_the_encoding_choice_across_dictionary_runs() {
+        // Each string twice in a row, which a dictionary halves. 1 MiB of values fills one.
+        let distinct = 40_000;
+        let rows = arrow::array::UInt32Array::from_iter_values((0..2 * distinct).map(|i| i / 2));
+        let batch =
+            arrow::compute::take_record_batch(&keyed_strings(distinct as usize, 500), &rows)
+                .expect("repeat every row");
+
+        let (file_without_reuse, searches_without_reuse) =
+            write_counting_string_searches(&batch, false).await;
+        let (file_with_reuse, searches_with_reuse) =
+            write_counting_string_searches(&batch, true).await;
+        let runs = dictionary_runs(file_with_reuse.clone());
+        assert!(
+            runs >= 18 && dictionary_runs(file_without_reuse.clone()) == runs,
+            "{runs} dictionary runs"
+        );
+        assert!(
+            searches_without_reuse >= runs,
+            "without plan reuse the values of {runs} dictionary runs were searched only \
+             {searches_without_reuse} times, so the counter does not see each run's search"
+        );
+        assert!(
+            searches_with_reuse * 3 <= searches_without_reuse,
+            "{runs} dictionary runs: {searches_with_reuse} searches with plan reuse, \
+             {searches_without_reuse} without"
+        );
+        assert!(
+            file_with_reuse.len() * 100 <= file_without_reuse.len() * 105,
+            "the reusing write is {} bytes against {} for searching every run",
+            file_with_reuse.len(),
+            file_without_reuse.len()
+        );
+        assert_eq!(read_file(file_with_reuse, &batch).await, batch);
+        assert_eq!(read_file(file_without_reuse, &batch).await, batch);
+    }
+
+    /// How many dictionaries the columns of `file` are written with.
+    fn dictionary_runs(file: vortex::buffer::ByteBuffer) -> usize {
+        use vortex::file::OpenOptionsSessionExt;
+
+        write_session()
+            .open_options()
+            .open_buffer(file)
+            .expect("open the probe table")
+            .footer()
+            .layout()
+            .depth_first_traversal()
+            .map(|layout| layout.expect("read the layout tree"))
+            .filter(|layout| layout.encoding_id().as_ref() == "vortex.dict")
+            .count()
+    }
+
+    /// The rows of each string array [`RecordedFsst`] compressed, other than samples.
+    static STRING_COMPRESSIONS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+    /// FSST, chosen for every string array, that records what it compresses.
+    #[derive(Debug)]
+    struct RecordedFsst;
+
+    impl vortex::compressor::Scheme for RecordedFsst {
+        fn scheme_name(&self) -> &'static str {
+            "spice.test.recorded_fsst"
+        }
+
+        fn matches(&self, canonical: &vortex::array::Canonical) -> bool {
+            matches!(canonical, vortex::array::Canonical::VarBinView(_))
+        }
+
+        fn produced_encodings(&self) -> Vec<vortex::array::ArrayId> {
+            vortex::compressor::Scheme::produced_encodings(&string::FSSTScheme)
+        }
+
+        fn num_children(&self) -> usize {
+            vortex::compressor::Scheme::num_children(&string::FSSTScheme)
+        }
+
+        fn expected_compression_ratio(
+            &self,
+            _data: &vortex_btrblocks::ArrayAndStats,
+            _compress_ctx: vortex_btrblocks::CompressorContext,
+            _exec_ctx: &mut ExecutionCtx,
+        ) -> vortex_compressor::scheme::CompressionEstimate {
+            vortex_compressor::scheme::CompressionEstimate::Verdict(
+                vortex_compressor::scheme::EstimateVerdict::AlwaysUse,
+            )
+        }
+
+        fn compress(
+            &self,
+            compressor: &vortex_btrblocks::CascadingCompressor,
+            data: &vortex_btrblocks::ArrayAndStats,
+            compress_ctx: vortex_btrblocks::CompressorContext,
+            exec_ctx: &mut ExecutionCtx,
+        ) -> VortexResult<vortex::array::ArrayRef> {
+            if !compress_ctx.is_sample() {
+                STRING_COMPRESSIONS
+                    .lock()
+                    .expect("no compression panicked")
+                    .push(data.array().len());
+            }
+            vortex::compressor::Scheme::compress(
+                &string::FSSTScheme,
+                compressor,
+                data,
+                compress_ctx,
+                exec_ctx,
+            )
+        }
+    }
+
+    /// A column searches again after 8 replays. When the search picks the encoding that was just
+    /// replayed, the write keeps the replayed block instead of compressing it a second time (the
+    /// Vortex fork's fix to its plan reuse: `docs/dev/fork_patches.md`, vortex). A write that
+    /// searches every block compresses each once, so reuse must not compress more than it does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_maintenance_write_compresses_no_data_block_again_for_reusing_its_encoding() {
+        let blocks = 20;
+        let batch = keyed_strings(blocks * 8192, 200);
+        let mut compressions = Vec::new();
+        for reuse in [false, true] {
+            let mut strategy = write_strategy(
+                full_compressor_for(&CompressionStrategy::Btrblocks).with_new_scheme(&RecordedFsst),
+            );
+            if !reuse {
+                strategy = strategy.with_plan_reuse(None);
+            }
+            let (file, _) = write_file(Some(strategy), &batch).await;
+            assert_eq!(read_file(file, &batch).await, batch);
+            let mut rows =
+                std::mem::take(&mut *STRING_COMPRESSIONS.lock().expect("no compression panicked"));
+            rows.sort_unstable();
+            compressions.push(rows);
+        }
+        let [searching, reusing] = &compressions[..] else {
+            unreachable!("one entry per write")
+        };
+        assert!(
+            searching.iter().filter(|rows| **rows == 8192).count() >= blocks,
+            "the write that searches must compress each of the {blocks} data blocks: {searching:?}"
+        );
+        assert_eq!(
+            reusing, searching,
+            "rows of every string array compressed, with and without reuse"
+        );
     }
 
     /// Reads a file written by [`write_file`] back as one batch with `like`'s schema.

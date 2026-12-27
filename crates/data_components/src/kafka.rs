@@ -1730,19 +1730,29 @@ impl Kafka {
         let batching = self.batching;
         changes_after_catch_up(consumer, Arc::clone(&self.schema), move |mut catch_up| {
             let signal_schema = Arc::clone(&schema);
-            let to_envelope = move |messages: &[BorrowedMessage<'static>],
-                                    catch_up: &mut CatchUp| {
-                let change_batch =
-                    messages_to_change_batch(messages, flatten_json.as_ref(), &schema)?;
-
-                let committer = MessageBatchCommitter::from_borrowed_messages(consumer, messages)
-                    .with_offset_commit_hook(offset_commit_hook.clone());
-
-                Ok(ChangeEnvelope::new(
-                    Box::new(committer),
-                    change_batch,
-                    catch_up.mark_ready(),
-                ))
+            let push_envelopes = move |items: &mut Vec<Result<ChangeEnvelope, _>>,
+                                       messages: &[BorrowedMessage<'static>],
+                                       catch_up: &mut CatchUp| {
+                let mut decoded = Vec::with_capacity(1);
+                let refused = decode_runs(
+                    messages,
+                    &|run| messages_to_change_batch(run, flatten_json.as_ref(), &schema),
+                    &mut decoded,
+                );
+                let last = decoded.len().saturating_sub(1);
+                for (i, (run, change_batch)) in decoded.into_iter().enumerate() {
+                    let committer = MessageBatchCommitter::from_borrowed_messages(consumer, run)
+                        .with_offset_commit_hook(offset_commit_hook.clone());
+                    // Every message here has been observed, so only the last envelope can
+                    // say that the messages up to it are handed over.
+                    let ready = i == last && catch_up.mark_ready();
+                    items.push(Ok(ChangeEnvelope::new(
+                        Box::new(committer),
+                        change_batch,
+                        ready,
+                    )));
+                }
+                items.extend(refused.map(Err));
             };
             let chunks = consumer
                 .consumer
@@ -1773,7 +1783,7 @@ impl Kafka {
                         }
                         Err(source) => {
                             if !messages.is_empty() {
-                                items.push(to_envelope(&messages, &mut catch_up));
+                                push_envelopes(&mut items, &messages, &mut catch_up);
                                 messages.clear();
                             }
                             items.push(Err(cdc::StreamError::Kafka(
@@ -1783,12 +1793,36 @@ impl Kafka {
                     }
                 }
                 if !messages.is_empty() {
-                    items.push(to_envelope(&messages, &mut catch_up));
+                    push_envelopes(&mut items, &messages, &mut catch_up);
                 }
                 items.extend(catch_up.ready_signal(&signal_schema));
                 futures::stream::iter(items)
             })
         })
+    }
+}
+
+/// Decodes `messages` into as few batches as it can, each with the messages it holds, in
+/// order, and returns the first error. A batch decodes as a whole or not at all, so one that
+/// fails is halved until the messages that cannot be decoded are on their own: the consumer
+/// has read past every message, so one dropped with a neighbor's error is lost.
+fn decode_runs<'m, M, T, E>(
+    messages: &'m [M],
+    decode: &impl Fn(&[M]) -> Result<T, E>,
+    decoded: &mut Vec<(&'m [M], T)>,
+) -> Option<E> {
+    match decode(messages) {
+        Ok(batch) => {
+            decoded.push((messages, batch));
+            None
+        }
+        Err(e) if messages.len() <= 1 => Some(e),
+        Err(_) => {
+            let (first, second) = messages.split_at(messages.len() / 2);
+            let error = decode_runs(first, decode, decoded);
+            let later_error = decode_runs(second, decode, decoded);
+            error.or(later_error)
+        }
     }
 }
 
@@ -3075,6 +3109,77 @@ mod tests {
         );
     }
 
+    /// A message that does not decode costs only itself: the messages batched with it are
+    /// handed over, in order, and the error is reported once however many are refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stream_changes_keeps_the_messages_batched_with_an_undecodable_one() {
+        let cluster = cluster_holding_payloads(&[
+            r#"{"id": 1}"#,
+            r#"{"id": 2.5}"#,
+            r#"{"id": 3}"#,
+            r#"{"id": "x"}"#,
+            r#"{"id": 5}"#,
+        ]);
+        let consumer = consumer_subscribed_to_t(&cluster);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let kafka = Kafka::new(schema, consumer).with_batching((5, Duration::from_secs(10)));
+        let mut stream = kafka.stream_changes();
+
+        let mut ids = Vec::new();
+        let mut errors = Vec::new();
+        let mut ready_after = None;
+        while errors.is_empty() || ready_after.is_none() {
+            let item = tokio::time::timeout(Duration::from_secs(30), stream.next())
+                .await
+                .expect("an item within 30s")
+                .expect("the stream continues");
+            match item {
+                Ok(envelope) => {
+                    ids.extend(change_ids(&envelope));
+                    if envelope.is_dataset_ready() {
+                        ready_after.get_or_insert(ids.len());
+                    }
+                }
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+
+        assert_eq!(ids, [1, 3, 5]);
+        assert_eq!(
+            errors,
+            [
+                "Arrow error: Failed to decode field 'id' of a Kafka message: a value could not be parsed as the column's type (the value is not shown)"
+            ]
+        );
+        assert_eq!(
+            ready_after,
+            Some(3),
+            "ready before every message was handed over"
+        );
+    }
+
+    #[test]
+    fn decode_runs_isolates_each_undecodable_message() {
+        let decode = |run: &[i32]| match run.iter().find(|m| **m < 0) {
+            Some(bad) => Err(*bad),
+            None => Ok(run.to_vec()),
+        };
+        let run = |messages: &[i32]| {
+            let mut decoded = Vec::new();
+            let error = decode_runs(messages, &decode, &mut decoded);
+            for (messages, batch) in &decoded {
+                assert_eq!(messages, batch, "a batch is paired with its own messages");
+            }
+            let kept: Vec<i32> = decoded.into_iter().flat_map(|(_, batch)| batch).collect();
+            (kept, error)
+        };
+
+        assert_eq!(run(&[1, 2, 3]), (vec![1, 2, 3], None));
+        assert_eq!(run(&[1, -2, 3, 4, -5]), (vec![1, 3, 4], Some(-2)));
+        assert_eq!(run(&[-1, -2]), (vec![], Some(-1)));
+        assert_eq!(run(&[-1]), (vec![], Some(-1)));
+    }
+
     /// A Debezium change fetched in one batching window with a transient consumption
     /// error is handed over, and the dataset is not reported ready before it.
     #[cfg(feature = "debezium")]
@@ -3148,7 +3253,6 @@ mod tests {
         format!(r#"{{"payload": {{"after": {{"id": {id}}}, "op": "c"}}}}"#)
     }
 
-    #[cfg(feature = "debezium")]
     fn change_ids(envelope: &ChangeEnvelope) -> Vec<i64> {
         use arrow::array::{Array, Int64Array, StructArray};
 
@@ -3169,6 +3273,12 @@ mod tests {
         id.iter().flatten().collect()
     }
 
+    /// Held by each test that makes the stream skip a change event: every one
+    /// reads the process-wide count of skipped events before and after its own
+    /// skip, so two of them must not run at once.
+    #[cfg(feature = "debezium")]
+    static SKIPPED_EVENT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// A poll chunk with a valid event, a bad event, and another valid event
     /// applies both valid events in order, increments the decode-error metric,
     /// marks the dataset Error, and never puts the payload in the status message.
@@ -3176,6 +3286,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn debezium_applies_valid_events_when_a_chunk_contains_a_bad_event() {
         const BATCH_WINDOW: Duration = Duration::from_secs(2);
+        let _serial = SKIPPED_EVENT_TESTS.lock().await;
         let bad = format!(r#"{{"payload": {{"after": {{"secret": "{SECRET}"}}, "op": "c"}}}}"#);
         let cluster = cluster_holding_payloads(&[
             &debezium_create_payload(1),
@@ -3264,6 +3375,114 @@ mod tests {
         assert_eq!(
             runtime_status.get_dataset_status(&dataset),
             Some(runtime_status::ComponentStatus::Ready)
+        );
+    }
+
+    /// The `id` and `amount` of each row in `envelope`, a NULL amount as `None`.
+    #[cfg(feature = "debezium")]
+    fn change_amounts(envelope: &ChangeEnvelope) -> Vec<(i64, Option<f64>)> {
+        use arrow::array::{Array, Float64Array, Int64Array, StructArray};
+
+        let batch = envelope.change_batch().expect("change batch");
+        let data = batch
+            .record
+            .column_by_name("data")
+            .expect("data column")
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("data is a struct");
+        let id = data
+            .column_by_name("id")
+            .expect("id field")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id is Int64");
+        let amount = data
+            .column_by_name("amount")
+            .expect("amount field")
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("amount is Float64");
+        id.iter().flatten().zip(amount.iter()).collect()
+    }
+
+    /// Regression test for #17751 on the Kafka path. An event that carries a
+    /// string for a `Float64` column was applied with a NULL in that column.
+    /// It is skipped like any other event that cannot be decoded: its valid
+    /// neighbors apply in order with their values, the decode-error metric
+    /// rises by one, and the dataset is Error with a cause that names the
+    /// column and both types, and nothing of the row.
+    #[cfg(feature = "debezium")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn debezium_skips_an_event_whose_value_its_column_cannot_hold() {
+        const BATCH_WINDOW: Duration = Duration::from_secs(2);
+        let _serial = SKIPPED_EVENT_TESTS.lock().await;
+        let order = |id: i64, amount: &str| {
+            format!(r#"{{"payload": {{"after": {{"id": {id}, "amount": {amount}}}, "op": "c"}}}}"#)
+        };
+        let cluster = cluster_holding_payloads(&[
+            &order(1, "50.0"),
+            &order(2, &format!(r#""{SECRET}""#)),
+            &order(3, "75.25"),
+        ]);
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("amount", DataType::Float64, true),
+        ]));
+        let dataset = datafusion::common::TableReference::bare("orders");
+        let runtime_status = runtime_status::RuntimeStatus::new();
+        runtime_status.update_dataset(&dataset, runtime_status::ComponentStatus::Ready);
+        let before = runtime_metrics::acceleration::cdc_decode_errors_recorded();
+        let debezium = crate::debezium_kafka::DebeziumKafka::new(
+            schema,
+            vec!["id".to_string()],
+            consumer_subscribed_to_t(&cluster),
+            (10_000, BATCH_WINDOW),
+            None,
+        )
+        .with_dataset_name(dataset.to_string())
+        .with_runtime_status(Arc::clone(&runtime_status));
+        let mut stream = debezium.stream_changes();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut rows = Vec::new();
+        loop {
+            match tokio::time::timeout_at(deadline, stream.next()).await {
+                Err(_) | Ok(None) => break,
+                Ok(Some(Err(e))) => panic!("decode of one event must not fail the poll chunk: {e}"),
+                Ok(Some(Ok(envelope))) if envelope.num_rows_hint() > 0 => {
+                    rows.extend(change_amounts(&envelope));
+                    if rows.len() >= 2 {
+                        break;
+                    }
+                }
+                Ok(Some(Ok(_))) => {}
+            }
+        }
+
+        assert_eq!(
+            rows,
+            vec![(1, Some(50.0)), (3, Some(75.25))],
+            "the event with a string amount is skipped, not applied with a NULL amount"
+        );
+        assert_eq!(
+            runtime_metrics::acceleration::cdc_decode_errors_recorded(),
+            before + 1,
+            "the skipped event must increment dataset_acceleration_cdc_decode_errors"
+        );
+        assert!(
+            runtime_status.is_changes_decode_degraded(&dataset),
+            "a skipped event must set the sticky decode-error condition"
+        );
+        let status = runtime_status
+            .get_dataset_status(&dataset)
+            .expect("dataset status");
+        assert_eq!(
+            status.error_message(),
+            Some(
+                "Failed to decode a change event for dataset 'orders' from Kafka topic 't' partition 0 offset 1, so that event was skipped and the dataset is Error until a full refresh or restart. Cause: column_type_mismatch: column 'amount' is declared `Float64`, but a change event carries a string for it. See: https://spiceai.org/docs/components/data-connectors/debezium"
+            ),
+            "the status names the column and both types, and nothing of the row"
         );
     }
 }

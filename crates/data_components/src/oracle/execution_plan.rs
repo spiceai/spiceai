@@ -19,7 +19,6 @@ use std::{fmt, sync::Arc};
 use arrow::datatypes::SchemaRef;
 use datafusion::{
     common::TableReference,
-    common::utils::quote_identifier,
     error::{DataFusionError, Result as DataFusionResult},
     execution::TaskContext,
     logical_expr::Expr,
@@ -100,8 +99,7 @@ impl OracleExecPlan {
             .projected_schema
             .fields()
             .iter()
-            // columns must be quoted to handle spaces and special characters
-            .map(|f| quote_identifier(f.name()))
+            .map(|f| quote_oracle_identifier(f.name()))
             .collect::<Vec<_>>()
             .join(", ");
 
@@ -145,7 +143,10 @@ impl OracleExecPlan {
                     } else {
                         "NULLS LAST"
                     };
-                    Ok(format!("{} {dir} {nulls}", quote_identifier(col.name())))
+                    Ok(format!(
+                        "{} {dir} {nulls}",
+                        quote_oracle_identifier(col.name())
+                    ))
                 })
                 .collect();
             format!("ORDER BY {}", sort_terms?.join(", "))
@@ -159,7 +160,7 @@ impl OracleExecPlan {
 
         let mut sql = format!(
             "SELECT {columns} FROM {table_reference}",
-            table_reference = self.table_reference.to_quoted_string()
+            table_reference = quote_table_reference(&self.table_reference)
         );
         if !where_expr.is_empty() {
             sql.push(' ');
@@ -340,6 +341,26 @@ async fn query_arrow(
         projected_schema,
         stream,
     )))
+}
+
+/// Quotes a name so that Oracle matches it exactly.
+///
+/// Every name is quoted, because Oracle folds an unquoted name to upper case: an unquoted `id`
+/// reads the column `ID`, or fails with `ORA-00904` when there is none. `DataFusion`'s own
+/// `quote_identifier` and `TableReference::to_quoted_string` leave lower-case names unquoted, which
+/// suits only databases that fold to lower case. The names come from Oracle's dictionary views, or
+/// matched them exactly when the schema was read, so they are already in the case Oracle stores.
+fn quote_oracle_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn quote_table_reference(table: &TableReference) -> String {
+    [table.catalog(), table.schema(), Some(table.table())]
+        .into_iter()
+        .flatten()
+        .map(quote_oracle_identifier)
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 fn project_schema_safe(

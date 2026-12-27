@@ -29,12 +29,16 @@ use std::{
 };
 use tei_backend::Pool;
 use tei_core::{
+    TextEmbeddingsError,
     download::ST_CONFIG_NAMES,
     tokenization::{EncodingInput, Tokenization},
 };
 
-use tempfile::tempdir;
-use tokenizers::{PostProcessor, Tokenizer};
+use tempfile::{TempDir, tempdir};
+use tokenizers::{PostProcessor, Tokenizer, TruncationDirection};
+
+/// The most tokens the TEI backend runs in one batch.
+pub(crate) const MAX_BATCH_TOKENS: usize = 16384;
 
 pub(crate) fn load_tokenizer(model_root: &Path) -> Result<Tokenizer> {
     tracing::trace!(
@@ -59,6 +63,8 @@ pub(crate) enum LoadedTokenization {
         tokenizer: Tokenizer,
         config: ModelConfig,
         tokenization: Tokenization,
+        /// The longest input, in tokens, that `tokenization` accepts.
+        max_input_length: usize,
     },
     Gemma {
         tokenizer: Tokenizer,
@@ -146,6 +152,8 @@ pub(crate) async fn load_tokenization(
                 }
             }
         };
+        // An input that fits no batch would hold up every request queued behind it.
+        let max_input_length = max_input_length.min(MAX_BATCH_TOKENS);
         let tokenization = Tokenization::new(
             1,
             tokenizer.clone(),
@@ -159,6 +167,7 @@ pub(crate) async fn load_tokenization(
             tokenizer,
             config,
             tokenization,
+            max_input_length,
         })
     })
     .await
@@ -175,6 +184,130 @@ pub(crate) fn position_offset(config: &ModelConfig) -> usize {
         config.pad_token_id + 1
     } else {
         0
+    }
+}
+
+/// Whether a text can have no tokens, because the tokenizer adds none of its own.
+fn adds_no_special_tokens(tokenizer: &Tokenizer) -> bool {
+    tokenizer
+        .get_post_processor()
+        .is_none_or(|p| p.added_tokens(false) == 0)
+}
+
+/// The characters of text, for each token of its limit, that TEI tokenizes. It rejects a longer
+/// text, or, when truncating, cuts it first.
+const CHARACTERS_PER_TOKEN: usize = 250;
+
+/// Whether [`check_input`] has anything to check in `input`.
+pub(crate) fn needs_check(
+    input: &EncodingInput,
+    tokenizer: &Tokenizer,
+    max_input_length: usize,
+) -> bool {
+    match input {
+        EncodingInput::Single(text) => {
+            text.len() > max_input_length * CHARACTERS_PER_TOKEN
+                || adds_no_special_tokens(tokenizer)
+        }
+        EncodingInput::Dual(..) => false,
+        EncodingInput::Ids(_) => true,
+    }
+}
+
+/// `input`, checked to be one the TEI backend embeds as given.
+///
+/// TEI decodes token IDs to text and tokenizes that text again. IDs that come back different, such
+/// as a continuation token on its own, would get the embedding of other tokens, and an input left
+/// with no tokens stops the backend's thread, so both are errors here. IDs to truncate are checked
+/// whole, as TEI truncates them after tokenizing: the part it keeps can start inside a word.
+///
+/// TEI keeps the start of a text it cuts, whichever side it truncates, so this cuts the text on
+/// the side `truncation` names, before TEI would. A cut that keeps only blank text is an error, as
+/// its embedding would say nothing about the input.
+///
+/// Tokenizes, so call it from a thread that may block, for one input at a time.
+///
+/// # Errors
+///
+/// Returns an error if the backend cannot embed `input` as given.
+pub(crate) fn check_input(
+    input: EncodingInput,
+    tokenizer: &Tokenizer,
+    max_input_length: usize,
+    truncation: Option<TruncationDirection>,
+) -> Result<EncodingInput, TextEmbeddingsError> {
+    match input {
+        EncodingInput::Ids(ids) if !ids.is_empty() => {
+            // Enough IDs for any text TEI would tokenize.
+            let limit = match truncation {
+                None => max_input_length,
+                Some(_) => max_input_length * CHARACTERS_PER_TOKEN,
+            };
+            if ids.len() > limit {
+                return Err(TextEmbeddingsError::Validation(format!(
+                    "`inputs` must have less than {limit} tokens. Given: {}",
+                    ids.len()
+                )));
+            }
+            // A few IDs can stand for a very long text, so bound that text before building it.
+            let max_bytes = max_input_length * CHARACTERS_PER_TOKEN;
+            let mut bytes = 0;
+            for id in &ids {
+                let Some(token) = tokenizer.id_to_token(*id) else {
+                    return Err(TextEmbeddingsError::Validation(format!(
+                        "`inputs` has token ID {id}, which is not in the model's vocabulary"
+                    )));
+                };
+                bytes += token.len();
+                if bytes > max_bytes {
+                    return Err(TextEmbeddingsError::Validation(format!(
+                        "`inputs` has token IDs for more than {max_bytes} bytes of text"
+                    )));
+                }
+            }
+            let text = tokenizer.decode(&ids, false)?;
+            if tokenizer.encode_fast(text, false)?.get_ids() != ids {
+                return Err(TextEmbeddingsError::Validation(
+                    "`inputs` has token IDs this model cannot embed as given. Send the text instead"
+                        .to_string(),
+                ));
+            }
+            Ok(EncodingInput::Ids(ids))
+        }
+        EncodingInput::Single(mut text) if !text.is_empty() => {
+            let limit = max_input_length * CHARACTERS_PER_TOKEN;
+            if text.len() > limit && text.chars().count() > limit {
+                match truncation {
+                    // TEI rejects it without tokenizing it.
+                    None => return Ok(EncodingInput::Single(text)),
+                    Some(TruncationDirection::Right) => {
+                        if let Some((end, _)) = text.char_indices().nth(limit) {
+                            text.truncate(end);
+                        }
+                    }
+                    Some(TruncationDirection::Left) => {
+                        if let Some((last, c)) = text.char_indices().rev().nth(limit) {
+                            text.drain(..last + c.len_utf8());
+                        }
+                    }
+                }
+                if text.trim().is_empty() {
+                    return Err(TextEmbeddingsError::Empty(
+                        "`inputs` is blank in the part that `truncate` keeps".to_string(),
+                    ));
+                }
+            }
+            if adds_no_special_tokens(tokenizer)
+                && tokenizer.encode_fast(text.as_str(), true)?.is_empty()
+            {
+                return Err(TextEmbeddingsError::Empty(
+                    "`inputs` has no tokens".to_string(),
+                ));
+            }
+            Ok(EncodingInput::Single(text))
+        }
+        // TEI rejects an empty text or list of IDs.
+        input => Ok(input),
     }
 }
 
@@ -294,11 +427,17 @@ pub(crate) fn max_seq_length_from_st_config(
     Ok(None)
 }
 
-/// Create a temporary directory with the provided files softlinked into the base folder (i.e not nested). The files are linked with to names defined in the hashmap, as keys.
+/// Creates a temporary directory that holds a link to each file, under the name its key gives
+/// (never nested), and returns it. Dropping the [`TempDir`] removes the links, never the files
+/// they point at, so keep it until the model has loaded.
+///
+/// # Errors
+///
+/// Returns an error that names the file when one cannot be read.
 ///
 /// Example:
 ///
-/// ```rust
+/// ```rust,no_run
 /// use std::collections::HashMap;
 /// use std::path::PathBuf;
 /// use llms::embeddings::candle::link_files_into_tmp_dir;
@@ -313,36 +452,47 @@ pub(crate) fn max_seq_length_from_st_config(
 /// ```
 ///
 #[expect(clippy::implicit_hasher)]
-pub fn link_files_into_tmp_dir(files: HashMap<String, PathBuf>) -> Result<PathBuf> {
+pub fn link_files_into_tmp_dir(files: HashMap<String, PathBuf>) -> Result<TempDir> {
     let temp_dir = tempdir()
         .boxed()
-        .context(FailedToInstantiateEmbeddingModelSnafu)?
-        .keep();
+        .context(FailedToInstantiateEmbeddingModelSnafu)?;
 
     for (name, file) in files {
-        let Ok(abs_path) = path::absolute(&file) else {
-            return Err(Error::FailedToCreateEmbedding {
-                source: format!(
-                    "Failed to get absolute path of provided file: {}",
-                    file.to_string_lossy()
-                )
-                .into(),
-            });
-        };
-
-        // Hard link so windows can handle it without developer mode.
-        std::fs::hard_link(abs_path, temp_dir.join(name))
-            .boxed()
-            .context(FailedToInstantiateEmbeddingModelSnafu)?;
+        path::absolute(&file)
+            .and_then(|file| {
+                // A symbolic link to an unreadable file succeeds, so read the file here, where
+                // its path is known.
+                if !fs::File::open(&file)?.metadata()?.is_file() {
+                    return Err(std::io::Error::other("not a file"));
+                }
+                link_file(&file, &temp_dir.path().join(name))
+            })
+            .map_err(|e| Error::FailedToInstantiateEmbeddingModel {
+                source: format!("Cannot read '{}': {e}", file.display()).into(),
+            })?;
     }
 
     Ok(temp_dir)
 }
 
-/// Async wrapper around [`link_files_into_tmp_dir`] that runs the synchronous
-/// hard-linking filesystem I/O on a blocking thread, so it never stalls a Tokio
+/// A symbolic link reaches a file on another filesystem, such as a mounted volume, and a file
+/// this process may read but not own; a hard link reaches neither.
+#[cfg(unix)]
+fn link_file(file: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(file, link)
+}
+
+/// Windows needs developer mode for a symbolic link, so this makes a hard link, or a copy when
+/// the file is on another volume.
+#[cfg(not(unix))]
+fn link_file(file: &Path, link: &Path) -> std::io::Result<()> {
+    fs::hard_link(file, link).or_else(|_| fs::copy(file, link).map(|_| ()))
+}
+
+/// Async wrapper around [`link_files_into_tmp_dir`] that runs its synchronous
+/// filesystem I/O on a blocking thread, so it never stalls a Tokio
 /// worker thread (and `/health`) during model registration.
-pub async fn link_files_into_tmp_dir_blocking(files: HashMap<String, PathBuf>) -> Result<PathBuf> {
+pub async fn link_files_into_tmp_dir_blocking(files: HashMap<String, PathBuf>) -> Result<TempDir> {
     tokio::task::spawn_blocking(move || link_files_into_tmp_dir(files))
         .await
         .boxed()
@@ -400,11 +550,59 @@ pub(crate) fn pool_from_str(p: &str) -> Option<Pool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PoolConfig, TeiWeights, load_tokenizer, tei_files};
+    use super::{PoolConfig, TeiWeights, link_files_into_tmp_dir, load_tokenizer, tei_files};
+    use std::{collections::HashMap, fs, path::PathBuf};
     use tei_backend::Pool;
     use tempfile::tempdir;
     use tokenizers::models::bpe::BPE;
     use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
+
+    /// The Hugging Face cache and Kubernetes volumes present a file as a relative link, which
+    /// reads as the file's contents only from the directory it is in.
+    #[cfg(unix)]
+    #[test]
+    fn linked_files_read_as_the_files_they_link_to_until_dropped() {
+        let source = tempdir().expect("source directory");
+        fs::create_dir(source.path().join("blobs")).expect("blobs directory");
+        fs::write(source.path().join("blobs/abc"), "weights").expect("write weights");
+        let weights = source.path().join("model.safetensors");
+        std::os::unix::fs::symlink("blobs/abc", &weights).expect("relative link");
+
+        let files = HashMap::from([("pytorch_model.bin".to_string(), weights.clone())]);
+        let linked = link_files_into_tmp_dir(files).expect("link the file");
+        let root = linked.path().to_path_buf();
+        assert_eq!(
+            fs::read_to_string(root.join("pytorch_model.bin")).expect("read through the link"),
+            "weights"
+        );
+
+        drop(linked);
+        assert!(!root.exists(), "{} is left behind", root.display());
+        assert_eq!(
+            fs::read_to_string(&weights).expect("the source is still there"),
+            "weights"
+        );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_linked_is_named() {
+        let source = tempdir().expect("source directory");
+        for (path, cause) in [
+            (source.path().join("absent.json"), "(os error 2)"),
+            (source.path().to_path_buf(), "not a file"),
+        ] {
+            let files: HashMap<String, PathBuf> =
+                HashMap::from([("config.json".to_string(), path.clone())]);
+            let error = link_files_into_tmp_dir(files)
+                .expect_err("not a readable file")
+                .to_string();
+            assert!(
+                error.contains(&format!("Cannot read '{}': ", path.display()))
+                    && error.ends_with(cause),
+                "{error}"
+            );
+        }
+    }
 
     /// The files `text-embeddings-inference` would read, from what a repository holds.
     #[test]
