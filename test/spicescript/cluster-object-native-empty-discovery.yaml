@@ -66,9 +66,8 @@ steps:
   - wait-metric: { name: scheduler_partition_discovery_duration_ms_count, increases: true, since: refilled, timeout: 60s }
   - mark-metrics: refilled2
   - wait-metric: { name: scheduler_partition_discovery_duration_ms_count, increases: true, since: refilled2, timeout: 60s }
-  - query: SELECT count(*) AS n FROM acct
-    expect: { rows: [['100']] }
-    eventually: 30s
+  # No query here: a query over the listed partitions would record them as the
+  # table's complete set and hide what the empty listing left behind.
 
   # Every executor dies without a shutdown message.
   - kill-executor: 0

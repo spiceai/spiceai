@@ -1638,10 +1638,12 @@ impl LoadGate<'_> {
     /// so a query reads that complete set while the partitions added since
     /// load. A partition of that set that was removed or is no longer loaded
     /// means the rows it held may now be in a partition that has not loaded.
+    /// After discovery listed no partition, the executors may still hold rows
+    /// that any partition listed since can hold, so none is skipped.
     fn can_skip(&self, covered: &HashSet<PartitionKey>) -> bool {
         self.coverage
             .and_then(|coverage| coverage.last_complete.as_ref())
-            .is_some_and(|complete| complete.is_subset(covered))
+            .is_some_and(|complete| !complete.is_empty() && complete.is_subset(covered))
     }
 }
 
@@ -2066,15 +2068,13 @@ fn get_partitions_from_store(
                     ),
                     Vec::new(),
                 )],
-                complete: None,
+                complete: Some(HashSet::new()),
             });
         }
         tracing::debug!("No partitions required for table {table}");
-        // An empty discovery says nothing about the rows the executors hold, so
-        // it is not a complete set later partitions may be skipped against.
         return Ok(Routed {
             providers: Vec::new(),
-            complete: None,
+            complete: gate.map(|_| HashSet::new()),
         });
     }
 
@@ -4099,6 +4099,52 @@ mod tests {
             );
             assert!(runtime_datafusion::error::is_partitions_unavailable(&error));
         }
+    }
+
+    /// A complete set read before discovery listed no partition is not one a
+    /// later partition may be skipped against: the rows it held may be there.
+    #[tokio::test]
+    async fn a_complete_set_from_before_an_empty_discovery_is_not_skipped_against() {
+        let registry = make_registry().await;
+        ready_executor(&registry, "executor-1", "").await;
+        let table = seed_assigned(&registry, &["executor-1"]).await;
+        registry.set_loaded_partitions(
+            &table,
+            HashMap::from([("executor-1".to_string(), loaded("", &[0]))]),
+        );
+        registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
+            .expect("the whole table is loaded");
+
+        let store = registry.accelerations_partition_store();
+        let expressions = ["bucket(2, id)".to_string()];
+        store
+            .apply_discovery(&table, &expressions, &[], &[bucket(0)])
+            .await
+            .expect("discover no partition");
+        registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
+            .expect("the empty listing resolves");
+
+        store
+            .apply_discovery(&table, &expressions, &[bucket(0), bucket(1)], &[])
+            .await
+            .expect("discover partitions");
+        for partition in [bucket(0), bucket(1)] {
+            store
+                .assign_partition(&table, &partition, "executor-1")
+                .await
+                .expect("assign partition");
+        }
+        let error = registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
+            .expect_err("the new partition has not loaded");
+        assert!(
+            error
+                .to_string()
+                .contains("no ready executor serves 1 of its 2 partitions"),
+            "unexpected error: {error}"
+        );
     }
 
     /// Partitions an earlier process of the executor reported loaded do not
