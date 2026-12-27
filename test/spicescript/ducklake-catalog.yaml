@@ -239,6 +239,8 @@ steps:
   # A transaction could not undo a dropped table, so it does not start.
   - query: BEGIN; DROP TABLE rw.other.orders; SELECT 1/0; COMMIT;
     expect-error: transactions do not support CREATE or DROP in a DuckLake catalog
+  - query: PREPARE gone AS DROP TABLE rw.other.orders
+    expect-error: CREATE and DROP in a DuckLake catalog cannot be prepared
   - query: SELECT "x y", v FROM rw.other.orders
     expect: { rows: [[seven, '7']] }
 
