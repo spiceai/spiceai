@@ -40,6 +40,7 @@ use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{DFSchema, ScalarValue};
 use datafusion_datasource::PartitionedFile;
+use datafusion_expr::ColumnarValue;
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::utils::split_conjunction_owned;
 use datafusion_physical_expr::expressions as phys_expr;
@@ -53,6 +54,7 @@ use std::sync::{Arc, LazyLock};
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
+use vortex::dtype::DType;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex_datafusion::DefaultExpressionConvertor;
 use vortex_datafusion::ExpressionConvertor;
@@ -399,8 +401,8 @@ impl CayenneDeletionSink {
 
         // Plan the filter once - all tables share the same schema.
         let position_filter = self.position_filter()?;
-        // Planned at the first data file written without a column the pushed
-        // conjuncts read.
+        // Planned at the first data file whose scan is not asked the pushed
+        // conjuncts.
         let every_conjunct = EveryConjunct::default();
 
         for (table_index, table) in tables.iter().enumerate() {
@@ -691,8 +693,9 @@ impl CayenneDeletionSink {
     /// with the filter pushed to the scan for chunk-level pruning. Already-deleted rows
     /// (from the cache) are excluded via a selection, so only NEW deletions are returned.
     ///
-    /// A file written without a column the pushed conjuncts read has nothing pushed
-    /// into its scan: its rows are asked `every_conjunct`
+    /// A file whose scan is not asked the pushed conjuncts
+    /// ([`PushedConjuncts::are_asked_of_the_rows_of`]) has nothing pushed into its
+    /// scan: its rows are asked `every_conjunct`
     /// ([`Self::every_conjunct_asked_of_rows`]).
     ///
     /// # Returns
@@ -734,7 +737,7 @@ impl CayenneDeletionSink {
                 table: table_name.clone(),
                 source: Box::new(e),
             })?;
-        if pushed.read_a_column_not_in(vxf.dtype()) {
+        if pushed.are_asked_of_the_rows_of(vxf.dtype()) {
             let every_conjunct = every_conjunct.planned_for(self).await?;
             let matches = self
                 .filter_matches_in_file(file, vortex_session, &vxf, every_conjunct)
@@ -830,9 +833,9 @@ impl CayenneDeletionSink {
         let df_schema = DFSchema::try_from(self.schema.as_ref().clone())?;
         let convertor = DefaultExpressionConvertor::default();
         let execution_props = ExecutionProps::new();
-        let mut pushed = Vec::new();
-        let mut pushed_reads: Vec<String> = Vec::new();
+        let mut pushed = PushedConjuncts::default();
         let mut rest = Vec::new();
+        let vortex_session = VortexSession::default();
         for conjunct in self.coerced_conjuncts(&df_schema)? {
             let physical = create_physical_expr(
                 &conjunct,
@@ -849,20 +852,11 @@ impl CayenneDeletionSink {
             };
             match expression {
                 Some(expression) => {
-                    for column in conjunct.column_refs() {
-                        if !pushed_reads.contains(&column.name) {
-                            pushed_reads.push(column.name.clone());
-                        }
-                    }
-                    pushed.push(expression);
+                    pushed.push(&conjunct, expression, self.schema.as_ref(), &vortex_session)
                 }
                 None => rest.push(conjunct),
             }
         }
-        let pushed = PushedConjuncts {
-            expression: pushed.into_iter().reduce(vortex::expr::and),
-            reads: pushed_reads,
-        };
         // The shown filter is asked of the rows the delete matched, and is no
         // part of what selects them: it goes into no scan.
         let shown = self.coerced_shown_filter()?;
@@ -921,25 +915,32 @@ impl CayenneDeletionSink {
             schema,
             filters,
             shown,
+            every_conjunct: false,
         })
     }
 
-    /// The delete's filters for a data file written without a column its pushed
-    /// conjuncts read: a column the table gained afterwards. Nothing goes into that
-    /// file's scan, which cannot evaluate a conjunct on a column the file does not
-    /// have. `DataFusion` evaluates every conjunct over the file's rows, which read
-    /// the column as NULL, as a scan of the table does.
+    /// The delete's filters for a data file whose scan is not asked its pushed
+    /// conjuncts: one written without a column they read, which the table gained
+    /// afterwards, or one that stores a column they compare as another type, which
+    /// was widened afterwards. Nothing goes into that file's scan, which cannot
+    /// evaluate a conjunct on a column the file does not have, or compare a column
+    /// of another type. `DataFusion` evaluates every conjunct over the file's rows,
+    /// which read an added column as NULL and a widened one as the table's type, as
+    /// a scan of the table does.
     ///
     /// Asking the rows only the conjuncts Vortex cannot express would match rows a
     /// pushed conjunct is not TRUE for.
     fn every_conjunct_asked_of_rows(&self) -> crate::provider::Result<DataFusionPositionFilter> {
         let df_schema = DFSchema::try_from(self.schema.as_ref().clone())?;
         let conjuncts = self.coerced_conjuncts(&df_schema)?;
-        self.asked_of_rows(
-            PushedConjuncts::default(),
-            &conjuncts,
-            self.coerced_shown_filter()?.as_ref(),
-        )
+        Ok(DataFusionPositionFilter {
+            every_conjunct: true,
+            ..self.asked_of_rows(
+                PushedConjuncts::default(),
+                &conjuncts,
+                self.coerced_shown_filter()?.as_ref(),
+            )?
+        })
     }
 
     /// The file-local positions of the rows of one data file that `filter` matches,
@@ -954,9 +955,9 @@ impl CayenneDeletionSink {
     /// them. A column of its that the file was written without is NULL in every
     /// row, as a scan of the table reads it.
     ///
-    /// A file written without a column the pushed conjuncts read is asked
-    /// `every_conjunct` in place of `filter`
-    /// ([`Self::every_conjunct_asked_of_rows`]).
+    /// A file whose scan is not asked the pushed conjuncts
+    /// ([`PushedConjuncts::are_asked_of_the_rows_of`]) is asked `every_conjunct` in
+    /// place of `filter` ([`Self::every_conjunct_asked_of_rows`]).
     async fn scan_file_for_filter_matches(
         &self,
         file: &ObjectMeta,
@@ -972,7 +973,7 @@ impl CayenneDeletionSink {
                 table: self.table_metadata.table_name.clone(),
                 source: Box::new(e),
             })?;
-        let filter = if filter.pushed.read_a_column_not_in(vxf.dtype()) {
+        let filter = if filter.pushed.are_asked_of_the_rows_of(vxf.dtype()) {
             every_conjunct.planned_for(self).await?
         } else {
             filter
@@ -981,8 +982,13 @@ impl CayenneDeletionSink {
             .await
     }
 
-    /// [`Self::scan_file_for_filter_matches`] for the open data file `vxf`, which has
-    /// every column the pushed conjuncts of `filter` read.
+    /// [`Self::scan_file_for_filter_matches`] for the open data file `vxf`, whose
+    /// scan is asked the pushed conjuncts of `filter`.
+    ///
+    /// When `filter` is every conjunct of the delete, a column a conjunct reads is
+    /// cast to the table's type as a scan casts it: a value that type cannot hold
+    /// is an error, which refuses the delete before it removes a row. Read as NULL,
+    /// such a value would decide which rows the delete removes.
     async fn filter_matches_in_file(
         &self,
         file: &ObjectMeta,
@@ -1089,6 +1095,19 @@ impl CayenneDeletionSink {
         )));
         let batch_schema = Arc::new(Schema::new(fields));
 
+        // The columns that decide which rows the delete removes, where every
+        // conjunct is asked of the rows.
+        let cast_as_a_scan_casts: std::collections::HashSet<usize> = if filter.every_conjunct {
+            filter
+                .filters
+                .iter()
+                .flat_map(datafusion_physical_expr::utils::collect_columns)
+                .map(|column| column.index())
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+
         let mut matching_positions: Vec<u64> = Vec::new();
         let mut shown_positions = filter
             .shown
@@ -1117,7 +1136,7 @@ impl CayenneDeletionSink {
                 })?;
 
             let mut columns = Vec::with_capacity(batch_schema.fields().len());
-            for field in batch_schema.fields() {
+            for (place, field) in batch_schema.fields().iter().enumerate() {
                 if not_in_file.contains(&field.name().as_str()) {
                     columns.push(arrow::array::new_null_array(field.data_type(), rows.len()));
                     continue;
@@ -1132,8 +1151,15 @@ impl CayenneDeletionSink {
                         ),
                     })?;
                 // The file can hold a column in another Arrow type than the table's
-                // (a string as `Utf8View`, say); the filters were planned for the table's.
-                columns.push(arrow::compute::cast(column, field.data_type())?);
+                // (a string as `Utf8View`, say, or the narrow type of a column widened
+                // since); the filters were planned for the table's.
+                columns.push(if cast_as_a_scan_casts.contains(&place) {
+                    ColumnarValue::Array(Arc::clone(column))
+                        .cast_to(field.data_type(), None)?
+                        .into_array(rows.len())?
+                } else {
+                    arrow::compute::cast(column, field.data_type())?
+                });
             }
             let batch = RecordBatch::try_new_with_options(
                 Arc::clone(&batch_schema),
@@ -1901,28 +1927,92 @@ enum PositionFilter {
 struct PushedConjuncts {
     /// The conjuncts joined by `AND`; `None` when there are none.
     expression: Option<vortex::expr::Expression>,
-    /// The columns the conjuncts read.
-    reads: Vec<String>,
+    /// The columns the conjuncts read, each with the table's type for it:
+    /// the type the conjuncts were built for. A column whose type Vortex has
+    /// no type for has none.
+    reads: Vec<(String, Option<DType>)>,
+}
+
+/// How a data file stores the columns the pushed conjuncts of a delete read.
+#[derive(Debug, PartialEq)]
+enum StoredColumns {
+    /// Each as the table has it.
+    AsTheTable,
+    /// Each is there, and one at least as another type than the table's: a
+    /// column widened since the file was written.
+    AsAnotherType,
+    /// One at least is not there: a column added since the file was written.
+    Missing,
 }
 
 impl PushedConjuncts {
-    /// Whether a data file of the type `file` was written without a column the
-    /// conjuncts read. Such a file's scan cannot evaluate them.
-    fn read_a_column_not_in(&self, file: &vortex::dtype::DType) -> bool {
-        file.as_struct_fields_opt().is_some_and(|stored| {
-            reads_a_column_not_stored(&self.reads, |column| {
-                stored
-                    .names()
-                    .iter()
-                    .any(|stored| stored.as_ref() == column)
-            })
-        })
+    /// Records `conjunct`, which goes into a file's scan as `expression`.
+    fn push(
+        &mut self,
+        conjunct: &datafusion_expr::Expr,
+        expression: vortex::expr::Expression,
+        table: &Schema,
+        vortex_session: &VortexSession,
+    ) {
+        for column in conjunct.column_refs() {
+            if self.reads.iter().any(|(read, _)| read == &column.name) {
+                continue;
+            }
+            let table_type = table
+                .field_with_name(&column.name)
+                .ok()
+                .and_then(|field| vortex_session.arrow().from_arrow_field(field).ok());
+            self.reads.push((column.name.clone(), table_type));
+        }
+        self.expression = Some(match self.expression.take() {
+            Some(pushed) => vortex::expr::and(pushed, expression),
+            None => expression,
+        });
+    }
+
+    /// Whether the rows of a data file of the type `file` are asked every
+    /// conjunct of the delete, in place of the file's scan being asked these.
+    ///
+    /// They are when the file was written without a column these read. They
+    /// are also when the file stores one as another type than the table's and
+    /// these do not bind to the file's types, as a comparison of a column
+    /// widened since does not. Conjuncts that bind to such a file go into its
+    /// scan whole: a test for NULL asks the same of either type.
+    ///
+    /// A file that stores every column these read as the table has it is not
+    /// asked of its rows on these grounds: an error of its scan stays that
+    /// error.
+    fn are_asked_of_the_rows_of(&self, file: &DType) -> bool {
+        let Some(stored) = file.as_struct_fields_opt() else {
+            return false;
+        };
+        match stored_columns(&self.reads, |column| stored.field(column)) {
+            StoredColumns::AsTheTable => false,
+            StoredColumns::Missing => true,
+            StoredColumns::AsAnotherType => self
+                .expression
+                .as_ref()
+                .is_some_and(|pushed| pushed.bind(file).is_err()),
+        }
     }
 }
 
-/// Whether `reads` names a column that `stores` does not answer for.
-fn reads_a_column_not_stored(reads: &[String], stores: impl Fn(&str) -> bool) -> bool {
-    reads.iter().any(|column| !stores(column))
+/// How a file stores the columns of `reads`, each named with the table's type
+/// for it. `stored` gives the file's type for a column, or none. Whether a
+/// type takes NULL makes no difference.
+fn stored_columns(
+    reads: &[(String, Option<DType>)],
+    stored: impl Fn(&str) -> Option<DType>,
+) -> StoredColumns {
+    let mut how = StoredColumns::AsTheTable;
+    for (column, table) in reads {
+        match (stored(column), table) {
+            (None, _) => return StoredColumns::Missing,
+            (Some(stored), Some(table)) if stored.eq_ignore_nullability(table) => {}
+            (Some(_), _) => how = StoredColumns::AsAnotherType,
+        }
+    }
+    how
 }
 
 /// [`CayenneDeletionSink::every_conjunct_asked_of_rows`], planned once for a
@@ -1954,6 +2044,10 @@ struct DataFusionPositionFilter {
     filters: Vec<Arc<dyn PhysicalExpr>>,
     /// The delete's shown filter, planned against `schema`.
     shown: Option<ShownRows>,
+    /// Whether `filters` are every conjunct of the delete, for a file whose scan
+    /// is not asked the pushed ones. The columns they read are then cast to the
+    /// table's types as a scan casts them.
+    every_conjunct: bool,
 }
 
 /// The rows of one data file a position delete matched.
@@ -2507,29 +2601,156 @@ mod tests {
 
     // ── build_vortex_filter integration ─────────────────────────────────
 
-    /// A data file of `id` and `v` keeps the pushed conjuncts of a delete unless they
-    /// read a column the file was written without.
+    /// How a data file that stores `id` as a 64-bit integer and `v` as a 32-bit
+    /// one stores the columns the pushed conjuncts of a delete read.
     #[test]
-    fn a_file_keeps_the_pushed_conjuncts_unless_they_read_a_column_it_was_written_without() {
-        let stores = |column: &str| ["id", "v"].contains(&column);
-        let reads =
-            |columns: &[&str]| -> Vec<String> { columns.iter().map(ToString::to_string).collect() };
-        for (pushed, not_stored) in [
-            (reads(&[]), false),
-            (reads(&["id"]), false),
-            (reads(&["id", "v"]), false),
-            (reads(&["w"]), true),
-            (reads(&["id", "w"]), true),
-            (reads(&["w", "id"]), true),
+    fn a_file_stores_the_columns_pushed_conjuncts_read_as_the_table_or_otherwise() {
+        use vortex::dtype::{Nullability, PType};
+
+        let int = |ptype, nullability| Some(DType::Primitive(ptype, nullability));
+        let stored = |column: &str| match column {
+            "id" => int(PType::I64, Nullability::Nullable),
+            "v" => int(PType::I32, Nullability::Nullable),
+            _ => None,
+        };
+        let reads = |columns: &[(&str, Option<DType>)]| -> Vec<(String, Option<DType>)> {
+            columns
+                .iter()
+                .map(|(column, table)| ((*column).to_string(), table.clone()))
+                .collect()
+        };
+        let id = ("id", int(PType::I64, Nullability::Nullable));
+        let narrow_v = ("v", int(PType::I32, Nullability::Nullable));
+        let wide_v = ("v", int(PType::I64, Nullability::Nullable));
+        let w = ("w", int(PType::I64, Nullability::Nullable));
+        for (pushed, how) in [
+            (reads(&[]), StoredColumns::AsTheTable),
+            (reads(&[id.clone()]), StoredColumns::AsTheTable),
+            (
+                reads(&[id.clone(), narrow_v.clone()]),
+                StoredColumns::AsTheTable,
+            ),
+            // Whether a type takes NULL is no part of the comparison.
+            (
+                reads(&[("id", int(PType::I64, Nullability::NonNullable))]),
+                StoredColumns::AsTheTable,
+            ),
+            // A column the file was written without.
+            (reads(&[w.clone()]), StoredColumns::Missing),
+            (reads(&[id.clone(), w.clone()]), StoredColumns::Missing),
+            (reads(&[w.clone(), id.clone()]), StoredColumns::Missing),
             // A column's name is matched exactly, as the file's scan matches it.
-            (reads(&["ID"]), true),
+            (
+                reads(&[("ID", int(PType::I64, Nullability::Nullable))]),
+                StoredColumns::Missing,
+            ),
+            // A column the table has as a wider type than the file stores.
+            (reads(&[wide_v.clone()]), StoredColumns::AsAnotherType),
+            (
+                reads(&[id.clone(), wide_v.clone()]),
+                StoredColumns::AsAnotherType,
+            ),
+            (
+                reads(&[wide_v.clone(), id.clone()]),
+                StoredColumns::AsAnotherType,
+            ),
+            // A column whose type in the table Vortex has no type for.
+            (reads(&[("id", None)]), StoredColumns::AsAnotherType),
+            // A missing column decides, wherever it is named.
+            (reads(&[wide_v.clone(), w.clone()]), StoredColumns::Missing),
+            (reads(&[w, wide_v]), StoredColumns::Missing),
         ] {
             assert_eq!(
-                reads_a_column_not_stored(&pushed, stores),
-                not_stored,
+                stored_columns(&pushed, stored),
+                how,
                 "pushed conjuncts that read {pushed:?}"
             );
         }
+    }
+
+    /// The table has `id`, `v` and `w` as 64-bit integers. A data file stores
+    /// `id` so and `v` as a 32-bit integer, and was written without `w`. Its rows
+    /// are asked every conjunct of a delete when the pushed conjuncts read `w`,
+    /// or compare `v`: a comparison does not bind to the narrower type. Pushed
+    /// conjuncts that bind to the file go into its scan whole, a test of `v` for
+    /// NULL among them, alone, negated or in an `OR`.
+    #[test]
+    fn the_rows_of_a_file_are_asked_when_its_scan_cannot_be_asked_the_pushed_conjuncts() {
+        use datafusion_expr::{Expr, col, lit, not};
+        use vortex::expr::{eq, get_item, root};
+
+        let int64 = |name: &str| Field::new(name, DataType::Int64, true);
+        let table = Schema::new(vec![int64("id"), int64("v"), int64("w")]);
+        let file = Schema::new(vec![int64("id"), Field::new("v", DataType::Int32, true)]);
+        let df_schema = DFSchema::try_from(table.clone()).expect("the table's schema");
+        let vortex_session = VortexSession::default();
+        let file_type = vortex_session
+            .arrow()
+            .from_arrow_schema(&file)
+            .expect("the file's type");
+        let pushed = |conjuncts: &[Expr]| {
+            let mut pushed = PushedConjuncts::default();
+            for conjunct in conjuncts {
+                let expression = build_vortex_filter(std::slice::from_ref(conjunct), &df_schema)
+                    .expect("a filter Vortex takes")
+                    .expect("an expression");
+                pushed.push(conjunct, expression, &table, &vortex_session);
+            }
+            pushed
+        };
+        let one = || lit(1_i64);
+        let cases: [(Vec<Expr>, bool); 18] = [
+            (vec![], false),
+            // Columns the file stores as the table has them.
+            (vec![col("id").eq(one())], false),
+            (vec![col("id").is_null()], false),
+            // A column the file was written without, whatever is asked of it.
+            (vec![col("w").eq(one())], true),
+            (vec![col("w").is_null()], true),
+            (vec![col("id").eq(one()), col("w").is_not_null()], true),
+            // A comparison of the column the file stores as a narrower type.
+            (vec![col("v").eq(one())], true),
+            (vec![col("id").eq(one()), col("v").gt(one())], true),
+            (vec![col("v").lt(one()), col("id").eq(one())], true),
+            (vec![col("v").lt(one()).or(col("id").eq(one()))], true),
+            // A test of that column for NULL binds to the narrower type.
+            (vec![col("v").is_null()], false),
+            (vec![col("v").is_not_null()], false),
+            (vec![not(col("v").is_null())], false),
+            (vec![col("v").is_null().or(col("id").eq(one()))], false),
+            (vec![col("id").eq(one()), col("v").is_null()], false),
+            // Beside a comparison of the same column, it is asked of the rows.
+            (vec![col("v").is_null(), col("v").lt(one())], true),
+            (vec![col("v").lt(one()), col("v").is_not_null()], true),
+            (vec![col("v").is_not_null().and(col("v").lt(one()))], true),
+        ];
+        for (conjuncts, asked_of_rows) in cases {
+            assert_eq!(
+                pushed(&conjuncts).are_asked_of_the_rows_of(&file_type),
+                asked_of_rows,
+                "pushed conjuncts {conjuncts:?}"
+            );
+        }
+
+        // Conjuncts that do not bind to a file which stores every column they
+        // read as the table has it stay in its scan: the scan's error is not
+        // turned into a reading of the rows.
+        let int32_one = vortex::expr::lit(1_i32);
+        let unbindable = PushedConjuncts {
+            expression: Some(eq(get_item("id", root()), int32_one)),
+            reads: vec![(
+                "id".to_string(),
+                vortex_session.arrow().from_arrow_field(&int64("id")).ok(),
+            )],
+        };
+        assert!(
+            unbindable
+                .expression
+                .as_ref()
+                .is_some_and(|pushed| pushed.bind(&file_type).is_err()),
+            "a comparison of a 64-bit column with a 32-bit literal binds"
+        );
+        assert!(!unbindable.are_asked_of_the_rows_of(&file_type));
     }
 
     #[test]

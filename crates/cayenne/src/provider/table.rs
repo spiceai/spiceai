@@ -110873,10 +110873,6 @@ mod tests {
     /// for a filter on `w`, which it stores as the table does; a table whose
     /// committed state names its files recorded the first file's statistics
     /// under the schema before the widening, and reads it for every filter.
-    ///
-    /// The filters on `v` run on the keyed tables only: a table with no key
-    /// does not delete by a filter on a column one of its files stores as
-    /// another type.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delete_reads_a_file_that_stores_a_filter_column_as_another_type() {
         use arrow::array::{Int32Array, Int64Array};
@@ -110947,9 +110943,6 @@ mod tests {
                     (col("v").eq(lit(7_i64)), 7, (1, 1), (1, 1)),
                 ];
                 for (filter, id, listed, committed) in deletes {
-                    if !keyed && filter.column_refs().iter().any(|column| column.name == "v") {
-                        continue;
-                    }
                     provider.take_delete_scan_files();
                     let plan = provider
                         .delete_from(&ctx.state(), vec![filter.clone()])
