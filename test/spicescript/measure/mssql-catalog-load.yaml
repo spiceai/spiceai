@@ -1,0 +1,82 @@
+name: mssql-catalog-load
+duration: 240s
+tags: [long]
+description: >
+  Measures what a SQL Server catalog sends on each refresh, how many connections it opens, and what one blocked table does to the others.
+sources:
+  mssql:
+    kind: docker
+    image: mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04
+    ports: [1433]
+    env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: '1StrongPwd!!' }
+    ready: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q 'SELECT 1'
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mssql-catalog-load
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  catalogs:
+    - from: mssql
+      name: ms
+      params:
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: u_${sources.mssql.namespace}
+        mssql_password: 'Reader!Pwd1'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+steps:
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b <<'SQL'
+        CREATE DATABASE [${sources.mssql.namespace}];
+        GO
+        USE [${sources.mssql.namespace}];
+        GO
+        CREATE SCHEMA b;
+        GO
+        CREATE TABLE t1 (id INT PRIMARY KEY); INSERT INTO t1 VALUES (1);
+        CREATE TABLE t2 (id INT PRIMARY KEY); INSERT INTO t2 VALUES (2);
+        CREATE TABLE t3 (id INT PRIMARY KEY); INSERT INTO t3 VALUES (3);
+        CREATE TABLE b.x (id INT);
+        CREATE LOGIN [u_${sources.mssql.namespace}] WITH PASSWORD = 'Reader!Pwd1', CHECK_POLICY = OFF;
+        CREATE USER [u_${sources.mssql.namespace}] FOR LOGIN [u_${sources.mssql.namespace}];
+        GRANT SELECT ON SCHEMA::dbo TO [u_${sources.mssql.namespace}];
+        GRANT SELECT ON SCHEMA::b TO [u_${sources.mssql.namespace}];
+        GO
+        SQL
+  - start: {}
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -W -Q "SET NOCOUNT ON; SELECT 'MEASURE sessions', status, COUNT(*) n FROM sys.dm_exec_sessions WHERE login_name = 'u_${sources.mssql.namespace}' GROUP BY status"
+        exit 1
+  - sleep: 130s
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -W -d '${sources.mssql.namespace}' -Q "SET NOCOUNT ON; SELECT 'MEASURE statements', s.execution_count n, DATEDIFF(ms, s.creation_time, s.last_execution_time) span_ms, LEFT(REPLACE(t.text, CHAR(10), ' '), 150) q FROM sys.dm_exec_query_stats s CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) t WHERE t.text LIKE '%INFORMATION_SCHEMA%' AND t.text NOT LIKE '%MEASURE%'; SELECT 'MEASURE max_user_connections', value_in_use FROM sys.configurations WHERE name = 'user connections'"
+        exit 1
+  - query: SELECT * FROM ms.dbo.t2
+    expect: { rows: [['2']] }
+  # One table locked for 100 seconds, as a long ALTER or bulk load does.
+  - source-exec:
+      mssql: |
+        nohup /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -d '${sources.mssql.namespace}' -Q "BEGIN TRAN; SELECT COUNT(*) FROM t1 WITH (TABLOCKX, HOLDLOCK); WAITFOR DELAY '00:01:40'; COMMIT" >/dev/null 2>&1 &
+        sleep 2
+  - background: { id: blocked, query: 'SELECT id FROM ms.dbo.t1', concurrency: 14, every: 1s }
+  - sleep: 5s
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -W -Q "SET NOCOUNT ON; SELECT 'MEASURE sessions', status, COUNT(*) n FROM sys.dm_exec_sessions WHERE login_name = 'u_${sources.mssql.namespace}' GROUP BY status"
+        exit 1
+  - query: SELECT id FROM ms.dbo.t2
+    expect-error: print
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+  - sleep: 75s
+  - stop-background: blocked
+  - query: SELECT id + 0 AS id FROM ms.dbo.t2
+    expect: { rows: [['2']] }
+    eventually: 90s
+  - assert-log: { contains: [print] }
