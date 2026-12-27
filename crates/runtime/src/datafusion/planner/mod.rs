@@ -333,18 +333,18 @@ pub async fn create_logical_plan_from_statement(
         }
     }
 
-    let declared_columns = match &statement {
+    let create_table = match &statement {
         Statement::Statement(sql_statement) => match sql_statement.as_ref() {
-            SQLStatement::CreateTable(table) => Some(table.columns.clone()),
+            SQLStatement::CreateTable(table) => Some(table.clone()),
             _ => None,
         },
         _ => None,
     };
     let plan = plan_retaining_float_spellings(statement, session).await?;
-    match declared_columns {
-        Some(columns) => super::ducklake_ddl::with_declared_types(
+    match create_table {
+        Some(table) => super::ducklake_ddl::with_declared_columns(
             plan,
-            &columns,
+            &table,
             session.catalog_list().as_ref(),
         ),
         None => Ok(plan),

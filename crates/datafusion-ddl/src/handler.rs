@@ -46,10 +46,6 @@ pub struct CreateTableParams {
     pub table_name: String,
     pub arrow_schema: Arc<Schema>,
     pub primary_key: Vec<String>,
-    /// Columns the statement gives a `DEFAULT`.
-    pub column_defaults: Vec<String>,
-    /// Whether the statement declares a `UNIQUE` constraint.
-    pub has_unique_constraint: bool,
     /// DDL extensions extracted from `WITH (...)` and `PARTITION BY` clauses.
     /// Handlers use whichever sub-fields they care about.
     pub extension: CreateTableStatementExtension,

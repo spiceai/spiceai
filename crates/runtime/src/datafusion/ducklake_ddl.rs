@@ -33,7 +33,7 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::sql::sqlparser::ast::{
-    ArrayElemTypeDef, ColumnDef, DataType as SqlType, TimezoneInfo,
+    ArrayElemTypeDef, ColumnOption, CreateTable, DataType as SqlType, TimezoneInfo,
 };
 use datafusion_ddl::{
     CatalogDdlHandler, CreateSchemaParams, CreateTableParams, DropSchemaParams, DropTableParams,
@@ -64,10 +64,11 @@ fn ducklake_provider(provider: &dyn CatalogProvider) -> Option<&DuckLakeCatalogP
 /// `DuckDB` does not, and drops `WITH TIME ZONE` when the session has no time zone.
 ///
 /// # Errors
-/// Returns an error if the plan's schema cannot be built again.
-pub(super) fn with_declared_types(
+/// Returns an error if the statement declares more of a column than its type and whether it
+/// is nullable: the plan leaves most such clauses out, and the table would not have them.
+pub(super) fn with_declared_columns(
     plan: LogicalPlan,
-    columns: &[ColumnDef],
+    table: &CreateTable,
     catalog_list: &dyn CatalogProviderList,
 ) -> DFResult<LogicalPlan> {
     let LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(mut create)) = plan else {
@@ -76,18 +77,36 @@ pub(super) fn with_declared_types(
     let in_ducklake = catalog_list
         .catalog(create.name.catalog().unwrap_or(SPICE_DEFAULT_CATALOG))
         .is_some_and(|catalog| ducklake_provider(catalog.as_ref()).is_some());
-    if in_ducklake
-        && let LogicalPlan::EmptyRelation(EmptyRelation {
-            produce_one_row: false,
-            schema,
-        }) = create.input.as_ref()
+    if !in_ducklake {
+        return Ok(LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(create)));
+    }
+    let column_clause = table.columns.iter().find_map(|column| {
+        column
+            .options
+            .iter()
+            .find(|o| !matches!(o.option, ColumnOption::Null | ColumnOption::NotNull))
+            .map(|option| format!("`{option}` on column '{}'", column.name.value))
+    });
+    if let Some(clause) =
+        column_clause.or_else(|| table.constraints.first().map(|c| format!("`{c}`")))
+    {
+        return Err(DataFusionError::Plan(message(
+            "create",
+            &format!("table '{}'", create.name),
+            &not_supported(&clause),
+        )));
+    }
+    if let LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema,
+    }) = create.input.as_ref()
     {
         let fields: Vec<Field> = schema
             .fields()
             .iter()
             .map(|field| {
                 let field = field.as_ref().clone();
-                match columns.iter().find(|c| {
+                match table.columns.iter().find(|c| {
                     c.name.value == *field.name()
                         || (c.name.quote_style.is_none()
                             && c.name.value.eq_ignore_ascii_case(field.name()))
@@ -208,9 +227,7 @@ impl CatalogDdlHandler for DuckLakeDdlHandler {
         let unsupported = unsupported_clause(&params);
         let statement = Statement::CreateTable(Box::new(params));
         if let Some(clause) = unsupported {
-            return Err(statement.refused(&format!(
-                "{clause} is not supported in a DuckLake catalog. Remove it from the statement"
-            )));
+            return Err(statement.refused(&not_supported(clause)));
         }
         self.plan(statement, &catalog_list)
     }
@@ -248,26 +265,33 @@ impl CatalogDdlHandler for DuckLakeDdlHandler {
     }
 }
 
-/// The first clause of a `CREATE TABLE` that a `DuckLake` table cannot have, or that Spice
-/// does not pass on, so that none is dropped without a word.
+/// The first clause of a `CREATE TABLE`, outside its columns, that a `DuckLake` catalog does
+/// not run. [`with_declared_columns`] refuses those of the columns.
 fn unsupported_clause(params: &CreateTableParams) -> Option<&'static str> {
     let extension = &params.extension;
     [
-        (params.or_replace, "OR REPLACE"),
-        (!params.primary_key.is_empty(), "PRIMARY KEY"),
-        (params.has_unique_constraint, "UNIQUE"),
-        (!params.column_defaults.is_empty(), "DEFAULT"),
-        (extension.partition_by.is_some(), "PARTITION BY"),
-        (!extension.cluster_by.is_empty(), "CLUSTER BY"),
+        (params.or_replace, "`OR REPLACE`"),
+        (extension.partition_by.is_some(), "`PARTITION BY`"),
+        (!extension.cluster_by.is_empty(), "`CLUSTER BY`"),
         (
             extension.acceleration.is_some()
                 || extension.dataset.time_column.is_some()
                 || extension.dataset.time_format.is_some(),
-            "WITH (...)",
+            "`WITH (...)`",
         ),
     ]
     .into_iter()
     .find_map(|(present, clause)| present.then_some(clause))
+}
+
+fn not_supported(clause: &str) -> String {
+    format!("{clause} is not supported in a DuckLake catalog. Remove it from the statement")
+}
+
+fn message(action: &str, target: &str, cause: &str) -> String {
+    format!(
+        "Failed to {action} {target} (ducklake): {cause}. For details, visit: https://spiceai.org/docs/components/catalogs/ducklake"
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -316,11 +340,7 @@ impl Statement {
     }
 
     fn message(&self, cause: &str) -> String {
-        format!(
-            "Failed to {} {} (ducklake): {cause}. For details, visit: https://spiceai.org/docs/components/catalogs/ducklake",
-            self.action(),
-            self.target()
-        )
+        message(self.action(), &self.target(), cause)
     }
 
     fn refused(&self, cause: &str) -> DataFusionError {

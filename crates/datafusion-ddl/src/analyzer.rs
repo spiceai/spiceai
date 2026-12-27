@@ -35,7 +35,7 @@ use std::sync::{Arc, RwLock, Weak};
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProviderList, Session};
 use datafusion::common::DFSchemaRef;
-use datafusion::common::{Constraint, SchemaReference, TableReference};
+use datafusion::common::{SchemaReference, TableReference};
 use datafusion::config::ConfigOptions;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::SessionState;
@@ -289,15 +289,6 @@ impl AnalyzerRule for DdlAnalyzerRule {
                 let table_name = create.name.table().to_string();
                 let arrow_schema = Arc::new(create.input.schema().inner().as_ref().clone());
                 let primary_key = extract_primary_key_columns(&create.constraints, &arrow_schema);
-                let has_unique_constraint = create
-                    .constraints
-                    .iter()
-                    .any(|constraint| matches!(constraint, Constraint::Unique(_)));
-                let column_defaults = create
-                    .column_defaults
-                    .iter()
-                    .map(|(column, _)| column.clone())
-                    .collect();
 
                 // Pop the extension store (stored by the SQL pre-processor).
                 let extension_key = create.name.to_string();
@@ -318,8 +309,6 @@ impl AnalyzerRule for DdlAnalyzerRule {
                     table_name,
                     arrow_schema,
                     primary_key,
-                    column_defaults,
-                    has_unique_constraint,
                     extension,
                     if_not_exists: create.if_not_exists,
                     or_replace: create.or_replace,

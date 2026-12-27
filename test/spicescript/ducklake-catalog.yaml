@@ -166,11 +166,15 @@ steps:
 
   # What a DuckLake table cannot have is refused, not left out.
   - query: CREATE TABLE rw.analytics.bad (id INT PRIMARY KEY)
-    expect-error: PRIMARY KEY is not supported in a DuckLake catalog
+    expect-error: "`PRIMARY KEY` on column 'id' is not supported in a DuckLake catalog"
   - query: CREATE TABLE rw.analytics.bad (id INT UNIQUE)
-    expect-error: UNIQUE is not supported in a DuckLake catalog
+    expect-error: "`UNIQUE` on column 'id' is not supported in a DuckLake catalog"
+  - query: CREATE TABLE rw.analytics.bad (id INT, CHECK (id > 0))
+    expect-error: is not supported in a DuckLake catalog
+  - query: CREATE TABLE rw.analytics.bad (id INT, twice INT GENERATED ALWAYS AS (id * 2) STORED)
+    expect-error: on column 'twice' is not supported in a DuckLake catalog
   - query: CREATE TABLE rw.analytics.bad (id INT DEFAULT 5)
-    expect-error: DEFAULT is not supported in a DuckLake catalog
+    expect-error: "`DEFAULT 5` on column 'id' is not supported in a DuckLake catalog"
   - query: CREATE TABLE rw.analytics.bad (at TIMESTAMP(9))
     expect-error: "column 'at' has type Timestamp(ns), which Spice cannot create in a DuckLake table"
   - query: CREATE TABLE rw.analytics.bad (at TIMESTAMP(9) WITH TIME ZONE)
@@ -182,9 +186,9 @@ steps:
   - query: CREATE SCHEMA rw."a""b"
     expect-error: the name `a"b` holds a double quote
   - query: CREATE OR REPLACE TABLE rw.analytics.events (id INT)
-    expect-error: OR REPLACE is not supported in a DuckLake catalog
+    expect-error: "`OR REPLACE` is not supported in a DuckLake catalog"
   - query: CREATE TABLE rw.analytics.bad (id INT) PARTITION BY (id)
-    expect-error: PARTITION BY is not supported in a DuckLake catalog
+    expect-error: "`PARTITION BY` is not supported in a DuckLake catalog"
   - query: CREATE TABLE rw.analytics.bad AS SELECT 1 AS id
     expect-error: CREATE TABLE ... AS SELECT is not supported in this catalog
   - query: CREATE TABLE rw.absent.bad (id INT)
