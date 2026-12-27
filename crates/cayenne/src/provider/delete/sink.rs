@@ -408,12 +408,14 @@ impl ShownFilterShape {
 /// cannot be written.
 ///
 /// A cutoff is a literal that a comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`)
-/// reads beside an operand that reads `time_column` and no other column,
-/// where the literal is not NULL, is a timestamp, a date, an integer, a float
-/// or a text, and has exactly the type of that operand. Each becomes the NULL
-/// of its type. Every other node stays as it is written: the pattern a
-/// function takes, a literal beside another column, a literal of another type
-/// than the operand it is compared with, a literal under a cast or a function.
+/// reads beside `time_column` in a form the filter of a period reads it in
+/// ([`is_the_time_column_as_a_period_reads_it`]), where the literal is not
+/// NULL, is a timestamp, a date, an integer, a float or a text, and has
+/// exactly the type of that operand. Each becomes the NULL of its type. Every
+/// other node stays as it is written: the pattern a function takes, a literal
+/// beside another column, a literal beside the time column in any other form,
+/// a literal of another type than the operand it is compared with, a literal
+/// under a cast or a function.
 ///
 /// Two filters that differ in their cutoffs alone, planned for one schema and
 /// asked of no row ([`ShownFilter::plan`], [`ShownFilter::answers_for_no_row`]),
@@ -422,16 +424,22 @@ impl ShownFilterShape {
 ///   puts a cast around a literal whose type is not the other operand's, and
 ///   a cutoff has that type, so the planned comparison holds the literal as
 ///   it is written.
-/// - With no row, the other operand is an array of no value. The comparison
-///   makes a one-value array of the literal, which fails for no value of
-///   these types, and compares no row with it.
+/// - With no row, the operand beside a cutoff is an array of no value: each
+///   form it can have is one value for each row. The comparison makes a
+///   one-value array of the literal, which fails for no value of these types,
+///   and compares no row with it. Its answer is an array of no value for
+///   every cutoff, so what an `AND` or an `OR` asks after it does not depend
+///   on the cutoff either.
 /// - [`counted_where_a_cast_fails`] rewrites casts by their types and reads
 ///   no literal.
 ///
 /// A literal that a cast, a function or another operator reads can fail by
 /// its value with no row to ask (`CAST('not-a-date' AS TIMESTAMP)`), so it
 /// stays in the shape with its value, and a filter that holds another value
-/// there has another shape.
+/// there has another shape. So does a literal beside an operand that reads
+/// the time column and is one value for the whole batch (`arrow_typeof(t)`):
+/// the comparison of two such values has an answer with no row to ask, which
+/// decides what else of the filter is asked.
 fn without_cutoff_values(
     filter: Expr,
     schema: &DFSchema,
@@ -468,11 +476,9 @@ fn without_cutoff_values(
                 | DataType::LargeUtf8
                 | DataType::Utf8View
         );
-        let columns = operand.column_refs();
         let is_cutoff = fails_for_no_value
             && !value.is_null()
-            && !columns.is_empty()
-            && columns.iter().all(|column| column.name == time_column)
+            && is_the_time_column_as_a_period_reads_it(operand, time_column)
             && operand.get_type(schema).is_ok_and(|read| read == data_type);
         is_cutoff.then_some(data_type)
     };
@@ -517,6 +523,43 @@ fn without_cutoff_values(
         .ok()?
         .data;
     Some((shape, cutoffs))
+}
+
+/// Whether `operand` is the time column `time_column` in a form the filter of
+/// a retention period reads it in beside a cutoff. Those the writers of such a
+/// filter build (`util::timestamp_filter`) are:
+/// - the column itself: an epoch number, a date, and the text bound of an
+///   ISO 8601 text (`unix_comparison`, `date_comparison`,
+///   `iso8601_text_superset`);
+/// - a `CAST` or a `TRY_CAST` of such an operand: a timestamp read in
+///   nanoseconds, and the instant an ISO 8601 text names
+///   (`instant_comparison`, `convert_timestamp_expr`,
+///   `iso8601_instant_comparison`);
+/// - `regexp_replace` of such an operand, whose other arguments are literals:
+///   the rewrite of a compact ISO 8601 text to the spelling a cast reads
+///   (`iso8601_extended_spelling`).
+///
+/// Each of these is one value for each row, so with no row to ask it is an
+/// array of no value. No other form is taken for one of them, whatever it
+/// reads: an operand can read the column and still be one value for the whole
+/// batch (`arrow_typeof(t)`).
+fn is_the_time_column_as_a_period_reads_it(operand: &Expr, time_column: &str) -> bool {
+    use datafusion_expr::{Cast, TryCast};
+
+    match operand {
+        Expr::Column(column) => column.name == time_column,
+        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) => {
+            is_the_time_column_as_a_period_reads_it(expr, time_column)
+        }
+        Expr::ScalarFunction(function) if function.name() == "regexp_replace" => {
+            let mut arguments = function.args.iter();
+            arguments
+                .next()
+                .is_some_and(|text| is_the_time_column_as_a_period_reads_it(text, time_column))
+                && arguments.all(|argument| matches!(argument, Expr::Literal(..)))
+        }
+        _ => false,
+    }
 }
 
 /// A delete's shown filter ([`CayenneDeletionSink::with_shown_filter`]),
@@ -4962,6 +5005,143 @@ mod tests {
             !answered.holds(&shape(&schema)),
             "a filter for another schema forgets the remembered one"
         );
+    }
+
+    /// A literal is a cutoff only beside the time column as the filter of a
+    /// period reads it: the column, a cast of it, and the rewrite of an
+    /// ISO 8601 text by patterns. Each of those is one value for each row, so
+    /// with no row to ask its comparison compares nothing. An operand of
+    /// another form can read the column and be one value for the whole batch:
+    /// its comparison then has an answer with no row to ask, and that answer
+    /// decides what else of the filter is asked. A literal beside such an
+    /// operand stays in the shape with its value.
+    ///
+    /// The time column `t` of the first schema is an `Int64`, and
+    /// `arrow_typeof(t)` is `'Int64'` whatever the rows are. Compared with
+    /// `'Int64'` it is TRUE, the `OR` asks nothing more, and the filter
+    /// answers. Compared with `'Int32'` it is FALSE, the other side of the
+    /// `OR` is asked, and its cast of `'Int64'` to a number fails. The two
+    /// filters differ in that text alone, and are not of one shape.
+    #[test]
+    fn a_literal_is_a_cutoff_only_beside_the_time_column_as_a_period_reads_it() {
+        use datafusion::functions::core::expr_fn::arrow_typeof;
+        use datafusion::functions::regex::expr_fn::regexp_replace;
+        use datafusion::functions::string::expr_fn::btrim;
+        use datafusion::logical_expr::try_cast;
+
+        let mut wrong = Vec::new();
+
+        let number_time = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("t", DataType::Int64, true),
+        ]));
+        let typed = |name: &str| {
+            arrow_typeof(col("t"))
+                .eq(lit(name))
+                .or(cast(arrow_typeof(col("t")), DataType::Int64).gt(lit(0_i64)))
+        };
+        let (answers, fails) = (typed("Int64"), typed("Int32"));
+        assert_eq!(answer_for_no_row(&number_time, &answers), Ok(()));
+        assert_eq!(
+            answer_for_no_row(&number_time, &fails),
+            Err(
+                "Arrow error: Cast error: Cannot cast string 'Int64' to value of Int64 type"
+                    .to_string()
+            )
+        );
+        if of_one_shape(&number_time, "t", &answers, &fails) {
+            wrong.push(format!(
+                "`{answers}` answers and `{fails}` fails with no row to ask, and they are of one shape"
+            ));
+        }
+
+        let text_time = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("t", DataType::Utf8, true),
+            Field::new("other", DataType::Utf8, true),
+        ]));
+        let micros = || DataType::Timestamp(TimeUnit::Microsecond, None);
+        let at = |micros: i64| lit(ScalarValue::TimestampMicrosecond(Some(micros), None));
+        let rewritten =
+            |text: Expr, pattern: Expr| regexp_replace(text, pattern, lit("${1}-${2}"), None);
+        let year_and_month = || lit("^([0-9]{4})([0-9]{2})");
+        // (two filters that differ in one literal, whether they are of one
+        // shape, the operand the literal is beside)
+        let cases: Vec<(Expr, Expr, bool, &str)> = vec![
+            (
+                col("t").gt_eq(lit("2020-01-01")),
+                col("t").gt_eq(lit("2021-01-01")),
+                true,
+                "the column",
+            ),
+            (
+                cast(col("t"), micros()).gt(at(1)),
+                cast(col("t"), micros()).gt(at(2)),
+                true,
+                "a cast of the column",
+            ),
+            (
+                try_cast(col("t"), micros()).gt(at(1)),
+                try_cast(col("t"), micros()).gt(at(2)),
+                true,
+                "a try-cast of the column",
+            ),
+            (
+                cast(rewritten(col("t"), year_and_month()), micros()).gt(at(1)),
+                cast(rewritten(col("t"), year_and_month()), micros()).gt(at(2)),
+                true,
+                "a cast of the column rewritten by a pattern",
+            ),
+            (
+                try_cast(
+                    rewritten(rewritten(col("t"), year_and_month()), lit("(T)(.*)")),
+                    micros(),
+                )
+                .eq(at(1)),
+                try_cast(
+                    rewritten(rewritten(col("t"), year_and_month()), lit("(T)(.*)")),
+                    micros(),
+                )
+                .eq(at(2)),
+                true,
+                "a try-cast of the column rewritten by two patterns",
+            ),
+            (
+                rewritten(col("t"), col("other")).gt_eq(lit("2020")),
+                rewritten(col("t"), col("other")).gt_eq(lit("2021")),
+                false,
+                "the column rewritten by a pattern another column holds",
+            ),
+            (
+                rewritten(lit("202001"), col("t")).gt_eq(lit("2020")),
+                rewritten(lit("202001"), col("t")).gt_eq(lit("2021")),
+                false,
+                "a text rewritten by a pattern the column holds",
+            ),
+            (
+                btrim(vec![col("t")]).gt_eq(lit("2020")),
+                btrim(vec![col("t")]).gt_eq(lit("2021")),
+                false,
+                "a function of the column that no filter of a period applies",
+            ),
+            (
+                arrow_typeof(col("t")).eq(lit("Utf8")),
+                arrow_typeof(col("t")).eq(lit("Int64")),
+                false,
+                "a function of the column that is one value for the whole batch",
+            ),
+        ];
+        wrong.extend(
+            cases
+                .iter()
+                .filter(|(first, second, one, _)| {
+                    of_one_shape(&text_time, "t", first, second) != *one
+                })
+                .map(|(first, second, one, beside)| {
+                    format!("beside {beside}: `{first}` and `{second}` must be of one shape: {one}")
+                }),
+        );
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
     }
 
     /// The filters a table with a period writes at two times are of one shape
