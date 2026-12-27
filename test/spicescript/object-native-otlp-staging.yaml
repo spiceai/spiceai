@@ -95,9 +95,20 @@ steps:
   # each also send 4 more exports, one at a time, from a client the hold does
   # not wait on.
   - background: { id: load, otlp-logs: { exports: 40, records: 50 }, concurrency: 4 }
+  - assert-log: { contains: "Holding the first send of batch 2 of staged slice 'otlp-[^']+' of dataset 'otel_logs' until a later batch of it reaches its writer" }
+    eventually: 60s
+    only: b
+  # While batch 2 is held, its lane is busy and its batch holds a turn.
+  - wait-metric: { name: otlp_staging_lanes_active, labels: { dataset: otel_logs, signal: logs }, above: 0, timeout: 30s }
+    only: b
+  - wait-metric: { name: otlp_staging_batches_in_flight, labels: { dataset: otel_logs, signal: logs }, above: 0, timeout: 30s }
+    only: b
   # C holds the load's first exports: the 4 its clients send at once, of 50
   # records each, wait together, and they take more bytes in memory than
-  # they hold records.
+  # they hold records. Read after B's checks, which must catch B's lanes
+  # while they are busy, and within C's hold, which starts with the load.
+  # A `wait-metric` reads one series per scrape, so each bound is a scrape
+  # of its own; rows and bytes are compared within one.
   - assert-log: { contains: "Holding the OpenTelemetry exports each staged dataset takes before its first batch for 15000ms, for a test" }
     only: c
   - wait-metric: { name: otlp_staging_queue_exports, labels: { dataset: otel_logs, signal: logs }, above: 3, timeout: 10s }
@@ -110,14 +121,6 @@ steps:
     only: c
   - wait-metric: { name: otlp_staging_queue_rows, labels: { dataset: otel_logs, signal: logs }, below: { metric: otlp_staging_queue_bytes }, timeout: 1s }
     only: c
-  - assert-log: { contains: "Holding the first send of batch 2 of staged slice 'otlp-[^']+' of dataset 'otel_logs' until a later batch of it reaches its writer" }
-    eventually: 60s
-    only: b
-  # While batch 2 is held, its lane is busy and its batch holds a turn.
-  - wait-metric: { name: otlp_staging_lanes_active, labels: { dataset: otel_logs, signal: logs }, above: 0, timeout: 30s }
-    only: b
-  - wait-metric: { name: otlp_staging_batches_in_flight, labels: { dataset: otel_logs, signal: logs }, above: 0, timeout: 30s }
-    only: b
   - background: { id: late, otlp-logs: { exports: 4, records: 50 }, concurrency: 1 }
     only: [b, c]
   - stop-background: late

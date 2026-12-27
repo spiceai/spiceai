@@ -297,14 +297,21 @@ static HOLD_QUEUE: LazyLock<Option<Duration>> = LazyLock::new(|| {
 });
 
 /// [`HOLD_QUEUE_ENV`]: while `stager` has staged no batch, when the oldest
-/// export `waiting` may be taken; `None` once it may.
-fn queue_held_until(stager: &Stager, waiting: &Waiting) -> Option<tokio::time::Instant> {
-    let hold = (*HOLD_QUEUE)?;
+/// export `waiting` may be taken, if it was still held at `looked`; `None`
+/// when it was not. A lane that looked while it was held gets the time even
+/// once it has passed, so it looks again at once.
+fn queue_held_until(
+    hold: Option<Duration>,
+    stager: &Stager,
+    waiting: &Waiting,
+    looked: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    let hold = hold?;
     if stager.stage_micros.load(Ordering::Relaxed) > 0 {
         return None;
     }
     let until = waiting.exports.front()?.arrived + hold;
-    (tokio::time::Instant::now() < until).then_some(until)
+    (looked < until).then_some(until)
 }
 
 /// Stagers by the table they stage for and signal.
@@ -865,6 +872,7 @@ async fn run_lane(
         let room = state.has_room();
         let mut late_at = None;
         if room {
+            let looked = tokio::time::Instant::now();
             // Only a lane with batches unanswered needs it: one with none
             // takes whatever waits.
             let carried = if state.in_flight.is_empty() {
@@ -878,7 +886,12 @@ async fn run_lane(
             }
             late_at = state.late_wake(carried);
             if HOLD_QUEUE.is_some() {
-                let held = queue_held_until(&state.stager, &state.stager.waiting.lock());
+                let held = queue_held_until(
+                    *HOLD_QUEUE,
+                    &state.stager,
+                    &state.stager.waiting.lock(),
+                    looked,
+                );
                 late_at = late_at.into_iter().chain(held).min();
             }
         }
@@ -977,7 +990,7 @@ fn take_if(
     // Their exporters may send them again, and storing these copies too would
     // store their rows twice.
     waiting.drop_abandoned();
-    if queue_held_until(stager, &waiting).is_some() {
+    if queue_held_until(*HOLD_QUEUE, stager, &waiting, tokio::time::Instant::now()).is_some() {
         return None;
     }
     let overdue = late_after.is_some_and(|after| {
@@ -2331,6 +2344,47 @@ mod tests {
 
         drop(turn);
         assert_eq!(stager.observe().batches_in_flight, 0);
+    }
+
+    /// A lane that looked while the test hold kept the queue waits until the
+    /// hold ends, and is given that time even once it has passed, so it
+    /// looks again; one that looked after, or once a batch is staged, is not.
+    #[tokio::test(start_paused = true)]
+    async fn a_lane_that_looked_while_the_queue_was_held_wakes_when_the_hold_ends() {
+        let stager = empty_stager();
+        let hold = Some(Duration::from_millis(100));
+        let held_until = |looked| queue_held_until(hold, &stager, &stager.waiting.lock(), looked);
+        assert_eq!(
+            held_until(tokio::time::Instant::now()),
+            None,
+            "nothing waits"
+        );
+
+        stager.queue(export(&stager, 1));
+        let ends = stager
+            .waiting
+            .lock()
+            .exports
+            .front()
+            .expect("an export waits")
+            .arrived
+            + Duration::from_millis(100);
+        tokio::time::advance(Duration::from_millis(50)).await;
+        let looked = tokio::time::Instant::now();
+        assert_eq!(held_until(looked), Some(ends));
+
+        // The hold ends between the lane's look and its asking when to wake.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert_eq!(held_until(looked), Some(ends));
+        assert_eq!(held_until(tokio::time::Instant::now()), None);
+        assert_eq!(
+            queue_held_until(None, &stager, &stager.waiting.lock(), looked),
+            None,
+            "unset, nothing is held"
+        );
+
+        stager.staged_in(Duration::from_millis(1));
+        assert_eq!(held_until(looked), None, "a batch was staged");
     }
 
     /// The deadline the tests give a batch, far below [`RESEND_DEADLINE`].
