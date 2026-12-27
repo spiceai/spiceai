@@ -134,8 +134,8 @@ fn cast_while(index: usize, types: &str, to: &str) -> String {
 struct Checked {
     sql: String,
     columns: Vec<String>,
-    /// How many columns `sql` casts.
-    cast: usize,
+    /// The schema `sql` was written for.
+    schema: Schema,
     /// The columns that hold wide integers inside another type.
     nested: Vec<String>,
 }
@@ -145,20 +145,17 @@ impl Checked {
     /// column holds wide integers inside another type.
     fn new(sql: &str, schema: &Schema, types: &[String]) -> Result<Self> {
         let mut nested = Vec::new();
-        let mut cast = 0;
         let mut selected = String::new();
         for (index, field) in schema.fields().iter().enumerate() {
             let separator = if index == 0 { "" } else { ", " };
             let name = quoted(field.name());
             let column = if is_wide_integer(field.data_type()) {
-                cast += 1;
                 cast_while(
                     index,
                     "'HUGEINT', 'UHUGEINT', 'DECIMAL(38,0)'",
                     "DECIMAL(38, 0)",
                 )
             } else if holds_wide_integer(field.data_type()) {
-                cast += 1;
                 nested.push(field.name().clone());
                 let data_type = types.get(index).ok_or_else(changed)?;
                 let literal = format!("'{}'", data_type.replace('\'', "''"));
@@ -177,7 +174,7 @@ impl Checked {
                 names.join(", ")
             ),
             columns: schema.fields().iter().map(|f| f.name().clone()).collect(),
-            cast,
+            schema: schema.clone(),
             nested,
         })
     }
@@ -210,16 +207,19 @@ fn changed() -> Error {
     Error::with_message_and_status(TYPES_CHANGED, Status::InvalidState)
 }
 
-/// Fails unless every wide integer in the result comes from one of the `cast`
-/// columns: another column's type can have changed since the query was described.
-fn ensure_checked(reader: &Reader, cast: usize) -> Result<()> {
+/// Fails if the type of a column that holds wide integers, in the result or in
+/// the `described` schema, is not the same in both. A type can change after the
+/// query was described, and the column would then not be checked.
+fn ensure_as_described(reader: &Reader, described: &Schema) -> Result<()> {
     let schema = reader.schema();
-    let wide = schema
-        .fields()
-        .iter()
-        .filter(|field| holds_wide_integer(field.data_type()))
-        .count();
-    if wide == cast { Ok(()) } else { Err(changed()) }
+    let same = schema.fields().len() == described.fields().len()
+        && schema
+            .fields()
+            .iter()
+            .zip(described.fields())
+            .map(|(field, described)| (field.data_type(), described.data_type()))
+            .all(|(is, was)| is == was || !(holds_wide_integer(is) || holds_wide_integer(was)));
+    if same { Ok(()) } else { Err(changed()) }
 }
 
 struct CheckedReader {
@@ -479,8 +479,12 @@ impl Statement for AdbcStatement {
         };
         let Some(checked) = checked else {
             let reader = self.inner.execute()?;
-            ensure_checked(&reader, 0)?;
-            return Ok(reader);
+            let wide = reader
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| holds_wide_integer(field.data_type()));
+            return if wide { Err(changed()) } else { Ok(reader) };
         };
         self.inner.set_sql_query(&checked.sql)?;
         let inner = self.inner.execute().map_err(|mut error| {
@@ -489,7 +493,7 @@ impl Statement for AdbcStatement {
             }
             error
         })?;
-        ensure_checked(&inner, checked.cast)?;
+        ensure_as_described(&inner, &checked.schema)?;
         Ok(Box::new(CheckedReader { inner, checked }))
     }
 
@@ -766,6 +770,26 @@ mod tests {
                 Ok(format!("v Decimal128(38, 0) | {value}"))
             );
         }
+    }
+
+    /// A view can also change between the two statements that describe it.
+    #[test]
+    fn types_that_changed_while_the_query_was_described_are_refused() {
+        let mut connection = duckdb();
+        let query = "SELECT * FROM c";
+        create_view(&mut connection, "{'a': 1::HUGEINT} AS s, 1::BIGINT AS h");
+        let schema = statement(&mut connection, query)
+            .execute_schema()
+            .expect("describe the query");
+        create_view(
+            &mut connection,
+            &format!("{{'a': 1::INTEGER}} AS s, {MAX_UHUGEINT}::UHUGEINT AS h"),
+        );
+        let types = ["STRUCT(a INTEGER)".into(), "UHUGEINT".into()];
+        let checked = Checked::new(query, &schema, &types).expect("write the query");
+        *connection.described.lock() = Some((query.into(), Some(checked)));
+        let error = read(&mut connection, query).expect_err("refuse the result");
+        assert!(error.contains("Run the query again"), "{error}");
     }
 
     #[test]
