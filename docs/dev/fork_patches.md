@@ -118,16 +118,16 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
 | [datafusion](#datafusion) | `9d5103836af6463823503a66e878134f6608de1a` | `spiceai-56` |
-| [datafusion-ballista](#datafusion-ballista) | `f9add604d723394b42b6467097e76d74faf30b72` | `sgrebnov/spiceai-56-update` (TEMPORARY: spiceai/datafusion-ballista#81 and spiceai/datafusion-ballista#83) |
-| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `d48ffd1503ec173b2e3c0baf7f89013d35568b52` | `sgrebnov/spiceai-56-update-2` (TEMPORARY: spiceai/datafusion-federation#101) |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `801ba378635b9b89c2933f285884821b4f6089b0` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
+| [datafusion-ballista](#datafusion-ballista) | `c53301730e73817108c4520e137100795149b9cb` | `spiceai-56` |
+| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `f1e0272ca9dd032dc2f2d4b43430afa4d5691832` | `sgrebnov/spiceai-56` (TEMPORARY: the branch is to be renamed `spiceai-56`) |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `cc41b5b779ae7860152c70445419305592bbb892` | `spiceai-56` |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
-| [iceberg-rust](#iceberg-rust) | `13b47a5d785dc04c6bc4edf2196909c0c0def8fe` | `sgrebnov/spiceai-0.11.0-df-56-update` (TEMPORARY: spiceai/iceberg-rust#67) |
+| [iceberg-rust](#iceberg-rust) | `f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad` | `spiceai-0.11.0-df-56` |
 | [llama.cpp](#llamacpp) | `ae6713cbe257c75bb191108f83a2f7aeb0d50d9e` | `spiceai-v1.3.0` |
 | [mistral.rs](#mistralrs-and-text-embeddings-inference) | `56589e63f58b703cb98c9de22211198f77bb0eac` | `spiceai` |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
-| [orc-rust](#orc-rust) | `2c18ed2ef00a4e4adc4b49e2d4840323cb83a64d` | `spiceai-0.9-arrow-60-patches` (TEMPORARY: spiceai/orc-rust#4) |
+| [orc-rust](#orc-rust) | `521eed360a537f3691029bfe6386a8b91901995b` | `spiceai-0.9-arrow-60` |
 | [reqwest-eventsource](#dependency-only-forks) | `eb11e695128ce264bf05e4220ce2311c25992c73` | `spiceai` |
 | [rusqlite](#rusqlite-and-tokio-rusqlite) | `e39c9c46dea1f0983cd8d87dabb69b41c9efe1fd` | `master` |
 | [sea-query](#sea-query) | `ae75baef819513fb8d19af014972dcfa324e201a` | `spiceai` |
@@ -557,7 +557,7 @@ Their tests stay: `connector.rs::a_short_range_body_is_a_parquet_error_and_not_a
 ## datafusion-ballista
 
 Upstream [apache/datafusion-ballista](https://github.com/apache/datafusion-ballista),
-branch `sgrebnov/spiceai-56-patches` (upstream `56.0.0` merged into the previous line through
+branch `spiceai-56` (upstream `56.0.0` merged into the previous line through
 spiceai/datafusion-ballista#81). The fork carries its own inventory, `SPICE_FORK_CHANGES.md`.
 Upstream adopted several of the patches below in that merge; those rows are kept,
 marked upstreamed, because the guard still pins the behaviour and a later upstream
@@ -588,7 +588,7 @@ so the rows below name the contracts, not every commit.
 | A task's file scan is restricted to its own partition (fork PR #57, porting apache/datafusion-ballista#1907; upstreamed — the fork's `restrict_scan_to_partition` is replaced by upstream's `scheduler/src/state/task_builder.rs::restrict_plan_to_partitions`, which since `56.0.0` refuses a leaf it cannot split unless the task runs all of it, apache/datafusion-ballista#2721) | Each executor task runs one partition on its own plan instance, in its own process. Restricting the scan narrows the leaf `DataSourceExec`'s `FileScanConfig` to that task's own file group before execution; without it, the task's lone stream drains the scan's shared file work-queue by itself and reads every file in the table, so every aggregate over the scan is inflated by however many tasks read it, on a query that reports success | silent (wrong data) | `crates/runtime-http/tests/cluster/ballista_partition_scoped_scan.rs::distributed_scan_reads_each_task_its_own_file_group` (its doc comment still names the fork's replaced `restrict_scans` as the revert point; the behaviour it asserts is unchanged) — a three-file, non-accelerated dataset distributed across two executors (`target_partitions = 3`, so the scan plans as three file groups — each task gets its own freshly-deserialized plan instance regardless of which executor runs it, which is what the loss needs); `COUNT(*)`/`SUM(id)` must return the exact total. Reverting the patch locally (`restrict_scans` returning its input plan unchanged) reproduces the loss directly: the same query returns `COUNT(*) = 48` — exactly 3× the true 16 rows, one full over-read per task — with the patch restored it returns 16 |
 | Physical uncorrelated scalar subqueries disabled under distributed stage splitting (fork PR #57, porting apache/datafusion-ballista#1909; upstreamed — `enable_physical_uncorrelated_scalar_subquery` in `core/src/extension.rs`) | An uncorrelated scalar subquery plans as a physical `ScalarSubqueryExec` the executor cannot decode once stage splitting separates it from its parent, so TPC-H q11/q15/q22 fail outright unless the restricted configuration disables them into joins instead | query failure | `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::a_scalar_subquery_is_planned_as_a_join`, for the fork's own settings. Spice also turns the setting off itself (`crates/runtime/src/cluster/mod.rs`) |
 | Reconciliation sweep for pull-based stage revival and lost job completion (fork PR #57) | The sweep makes a stage runnable whose start event was lost or raced. An executor's next poll does the same by itself, so losing that half shows only where a poll does not; the fork saw such a job stay `Running` with no available tasks. The same sweep re-emits `JobFinished` for a graph that is fully successful but still in the active cache, which is the other way a finished query never finishes | silent (hang) | **GAP** for the revival — `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::a_finished_job_is_closed_and_never_reads_as_running` for the finished job |
-| Job graph persisted outside the execution-graph write lock, and awaited on the event loop so job status advances monotonically (fork PR #57) | Persisting inside the lock blocks the task updates that arrive while the write is in flight; not awaiting it lets a status poll read a graph older than one it has already been shown, so job status goes backwards | silent (stalled task updates, status regression) | `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::a_save_is_awaited_and_leaves_the_graph_unlocked`, for the save inside `update_job`; that the event loop awaits `update_job` is not tested |
+| Job graph persisted outside the execution-graph write lock, and awaited on the event loop so job status advances monotonically (fork PR #57) | Persisting inside the lock blocks the task updates that arrive while the write is in flight; not awaiting it lets a status poll read a graph older than one it has already been shown, so job status goes backwards | silent (stalled task updates, status regression) | `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::a_save_is_awaited_and_leaves_the_graph_unlocked`, for the save inside `update_job`; **GAP** for the event loop's await of `update_job` |
 | Task statuses re-delivered after a failed `poll_work` (fork PR #57) | An executor that fails to deliver a batch of task statuses drops them, so the scheduler never learns those tasks finished and the stage waits on work that is already done | silent (hang) | `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::a_task_status_is_sent_again_after_failed_polls`: polls fail until one of them has carried the status of the query's only task, and the query still ends |
 | Terminal job status persisted before the job leaves the active cache (fork PR #59; upstreamed as `persist_terminal_and_evict`, apache/datafusion-ballista#2037) | `succeed_job` removed the job from the active execution-graph cache before the `save_job` write completed, so a concurrent `get_job_status` fell through to the not-yet-updated shared state and answered a stale `Running`. The distributed query client polls on a 2s budget, so it reported a timeout for a query that had in fact succeeded | silent (a successful query reported as a timeout) | `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::a_finished_job_is_closed_and_never_reads_as_running` |
 | Job announced as finished only after its status is saved (fork PR #30) | The scheduler tells the waiting query that its job completed before the save, so the first status read can still say `Running`. Spice covers it by asking again, up to 20 times 100 ms apart (`crates/runtime/src/datafusion/query/handle.rs`), so a save that takes longer than two seconds fails a query that succeeded | not carried | none — not carried: the 53.0.0 merge (`0b95c9d7`) put the announcement back before the save (`query_stage_scheduler.rs`); restoring it would need a row with a guard |
@@ -716,6 +716,7 @@ any item type Arrow's JSON reader supports (the last federation row of the table
 Between `f4f17be` and `4b4a403` (also spiceai/datafusion-table-providers#151), `datafusion-table-providers` moves its
 federation pin to match, its Python package to the `datafusion` 56 package, and its ClickHouse pool asks the server for
 LZ4 responses; this workspace builds neither the Python package nor that pool.
+`cc41b5b`, the merge of spiceai/datafusion-table-providers#151, holds the same files as `4b4a403`.
 
 The federation pin adds [#95](https://github.com/spiceai/datafusion-federation/pull/95) on `109661c`: unnamed computed projection outputs retain their logical names when local table qualifiers are replaced with remote ones. Its test dependency pins match the DataFusion revision used here. It then adds [#96](https://github.com/spiceai/datafusion-federation/pull/96) on `300acfc`: a grouping-set aggregate federated beneath a node that stays local is not asked for its internal grouping id. It then adds [#97](https://github.com/spiceai/datafusion-federation/pull/97) on `c5f1094`: the two rows below for a sort pushed into the federated scan that the executor would not run, and a `DISTINCT ON ... ORDER BY` kept above a federated scan, with their tests (`sql/mod.rs`, `sql/executor.rs`, `analyzer/mod.rs`).
 
@@ -1080,7 +1081,7 @@ Upstream [MinishLab/model2vec-rs](https://github.com/MinishLab/model2vec-rs).
 ## orc-rust
 
 Upstream [datafusion-contrib/orc-rust](https://github.com/datafusion-contrib/orc-rust),
-branch `spiceai-0.9-arrow-60-patches`: the `spiceai-0.9` line, cut from upstream `v0.9.0`,
+branch `spiceai-0.9-arrow-60`: the `spiceai-0.9` line, cut from upstream `v0.9.0`,
 plus an arrow 60 version bump.
 
 | Patch | What breaks if it is lost | Loss | Guard |
@@ -1302,7 +1303,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**123 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**124 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1376,11 +1377,12 @@ They are not equal in consequence; this is the order to close them in.
 
     The pin also lacks fork PR #30, so a job is announced as completed before its final status is
     saved; Spice polls for that status for up to two seconds.
-10. `datafusion-ballista` scheduler, two rows. The locks (fork PR #60) that a failed job, a lost executor
+10. `datafusion-ballista` scheduler, three rows, one of them in part. The locks (fork PR #60) that a failed job, a lost executor
     and the count of waiting tasks take: held while the job is saved or another lock is awaited, they stall
     the scheduler. A guard needs a failed job whose save stalls while its graph stays writable, and a
     locked job while another task changes the job list. And the sweep's
-    revival of a stage (fork PR #57): a guard needs a stage that the next poll does not make runnable.
+    revival of a stage (fork PR #57): a guard needs a stage that the next poll does not make runnable. And
+    the event loop awaiting the save of a job (fork PR #57): a guard needs a status read while a save is slow.
 11. `datafusion-ballista` shuffle-fetch connections (fork PRs #61–#63): driven outside the threads that run
     tasks, with a longer wait for a keepalive answer, a bound on a read that receives nothing, and larger
     receive windows. Without them a busy executor loses its connections, and a read from a peer that stops
