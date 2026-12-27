@@ -923,8 +923,8 @@ async fn a_late_renewal_serves_another_tables_write_that_commits_after_it_was_bu
     assert_each_once(&ids(&writer).await, 50, "after the write commits");
 }
 
-/// As above, but the table loaded the state while it could still write, so that
-/// follow gave it no state to compare.
+/// As above, but the table loaded the state, and answered a query from it, while
+/// it could still write, so that follow gave it no state to compare.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_renewal_serves_a_write_buffered_when_the_table_followed_as_a_writer() {
     let Pair {
@@ -941,6 +941,7 @@ async fn a_late_renewal_serves_a_write_buffered_when_the_table_followed_as_a_wri
     insert(&session, 31, 40).await;
     let ((), commit) = crate::catalog::with_same_record_commits(insert(&session, 41, 50)).await;
     written.follow_committed_revision().await.expect("follow");
+    assert_each_once(&ids(&writer).await, 40, "before the write commits");
     commit
         .commit_pending_for(successor.catalog.as_ref(), other.table_id())
         .await
