@@ -750,6 +750,8 @@ impl Location {
                 .await
                 .expect("create the table"),
         );
+        location.data_url = table.table_path_str().to_string();
+        location.data_prefix = crate::common::data_prefix_in("s3://bucket", &table);
         // As the runtime does: a cached scan view pins the snapshots it read
         // until a later scan replaces it or it goes idle.
         table.init_scan_view_cache();

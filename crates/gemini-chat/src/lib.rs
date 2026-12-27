@@ -65,7 +65,7 @@ impl GeminiChat {
             .chat
             .chat_request(request::chat_request(model, request, false)?)
             .await
-            .map_err(response::gemini_error)?;
+            .map_err(|e| response::gemini_error(model, e))?;
         response::generate_content_response(model, completion)
     }
 
@@ -86,7 +86,7 @@ impl GeminiChat {
             .chat
             .chat_stream(request::chat_request(model, request, true)?)
             .await
-            .map_err(response::gemini_error)?;
+            .map_err(|e| response::gemini_error(model, e))?;
         Ok(stream::response_stream(chunks, model.to_string()))
     }
 

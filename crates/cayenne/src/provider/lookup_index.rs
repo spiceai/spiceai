@@ -6381,6 +6381,10 @@ mod tests {
             })
             .await
             .expect("create the table");
+        let data = catalog
+            .dataset_log(TABLE)
+            .expect("the dataset's log")
+            .join("data");
         let state = keyed_state(&unbounded_pool());
         write(
             &state,

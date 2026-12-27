@@ -1635,7 +1635,7 @@ impl UnitLease {
                     let Some(unit) = weak.upgrade() else {
                         break;
                     };
-                    if unit.members().is_empty() {
+                    if !unit.keeper.load(Ordering::Acquire) {
                         break;
                     }
                     *unit.deadline.lock()
@@ -1793,12 +1793,24 @@ impl UnitLease {
                 if unit.units.upgrade().is_none_or(|units| units.closing()) {
                     break;
                 }
-                if unit.members().is_empty() {
+                if unit.stops_keeping() {
                     break;
                 }
                 at = unit.keep().await;
             }
         });
+    }
+
+    /// Whether no member is open, which ends the keeper. The next member to join
+    /// starts another: it is recorded under the lock this holds before it looks for
+    /// a keeper.
+    fn stops_keeping(&self) -> bool {
+        let members = self.members.lock();
+        let empty = members.iter().all(|member| member.strong_count() == 0);
+        if empty {
+            self.keeper.store(false, Ordering::Release);
+        }
+        empty
     }
 
     /// One renewal: see [`Self::keep_while_open`]. Returns when the next is
@@ -4233,6 +4245,36 @@ mod tests {
                 ),
                 (true, false),
                 "the third instance stands by: {}",
+                logs.text()
+            );
+        }
+
+        /// A unit whose last member closed keeps its lease for the next one: a
+        /// dataset dropped elsewhere leaves its consumer's unit before the dataset
+        /// created again joins it.
+        #[tokio::test]
+        async fn a_log_that_joins_a_unit_left_empty_keeps_its_writes_open() {
+            const LEASE: std::time::Duration = std::time::Duration::from_millis(900);
+            let (logs, _guard) = capture_logs();
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            create_log(&store, "a").await;
+            let units = units_lasting(&store, "w", LEASE);
+            let first = open_unjoined(&store, &units, "w", LEASE, "a").await;
+            first.join_unit().await;
+            let unit = Arc::clone(first.unit.as_ref().expect("a leased log has a unit"));
+            drop(first);
+            tokio::time::sleep(LEASE).await;
+
+            let next = open_unjoined(&store, &units, "w", LEASE, "a").await;
+            assert!(
+                Arc::ptr_eq(&unit, next.unit.as_ref().expect("its unit")),
+                "precondition: the log joins the same unit"
+            );
+            next.join_unit().await;
+            tokio::time::sleep(3 * LEASE).await;
+            assert!(
+                next.data_writes.allows(),
+                "the lease lapsed unrenewed: {}",
                 logs.text()
             );
         }

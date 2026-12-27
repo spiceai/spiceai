@@ -2664,7 +2664,7 @@ impl PlacedFourFiles {
         Self {
             bucket,
             name,
-            data_url,
+            data_url: provider.table_path_str().to_string(),
             provider,
             ctx,
         }
@@ -3369,9 +3369,9 @@ impl PlacedTable {
             "precondition: the table is placed"
         );
         Self {
+            data_url: provider.table_path_str().to_string(),
             provider,
             bucket,
-            data_url,
         }
     }
 
