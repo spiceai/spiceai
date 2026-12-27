@@ -400,6 +400,7 @@ impl PreparedOverwrite {
                     .as_ref()
                     .map(|inlined| InlinedOverwritePublish {
                         row_count: inlined.record_count,
+                        stored_bytes: inlined.data_ipc.len(),
                         sequence_number: inlined.sequence_number,
                     }),
                 &self.position_deletions,
@@ -753,6 +754,7 @@ impl CayenneTableProvider {
                 // empty table. See `prepublish_inlined_overwrite`.
                 self.prepublish_inlined_overwrite(InlinedOverwritePublish {
                     row_count: inlined.data.record_count,
+                    stored_bytes: inlined.data.data_ipc.len(),
                     sequence_number: inlined.data.sequence_number,
                 });
                 return Ok(PreparedOverwrite {
@@ -1408,6 +1410,12 @@ impl vortex_datafusion::VortexWriteObserver for FileStatsObserver {
     ) {
         if let Some(inner) = &self.inner {
             inner.file_written(file_path, size, footer, partition, digest, e_tag);
+        }
+    }
+
+    fn file_staged(&self, file_path: &object_store::path::Path, footer: &vortex::file::Footer) {
+        if let Some(inner) = &self.inner {
+            inner.file_staged(file_path, footer);
         }
     }
 
