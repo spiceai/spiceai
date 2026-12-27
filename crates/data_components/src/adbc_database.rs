@@ -122,9 +122,10 @@ fn quoted(name: &str) -> String {
 /// Casts column `index` to `to` if its type is one of `types`. The type is
 /// checked in the statement that reads the column, because it can have changed
 /// since the query was described, and a cast could round a value of another type.
+/// The functions are qualified because a source can define macros of these names.
 fn cast_while(index: usize, types: &str, to: &str) -> String {
     format!(
-        "CASE WHEN typeof({COLUMN}{index}) IN ({types}) THEN CAST({COLUMN}{index} AS {to}) ELSE error('{TYPES_CHANGED}') END"
+        "CASE WHEN system.main.typeof({COLUMN}{index}) IN ({types}) THEN CAST({COLUMN}{index} AS {to}) ELSE system.main.error('{TYPES_CHANGED}') END"
     )
 }
 
@@ -765,6 +766,23 @@ mod tests {
                 Ok(format!("v Decimal128(38, 0) | {value}"))
             );
         }
+    }
+
+    #[test]
+    fn a_macro_of_the_source_does_not_replace_the_check() {
+        let mut connection = duckdb();
+        for sql in [
+            "CREATE MACRO typeof(x) AS 'INTEGER'",
+            "CREATE MACRO error(message) AS NULL",
+        ] {
+            statement(&mut connection, sql)
+                .execute_update()
+                .expect("create the macro");
+        }
+        assert_eq!(
+            read(&mut connection, "SELECT 1::HUGEINT AS v"),
+            Ok("v Decimal128(38, 0) | 1".into())
+        );
     }
 
     /// Spice relies on `DuckDB` for the order of a sorted query it sends whole.
