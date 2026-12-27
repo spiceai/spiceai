@@ -61,7 +61,7 @@ mod tests {
         let long = ColumnType::MYSQL_TYPE_LONGLONG;
         let field = |name: &str| Field::new(name, DataType::Int64, true);
         for (names, planned) in [
-            (["id", "id"], ["id", "id"]),
+            (["id", "id"], ["id", "id:1"]),
             (["b", "a"], ["a", "b"]),
             (["count(*)", "a"], ["count(Int64(1))", "a"]),
         ] {
