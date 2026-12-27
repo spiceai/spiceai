@@ -115,7 +115,7 @@ steps:
     expect: { rows: [["Schema 'rw.analytics' created"]] }
   - query: >
       CREATE TABLE rw.analytics.events (id BIGINT NOT NULL, "Kind" VARCHAR, amount DECIMAL(20, 6),
-      at TIMESTAMP, zoned TIMESTAMP WITH TIME ZONE, day DATE, ok BOOLEAN, small SMALLINT, big BIGINT UNSIGNED, d DOUBLE, tags VARCHAR[], clock TIME, ms TIMESTAMP(3), zones TIMESTAMPTZ[])
+      at TIMESTAMP, zoned TIMESTAMP WITH TIME ZONE, day DATE, ok BOOLEAN, small SMALLINT, big BIGINT UNSIGNED, d DOUBLE, tags VARCHAR[], clock TIME, ms TIMESTAMP(3), zones TIMESTAMPTZ[], f24 FLOAT(24), f53 FLOAT(53))
     expect: { rows: [["Table 'rw.analytics.events' created"]] }
   - source-query:
       lake: SELECT column_name, data_type, is_nullable FROM duckdb_columns() WHERE database_name = 'lake' AND schema_name = 'analytics' ORDER BY column_index
@@ -135,6 +135,8 @@ steps:
         - [clock, TIME, 'true']
         - [ms, TIMESTAMP_MS, 'true']
         - [zones, 'TIMESTAMP WITH TIME ZONE[]', 'true']
+        - [f24, FLOAT, 'true']
+        - [f53, DOUBLE, 'true']
   - query: SELECT count(*) AS n FROM rw.analytics.events
     expect: { rows: [['0']] }
   - spice-exec: >

@@ -36,7 +36,7 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::sql::sqlparser::ast::{
-    ArrayElemTypeDef, ColumnOption, CreateTable, DataType as SqlType, TimezoneInfo,
+    ArrayElemTypeDef, ColumnOption, CreateTable, DataType as SqlType, ExactNumberInfo, TimezoneInfo,
 };
 use datafusion_ddl::{
     CatalogDdlHandler, CreateSchemaParams, CreateTableParams, DropSchemaParams, DropTableParams,
@@ -148,6 +148,13 @@ fn declared_type(planned: &DataType, declared: &SqlType) -> DataType {
             },
             matches!(zone, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz).then(|| "UTC".into()),
         ),
+        // `DuckDB` gives a precision of 25 bits or more a `DOUBLE`.
+        (
+            DataType::Float32,
+            SqlType::Float(
+                ExactNumberInfo::Precision(25..) | ExactNumberInfo::PrecisionAndScale(..),
+            ),
+        ) => DataType::Float64,
         (DataType::Time64(_), SqlType::Time(None, _)) => DataType::Time64(TimeUnit::Microsecond),
         (
             DataType::List(item),
