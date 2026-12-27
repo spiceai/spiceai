@@ -1,0 +1,62 @@
+name: clickhouse-decimals
+duration: 30s
+description: >
+  ClickHouse decimals of every storage width answer as ClickHouse answers,
+  federated and accelerated: 18 digits and fewer, up to 38 and up to 76. The
+  values include the largest a column holds, NULL, array items, map keys, and
+  negative values with fewer digits than their scale (-0.05 in Decimal(18, 6)).
+  Regression test for #15545.
+
+sources:
+  src: { kind: clickhouse }
+
+variants:
+  federated: {}
+  cayenne: cayenne-file
+  # `cayenne` with the prototype object-native Cayenne metastore.
+  cayenne-object-native: cayenne-file-object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: clickhouse-decimals
+  datasets:
+    - { from: 'clickhouse:wide', name: wide, params: '${sources.src.params}' }
+    - { from: 'clickhouse:widest', name: widest, params: '${sources.src.params}' }
+    - { from: 'clickhouse:maps', name: maps, params: '${sources.src.params}' }
+    - { from: 'clickhouse:neg', name: neg, params: '${sources.src.params}' }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE wide (id Int32, d Nullable(Decimal(38, 10)), n Decimal(19, 0), a Array(Decimal(38, 2))) ENGINE = MergeTree ORDER BY id;
+        INSERT INTO wide VALUES
+          (1, -9999999999999999999999999999.9999999999, 9999999999999999999, [-0.05, 1234567890123456789012345678901234.56]),
+          (2, 2.5, -9999999999999999999, []), (3, NULL, 0, [0]), (4, -0.0000000001, 1, [1.5]);
+        CREATE TABLE widest (id Int32, d Nullable(Decimal(76, 20)), n Decimal(39, 0)) ENGINE = MergeTree ORDER BY id;
+        INSERT INTO widest VALUES
+          (1, -99999999999999999999999999999999999999999999999999999999.99999999999999999999, 999999999999999999999999999999999999999),
+          (2, 2.5, -999999999999999999999999999999999999999), (3, NULL, 0), (4, -0.00000000000000000001, 1);
+        CREATE TABLE maps (id Int32, m Map(Decimal(9, 2), Decimal(38, 2))) ENGINE = MergeTree ORDER BY id;
+        INSERT INTO maps VALUES (1, {1.50: -0.05}), (2, {}), (3, {-2: 3, 4: 5});
+        CREATE TABLE neg (id Int32, d Nullable(Decimal(18, 6))) ENGINE = MergeTree ORDER BY id;
+        INSERT INTO neg VALUES (1, -0.5), (2, -0.05), (3, -0.012345), (4, -0.000001), (5, -0.1), (6, NULL);
+  - start: {}
+  - query: SELECT id, d, n FROM wide ORDER BY id
+  - query: SELECT id, a FROM wide ORDER BY id
+  - query: SELECT id FROM wide WHERE d > 0 ORDER BY id
+  - query: SELECT id FROM wide WHERE d = 2.5 OR n < 0 ORDER BY id
+  - query: SELECT id FROM wide ORDER BY d, id LIMIT 2
+  - query: SELECT min(d) AS lo, max(d) AS hi, count(d) AS n FROM wide
+  - query: SELECT d, count(*) AS n FROM wide GROUP BY d ORDER BY d
+  - query: SELECT id, d, n FROM widest ORDER BY id
+  - query: SELECT id FROM widest WHERE d > 0 ORDER BY id
+  - query: SELECT min(d) AS lo, max(d) AS hi, count(d) AS n FROM widest
+  - query: SELECT w.id FROM wide w JOIN widest x ON w.id = x.id WHERE w.d IS NOT NULL ORDER BY w.id
+  - query: SELECT id, m FROM maps ORDER BY id
+  - query: SELECT id, d FROM neg ORDER BY id
+  - query: SELECT id FROM neg WHERE d < -0.01 ORDER BY id

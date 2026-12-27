@@ -18,11 +18,6 @@ stop depending on it. The root `Cargo.toml` patches crates.io `chrono-tz` 0.10 t
 0.9, which tera asks for, to `compat/0.9`, which re-exports this crate. Every time zone
 conversion those crates make reads the same tables.
 
-clickhouse-rs and the ClickHouse connector still use crates.io `chrono-tz` 0.8.6. A re-export
-cannot serve them: the `spiceai/clickhouse-rs` fork converts 0.8's `ParseError`, a `String`, with
-`?`, and `Tz` brings its own `FromStr` error type. Once the fork asks for 0.10, the root patch
-covers it too.
-
 ## What it contains
 
 - `src/`: the code of chrono-tz 0.10.4 from crates.io (the `.crate` whose checksum `Cargo.lock`

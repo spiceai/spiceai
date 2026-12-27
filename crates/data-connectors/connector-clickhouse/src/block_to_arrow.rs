@@ -28,8 +28,8 @@ use arrow::{
         UInt32Builder, UInt64Builder, make_builder,
     },
     datatypes::{
-        ArrowTimestampType, DataType, Date32Type, Field, Fields, Schema, TimeUnit,
-        TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+        ArrowTimestampType, DECIMAL128_MAX_PRECISION, DataType, Date32Type, Field, Fields, Schema,
+        TimeUnit, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
         TimestampSecondType, i256,
     },
 };
@@ -38,7 +38,8 @@ use chrono_tz::Tz;
 use clickhouse_rs::{
     Block,
     types::{
-        ColumnType, DateTimeType, Decimal, Enum8, Enum16, FromSql, FromSqlResult, SqlType, ValueRef,
+        ColumnType, DateTimeType, Decimal, Enum8, Enum16, FromSql, FromSqlResult, SqlType,
+        ValueRef, WideDecimal,
     },
 };
 use snafu::{ResultExt, Snafu};
@@ -167,8 +168,13 @@ fn map_column_to_data_type(column_type: &SqlType) -> Result<DataType> {
             DataType::Timestamp(datetime64_unit(*precision), None)
         }
         SqlType::DateTime(_) => DataType::Timestamp(TimeUnit::Second, None),
-        SqlType::Decimal(size, align) => {
-            DataType::Decimal128(*size, (*align).try_into().unwrap_or_default())
+        SqlType::Decimal(precision, scale) => {
+            let scale = (*scale).try_into().unwrap_or_default();
+            if *precision <= DECIMAL128_MAX_PRECISION {
+                DataType::Decimal128(*precision, scale)
+            } else {
+                DataType::Decimal256(*precision, scale)
+            }
         }
         SqlType::Nullable(inner) | SqlType::LowCardinality(inner) => {
             map_column_to_data_type(inner)?
@@ -352,6 +358,25 @@ fn append_value(
         SqlType::DateTime(_) => append!(builder, TimestampSecondBuilder, t, value, |v| {
             from_sql::<chrono::DateTime<Tz>>(v, t)?.timestamp()
         }),
+        // The driver's `Decimal` holds 18 digits; it reads a wider column as `WideDecimal`.
+        SqlType::Decimal(precision, _) if *precision > DECIMAL128_MAX_PRECISION => {
+            append!(builder, Decimal256Builder, t, value, |v| {
+                i256::from_le_bytes(from_sql::<WideDecimal>(v, t)?.to_le_bytes())
+            });
+        }
+        SqlType::Decimal(precision, _) if *precision > 18 => {
+            append!(builder, Decimal128Builder, t, value, |v| {
+                let v = from_sql::<WideDecimal>(v, t)?;
+                let Some(unscaled) = i256::from_le_bytes(v.to_le_bytes()).to_i128() else {
+                    return DecimalOutOfRangeSnafu {
+                        clickhouse_type: t.clone(),
+                        value: v.to_string(),
+                    }
+                    .fail();
+                };
+                unscaled
+            });
+        }
         SqlType::Decimal(_, align) => {
             let scale = (*align).try_into().unwrap_or_default();
             append!(builder, Decimal128Builder, t, value, |v| {
@@ -615,6 +640,57 @@ mod tests {
                 Some("12.345678".to_string()),
                 None,
             ]
+        );
+    }
+
+    /// A decimal of more than 18 digits converts to every digit it holds (#15545).
+    #[test]
+    fn wide_decimals_convert_exactly() {
+        use super::block_to_arrow;
+        use arrow::{
+            array::{Array, AsArray},
+            datatypes::DataType,
+        };
+        use clickhouse_rs::{
+            Block, row,
+            types::{Value, WideDecimal},
+        };
+
+        fn wide(unscaled: i128, precision: u8, scale: u8) -> Value {
+            let sign = if unscaled < 0 { 0xff } else { 0 };
+            let mut bytes = [sign; 32];
+            bytes[..16].copy_from_slice(&unscaled.to_le_bytes());
+            WideDecimal::new(bytes, precision, scale)
+                .expect("the value fits its type")
+                .into()
+        }
+
+        let mut block = Block::new();
+        for (d38, d76) in [
+            (-99_999_999_999_999_999_999_999_999_999_999_999_999, -5),
+            (25_000_000_000, i128::MAX),
+        ] {
+            block
+                .push(row! { d38: wide(d38, 38, 10), d76: wide(d76, 76, 2) })
+                .expect("the row matches the block");
+        }
+
+        let batch = block_to_arrow(&block).expect("the block converts to Arrow");
+        let d38 = batch
+            .column(0)
+            .as_primitive::<arrow::datatypes::Decimal128Type>();
+        let d76 = batch
+            .column(1)
+            .as_primitive::<arrow::datatypes::Decimal256Type>();
+        assert_eq!(d38.data_type(), &DataType::Decimal128(38, 10));
+        assert_eq!(d76.data_type(), &DataType::Decimal256(76, 2));
+        assert_eq!(
+            [d38.value_as_string(0), d38.value_as_string(1)],
+            ["-9999999999999999999999999999.9999999999", "2.5000000000"]
+        );
+        assert_eq!(
+            [d76.value_as_string(0), d76.value_as_string(1)],
+            ["-0.05", "1701411834604692317316873037158841057.27"]
         );
     }
 
