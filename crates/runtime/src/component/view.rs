@@ -304,10 +304,6 @@ impl AccelerationSource for View {
         None
     }
 
-    fn unix_timestamp_scale(&self) -> Option<u128> {
-        None
-    }
-
     fn native_full_text_column(&self) -> Option<&str> {
         ViewSpec::native_full_text_column(self)
     }

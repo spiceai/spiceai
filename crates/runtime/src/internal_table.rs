@@ -224,10 +224,6 @@ impl AccelerationSource for InternalAccelerationSource {
         None
     }
 
-    fn unix_timestamp_scale(&self) -> Option<u128> {
-        None
-    }
-
     fn native_full_text_column(&self) -> Option<&str> {
         // Internal tables have no Spicepod columns and no full-text search.
         None
