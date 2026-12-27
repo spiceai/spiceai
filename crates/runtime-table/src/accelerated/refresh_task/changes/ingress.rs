@@ -36,7 +36,7 @@ use tokio::sync::{RwLock, mpsc};
 use super::{
     ApplyContext, CdcConfig, RefreshTask, SourceDurabilityObserver, StreamErrorType,
     flush_pending_source_commits, fold_committers, format_datafusion_error, handle_stream_error,
-    join_pending_commit,
+    is_unrecoverable_dynamodb_stream_error, join_pending_commit,
 };
 use crate::accelerated::refresh::Refresh;
 use crate::accelerated::refresh_completion::{RefreshCompletion, RefreshRequestId};
@@ -699,6 +699,20 @@ impl RefreshTask {
                 context.dataset_name,
                 reason.trim_end_matches('.')
             )));
+        }
+        // `DynamoDB` Streams advances its in-memory shard iterator when
+        // `GetRecords` returns. A conversion failure is a connector error;
+        // continuing would apply a later (even empty) batch and persist a
+        // checkpoint past the failed record. Stop, as for `StreamError::Index`.
+        // Other connectors keep the existing continue-on-error path.
+        if is_unrecoverable_dynamodb_stream_error(error) {
+            handle_stream_error(error, context.dataset_name);
+            self.set_refresh_status(
+                context.refresh_sql,
+                status::ComponentStatus::error_with_message(format_datafusion_error(error)),
+            )
+            .await;
+            return Ok(false);
         }
         if handle_stream_error(error, context.dataset_name) != StreamErrorType::Transient {
             self.set_refresh_status(
