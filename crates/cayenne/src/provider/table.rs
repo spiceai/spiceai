@@ -109102,16 +109102,24 @@ mod tests {
     }
 
     /// A data file holds a time, written in seconds, that the type its column
-    /// was widened to, milliseconds, cannot hold. A `DELETE` whose predicate
-    /// reads the column is refused with the error a scan that reads the value
-    /// answers, and removes nothing, whether or not the table has a key. A
-    /// `DELETE` whose predicate does not read the column removes its rows.
+    /// was widened to, milliseconds, cannot hold. A `DELETE` that has to read
+    /// the time as the table has it is refused with the error a scan that
+    /// reads the value answers, and removes nothing. A `DELETE` whose
+    /// predicate does not read the column removes its rows.
     ///
     /// The file written before the widening holds id 1 (a time both types
     /// hold), id 2 (the time milliseconds cannot hold) and id 3 (no time). The
-    /// file written after it holds id 4 (a time) and id 5 (no time).
+    /// file written after it holds id 4 (a time) and id 5 (no time). So the
+    /// time is NULL in ids 3 and 5, and is not in ids 1, 2 and 4.
+    ///
+    /// A table with a key finds the rows of a statement by a scan that reads
+    /// the time, and refuses each statement that names it. A table with no
+    /// key asks a file whether the time is NULL of the column as the file
+    /// stores it, and removes the rows the test is TRUE for: a delete that
+    /// reads a widened column's rows for a comparison leaves the answer of a
+    /// NULL test as it is. A comparison has to read the time, and is refused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_delete_by_a_time_a_file_holds_that_the_widened_type_cannot_is_refused() {
+    async fn a_delete_by_a_time_the_widened_type_cannot_hold_asks_the_file_or_is_refused() {
         use arrow::array::{Int64Array, TimestampMillisecondArray, TimestampSecondArray};
         use arrow::datatypes::TimeUnit;
         use datafusion::prelude::SessionConfig;
@@ -109131,19 +109139,31 @@ mod tests {
             "Execution error: Cannot cast Timestamp(s) value {TOO_FAR_SECONDS} to Timestamp(ms): converted value exceeds the representable i64 range"
         );
         let epoch = || lit(ScalarValue::TimestampMillisecond(Some(0), None));
-        // A statement's predicate, and the ids it removes when its predicate
-        // does not read the time.
-        let statements: [(&str, Expr, Option<&[i64]>); 4] = [
-            ("t IS NULL", col("t").is_null(), None),
-            ("t IS NOT NULL", col("t").is_not_null(), None),
-            ("t > 0", col("t").gt(epoch()), None),
-            ("id = 1", col("id").eq(lit(1_i64)), Some(&[1])),
+        // A statement's predicate, then the ids it removes on a table with
+        // no key and on a table with a key: none where it is refused.
+        let statements: [(&str, Expr, Option<&[i64]>, Option<&[i64]>); 4] = [
+            ("t IS NULL", col("t").is_null(), Some(&[3, 5]), None),
+            (
+                "t IS NOT NULL",
+                col("t").is_not_null(),
+                Some(&[1, 2, 4]),
+                None,
+            ),
+            ("t > 0", col("t").gt(epoch()), None, None),
+            ("id = 1", col("id").eq(lit(1_i64)), Some(&[1]), Some(&[1])),
         ];
         let mut wrong = Vec::new();
         let mut tables = 0;
-        for (asked, (said, predicate, removes)) in statements.into_iter().enumerate() {
+        for (asked, (said, predicate, with_no_key, with_a_key)) in
+            statements.into_iter().enumerate()
+        {
             for key in [FixedCutoffKey::None, FixedCutoffKey::Upsert] {
                 tables += 1;
+                let removes = if key == FixedCutoffKey::None {
+                    with_no_key
+                } else {
+                    with_a_key
+                };
                 let name = format!("unreadable_in_a_file_{asked}_{key:?}").to_lowercase();
                 let ctx = SessionContext::new();
                 let (provider, _catalog, _dir) = create_table_with_a_time_column(
