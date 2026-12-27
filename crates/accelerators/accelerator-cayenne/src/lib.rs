@@ -4834,6 +4834,7 @@ impl DataAccelerator for CayenneAccelerator {
                 self.cluster_role,
                 Some(runtime_component::ClusterRole::Scheduler)
             )
+            || self.clustered_on_local_location(source)
             || !matches!(Self::vnext_enabled(source), Ok(true))
         {
             return Ok(StoredReplicaTable::NotReplicated);
@@ -5459,7 +5460,9 @@ impl DataAccelerator for CayenneAccelerator {
     }
 
     fn executors_share(&self, source: &dyn AccelerationSource) -> bool {
-        self.cluster_role.is_some() && metastore::executors_share(source)
+        self.cluster_role.is_some()
+            && !self.clustered_on_local_location(source)
+            && metastore::executors_share(source)
     }
 
     async fn location_state(
@@ -5706,12 +5709,14 @@ impl DataAccelerator for CayenneAccelerator {
         Self::ensure_data_path_supported(source)?;
         // Under `runtime.params.cayenne_vnext`, a setting the object-native metastore
         // does not support refuses the dataset here, before `init` acts on it (an S3
-        // Express bucket, a snapshot). A cluster scheduler opens no acceleration.
+        // Express bucket, a snapshot). A cluster scheduler opens no acceleration, and
+        // a cluster on a `file://` state location stays on SQLite.
         if Self::vnext_enabled(source)?
             && !matches!(
                 self.cluster_role,
                 Some(runtime_component::ClusterRole::Scheduler)
             )
+            && !self.clustered_on_local_location(source)
         {
             ensure_setting_supported(
                 &source.name().to_string(),
@@ -9539,46 +9544,65 @@ mod tests {
         );
     }
 
+    /// A file-mode dataset that sets `partition_by`, with `runtime.params.cayenne_vnext`
+    /// set to `flag` and `runtime.state.location` set to `location`.
+    fn partitioned_source(flag: &str, location: Option<&str>) -> TestAccelerationSource {
+        let mut app = AppBuilder::new("test-app")
+            .with_runtime_params(
+                [(CAYENNE_VNEXT_PARAM.to_string(), flag.to_string())]
+                    .into_iter()
+                    .collect(),
+            )
+            .build();
+        app.runtime.state = location.map(|location| spicepod::component::runtime::RuntimeState {
+            location: location.to_string(),
+            params: None,
+        });
+        TestAccelerationSource::new("orders")
+            .with_app(Arc::new(app))
+            .with_acceleration(Acceleration {
+                engine: Engine::Cayenne,
+                mode: Mode::File,
+                partition_by: vec![spicepod::partitioning::PartitionedBy {
+                    name: "bucket".to_string(),
+                    expression: "bucket(4, id)".to_string(),
+                }],
+                ..Default::default()
+            })
+    }
+
+    fn in_cluster_role(role: runtime_component::ClusterRole) -> CayenneAccelerator {
+        CayenneAccelerator::from_runtime_config(&data_accelerator_api::CayenneRuntimeConfig {
+            cluster_role: Some(role),
+            ..data_accelerator_api::CayenneRuntimeConfig::default()
+        })
+    }
+
     /// With `runtime.params.cayenne_vnext` enabled outside a cluster, a file-mode
     /// dataset that sets `partition_by` passes the checks `init` runs first: its
-    /// table tags each data file with its key in the object-native metastore. A
-    /// cluster executor keeps it on SQLite, in a child table per key.
+    /// table tags each data file with its key in the object-native metastore. In a
+    /// cluster on an object-store state location, the executors share it there.
     #[tokio::test]
     async fn partition_by_loads_under_the_flag() {
-        let mut source = data_path_source("enabled", &[]);
-        source.set_acceleration(Acceleration {
-            engine: Engine::Cayenne,
-            mode: Mode::File,
-            partition_by: vec![spicepod::partitioning::PartitionedBy {
-                name: "bucket".to_string(),
-                expression: "bucket(4, id)".to_string(),
-            }],
-            ..Default::default()
-        });
+        let source = partitioned_source("enabled", Some("s3://bucket/state/"));
         CayenneAccelerator::new()
             .validate_init(&source)
             .await
             .expect("partition_by loads under the flag");
 
-        let in_role = |role| {
-            CayenneAccelerator::from_runtime_config(&data_accelerator_api::CayenneRuntimeConfig {
-                cluster_role: Some(role),
-                ..data_accelerator_api::CayenneRuntimeConfig::default()
-            })
-        };
-        let executor = in_role(runtime_component::ClusterRole::Executor);
+        let executor = in_cluster_role(runtime_component::ClusterRole::Executor);
         executor
             .validate_init(&source)
             .await
             .expect("a cluster executor loads it");
         assert!(
             executor.executors_share(&source),
-            "a cluster's executors share it through the state location"
+            "a cluster's executors share it through an object-store state location"
         );
 
         // The scheduler decides the same from the configuration, and opens
-        // nothing in the state location (the location here does not exist).
-        let scheduler = in_role(runtime_component::ClusterRole::Scheduler);
+        // nothing in the state location (the bucket here does not exist).
+        let scheduler = in_cluster_role(runtime_component::ClusterRole::Scheduler);
         assert!(scheduler.executors_share(&source));
         assert_eq!(
             scheduler
@@ -9590,7 +9614,39 @@ mod tests {
 
         // Outside a cluster, and with the flag off, there are no executors.
         assert!(!CayenneAccelerator::new().executors_share(&source));
-        assert!(!executor.executors_share(&data_path_source("disabled", &[])));
+        assert!(
+            !executor.executors_share(&partitioned_source("disabled", Some("s3://bucket/state/")))
+        );
+    }
+
+    /// A `file://` state location, set or the default, can be a different disk on
+    /// each node of a cluster, so its executors do not share a partitioned dataset
+    /// there: each node keeps it on SQLite, in a child table per key, while an
+    /// instance outside a cluster keeps it in the object-native metastore.
+    #[tokio::test]
+    async fn a_cluster_on_a_local_state_location_keeps_partitioned_datasets_on_sqlite() {
+        let metadata = tempfile::tempdir().expect("metadata directory");
+        let metadata = metadata.path().to_str().expect("UTF-8 path");
+        for location in [Some("file:///var/spice/state/"), None] {
+            let source = partitioned_source("enabled", location);
+            for role in [
+                runtime_component::ClusterRole::Executor,
+                runtime_component::ClusterRole::Scheduler,
+            ] {
+                let node = in_cluster_role(role.clone());
+                assert!(!node.executors_share(&source), "{role:?} at {location:?}");
+                node.validate_init(&source)
+                    .await
+                    .expect("a cluster node loads it");
+                assert_eq!(
+                    node.metastore_type_for(&source, metadata)
+                        .await
+                        .expect("a cluster node keeps it on SQLite"),
+                    crate::metastore::Metastore::Sqlite,
+                    "{role:?} at {location:?}"
+                );
+            }
+        }
     }
 
     /// Under `runtime.params.cayenne_vnext`, a standard S3 data path is accepted so

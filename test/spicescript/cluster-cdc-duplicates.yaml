@@ -9,12 +9,14 @@ description: >
   of them writes from one slot.
 sources:
   src: { kind: postgres }
+  lake: { kind: rustfs }
 
 # The spicepod as written, and the same with the prototype object-native
 # Cayenne metastore (`runtime.params.cayenne_vnext`) enabled (#16205).
 variants:
   as-written: federated
-  object-native: object-native
+  # Shared by the executors only in an object store (#16205).
+  object-native: object-native-s3
 
 spicepod:
   version: v1

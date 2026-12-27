@@ -11,6 +11,7 @@ description: >
 
 sources:
   src: { kind: postgres }
+  lake: { kind: rustfs }
 
 variants:
   # The object-native metastore, each scan reading the newest followed commit
@@ -20,7 +21,15 @@ variants:
     spicepod:
       runtime:
         params: { cayenne_vnext: enabled }
-        state: { location: 'file://${instance.dir}/state/' }
+        state:
+          location: s3://${sources.lake.bucket}/state/
+          params:
+            s3_endpoint: ${sources.lake.endpoint}
+            s3_region: us-east-1
+            s3_auth: key
+            s3_key: ${sources.lake.key}
+            s3_secret: ${sources.lake.secret}
+            allow_http: 'true'
 
 spicepod:
   version: v1

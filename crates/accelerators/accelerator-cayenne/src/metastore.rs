@@ -290,13 +290,15 @@ impl CayenneAccelerator {
     /// new one is created there, and one only the object-native metastore holds is
     /// refused unless `mode: file_create` reloads it into SQLite.
     ///
-    /// The executors of a cluster share each dataset through the state location
-    /// as instances on one location do: the one holding its writer lease writes
-    /// all of it and the others serve it as replicas. A cluster scheduler opens
-    /// none: it keeps an empty table on SQLite in its own directory, which it
-    /// neither loads nor reads. A partitioned dataset in the object-native
-    /// metastore keeps its partitions in its one table, tagging each data file
-    /// with its key; on SQLite it keeps a child table per key.
+    /// On an object-store state location, the executors of a cluster share each
+    /// dataset through it as instances on one location do: the one holding its
+    /// writer lease writes all of it and the others serve it as replicas, and a
+    /// cluster scheduler opens none: it keeps an empty table on SQLite in its own
+    /// directory, which it neither loads nor reads. On a `file://` location, which
+    /// can be a different disk on each node, every dataset of a cluster scheduler
+    /// or executor stays on SQLite under the flag. A partitioned dataset in the
+    /// object-native metastore keeps its partitions in its one table, tagging each
+    /// data file with its key; on SQLite it keeps a child table per key.
     pub(super) async fn metastore_type_for(
         &self,
         source: &dyn AccelerationSource,
@@ -306,14 +308,19 @@ impl CayenneAccelerator {
         if !source.is_file_accelerated() {
             return Ok(Metastore::Sqlite);
         }
-        let vnext = Self::vnext_enabled(source)?;
+        let requested = Self::vnext_enabled(source)?;
+        // A cluster on a `file://` state location keeps SQLite under the flag: its
+        // executors may each see a different disk at that path, while the
+        // object-native metastore allows one writer per dataset log.
+        let clustered = self.clustered_on_local_location(source);
         // A cluster scheduler opens no acceleration of a dataset or view: the
         // runtime stands an empty table in for it, since its queries run on the
         // executors. Should one ask anyway, it never opens the state location,
         // where its executors share the dataset.
-        if matches!(self.cluster_role, Some(ClusterRole::Scheduler)) {
+        if !clustered && matches!(self.cluster_role, Some(ClusterRole::Scheduler)) {
             return Ok(Metastore::Sqlite);
         }
+        let vnext = requested && !clustered;
         let recreated = source
             .acceleration()
             .is_some_and(|acceleration| acceleration.mode == Mode::FileCreate);
@@ -333,8 +340,8 @@ impl CayenneAccelerator {
         // exception under the flag: its rows arrived by write and its source cannot give
         // them back, so a copy SQLite holds keeps serving from SQLite rather than leaving
         // those rows behind for an empty acceleration in the object-native metastore.
-        // A cluster executor's datasets are shared through the state location, so it
-        // keeps no such copy: one left on its disk is not opened, as above, and
+        // A cluster executor on an object-store location shares its datasets through
+        // it, so it keeps no such copy: one left on its disk is not opened, as above, and
         // serves again with the flag off. A cluster forwards no write that goes
         // only to an acceleration, so no executor copy holds rows that arrived
         // by write.
@@ -347,6 +354,9 @@ impl CayenneAccelerator {
             return Ok(Metastore::Sqlite);
         }
         if !vnext && self.sqlite_holds(source, metadata_dir).await? {
+            if requested {
+                self.vnext_notice(&table_name, "uses the SQLite Cayenne metastore although `runtime.params.cayenne_vnext` is enabled, because the new metastore does not support cluster mode yet.");
+            }
             return Ok(Metastore::Sqlite);
         }
         // A table only the object-native catalog holds stays there: with the flag off
@@ -363,9 +373,20 @@ impl CayenneAccelerator {
         // Without the flag, an instance that never used the object-native metastore
         // keeps SQLite after one local check.
         if !vnext && !in_native {
+            if requested {
+                self.vnext_notice(&table_name, "uses the SQLite Cayenne metastore although `runtime.params.cayenne_vnext` is enabled, because the new metastore does not support cluster mode yet.");
+            }
             return Ok(Metastore::Sqlite);
         }
         if in_native {
+            ensure!(
+                !clustered || recreated,
+                InvalidConfigurationSnafu {
+                    detail: Arc::from(format!(
+                        "Dataset '{table_name}' is accelerated in the object-native Cayenne metastore, which does not support cluster mode yet. Run it outside a cluster to keep serving it, or start it once with `acceleration.mode: file_create` to reload it from its source into the SQLite metastore."
+                    )),
+                }
+            );
             if !vnext
                 && !caches_locally(source)
                 && let Some(catalog) = self.opened_native_catalog(source)
@@ -464,6 +485,14 @@ impl CayenneAccelerator {
         }
     }
 
+    /// Whether this instance is a node of a cluster whose state location is not
+    /// an object store ([`state_location_is_object_store`]), so that, as before
+    /// clusters ran on the object-native metastore, its datasets stay on `SQLite`
+    /// and each executor keeps its own copy of its partitions.
+    pub(super) fn clustered_on_local_location(&self, source: &dyn AccelerationSource) -> bool {
+        self.cluster_role.is_some() && !state_location_is_object_store(&source.app())
+    }
+
     /// Whether `source`'s acceleration keeps its metastore and data files in the
     /// shared state location, as [`Self::metastore_type_for`] decides when the
     /// dataset opens: a file-mode acceleration under
@@ -476,7 +505,7 @@ impl CayenneAccelerator {
         &self,
         source: &dyn AccelerationSource,
     ) -> Result<bool> {
-        if !executors_share(source) {
+        if !executors_share(source) || self.clustered_on_local_location(source) {
             return Ok(false);
         }
         ensure_object_native_supported(source).await?;
@@ -1126,7 +1155,8 @@ impl CayenneAccelerator {
             // catalog (its local marker) asks the state location; any other flag-off
             // dataset is decided by one local check and never reads the location.
             let vnext = Self::vnext_enabled(source)?
-                && !matches!(self.cluster_role, Some(ClusterRole::Scheduler));
+                && !matches!(self.cluster_role, Some(ClusterRole::Scheduler))
+                && !self.clustered_on_local_location(source);
             if !vnext && !path_exists(native_marker_dir(source)).await {
                 return Ok(false);
             }
@@ -1273,6 +1303,15 @@ pub(super) fn executors_share(source: &dyn AccelerationSource) -> bool {
             cayenne::vnext_enabled(&source.app().runtime.params),
             Ok(true)
         )
+}
+
+/// Whether `app`'s state location is an object store, which every node of a
+/// cluster reaches as one store. A `file://` location names a path on each
+/// node's own filesystem, which need not be one disk.
+pub(super) fn state_location_is_object_store(app: &app::App) -> bool {
+    effective_state_location(app).is_ok_and(|state| {
+        url::Url::parse(&state.location).is_ok_and(|location| location.scheme() != "file")
+    })
 }
 
 /// Refuses a file-mode acceleration the object-native metastore cannot hold

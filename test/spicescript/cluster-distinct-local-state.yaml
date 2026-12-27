@@ -1,0 +1,69 @@
+name: cluster-distinct-local-state
+description: >
+  A cluster of two executors, each in a container of its own, with a Cayenne
+  file acceleration partitioned by a non-key column and refreshed in full every
+  two seconds. In the `shared` variant the state location is in the work
+  directory every node mounts, one filesystem. In the `distinct` variant it is
+  a path under `/tmp`, which each container and the scheduler have on their
+  own filesystem: the same `file://` URL, different disks, as for hosts that
+  each mount a local volume at one path. Every query must return the source's
+  rows: after the first load, after rows move between partitions, are deleted
+  and are inserted into a new partition, and on each of many repeated queries,
+  which the scheduler spreads over both executors.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  shared:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+  distinct:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file:///tmp/spice-state-${instance.id}/' }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-distinct-local-state
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: postgres:public.acct
+      name: acct
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_check_interval: 2s
+        primary_key: id
+        partition_by: [region]
+
+defaults:
+  cluster: { executors: 2, containers: true }
+
+steps:
+  - source-exec: { src: "CREATE TABLE acct (id int PRIMARY KEY, region text NOT NULL, v bigint NOT NULL); INSERT INTO acct SELECT i, CASE WHEN i % 2 = 0 THEN 'a' ELSE 'b' END, i * 10 FROM generate_series(1, 100) i" }
+  - start: { ready: false }
+  - query: SELECT region, count(*) AS n, sum(id) AS ids, sum(v) AS vs FROM acct GROUP BY region ORDER BY region
+    expect: { rows: [['a', '50', '2550', '25500'], ['b', '50', '2500', '25000']] }
+    eventually: 120s
+  - explain: SELECT count(*) AS n FROM acct
+    contains: [FlightSqlExec]
+  - background: { id: loaded, query: 'SELECT count(*) AS n, sum(id) AS ids FROM acct', expect: { n: '100', ids: '5050' }, every: 0ms }
+  - sleep: 10s
+  - stop-background: loaded
+  - source-exec: { src: "UPDATE acct SET region = CASE WHEN region = 'a' THEN 'b' ELSE 'a' END, v = v + 1 WHERE id <= 10; DELETE FROM acct WHERE id IN (99, 100); INSERT INTO acct SELECT i, 'c', i * 10 FROM generate_series(101, 105) i" }
+  - query: SELECT region, count(*) AS n, sum(id) AS ids, sum(v) AS vs FROM acct GROUP BY region ORDER BY region
+    expect: { rows: [['a', '49', '2445', '24455'], ['b', '49', '2406', '24065'], ['c', '5', '515', '5150']] }
+    eventually: 60s
+  - background: { id: changed, query: 'SELECT count(*) AS n, sum(id) AS ids, sum(v) AS vs FROM acct', expect: { n: '103', ids: '5366', vs: '53670' }, every: 0ms }
+  - sleep: 20s
+  - stop-background: changed

@@ -14,9 +14,11 @@ description: >
 
 sources:
   src: { kind: postgres }
+  lake: { kind: rustfs }
 
 variants:
-  object-native: object-native
+  # Shared by the executors only in an object store (#16205).
+  object-native: object-native-s3
 
 spicepod:
   version: v1

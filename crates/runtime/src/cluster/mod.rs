@@ -2716,13 +2716,21 @@ async fn executor_bind_app(
             .map(|state| state.location.clone()),
     );
     let secret_store_names: Vec<String> = app_def.secrets.iter().map(|s| s.name.clone()).collect();
-    let state = app_def.runtime.state.clone();
+    // On a `file://` state location the executors keep their own copies on
+    // SQLite, so neither the object-native metastore's features nor the
+    // location's check apply to them.
+    let state = app_def
+        .runtime
+        .state
+        .clone()
+        .filter(crate::state_location::executors_share_location);
     rt.set_cayenne_vnext(
-        app_def
-            .runtime
-            .params
-            .get(crate::builder::CAYENNE_VNEXT_PARAM)
-            .is_some_and(|value| value == "enabled"),
+        state.is_some()
+            && app_def
+                .runtime
+                .params
+                .get(crate::builder::CAYENNE_VNEXT_PARAM)
+                .is_some_and(|value| value == "enabled"),
     );
     // Create a cluster client for secrets. This channel outlives every secret
     // resolution on the executor, so it is the one that most needs the keepalive

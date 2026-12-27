@@ -6,9 +6,11 @@ description: >
   with the per-executor acceleration and in the object-native metastore.
 sources:
   src: { kind: postgres }
+  lake: { kind: rustfs }
 variants:
   as-written: federated
-  object-native: object-native
+  # Shared by the executors only in an object store (#16205).
+  object-native: object-native-s3
 spicepod:
   version: v1
   kind: Spicepod
