@@ -41,7 +41,7 @@ pub enum Error {
     ConnectionFailed { source: tiberius::error::Error },
 
     #[snafu(display(
-        "Failed to connect to SQL Server: no connection was available within 30 seconds. If the log has a 'Failed to connect to SQL Server' warning, it gives the reason: check the server's address, the login and the encryption settings. Otherwise, queries that are still running hold all of the catalog's connections. For details, visit: https://spiceai.org/docs/components/catalogs/mssql"
+        "Failed to connect to SQL Server: no connection was available within 30 seconds. If the log has a 'Failed to connect to SQL Server' warning, it gives the reason: check the server's address, the login and the encryption settings. Otherwise, the server may have stopped answering, or running queries may hold all of the catalog's connections. For details, visit: https://spiceai.org/docs/components/catalogs/mssql"
     ))]
     NoConnectionAvailable,
 
@@ -303,7 +303,7 @@ mod tests {
     fn a_pool_timeout_says_where_the_reason_is_and_names_no_library() {
         assert_eq!(
             Error::from(RunError::TimedOut).to_string(),
-            "Failed to connect to SQL Server: no connection was available within 30 seconds. If the log has a 'Failed to connect to SQL Server' warning, it gives the reason: check the server's address, the login and the encryption settings. Otherwise, queries that are still running hold all of the catalog's connections. For details, visit: https://spiceai.org/docs/components/catalogs/mssql"
+            "Failed to connect to SQL Server: no connection was available within 30 seconds. If the log has a 'Failed to connect to SQL Server' warning, it gives the reason: check the server's address, the login and the encryption settings. Otherwise, the server may have stopped answering, or running queries may hold all of the catalog's connections. For details, visit: https://spiceai.org/docs/components/catalogs/mssql"
         );
     }
 }
