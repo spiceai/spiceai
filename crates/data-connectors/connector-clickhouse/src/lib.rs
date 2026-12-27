@@ -601,7 +601,8 @@ mod tests {
     }
 
     /// Queries a local server that answers with `answer`, and returns the query's error.
-    async fn error_of_a_query_answered_with(answer: Vec<u8>) -> String {
+    /// `parameters` ends the connection string.
+    async fn error_of_a_query_answered_with(answer: Vec<u8>, parameters: &str) -> String {
         use datafusion_table_providers::sql::db_connection_pool::DbConnectionPool;
         use std::io::{Read, Write};
 
@@ -634,9 +635,11 @@ mod tests {
             let _ = socket.read_to_end(&mut Vec::new());
         });
 
-        let options = Options::from_str(&format!("tcp://default@127.0.0.1:{port}/default"))
+        let url = format!("tcp://default@127.0.0.1:{port}/default{parameters}");
+        let options = Options::from_str(&url)
             .expect("connection options")
-            .connection_timeout(Duration::from_secs(5));
+            .connection_timeout(Duration::from_secs(5))
+            .ping_timeout(Duration::from_secs(5));
         let pool =
             crate::pool::ClickhouseConnectionPool::new(options, "default".into(), String::new());
         let connection = pool.connect().await.expect("the server accepts the client");
@@ -703,8 +706,67 @@ mod tests {
                 other_count.to_string(),
             ),
         ] {
-            let error = error_of_a_query_answered_with(answer).await;
+            let error = error_of_a_query_answered_with(answer, "").await;
             assert!(error.contains(&expected), "expected {expected:?}: {error}");
+        }
+    }
+
+    /// A data packet whose block is one LZ4 frame: a checksum, the method, the frame's size from
+    /// the method on, the size it decodes to, and the LZ4 bytes.
+    fn compressed_data_packet(checksum: [u8; 16], size: u32, decoded: u32, lz4: &[u8]) -> Vec<u8> {
+        const LZ4: u8 = 0x82;
+        [
+            &uvarint(1)[..],
+            &uvarint(0),
+            &checksum,
+            &[LZ4],
+            &size.to_le_bytes(),
+            &decoded.to_le_bytes(),
+            lz4,
+        ]
+        .concat()
+    }
+
+    /// The checksum is checked after the sizes, so only the last frame needs a true one.
+    #[tokio::test]
+    async fn a_compressed_frame_with_sizes_it_does_not_hold_fails_the_query() {
+        const HEADER: u32 = 9;
+        const MOST_LZ4_DECODES: u32 = i32::MAX.unsigned_abs();
+        const ANY_RATIO: u32 = 64 << 20;
+        // A block with one string, 23 bytes long, and the CityHash128 of its frame when that
+        // declares 24.
+        let block = b"\xf0\x08\x01\0\x02\xff\xff\xff\xff\0\x01\x01\x01s\x06String\x03abc";
+        let checksum = [
+            160, 115, 100, 159, 79, 8, 156, 118, 166, 85, 216, 189, 185, 176, 205, 193,
+        ];
+        let size = HEADER + u32::try_from(block.len()).expect("a short block");
+        let none = [0; 16];
+        for (answer, expected) in [
+            // Large enough to hold that much at LZ4's highest ratio, 255.
+            (
+                compressed_data_packet(
+                    none,
+                    HEADER + MOST_LZ4_DECODES / 255 + 1,
+                    MOST_LZ4_DECODES + 1,
+                    &[],
+                ),
+                "decompressed data too big",
+            ),
+            (
+                compressed_data_packet(none, size, ANY_RATIO + 1, block),
+                "decompressed data too big",
+            ),
+            (
+                compressed_data_packet(none, HEADER - 1, 23, &[]),
+                "compressed data too small",
+            ),
+            (
+                compressed_data_packet(checksum, size, 24, block),
+                "can't decompress data",
+            ),
+        ] {
+            let error = error_of_a_query_answered_with(answer, "?compression=lz4").await;
+            assert!(error.contains(expected), "expected {expected:?}: {error}");
         }
     }
 }

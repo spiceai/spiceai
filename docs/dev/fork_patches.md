@@ -989,7 +989,7 @@ Upstream [64bit/async-openai](https://github.com/64bit/async-openai).
 | `Authorization` is sent only when there is a key to send | Spice builds every OpenAI client through `new_openai_client_with_chat_backend`, which starts from `with_api_key("")` on purpose — so the library cannot pick a key up from the environment — and overrides it only when one was configured. Upstream inserts the header unconditionally, so without this a model with no `api_key` sends `Authorization: Bearer ` with an empty value on every request, and an OpenAI-compatible endpoint that needs no key refuses the malformed credential instead of serving it | silent (request failure) | `crates/llms/src/openai/mod.rs::authorization_header_tests::a_client_with_no_api_key_sends_no_authorization_header`, which drives a health check through that constructor against a one-shot local endpoint and reads the request it received, with `::a_client_with_an_api_key_sends_it_as_a_bearer_token` as the control — otherwise the first would pass on a client that sent no credential at all |
 | `EasyInputMessage::type` is `#[serde(default)]` | The Responses API does not send `type` on every message, and upstream requires the field, so a reply that omits it fails to deserialize and the request errors — on the path `responses_adapter` builds and reads (`InputItem::EasyMessage`) | silent (request failure) | `crates/llms/src/openai/responses_adapter.rs::tests::a_responses_message_deserializes_with_or_without_its_type_field`, which deserializes the field both absent and present, so a default that swallowed the field would not pass |
 | A reply's `service_tier` accepts a tier the enum does not name: the response fields use `ServiceTierResponse`, which keeps it verbatim in `Other(String)`, with a hand-written OpenAPI schema of any string because the derive renders that variant as an object. The request types keep the closed `ServiceTier` (fork PRs #42, #44) | OpenAI names the tier that served a request in every reply and adds tiers on its side (`"fast"`), so a closed response enum fails the whole reply: a model whose load-time health check is answered on a new tier never loads ([#14916](https://github.com/spiceai/spiceai/issues/14916)), and every request and stream answered on it errors. The request half fails the other way: `/v1/chat/completions` and `/v1/responses` deserialize into the request types, so a re-cut that opens them (upstream's chat `ServiceTier` already names `fast`) accepts tiers the published API does not list | silent (load failure; widened request contract) | `crates/llms/src/openai/chat.rs::service_tier_tests`: the health check, a request, and a stream through both `ChatBackend`s against a local endpoint that answers on `"fast"`, checking the client's tier reaches the server and the server's reaches the client; and `…::a_request_naming_an_unnamed_tier_is_refused`, which refuses `"fast"` on both request types against an accepted `"priority"` control |
-| A 404 ends the retry loop instead of being retried | The retry path treats a 404 as permanent, because it means the base URL is wrong rather than that the service is busy. Without it a mistyped `endpoint` is retried through the whole backoff budget before reporting, so a configuration error looks like a slow provider | silent (a configuration error reported late) | **GAP** — the difference is *when* the error arrives rather than what it is, and asserting that is a timing test. The `list_models_errors` module of `llms`'s `integration` binary covers the error mapping for the lister, not the retry decision |
+| A 404 ends the retry loop instead of being retried. Upstream's retry middleware (64bit/async-openai#539) retries only a 429, a 5xx and a failed connection, so there is no patch left to lose | A mistyped `endpoint` is retried through the whole backoff budget before it is reported | none (upstream code) | not applicable: a re-cut takes it from upstream |
 | Aggregated rate-limit retry logging; `retry-after` honoured from the response header (fork PRs #37, #38) | One `WARN` per retried request instead of one per burst; retries ignore the server's back-off hint | silent (log noise, throughput) | **GAP** |
 | Spice builds every `async-openai` client without its default retry (`crates/llms/src/provider.rs::client_without_retry`, which installs a bare `ReqwestService`) | The default client retries `429` and `5xx` three times. Spice retries and rate-controls requests itself, so the extra layer multiplies attempts and hides the provider's first answer. The two retry rows above apply only to a client built with the default executor, which Spice no longer uses | silent (extra requests, delayed errors) | `crates/llms/tests/anthropic_stream_errors.rs`: each test serves one answer, so a retried `429` or `529` fails with a refused connection instead of the provider's error |
 | Response `service_tier` keeps a tier the enum does not name (`ServiceTierResponse::Other`, fork PRs #42, #44) | A provider reply naming a new tier fails to deserialize, so every request answered on that tier errors | silent (request failure) | `crates/llms/src/openai/chat.rs::service_tier_tests::a_reply_on_an_unnamed_tier_is_reported_back` for the reply and `…::a_stream_on_an_unnamed_tier_delivers_its_content` for a streamed chunk |
@@ -1010,7 +1010,7 @@ Upstream [gengteng/clickhouse-rs](https://github.com/gengteng/clickhouse-rs), br
 | `Tuple` columns — `SqlType`/`Value`/`ValueRef::Tuple` and `TupleColumnData` | ClickHouse `Tuple` columns fail to decode (`Unsupported column type`) | build (variant) | compile-guarded by `crates/data-connectors/connector-clickhouse/src/block_to_arrow.rs`; `crates/runtime/tests/clickhouse/mod.rs::clickhouse_reads_every_mapped_type_federated_and_accelerated` reads named and unnamed tuples from a real server |
 | `ValueRef::Map` holds its entries as a `Vec` in server order | Map entries lose their order and duplicate keys, and a key type the driver cannot hash (`Date`, `UUID`, `Enum`) panics while decoding | silent (wrong values) + crash | `crates/runtime/tests/clickhouse/mod.rs::clickhouse_reads_every_mapped_type_federated_and_accelerated` reads `{'b': 2, 'a': 1, 'b': 3}` from a real server and asserts all three entries in that order; decoding through a map keyed by entry collapses the duplicate key and fails it on every run |
 | `ReadEx::read_string` refuses a string longer than 1 MiB with a protocol error; it reads the handshake's server name, time zone and display name, column names and types, and exception text | A server, or anyone who can change its traffic when `clickhouse_secure` is off, declares a string far larger than memory and the client's allocation aborts `spiced`. The handshake reads the server name, so this runs at dataset load and on every reconnect | silent (crash) | `crates/data-connectors/connector-clickhouse/src/lib.rs::tests::a_server_name_longer_than_the_limit_fails_the_connection`, whose local server declares a server name one byte over the limit and which asserts the protocol error, so it fails if `read_string` loses the limit; without the patch the connection waits for the bytes until it times out |
-| Data packets and compressed frames are bounded by the bytes the server sends: `ReadEx::skip_string` refuses a temporary table name longer than 1 MiB; column values, row counts and offsets reserve at most 1 MiB before their bytes arrive, grow with the bytes read, and keep no spare capacity once loaded; decreasing array offsets, `FixedString(0)`, a `LowCardinality` key count that differs from the row count, and an LZ4 frame that declares more than LZ4 can decode, more than 64 MiB at over 255 times its compressed size, or a size other than the one it decodes to are refused | A data block or compressed frame declares a row count, value length, offset or decoded size that its bytes do not back, and the client's allocation aborts `spiced` at dataset load (schema inference reads a block), during a query or during an acceleration refresh. Losing only the trim lets a loaded column keep up to twice its size while `spiced` holds it | silent (crash / memory) | `crates/data-connectors/connector-clickhouse/src/lib.rs::tests::a_block_its_bytes_do_not_back_fails_the_query` for the refusals in an uncompressed block: the table name, a row count that overflows the size of `UInt64` values, decreasing array offsets, `FixedString(0)` and the `LowCardinality` key count. **GAP** for compressed frames, which Spice does not ask a server for unless the connection string does, and for the 1 MiB reservation and the trim, which show only as the size of an allocation. The fork's boundary tests (`src/binary/read_ex.rs`, `src/types/block/mod.rs`, `src/types/block/compressed.rs`) measure it there |
+| Data packets and compressed frames are bounded by the bytes the server sends: `ReadEx::skip_string` refuses a temporary table name longer than 1 MiB; column values, row counts and offsets reserve at most 1 MiB before their bytes arrive, grow with the bytes read, and keep no spare capacity once loaded; decreasing array offsets, `FixedString(0)`, a `LowCardinality` key count that differs from the row count, and an LZ4 frame that declares more than LZ4 can decode, more than 64 MiB at over 255 times its compressed size, or a size other than the one it decodes to are refused | A data block or compressed frame declares a row count, value length, offset or decoded size that its bytes do not back, and the client's allocation aborts `spiced` at dataset load (schema inference reads a block), during a query or during an acceleration refresh. Losing only the trim lets a loaded column keep up to twice its size while `spiced` holds it | silent (crash / memory) | `crates/data-connectors/connector-clickhouse/src/lib.rs::tests::a_block_its_bytes_do_not_back_fails_the_query` for the refusals in an uncompressed block: the table name, a row count that overflows the size of `UInt64` values, decreasing array offsets, `FixedString(0)` and the `LowCardinality` key count; `…::a_compressed_frame_with_sizes_it_does_not_hold_fails_the_query` for those of a compressed frame, which Spice does not ask a server for unless the connection string does. **GAP** for the 1 MiB reservation and the trim, which show only as the size of an allocation. The fork's boundary tests (`src/binary/read_ex.rs`, `src/types/block/mod.rs`, `src/types/block/compressed.rs`) measure it there |
 
 ## rusqlite and tokio-rusqlite
 
@@ -1037,19 +1037,16 @@ Upstream [andrusha/snowflake-rs](https://github.com/andrusha/snowflake-rs), bran
 `spiceai-60`: the previous line (`spiceai-59`, an arrow 59 version bump and a lint fix) plus an
 arrow 60 version bump, which touches only the manifests, so every row below is carried unchanged.
 
-No test here would fail for the rows below marked **GAP**. `snowflake-api` builds its URL as
-`https://{account}.snowflakecomputing.com` with no host override, and `responses`
-is a private module, so the response types cannot be deserialized directly
-either. `SnowflakeApiBuilder::with_client` does take a `reqwest` client with
-middleware, and a middleware can return prepared responses, so one test built on it
-could cover the first four without a Snowflake account.
+`snowflake-api` builds its URL as `https://{account}.snowflakecomputing.com` with no host
+override. The tests below need no Snowflake account: they pass `SnowflakeApiBuilder::with_client`
+a client whose middleware returns prepared responses, in the format Snowflake's Go driver reads.
 
 | Patch | What breaks if it is lost | Loss | Guard |
 |---|---|---|---|
 | Streaming Arrow batches instead of collecting the whole result (`exec_streamed`) | Large Snowflake queries materialise fully in memory — OOM risk. Spice calls `exec_streamed`, so losing the method fails the build; the silent case is a version that keeps the method and collects the result first | build (the method) + silent (memory) | the method is compile-guarded by `crates/db_connection_pool/src/dbconnection/snowflakeconn.rs`; **GAP** for the streaming |
-| Async query response support, and query errors that carry no `queryId` or `sqlState` (commit `6a2088c`) | Long-running Snowflake queries fail: Snowflake answers them with a URL to poll, which the client cannot decode. A query error without those fields cannot be decoded either, so its message is lost | silent (query failure) | **GAP** |
-| Chunked JSON responses | Large JSON-format results are truncated | silent (wrong data) | **GAP** |
-| Record-batch ordering fix for a streamed result: the batch sent inline with the response comes before the downloaded chunks | A streamed result's batches come back in the wrong order | silent (wrong order) | **GAP** |
+| Async query response support, and query errors that carry no `queryId` or `sqlState` (commit `6a2088c`) | Long-running Snowflake queries fail: Snowflake answers them with a URL to poll, which the client cannot decode. A query error without those fields cannot be decoded either, so its message is lost | silent (query failure) | `crates/db_connection_pool/src/dbconnection/snowflakeconn.rs::tests::a_query_still_running_is_read_from_its_result_url` and `…::an_error_without_a_query_id_keeps_its_message` |
+| Chunked JSON responses | Large JSON-format results are truncated | silent (wrong data) | `crates/db_connection_pool/src/dbconnection/snowflakeconn.rs::tests::a_json_result_in_chunks_keeps_every_row_in_order` |
+| Record-batch ordering fix for a streamed result: the batch sent inline with the response comes before the downloaded chunks | A streamed result's batches come back in the wrong order | silent (wrong order) | `crates/db_connection_pool/src/dbconnection/snowflakeconn.rs::tests::the_rows_in_the_response_come_before_the_downloaded_chunks` |
 | Invalid warehouse/account errors surfaced correctly. Upstreamed (andrusha/snowflake-rs#43, in this line's history too), so there is no patch left to lose | A misconfigured warehouse produces an opaque error instead of an actionable one | none (upstream code) | not applicable: a re-cut takes it from upstream |
 | `reqwest` 0.13, with `object_store` 0.14 (commits `8f3dc44`, `33869b4`) | The client goes back to `reqwest` 0.12, whose `rustls-tls` feature trusts a bundled list of certificate authorities instead of the operating system's, so a connection through a proxy with a private authority can fail | build | compile-guarded by the tests of `crates/db_connection_pool/src/dbconnection/snowflakeconn.rs`, which pass their `reqwest` 0.13 client to `SnowflakeApiBuilder::with_client` |
 | Key-pair authentication signs with `jsonwebtoken` 10 (10.3 or later), from this fork's own `snowflake-jwt` crate (commit `31d458d`) | `spiced` links `jsonwebtoken` 9 again, which has the advisory GHSA-h395-gr6q-cpjc. Sign-in still works | silent (security) | `crates/db_connection_pool/src/dbconnection/snowflakeconn.rs::no_linked_jsonwebtoken_has_the_advisory` reads the versions in `Cargo.lock`; `test/spicescript/connector-errors.yaml` signs a key-pair token, but passes with either version |
@@ -1308,7 +1305,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**93 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**89 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1336,28 +1333,23 @@ They are not equal in consequence; this is the order to close them in.
    after a few tokens. The fork's own tests guard them, and only run there. A guard needs a
    `deepseek41` GGUF small enough for a test here; today's
    evidence is the model served on the 3-node DGX Spark cluster.
-4. `snowflake-rs` chunked JSON responses and the order of a streamed result's batches, two rows —
-   a large JSON-format result comes back truncated, or a result comes back in the wrong order.
-   Neither needs a Snowflake account: `SnowflakeApiBuilder::with_client` takes a client with
-   middleware, and a guard needs a middleware that returns prepared responses, one with several
-   JSON chunks and one with an inline batch followed by downloaded chunks.
-5. `datafusion-federation` table rewrites keeping field metadata, and the names of `UNNEST` projections
+4. `datafusion-federation` table rewrites keeping field metadata, and the names of `UNNEST` projections
     (federation PR #84), one row: a column's metadata changes, or an unnested column stops resolving.
     The names and aliases of the row are guarded. The rewritten plan only becomes SQL, which carries
     no field metadata, so no query here shows that part; the `UNNEST` part needs a federated `UNNEST`
     on a source the gate or the merge queue runs, such as PostgreSQL.
-6. `datafusion` keeping every option of a Vortex scan in an encoded plan (#357), one row in part. No crate
+5. `datafusion` keeping every option of a Vortex scan in an encoded plan (#357), one row in part. No crate
    here turns on the `vortex` feature of `datafusion-proto`, so a guard belongs with the change that does. The
    error for a scan whose format is not compiled in is guarded.
 
    The DuckDB spelling of `^` and of the regex operators (#357) needs no guard while Spice does not use its
    hook: a guard belongs with the change that does.
-7. `datafusion-table-providers` time zones on PostgreSQL (table-providers PRs #147, #148 and #151), two rows
+6. `datafusion-table-providers` time zones on PostgreSQL (table-providers PRs #147, #148 and #151), two rows
    in part: a scan through ADBC with a time in a named zone, an ADBC session that stays in another zone or
    has autocommit off, and the refusal of an `UPDATE` or `DELETE` such as `to_char` of a time in a named zone.
    The first two need more of `connector-adbc`'s stub driver, the last a step in
    `crates/runtime/tests/postgres/dml_differential.rs` that expects its error.
-8. `iceberg-rust` pruning of pages, and of a filter that holds `NOT`, beside `NaN` (fork PR #65), one row
+7. `iceberg-rust` pruning of pages, and of a filter that holds `NOT`, beside `NaN` (fork PR #65), one row
    in part. No Spice scan reaches either: the table provider does not turn page pruning on, and
    `TableScan::with_filter` rewrites `NOT` before the reader sees it. The fork's tests cover both; a guard
    here needs a scan that uses them. With or without the patch,
@@ -1365,7 +1357,7 @@ They are not equal in consequence; this is the order to close them in.
 
 **Hangs, crashes and failures.** These take a query or the process down:
 
-9. `datafusion-ballista` object-store shuffle storage (fork PRs #9, #18, #42 and #43) — this one is
+8. `datafusion-ballista` object-store shuffle storage (fork PRs #9, #18, #42 and #43) — this one is
     expected to fail today, not only after a loss. The pinned revision does not carry fork PRs #40
     and #41, so with an S3 `shuffle_location`, a stage that reads another stage's shuffle data from
     that location is expected to fail its query. That comes from reading the code and was not run, and
@@ -1375,13 +1367,13 @@ They are not equal in consequence; this is the order to close them in.
 
     The pin also lacks fork PR #30, so a job is announced as completed before its final status is
     saved; Spice polls for that status for up to two seconds.
-10. `datafusion-ballista` shuffle-fetch connections (fork PRs #61–#63), one row in part: a longer wait for a
+9. `datafusion-ballista` shuffle-fetch connections (fork PRs #61–#63), one row in part: a longer wait for a
     keepalive answer, larger receive windows, and the bound on a block transfer that receives nothing.
     Without them a slow answer closes a connection, a large shuffle can stall, and such a transfer never
     ends. A guard needs a peer that answers a keepalive late, and one that stops part-way in a block transfer.
-11. `datafusion-ballista` shuffle-fetch clients pooled per peer (fork PR #57). Spice does not use the pool
+10. `datafusion-ballista` shuffle-fetch clients pooled per peer (fork PR #57). Spice does not use the pool
     today, so losing it changes nothing until Spice passes an execution engine that has one.
-12. `mistral.rs` GGUF graphs for `qwen4exp`, `deepseek41` and `glm5-next`, and
+11. `mistral.rs` GGUF graphs for `qwen4exp`, `deepseek41` and `glm5-next`, and
    single-node loads plus the ring head's request queue in a `distributed` build —
    two rows. Each fails loudly (a load error or a hang), never with wrong text. A guard needs a GGUF of
    each architecture small enough for CI; today's evidence is those models served
@@ -1409,34 +1401,29 @@ They are not equal in consequence; this is the order to close them in.
    (spiceai/llama.cpp#33) would be an abort with one graph slot if lost, covered by
    the fork's `test-meta-shared-views`; a guard here would need a model split by
    tensor across devices, and Spice's default of two graph slots does not reach it.
-13. `tiberius`'s bound on the memory reserved up front from a declared `IMAGE`,
+12. `tiberius`'s bound on the memory reserved up front from a declared `IMAGE`,
     `TEXT` or `NTEXT` value length, and every value's growth toward its declared
     length, one row in part. Losing either costs memory while the value is held. The
     fork's decode tests guard both; a guard here needs a memory measurement around the query.
 
-14. `clickhouse-rs` bounds on compressed frames, and the 1 MiB reservation and the trim of
-   a loaded column, one row in part. Losing them lets a ClickHouse server declare a
-   decoded size or a row count that aborts `spiced` on its allocation. A guard needs a
-   local server that answers with a crafted compressed frame, and a memory measurement
-   around the query. The refusals in an uncompressed block and the `read_string` limit are guarded.
+13. `clickhouse-rs` 1 MiB reservation and the trim of a loaded column, one row in part. Losing
+   them lets a ClickHouse server declare a row count that aborts `spiced` on its allocation. A
+   guard needs a memory measurement around the query. The refusals are guarded.
 
-15. `vortex` one-shot result channels on the single-runtime path and for segment reads, two rows —
+14. `vortex` one-shot result channels on the single-runtime path and for segment reads, two rows —
     a cancelled query can crash `spiced`, the hazard `crates/cayenne/tests/vortex_task_cancellation.rs`
     guards for tasks spawned on Tokio. That test reaches neither: Spice does not use the
     single runtime, so a guard for it needs the same test on that runtime, and one for segment
     reads needs reads cancelled after their first poll, under load.
-16. `snowflake-rs` async query responses, and `spark-connect-rs` trusting the
-    operating system's root certificates, two rows. Losing the first fails every long-running
-    Snowflake query, and hides the message of an error that carries no `queryId` or `sqlState`; a
-    guard needs the middleware of the `snowflake-rs` item above. Losing the second
+15. `spark-connect-rs` trusting the operating system's root certificates, one row. Losing it
     can fail a TLS connection whose certificate authority only the operating system trusts, as behind
     a proxy with a private one. That a Spark endpoint is dialled over TLS at all is guarded; a guard
     for the roots needs a TLS server whose authority is only in the operating system's store.
-17. `datafusion-federation` moving `UNNEST` columns to the remote table's name (PRs #21 and #28), one row:
+16. `datafusion-federation` moving `UNNEST` columns to the remote table's name (PRs #21 and #28), one row:
     a query over a dataset named differently from its source table names a relation the source does not
     have. A guard needs a federated `UNNEST` over such a dataset whose SQL differs without the patch; the
     general rewrite of names already covers a plain `UNNEST` of a column.
-18. `datafusion-table-providers` connections, schemas and generated SQL, eight rows:
+17. `datafusion-table-providers` connections, schemas and generated SQL, eight rows:
     - queries after the first one on a stopped PostgreSQL server fail as fast (PR #140), one row in part: with
       the pool's own retry on, each waits longer than the last. A guard needs several queries in a row.
     - an ADBC query that returns two columns of one name keeps both in its schema (PR #146), one row in part.
@@ -1456,7 +1443,7 @@ They are not equal in consequence; this is the order to close them in.
 
 **Security.** Queries answer as before; what is lost is protection:
 
-19. `datafusion-ballista` metadata, such as an API key, on the calls of Ballista's own client to a
+18. `datafusion-ballista` metadata, such as an API key, on the calls of Ballista's own client to a
     scheduler (fork PR #3, upstream's now). Spice does not use that client, and its executors dial the
     scheduler without the interceptor, so there is no behaviour of ours to assert on. Losing the TLS
     settings fails the build, and their use by a shuffle fetch is guarded.
@@ -1464,38 +1451,31 @@ They are not equal in consequence; this is the order to close them in.
 **Blocked, not merely undone.** These have been looked at and cannot be closed by
 writing a test; each says what would unblock it:
 
-20. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
+19. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
    that counts registered splits; a guard here needs the same count through the
    scan the opener builds, which the opener does not expose.
-21. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
+20. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
    there is no behaviour of ours to assert on. The same holds for the volatility of a `datafusion`
    `CREATE FUNCTION` function: nothing here registers a function factory. And for three `datafusion-ballista`
    rows: jobs refused while the scheduler shuts down, which needs Spice to drain its scheduler; the
    in-memory shuffle output removed when a job succeeds, which needs an executor that serves the
    scheduler's calls instead of polling; and the status loop that stops on a closed channel, which
    `poll_loop` keeps open.
-22. The patches only the SQLite accelerator reached, removed in v2.5 (six rows):
+21. The patches only the SQLite accelerator reached, removed in v2.5 (six rows):
    `rusqlite` `bundled-decimal`, the `sea-query` SQLite decimal declared type, and
    `datafusion-table-providers`' `SQLite` row reader (PR #87), interval rewrite (PR #88),
    `Unnest` refusal (PR #105) and nested columns stored as JSON (PR #90). Nothing in this
    workspace reaches them now, so there is no behaviour of ours to assert on; drop each at
    its fork's next re-cut rather than guard it.
 
-**Reported late rather than wrongly.** The right answer, after an avoidable wait:
-
-23. `async-openai` a 404 ends the retry loop instead of being retried — a mistyped
-   `endpoint` is retried through the whole backoff budget before reporting, so a
-   configuration error looks like a slow provider. What changes is *when* the
-   error arrives, and asserting that is a timing test.
-
 **Diagnostics only.** The query is unaffected; what is lost is the ability to see
 how it ran:
 
-24. `datafusion-ballista` distributed `EXPLAIN ANALYZE` (fork PR #34, now
+22. `datafusion-ballista` distributed `EXPLAIN ANALYZE` (fork PR #34, now
    upstream's; `EXPLAIN FORMAT TREE` is not carried) — only the planner of Ballista's own client builds
    it, and Spice does not use that planner, so there is no behaviour of ours to assert on. Plain `EXPLAIN`
    is guarded through the cluster harness.
-25. `datafusion-table-providers` text that explains a query, one row. A PostgreSQL error shows the
+23. `datafusion-table-providers` text that explains a query, one row. A PostgreSQL error shows the
     server's own message instead of `db error`; a guard needs an error whose text differs without the patch.
 
 **Performance only.** A lost patch here costs throughput, not correctness. These are
@@ -1504,7 +1484,7 @@ the scheduled TPC-H/TPC-DS jobs), which already trend these numbers over time an
 will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
-26. `vortex` OnPair `LIKE` on the codes, a sample's winner
+24. `vortex` OnPair `LIKE` on the codes, a sample's winner
     compressed once and a dictionary run's search on the CPU pool;
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
     `mistral.rs` `deepseek41` and `glm5-next` decode kernels (spiceai/mistral.rs#49), which
@@ -1540,7 +1520,7 @@ without becoming a flaky timing test:
     (the `status by path` query of `crates/cayenne/benches/json_key_logs_queries.rs`;
     spiceai/datafusion#325).
 
-27. Six rows not to leave to those suites: a test here could see the loss without timing anything,
+25. Six rows not to leave to those suites: a test here could see the loss without timing anything,
     in a plan, an estimate or a count:
     - `arrow-rs`, one row: the
       column-index and offset-index policies applied one at a time, without which a read can skip fewer
@@ -1558,7 +1538,7 @@ without becoming a flaky timing test:
 **Unoptimised builds only.** No query answers anything differently; what is lost
 is stack headroom in a debug build (release builds were not measured):
 
-28. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
+26. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
     it keeps the unparser's opt-level-0 frame from growing with #233 and #234, which
     without it push the fork's `roundtrip_statement` past the 2 MiB default test
     thread (it needs 2,112 KiB without the refactor, 1,984 KiB with it). This repo's
