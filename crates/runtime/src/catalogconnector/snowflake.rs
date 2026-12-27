@@ -166,6 +166,7 @@ impl CatalogConnector for SnowflakeCatalog {
 
         let catalog_provider = if catalog.access.allows_write() {
             Arc::new(SnowflakeCatalogProvider::new_read_write(
+                catalog.name.clone(),
                 api,
                 database,
                 table_factory,
@@ -173,6 +174,7 @@ impl CatalogConnector for SnowflakeCatalog {
             ))
         } else {
             Arc::new(SnowflakeCatalogProvider::new(
+                catalog.name.clone(),
                 api,
                 database,
                 table_factory,
