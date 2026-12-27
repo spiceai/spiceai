@@ -2621,7 +2621,7 @@ impl CayenneTableProvider {
         // committed, so a resend of a committed batch is answered as one.
         let checked = match self
             .check_partition_tags(partition_spec, &files, rows)
-            .and_then(|()| text_runs)
+            .and(text_runs)
         {
             Ok(text_runs) => match self.staged_slices_retired_before().await {
                 Ok(retired_before) => self
