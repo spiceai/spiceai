@@ -9,7 +9,7 @@
 #   printf 'py4j==0.10.9.7\nimportlib_metadata>=1.0.0\n' | uv pip compile - --universal \
 #     --generate-hashes --no-header --no-annotate --python-version 3.11 \
 #     --exclude-newer <a date two weeks back>
-# with pyspark==3.5.5 and delta-spark==3.3.2 added by hand, at the hashes PyPI's JSON API lists
+# with pyspark==3.5.8 and delta-spark==3.3.2 added by hand, at the hashes PyPI's JSON API lists
 # (https://pypi.org/pypi/<name>/<version>/json). --exclude-newer keeps each dependency to a
 # release at least two weeks old.
 delta-spark==3.3.2 \
@@ -27,5 +27,5 @@ py4j==0.10.9.7 \
 zipp==4.1.2 \
     --hash=sha256:b30cb6cd253122169c47de245ca24a86bac2a5d3802ba15bf7ba6414eb9e144d \
     --hash=sha256:cf474b90b07ea932637e17c6b9479de2b2882900b0d311bdaf4f5c000a15a97f
-pyspark==3.5.5 \
+pyspark==3.5.8 \
     --hash=sha256:6effc9ce98edf231f4d683fd14f7270629bf8458c628d6a2620ded4bb34f3cb9
