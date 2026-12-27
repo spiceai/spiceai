@@ -642,7 +642,7 @@ async fn bootstrap_new_kafka_consumer(
     let dataset_name = dataset.name.to_string();
     // Sample from partitions assigned directly, joining no consumer group: the
     // dataset's group is joined only by the instance that reads the change
-    // stream, and sampling needs no permission on any group.
+    // stream, and sampling needs no permission beyond that group.
     let sampler = Arc::new(
         KafkaConsumer::create_for_sampling(&dataset_name, kafka_config)
             .boxed()
