@@ -320,6 +320,14 @@ jobs:
         with:
           keyspace: tpch_sf1
 
+      - name: Setup SQL Server TPC-DS
+        if: ${{ contains(github.event.inputs.spicepod_path, 'mssql') && github.event.inputs.query_set == 'tpcds' }}
+        uses: $/.github/actions/setup-mssql-tpcds
+        with:
+          scale-factor: ${{ github.event.inputs.scale_factor }}
+          database: tpcds_sf${{ github.event.inputs.scale_factor }}
+          sa-password: S3cretP@ssw0rd
+
       # Short-lived AWS credentials, kept out of the job's environment and passed to the step below.
       - name: Assume the Databricks Delta role
         id: aws-databricks-delta
@@ -407,9 +415,14 @@ jobs:
           MSSQL_USER: sa
           MSSQL_PASSWORD: S3cretP@ssw0rd
           MSSQL_TPCH_DB: tpch_sf1
+          MSSQL_TPCDS_DB: tpcds_sf${{ github.event.inputs.scale_factor }}
           SPICEAI_BENCHMARK_METRICS_KEY: ${{ secrets.SPICEAI_BENCHMARK_METRICS_KEY }}
           MONGODB_HOST: ${{ vars.TEST_MONGODB_HOST }}
           MONGODB_PASSWORD: ${{ secrets.TEST_MONGODB_PASSWORD }}
           SCYLLADB_HOST: ${{ contains(github.event.inputs.spicepod_path, 'scylladb') && '127.0.0.1' || '' }}
           SCYLLADB_PORT: ${{ contains(github.event.inputs.spicepod_path, 'scylladb') && '9042' || '' }}
           SCYLLADB_KEYSPACE: ${{ contains(github.event.inputs.spicepod_path, 'scylladb') && 'tpch_sf1' || '' }}
+
+      - name: Remove the SQL Server TPC-DS container
+        if: ${{ always() && contains(github.event.inputs.spicepod_path, 'mssql') && github.event.inputs.query_set == 'tpcds' }}
+        run: docker rm -f mssql-tpcds

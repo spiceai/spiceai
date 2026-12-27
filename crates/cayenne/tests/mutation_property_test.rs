@@ -57,7 +57,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow::array::{Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
-use cayenne::metadata::{CdcDurability, CreateTableOptions, DeletionMode, VortexConfig};
+use cayenne::metadata::{
+    CdcDurability, CreateTableOptions, DeletionMode, PkConflictDetection, VortexConfig,
+};
 use cayenne::provider::partition_key::PartitionKeyField;
 use cayenne::{CayenneTableProvider, MetadataCatalog, SlotAdvancer};
 use common::{BackendType, TestFixture};
@@ -187,6 +189,8 @@ struct OpWeights {
     /// production promotion-tick sequence, PRNG-scheduled). Requires
     /// `Workload::cold`; keep 0 in non-cold configs.
     move_to_cold_tier: u32,
+    /// The full current-snapshot rewrite, whether or not a trigger is due.
+    full_rewrite: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -213,6 +217,11 @@ struct Workload {
     /// `true` = the table is keyed by `id % 8` ([`partition_key`]): each data file
     /// holds one key and records it. Object-native metastore only.
     partitioned: bool,
+    /// `true` = every write inserts keys the table does not hold (one it held
+    /// and deleted may come back), into a table with
+    /// `pk_conflict_detection: none`, which appends without looking for
+    /// conflicts.
+    append_only: bool,
 }
 
 // ============================================================================
@@ -308,6 +317,7 @@ async fn create_table(
         cold,
         Vec::new(),
         Vec::new(),
+        false,
     )
     .await
 }
@@ -340,6 +350,7 @@ async fn create_workload_table(
         } else {
             Vec::new()
         },
+        w.append_only,
     )
     .await
 }
@@ -357,6 +368,7 @@ async fn create_table_with_retention(
     cold: bool,
     retention: Vec<Expr>,
     partition_key: Vec<PartitionKeyField>,
+    append_only: bool,
 ) -> TestResult<(Arc<CayenneTableProvider>, SessionContext)> {
     // Local `file://` cold store per table (no object-store config needed —
     // the default local store resolves it).
@@ -372,16 +384,19 @@ async fn create_table_with_retention(
         None
     };
     let keyed = !partition_key.is_empty();
+    let mut vortex_config = config(mode, durability, pk_keyset_cache_mb, cold_url);
+    if append_only {
+        vortex_config.pk_conflict_detection = PkConflictDetection::None;
+    }
     let opts = CreateTableOptions {
         table_name: name.to_string(),
         schema: schema(),
         primary_key: vec!["id".to_string()],
-        on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
-            "id".to_string(),
-        ]))),
+        on_conflict: (!append_only)
+            .then(|| OnConflict::Upsert(ColumnReference::new(vec!["id".to_string()]))),
         base_path: fixture.data_store.base_path(name),
         partition_column: None,
-        vortex_config: config(mode, durability, pk_keyset_cache_mb, cold_url),
+        vortex_config,
     };
     let catalog: Arc<dyn MetadataCatalog> =
         Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
@@ -827,6 +842,7 @@ enum Op {
     Compact,
     Restart,
     MoveToColdTier,
+    FullRewrite,
 }
 
 /// One live value to anchor a predicate window on; `None` when the table is
@@ -880,7 +896,8 @@ fn gen_op(
         + w.overwrite
         + w.compact
         + w.restart
-        + w.move_to_cold_tier;
+        + w.move_to_cold_tier
+        + w.full_rewrite;
     debug_assert!(
         total > 0,
         "OpWeights must have a positive total weight (else the workload runs no real ops)"
@@ -896,6 +913,7 @@ fn gen_op(
         (w.compact, 4),
         (w.restart, 5),
         (w.move_to_cold_tier, 6),
+        (w.full_rewrite, 8),
     ] {
         if pick < weight {
             return match kind {
@@ -923,6 +941,7 @@ fn gen_op(
                 },
                 4 => Op::Compact,
                 5 => Op::Restart,
+                8 => Op::FullRewrite,
                 _ => Op::MoveToColdTier,
             };
         }
@@ -949,7 +968,7 @@ fn apply_model(model: &mut Model, op: &Op) {
                 model.insert(*k, *v);
             }
         }
-        Op::Compact | Op::Restart | Op::MoveToColdTier => {}
+        Op::Compact | Op::Restart | Op::MoveToColdTier | Op::FullRewrite => {}
     }
 }
 
@@ -980,7 +999,17 @@ async fn run_sequential(
     history.reserve(w.ops);
     for step in 0..w.ops {
         let live_value = sample_live_value(&model, &mut rng);
-        let op = gen_op(&mut rng, &w.weights, w.population, w.batch_size, live_value);
+        let mut op = gen_op(&mut rng, &w.weights, w.population, w.batch_size, live_value);
+        if w.append_only
+            && let Op::Upsert { rows } = &mut op
+        {
+            let mut taken: BTreeSet<i64> = model.keys().copied().collect();
+            for (key, _) in rows {
+                while !taken.insert(*key) {
+                    *key += 1;
+                }
+            }
+        }
         history.push(op.clone());
         // The datalake walks also check every DELETE's rows-affected count
         // against the model: a key whose datalake copy is superseded or retained
@@ -1041,6 +1070,11 @@ async fn run_sequential(
                 let _ = table.compact_cold_tier().await?;
                 table.run_cold_tier_gc_tick().await;
             }
+            Op::FullRewrite => {
+                table.flush_pending_maintenance().await?;
+                // `Ok(false)` (no live local row) is fine.
+                let _ = table.force_full_compaction().await?;
+            }
         }
         let rows_before_op = model.len();
         apply_model(&mut model, &op);
@@ -1062,8 +1096,9 @@ async fn run_sequential(
         // Retiring rows is when a maintained count drifts and when deletion
         // vectors leave holes for a stale min/max to prune around. The
         // coordinator can fold `COUNT(*)` from an `Exact` count at any time, so
-        // the contract has to hold here, not only after the final settle.
-        if retired_rows {
+        // the contract has to hold here, not only after the final settle. A
+        // rewrite and a datalake move record a count of their own.
+        if retired_rows || matches!(op, Op::MoveToColdTier | Op::FullRewrite) {
             verify_aggregate_queries(&ctx, table.as_ref(), &name, &model, w.population, &step_msg)
                 .await?;
         }
@@ -1218,6 +1253,10 @@ async fn run_concurrent(
                 let _ = t.compact_cold_tier().await?;
                 t.run_cold_tier_gc_tick().await;
             }
+            Op::FullRewrite => {
+                let t = handle.read().await;
+                let _ = t.force_full_compaction().await?;
+            }
             Op::Compact => continue,
         }
         apply_model(&mut model, &op);
@@ -1357,6 +1396,7 @@ const SEQUENTIAL_MIXED: OpWeights = OpWeights {
     compact: 8,
     restart: 7,
     move_to_cold_tier: 0,
+    full_rewrite: 0,
 };
 const CONCURRENT_MIXED: OpWeights = OpWeights {
     upsert: 40,
@@ -1371,6 +1411,7 @@ const CONCURRENT_MIXED: OpWeights = OpWeights {
     compact: 0,
     restart: 4,
     move_to_cold_tier: 0,
+    full_rewrite: 0,
 };
 const CONCURRENT_UPSERT_ONLY: OpWeights = OpWeights {
     upsert: 100,
@@ -1381,6 +1422,7 @@ const CONCURRENT_UPSERT_ONLY: OpWeights = OpWeights {
     compact: 0,
     restart: 0,
     move_to_cold_tier: 0,
+    full_rewrite: 0,
 };
 
 // Memory-CDC op mix. Excludes `delete_all`/`overwrite` (durable-rewrite ops with
@@ -1396,6 +1438,7 @@ const MEMORY_MIXED: OpWeights = OpWeights {
     compact: 25,
     restart: 5,
     move_to_cold_tier: 0,
+    full_rewrite: 0,
 };
 
 fn sequential(mode: Mode) -> Workload {
@@ -1411,6 +1454,7 @@ fn sequential(mode: Mode) -> Workload {
         pk_keyset_cache_mb: None,
         cold: false,
         partitioned: false,
+        append_only: false,
     }
 }
 // Sequential memory-CDC: drives the mem-tier append + checkpoint + seq-prefix bake
@@ -1430,6 +1474,7 @@ fn sequential_memory() -> Workload {
         pk_keyset_cache_mb: None,
         cold: false,
         partitioned: false,
+        append_only: false,
     }
 }
 fn concurrent_mixed(mode: Mode) -> Workload {
@@ -1445,6 +1490,7 @@ fn concurrent_mixed(mode: Mode) -> Workload {
         pk_keyset_cache_mb: None,
         cold: false,
         partitioned: false,
+        append_only: false,
     }
 }
 // Concurrent memory-CDC: foreground mem-tier upserts/deletes racing a background
@@ -1462,6 +1508,7 @@ fn concurrent_memory() -> Workload {
         pk_keyset_cache_mb: None,
         cold: false,
         partitioned: false,
+        append_only: false,
     }
 }
 // High-collision variant: a small key space with many ops drives repeated
@@ -1488,6 +1535,7 @@ fn concurrent_mixed_dense(mode: Mode, pk_keyset_cache_mb: Option<usize>) -> Work
         pk_keyset_cache_mb,
         cold: false,
         partitioned: false,
+        append_only: false,
     }
 }
 fn concurrent_upsert_only(mode: Mode) -> Workload {
@@ -1503,6 +1551,7 @@ fn concurrent_upsert_only(mode: Mode) -> Workload {
         pk_keyset_cache_mb: None,
         cold: false,
         partitioned: false,
+        append_only: false,
     }
 }
 // Sequential cold walk: mixed ops + promotion/GC, model-checked after every op.
@@ -1524,6 +1573,7 @@ fn sequential_cold() -> Workload {
             compact: 5,
             restart: 5,
             move_to_cold_tier: 10,
+            full_rewrite: 10,
         },
         population: 8,
         batch_size: 1,
@@ -1532,6 +1582,7 @@ fn sequential_cold() -> Workload {
         pk_keyset_cache_mb: None,
         cold: true,
         partitioned: false,
+        append_only: false,
     }
 }
 // Sequential cold upsert replay: upserts that keep re-inserting keys already in
@@ -1553,6 +1604,7 @@ fn sequential_cold_upsert_replay() -> Workload {
             compact: 5,
             restart: 5,
             move_to_cold_tier: 20,
+            full_rewrite: 10,
         },
         population: 24,
         batch_size: 3,
@@ -1561,6 +1613,28 @@ fn sequential_cold_upsert_replay() -> Workload {
         pk_keyset_cache_mb: None,
         cold: true,
         partitioned: false,
+        append_only: false,
+    }
+}
+// No write updates a key, into a table that looks for no conflict: the rows go
+// into the current snapshot, so the rewrites that read it whole run on it.
+fn sequential_cold_append_only() -> Workload {
+    Workload {
+        weights: OpWeights {
+            upsert: 50,
+            delete: 10,
+            delete_all: 0,
+            delete_predicate: 5,
+            overwrite: 0,
+            compact: 10,
+            restart: 5,
+            move_to_cold_tier: 10,
+            full_rewrite: 10,
+        },
+        population: 80,
+        batch_size: 3,
+        append_only: true,
+        ..sequential_cold_upsert_replay()
     }
 }
 // Concurrent cold: foreground mixed delete/upsert + promotions + restarts with
@@ -1579,6 +1653,7 @@ fn concurrent_cold() -> Workload {
             compact: 0,
             restart: 3,
             move_to_cold_tier: 8,
+            full_rewrite: 4,
         },
         population: 32,
         batch_size: 1,
@@ -1587,6 +1662,7 @@ fn concurrent_cold() -> Workload {
         pk_keyset_cache_mb: None,
         cold: true,
         partitioned: false,
+        append_only: false,
     }
 }
 
@@ -1738,6 +1814,7 @@ test_with_backends!(prop_sequential_auto_crossing_impl);
 fn keyed(w: Workload) -> Workload {
     Workload {
         partitioned: true,
+        append_only: false,
         ..w
     }
 }
@@ -1885,6 +1962,10 @@ async fn prop_sequential_cold_upsert_replay_impl(f: TestFixture) -> TestResult<(
     run_workload(f, sequential_cold_upsert_replay()).await
 }
 test_with_backends!(prop_sequential_cold_upsert_replay_impl);
+async fn prop_sequential_cold_append_only_impl(f: TestFixture) -> TestResult<()> {
+    run_workload(f, sequential_cold_append_only()).await
+}
+test_with_backends!(prop_sequential_cold_append_only_impl);
 
 // Foreground promotions + restarts with a background compactor/bake loop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2180,6 +2261,7 @@ async fn reupsert_survives_bake_merge_and_reload(
         false,
         retention,
         Vec::new(),
+        false,
     )
     .await?;
     let table_id = table.metadata().table_id.clone();
