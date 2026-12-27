@@ -2763,6 +2763,19 @@ impl Runtime {
             );
         }
 
+        // No export arrives now. The exports acknowledged at a dataset's ingest log are
+        // committed before its acceleration closes, so a clean stop leaves the log empty;
+        // what is not committed when the wait ends is replayed at the next start.
+        let uncommitted = otlp_staging::commit_ingest_logs(
+            tokio::time::Instant::now() + shutdown_timeout.saturating_sub(start_time.elapsed()),
+        )
+        .await;
+        if !uncommitted.is_empty() {
+            tracing::debug!(
+                "Shutdown waited {shutdown_timeout:?} for the ingest logs of {uncommitted:?} to be committed; the next start replays them"
+            );
+        }
+
         // Clean up DataFusion first as there could be datasets loading and accessing registries below.
         self.df.shutdown().await;
 

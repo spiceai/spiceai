@@ -17992,6 +17992,7 @@ dependencies = [
  "iceberg-datafusion",
  "iceberg-storage-opendal",
  "indexmap 2.15.0",
+ "ingest-wal",
  "insta",
  "itertools 0.14.0",
  "jsonpath-rust",

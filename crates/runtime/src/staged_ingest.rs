@@ -61,7 +61,8 @@ use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use cache::Caching;
 use data_accelerator_api::{
-    AcceleratedStore, PublishOutcome, StageBatchAs, StagedBatch, StagedRowsBound,
+    AcceleratedStore, IngestLogHome, PublishOutcome, StageBatchAs, StagedBatch, StagedCheckpoint,
+    StagedRowsBound,
 };
 use datafusion::common::TableReference;
 use runtime_proto::{
@@ -204,8 +205,9 @@ async fn staging_store(
 /// batch of it commits here, as a direct write does, so a query after the
 /// commit sees its rows. A batch answered as already committed forgets them
 /// too: its first commit may still be forgetting them when the resend is
-/// answered.
-async fn forget_cached_reads(df: &DataFusion, dataset: &str) {
+/// answered. A write acknowledged at the dataset's ingest log forgets them at
+/// its acknowledgement, from when queries read its rows.
+pub(crate) async fn forget_cached_reads(df: &DataFusion, dataset: &str) {
     let table = TableReference::parse_str(dataset);
     forget_cached_reads_in(&df.caching(), table).await;
 }
@@ -824,6 +826,7 @@ pub async fn stage(
         number,
         StageBatchAs::EngineChoice,
         signal,
+        None,
     )
     .await
     .map(|staged| staged.bytes)
@@ -851,11 +854,17 @@ pub(crate) async fn staged_rows_bound(
 
 /// [`stage`], in the form `stage_as` names; returns the batch with the form
 /// it was staged in. A batch carries its rows only when they fit one
-/// [`RPC`] request ([`MAX_STAGED_ROWS_BYTES`]).
+/// [`RPC`] request ([`MAX_STAGED_ROWS_BYTES`]). With `checkpoint`, the batch
+/// holds that part of a source and commits only where the dataset's position
+/// for the source is the one the part follows.
 ///
 /// # Errors
 ///
 /// Returns the reason the batch could not be staged, or not in that form.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one batch's rows, its place in its slice and in its source, and how to stage it"
+)]
 pub(crate) async fn stage_as(
     df: &DataFusion,
     dataset: &str,
@@ -864,6 +873,7 @@ pub(crate) async fn stage_as(
     number: u64,
     stage_as: StageBatchAs,
     signal: Option<OtlpSignal>,
+    checkpoint: Option<StagedCheckpoint>,
 ) -> std::result::Result<StagedBatch, String> {
     let store = match staging_store(df, dataset, signal).await {
         Ok(store) => store,
@@ -876,9 +886,65 @@ pub(crate) async fn stage_as(
         }
     };
     store
-        .stage_batch(data, slice, number, stage_as, MAX_STAGED_ROWS_BYTES)
+        .stage_batch(
+            data,
+            slice,
+            number,
+            stage_as,
+            MAX_STAGED_ROWS_BYTES,
+            checkpoint,
+        )
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Where `dataset` keeps its ingest write-ahead log
+/// ([`AcceleratedStore::ingest_log`]): `None` when its table keeps none.
+///
+/// # Errors
+///
+/// Returns why the answer is not known yet: the dataset is not loaded here,
+/// or no longer stores `signal`.
+pub(crate) async fn ingest_log(
+    df: &DataFusion,
+    dataset: &str,
+    signal: OtlpSignal,
+) -> std::result::Result<Option<IngestLogHome>, String> {
+    match staging_store(df, dataset, Some(signal)).await {
+        Ok(store) => Ok(store.ingest_log()),
+        Err(StoreLookup::Unsupported(_)) => Ok(None),
+        Err(StoreLookup::NotLoaded(cause) | StoreLookup::Replaced(cause)) => Err(cause),
+    }
+}
+
+/// The position `dataset` has committed for the source `name` of its staged
+/// batches ([`AcceleratedStore::staged_checkpoints`]): `0` before any.
+///
+/// # Errors
+///
+/// Returns why the position could not be read.
+pub(crate) async fn staged_checkpoint(
+    df: &DataFusion,
+    dataset: &str,
+    signal: OtlpSignal,
+    name: &str,
+) -> std::result::Result<u64, String> {
+    let store = match staging_store(df, dataset, Some(signal)).await {
+        Ok(store) => store,
+        Err(
+            StoreLookup::NotLoaded(cause)
+            | StoreLookup::Unsupported(cause)
+            | StoreLookup::Replaced(cause),
+        ) => return Err(cause),
+    };
+    let positions = store
+        .staged_checkpoints()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(positions
+        .into_iter()
+        .find_map(|(source, position)| (source == name).then_some(position))
+        .unwrap_or(0))
 }
 
 /// Send the staged batch `batch` of `dataset` to the instance that publishes
@@ -1447,7 +1513,7 @@ async fn test_hook_stage(
             .execute_stream()
             .await
             .map_err(|error| error.to_string())?;
-        stage_as(df, &request.dataset, data, slice, number, form, None).await
+        stage_as(df, &request.dataset, data, slice, number, form, None, None).await
     };
     let form = request.stage_as();
     let staged = stage(form).await;

@@ -262,6 +262,28 @@ static HOLD_SEND: LazyLock<Option<(u64, Duration)>> = LazyLock::new(|| {
     hold
 });
 
+mod ingest_log;
+
+/// How long a dataset's answer that it keeps no ingest log, or the failure to open its log,
+/// stands before it is asked again.
+const LOG_RECHECK: Duration = Duration::from_secs(5);
+
+/// Whether a stager's dataset keeps an ingest log ([`ingest_log`]), as far as the stager knows.
+enum LogState {
+    Unknown,
+    /// It keeps none, as it answered at `at`: its exports are answered at their commit.
+    None {
+        at: tokio::time::Instant,
+    },
+    /// Its exports are answered at its log.
+    Attached(Arc<ingest_log::IngestLog>),
+    /// Its log could not be opened at `at`: its exports are refused.
+    Failed {
+        cause: String,
+        at: tokio::time::Instant,
+    },
+}
+
 /// Stagers by the table they stage for and signal.
 type Stagers = HashMap<(ResolvedTableReference, OtlpSignal), Arc<Stager>>;
 
@@ -285,6 +307,111 @@ pub(crate) fn check_settings() {
 /// ([`staged_ingest::commits_staged_batches`]).
 pub(crate) async fn stages(df: &DataFusion, table: &TableReference) -> bool {
     staged_ingest::commits_staged_batches(df, &staged_name(table)).await
+}
+
+/// Opens the ingest log of `table`, when it is a dataset of OTLP exports that keeps one, and
+/// replays it: queries then read the exports this instance acknowledged and had not committed
+/// when it stopped. Called once the dataset's table is registered and before the dataset is
+/// ready.
+///
+/// # Errors
+///
+/// Returns why the log could not be opened.
+pub(crate) async fn replay_ingest_log(
+    df: &Arc<DataFusion>,
+    table: &TableReference,
+) -> Result<(), String> {
+    let Ok(provider) = df.get_accelerated_table_provider(&staged_name(table)).await else {
+        return Ok(());
+    };
+    let Some(store) = crate::otlp_datasets::connector_store(&provider) else {
+        return Ok(());
+    };
+    if !stages(df, table).await {
+        return Ok(());
+    }
+    // The table is new: a log that an export opened while the table before it was going
+    // away is closed, and opened for this one.
+    close_ingest_log(df, table).await;
+    stager(df, table, store.signal)
+        .ingest_log(df, store.signal)
+        .await
+        .map(|_| ())
+}
+
+/// The ingest logs that `df` has open for `table`, each with its dataset's stager.
+async fn open_ingest_logs(
+    df: &DataFusion,
+    table: &TableReference,
+) -> Vec<(Arc<Stager>, Arc<ingest_log::IngestLog>)> {
+    let resolved = crate::datafusion::resolve_table_reference(table.clone());
+    let stagers: Vec<Arc<Stager>> = STAGERS
+        .lock()
+        .iter()
+        .filter(|((name, _), _)| *name == resolved)
+        .map(|(_, stager)| Arc::clone(stager))
+        .collect();
+    let mut logs = Vec::new();
+    for stager in stagers {
+        let log = match &*stager.log.read().await {
+            LogState::Attached(log) if log.commits_to(df) => Arc::clone(log),
+            _ => continue,
+        };
+        logs.push((stager, log));
+    }
+    logs
+}
+
+/// How long the removal of a dataset, or a change to its definition, waits for the exports
+/// acknowledged at its ingest log to be committed.
+const REMOVAL_COMMIT_WAIT: Duration = Duration::from_secs(30);
+
+/// Waits until `table` has committed the exports acknowledged at its ingest log before this
+/// call, for up to [`REMOVAL_COMMIT_WAIT`]: a change to the dataset's definition and its
+/// removal come after the exports acknowledged before them. The ones that are not committed
+/// then stay in the log, which the dataset replays when it is next loaded.
+pub(crate) async fn commit_ingest_log_before_removal(df: &DataFusion, table: &TableReference) {
+    let deadline = tokio::time::Instant::now() + REMOVAL_COMMIT_WAIT;
+    for (stager, log) in open_ingest_logs(df, table).await {
+        if !log.committed_by(deadline).await {
+            tracing::debug!(
+                "Dataset '{}' is removed with acknowledged exports in its ingest log that were not committed in {REMOVAL_COMMIT_WAIT:?}; they are replayed when the dataset is next loaded",
+                stager.name
+            );
+        }
+    }
+}
+
+/// Closes the ingest log that `df` has open for `table`, whose table is gone or replaced. The
+/// exports it holds that are not committed stay in it.
+pub(crate) async fn close_ingest_log(df: &DataFusion, table: &TableReference) {
+    for (stager, log) in open_ingest_logs(df, table).await {
+        log.close().await;
+        stager.forget_log(log).await;
+    }
+}
+
+/// Waits until every dataset of this process that keeps an ingest log has committed the
+/// exports it acknowledged, or until `deadline`, and closes the logs that are committed.
+/// Called at shutdown once no export arrives, so that a clean stop leaves every log empty and
+/// its directory free. Returns the datasets whose logs still hold acknowledged exports then:
+/// those are replayed at the next start.
+pub(crate) async fn commit_ingest_logs(deadline: tokio::time::Instant) -> Vec<String> {
+    let stagers: Vec<Arc<Stager>> = STAGERS.lock().values().map(Arc::clone).collect();
+    let mut uncommitted = Vec::new();
+    for stager in stagers {
+        let log = match &*stager.log.read().await {
+            LogState::Attached(log) => Arc::clone(log),
+            LogState::Unknown | LogState::None { .. } | LogState::Failed { .. } => continue,
+        };
+        if log.committed_by(deadline).await {
+            log.close().await;
+            stager.forget_log(log).await;
+        } else {
+            uncommitted.push(stager.name.get());
+        }
+    }
+    uncommitted
 }
 
 /// `table` as the text staged ingest takes a dataset by. Staged ingest reads its name as
@@ -339,6 +466,8 @@ struct Stager {
     /// A moving average of how long the dataset's recent batches took to
     /// stage, in microseconds; 0 before the first.
     stage_micros: AtomicU64,
+    /// The dataset's ingest log, when it keeps one.
+    log: tokio::sync::RwLock<LogState>,
 }
 
 impl Stager {
@@ -467,9 +596,6 @@ pub(crate) async fn store_export(
                 "Failed to load the OpenTelemetry {name} dataset '{dataset}'; retry the export. Cause: {error}"
             ))
         })?;
-    let rows = batches.iter().map(RecordBatch::num_rows).sum();
-    let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
-    let (stored, answer) = oneshot::channel();
     let stager = stager(df, table, signal);
     let place = Arc::clone(&stager.places)
         .acquire_owned()
@@ -479,6 +605,22 @@ pub(crate) async fn store_export(
                 "The OpenTelemetry {name} export was not stored in dataset '{dataset}': its stager stopped; retry the export"
             ))
         })?;
+    let not_stored = |cause: String| {
+        Status::unavailable(format!(
+            "The OpenTelemetry {name} export was not stored in dataset '{dataset}'; retry the export. Cause: {cause}"
+        ))
+    };
+    if let Some(log) = stager.ingest_log(df, signal).await.map_err(not_stored)? {
+        if let Some(error) = log.unreadable() {
+            return Err(Status::unavailable(error));
+        }
+        let stored = log.store(df, &dataset, batches).await;
+        drop(place);
+        return stored.map_err(not_stored);
+    }
+    let rows = batches.iter().map(RecordBatch::num_rows).sum();
+    let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+    let (stored, answer) = oneshot::channel();
     stager.queue(Export {
         batches,
         rows,
@@ -489,9 +631,7 @@ pub(crate) async fn store_export(
     });
     match answer.await {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(cause)) => Err(Status::unavailable(format!(
-            "The OpenTelemetry {name} export was not stored in dataset '{dataset}'; retry the export. Cause: {cause}"
-        ))),
+        Ok(Err(cause)) => Err(not_stored(cause)),
         Err(_) => Err(Status::unavailable(format!(
             "The OpenTelemetry {name} export was not stored in dataset '{dataset}': its stager stopped; retry the export"
         ))),
@@ -526,7 +666,68 @@ impl Waiting {
     }
 }
 
+impl LogState {
+    /// The log `df`'s dataset commits, or that it keeps none: `None` while that is not known.
+    fn known(
+        &self,
+        df: &Arc<DataFusion>,
+    ) -> Option<Result<Option<Arc<ingest_log::IngestLog>>, String>> {
+        match self {
+            Self::Attached(log) if log.commits_to(df) => Some(Ok(Some(Arc::clone(log)))),
+            Self::None { at } if at.elapsed() < LOG_RECHECK => Some(Ok(None)),
+            Self::Failed { cause, at } if at.elapsed() < LOG_RECHECK => Some(Err(cause.clone())),
+            Self::Unknown | Self::Attached(_) | Self::None { .. } | Self::Failed { .. } => None,
+        }
+    }
+}
+
 impl Stager {
+    /// The dataset's ingest log, opened and replayed at the first call that finds the dataset
+    /// keeps one; `None` when it keeps none.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the log could not be opened.
+    async fn ingest_log(
+        self: &Arc<Self>,
+        df: &Arc<DataFusion>,
+        signal: OtlpSignal,
+    ) -> Result<Option<Arc<ingest_log::IngestLog>>, String> {
+        if let Some(known) = self.log.read().await.known(df) {
+            return known;
+        }
+        let mut state = self.log.write().await;
+        if let Some(known) = state.known(df) {
+            return known;
+        }
+        // A log that another runtime of this process opened closes before this one opens it:
+        // one log holds the directory at a time.
+        if let LogState::Attached(log) = std::mem::replace(&mut *state, LogState::Unknown) {
+            log.close().await;
+        }
+        let at = tokio::time::Instant::now();
+        let attached = ingest_log::attach(df, self, signal).await;
+        *state = match &attached {
+            Ok(Some(log)) => LogState::Attached(Arc::clone(log)),
+            Ok(None) => LogState::None { at },
+            Err(cause) => LogState::Failed {
+                cause: cause.clone(),
+                at,
+            },
+        };
+        attached
+    }
+
+    /// Lets go of `log`, which is to be opened again: the next call for the dataset's log
+    /// opens it.
+    async fn forget_log(&self, log: Arc<ingest_log::IngestLog>) {
+        let mut state = self.log.write().await;
+        if matches!(&*state, LogState::Attached(attached) if Arc::ptr_eq(attached, &log)) {
+            *state = LogState::Unknown;
+        }
+        drop(log);
+    }
+
     fn queue(&self, export: Export) {
         {
             let mut waiting = self.waiting.lock();
@@ -565,6 +766,7 @@ fn stager(df: &Arc<DataFusion>, table: &TableReference, signal: OtlpSignal) -> A
         places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
         turns: Arc::new(Semaphore::new(IN_FLIGHT)),
         stage_micros: AtomicU64::new(0),
+        log: tokio::sync::RwLock::new(LogState::Unknown),
     });
     for lane in 0..MAX_LANES {
         runtime.spawn(run_lane(
@@ -596,6 +798,9 @@ fn slice_name(signal: OtlpSignal, lane: usize, generation: u64) -> String {
 enum Outcome {
     /// Committed: its exports are stored.
     Committed,
+    /// Its writer answered that it had committed before this send, as for a
+    /// batch sent again after its first answer was lost.
+    CommittedBefore,
     /// Refused, or of an outcome never learned by the deadline: its exports
     /// fail, and so do those of the later batches of its slice.
     Failed(String),
@@ -1008,6 +1213,7 @@ impl Lane {
                     number,
                     stage_as,
                     Some(signal),
+                    None,
                 ),
             )
             .await
@@ -1143,7 +1349,7 @@ impl Lane {
             return;
         };
         let cause = match outcome {
-            Outcome::Committed => {
+            Outcome::Committed | Outcome::CommittedBefore => {
                 self.committed.send_replace(number);
                 self.files_until_committed = false;
                 answer(exports, &Ok(()));
@@ -1293,9 +1499,8 @@ async fn send_until_definite(
             );
         };
         let cause = match sent {
-            Ok(Sent::Committed { .. } | Sent::AlreadyCommitted { .. }) => {
-                return Outcome::Committed;
-            }
+            Ok(Sent::Committed { .. }) => return Outcome::Committed,
+            Ok(Sent::AlreadyCommitted { .. }) => return Outcome::CommittedBefore,
             Ok(Sent::Refused { reason }) => {
                 return not_committed(form, format!("its writer refused it: {reason}"));
             }
@@ -1383,6 +1588,7 @@ mod tests {
             places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
             turns: Arc::new(Semaphore::new(IN_FLIGHT)),
             stage_micros: AtomicU64::new(0),
+            log: tokio::sync::RwLock::new(LogState::Unknown),
         })
     }
 

@@ -28,6 +28,7 @@ limitations under the License.
 //! time column, and Cayenne in file mode appending, with where Cayenne keeps its files.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -93,19 +94,28 @@ async fn start_runtime(ds: &Dataset) -> Arc<Runtime> {
 
 /// Sends `request` through the same `LogsService::export` handler the gRPC receiver serves.
 async fn export(rt: &Arc<Runtime>, request: ExportLogsServiceRequest) -> Result<(), anyhow::Error> {
+    try_export(rt, request)
+        .await
+        .map_err(|status| anyhow::anyhow!("OTLP logs export failed: {status}"))
+}
+
+/// [`export`], with the status an exporter is answered with when the export is refused.
+async fn try_export(
+    rt: &Arc<Runtime>,
+    request: ExportLogsServiceRequest,
+) -> Result<(), tonic::Status> {
     let service =
         runtime::opentelemetry_logs::build_logs_service(rt.datafusion(), Some(Arc::downgrade(rt)));
     let response = local_operator_context()
         .scope(service.export(tonic::Request::new(request)))
-        .await
-        .map_err(|status| anyhow::anyhow!("OTLP logs export failed: {status}"))?
+        .await?
         .into_inner();
-    anyhow::ensure!(
-        response.partial_success.is_none(),
-        "OTLP logs export reported a partial success: {:?}",
-        response.partial_success
-    );
-    Ok(())
+    match response.partial_success {
+        None => Ok(()),
+        Some(partial) => Err(tonic::Status::unknown(format!(
+            "OTLP logs export reported a partial success: {partial:?}"
+        ))),
+    }
 }
 
 fn string(value: &str) -> AnyValue {
@@ -693,6 +703,290 @@ async fn json_key_rewrite_reaches_the_logs_dataset() -> Result<(), anyhow::Error
         );
         assert_eq!(got, want, "{sql}");
     }
+    rt.shutdown().await;
+    Ok(())
+}
+
+/// The logs dataset in the object-native location under `state`, where its exports are
+/// acknowledged at an ingest log in the dataset's folder.
+async fn start_runtime_with_ingest_log(state: &Path) -> Arc<Runtime> {
+    let mut ds = logs_dataset("", "");
+    if let Some(acceleration) = ds.acceleration.as_mut() {
+        acceleration.params = None;
+    }
+    let app = AppBuilder::new("otel_logs")
+        .with_runtime(spicepod::component::runtime::Runtime {
+            params: HashMap::from([("cayenne_vnext".to_string(), "enabled".to_string())]),
+            state: Some(spicepod::component::runtime::RuntimeState {
+                location: format!("file://{}", state.display()),
+                params: None,
+            }),
+            ..Default::default()
+        })
+        .with_dataset(ds)
+        .build();
+    configure_test_datafusion();
+    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let cloned = Arc::clone(&rt);
+    tokio::select! {
+        () = tokio::time::sleep(Duration::from_mins(1)) => {
+            panic!("timed out loading components");
+        }
+        () = cloned.load_components() => {}
+    }
+    runtime_ready_check(&rt).await;
+    rt
+}
+
+const INGEST_LOG_DIR: &str = "ingest-wal";
+
+/// The directories named `ingest-wal` under `dir`.
+fn ingest_log_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next)
+            .expect("list a directory")
+            .flatten()
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|name| name == INGEST_LOG_DIR) {
+                    found.push(path);
+                } else {
+                    pending.push(path);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Links the files under `from` into `to`, without any ingest log. A link, not a copy: a data
+/// file is read only while it is the file the dataset wrote, which a copy is not.
+fn link_without_ingest_log(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("create a directory");
+    for entry in std::fs::read_dir(from).expect("list a directory").flatten() {
+        let (path, target) = (entry.path(), to.join(entry.file_name()));
+        if path.is_dir() {
+            if entry.file_name() != INGEST_LOG_DIR {
+                link_without_ingest_log(&path, &target);
+            }
+        } else {
+            std::fs::hard_link(&path, &target).expect("link a file");
+        }
+    }
+}
+
+/// The offset in a segment of an ingest log of the frame of record `record`. A record that is
+/// acknowledged on its own starts a block of 4,096 bytes, with its number and, 20 bytes in, the
+/// kind of a record (0).
+fn record_frame(segment: &[u8], record: u64) -> usize {
+    (4096..segment.len())
+        .step_by(4096)
+        .find(|at| {
+            segment[*at..*at + 8] == record.to_le_bytes()
+                && segment[*at + 20..*at + 24] == 0_u32.to_le_bytes()
+        })
+        .expect("the frame of the record")
+}
+
+/// A dataset stopped with one committed export and three more that its ingest log holds and
+/// it has not committed, the second of which cannot be read.
+struct UnreadableLog {
+    _temp_dir: tempfile::TempDir,
+    state: PathBuf,
+    /// The file of the log that holds the three exports, and where a byte of the unreadable
+    /// one was changed.
+    segment: PathBuf,
+    changed: u64,
+    exports: Vec<ExportLogsServiceRequest>,
+    rng: StdRng,
+}
+
+impl UnreadableLog {
+    /// The rows of the exports numbered `which`, from 0.
+    fn rows(&self, which: &[usize]) -> Vec<ExpectedRow> {
+        sorted(
+            which
+                .iter()
+                .flat_map(|n| expected_rows(&self.exports[*n]))
+                .collect(),
+        )
+    }
+
+    fn flip_changed_byte(&self) {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.segment)
+            .expect("open the segment");
+        let mut byte = [0_u8];
+        file.seek(SeekFrom::Start(self.changed)).expect("seek");
+        file.read_exact(&mut byte).expect("read the byte");
+        byte[0] ^= 0x10;
+        file.seek(SeekFrom::Start(self.changed)).expect("seek");
+        file.write_all(&byte).expect("write the byte");
+        file.sync_all().expect("sync the segment");
+    }
+
+    /// What an exporter is answered with while the log's file cannot be read.
+    fn error(&self) -> String {
+        format!(
+            "Failed to replay the ingest log of dataset '{TABLE}' (cayenne), so 1 acknowledged export is not readable and new exports to it are refused; rows already stored are served. Cause: record 3 of '{}' failed its checksum. Restore that file from a backup, or move it out of `ingest-wal` to continue without that export. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+            self.segment.display()
+        )
+    }
+}
+
+/// Builds the state of [`UnreadableLog`] with real components. The dataset commits exports 2
+/// to 4 and stops cleanly, so its log holds them, each proven acknowledged; its files are then
+/// put back as they were after export 1, which is the state after a stop between the
+/// acknowledgement of the three and their commit.
+async fn unreadable_log(seed: u64) -> Result<UnreadableLog, anyhow::Error> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let temp_dir = tempfile::tempdir()?;
+    let state = temp_dir.path().join("state");
+    let snapshot = temp_dir.path().join("snapshot");
+    let exports: Vec<ExportLogsServiceRequest> = (0..4_u64)
+        .map(|n| seeded_export(&mut rng, 1_700_000_000_000_000_000 + n * 1_000_000, 20))
+        .collect();
+
+    register_test_connectors().await;
+    let rt = start_runtime_with_ingest_log(&state).await;
+    export(&rt, exports[0].clone()).await?;
+    rt.shutdown().await;
+    drop(rt);
+    link_without_ingest_log(&state, &snapshot);
+
+    let rt = start_runtime_with_ingest_log(&state).await;
+    for request in &exports[1..] {
+        export(&rt, request.clone()).await?;
+    }
+    rt.shutdown().await;
+    drop(rt);
+
+    let logs = ingest_log_dirs(&state);
+    anyhow::ensure!(logs.len() == 1, "one ingest log, found {logs:?}");
+    let kept_log = temp_dir.path().join("kept-log");
+    std::fs::rename(&logs[0], &kept_log)?;
+    std::fs::remove_dir_all(&state)?;
+    std::fs::rename(&snapshot, &state)?;
+    std::fs::rename(&kept_log, &logs[0])?;
+
+    let segment = logs[0].join("000000.seg");
+    let changed = record_frame(&std::fs::read(&segment)?, 3) as u64 + 40;
+    let log = UnreadableLog {
+        _temp_dir: temp_dir,
+        state,
+        segment,
+        changed,
+        exports,
+        rng,
+    };
+    log.flip_changed_byte();
+    Ok(log)
+}
+
+/// Sends `request` until it is stored, for up to a minute: the dataset looks at the file of
+/// its log again every few seconds.
+async fn export_until_stored(
+    rt: &Arc<Runtime>,
+    request: &ExportLogsServiceRequest,
+) -> Result<(), anyhow::Error> {
+    let started = std::time::Instant::now();
+    loop {
+        match try_export(rt, request.clone()).await {
+            Ok(()) => return Ok(()),
+            Err(status) if started.elapsed() < Duration::from_mins(1) => {
+                anyhow::ensure!(
+                    status.code() == tonic::Code::Unavailable,
+                    "the export was refused as not retryable: {status}"
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(status) => anyhow::bail!("the export was still refused after a minute: {status}"),
+        }
+    }
+}
+
+/// With a file of its ingest log unreadable, the dataset serves its committed rows and every
+/// export of the log that can be read, and refuses new exports with the file to act on. Once
+/// that file is moved out of the log, the dataset takes exports again without a restart, and
+/// keeps every export but the unreadable one.
+#[tokio::test]
+async fn an_unreadable_ingest_log_file_is_reported_and_left_behind_once_moved_out()
+-> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let mut log = unreadable_log(0x5eed_3001).await?;
+    let more = seeded_export(&mut log.rng, 1_800_000_000_000_000_000, 10);
+
+    let rt = start_runtime_with_ingest_log(&log.state).await;
+    assert_eq!(stored_rows(&rt).await?, log.rows(&[0, 1, 3]));
+    let refused = try_export(&rt, more.clone())
+        .await
+        .expect_err("the export is refused");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert_eq!(refused.message(), log.error());
+    assert_eq!(stored_rows(&rt).await?, log.rows(&[0, 1, 3]));
+
+    let moved = log.state.join("000000.seg.unreadable");
+    std::fs::rename(&log.segment, &moved)?;
+    export_until_stored(&rt, &more).await?;
+    let expected = sorted(
+        log.rows(&[0, 1, 3])
+            .into_iter()
+            .chain(expected_rows(&more))
+            .collect(),
+    );
+    assert_eq!(stored_rows(&rt).await?, expected);
+    rt.shutdown().await;
+    drop(rt);
+
+    // Every export that was kept is committed: a restart reads the same rows, and takes more.
+    let rt = start_runtime_with_ingest_log(&log.state).await;
+    assert_eq!(stored_rows(&rt).await?, expected);
+    let last = seeded_export(&mut log.rng, 1_900_000_000_000_000_000, 5);
+    export(&rt, last.clone()).await?;
+    assert_eq!(
+        stored_rows(&rt).await?,
+        sorted(expected.into_iter().chain(expected_rows(&last)).collect())
+    );
+    rt.shutdown().await;
+    Ok(())
+}
+
+/// Once the unreadable file of its ingest log is put right, the dataset reads every export of
+/// it and takes exports again, without a restart.
+#[tokio::test]
+async fn an_unreadable_ingest_log_file_that_is_put_right_loses_no_export()
+-> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let mut log = unreadable_log(0x5eed_3002).await?;
+    let more = seeded_export(&mut log.rng, 1_800_000_000_000_000_000, 10);
+
+    let rt = start_runtime_with_ingest_log(&log.state).await;
+    assert_eq!(stored_rows(&rt).await?, log.rows(&[0, 1, 3]));
+    let refused = try_export(&rt, more.clone())
+        .await
+        .expect_err("the export is refused");
+    assert_eq!(refused.message(), log.error());
+
+    log.flip_changed_byte();
+    export_until_stored(&rt, &more).await?;
+    let expected = sorted(
+        log.rows(&[0, 1, 2, 3])
+            .into_iter()
+            .chain(expected_rows(&more))
+            .collect(),
+    );
+    assert_eq!(stored_rows(&rt).await?, expected);
+    rt.shutdown().await;
+    drop(rt);
+
+    let rt = start_runtime_with_ingest_log(&log.state).await;
+    assert_eq!(stored_rows(&rt).await?, expected);
     rt.shutdown().await;
     Ok(())
 }

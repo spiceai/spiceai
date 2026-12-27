@@ -2406,6 +2406,7 @@ impl DataFusion {
                             false,
                         )
                         .await?;
+                    self.replay_ingest_log(&dataset_table_ref).await;
                     notifier
                 } else if crate::dataconnector::sink::registers_from_acceleration(
                     dataset.acceleration.as_ref(),
@@ -2428,7 +2429,9 @@ impl DataFusion {
                     // registered is the whole of its readiness — the same point the parked
                     // path below reports ready at. Say so here too, or a sink whose
                     // `refresh_mode` resolves to `disabled` (its default) starts no refresh
-                    // and so never leaves `Refreshing`.
+                    // and so never leaves `Refreshing`. The exports it acknowledged and had
+                    // not committed when it stopped are read from its ingest log first.
+                    self.replay_ingest_log(&dataset_table_ref).await;
                     self.runtime_status
                         .update_dataset(&dataset_table_ref, status::ComponentStatus::Ready);
                     notifier
@@ -2691,6 +2694,17 @@ impl DataFusion {
     /// wrapping `DataFusion` in `Arc`.
     pub fn set_self_ref(self: &Arc<Self>) {
         let _ = self.datafusion_ref.set(Arc::downgrade(self));
+    }
+
+    /// Replays the ingest log of `table`, when it is an OTLP dataset that keeps one
+    /// ([`crate::otlp_staging::replay_ingest_log`]).
+    async fn replay_ingest_log(&self, table: &TableReference) {
+        let Some(df) = self.datafusion_ref.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        if let Err(cause) = crate::otlp_staging::replay_ingest_log(&df, table).await {
+            tracing::debug!("The ingest log of dataset '{table}' is not replayed: {cause}");
+        }
     }
 
     pub fn mark_dataset_writable(&self, dataset_name: &TableReference) -> Result<()> {
@@ -4392,6 +4406,9 @@ impl DataFusion {
     }
 
     async fn deregister_drained_table(&self, dataset_name: &TableReference) -> Result<()> {
+        // The exports acknowledged at the dataset's ingest log commit to the table before it
+        // goes. The log closes once the table is gone, so that no export opens it again.
+        crate::otlp_staging::commit_ingest_log_before_removal(self, dataset_name).await;
         if self.ctx.table_exist(dataset_name.clone()).unwrap_or(false)
             && let Err(e) = self.ctx.deregister_table(dataset_name.clone())
         {
@@ -4400,6 +4417,7 @@ impl DataFusion {
             }
             .fail();
         }
+        crate::otlp_staging::close_ingest_log(self, dataset_name).await;
 
         let resolved = resolve_table_reference(dataset_name.clone());
         withdraw_write_access(
