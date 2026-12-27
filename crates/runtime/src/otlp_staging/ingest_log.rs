@@ -237,13 +237,16 @@ fn halves(mut batches: Vec<RecordBatch>) -> Option<(Vec<RecordBatch>, Vec<Record
     })
 }
 
+/// The payload of a log record and the rows it holds.
+type RecordOf = (Vec<u8>, Vec<RecordBatch>);
+
 /// `batches` as the payloads of log records, in order, each with the rows it holds: one record,
 /// unless that is more than `max` bytes.
 fn records_of(
     schema: &SchemaRef,
     batches: Vec<RecordBatch>,
     max: usize,
-) -> Result<Vec<(Vec<u8>, Vec<RecordBatch>)>, String> {
+) -> Result<Vec<RecordOf>, String> {
     let payload = encode(schema, &batches).map_err(|error| error.to_string())?;
     if payload.len() <= max {
         return Ok(vec![(payload, batches)]);
@@ -1262,7 +1265,7 @@ mod tests {
             drop(held);
         });
         let (log, replayed, _) = open(dir.path(), 0).expect("open once the log is let go of");
-        assert!(replayed.is_empty());
+        assert_eq!(replayed, Replayed::new());
         assert_eq!(log.first_new_record(), 1);
         holder.join().expect("the holder");
     }
@@ -1352,7 +1355,14 @@ mod tests {
             )),
             "the state the file was read in, which a later write or replacement changes"
         );
-        assert!(log.append(vec![0]).wait_blocking().is_err());
+        let refused = log
+            .append(vec![0])
+            .wait_blocking()
+            .expect_err("an append to a log with an unreadable file is refused");
+        assert_eq!(
+            refused.to_string(),
+            format!("record 2 of '{}' failed its checksum", segment.display())
+        );
         drop(log);
 
         // Past the record before the unreadable one, as after that record's commit.
@@ -1388,7 +1398,8 @@ mod tests {
         let (read_schema, read) = decode(&payload).expect("decode");
         assert_eq!(read_schema, schema);
         assert_eq!(read, batches, "rows, nulls and batch boundaries");
-        assert!(decode(&payload[..payload.len() / 2]).is_err());
+        let cut = decode(&payload[..payload.len() / 2]).expect_err("half a record does not decode");
+        assert!(matches!(cut, ArrowError::IoError(..)), "{cut:?}");
     }
 
     #[test]
@@ -1532,7 +1543,7 @@ mod tests {
     fn exports_reach_the_queue_in_record_order_however_their_acknowledgements_are_handled() {
         let dir = tempfile::tempdir().expect("directory");
         let (log, replayed, _) = open(dir.path(), 0).expect("open");
-        assert!(replayed.is_empty());
+        assert_eq!(replayed, Replayed::new());
         let (log, _) = ingest_log(log);
         let schema = schema();
         let queued = |log: &IngestLog| -> Vec<u64> {
@@ -1563,7 +1574,7 @@ mod tests {
         let runtime = tokio::runtime::Handle::current();
         {
             let (log, replayed, _) = open(dir.path(), 0).expect("open");
-            assert!(replayed.is_empty());
+            assert_eq!(replayed, Replayed::new());
             let (log, held) = ingest_log(log);
             let log = Arc::new(log);
             for start in [0, 10, 20] {
