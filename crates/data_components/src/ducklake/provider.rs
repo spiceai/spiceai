@@ -34,7 +34,7 @@ use datafusion::sql::unparser::dialect::Dialect;
 use datafusion_table_providers::adbc::AdbcTableFactory;
 use datafusion_table_providers::util::supported_functions::FunctionSupport;
 use snafu::prelude::*;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::writer::DuckDbFederatedTableWriter;
 use crate::RefreshableCatalogProvider;
@@ -175,7 +175,13 @@ pub struct DuckLakeCatalogProvider {
     /// Held while the lists of schemas and tables change, so that a refresh that listed the
     /// lake before a table was created does not replace the list that has it. Taken before
     /// `write_lock`.
-    listing_lock: Mutex<()>,
+    listing_lock: Arc<Mutex<()>>,
+}
+
+/// Held while a `CREATE` or `DROP` statement runs. See [`DuckLakeCatalogProvider::lock_for_ddl`].
+pub struct DdlLock {
+    _listing: OwnedMutexGuard<()>,
+    _write: OwnedMutexGuard<()>,
 }
 
 impl std::fmt::Debug for DuckLakeCatalogProvider {
@@ -256,7 +262,7 @@ impl DuckLakeCatalogProvider {
             ddl_enabled,
             selector,
             write_lock,
-            listing_lock: Mutex::new(()),
+            listing_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -330,6 +336,15 @@ impl DuckLakeCatalogProvider {
             .context(SchemaNotFoundSnafu { schema_name })
     }
 
+    /// Waits for the writes and refreshes that a `CREATE` or `DROP` statement must not run
+    /// beside. A query cancelled while it waits here changes nothing.
+    pub async fn lock_for_ddl(&self) -> DdlLock {
+        DdlLock {
+            _listing: Arc::clone(&self.listing_lock).lock_owned().await,
+            _write: Arc::clone(&self.write_lock).lock_owned().await,
+        }
+    }
+
     /// Creates a table in the lake with `columns` and lists it. Returns whether it was
     /// created: `false` when it exists and `if_not_exists` is set.
     ///
@@ -343,6 +358,7 @@ impl DuckLakeCatalogProvider {
         table_name: &str,
         columns: &Schema,
         if_not_exists: bool,
+        _lock: &DdlLock,
     ) -> Result<bool> {
         ensure!(self.ddl_enabled, DdlNotAllowedSnafu);
         ensure!(
@@ -369,7 +385,6 @@ impl DuckLakeCatalogProvider {
             .collect::<Result<Vec<_>>>()?
             .join(", ");
 
-        let _listing = self.listing_lock.lock().await;
         let schema = self.listed_schema(schema_name)?;
         let mut created = !self
             .table_exists(schema_name, table_name, Case::Ignored)
@@ -399,12 +414,11 @@ impl DuckLakeCatalogProvider {
                 return Err(error);
             }
         }
-        // A table another writer created may not be listed yet.
+        // A table another writer created may not be listed yet, or with other columns.
         if created
-            || (!schema.table_exist(table_name)
-                && self
-                    .table_exists(schema_name, table_name, Case::Exact)
-                    .await?)
+            || self
+                .table_exists(schema_name, table_name, Case::Exact)
+                .await?
         {
             let provider = schema.load_table(table_name).await?;
             schema.list_table(table_name.to_string(), provider);
@@ -423,9 +437,9 @@ impl DuckLakeCatalogProvider {
         schema_name: &str,
         table_name: &str,
         if_exists: bool,
+        _lock: &DdlLock,
     ) -> Result<bool> {
         ensure!(self.ddl_enabled, DdlNotAllowedSnafu);
-        let _listing = self.listing_lock.lock().await;
         // A table the patterns leave out is not in the catalog, so it is not dropped.
         let mut exists = self.selector.selects_table(schema_name, table_name)
             && self
@@ -466,10 +480,14 @@ impl DuckLakeCatalogProvider {
     /// # Errors
     /// Returns an error if the catalog does not allow DDL, or if `DuckDB` refuses the
     /// statement.
-    pub async fn create_schema(&self, schema_name: &str, if_not_exists: bool) -> Result<bool> {
+    pub async fn create_schema(
+        &self,
+        schema_name: &str,
+        if_not_exists: bool,
+        _lock: &DdlLock,
+    ) -> Result<bool> {
         ensure!(self.ddl_enabled, DdlNotAllowedSnafu);
         ensure_supported_name(schema_name)?;
-        let _listing = self.listing_lock.lock().await;
         let mut created = !self.schema_exists(schema_name, Case::Ignored).await?;
         ensure!(
             created || if_not_exists,
@@ -506,9 +524,13 @@ impl DuckLakeCatalogProvider {
     /// # Errors
     /// Returns an error if the catalog does not allow DDL, if the schema holds a table or
     /// view, also one the catalog's patterns leave out, or if `DuckDB` refuses the statement.
-    pub async fn drop_schema(&self, schema_name: &str, if_exists: bool) -> Result<bool> {
+    pub async fn drop_schema(
+        &self,
+        schema_name: &str,
+        if_exists: bool,
+        _lock: &DdlLock,
+    ) -> Result<bool> {
         ensure!(self.ddl_enabled, DdlNotAllowedSnafu);
-        let _listing = self.listing_lock.lock().await;
         let mut exists = self.schema_exists(schema_name, Case::Exact).await?;
         if exists {
             let tables = self
@@ -588,11 +610,8 @@ impl DuckLakeCatalogProvider {
     }
 
     async fn execute(&self, sql: String) -> Result<()> {
-        let write_guard = Arc::clone(&self.write_lock).lock_owned().await;
         let pool = Arc::clone(&self.pool);
         tokio::task::spawn_blocking(move || {
-            // A cancelled statement keeps running, so the lock goes with it.
-            let _write_guard = write_guard;
             execute_sql(&mut pool.connect()?, &sql)?;
             Ok(())
         })
