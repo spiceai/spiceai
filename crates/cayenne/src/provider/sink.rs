@@ -985,7 +985,8 @@ mod tests {
     use crate::provider::context::CayenneContext;
     use crate::provider::table::{CayenneTableProvider, CayenneTableProviderBuilder};
     use crate::provider::write_budget::{
-        GLOBAL_ENCODE_BUDGET_TEST_LOCK, clear_global_encode_budget, set_global_encode_concurrency,
+        GLOBAL_ENCODE_BUDGET_TEST_LOCK, clear_global_encode_budget, encode_budget_snapshot,
+        set_global_encode_concurrency,
     };
 
     async fn visible_rows(ctx: &SessionContext, provider: &CayenneTableProvider) -> usize {
@@ -1714,27 +1715,28 @@ mod tests {
     /// nothing a write to the same table needs.
     #[tokio::test(flavor = "multi_thread")]
     async fn refresh_with_a_silent_source_does_not_block_its_table() {
-        assert!(writes_during_refresh(1, 0, "t").await);
+        assert_eq!(writes_during_refresh(1, 0, "t").await, (1, true));
     }
 
     /// While the source of a refresh is sending, the refresh holds nothing a
     /// write to another table needs, also with an encode budget of one permit.
     #[tokio::test(flavor = "multi_thread")]
     async fn refresh_with_a_slow_source_does_not_block_other_tables() {
-        assert!(writes_during_refresh(1, 1, "u").await);
+        assert_eq!(writes_during_refresh(1, 1, "u").await, (1, true));
     }
 
     /// A first load holds its permit until its source ends: the permits bound the
     /// memory of many first loads at once.
     #[tokio::test(flavor = "multi_thread")]
     async fn first_load_takes_encode_permits() {
-        assert!(!writes_during_refresh(0, 1, "u").await);
+        assert_eq!(writes_during_refresh(0, 1, "u").await, (0, false));
     }
 
     /// Appends to table `t`, which holds `stored` rows, as a refresh does, from a
-    /// source that goes silent after `sent` rows. Whether a write to table `into`
-    /// finishes meanwhile.
-    async fn writes_during_refresh(stored: usize, sent: usize, into: &str) -> bool {
+    /// source that goes silent after `sent` rows. How many permits of an encode
+    /// budget of one are free then, and whether a write to table `into` finishes
+    /// meanwhile.
+    async fn writes_during_refresh(stored: usize, sent: usize, into: &str) -> (u64, bool) {
         use datafusion_expr::{col, lit};
 
         let ctx = SessionContext::new();
@@ -1819,6 +1821,7 @@ mod tests {
 
         let limit = std::time::Duration::from_secs(5);
         let went_silent = tokio::time::timeout(limit, silent.notified()).await;
+        let free = encode_budget_snapshot().expect("a budget").available;
         let (provider, context) = &tables[into];
         let row = vec![int64_batch(&schema, vec![100])];
         let write = append_rows(provider, context, &schema, &ctx, row);
@@ -1838,7 +1841,7 @@ mod tests {
         assert_eq!(rows.expect("refresh"), sent as u64 + 1);
         let visible = visible_rows(&ctx, refreshed).await;
         assert_eq!(visible, stored + sent + 1 + usize::from(into == "t"));
-        in_time
+        (free, in_time)
     }
 
     /// Regression test for slow cold starts of an unkeyed, sorted `append`

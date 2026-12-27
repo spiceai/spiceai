@@ -584,14 +584,15 @@ impl WritePolicy {
     /// The append of a refresh, written as one, into a table that holds rows. It
     /// encodes at the pace of the refresh's source, for as long as that sends,
     /// and permits held for that time would keep every other table from writing:
-    /// it takes none, and is limited to one encoder instead.
+    /// it takes none, and is limited to one encoder instead, whatever the table is
+    /// partitioned by.
     ///
     /// A first load, into an empty table, is a [`Self::DELTA`] and takes permits:
     /// after a start every table loads at once, and the permits bound the memory
     /// of that.
     pub(crate) const REFRESH_APPEND: Self = Self {
-        fan_out: crate::provider::table::EncodeFanOut::Serial,
         encode_budget: EncodeBudgetUse::Exempt,
+        max_shards: Some(1),
         ..Self::DELTA
     };
 

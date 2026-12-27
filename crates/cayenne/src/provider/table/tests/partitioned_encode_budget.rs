@@ -375,6 +375,11 @@ async fn a_partitioned_write_keeps_open_only_the_files_its_encode_permits_pay_fo
         "a serial rewrite of a partitioned table encodes {sized} keys at once"
     );
 
+    // A refresh's append takes no permits however long its source sends, so it
+    // encodes one key at a time.
+    let peak = peak_open_files(&provider, "refresh_append", WritePolicy::REFRESH_APPEND).await;
+    assert_eq!(peak, 1, "a refresh's append encodes one key at once");
+
     // With the process-wide budget installed at fewer permits than that, the
     // write encodes only as many keys at once as it was granted, and holds the
     // rows of the rest.
