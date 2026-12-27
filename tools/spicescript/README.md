@@ -1041,7 +1041,9 @@ A step that acts on one cluster executor names it as:
 - `<n>` or `{ index: <n> }`: its position, from 0;
 - `{ writer: <dataset> }`: the executor holding the dataset's writer lease in
   the object-native metastore, read from the lease of the dataset's newest
-  folder in a `file://` `runtime.state.location` and matched whole against
+  folder in a `file://` or `s3://` `runtime.state.location` (an S3 bucket is
+  read with the `aws` CLI and the location's `s3_endpoint`, `s3_key`,
+  `s3_secret` and `s3_region`) and matched whole against
   each executor's `SPICE_INSTANCE_ID` (`<instance>-executor-<n>`), so another
   instance's executor on the same location is none of this instance's. The
   folder is found by the name Cayenne gives it (lowercased, other characters

@@ -164,7 +164,7 @@ pub(super) async fn assert_log(instance: &Instance, step: &LogStep) -> Result<St
         }
         ExecutorLogs::Sum => (executor_logs()?, true),
         ExecutorLogs::One(r) => {
-            let n = super::executors::resolve(instance, r)?;
+            let n = super::executors::resolve(instance, r).await?;
             (vec![instance.executors[n].log_path()], false)
         }
     };
@@ -411,7 +411,7 @@ pub(super) async fn wait_metric(
     // with the executor's instance identity.
     let cluster = match &w.executor {
         Some(r) => {
-            let n = super::executors::resolve(instance, r)?;
+            let n = super::executors::resolve(instance, r).await?;
             let node = instance.executors[n]
                 .instance_id()
                 .with_context(|| format!("executor {n} has no `SPICE_INSTANCE_ID`"))?

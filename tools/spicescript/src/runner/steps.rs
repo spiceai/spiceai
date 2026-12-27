@@ -514,7 +514,7 @@ async fn run_step(
         }
         Action::WaitReady { timeout } => instance.spiced.wait_ready(*timeout).await?,
         Action::KillExecutor(t) => {
-            let n = super::executors::resolve(instance, &t.executor)?;
+            let n = super::executors::resolve(instance, &t.executor).await?;
             instance.executors[n].kill(false).await?;
             name_executor(instance, t, n);
             return Ok(format!(
@@ -523,7 +523,7 @@ async fn run_step(
             ));
         }
         Action::PauseExecutor(t) => {
-            let n = super::executors::resolve(instance, &t.executor)?;
+            let n = super::executors::resolve(instance, &t.executor).await?;
             instance.executors[n]
                 .pause()
                 .await
