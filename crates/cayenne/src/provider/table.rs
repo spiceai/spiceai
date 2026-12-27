@@ -3733,6 +3733,10 @@ struct TestListingSeams {
     /// many rows.
     delete_shown_filter_evaluations: AtomicU64,
     delete_shown_filter_rows: AtomicU64,
+    /// How often the table's `DELETE` statements planned the filter of the
+    /// period and asked it of no row, so a test can tell a statement that
+    /// went by the remembered answer from one that asked.
+    retention_filters_asked_of_no_row: AtomicU64,
     /// Runs once a scan has selected its files from the listing. Consumed on
     /// first fire.
     after_file_selection: ParkingMutex<Option<TestPostCaptureHook>>,
@@ -21541,6 +21545,17 @@ impl CayenneTableProvider {
                 .delete_shown_filter_rows
                 .swap(0, Ordering::Relaxed),
         }
+    }
+
+    /// How often this table's `DELETE` statements have planned the filter of
+    /// the period and asked it of no row since the last call: not at all for
+    /// the statements that went by the answer the table remembers
+    /// ([`Self::counted_retention_keep_filter`]).
+    #[cfg(test)]
+    pub(crate) fn take_retention_filters_asked_of_no_row(&self) -> u64 {
+        self.test_listing
+            .retention_filters_asked_of_no_row
+            .swap(0, Ordering::Relaxed)
     }
 
     /// The footers this table's retention passes have asked since the last
@@ -61789,6 +61804,10 @@ impl CayenneTableProvider {
         {
             return Ok(Some(shown));
         }
+        #[cfg(test)]
+        self.test_listing
+            .retention_filters_asked_of_no_row
+            .fetch_add(1, Ordering::Relaxed);
         if let Some(planned) = self
             .plan_shown_filter(Some(&shown))
             .map_err(|cause| warning(&cause))?
@@ -108198,51 +108217,56 @@ mod tests {
     }
 
     /// Two `DELETE` statements at one time on one table each count the rows a
-    /// scan shows of those they remove: the first two statements of a table,
-    /// which may both ask its filter of no row, and later ones, which go by
-    /// the answer the table remembers. The period is counted back from the
-    /// clock, so each statement writes a filter with a cutoff of its own, and
-    /// after each pair the table remembers the answer for a filter written
-    /// later still.
+    /// scan shows at their own time, of those they remove: the first two
+    /// statements of a table, of which one plans the filter of the period and
+    /// asks it of no row, and later ones, which go by the answer the table
+    /// remembers and still count by a cutoff of their own.
     ///
-    /// Each statement matches four rows. One has, in id order, two times a
-    /// day after now, no time and a time a day before now, and counts 3. The
-    /// other has two times a day before now, one a day after and none, and
-    /// counts 2. So it is wherever the table keeps its rows.
+    /// The period is one hour, counted back from a time the test gives: two
+    /// hours later for each pair of statements, so the cutoff of a pair is two
+    /// hours after the cutoff of the pair before. Each statement matches four
+    /// rows, whose times are counted from the cutoff of its own pair. One has,
+    /// in id order, two times an hour after the cutoff, no time and a time an
+    /// hour before the cutoff, and counts 3. The other has two times an hour
+    /// before the cutoff, one an hour after and none, and counts 2. A time an
+    /// hour before a pair's cutoff is an hour after the cutoff of the pair
+    /// before, and after every earlier one: a statement that counted by the
+    /// cutoff of an earlier statement would count it too, 4 and 4.
+    ///
+    /// A statement asks its filter inside its hold of the table. So one
+    /// statement of the first pair plans the filter and asks it of no row, the
+    /// other finds its answer remembered, and no statement of a later pair
+    /// plans or asks. So it is wherever the table keeps its rows.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_delete_statements_at_one_time_on_one_table_each_count_the_rows_a_scan_shows() {
         use arrow::array::{Int64Array, TimestampMicrosecondArray};
         use datafusion_expr::{col, lit};
 
         const PAIRS: i64 = 4;
-        const DAY_MICROS: i64 = 86_400_000_000;
+        const HOUR_SECONDS: i64 = 3600;
+        const HOUR_MICROS: i64 = HOUR_SECONDS * 1_000_000;
 
-        let now_micros = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("a clock after 1970")
-                .as_micros(),
-        )
-        .expect("microseconds that fit");
-        let after = Some(now_micros + DAY_MICROS);
-        let before = Some(now_micros - DAY_MICROS);
         let mut wrong = Vec::new();
         for kept_in in [RowsKeptIn::Files, RowsKeptIn::Inline, RowsKeptIn::Memory] {
             let ctx = SessionContext::new();
             let name = format!("two_at_one_time_{kept_in:?}").to_lowercase();
             let (mut provider, catalog, _dir) =
                 create_table_that_keeps_rows_in(&name, kept_in, FixedCutoffKey::None, &ctx).await;
-            // A period of one hour, counted back from the clock.
-            provider.time_retention_filter_builder = Some(
-                crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
-                    "t",
-                    3600,
-                    &provider.table_schema(),
-                    None,
-                )
-                .expect("retention builder"),
-            );
+            let period = provider
+                .time_retention_filter_builder
+                .clone()
+                .expect("a period of one hour");
             for pair in 0..PAIRS {
+                // The time of this pair's statements: its cutoff is two hours
+                // after the cutoff of the pair before.
+                let cutoff_seconds = FIXED_CUTOFF_SECONDS + 2 * HOUR_SECONDS * pair;
+                provider.time_retention_filter_builder = Some(
+                    period
+                        .clone()
+                        .at((cutoff_seconds + HOUR_SECONDS) * 1_000_000_000),
+                );
+                let shown = Some(cutoff_seconds * 1_000_000 + HOUR_MICROS);
+                let hidden = Some(cutoff_seconds * 1_000_000 - HOUR_MICROS);
                 let first = 8 * pair;
                 let batch = RecordBatch::try_new(
                     Arc::clone(&provider.table_metadata.schema),
@@ -108250,7 +108274,7 @@ mod tests {
                         Arc::new(Int64Array::from_iter_values(first + 1..=first + 8)),
                         Arc::new(
                             TimestampMicrosecondArray::from(vec![
-                                after, after, None, before, before, before, after, None,
+                                shown, shown, None, hidden, hidden, hidden, shown, None,
                             ])
                             .with_timezone("UTC"),
                         ),
@@ -108264,6 +108288,7 @@ mod tests {
                         .gt(lit(first + from))
                         .and(col("id").lt_eq(lit(first + from + 4)))
                 };
+                provider.take_retention_filters_asked_of_no_row();
                 let counts = tokio::join!(
                     statement_delete_count(&provider, four_from(0)),
                     statement_delete_count(&provider, four_from(4)),
@@ -108271,6 +108296,13 @@ mod tests {
                 if counts != (3, 2) {
                     wrong.push(format!(
                         "{name}, pair {pair}: the statements count {counts:?}, not (3, 2)"
+                    ));
+                }
+                let asked = provider.take_retention_filters_asked_of_no_row();
+                let asks_once = u64::from(pair == 0);
+                if asked != asks_once {
+                    wrong.push(format!(
+                        "{name}, pair {pair}: the statements planned the filter and asked it of no row {asked} times, not {asks_once}"
                     ));
                 }
                 let schema = provider.table_schema();
