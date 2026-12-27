@@ -379,6 +379,15 @@ async fn a_partitioned_write_keeps_open_only_the_files_its_encode_permits_pay_fo
     // encodes one key at a time.
     let peak = peak_open_files(&provider, "refresh_append", WritePolicy::REFRESH_APPEND).await;
     assert_eq!(peak, 1, "a refresh's append encodes one key at once");
+    assert_eq!(
+        unpack_write_shape(
+            provider
+                .last_write_shape
+                .load(std::sync::atomic::Ordering::Relaxed)
+        ),
+        (1, WriteShapeDecision::SerialRequired),
+        "the write shape names the one encoder, not the {sized} the table asks for"
+    );
 
     // With the process-wide budget installed at fewer permits than that, the
     // write encodes only as many keys at once as it was granted, and holds the
