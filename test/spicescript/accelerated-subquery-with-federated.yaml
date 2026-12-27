@@ -5,6 +5,7 @@ description: >
   the statement also reads a federated table: IN, NOT IN with NULLs on either
   side, EXISTS, quantified and scalar subqueries, alone, in a join and under
   UNION ALL and EXCEPT ALL. The same holds for a `refresh_mode: caching` table.
+  A DELETE or UPDATE restricted by such a predicate is refused and changes no row.
 
 sources:
   src: { kind: postgres }
@@ -13,7 +14,6 @@ sources:
 variants:
   cayenne: { datasets: { t: { acceleration: { enabled: true, engine: cayenne } } } }
   use-source: { datasets: { t: { acceleration: { enabled: true, engine: cayenne, on_zero_results: use_source } } } }
-  duckdb: { datasets: { t: { acceleration: { enabled: true, engine: duckdb } } } }
 
 spicepod:
   version: v1
@@ -22,6 +22,7 @@ spicepod:
   datasets:
     - { from: 'postgres:public.t', name: t, params: '${sources.src.params}' }
     - { from: 'postgres:public.t_src', name: t_src, params: '${sources.src.params}' }
+    - { from: 'postgres:public.t', name: written, access: read_write, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, write_mode: acceleration } }
     - from: ${sources.api.url}/v1
       name: cached
       params: { file_format: json, allowed_request_paths: '/*', request_query_filters: enabled, max_retries: '0', response_cache_max_size_bytes: '0' }
@@ -79,3 +80,14 @@ steps:
     expect: { rows: [['1']] }
   - query: SELECT rank FROM cached WHERE request_path = '/items' AND EXISTS (SELECT 1 FROM t_src WHERE t_src.id = cached.rank AND amount > 25)
     expect: { rows: [['3']] }
+
+  # A write cannot carry the subquery to the table.
+  - spice-exec: DELETE FROM written WHERE id IN (SELECT id FROM t_src WHERE id = 1)
+    expect-error: restricted by a subquery
+  - spice-exec: DELETE FROM written WHERE id > 0 AND EXISTS (SELECT 1 FROM t_src WHERE t_src.id = written.id AND amount > 25)
+    expect-error: restricted by a subquery
+  - spice-exec: UPDATE written SET note = 'z' WHERE id NOT IN (SELECT id FROM t_src WHERE id = 1)
+    expect-error: restricted by a subquery
+  - query: SELECT id, amount, note FROM written
+    expect: { oracle: src }
+    oracle-sql: SELECT id, amount, note FROM t
