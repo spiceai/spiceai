@@ -711,6 +711,12 @@ message PublishReply {
         // against the dataset as it is now, it may commit.
         PublishConflict conflict = 7;
     }
+    // Whether the publisher's table takes no change that carries its rows for
+    // now, whatever it did with this one: its write buffer is behind its
+    // flushes, or it keeps no rows inline. A sender that reads it sends its
+    // changes as data files until a reply leaves it unset. A publisher from
+    // before this field never sets it.
+    bool takes_no_rows = 8;
 }
 
 message PublishCommitted {
