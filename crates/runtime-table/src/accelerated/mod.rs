@@ -5048,9 +5048,13 @@ mod tests {
             .expect("the plan builds")
     }
 
-    #[tokio::test]
-    async fn a_filter_the_scan_cannot_evaluate_is_never_accepted() {
-        use TableProviderFilterPushDown::{Exact, Inexact, Unsupported};
+    /// Of a comparison and five predicates over a subquery, only the comparison is
+    /// accepted, as `comparison`.
+    async fn assert_subqueries_stay_above_the_scan(
+        refresh_mode: RefreshMode,
+        zero_results_action: ZeroResultsAction,
+        comparison: TableProviderFilterPushDown,
+    ) {
         use datafusion::logical_expr::{exists, in_subquery, not_in_subquery, scalar_subquery};
 
         let subquery = || Arc::new(ids_above_zero("other"));
@@ -5066,23 +5070,42 @@ mod tests {
         ];
         let filters: Vec<&Expr> = filters.iter().collect();
 
-        for (refresh_mode, zero_results_action, plain) in [
-            (RefreshMode::Disabled, ZeroResultsAction::ReturnEmpty, Exact),
-            (RefreshMode::Disabled, ZeroResultsAction::UseSource, Inexact),
-            (
-                RefreshMode::Caching,
-                ZeroResultsAction::ReturnEmpty,
-                Inexact,
-            ),
-        ] {
-            let mut expected = vec![Unsupported; filters.len()];
-            expected[0] = plain;
-            assert_eq!(
-                pushdown_of(refresh_mode, zero_results_action.clone(), &filters).await,
-                expected,
-                "{refresh_mode:?}, {zero_results_action:?}"
-            );
-        }
+        let mut expected = vec![TableProviderFilterPushDown::Unsupported; filters.len()];
+        expected[0] = comparison;
+        assert_eq!(
+            pushdown_of(refresh_mode, zero_results_action, &filters).await,
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn subqueries_stay_above_the_scan_of_an_accelerated_table() {
+        assert_subqueries_stay_above_the_scan(
+            RefreshMode::Disabled,
+            ZeroResultsAction::ReturnEmpty,
+            TableProviderFilterPushDown::Exact,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn subqueries_stay_above_the_scan_with_a_source_fallback() {
+        assert_subqueries_stay_above_the_scan(
+            RefreshMode::Disabled,
+            ZeroResultsAction::UseSource,
+            TableProviderFilterPushDown::Inexact,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn subqueries_stay_above_the_scan_of_a_caching_table() {
+        assert_subqueries_stay_above_the_scan(
+            RefreshMode::Caching,
+            ZeroResultsAction::ReturnEmpty,
+            TableProviderFilterPushDown::Inexact,
+        )
+        .await;
     }
 
     /// The ids an `on_zero_results: use_source` table returns for `id = wanted` when its
