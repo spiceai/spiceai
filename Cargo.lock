@@ -11689,9 +11689,9 @@ dependencies = [
 
 [[package]]
 name = "libgit2-sys"
-version = "0.18.5+1.9.4"
+version = "0.18.9+1.9.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "005d6ae6eac1912906073e069f7db60b1fa98e052a68227824afe3e3a1c59ca2"
+checksum = "a4315c5691563638d32059b225706b6c84ebff27805b2cdab83887371c4e5db3"
 dependencies = [
  "cc",
  "libc",
