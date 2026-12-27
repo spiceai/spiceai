@@ -571,24 +571,24 @@ impl DuckLakeCatalogProvider {
     async fn table_exists(&self, schema_name: &str, table_name: &str, case: Case) -> Result<bool> {
         let tables = self
             .query(format!(
-                "SELECT table_name FROM information_schema.tables WHERE table_catalog = {} AND table_schema = {} AND {}",
+                "SELECT table_name FROM information_schema.tables WHERE table_catalog = {} AND table_schema = {}",
                 literal(&self.catalog_name),
-                literal(schema_name),
-                case.names("table_name", table_name)
+                literal(schema_name)
             ))
             .await?;
-        Ok(!tables.is_empty())
+        Ok(tables.iter().any(|table| case.matches(table, table_name)))
     }
 
     async fn schema_exists(&self, schema_name: &str, case: Case) -> Result<bool> {
         let schemas = self
             .query(format!(
-                "SELECT schema_name FROM information_schema.schemata WHERE catalog_name = {} AND {}",
-                literal(&self.catalog_name),
-                case.names("schema_name", schema_name)
+                "SELECT schema_name FROM information_schema.schemata WHERE catalog_name = {}",
+                literal(&self.catalog_name)
             ))
             .await?;
-        Ok(!schemas.is_empty())
+        Ok(schemas
+            .iter()
+            .any(|schema| case.matches(schema, schema_name)))
     }
 
     fn quoted_schema(&self, schema_name: &str) -> String {
@@ -624,7 +624,7 @@ impl DuckLakeCatalogProvider {
 }
 
 /// How a name is looked up. `DuckDB` refuses to create a name that differs from another only
-/// in case, while Spice finds a table or schema by its exact name.
+/// in the case of ASCII letters, while Spice finds a table or schema by its exact name.
 #[derive(Clone, Copy)]
 enum Case {
     Exact,
@@ -632,10 +632,10 @@ enum Case {
 }
 
 impl Case {
-    fn names(self, column: &str, name: &str) -> String {
+    fn matches(self, a: &str, b: &str) -> bool {
         match self {
-            Self::Exact => format!("{column} = {}", literal(name)),
-            Self::Ignored => format!("lower({column}) = lower({})", literal(name)),
+            Self::Exact => a == b,
+            Self::Ignored => a.eq_ignore_ascii_case(b),
         }
     }
 }

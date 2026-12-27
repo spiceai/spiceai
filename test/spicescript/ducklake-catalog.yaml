@@ -159,6 +159,14 @@ steps:
     expect-error: "Failed to create table 'rw.analytics.events' (ducklake): Table 'events' already exists in schema 'analytics'"
   - query: CREATE TABLE rw.analytics."EVENTS" (id INT)
     expect-error: already exists
+  - query: CREATE TABLE rw.other."Ä" (id INT)
+    expect: { rows: [["Table 'rw.other.Ä' created"]] }
+  - query: CREATE TABLE IF NOT EXISTS rw.other."ä" (id INT)
+    expect: { rows: [["Table 'rw.other.ä' created"]] }
+  - query: DROP TABLE rw.other."Ä"
+    expect: { rows: [["Table 'rw.other.Ä' dropped"]] }
+  - query: DROP TABLE rw.other."ä"
+    expect: { rows: [["Table 'rw.other.ä' dropped"]] }
   - query: CREATE TABLE IF NOT EXISTS rw.analytics.events (other INT)
     expect: { rows: [["Table 'rw.analytics.events' already exists"]] }
   - query: SELECT count(*) AS n, max(id) AS hi FROM rw.analytics.events
