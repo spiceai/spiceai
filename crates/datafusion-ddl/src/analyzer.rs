@@ -16,8 +16,8 @@ limitations under the License.
 
 //! Generic DDL analyzer rule and extension planner for Spice catalog integrations.
 //!
-//! [`DdlAnalyzerRule`] intercepts `CREATE TABLE` / `DROP TABLE` / `CREATE SCHEMA`
-//! logical plans, extracts parameters (Arrow schema, primary keys, DDL extensions),
+//! [`DdlAnalyzerRule`] intercepts `CREATE TABLE` / `DROP TABLE` / `CREATE SCHEMA` /
+//! `DROP SCHEMA` logical plans, extracts parameters (Arrow schema, primary keys, DDL extensions),
 //! and produces [`DdlExtensionNode`]s that carry both the parameters and the
 //! catalog-specific [`CatalogDdlHandler`].
 //!
@@ -35,7 +35,7 @@ use std::sync::{Arc, RwLock, Weak};
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProviderList, Session};
 use datafusion::common::DFSchemaRef;
-use datafusion::common::TableReference;
+use datafusion::common::{Constraint, SchemaReference, TableReference};
 use datafusion::config::ConfigOptions;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::SessionState;
@@ -48,7 +48,9 @@ use datafusion::optimizer::AnalyzerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 
-use crate::handler::{CatalogDdlHandler, CreateSchemaParams, CreateTableParams, DropTableParams};
+use crate::handler::{
+    CatalogDdlHandler, CreateSchemaParams, CreateTableParams, DropSchemaParams, DropTableParams,
+};
 use crate::{
     SharedDdlExtensionStore, ddl_output_schema, extract_primary_key_columns, is_ddl_enabled,
     parse_qualified_schema_name,
@@ -169,6 +171,7 @@ pub enum DdlNodeOp {
     CreateTable(Box<CreateTableParams>),
     DropTable(DropTableParams),
     CreateSchema(CreateSchemaParams),
+    DropSchema(DropSchemaParams),
 }
 
 impl DdlNodeOp {
@@ -177,6 +180,7 @@ impl DdlNodeOp {
             Self::CreateTable(_) => "CreateTable",
             Self::DropTable(_) => "DropTable",
             Self::CreateSchema(_) => "CreateSchema",
+            Self::DropSchema(_) => "DropSchema",
         }
     }
     fn catalog_name(&self) -> &str {
@@ -184,6 +188,7 @@ impl DdlNodeOp {
             Self::CreateTable(p) => &p.catalog_name,
             Self::DropTable(p) => &p.catalog_name,
             Self::CreateSchema(p) => &p.catalog_name,
+            Self::DropSchema(p) => &p.catalog_name,
         }
     }
     fn schema_name(&self) -> &str {
@@ -191,13 +196,14 @@ impl DdlNodeOp {
             Self::CreateTable(p) => &p.schema_name,
             Self::DropTable(p) => &p.schema_name,
             Self::CreateSchema(p) => &p.schema_name,
+            Self::DropSchema(p) => &p.schema_name,
         }
     }
     fn table_name(&self) -> Option<&str> {
         match self {
             Self::CreateTable(p) => Some(&p.table_name),
             Self::DropTable(p) => Some(&p.table_name),
-            Self::CreateSchema(_) => None,
+            Self::CreateSchema(_) | Self::DropSchema(_) => None,
         }
     }
 }
@@ -206,7 +212,7 @@ impl DdlNodeOp {
 
 /// Generic `DataFusion` analyzer rule for Spice catalog DDL.
 ///
-/// Intercepts `CREATE TABLE` / `DROP TABLE` / `CREATE SCHEMA` plans,
+/// Intercepts `CREATE TABLE` / `DROP TABLE` / `CREATE SCHEMA` / `DROP SCHEMA` plans,
 /// performs the DDL-enabled check, extracts Arrow schema + primary keys,
 /// pops the [`SharedDdlExtensionStore`], and produces a [`DdlExtensionNode`]
 /// carrying the params and the catalog-specific [`CatalogDdlHandler`].
@@ -283,6 +289,13 @@ impl AnalyzerRule for DdlAnalyzerRule {
                 let table_name = create.name.table().to_string();
                 let arrow_schema = Arc::new(create.input.schema().inner().as_ref().clone());
                 let primary_key = extract_primary_key_columns(&create.constraints, &arrow_schema);
+                let has_unique_constraint = create
+                    .constraints
+                    .iter()
+                    .any(|constraint| matches!(constraint, Constraint::Unique(_)));
+                let mut column_defaults: Vec<String> =
+                    create.column_defaults.keys().cloned().collect();
+                column_defaults.sort_unstable();
 
                 // Pop the extension store (stored by the SQL pre-processor).
                 let extension_key = create.name.to_string();
@@ -303,6 +316,8 @@ impl AnalyzerRule for DdlAnalyzerRule {
                     table_name,
                     arrow_schema,
                     primary_key,
+                    column_defaults,
+                    has_unique_constraint,
                     extension,
                     if_not_exists: create.if_not_exists,
                     or_replace: create.or_replace,
@@ -381,6 +396,36 @@ impl AnalyzerRule for DdlAnalyzerRule {
                 }))
             }
 
+            LogicalPlan::Ddl(DdlStatement::DropCatalogSchema(drop)) => {
+                let (catalog_name, schema_name) = match &drop.name {
+                    SchemaReference::Full { schema, catalog } => {
+                        (catalog.to_string(), schema.to_string())
+                    }
+                    SchemaReference::Bare { schema } => {
+                        (self.default_catalog.clone(), schema.to_string())
+                    }
+                };
+
+                if !is_ddl_enabled(&self.ddl_enabled_catalogs, &catalog_name) {
+                    return Ok(plan);
+                }
+                if !self.handler.is_target_catalog(&catalog_name, &catalog_list) {
+                    return Ok(plan);
+                }
+
+                let params = DropSchemaParams {
+                    catalog_name,
+                    schema_name,
+                    if_exists: drop.if_exists,
+                    cascade: drop.cascade,
+                };
+                let node =
+                    DdlExtensionNode::new(DdlNodeOp::DropSchema(params), Arc::clone(&self.handler));
+                Ok(LogicalPlan::Extension(Extension {
+                    node: Arc::new(node),
+                }))
+            }
+
             _ => Ok(plan),
         }
     }
@@ -454,6 +499,9 @@ impl ExtensionPlanner for DdlExtensionPlanner {
                     .handler
                     .create_schema_exec(params.clone(), catalog_list, session_state)?
             }
+            DdlNodeOp::DropSchema(params) => ddl_node
+                .handler
+                .drop_schema_exec(params.clone(), catalog_list)?,
         };
 
         Ok(Some(exec))

@@ -412,6 +412,8 @@ pub(super) async fn plan_create_table_like(
         table_name: target_table_name,
         arrow_schema,
         primary_key: vec![], // LIKE never copies primary keys
+        column_defaults: vec![],
+        has_unique_constraint: false,
         extension: {
             // Encode the partition SQL back into the extension's partition_by field
             // as a bare identifier — the handler will call .to_string() on it.

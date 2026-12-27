@@ -1188,6 +1188,19 @@ impl DataFusionBuilder {
             ),
         )));
 
+        ctx.add_analyzer_rule(super::point_lookup::skippable_analyzer_rule(Arc::new(
+            datafusion_ddl::DdlAnalyzerRule::new(
+                ctx.state().catalog_list(),
+                &ddl_enabled_catalogs,
+                Arc::clone(&ddl_extension_store),
+                Arc::new(super::ducklake_ddl::DuckLakeDdlHandler::new(Arc::clone(
+                    &datafusion_ref,
+                ))),
+                SPICE_DEFAULT_SCHEMA,
+                SPICE_DEFAULT_CATALOG,
+            ),
+        )));
+
         ctx.state_ref()
             .write()
             .config_mut()

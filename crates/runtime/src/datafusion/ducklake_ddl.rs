@@ -1,0 +1,370 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! `CREATE` and `DROP` statements for the tables and schemas of a `DuckLake` catalog.
+
+use std::fmt;
+use std::sync::Arc;
+
+use arrow::array::{RecordBatch, StringArray};
+use data_components::ducklake::provider::{DuckLakeCatalogProvider, Error as ProviderError};
+use datafusion::catalog::{CatalogProvider, CatalogProviderList};
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::error::{DataFusionError, Result as DFResult};
+use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
+use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+use datafusion_ddl::{
+    CatalogDdlHandler, CreateSchemaParams, CreateTableParams, DatasetOptions, DropSchemaParams,
+    DropTableParams, ddl_output_schema,
+};
+
+use super::composed_catalog::ComposedCatalogProvider;
+use super::iceberg_ddl::SharedDataFusionRef;
+use crate::catalogconnector::RefreshingCatalogProvider;
+use crate::config::ClusterRole;
+
+/// The `DuckLake` provider behind the runtime's catalog wrappers.
+fn ducklake_provider(provider: &dyn CatalogProvider) -> Option<&DuckLakeCatalogProvider> {
+    if let Some(ducklake) = provider.downcast_ref::<DuckLakeCatalogProvider>() {
+        return Some(ducklake);
+    }
+    if let Some(refreshing) = provider.downcast_ref::<RefreshingCatalogProvider>() {
+        return ducklake_provider(refreshing.inner_catalog());
+    }
+    provider
+        .downcast_ref::<ComposedCatalogProvider>()
+        .and_then(|composed| ducklake_provider(composed.external().as_ref()))
+}
+
+#[derive(Debug)]
+pub struct DuckLakeDdlHandler {
+    datafusion: SharedDataFusionRef,
+}
+
+impl DuckLakeDdlHandler {
+    #[must_use]
+    pub fn new(datafusion: SharedDataFusionRef) -> Self {
+        Self { datafusion }
+    }
+
+    fn plan(
+        &self,
+        statement: Statement,
+        catalog_list: &Arc<dyn CatalogProviderList>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        // Executors list the lake themselves and would not see the change.
+        let on_scheduler = self
+            .datafusion
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|df| {
+                matches!(
+                    df.cluster_config.effective_role(),
+                    Some(ClusterRole::Scheduler)
+                )
+            });
+        if on_scheduler {
+            return Err(statement.refused(
+                "a cluster scheduler does not run it. Run it with DuckDB, or on a Spice runtime outside the cluster",
+            ));
+        }
+        let catalog = catalog_list
+            .catalog(statement.catalog_name())
+            .ok_or_else(|| statement.refused("the catalog is no longer loaded"))?;
+        Ok(Arc::new(DuckLakeDdlExec {
+            statement,
+            catalog,
+            datafusion: Arc::clone(&self.datafusion),
+            properties: Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(Arc::clone(ddl_output_schema().inner())),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Final,
+                Boundedness::Bounded,
+            )),
+        }))
+    }
+}
+
+impl CatalogDdlHandler for DuckLakeDdlHandler {
+    fn name(&self) -> &'static str {
+        "ducklake"
+    }
+
+    fn is_target_catalog(
+        &self,
+        catalog_name: &str,
+        catalog_list: &Arc<dyn CatalogProviderList>,
+    ) -> bool {
+        catalog_list
+            .catalog(catalog_name)
+            .is_some_and(|catalog| ducklake_provider(catalog.as_ref()).is_some())
+    }
+
+    fn create_table_exec(
+        &self,
+        params: CreateTableParams,
+        catalog_list: Arc<dyn CatalogProviderList>,
+        _session_state: &SessionState,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let unsupported = unsupported_clause(&params);
+        let statement = Statement::CreateTable(Box::new(params));
+        if let Some(clause) = unsupported {
+            return Err(statement.refused(&format!(
+                "{clause} is not supported in a DuckLake catalog. Remove it from the statement"
+            )));
+        }
+        self.plan(statement, &catalog_list)
+    }
+
+    fn drop_table_exec(
+        &self,
+        params: DropTableParams,
+        catalog_list: Arc<dyn CatalogProviderList>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        self.plan(Statement::DropTable(params), &catalog_list)
+    }
+
+    fn create_schema_exec(
+        &self,
+        params: CreateSchemaParams,
+        catalog_list: Arc<dyn CatalogProviderList>,
+        _session_state: &SessionState,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        self.plan(Statement::CreateSchema(params), &catalog_list)
+    }
+
+    fn drop_schema_exec(
+        &self,
+        params: DropSchemaParams,
+        catalog_list: Arc<dyn CatalogProviderList>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let cascade = params.cascade;
+        let statement = Statement::DropSchema(params);
+        if cascade {
+            return Err(statement.refused(
+                "CASCADE is not supported in a DuckLake catalog. Drop the schema's tables first, then the schema without CASCADE",
+            ));
+        }
+        self.plan(statement, &catalog_list)
+    }
+}
+
+/// The first clause of a `CREATE TABLE` that a `DuckLake` table cannot have, or that Spice
+/// does not pass on, so that none is dropped without a word.
+fn unsupported_clause(params: &CreateTableParams) -> Option<&'static str> {
+    let extension = &params.extension;
+    [
+        (params.or_replace, "OR REPLACE"),
+        (!params.primary_key.is_empty(), "PRIMARY KEY"),
+        (params.has_unique_constraint, "UNIQUE"),
+        (!params.column_defaults.is_empty(), "DEFAULT"),
+        (extension.partition_by.is_some(), "PARTITION BY"),
+        (!extension.cluster_by.is_empty(), "CLUSTER BY"),
+        (
+            extension.acceleration.is_some()
+                || extension.dataset.time_column.is_some()
+                || extension.dataset.time_format.is_some(),
+            "WITH (...)",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(present, clause)| present.then_some(clause))
+}
+
+#[derive(Debug, Clone)]
+enum Statement {
+    CreateTable(Box<CreateTableParams>),
+    DropTable(DropTableParams),
+    CreateSchema(CreateSchemaParams),
+    DropSchema(DropSchemaParams),
+}
+
+impl Statement {
+    fn catalog_name(&self) -> &str {
+        match self {
+            Self::CreateTable(p) => &p.catalog_name,
+            Self::DropTable(p) => &p.catalog_name,
+            Self::CreateSchema(p) => &p.catalog_name,
+            Self::DropSchema(p) => &p.catalog_name,
+        }
+    }
+
+    fn action(&self) -> &'static str {
+        match self {
+            Self::CreateTable(_) | Self::CreateSchema(_) => "create",
+            Self::DropTable(_) | Self::DropSchema(_) => "drop",
+        }
+    }
+
+    /// What the statement creates or drops, such as `table 'lake.main.orders'`.
+    fn target(&self) -> String {
+        match self {
+            Self::CreateTable(p) => {
+                format!(
+                    "table '{}.{}.{}'",
+                    p.catalog_name, p.schema_name, p.table_name
+                )
+            }
+            Self::DropTable(p) => {
+                format!(
+                    "table '{}.{}.{}'",
+                    p.catalog_name, p.schema_name, p.table_name
+                )
+            }
+            Self::CreateSchema(p) => format!("schema '{}.{}'", p.catalog_name, p.schema_name),
+            Self::DropSchema(p) => format!("schema '{}.{}'", p.catalog_name, p.schema_name),
+        }
+    }
+
+    fn message(&self, cause: &str) -> String {
+        format!(
+            "Failed to {} {} (ducklake): {cause}. For details, visit: https://spiceai.org/docs/components/catalogs/ducklake",
+            self.action(),
+            self.target()
+        )
+    }
+
+    fn refused(&self, cause: &str) -> DataFusionError {
+        DataFusionError::Plan(self.message(cause))
+    }
+
+    /// Runs the statement and returns whether it changed the lake.
+    async fn run(&self, provider: &DuckLakeCatalogProvider) -> Result<bool, ProviderError> {
+        match self {
+            Self::CreateTable(p) => {
+                provider
+                    .create_table(
+                        &p.schema_name,
+                        &p.table_name,
+                        &p.arrow_schema,
+                        p.if_not_exists,
+                    )
+                    .await
+            }
+            Self::DropTable(p) => {
+                provider
+                    .drop_table(&p.schema_name, &p.table_name, p.if_exists)
+                    .await
+            }
+            Self::CreateSchema(p) => {
+                provider
+                    .create_schema(&p.schema_name, p.if_not_exists)
+                    .await
+            }
+            Self::DropSchema(p) => provider.drop_schema(&p.schema_name, p.if_exists).await,
+        }
+    }
+}
+
+struct DuckLakeDdlExec {
+    statement: Statement,
+    catalog: Arc<dyn CatalogProvider>,
+    datafusion: SharedDataFusionRef,
+    properties: Arc<PlanProperties>,
+}
+
+impl fmt::Debug for DuckLakeDdlExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DuckLakeDdlExec")
+            .field("statement", &self.statement)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DisplayAs for DuckLakeDdlExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "DuckLakeDdlExec: {} {}",
+            self.statement.action(),
+            self.statement.target()
+        )
+    }
+}
+
+impl ExecutionPlan for DuckLakeDdlExec {
+    fn name(&self) -> &'static str {
+        "DuckLakeDdlExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+    ) -> DFResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        _partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> DFResult<SendableRecordBatchStream> {
+        let statement = self.statement.clone();
+        let catalog = Arc::clone(&self.catalog);
+        let datafusion = Arc::clone(&self.datafusion);
+        let schema = self.schema();
+        let stream = futures::stream::once(async move {
+            let provider = ducklake_provider(catalog.as_ref())
+                .ok_or_else(|| statement.refused("the catalog is no longer a DuckLake catalog"))?;
+            let changed = statement.run(provider).await.map_err(|error| {
+                let cause = error.to_string();
+                DataFusionError::Execution(statement.message(cause.trim_end_matches('.')))
+            })?;
+            // A plan or result cached for a table of this name reads the table that was there.
+            if changed && let Some(df) = datafusion.get().and_then(std::sync::Weak::upgrade) {
+                df.clear_cached_plans_and_results().await;
+            }
+            let outcome = match (statement.action(), changed) {
+                ("create", true) => "created",
+                ("create", false) => "already exists",
+                (_, true) => "dropped",
+                (_, false) => "does not exist",
+            };
+            let mut target = statement.target();
+            if let Some(first) = target.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            Ok(RecordBatch::try_new(
+                schema,
+                vec![Arc::new(StringArray::from(vec![format!(
+                    "{target} {outcome}"
+                )]))],
+            )?)
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            stream,
+        )))
+    }
+}

@@ -171,6 +171,7 @@ pub use runtime_datafusion::composed_catalog;
 // through here.
 pub(crate) use runtime_datafusion::error;
 pub use runtime_table::filter_converter;
+pub mod ducklake_ddl;
 pub mod flight_session_extension;
 pub mod iceberg_ddl;
 pub mod job_executor_context_extension;
