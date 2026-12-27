@@ -144,7 +144,7 @@ impl AzureBlobFS {
                 );
             }
             ObjectStoreFailure::Unreachable => (
-                "Azure Blob Storage did not answer.",
+                "Azure did not answer.",
                 "Verify `abfs_account` and `abfs_endpoint`, and that the network allows the connection.",
             ),
             ObjectStoreFailure::Unavailable => (
