@@ -247,7 +247,12 @@ impl TableSink {
         );
 
         let ctx = util::session_state::session_context();
-        let state = write.state(&ctx.state());
+        let mut state = write.state(&ctx.state());
+        if write.as_one_write {
+            state
+                .config_mut()
+                .set_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
+        }
         let target_schema = self.table_provider.schema();
         warn_on_narrowing_schema_cast(
             &self.dataset_name,
@@ -683,11 +688,9 @@ mod tests {
 
     /// A refresh resumes after the newest row stored, so rows it stored before it
     /// failed would hide the older ones it had not read (#17495): while it reads,
-    /// and once its source fails, neither the dataset's own Cayenne table nor a
-    /// synchronized one holds any of its rows.
+    /// and once its source fails, the Cayenne table holds none of its rows.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_refresh_that_fails_part_way_stores_no_row_in_any_table() {
-        use crate::accelerated::synchronized_table::SynchronizedTable;
+    async fn a_refresh_that_fails_part_way_stores_no_row() {
         use arrow::array::{Int64Array, RecordBatch};
         use cayenne::metadata::{CreateTableOptions, VortexConfig};
         use cayenne::{CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog};
@@ -720,51 +723,38 @@ mod tests {
                 .expect("batch")
         };
 
-        let mut tables: Vec<Arc<dyn TableProvider>> = Vec::new();
-        for name in ["events", "events_copy"] {
-            let table: Arc<dyn TableProvider> = Arc::new(
-                CayenneTableProviderBuilder::new(
-                    Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
-                    util::session_state::session_context().runtime_env(),
-                )
-                .create(CreateTableOptions {
-                    table_name: name.to_string(),
-                    schema: Arc::clone(&schema),
-                    primary_key: vec![],
-                    on_conflict: None,
-                    base_path: dir.path().join(name).to_string_lossy().to_string(),
-                    partition_column: None,
-                    vortex_config: VortexConfig {
-                        stream_publish_interval_ms: PUBLISH_INTERVAL_MS,
-                        ..VortexConfig::default()
-                    },
-                })
-                .await
-                .expect("create table"),
-            );
-            // A stored row: a first load is written whole whoever writes it.
-            TableSink::new(Arc::clone(&table), name.to_string())
-                .insert_into(
-                    Box::pin(RecordBatchStreamAdapter::new(
-                        Arc::clone(&schema),
-                        futures::stream::iter([Ok(batch(vec![100]))]),
-                    )),
-                    InsertOp::Append,
-                    &super::super::RefreshWrite::default(),
-                )
-                .await
-                .expect("seed");
-            tables.push(table);
-        }
-        let (parent, _, _) = crate::accelerated::drain_tests::table().await;
-        let sink = super::super::multi::MultiSink::new(
-            Arc::clone(&tables[0]),
-            vec![SynchronizedTable::from(
-                &parent,
-                Arc::clone(&tables[1]),
-                datafusion::common::TableReference::bare("events_copy"),
-            )],
+        let table: Arc<dyn TableProvider> = Arc::new(
+            CayenneTableProviderBuilder::new(
+                Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+                util::session_state::session_context().runtime_env(),
+            )
+            .create(CreateTableOptions {
+                table_name: "events".to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: dir.path().join("events").to_string_lossy().to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    stream_publish_interval_ms: PUBLISH_INTERVAL_MS,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create table"),
         );
+        let sink = TableSink::new(Arc::clone(&table), "events".to_string());
+        // A stored row: a first load is written whole whoever writes it.
+        sink.insert_into(
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                futures::stream::iter([Ok(batch(vec![100]))]),
+            )),
+            InsertOp::Append,
+            &super::super::RefreshWrite::default(),
+        )
+        .await
+        .expect("seed");
 
         let (source, receiver) = tokio::sync::mpsc::unbounded_channel();
         source.send(Ok(batch(vec![1, 2]))).expect("source open");
@@ -784,9 +774,7 @@ mod tests {
             .await
         });
         tokio::time::sleep(std::time::Duration::from_millis(PUBLISH_INTERVAL_MS * 10)).await;
-        for table in &tables {
-            assert_eq!(rows(table).await, 1, "no new row while the refresh reads");
-        }
+        assert_eq!(rows(&table).await, 1, "no new row while the refresh reads");
         source
             .send(Err(DataFusionError::Execution(
                 "source connection closed".to_string(),
@@ -796,15 +784,14 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                RetryError::Permanent(crate::accelerated::Error::FailedToRefreshDataset {
-                    source: DataFusionError::Execution(message),
-                }) if message == "source connection closed"
+                RetryError::Transient {
+                    err: crate::accelerated::Error::UnableToGetDataFromConnector { source },
+                    ..
+                } if source.to_string().contains("source connection closed")
             ),
             "unexpected refresh error: {error:?}"
         );
-        for table in &tables {
-            assert_eq!(rows(table).await, 1, "no new row after the refresh failed");
-        }
+        assert_eq!(rows(&table).await, 1, "no new row after the refresh failed");
     }
 
     /// `DuckDB`'s normalization of a timezone-aware timestamp to microseconds — the

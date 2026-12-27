@@ -40,6 +40,9 @@ pub struct RefreshWrite {
     pub row_versions: Option<Arc<dyn util::session_state::RowVersions>>,
     /// Commit the write's rows together once its input ends, or none of them:
     /// a refresh's, since the next refresh resumes from the rows stored.
+    /// [`TableSink`] does so. [`MultiSink`] does not: the input of a synchronized
+    /// table ends only after the dataset's own table is written, so one that keeps
+    /// its encode permits until then can block that write for good.
     pub as_one_write: bool,
 }
 
@@ -49,31 +52,14 @@ impl RefreshWrite {
         &self,
         state: &datafusion::execution::SessionState,
     ) -> datafusion::execution::SessionState {
-        let state = self.shared_state(state);
         let state = match &self.superseded {
-            Some(rows) => util::session_state::with_superseded_rows(&state, Arc::clone(rows)),
-            None => state,
+            Some(rows) => util::session_state::with_superseded_rows(state, Arc::clone(rows)),
+            None => state.clone(),
         };
         match &self.row_versions {
             Some(versions) => util::session_state::with_row_versions(&state, Arc::clone(versions)),
             None => state,
         }
-    }
-
-    /// `state` carrying what this write asks of every table it runs against,
-    /// synchronized ones included: the row counts and versions are the
-    /// dataset's own table's.
-    pub(crate) fn shared_state(
-        &self,
-        state: &datafusion::execution::SessionState,
-    ) -> datafusion::execution::SessionState {
-        let mut state = state.clone();
-        if self.as_one_write {
-            state
-                .config_mut()
-                .set_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
-        }
-        state
     }
 }
 
