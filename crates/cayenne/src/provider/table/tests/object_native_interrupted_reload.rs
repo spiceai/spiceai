@@ -385,13 +385,20 @@ async fn a_replaced_table_follows_its_replacement_between_queries() {
         .current_state(table_id)
         .await
         .expect("the committed state");
+    let entries = |state: &DatasetStateReader| -> HashSet<String> {
+        let entries = state.get_inlined_data(table_id);
+        entries.into_iter().map(|entry| entry.inlined_id).collect()
+    };
+    let inserted = entries(&committed);
+    assert_eq!(inserted.len(), 2, "one inline entry for each insert");
+    // The insert's statistics commit later, so the state it follows can be a newer one.
     let followed = tokio::time::timeout(IN_TIME / 2, async {
         while !t
             .table
             .replica_catalog_view
             .load()
             .as_ref()
-            .is_some_and(|view| Arc::ptr_eq(&view.reader, &committed))
+            .is_some_and(|view| inserted.is_subset(&entries(&view.reader)))
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
