@@ -18740,6 +18740,7 @@ impl CayenneTableProvider {
             test_reload_before_publish_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_recovery_before_publish_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_followed_inline_entries_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_post_scan_view_selection_hook: Arc::new(ParkingMutex::new(None)),
@@ -21965,6 +21966,7 @@ impl CayenneTableProvider {
             test_reload_before_publish_hook: Arc::clone(&self.test_reload_before_publish_hook),
             #[cfg(test)]
             test_recovery_before_publish_hook: Arc::clone(&self.test_recovery_before_publish_hook),
+            #[cfg(test)]
             test_followed_inline_entries_hook: Arc::clone(&self.test_followed_inline_entries_hook),
             #[cfg(test)]
             test_post_scan_view_selection_hook: Arc::clone(
