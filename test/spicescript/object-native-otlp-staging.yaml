@@ -1,5 +1,5 @@
 name: object-native-otlp-staging
-duration: 11s
+duration: 21s
 tags: []
 description: >
   Three instances share one state location in a RustFS bucket and one OTLP
