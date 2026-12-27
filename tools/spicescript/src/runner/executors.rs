@@ -335,7 +335,7 @@ mod tests {
                 "t-0193e1c2-7a4b-7c3d-8e9f-0a1b2c3d4e60"
             ]
         );
-        assert!(s3_ls_folders("").is_empty());
+        assert_eq!(s3_ls_folders(""), Vec::<String>::new());
     }
 
     #[test]
