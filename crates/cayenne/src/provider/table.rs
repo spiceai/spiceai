@@ -58314,8 +58314,7 @@ impl CayenneTableProvider {
         let live_schema = self.table_schema();
         let shown_columns = shown
             .as_ref()
-            .map(|shown| Self::columns_read_by(shown.expressions()))
-            .unwrap_or_default();
+            .map_or_default(|shown| Self::columns_read_by(shown.expressions()));
         for shard in self.mem_tier.shards().iter().map(ArcSwap::load_full) {
             if shard.is_empty() || shard.segments.is_empty() {
                 continue;
@@ -58437,8 +58436,7 @@ impl CayenneTableProvider {
         let read_columns = Self::columns_read_by(&physical_filters);
         let shown_columns = shown
             .as_ref()
-            .map(|shown| Self::columns_read_by(shown.expressions()))
-            .unwrap_or_default();
+            .map_or_default(|shown| Self::columns_read_by(shown.expressions()));
         let mut visible_deleted: u64 = 0;
         let mut shown_deleted: u64 = 0;
         let mut raw_removed: u64 = 0;
@@ -124320,6 +124318,13 @@ mod tests {
     /// has no place in it.
     #[test]
     fn a_stored_batch_is_projected_by_place_unless_a_projected_column_is_absent_or_elsewhere() {
+        /// The columns a stored batch holds, the places projected, and the
+        /// places the batch is read at where they are not the places projected.
+        type Case = (
+            &'static [&'static str],
+            &'static [usize],
+            Option<&'static [usize]>,
+        );
         const TABLE: [&str; 3] = ["id", "v", "w"];
         let fields = |names: &[&str]| -> arrow_schema::Fields {
             names
@@ -124327,7 +124332,7 @@ mod tests {
                 .map(|name| arrow_schema::Field::new(*name, DataType::Int64, true))
                 .collect()
         };
-        let cases: [(&[&str], &[usize], Option<&[usize]>); 14] = [
+        let cases: [Case; 14] = [
             // The batch holds every column at its place.
             (&["id", "v", "w"], &[], None),
             (&["id", "v", "w"], &[2], None),
