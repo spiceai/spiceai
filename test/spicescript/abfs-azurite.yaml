@@ -4,7 +4,9 @@ description: >
   Datasets on Azure Blob Storage, read from an Azurite server: a folder (with
   its subfolders), one file, a JSONL file, blob names with spaces, `%`, `#`
   and letters outside ASCII, an account key, a SAS and a public container, and
-  a Cayenne acceleration that picks up a new blob on refresh. A wrong key, an
+  a Cayenne acceleration that picks up a new blob on refresh. Two datasets on
+  two containers of one account, written `<container>@<account>`, each return
+  their own rows, also in a join. A wrong key, an
   expired SAS and a missing container each leave the dataset in Error with the
   setting to check, and never print the credential. While the server is down a
   query fails with the store's error, and it answers again once the server is back.
@@ -38,6 +40,13 @@ spicepod:
     - from: abfs://data/events/e.jsonl
       name: events
       params: { <<: *key, file_format: jsonl }
+    # Two containers of one account hold the same path with other rows.
+    - from: abfs://data@devstoreaccount1.dfs.core.windows.net/orders/
+      name: at_data
+      params: *key
+    - from: abfs://other@devstoreaccount1.dfs.core.windows.net/orders/
+      name: at_other
+      params: *key
     - from: abfs://data/names/
       name: odd_names
       params: *key
@@ -118,6 +127,9 @@ steps:
         node /tmp/put.js data 'names/a#b.csv' 'id\n3\n'
         node /tmp/put.js data 'names/déjà.csv' 'id\n4\n'
         node /tmp/put.js data 'names/50%25.csv' 'id\n5\n'
+        node /tmp/put.js other
+        node /tmp/put.js other orders/a.csv 'id,name\n1,xavier\n'
+        node /tmp/put.js other orders/z.csv 'id,name\n8,zoe\n'
         node /tmp/put.js open '' '' public
         node /tmp/put.js open p.csv 'id\n7\n'
         node /tmp/put.js sasdata
@@ -132,6 +144,10 @@ steps:
   - { query: 'SELECT id, name FROM one_file', expect: { rows: [['3', carol]] }, eventually: 60s }
   - { query: 'SELECT id, ok FROM events ORDER BY id', expect: { rows: [['1', 'true'], ['2', null]] }, eventually: 60s }
   - { query: 'SELECT id FROM odd_names ORDER BY id', expect: { rows: [['1'], ['2'], ['3'], ['4'], ['5']] }, eventually: 60s }
+  - { query: 'SELECT id, name FROM at_data ORDER BY id', expect: *orders, eventually: 60s }
+  - { query: 'SELECT id, name FROM at_other ORDER BY id', expect: { rows: [['1', xavier], ['8', zoe]] }, eventually: 60s }
+  - query: SELECT d.id, d.name AS data_name, o.name AS other_name FROM at_data d JOIN at_other o ON d.id = o.id
+    expect: { rows: [['1', alice, xavier]] }
   - { query: 'SELECT id FROM public_container', expect: { rows: [['7']] }, eventually: 60s }
   - { query: 'SELECT id, name FROM valid_sas', expect: { rows: [['9', ines]] }, eventually: 60s }
 

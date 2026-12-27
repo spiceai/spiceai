@@ -15,7 +15,9 @@ limitations under the License.
 */
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
+    fmt::Write as _,
     net::IpAddr,
     sync::{Arc, LazyLock, Mutex},
 };
@@ -143,18 +145,32 @@ impl SpiceObjectStoreRegistry {
         }
     }
 
-    /// Registry key matching `DataFusion`'s private `get_url_key`
-    /// (`BeforeHost..AfterPort`) — fragment and userinfo/credentials are
-    /// stripped so `s3://bucket#region=...` and bare `s3://bucket` share one
-    /// slot. This intentionally matches `DataFusion`'s store map keying (not
-    /// `BeforeUsername`); Azure container-in-userinfo URLs are handled by the
-    /// Azure builder path before registry lookup.
+    /// Registry key: `DataFusion`'s private `get_url_key` (`BeforeHost..AfterPort`) of
+    /// [`Self::slot`]. The fragment and user information are left out, so
+    /// `s3://bucket#region=...` and bare `s3://bucket` share one slot.
     fn url_key(url: &Url) -> String {
+        let url = Self::slot(url);
         format!(
             "{}://{}",
             url.scheme(),
             &url[url::Position::BeforeHost..url::Position::AfterPort],
         )
+    }
+
+    /// The URL `inner` keeps the store of `url` under. `inner` keys by scheme and host, and the
+    /// container of `abfs[s]://<container>@<account>.<host>/` is in neither, so the containers of
+    /// one account would share a store. Their scheme gets the container's name, hex-encoded.
+    fn slot(url: &Url) -> Cow<'_, Url> {
+        if !matches!(url.scheme(), "abfs" | "abfss") || url.username().is_empty() {
+            return Cow::Borrowed(url);
+        }
+        let container = url.username().bytes().fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        });
+        let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
+        Url::parse(&format!("{}+{container}://{authority}/", url.scheme()))
+            .map_or(Cow::Borrowed(url), Cow::Owned)
     }
 
     /// Parse `url_style` parameter. Returns `Some(VirtualHosted)` for vhost, `Some(Path)` for path,
@@ -932,7 +948,7 @@ impl ObjectStoreRegistry for SpiceObjectStoreRegistry {
         // Hold the configs entry while updating the inner store so concurrent
         // rebuilds can't leave the two maps disagreeing.
         let entry = self.configs.entry(key);
-        let previous = self.inner.register_store(url, store);
+        let previous = self.inner.register_store(&Self::slot(url), store);
         entry.insert(StoreConfig::External);
         previous
     }
@@ -943,7 +959,7 @@ impl ObjectStoreRegistry for SpiceObjectStoreRegistry {
         if fragment.is_empty() {
             // Bare URL: return cached entry if present; never evict a configured store.
             // Defer `url_key` until a miss so the common cache-hit path allocates nothing.
-            if let Ok(store) = self.inner.get_store(url) {
+            if let Ok(store) = self.inner.get_store(&Self::slot(url)) {
                 return Ok(store);
             }
             let key = Self::url_key(url);
@@ -960,7 +976,7 @@ impl ObjectStoreRegistry for SpiceObjectStoreRegistry {
         // hand us a store for a different config. Hash the fragment once and
         // reuse `wanted` for both checks + registration.
         if self.should_reuse_cached(&key, &wanted)
-            && let Ok(store) = self.inner.get_store(url)
+            && let Ok(store) = self.inner.get_store(&Self::slot(url))
             && self.should_reuse_cached(&key, &wanted)
         {
             return Ok(store);
@@ -975,7 +991,7 @@ impl ObjectStoreRegistry for SpiceObjectStoreRegistry {
         // Hold the configs entry while updating the inner store so the lock
         // order matches `register_store` / `register_built_store`.
         let entry = self.configs.entry(key);
-        let store = self.inner.deregister_store(url)?;
+        let store = self.inner.deregister_store(&Self::slot(url))?;
         if let Entry::Occupied(occupied) = entry {
             occupied.remove();
         }
@@ -1045,7 +1061,7 @@ impl SpiceObjectStoreRegistry {
                 config.value(),
                 StoreConfig::Fragment(_) | StoreConfig::External
             )
-            && let Ok(store) = self.inner.get_store(url)
+            && let Ok(store) = self.inner.get_store(&Self::slot(url))
         {
             return Ok(store);
         }
@@ -1085,7 +1101,7 @@ impl SpiceObjectStoreRegistry {
             match (occupied.get(), &config) {
                 // Deliberate external registration always wins.
                 (StoreConfig::External, _) => {
-                    if let Ok(existing) = self.inner.get_store(url) {
+                    if let Ok(existing) = self.inner.get_store(&Self::slot(url)) {
                         return existing;
                     }
                     // External marker without a store — do not clobber the marker
@@ -1097,14 +1113,14 @@ impl SpiceObjectStoreRegistry {
                 | (StoreConfig::Fragment(_), StoreConfig::Fragment(_))
                     if occupied.get() == &config =>
                 {
-                    if let Ok(existing) = self.inner.get_store(url) {
+                    if let Ok(existing) = self.inner.get_store(&Self::slot(url)) {
                         return existing;
                     }
                     // Fall through to re-register the same fingerprint.
                 }
                 // Bare must never evict a configured fingerprint.
                 (StoreConfig::Fragment(_), StoreConfig::Bare) => {
-                    if let Ok(existing) = self.inner.get_store(url) {
+                    if let Ok(existing) = self.inner.get_store(&Self::slot(url)) {
                         return existing;
                     }
                     return store;
@@ -1113,7 +1129,8 @@ impl SpiceObjectStoreRegistry {
                 _ => {}
             }
         }
-        self.inner.register_store(url, Arc::clone(&store));
+        self.inner
+            .register_store(&Self::slot(url), Arc::clone(&store));
         entry.insert(config);
         store
     }
@@ -1870,6 +1887,50 @@ mod tests {
         assert!(
             Arc::ptr_eq(&first, &second),
             "identical fragment must reuse the cached Arc"
+        );
+    }
+
+    /// The scan finds its store by the URL without the fragment, so each container needs a slot
+    /// of its own: with one slot, the second dataset would read the first one's container.
+    #[tokio::test]
+    async fn containers_of_one_azure_account_have_separate_stores() {
+        let registry = SpiceObjectStoreRegistry::new(Handle::current());
+        let url = |container: &str, scheme: &str, fragment: &str| {
+            Url::parse(&format!(
+                "{scheme}://{container}@acct.dfs.core.windows.net/data/{fragment}"
+            ))
+            .expect("valid URL")
+        };
+        let fragment = "#account=acct&access_key=ZHVtbXlrZXk%3D";
+        for scheme in ["abfs", "abfss"] {
+            for container in ["sales", "hr"] {
+                registry
+                    .get_store(&url(container, scheme, fragment))
+                    .expect("the dataset's store builds");
+            }
+            for container in ["sales", "hr"] {
+                let scanned = registry
+                    .get_store(&url(container, scheme, ""))
+                    .expect("the scan finds the store");
+                assert_eq!(
+                    scanned.to_string(),
+                    format!("MicrosoftAzure {{ account: acct, container: {container} }}")
+                );
+                let planned = registry
+                    .get_store(&url(container, scheme, fragment))
+                    .expect("the store is still registered");
+                assert!(Arc::ptr_eq(&scanned, &planned), "{scheme}: {container}");
+            }
+        }
+        registry
+            .deregister_store(&url("sales", "abfs", ""))
+            .expect("the store is registered");
+        let kept = registry
+            .get_store(&url("hr", "abfs", ""))
+            .expect("the other container keeps its store");
+        assert_eq!(
+            kept.to_string(),
+            "MicrosoftAzure { account: acct, container: hr }"
         );
     }
 
