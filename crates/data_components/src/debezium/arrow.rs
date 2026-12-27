@@ -19,13 +19,14 @@ use crate::arrow::struct_builder::StructBuilder;
 use arrow::{
     array::{
         ArrayBuilder, BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder,
-        Float32Builder, Float64Builder, Int16Builder, Int32Builder, Int64Builder, ListBuilder,
-        PrimitiveBuilder, RecordBatch, StringBuilder, StructArray, Time64MicrosecondBuilder,
+        Decimal256Builder, Float32Builder, Float64Builder, Int16Builder, Int32Builder,
+        Int64Builder, ListBuilder, PrimitiveBuilder, RecordBatch, StringBuilder, StructArray,
+        Time32MillisecondBuilder, Time64MicrosecondBuilder,
     },
     datatypes::{
         ArrowPrimitiveType, ArrowTimestampType, DataType, Field, Fields, Schema, TimeUnit,
         TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-        TimestampSecondType,
+        TimestampSecondType, i256,
     },
 };
 use arrow_tools::decimal;
@@ -155,6 +156,16 @@ pub enum Error {
     },
 
     #[snafu(display(
+        "Failed to ingest a change event: column '{column}' has the Debezium type {semantic_type}, which is not an integer time type. \
+        Declare the column with a type that matches its source column. \
+        See: https://spiceai.org/docs/components/data-connectors/debezium"
+    ))]
+    NotATime {
+        column: String,
+        semantic_type: String,
+    },
+
+    #[snafu(display(
         "Failed to ingest a change event: the integer value {value} of column '{column}' has no Debezium timestamp type, so its unit is unknown. \
         Send change events with their schema, or declare the column with the unit of its values, such as `Timestamp(Microsecond)` or `Timestamp(Microsecond, UTC)`. \
         See: https://spiceai.org/docs/components/data-connectors/debezium"
@@ -207,7 +218,18 @@ pub enum Error {
         Widen the column's decimal precision in the source schema, or exclude the column. \
         See: https://spiceai.org/docs/components/data-connectors/debezium"
     ))]
-    DecimalPrecisionExceeded { value: i128, precision: u8 },
+    DecimalPrecisionExceeded { value: i256, precision: u8 },
+
+    #[snafu(display(
+        "Failed to ingest a change event: column '{column}' is declared with {scale} digits after the decimal point, but its value has more. \
+        Declare the column with the scale of its source column, which is {source_scale}. \
+        See: https://spiceai.org/docs/components/data-connectors/debezium"
+    ))]
+    DecimalScaleExceeded {
+        column: String,
+        scale: i8,
+        source_scale: i8,
+    },
 }
 
 /// Takes the place of a change event row in an error, keeping none of it.
@@ -258,6 +280,7 @@ impl Error {
             Self::TimestampOutOfRange { .. } => "timestamp_out_of_range",
             Self::InvalidTimestampValue { .. } => "invalid_timestamp_value",
             Self::NotATimestamp { .. } => "not_a_timestamp",
+            Self::NotATime { .. } => "not_a_time",
             Self::UnknownTimestampUnit { .. } => "unknown_timestamp_unit",
             Self::DataTypeNotSupported { .. } => "data_type_not_supported",
             Self::ListDataTypeNotSupported { .. } => "list_data_type_not_supported",
@@ -276,6 +299,7 @@ impl Error {
                 "non_integer_scale_for_variable_scale_decimal"
             }
             Self::DecimalPrecisionExceeded { .. } => "decimal_precision_exceeded",
+            Self::DecimalScaleExceeded { .. } => "decimal_scale_exceeded",
         }
     }
 
@@ -332,6 +356,7 @@ pub enum UnexpectedValue {
 fn declared_type_name(data_type: &DataType) -> String {
     match data_type {
         DataType::List(item) => format!("List<{}>", declared_type_name(item.data_type())),
+        DataType::Time32(unit) => format!("Time32({unit:?})"),
         DataType::Time64(unit) => format!("Time64({unit:?})"),
         other => other.to_string(),
     }
@@ -356,9 +381,12 @@ fn expected_json(data_type: &DataType) -> String {
         ),
         DataType::Float32 | DataType::Float64 => "a JSON number".to_string(),
         DataType::Boolean => "`true` or `false`".to_string(),
-        DataType::Decimal128(..) => {
+        DataType::Decimal128(..) | DataType::Decimal256(..) => {
             "a JSON number, or a decimal as Debezium encodes it (a base64 string, or an object with `scale` and `value`)"
                 .to_string()
+        }
+        DataType::Time32(_) => {
+            "a JSON integer of milliseconds since midnight, from 0 to 86399999".to_string()
         }
         DataType::Time64(_) => {
             "a JSON integer of microseconds since midnight, or a time string such as `02:12:51.219026Z`"
@@ -447,8 +475,11 @@ pub fn to_struct_array(values: Vec<serde_json::Value>, schema: &Schema) -> Resul
 /// other column and for a column the schema does not describe. Debezium lists
 /// the row's fields in table order, so the same position is tried first.
 ///
-/// - A timestamp column: the Debezium semantic type of its source field in
-///   `row_fields`, the schema's `after` struct.
+/// - A timestamp or time column, or a list of them: the Debezium semantic type
+///   of its source field, or of that array's elements, in `row_fields`, the
+///   schema's `after` struct.
+/// - A decimal column, or a list of them: the scale of the same source field,
+///   which is not in the value itself.
 /// - A float column, or a list of floats: the Connect type of a source field
 ///   that is known to carry no float for it ([`source_type_that_is_no_float`]),
 ///   so [`append_float`] reads no string of it. A float is read from either
@@ -474,19 +505,45 @@ pub(crate) fn column_source_types<'a>(
         .iter()
         .enumerate()
         .map(|(idx, field)| match field.data_type() {
-            DataType::Timestamp(..) => source_field(row_fields?, idx, field)?.name.as_deref(),
-            data_type => {
-                let of_elements = reads_floats(data_type)?;
-                [row_fields, before_fields]
-                    .into_iter()
-                    .flatten()
-                    .find_map(|image| {
-                        let source = source_field(image, idx, field)?;
-                        source_type_that_is_no_float(source, of_elements)
-                    })
+            data_type if reads_units(data_type) => {
+                column_source_type(source_field(row_fields?, idx, field)?, data_type)
             }
+            data_type => [row_fields, before_fields]
+                .into_iter()
+                .flatten()
+                .find_map(|image| column_source_type(source_field(image, idx, field)?, data_type)),
         })
         .collect()
+}
+
+/// What `source` says about a column of `data_type` that reads its values (see
+/// [`column_source_types`]).
+fn column_source_type<'a>(source: &'a ChangeEventField, data_type: &DataType) -> Option<&'a str> {
+    if !reads_units(data_type) {
+        return source_type_that_is_no_float(source, reads_floats(data_type)?);
+    }
+    match data_type {
+        DataType::List(item) => column_source_type(source.items.as_deref()?, item.data_type()),
+        DataType::Decimal128(..) | DataType::Decimal256(..) => {
+            source.parameters.as_ref()?.get("scale").map(String::as_str)
+        }
+        _ => source.name.as_deref(),
+    }
+}
+
+/// Whether a column of `data_type` reads numbers that count in a unit the
+/// source field's type names (timestamps, times of day and decimals), or a
+/// list of them.
+fn reads_units(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Timestamp(..)
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Decimal128(..)
+        | DataType::Decimal256(..) => true,
+        DataType::List(item) => reads_units(item.data_type()),
+        _ => false,
+    }
 }
 
 /// Whether a column of `data_type` reads floats: `Some(false)` for a float
@@ -617,16 +674,14 @@ pub fn append_value_to_struct_builder_with_defaults(
         };
 
         // A default is a value of the field that declares it, so that field
-        // says whether a float's name in it is a float, as the event's schema
-        // does for a value the event carries.
+        // says how to read it, as the event's schema does for a value the
+        // event carries.
         let semantic_type = declared_by
-            .and_then(|source| {
-                source_type_that_is_no_float(source, reads_floats(field.data_type())?)
-            })
+            .and_then(|source| column_source_type(source, field.data_type()))
             .or_else(|| semantic_types.get(idx).copied().flatten());
         let field_builder = builder.field_builder_array(idx);
 
-        append_field_value_to_builder(field_value, field, field_builder, semantic_type)?;
+        append_field_value_to_builder::<false>(field_value, field, field_builder, semantic_type)?;
     }
 
     Ok(())
@@ -705,7 +760,10 @@ pub(crate) fn ensure_delete_has_its_key(
 /// nothing else: a value of another JSON type is an error, never a NULL, since
 /// a NULL stored in its place is indistinguishable from one the source sent. A
 /// JSON `null` is a NULL, which only a nullable column takes.
-fn append_field_value_to_builder(
+///
+/// `IN_ARRAY` gives the elements of an array an instance of their own, so that
+/// the one for columns has a single caller and is inlined into its row loop.
+fn append_field_value_to_builder<const IN_ARRAY: bool>(
     field_value: &serde_json::Value,
     field: &Arc<Field>,
     builder: &mut dyn ArrayBuilder,
@@ -748,23 +806,8 @@ fn append_field_value_to_builder(
             append_boolean(downcast_builder::<BooleanBuilder>(builder)?, field_value)
                 .map_err(mismatch)?;
         }
-        DataType::Decimal128(precision, scale) => {
-            // A decimal is read from a number, a base64 string or a `{scale,
-            // value}` object; the decimal parser reports a malformed one.
-            ensure!(
-                !matches!(field_value, Json::Bool(_) | Json::Array(_)),
-                ColumnTypeMismatchSnafu {
-                    column: field.name().as_str(),
-                    data_type: field.data_type().clone(),
-                    found: UnexpectedValue::JsonType(json_kind(field_value)),
-                    in_array: false,
-                }
-            );
-            let decimal_builder = downcast_builder::<Decimal128Builder>(builder)?;
-            match convert_json_to_decimal(field_value, *precision, *scale)? {
-                Some(val) => decimal_builder.append_value(val),
-                None => decimal_builder.append_null(),
-            }
+        DataType::Decimal128(..) | DataType::Decimal256(..) => {
+            append_decimal(builder, field_value, field, semantic_type, IN_ARRAY)?;
         }
         DataType::Timestamp(unit, _) => {
             let column = field.name().as_str();
@@ -795,6 +838,9 @@ fn append_field_value_to_builder(
                 )?,
             }
         }
+        DataType::Time32(TimeUnit::Millisecond) => {
+            append_time32(builder, field_value, field, semantic_type)?;
+        }
         DataType::Time64(TimeUnit::Microsecond) => {
             let time_builder = downcast_builder::<Time64MicrosecondBuilder>(builder)?;
             if let Json::String(ts) = field_value {
@@ -806,7 +852,12 @@ fn append_field_value_to_builder(
                     + i64::from(parsed_time.nanosecond() / 1_000);
                 time_builder.append_value(microseconds);
             } else {
-                append_number(time_builder, field_value, integer_value::<i64>).map_err(mismatch)?;
+                time_builder.append_option(time_of_day(
+                    field_value,
+                    field,
+                    semantic_type,
+                    TimeUnit::Microsecond,
+                )?);
             }
         }
         DataType::Date32 => {
@@ -892,6 +943,15 @@ fn append_field_value_to_builder(
                             append_float(float_builder, element, f64_value, semantic_type)
                         },
                     )?;
+                }
+                DataType::Date32
+                | DataType::Time32(TimeUnit::Millisecond)
+                | DataType::Time64(TimeUnit::Microsecond)
+                | DataType::Timestamp(..)
+                | DataType::Decimal128(..)
+                | DataType::Decimal256(..)
+                | DataType::Binary => {
+                    append_array_of_column_values(elements, field, item, builder, semantic_type)?;
                 }
                 _ => {
                     ListDataTypeNotSupportedSnafu {
@@ -1142,6 +1202,160 @@ fn append_array_value_to_list_builder<T: ArrayBuilder>(
     Ok(())
 }
 
+/// Appends one array to the list column `field`, each element as a column of
+/// the element's type reads it, or a NULL when `elements` is `None`.
+fn append_array_of_column_values(
+    elements: Option<&Vec<Json>>,
+    field: &Field,
+    item: &Field,
+    builder: &mut dyn ArrayBuilder,
+    semantic_type: Option<&str>,
+) -> Result<()> {
+    let list_builder = downcast_builder::<ListBuilder<Box<dyn ArrayBuilder>>>(builder)?;
+    let Some(elements) = elements else {
+        list_builder.append_null();
+        return Ok(());
+    };
+
+    // Named as the column, so that an error about an element names the column.
+    let element_field = Arc::new(item.clone().with_name(field.name()));
+    for element in elements {
+        append_field_value_to_builder::<true>(
+            element,
+            &element_field,
+            list_builder.values(),
+            semantic_type,
+        )
+        .map_err(|err| match err {
+            Error::ColumnTypeMismatch { found, .. } => column_mismatch(field, found, true),
+            Error::NullInRequiredColumn { .. } => {
+                column_mismatch(field, UnexpectedValue::JsonType(json_kind(element)), true)
+            }
+            other => other,
+        })?;
+    }
+    list_builder.append(true);
+    Ok(())
+}
+
+/// Appends a decimal, read at the scale its source field declares
+/// (`source_scale`): a base64 string does not carry one. A string with more
+/// digits than the column's scale holds is refused, since two keys that differ
+/// in those digits would become one. So is any other form in an array
+/// (`exact`).
+#[inline(never)]
+fn append_decimal(
+    builder: &mut dyn ArrayBuilder,
+    value: &Json,
+    field: &Field,
+    source_scale: Option<&str>,
+    exact: bool,
+) -> Result<()> {
+    let (DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale)) =
+        field.data_type()
+    else {
+        return DataTypeNotSupportedSnafu {
+            data_type: field.data_type().clone(),
+        }
+        .fail();
+    };
+    // A decimal is read from a number, a base64 string or a `{scale, value}`
+    // object; the decimal parser reports a malformed one.
+    if matches!(value, Json::Bool(_) | Json::Array(_)) {
+        let found = UnexpectedValue::JsonType(json_kind(value));
+        return Err(column_mismatch(field, found, false));
+    }
+    let wide = |value: &Json| {
+        decimal::convert_json_to_decimal256(value, *precision, *scale).map_err(|err| match err {
+            decimal::Error::InexactScale { src_scale, .. } => Error::DecimalScaleExceeded {
+                column: field.name().clone(),
+                scale: *scale,
+                source_scale: src_scale,
+            },
+            other => decimal_error(other),
+        })
+    };
+
+    let mut at_source_scale = None;
+    if let (Json::String(unscaled), Some(source_scale)) = (value, source_scale) {
+        let source_scale: i8 = source_scale.parse().context(UnableToParseScaleSnafu)?;
+        if source_scale != *scale {
+            let value = serde_json::json!({ "scale": source_scale, "value": unscaled });
+            wide(&value)?;
+            at_source_scale = Some(value);
+        }
+    }
+    let value = at_source_scale.as_ref().unwrap_or(value);
+
+    if matches!(field.data_type(), DataType::Decimal256(..)) {
+        downcast_builder::<Decimal256Builder>(builder)?.append_option(wide(value)?);
+    } else {
+        if exact && matches!(value, Json::Object(_) | Json::Number(_)) {
+            wide(value)?;
+        }
+        downcast_builder::<Decimal128Builder>(builder)?
+            .append_option(convert_json_to_decimal(value, *precision, *scale)?);
+    }
+    Ok(())
+}
+
+const MILLIS_PER_DAY: i32 = 86_400_000;
+
+/// Appends a time of day in milliseconds, refusing one outside the day.
+#[inline(never)]
+fn append_time32(
+    builder: &mut dyn ArrayBuilder,
+    value: &Json,
+    field: &Field,
+    semantic_type: Option<&str>,
+) -> Result<()> {
+    let millis = time_of_day(value, field, semantic_type, TimeUnit::Millisecond)?
+        .map(|millis| {
+            i32::try_from(millis)
+                .ok()
+                .filter(|millis| (0..MILLIS_PER_DAY).contains(millis))
+                .ok_or_else(|| column_mismatch(field, UnexpectedValue::IntegerOutOfRange, false))
+        })
+        .transpose()?;
+    downcast_builder::<Time32MillisecondBuilder>(builder)?.append_option(millis);
+    Ok(())
+}
+
+/// Reads an integer time of day in `unit`, from the unit its Debezium type
+/// (`semantic_type`) names. An integer without one is already in `unit`.
+fn time_of_day(
+    value: &Json,
+    field: &Field,
+    semantic_type: Option<&str>,
+    unit: TimeUnit,
+) -> Result<Option<i64>> {
+    let mismatch = |found| column_mismatch(field, found, false);
+    let number = match value {
+        Json::Null => return Ok(None),
+        Json::Number(number) => number,
+        other => return Err(mismatch(UnexpectedValue::JsonType(json_kind(other)))),
+    };
+    let source_unit = match semantic_type {
+        None => unit,
+        Some("io.debezium.time.Time" | "org.apache.kafka.connect.data.Time") => {
+            TimeUnit::Millisecond
+        }
+        Some("io.debezium.time.MicroTime") => TimeUnit::Microsecond,
+        Some("io.debezium.time.NanoTime") => TimeUnit::Nanosecond,
+        Some(semantic_type) => {
+            return NotATimeSnafu {
+                column: field.name(),
+                semantic_type,
+            }
+            .fail();
+        }
+    };
+    let number = integer_value::<i64>(number).map_err(mismatch)?;
+    convert_time_unit(number, source_unit, unit)
+        .map(Some)
+        .ok_or_else(|| mismatch(UnexpectedValue::IntegerOutOfRange))
+}
+
 /// Appends a Debezium timestamp value to a `T` builder.
 ///
 /// A string is an ISO 8601 instant (`io.debezium.time.ZonedTimestamp`, always
@@ -1242,7 +1456,7 @@ fn debezium_timestamp_unit(semantic_type: &str) -> Option<TimeUnit> {
     }
 }
 
-/// Converts an epoch offset between units, rounding toward negative infinity
+/// Converts a count of time between units, rounding toward negative infinity
 /// like `chrono` does, and returning `None` on overflow.
 fn convert_time_unit(value: i64, from: TimeUnit, to: TimeUnit) -> Option<i64> {
     const fn exponent(unit: TimeUnit) -> u32 {
@@ -1272,7 +1486,11 @@ pub(crate) fn downcast_builder<T: ArrayBuilder>(builder: &mut dyn ArrayBuilder) 
 /// Parse a decimal from a Debezium JSON field value.
 /// Delegates to [`arrow_tools::decimal::convert_json_to_decimal`].
 pub fn convert_json_to_decimal(v: &Json, precision: u8, target_scale: i8) -> Result<Option<i128>> {
-    decimal::convert_json_to_decimal(v, precision, target_scale).map_err(|e| match e {
+    decimal::convert_json_to_decimal(v, precision, target_scale).map_err(decimal_error)
+}
+
+fn decimal_error(err: decimal::Error) -> Error {
+    match err {
         decimal::Error::Overflow => Error::VariableScaleDecimalParsingOverflow,
         decimal::Error::Invalid { reason } => Error::InvalidDecimalJson { reason },
         decimal::Error::Base64Decode { source } => Error::UnableToDecodeBase64 { source },
@@ -1285,10 +1503,17 @@ pub fn convert_json_to_decimal(v: &Json, precision: u8, target_scale: i8) -> Res
                 actual_type: actual_type.to_string(),
             }
         }
-        decimal::Error::PrecisionExceeded { value, precision } => {
+        decimal::Error::PrecisionExceeded { value, precision } => Error::DecimalPrecisionExceeded {
+            value: i256::from_i128(value),
+            precision,
+        },
+        decimal::Error::Precision256Exceeded { value, precision } => {
             Error::DecimalPrecisionExceeded { value, precision }
         }
-    })
+        err @ decimal::Error::InexactScale { .. } => Error::InvalidDecimalJson {
+            reason: err.to_string(),
+        },
+    }
 }
 
 fn convert_to_arrow_field(field: &ChangeEventField) -> Result<Field> {
@@ -3131,7 +3356,7 @@ mod tests {
         json!({"type": connect_type, "optional": true, "name": name, "field": "c"})
     }
 
-    fn array_source(items: Json) -> Json {
+    fn array_source(items: &Json) -> Json {
         json!({"type": "array", "optional": true, "items": items, "field": "c"})
     }
 
@@ -3195,12 +3420,11 @@ mod tests {
                 .unwrap_or_else(|err| panic!("{field}: {err}"));
             assert_eq!(print(&batch), expected, "{field}");
 
-            let batch =
-                decode_from_source(array_source(field.clone()), None, &json!([value, null]))
-                    .unwrap_or_else(|err| panic!("array of {field}: {err}"));
+            let batch = decode_from_source(array_source(&field), None, &json!([value, null]))
+                .unwrap_or_else(|err| panic!("array of {field}: {err}"));
             assert_eq!(print(&batch), format!("[{expected}, ]"), "array of {field}");
             for (value, expected) in [(json!([]), "[]"), (Json::Null, "")] {
-                let batch = decode_from_source(array_source(field.clone()), None, &value)
+                let batch = decode_from_source(array_source(&field), None, &value)
                     .unwrap_or_else(|err| panic!("array of {field}: {err}"));
                 assert_eq!(print(&batch), expected, "array of {field}");
             }
@@ -3262,7 +3486,7 @@ mod tests {
             );
 
             let batch = decode_from_source(
-                array_source(field),
+                array_source(&field),
                 Some(list_of(micros.clone())),
                 &json!([value]),
             )
@@ -3299,10 +3523,22 @@ mod tests {
             "name": "org.apache.kafka.connect.data.Decimal",
             "parameters": {"scale": "4", "connect.decimal.precision": "20"},
         });
-        // 12.3456 at scale 4.
+        // 12.3400 and 12.3456 at scale 4.
+        let short = json!(BASE64_STANDARD.encode(123_400_i32.to_be_bytes()));
         let value = json!(BASE64_STANDARD.encode(123_456_i32.to_be_bytes()));
+        for declared in [DataType::Decimal128(20, 2), DataType::Decimal256(50, 2)] {
+            let batch = decode_from_source(field.clone(), Some(declared.clone()), &short)
+                .expect("no digit is lost");
+            let printed = arrow::util::display::array_value_to_string(batch.column(0), 0);
+            assert_eq!(printed.expect("printable"), "12.34", "{declared}");
+            let err = decode_from_source(field.clone(), Some(declared), &value)
+                .expect_err("two digits would be lost");
+            assert_eq!(
+                err.to_string(),
+                "Failed to ingest a change event: column 'c' is declared with 2 digits after the decimal point, but its value has more. Declare the column with the scale of its source column, which is 4. See: https://spiceai.org/docs/components/data-connectors/debezium"
+            );
+        }
         for (declared, expected) in [
-            (DataType::Decimal128(20, 2), "12.34"),
             (DataType::Decimal128(20, 4), "12.3456"),
             (DataType::Decimal256(50, 10), "12.3456000000"),
         ] {
@@ -3313,7 +3549,7 @@ mod tests {
                 decode_from_source(field.clone(), Some(declared.clone()), &value).expect("decodes");
             assert_eq!(print(&batch), expected, "{declared}");
             let batch = decode_from_source(
-                array_source(field.clone()),
+                array_source(&field),
                 Some(list_of(declared.clone())),
                 &json!([value]),
             )
@@ -3326,13 +3562,33 @@ mod tests {
         }
     }
 
+    /// A `numeric[]` without a declared scale is inferred at 20 digits after the
+    /// point. An element with more is refused, not truncated.
+    #[test]
+    fn an_array_element_of_a_variable_scale_is_exact() {
+        let field = array_source(&json!({
+            "type": "struct", "optional": true, "name": "io.debezium.data.VariableScaleDecimal",
+        }));
+        let one_at = |scale: i8| json!([{"scale": scale, "value": BASE64_STANDARD.encode([1])}]);
+        for (scale, expected) in [
+            (20, "[0.00000000000000000001]"),
+            (0, "[1.00000000000000000000]"),
+        ] {
+            let batch = decode_from_source(field.clone(), None, &one_at(scale)).expect("exact");
+            let printed = arrow::util::display::array_value_to_string(batch.column(0), 0);
+            assert_eq!(printed.expect("printable"), expected);
+        }
+        let err = decode_from_source(field, None, &one_at(21)).expect_err("a digit would be lost");
+        assert_eq!(err.kind(), "decimal_scale_exceeded");
+    }
+
     /// Elements of an array of timestamps count in the unit the schema of the
     /// array's elements names, not in the declared column's.
     #[test]
     fn an_array_of_timestamps_is_read_in_the_unit_of_its_elements() {
         use arrow::array::AsArray;
 
-        let field = array_source(source("int64", "io.debezium.time.Timestamp"));
+        let field = array_source(&source("int64", "io.debezium.time.Timestamp"));
         let declared = list_of(DataType::Timestamp(TimeUnit::Microsecond, None));
         let batch = decode_from_source(field, Some(declared), &json!([1])).expect("decodes");
         let list = batch.column(0).as_list::<i32>().value(0);

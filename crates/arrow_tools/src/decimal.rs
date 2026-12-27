@@ -14,9 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Utilities for converting JSON values to Arrow `Decimal128` (scaled `i128`).
+//! Utilities for converting JSON values to Arrow `Decimal128` (scaled `i128`) and `Decimal256`
+//! (scaled `i256`).
 
-use arrow::datatypes::{DECIMAL128_MAX_PRECISION, Decimal128Type, DecimalType};
+use arrow::datatypes::{
+    DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DECIMAL256_MAX_SCALE, Decimal128Type,
+    Decimal256Type, DecimalType, i256,
+};
 use base64::prelude::*;
 use serde_json::Value as Json;
 use snafu::prelude::*;
@@ -52,6 +56,17 @@ pub enum Error {
         precision
     ))]
     PrecisionExceeded { value: i128, precision: u8 },
+
+    #[snafu(display(
+        "Decimal value {value} does not fit a Decimal256 of precision {precision} (max {} digits)",
+        precision
+    ))]
+    Precision256Exceeded { value: i256, precision: u8 },
+
+    #[snafu(display(
+        "Decimal value of scale {src_scale} has more digits than a scale of {dst_scale} holds"
+    ))]
+    InexactScale { src_scale: i8, dst_scale: i8 },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -126,6 +141,12 @@ fn decode_base64_decimal(s: &str) -> Result<i128> {
 /// # Errors
 /// Returns [`Error::Invalid`] for unparseable input or [`Error::Overflow`] on scaling overflow.
 pub fn parse_number_to_decimal(n: &serde_json::Number, target_scale: i8) -> Result<i128> {
+    let (unscaled, src_scale) = parse_number(n)?;
+    rescale_i128(unscaled, src_scale, target_scale)
+}
+
+/// The digits of a plain JSON number as one integer, and its scale.
+fn parse_number(n: &serde_json::Number) -> Result<(i128, i8)> {
     let s = n.to_string();
 
     // Split an optional exponent off the mantissa. Everything below is exact
@@ -186,8 +207,7 @@ pub fn parse_number_to_decimal(n: &serde_json::Number, target_scale: i8) -> Resu
     let effective_scale = frac_scale.checked_sub(exponent).context(OverflowSnafu)?;
     let src_scale = i8::try_from(effective_scale).map_err(|_| OverflowSnafu.build())?;
 
-    let result = rescale_i128(unscaled, src_scale, target_scale)?;
-    Ok(if negative { -result } else { result })
+    Ok((if negative { -unscaled } else { unscaled }, src_scale))
 }
 
 /// Parses a JSON value into a scaled `i128` for Arrow `Decimal128` storage.
@@ -224,38 +244,12 @@ pub fn convert_json_to_decimal(v: &Json, precision: u8, target_scale: i8) -> Res
         Json::Null => Ok(None),
         Json::String(s) => Ok(Some(decode_base64_decimal(s)?)),
         Json::Object(m) => {
-            let raw_scale = m
-                .get("scale")
-                .context(MissingScaleSnafu)?
-                .as_i64()
-                .context(NonIntegerScaleSnafu)?;
-            // Truncating this cast would silently reinterpret the value: a
-            // source scale of 256 lands on 0, turning `1` (i.e. 1e-256) into a
-            // whole `1` at the target scale — in range, precision-valid, and
-            // wrong. The scale is source-controlled, so it must be rejected.
-            let src_scale = i8::try_from(raw_scale).map_err(|_| Error::Invalid {
-                reason: format!(
-                    "source scale {raw_scale} is outside the representable range (-128..=127)"
-                ),
-            })?;
-
-            let value = m
-                .get("value")
-                .and_then(|x| x.as_str())
-                .context(MissingValueSnafu)?;
-
+            let (src_scale, value) = scale_and_value(m)?;
             let unscaled = decode_base64_decimal(value)?;
             Ok(Some(rescale_i128(unscaled, src_scale, target_scale)?))
         }
         Json::Number(n) => Ok(Some(parse_number_to_decimal(n, target_scale)?)),
-        _ => {
-            let actual_type = match v {
-                Json::Bool(_) => "boolean",
-                Json::Array(_) => "array",
-                _ => "unknown",
-            };
-            UnsupportedTypeSnafu { actual_type }.fail()
-        }
+        _ => unsupported_type(v).fail(),
     }?;
 
     // Every input form funnels through here, so one check covers base64 strings,
@@ -267,6 +261,110 @@ pub fn convert_json_to_decimal(v: &Json, precision: u8, target_scale: i8) -> Res
         );
     }
     Ok(unscaled)
+}
+
+/// The `scale` and the base64 `value` of a Debezium `VariableScaleDecimal`.
+fn scale_and_value(m: &serde_json::Map<String, Json>) -> Result<(i8, &str)> {
+    let raw_scale = m
+        .get("scale")
+        .context(MissingScaleSnafu)?
+        .as_i64()
+        .context(NonIntegerScaleSnafu)?;
+    // Truncating this cast would silently reinterpret the value: a
+    // source scale of 256 lands on 0, turning `1` (i.e. 1e-256) into a
+    // whole `1` at the target scale — in range, precision-valid, and
+    // wrong. The scale is source-controlled, so it must be rejected.
+    let src_scale = i8::try_from(raw_scale).map_err(|_| Error::Invalid {
+        reason: format!("source scale {raw_scale} is outside the representable range (-128..=127)"),
+    })?;
+
+    let value = m
+        .get("value")
+        .and_then(|x| x.as_str())
+        .context(MissingValueSnafu)?;
+    Ok((src_scale, value))
+}
+
+fn unsupported_type(v: &Json) -> UnsupportedTypeSnafu<&'static str> {
+    UnsupportedTypeSnafu {
+        actual_type: match v {
+            Json::Bool(_) => "boolean",
+            Json::Array(_) => "array",
+            _ => "unknown",
+        },
+    }
+}
+
+/// Parses a JSON value into a scaled `i256` for Arrow `Decimal256` storage, from
+/// the forms [`convert_json_to_decimal`] reads.
+///
+/// # Errors
+/// As [`convert_json_to_decimal`]. A value of more than 32 bytes is an [`Error::Overflow`], and
+/// one that `target_scale` cannot hold exactly is an [`Error::InexactScale`], never truncated.
+pub fn convert_json_to_decimal256(
+    v: &Json,
+    precision: u8,
+    target_scale: i8,
+) -> Result<Option<i256>> {
+    ensure!(
+        (0..=DECIMAL256_MAX_SCALE).contains(&target_scale),
+        InvalidSnafu {
+            reason: format!("target_scale must be in 0..={DECIMAL256_MAX_SCALE}")
+        }
+    );
+    ensure!(
+        (1..=DECIMAL256_MAX_PRECISION).contains(&precision),
+        InvalidSnafu {
+            reason: format!("precision must be in 1..={DECIMAL256_MAX_PRECISION}, got {precision}")
+        }
+    );
+
+    let value = match v {
+        Json::Null => return Ok(None),
+        Json::String(s) => decode_base64_decimal256(s)?,
+        Json::Object(m) => {
+            let (src_scale, value) = scale_and_value(m)?;
+            rescale_i256(decode_base64_decimal256(value)?, src_scale, target_scale)?
+        }
+        Json::Number(n) => {
+            let (unscaled, src_scale) = parse_number(n)?;
+            rescale_i256(i256::from_i128(unscaled), src_scale, target_scale)?
+        }
+        _ => return unsupported_type(v).fail(),
+    };
+    ensure!(
+        Decimal256Type::is_valid_decimal_precision(value, precision),
+        Precision256ExceededSnafu { value, precision }
+    );
+    Ok(Some(value))
+}
+
+/// [`rescale_i128`] for an `i256`, refusing to drop a digit that is not zero.
+fn rescale_i256(unscaled: i256, src_scale: i8, dst_scale: i8) -> Result<i256> {
+    let factor = i256::from_i128(10)
+        .checked_pow(u32::from(dst_scale.abs_diff(src_scale)))
+        .context(OverflowSnafu)?;
+    if dst_scale >= src_scale {
+        return unscaled.checked_mul(factor).context(OverflowSnafu);
+    }
+    ensure!(
+        unscaled.checked_rem(factor) == Some(i256::ZERO),
+        InexactScaleSnafu {
+            src_scale,
+            dst_scale
+        }
+    );
+    unscaled.checked_div(factor).context(OverflowSnafu)
+}
+
+/// [`decode_base64_decimal`] for an integer of up to 32 bytes.
+fn decode_base64_decimal256(s: &str) -> Result<i256> {
+    let bytes = BASE64_STANDARD.decode(s).context(Base64DecodeSnafu)?;
+    let start = 32_usize.checked_sub(bytes.len()).context(OverflowSnafu)?;
+    let negative = bytes.first().is_some_and(|b| b & 0x80 != 0);
+    let mut arr = [if negative { 0xFF } else { 0x00 }; 32];
+    arr[start..].copy_from_slice(&bytes);
+    Ok(i256::from_be_bytes(arr))
 }
 
 #[cfg(test)]
@@ -720,5 +818,83 @@ mod tests {
             convert_json_to_decimal(&json!({"scale": 4, "value": b64(&[0])}), 38, 2).expect("ok"),
             Some(0)
         );
+    }
+
+    #[test]
+    fn a_decimal256_value_is_read_from_every_form() {
+        let digits = "12345678901234567890123456789012345678900123456789";
+        let wide = i256::from_string(digits).expect("50 digits");
+        let max = i256::from_string(&"9".repeat(76)).expect("76 digits");
+        for (input, precision, scale, expected) in [
+            (json!(b64(&wide.to_be_bytes())), 50, 10, wide),
+            (json!(b64(&(-wide).to_be_bytes())), 50, 10, -wide),
+            (json!(b64(&max.to_be_bytes())), 76, 0, max),
+            (json!(b64(&[0xFF])), 50, 0, i256::from_i128(-1)),
+            (json!(b64(&[0x00, 0xFF])), 50, 0, i256::from_i128(255)),
+            (
+                json!({"scale": 1, "value": b64(&[0x85])}),
+                50,
+                3,
+                i256::from_i128(-12_300),
+            ),
+            (
+                json!({"scale": 3, "value": b64(&[0x04, 0xB0])}),
+                50,
+                1,
+                i256::from_i128(12),
+            ),
+            (
+                json!(-1.25),
+                50,
+                45,
+                i256::from_string(&format!("-125{}", "0".repeat(43))).expect("46 digits"),
+            ),
+        ] {
+            assert_eq!(
+                convert_json_to_decimal256(&input, precision, scale).expect("the value fits"),
+                Some(expected),
+                "{input}"
+            );
+        }
+        assert_eq!(
+            convert_json_to_decimal256(&Json::Null, 50, 0).expect("null"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_decimal256_value_its_column_cannot_hold_is_refused() {
+        let ten_pow_50 = i256::from_i128(10).checked_pow(50).expect("in range");
+        assert!(matches!(
+            convert_json_to_decimal256(&json!(b64(&ten_pow_50.to_be_bytes())), 50, 0),
+            Err(Error::Precision256Exceeded { value, precision: 50 }) if value == ten_pow_50
+        ));
+        assert!(matches!(
+            convert_json_to_decimal256(&json!(b64(&[0x01; 33])), 76, 0),
+            Err(Error::Overflow)
+        ));
+        assert!(matches!(
+            convert_json_to_decimal256(&json!({"scale": -128, "value": b64(&[1])}), 76, 0),
+            Err(Error::Overflow)
+        ));
+        assert!(matches!(
+            convert_json_to_decimal256(&json!(true), 50, 0),
+            Err(Error::UnsupportedType {
+                actual_type: "boolean"
+            })
+        ));
+        // 0.123 and 1.25 at one digit after the point.
+        for inexact in [json!({"scale": 3, "value": b64(&[0x7B])}), json!(1.25)] {
+            assert!(matches!(
+                convert_json_to_decimal256(&inexact, 50, 1),
+                Err(Error::InexactScale { dst_scale: 1, .. })
+            ));
+        }
+        for precision in [0, 77] {
+            assert!(matches!(
+                convert_json_to_decimal256(&json!(1), precision, 0),
+                Err(Error::Invalid { .. })
+            ));
+        }
     }
 }

@@ -104,10 +104,10 @@ steps:
         INSERT INTO stamps VALUES
           (1, '{2026-11-18 21:00:00.123456,1969-12-31 23:59:59.999999,NULL}', '{2026-11-18 21:00:00.123456+00,1969-12-31 23:59:59+00,NULL}'),
           (2, '{}', '{}'), (3, NULL, NULL);
-        CREATE TABLE nums (id bigint PRIMARY KEY, v numeric(10, 2)[], w numeric(50, 10)[]);
+        CREATE TABLE nums (id bigint PRIMARY KEY, v numeric(10, 2)[], w numeric(50, 10)[], x numeric[]);
         INSERT INTO nums VALUES
-          (1, '{1.25,-99999999.99,NULL}', '{1234567890123456789012345678901234567890.0123456789,-1,NULL}'),
-          (2, '{}', '{}'), (3, NULL, NULL);
+          (1, '{1.25,-99999999.99,NULL}', '{1234567890123456789012345678901234567890.0123456789,-1,NULL}', '{0.00000000000000000001,-123.45,7,NULL}'),
+          (2, '{}', '{}', '{}'), (3, NULL, NULL, NULL);
         CREATE TABLE bins (id bigint PRIMARY KEY, v bytea[]);
         INSERT INTO bins VALUES (1, ARRAY['\x00ff10'::bytea, ''::bytea, NULL]), (2, '{}'), (3, NULL);
   # Debezium first, so the topic and its schema exist when spiced starts.
@@ -182,8 +182,8 @@ steps:
         INSERT INTO stamps VALUES (4, '{1900-01-01 00:00:00.5,2200-01-01 00:00:00}', '{2026-06-01 12:00:00+05:30}');
         UPDATE stamps SET v = '{2000-02-29 12:34:56}' WHERE id = 2;
         DELETE FROM stamps WHERE id = 3;
-        INSERT INTO nums VALUES (4, '{0,0.01}', '{0,0.0000000001}');
-        UPDATE nums SET v = '{7}', w = '{-0.5}' WHERE id = 2;
+        INSERT INTO nums VALUES (4, '{0,0.01}', '{0,0.0000000001}', '{0}');
+        UPDATE nums SET v = '{7}', w = '{-0.5}', x = '{0.5}' WHERE id = 2;
         DELETE FROM nums WHERE id = 3;
         INSERT INTO bins VALUES (4, ARRAY['\xdeadbeef'::bytea]);
         UPDATE bins SET v = ARRAY['\x01'::bytea] WHERE id = 2;
