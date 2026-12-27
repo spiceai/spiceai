@@ -77,7 +77,7 @@ impl ColdFileStatisticsCache {
 
     /// Drops entries for files no longer in `files` once the cache has grown well
     /// past the live set, so memory stays bounded by the live manifest.
-    pub(crate) fn trim(&self, files: &[&ColdTierFile]) {
+    pub(crate) fn trim(&self, files: &[ColdTierFile]) {
         let mut entries = self.entries.lock();
         if entries.len() > files.len().saturating_mul(2).saturating_add(8) {
             let live: HashSet<&str> = files.iter().map(|file| file.file_url.as_str()).collect();
