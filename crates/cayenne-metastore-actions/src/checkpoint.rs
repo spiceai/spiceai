@@ -450,7 +450,8 @@ mod tests {
             ObjRef FileEntry PartitionValues PartitionField SetPartitionSpec RecordedStats
             DictionaryColumns DictionaryColumn DvEntry InlineDeletes ColdEntry PkSeq CreateTable
             TableRef SetSchema SetConfig SetCurrentSnapshot AdvanceSeq AddFiles RemoveBySnapshot
-            FileKeys SnapshotDelta SeqRange SeqRangeException SetGroup RemoveGroups
+            FileKeys SnapshotDelta SeqRange SeqRangeException SetGroup RemoveGroups RetiredFiles
+            RetiredFile ReplaceFiles
             AddDeleteFiles RemoveDeleteFiles SetTableStats AddColdFiles SetPkIndex IndexRun
             InlinedData UpdateInlinedData RemoveInlined InlinedDelete SetInlinedDeletesPublished
             AddKeys ClearInsertRecords AddPartition AdvanceSourcePosition Unconverted Prepare
