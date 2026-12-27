@@ -71,6 +71,10 @@ limitations under the License.
 //! after the replacement loaded the table's state either. A commit of changes
 //! a deferred scope buffered is not refused: the shared catalog applied them
 //! to the state the replacement loaded when it buffered them.
+//!
+//! A query or another dataset can still hold a replaced instance. In an
+//! object-native location it then follows the dataset head as a replica does
+//! ([`WriteAdmission::is_replaced`]), so it serves what the replacement commits.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -105,6 +109,9 @@ pub(crate) struct WriteAdmission {
     /// replaced instance starts no more maintenance.
     maintenance_closed: Arc<AtomicBool>,
     maintenance_close: Arc<tokio::sync::watch::Sender<bool>>,
+    /// Set once a take-over has waited for this instance's writes to end, and
+    /// never cleared: only a replacement changes the table from then on.
+    replaced: AtomicBool,
     /// Test-only: told when [`Self::drained`] waits for a write still running
     /// ([`HandOver::on_wait_for_writes`]).
     #[cfg(test)]
@@ -140,6 +147,7 @@ impl WriteAdmission {
             idle: tokio::sync::Notify::new(),
             maintenance_closed,
             maintenance_close,
+            replaced: AtomicBool::new(false),
             #[cfg(test)]
             on_wait: ParkingMutex::new(None),
         })
@@ -220,6 +228,12 @@ impl WriteAdmission {
     /// Whether a replacement has taken the table over from this instance.
     pub(crate) fn is_closed(&self) -> bool {
         self.state.lock().closed
+    }
+
+    /// Whether a replacement took the table over and every write of this
+    /// instance has ended, so that it never writes the table again.
+    pub(crate) fn is_replaced(&self) -> bool {
+        self.replaced.load(Ordering::Acquire)
     }
 
     /// Refuse every write from now on. Returns whether this call closed it,
@@ -428,6 +442,7 @@ impl HandOver {
         reopen.closed_here = None;
         // Drained once is drained for good: closed, nothing new is let through.
         for admission in &replaced {
+            admission.replaced.store(true, Ordering::Release);
             admission.close_maintenance();
         }
         self.admissions

@@ -48049,21 +48049,24 @@ impl CayenneTableProvider {
         self.reload_from_catalog().await.map(|_| ())
     }
 
-    /// Whether this table serves another instance's writes: its data is in an
-    /// object-native location and it may not write it (a replica, or a table
-    /// whose instance stopped writing the dataset since it opened). Its scan
+    /// Whether this table serves writes made elsewhere: its data is in an
+    /// object-native location and it may not write it (a replica, a table
+    /// whose instance stopped writing the dataset since it opened, or one that
+    /// another table of its instance replaced). Its scan
     /// views then confirm the dataset head before they capture (see
     /// [`Self::confirm_head`]), and are reused for [`Self::replica_view_lag`]
     /// whatever the table's own reuse mode.
     fn serves_from_writer(&self) -> bool {
-        !self.table_writes.allows() && self.data_in_object_native_location()
+        (!self.table_writes.allows() || self.write_admission.is_replaced())
+            && self.data_in_object_native_location()
     }
 
-    /// Whether this table serves another instance's writes and never writes
+    /// Whether this table serves writes made elsewhere and never writes
     /// again itself, so that only [`Self::adopt_followed`] changes its caches.
     /// A writer that waits for its lease renewal may write on.
     fn only_follows(&self) -> bool {
-        self.table_writes.ended() && self.data_in_object_native_location()
+        (self.table_writes.ended() || self.write_admission.is_replaced())
+            && self.data_in_object_native_location()
     }
 
     /// Whether this table follows the head without holding the state its scans
@@ -53792,7 +53795,7 @@ impl CayenneTableProvider {
     async fn run_replica_view_refresh(weak: std::sync::Weak<Self>) {
         let mut last_idle_confirm: Option<Instant> = None;
         loop {
-            let (period, writes) = {
+            let (period, writes, replaced) = {
                 let Some(provider) = weak.upgrade() else {
                     return;
                 };
@@ -53802,9 +53805,13 @@ impl CayenneTableProvider {
                 } else {
                     (lag / 2).max(Self::REPLICA_VIEW_REFRESH_MIN_PERIOD)
                 };
-                (period, provider.table_writes.clone())
+                (
+                    period,
+                    provider.table_writes.clone(),
+                    provider.write_admission.is_replaced(),
+                )
             };
-            if writes.allows() {
+            if writes.allows() && !replaced {
                 // The writer's table has nothing to refresh: wait until it
                 // stops writing, waking now and then to notice a teardown.
                 let mut role = writes.watch();
