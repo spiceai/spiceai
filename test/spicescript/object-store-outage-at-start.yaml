@@ -1,5 +1,5 @@
 name: object-store-outage-at-start
-duration: 30s
+duration: 11s
 description: >
   A dataset on Azure Blob Storage or Google Cloud Storage whose store answers
   503 while Spice reads the schema keeps retrying and loads once the store
@@ -68,7 +68,7 @@ steps:
         - |
           path: /busy
           headers: { content-type: application/xml }
-          body: '<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>data/a.csv</Name><Properties><Last-Modified>Tue, 01 Dec 2026 00:00:00 GMT</Last-Modified><Etag>0x1</Etag><Content-Length>22</Content-Length><BlobType>BlockBlob</BlobType></Properties></Blob></Blobs><NextMarker/></EnumerationResults>'
+          body: '<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>data/a.csv</Name><Properties><Last-Modified>Tue, 01 Dec 2026 00:00:00 GMT</Last-Modified><Etag>0x1</Etag><Content-Length>22</Content-Length><Content-Type>text/csv</Content-Type><BlobType>BlockBlob</BlobType></Properties></Blob></Blobs><NextMarker/></EnumerationResults>'
         # Google's listing asks for `list-type=2`; Azure's does not.
         - |
           path: /busy
@@ -85,7 +85,7 @@ steps:
           path: /slow
           delay-ms: 4000
           headers: { content-type: application/xml }
-          body: '<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>data/a.csv</Name><Properties><Last-Modified>Tue, 01 Dec 2026 00:00:00 GMT</Last-Modified><Etag>0x1</Etag><Content-Length>22</Content-Length><BlobType>BlockBlob</BlobType></Properties></Blob></Blobs><NextMarker/></EnumerationResults>'
+          body: '<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>data/a.csv</Name><Properties><Last-Modified>Tue, 01 Dec 2026 00:00:00 GMT</Last-Modified><Etag>0x1</Etag><Content-Length>22</Content-Length><Content-Type>text/csv</Content-Type><BlobType>BlockBlob</BlobType></Properties></Blob></Blobs><NextMarker/></EnumerationResults>'
         - |
           path: /slow/data/a.csv
           headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"0x1"', x-ms-blob-type: BlockBlob }
@@ -140,7 +140,7 @@ steps:
         - |
           path: /slow
           headers: { content-type: application/xml }
-          body: '<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>data/a.csv</Name><Properties><Last-Modified>Tue, 01 Dec 2026 00:00:00 GMT</Last-Modified><Etag>0x1</Etag><Content-Length>22</Content-Length><BlobType>BlockBlob</BlobType></Properties></Blob></Blobs><NextMarker/></EnumerationResults>'
+          body: '<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>data/a.csv</Name><Properties><Last-Modified>Tue, 01 Dec 2026 00:00:00 GMT</Last-Modified><Etag>0x1</Etag><Content-Length>22</Content-Length><Content-Type>text/csv</Content-Type><BlobType>BlockBlob</BlobType></Properties></Blob></Blobs><NextMarker/></EnumerationResults>'
   - query: SELECT id, name FROM azure_key ORDER BY id
     expect: { rows: *rows }
     eventually: 90s

@@ -1,0 +1,155 @@
+name: same-bucket-two-endpoints
+duration: 1s
+description: >
+  Two datasets read the same bucket name and key from two S3 endpoints that
+  hold different rows, and two read the same container name from two Azure
+  accounts. Each returns its own rows, also when one query joins them
+  (https://github.com/spiceai/spiceai/issues/18441). The stores are a mock that
+  answers as the S3 and Azure APIs do.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: same-bucket-two-endpoints
+  datasets:
+    - from: s3://data/in/
+      name: s3_one
+      params: &s3
+        file_format: csv
+        s3_auth: key
+        s3_key: key
+        s3_secret: secret
+        s3_region: us-east-1
+        s3_url_style: path
+        s3_endpoint: '${sources.api.url}/one'
+        allow_http: 'true'
+    - from: s3://data/in/
+      name: s3_two
+      params: { <<: *s3, s3_endpoint: '${sources.api.url}/two' }
+    - from: abfs://data/in/
+      name: azure_one
+      params: &azure
+        file_format: csv
+        abfs_account: one
+        abfs_endpoint: '${sources.api.url}/azure-one'
+        allow_http: 'true'
+        abfs_access_key: ZHVtbXlrZXk=
+    - from: abfs://data/in/
+      name: azure_two
+      params: { <<: *azure, abfs_account: two, abfs_endpoint: '${sources.api.url}/azure-two' }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /one/data
+          headers: { content-type: application/xml }
+          body: '<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>in/a.csv</Key><LastModified>2026-12-01T00:00:00.000Z</LastModified><ETag>"1"</ETag><Size>24</Size></Contents></ListBucketResult>'
+        - |
+          path: /one/data/in/a.csv
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"' }
+          body: "id,name\n1,one-a\n2,one-b\n"
+        - |
+          path: /one/data/in/a.csv
+          headers-match: { range: bytes=0-23 }
+          status: 206
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"', content-range: bytes 0-23/24 }
+          body: "id,name\n1,one-a\n2,one-b\n"
+        - |
+          path: /one/data/in/a%2Ecsv
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"' }
+          body: "id,name\n1,one-a\n2,one-b\n"
+        - |
+          path: /one/data/in/a%2Ecsv
+          headers-match: { range: bytes=0-23 }
+          status: 206
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"', content-range: bytes 0-23/24 }
+          body: "id,name\n1,one-a\n2,one-b\n"
+        - |
+          path: /one/data/in%2Fa%2Ecsv
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"' }
+          body: "id,name\n1,one-a\n2,one-b\n"
+        - |
+          path: /one/data/in%2Fa%2Ecsv
+          headers-match: { range: bytes=0-23 }
+          status: 206
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"', content-range: bytes 0-23/24 }
+          body: "id,name\n1,one-a\n2,one-b\n"
+        - |
+          path: /azure-one/data
+          headers: { content-type: application/xml }
+          body: '<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>in/a.csv</Name><Properties><Last-Modified>Tue, 01 Dec 2026 00:00:00 GMT</Last-Modified><Etag>0x1</Etag><Content-Length>24</Content-Length><Content-Type>text/csv</Content-Type><BlobType>BlockBlob</BlobType></Properties></Blob></Blobs><NextMarker/></EnumerationResults>'
+        - |
+          path: /azure-one/data/in/a.csv
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"' }
+          body: "id,name\n1,one-a\n2,one-b\n"
+        - |
+          path: /azure-one/data/in/a.csv
+          headers-match: { range: bytes=0-23 }
+          status: 206
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"', content-range: bytes 0-23/24 }
+          body: "id,name\n1,one-a\n2,one-b\n"
+        - |
+          path: /two/data
+          headers: { content-type: application/xml }
+          body: '<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>in/a.csv</Key><LastModified>2026-12-01T00:00:00.000Z</LastModified><ETag>"1"</ETag><Size>24</Size></Contents></ListBucketResult>'
+        - |
+          path: /two/data/in/a.csv
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"' }
+          body: "id,name\n1,two-a\n2,two-b\n"
+        - |
+          path: /two/data/in/a.csv
+          headers-match: { range: bytes=0-23 }
+          status: 206
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"', content-range: bytes 0-23/24 }
+          body: "id,name\n1,two-a\n2,two-b\n"
+        - |
+          path: /two/data/in/a%2Ecsv
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"' }
+          body: "id,name\n1,two-a\n2,two-b\n"
+        - |
+          path: /two/data/in/a%2Ecsv
+          headers-match: { range: bytes=0-23 }
+          status: 206
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"', content-range: bytes 0-23/24 }
+          body: "id,name\n1,two-a\n2,two-b\n"
+        - |
+          path: /two/data/in%2Fa%2Ecsv
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"' }
+          body: "id,name\n1,two-a\n2,two-b\n"
+        - |
+          path: /two/data/in%2Fa%2Ecsv
+          headers-match: { range: bytes=0-23 }
+          status: 206
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"', content-range: bytes 0-23/24 }
+          body: "id,name\n1,two-a\n2,two-b\n"
+        - |
+          path: /azure-two/data
+          headers: { content-type: application/xml }
+          body: '<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>in/a.csv</Name><Properties><Last-Modified>Tue, 01 Dec 2026 00:00:00 GMT</Last-Modified><Etag>0x1</Etag><Content-Length>24</Content-Length><Content-Type>text/csv</Content-Type><BlobType>BlockBlob</BlobType></Properties></Blob></Blobs><NextMarker/></EnumerationResults>'
+        - |
+          path: /azure-two/data/in/a.csv
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"' }
+          body: "id,name\n1,two-a\n2,two-b\n"
+        - |
+          path: /azure-two/data/in/a.csv
+          headers-match: { range: bytes=0-23 }
+          status: 206
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"1"', content-range: bytes 0-23/24 }
+          body: "id,name\n1,two-a\n2,two-b\n"
+  - start: {}
+  - query: SELECT id, name FROM s3_one ORDER BY id
+    expect: { rows: [['1', one-a], ['2', one-b]] }
+  - query: SELECT id, name FROM s3_two ORDER BY id
+    expect: { rows: [['1', two-a], ['2', two-b]] }
+  - query: SELECT o.id, o.name AS one_name, t.name AS two_name FROM s3_one o JOIN s3_two t ON o.id = t.id ORDER BY o.id
+    expect: { rows: &joined [['1', one-a, two-a], ['2', one-b, two-b]] }
+  - query: SELECT id, name FROM azure_one ORDER BY id
+    expect: { rows: [['1', one-a], ['2', one-b]] }
+  - query: SELECT id, name FROM azure_two ORDER BY id
+    expect: { rows: [['1', two-a], ['2', two-b]] }
+  - query: SELECT o.id, o.name AS one_name, t.name AS two_name FROM azure_one o JOIN azure_two t ON o.id = t.id ORDER BY o.id
+    expect: { rows: *joined }
