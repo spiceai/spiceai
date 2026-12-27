@@ -6300,7 +6300,11 @@ impl CayenneTableProviderBuilder {
         // A create of a table the catalog holds opens it (a restart creates
         // every table again); an error reading it counts as a new table, which
         // only skips the orphan sweep at open.
-        let existed = catalog.get_table(&table_name).await.is_ok();
+        let stored = catalog.get_table(&table_name).await;
+        if matches!(stored, Err(CatalogError::TableNotFound { .. })) {
+            taken_over.admission.mark_replaced();
+        }
+        let existed = stored.is_ok();
         let _table_id = catalog.create_table(options).await?;
         let options = CayenneTableProviderOpenOptions {
             retention_filters: self.retention_filters,

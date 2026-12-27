@@ -256,7 +256,7 @@ impl WriteAdmission {
 
     /// Mark the instances this one takes over from as replaced. Called before
     /// this instance changes anything, and once it has opened.
-    fn mark_replaced(&self) {
+    pub(crate) fn mark_replaced(&self) {
         // Held until each is marked, so a change beside this one waits for that.
         let mut predecessors = self.predecessors.lock();
         for admission in predecessors.drain(..) {
@@ -662,8 +662,10 @@ impl MetadataCatalog for FencedCatalog {
         self.inner.list_table_names().await
     }
 
-    // A reload creates the table again. For one the catalog holds that stores at
-    // most its settings and a wider schema.
+    // For a table the catalog holds, which a reload creates again, this stores at
+    // most its settings, a wider schema and its definition. The caller marks the
+    // instances it takes over from when the catalog holds none
+    // ([`WriteAdmission::mark_replaced`]).
     async fn create_table(&self, options: CreateTableOptions) -> CatalogResult<String> {
         let _change = self
             .admission

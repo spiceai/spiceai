@@ -119,6 +119,19 @@ fn ids_in(batches: &[RecordBatch]) -> Vec<i64> {
         .collect()
 }
 
+async fn count(ctx: &SessionContext) -> i64 {
+    let batches = in_time("the count", async {
+        ctx.sql(&format!("SELECT COUNT(*) FROM {TABLE}"))
+            .await
+            .expect("plan the count")
+            .collect()
+            .await
+            .expect("count")
+    })
+    .await;
+    ids_in(&batches)[0]
+}
+
 async fn insert(ctx: &SessionContext, values: &str) {
     in_time("the insert", async {
         ctx.sql(&format!("INSERT INTO {TABLE} VALUES {values}"))
@@ -589,4 +602,65 @@ async fn a_late_reload_that_ended_part_way_serves_each_row_once_after_a_failed_o
         original.requests.clear_rules();
         assert_eq!(ids(&original.session).await, rows, "{wrote:?}: afterwards");
     }
+}
+
+/// The replacement has stored new settings and a wider schema when the store fails
+/// its open. The table serves its rows, also those it reads from the catalog again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_whose_replacement_failed_after_it_widened_the_schema_serves_on() {
+    let original = original().await;
+    assert_eq!(flush(&original.table).await, 5);
+    insert(&original.session, "(5), (6)").await;
+    let mut wider = options(&original.data_url);
+    wider.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("added", DataType::Int64, true),
+    ]));
+    wider.vortex_config.schema_evolution = crate::metadata::SchemaEvolutionMode::Widen;
+    wider.vortex_config.sort_columns = vec!["id".to_string()];
+    original
+        .catalog
+        .create_table(wider.clone())
+        .await
+        .expect("store the settings and the schema");
+    let stored = original.catalog.get_table(TABLE).await.expect("the table");
+    assert_eq!(stored.schema.fields().len(), 2);
+    assert_eq!(stored.vortex_config.sort_columns, ["id"]);
+    failed_to_open(&original).await;
+    for from in ["its caches", "the catalog"] {
+        assert_eq!(ids(&original.session).await, [1, 2, 3, 4, 5, 6], "{from}");
+        assert_eq!(count(&original.session).await, 6, "{from}");
+        original.table.rebuild_scan_inputs_on_next_read();
+    }
+    original.requests.clear_rules();
+    let other = in_time(
+        "opening the replacement",
+        original.replacement().create(wider),
+    )
+    .await
+    .expect("open the replacement");
+    assert_eq!(ids(&session_of(&Arc::new(other))).await, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(
+        ids(&original.session).await,
+        [1, 2, 3, 4, 5, 6],
+        "afterwards"
+    );
+    assert_eq!(count(&original.session).await, 6, "afterwards");
+}
+
+/// The dataset was dropped, so the replacement creates another table, and the
+/// table it takes over from no longer answers from the state it loaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_whose_dataset_was_dropped_is_replaced_before_the_next_is_created() {
+    let original = original().await;
+    assert!(original.catalog.drop_table(TABLE).await.expect("drop"));
+    original
+        .requests
+        .fail_while(Op::Put, |path| path.as_ref().contains("/blobs/"));
+    let error = original
+        .open_replacement()
+        .await
+        .expect_err("the store fails the create");
+    assert!(error.to_string().contains("failed before I/O"), "{error}");
+    assert!(original.table.write_admission.is_replaced());
 }
