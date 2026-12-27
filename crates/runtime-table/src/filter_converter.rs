@@ -149,7 +149,7 @@ mod test {
             Field::new("timestamp", DataType::Utf8, false),
             TimeFormat::UnixSeconds,
             1_620_000_000_000_000_000,
-            r#"timestamp > Utf8("2021-05-03T00:00:00.000000000")"#,
+            r#"timestamp >= Utf8("2021-05-03") AND (timestamp >= Utf8("2021:") OR timestamp >= Utf8("2021-05-04") AND timestamp < Utf8("20210") OR timestamp > Utf8("2021-05-03T00:00:00.000000000"))"#,
         );
     }
 

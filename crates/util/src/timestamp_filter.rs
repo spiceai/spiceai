@@ -32,7 +32,7 @@ use crate::timezone;
 #[derive(Debug, Clone)]
 pub enum TimestampFormat {
     /// ISO 8601 string column (`Utf8`, `LargeUtf8`, `Utf8View`).
-    Iso8601,
+    Iso8601(DataType),
     /// Integer column representing a unix epoch value, divided by `scale`
     /// to convert from nanoseconds.
     ///
@@ -50,7 +50,7 @@ pub enum TimestampFormat {
 enum Iso8601Comparison {
     /// A native text comparison, including for engines without regular expressions.
     Lexical,
-    /// Expand compact dates before comparing them in DataFusion.
+    /// Expand compact dates before comparing them in `DataFusion`.
     Normalize,
 }
 
@@ -72,24 +72,16 @@ fn convert_timestamp_expr(
             op,
             lit((timestamp_in_nanos / scale) as u64),
         ),
-        TimestampFormat::Iso8601 => {
+        TimestampFormat::Iso8601(data_type) => {
             let iso_string = nanos_to_iso8601_string(timestamp_in_nanos);
             if matches!(iso8601, Iso8601Comparison::Lexical) {
-                return binary_expr(ident(time_column), op, lit(iso_string));
+                return binary_expr(
+                    ident(time_column),
+                    op,
+                    iso8601_literal(iso_string, data_type),
+                );
             }
-            // Compare the column in its extended spelling, so ISO 8601 basic
-            // (compact) values such as `20251220` order the same way as
-            // `2025-12-20`. Extended values pass through the rewrite unchanged.
-            // Cast the column to `Utf8` before `regexp_replace` so `LargeUtf8`
-            // and `Utf8View` Parquet/Vortex string columns evaluate `regexp_replace`
-            // and compare against the `Utf8` literal without a type mismatch
-            // (and without an outer `CAST` that `ExprSimplifier` unwraps onto the
-            // literal).
-            binary_expr(
-                iso8601_extended_spelling(cast(ident(time_column), DataType::Utf8)),
-                op,
-                lit(iso_string),
-            )
+            bounded_iso8601_comparison(time_column, &iso_string, op, data_type)
         }
         TimestampFormat::Date | TimestampFormat::Timestamp => binary_expr(
             cast(
@@ -134,6 +126,78 @@ fn convert_timestamp_expr(
                 ),
             )
         }
+    }
+}
+
+// A comparison between different Arrow string types can fail on paths
+// that plan a physical filter directly. Type each bound like the column
+// so file statistics can be used without casting the column.
+fn iso8601_literal(value: String, data_type: &DataType) -> Expr {
+    lit(match data_type {
+        DataType::LargeUtf8 => ScalarValue::LargeUtf8(Some(value)),
+        DataType::Utf8View => ScalarValue::Utf8View(Some(value)),
+        _ => ScalarValue::Utf8(Some(value)),
+    })
+}
+
+/// On this branch ISO comparisons are lexical, after expanding compact
+/// spellings. Only two ranges can need that expansion to decide the result:
+/// the cutoff day (the clock can change) and a digit immediately after the
+/// cutoff year (a compact date can move to either side of the cutoff).
+fn bounded_iso8601_comparison(
+    column: &str,
+    cutoff: &str,
+    op: Operator,
+    data_type: &DataType,
+) -> Expr {
+    let bound = |s| iso8601_literal(s, data_type);
+    let text = ident(column);
+    let exact = binary_expr(
+        iso8601_extended_spelling(cast(text.clone(), DataType::Utf8)),
+        op,
+        lit(cutoff),
+    );
+    // The formatter prefixes years outside 0000..9999 with a sign.
+    let Some((day, _)) = cutoff.split_once('T') else {
+        return exact;
+    };
+    let Some((year, _)) = day.split_once('-') else {
+        return exact;
+    };
+    if year.len() != 4 || year.starts_with('0') {
+        return exact;
+    }
+    // The next byte after the last digit bounds every suffix, even for
+    // 9999-12-31. This is a string bound, never parsed as a calendar date.
+    let Some((prefix, digit)) = day.split_at_checked(9) else {
+        return exact;
+    };
+    let Some(last @ b'0'..=b'9') = digit.bytes().next() else {
+        return exact;
+    };
+    let after_day = bound(format!("{prefix}{}", char::from(last + 1)));
+    let compact_start = bound(format!("{year}0"));
+    let compact_end = bound(format!("{year}:"));
+    match op {
+        Operator::Gt | Operator::GtEq => {
+            let later = text.clone().gt_eq(compact_end).or(text
+                .clone()
+                .gt_eq(after_day)
+                .and(text.clone().lt(compact_start)));
+            text.gt_eq(bound(day.to_string())).and(later.or(exact))
+        }
+        // Keep the plain comparisons as separate conjuncts so the delete
+        // scan can skip files and zones before evaluating the residual.
+        Operator::Lt | Operator::LtEq => text
+            .clone()
+            .lt(compact_end)
+            .and(
+                text.clone()
+                    .lt(after_day)
+                    .or(text.clone().gt_eq(compact_start)),
+            )
+            .and(text.lt(bound(day.to_string())).or(exact)),
+        _ => exact,
     }
 }
 
@@ -236,7 +300,9 @@ pub fn data_type_to_timestamp_format(
             Some(TimestampFormat::Timestamp)
         }
         DataType::Timestamp(_, tz) => Some(TimestampFormat::Timestamptz(tz.to_owned())),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Some(TimestampFormat::Iso8601),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            Some(TimestampFormat::Iso8601(data_type.clone()))
+        }
         DataType::Date32 => Some(TimestampFormat::Date),
         _ => {
             tracing::warn!("Data type is not supported yet: {data_type}");
@@ -250,7 +316,6 @@ pub fn data_type_to_timestamp_format(
 ///
 /// Stores pre-resolved [`TimestampFormat`]s for both the main time column
 /// and an optional partition column.
-#[expect(clippy::struct_field_names)]
 #[derive(Clone, Debug)]
 pub struct TimestampFilterConvert {
     time_column: String,
@@ -309,8 +374,11 @@ impl TimestampFilterConvert {
     #[must_use]
     pub fn lexical_source_filter(&self) -> Option<Self> {
         (matches!(self.iso8601, Iso8601Comparison::Normalize)
-            && (matches!(self.time_format, TimestampFormat::Iso8601)
-                || matches!(self.time_partition_format, Some(TimestampFormat::Iso8601))))
+            && (matches!(self.time_format, TimestampFormat::Iso8601(_))
+                || matches!(
+                    self.time_partition_format,
+                    Some(TimestampFormat::Iso8601(_))
+                )))
         .then(|| self.clone().with_iso8601_rewrite(false))
     }
 
@@ -685,7 +753,7 @@ mod tests {
             &DataType::Utf8,
             None,
             1_620_000_000_000_000_000,
-            r#"timestamp > Utf8("2021-05-03T00:00:00.000000000")"#,
+            r#"timestamp >= Utf8("2021-05-03") AND (timestamp >= Utf8("2021:") OR timestamp >= Utf8("2021-05-04") AND timestamp < Utf8("20210") OR timestamp > Utf8("2021-05-03T00:00:00.000000000"))"#,
         );
     }
 
@@ -849,7 +917,7 @@ mod tests {
         assert_eq!(high_water_mark_expr(&timestamp), TS_STRICT);
         assert_eq!(
             high_water_mark_expr(&DataType::Utf8),
-            r#"ts > Utf8("2021-05-03T00:00:00.000000000")"#,
+            r#"ts >= Utf8("2021-05-03") AND (ts >= Utf8("2021:") OR ts >= Utf8("2021-05-04") AND ts < Utf8("20210") OR ts > Utf8("2021-05-03T00:00:00.000000000"))"#,
         );
     }
 
@@ -1112,6 +1180,176 @@ mod tests {
                     actual, exact,
                     "{op} on {data_type} should select compact dates like their extended spelling"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn iso_guards_prune_files_without_casting_the_column() {
+        use datafusion::common::{DFSchema, Statistics, stats::Precision};
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::physical_optimizer::pruning::FilePruner;
+        use datafusion::prelude::SessionContext;
+        let ctx = SessionContext::new();
+        for ty in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let schema = Arc::new(Schema::new(vec![Field::new("ts", ty.clone(), true)]));
+            let df_schema = DFSchema::try_from(Arc::clone(&schema)).expect("schema");
+            let converter = iso_converter(&ty);
+            let lexical = converter.lexical_source_filter().expect("source bound");
+            let Expr::BinaryExpr(pushed) = lexical.convert(TS_NANOS, Operator::Gt) else {
+                panic!("source must receive a binary comparison");
+            };
+            assert!(matches!(pushed.left.as_ref(), Expr::Column(_)));
+            assert!(matches!(pushed.right.as_ref(), Expr::Literal(v, _) if v.data_type() == ty));
+            // 2021-05-03. May 1 can be skipped on reads, May 4 on deletes.
+            // Neither may skip the compact range straddling the cutoff.
+            for (op, day, skip) in [
+                (Operator::GtEq, "2021-05-01", true),
+                (Operator::Lt, "2021-05-04", true),
+                (Operator::Lt, "2021-05-01", false),
+                (Operator::GtEq, "2021-05-04", false),
+                (Operator::Lt, "20210501", false),
+                (Operator::GtEq, "20210504", false),
+            ] {
+                let mut stats = Statistics::new_unknown(&schema);
+                let stat = &mut stats.column_statistics[0];
+                let value = ScalarValue::from(day).cast_to(&ty).expect("typed bound");
+                stat.min_value = Precision::Exact(value.clone());
+                stat.max_value = Precision::Exact(value);
+                stat.null_count = Precision::Exact(0);
+                stats.num_rows = Precision::Exact(10);
+                let file =
+                    PartitionedFile::new("events.vortex", 100).with_statistics(Arc::new(stats));
+                let mut expr = converter.convert(TS_NANOS, op);
+                if op == Operator::GtEq {
+                    expr = expr.or(ident("ts").is_null());
+                }
+                let filter = ctx
+                    .state()
+                    .create_physical_expr(expr, &df_schema)
+                    .expect("filter");
+                let mut pruner = FilePruner::try_new(
+                    filter,
+                    &schema,
+                    &file,
+                    datafusion::physical_plan::metrics::Count::default(),
+                )
+                .expect("pruner");
+                assert_eq!(
+                    pruner.should_prune().expect("prune"),
+                    skip,
+                    "{ty} {day} {op}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_comparisons_match_normalization_including_nulls() {
+        use arrow::array::{ArrayRef, RecordBatch, StringArray};
+        use datafusion::prelude::SessionContext;
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        let ctx = SessionContext::new();
+        let mut rng = StdRng::seed_from_u64(18421);
+        let partitioned = TimestampFilterConvert::new(
+            "ts".into(),
+            TimestampFormat::Iso8601(DataType::Utf8),
+            Some("part".into()),
+            Some(TimestampFormat::Iso8601(DataType::Utf8)),
+        );
+        let single = iso_converter(&DataType::Utf8);
+        for round in 0..24 {
+            let year = rng.random_range(1971..2200);
+            let (month, day) = match round {
+                0 => (12, 30),
+                1 => (12, 31),
+                2 => (1, 1),
+                3 => (1, 2),
+                _ => (rng.random_range(1..=12), rng.random_range(1..=28)),
+            };
+            let date = chrono::NaiveDate::from_ymd_opt(year, month, day).expect("valid day");
+            let seconds = date
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight")
+                .and_utc()
+                .timestamp();
+            let nanos = u128::try_from(seconds).expect("positive") * 1_000_000_000
+                + rng.random_range(0..86_400_000_000_000);
+            let cutoff = nanos_to_iso8601_string(nanos);
+            let mut values = vec![
+                None,
+                Some(String::new()),
+                Some(cutoff.clone()),
+                Some(date.to_string()),
+                Some(format!("{year}-1231")),
+                Some(format!("{year}:")),
+                Some(format!("{year}000000")),
+                Some("unknown".into()),
+                Some("💡".into()),
+            ];
+            for i in 0..192 {
+                let d = date
+                    + chrono::Duration::days(if i < 96 {
+                        0
+                    } else {
+                        rng.random_range(-400..=400)
+                    });
+                let prefix = d.format(if rng.random_bool(0.5) {
+                    "%Y%m%d"
+                } else {
+                    "%Y-%m-%d"
+                });
+                let clock = [
+                    "",
+                    "T12",
+                    "T1430",
+                    "T103000",
+                    " 103000",
+                    "t01:02:03",
+                    "T20:00:00",
+                    "x",
+                ][i % 8];
+                let frac = ["", ".1", ".100", ".123456"][rng.random_range(0..4)];
+                let zone = ["", "Z", "+02:00", "-0500", "+0530", "junk"][rng.random_range(0..6)];
+                values.push(Some(format!("{prefix}{clock}{frac}{zone}")));
+            }
+            let time: ArrayRef =
+                Arc::new(StringArray::from_iter(values.iter().map(Option::as_deref)));
+            values.rotate_left(3);
+            let part: ArrayRef =
+                Arc::new(StringArray::from_iter(values.iter().map(Option::as_deref)));
+            let batch = RecordBatch::try_from_iter([("ts", time), ("part", part)]).expect("batch");
+            let schema = datafusion::common::DFSchema::try_from(batch.schema()).expect("schema");
+            let evaluate = |expr: Expr| {
+                let filter = crate::expr::simplify_expr(expr, &batch.schema()).expect("simplify");
+                ctx.state()
+                    .create_physical_expr(filter, &schema)
+                    .expect("plan")
+                    .evaluate(&batch)
+                    .expect("evaluate")
+                    .into_array(batch.num_rows())
+                    .expect("array")
+            };
+            for op in [Operator::Lt, Operator::LtEq, Operator::Gt, Operator::GtEq] {
+                let exact = |name: &str| {
+                    binary_expr(
+                        iso8601_extended_spelling(cast(ident(name), DataType::Utf8)),
+                        op,
+                        lit(cutoff.clone()),
+                    )
+                };
+                for (converter, expected) in [
+                    (&single, exact("ts")),
+                    (&partitioned, exact("ts").and(exact("part"))),
+                ] {
+                    let actual = evaluate(converter.convert(nanos, op));
+                    assert_eq!(
+                        actual.as_ref(),
+                        evaluate(expected).as_ref(),
+                        "{cutoff} {op}"
+                    );
+                }
             }
         }
     }

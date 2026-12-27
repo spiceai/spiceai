@@ -3721,7 +3721,12 @@ mod window_filter_tests {
         };
 
         let refresh = Refresh::new(RefreshMode::Append).time_column("et".to_string());
-        let time = TimestampFilterConvert::new("et".into(), TimestampFormat::Iso8601, None, None);
+        let time = TimestampFilterConvert::new(
+            "et".into(),
+            TimestampFormat::Iso8601(arrow::datatypes::DataType::Utf8),
+            None,
+            None,
+        );
         // Use the precise watermark so a midday append need not fetch
         // all of this morning's rows from the source.
         let (pushed, local) =
@@ -3749,7 +3754,7 @@ mod window_filter_tests {
         assert!(residual.contains("regexp_replace"), "{residual}");
         assert_eq!(
             util::timestamp_filter::without_iso8601_rewrite(&residual, &["et"]),
-            "et > Utf8(\"2024-01-01T12:00:00.000000000\")",
+            r#"et >= Utf8("2024-01-01") AND (et >= Utf8("2024:") OR et >= Utf8("2024-01-02") AND et < Utf8("20240") OR et > Utf8("2024-01-01T12:00:00.000000000"))"#,
         );
     }
 
