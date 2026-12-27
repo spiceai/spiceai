@@ -34,6 +34,8 @@ const SCALAR_FUNCTIONS: &[&str] = &[
     "abs",
     "character_length",
     "coalesce",
+    // Spice's `concat` is Spark's: NULL when an argument is.
+    "concat",
     "date_part",
     "date_trunc",
     "greatest",
@@ -218,7 +220,6 @@ mod tests {
     #[test]
     fn what_spark_reads_differently_stays_in_spice() {
         for sql in [
-            "concat(s, 'x')",
             "log(f)",
             "strpos(s, 'b')",
             "initcap(s)",
@@ -238,7 +239,7 @@ mod tests {
             "CAST(f AS VARCHAR)",
             "CAST(d AS VARCHAR)",
             "CAST(s AS INT)",
-            "upper(concat(s, 'x')) = 'X'",
+            "upper(initcap(s)) = 'X'",
         ] {
             assert_eq!(sent(sql), None, "{sql}");
         }
@@ -251,6 +252,7 @@ mod tests {
             ("f / 30000.0", "(`f` / 3E4)"),
             ("substr(s, 2, 2)", "substr(`s`, 2, 2)"),
             ("date_part('year', dt)", "date_part('year', `dt`)"),
+            ("concat(s, 'x')", "concat(`s`, 'x')"),
             ("CAST(k AS VARCHAR)", "CAST(`k` AS STRING)"),
         ] {
             let sql_sent = sent(sql).unwrap_or_else(|| panic!("{sql} stayed in Spice"));
