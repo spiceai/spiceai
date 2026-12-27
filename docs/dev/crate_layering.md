@@ -190,7 +190,9 @@ case:
     `runtime-cluster`, … and runtime-owned shared *types* like
     `runtime-component-api` (`Dataset`/`Catalog`/`RefreshMode`).
 - **`datafusion-*`** — existing subsystem prefix for DataFusion extensions
-  (`datafusion-ddl`, `datafusion-dml`, …). Keep it.
+  (`datafusion-ddl`, `datafusion-dml`, …). Keep it. The `runtime-datafusion*`
+  crates (`runtime-datafusion`, `runtime-datafusion-index`,
+  `runtime-datafusion-udfs`) are DataFusion extensions too.
 - **foundation utilities — no capability prefix** (`util`, `arrow_tools`,
   `spicepod`). They are generic; a prefix would over-claim ownership.
 
@@ -336,14 +338,19 @@ transactions — so editing `cayenne` recompiles the accelerator and the binarie
 Every new crate must:
 
 - add `[lints]\nworkspace = true` (else it is silently **under-linted** — scoped
-  clippy and rust-analyzer won't apply the pedantic/`unwrap_used` levels);
+  clippy and rust-analyzer won't apply the pedantic/`unwrap_used` levels). Lint
+  levels live in the root `[workspace.lints.clippy]`, shared config in
+  `[workspace.lints.*]`; a crate cannot also override `[lints.*]`;
 - carry the copyright header (`Copyright 2024-2026 The Spice.ai OSS Authors`);
 - be added to workspace `members` in the root `Cargo.toml`, and be **covered by
   `layers.toml`** — either it falls under an existing `[[rules]]` path prefix (or
   the `default_tier`) and you've confirmed that tier is right, or you add an
   explicit `[override]` entry. The guard rejects `[override]` keys that don't
   name a real crate, so a typo fails rather than silently defaulting;
-- use a hyphenated name (and the `-api` suffix if it is an interface crate);
+- use a hyphenated name for the subsystem that satisfies the contract (`data-*`,
+  `runtime-*`, the `-api` suffix if it is an interface crate; foundation utils
+  unprefixed; see *Crate naming*). Data connectors and accelerators keep their
+  tier's prefix, `connector-*` and `accelerator-*`;
 - inherit shared deps via `dep.workspace = true`.
 
 ### How to add or tighten a rule

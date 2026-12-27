@@ -400,6 +400,7 @@ impl PreparedOverwrite {
                     .as_ref()
                     .map(|inlined| InlinedOverwritePublish {
                         row_count: inlined.record_count,
+                        stored_bytes: inlined.data_ipc.len(),
                         sequence_number: inlined.sequence_number,
                     }),
                 &self.position_deletions,
@@ -721,6 +722,8 @@ impl CayenneTableProvider {
             .lock_write_after_staged_appends("the full refresh or INSERT OVERWRITE")
             .await?;
         let permit = self.admit_write()?;
+        // Before the commit: one that reports an error can still have landed.
+        self.left_keys().note_unknown();
         // Also hold `mem_checkpoint_lock` until the overwrite is published or
         // rolled back. A checkpoint or seal of the in-memory CDC tier takes only
         // this lock at one shard, and the rows it would make durable are rows this
@@ -751,6 +754,7 @@ impl CayenneTableProvider {
                 // empty table. See `prepublish_inlined_overwrite`.
                 self.prepublish_inlined_overwrite(InlinedOverwritePublish {
                     row_count: inlined.data.record_count,
+                    stored_bytes: inlined.data.data_ipc.len(),
                     sequence_number: inlined.data.sequence_number,
                 });
                 return Ok(PreparedOverwrite {
