@@ -562,6 +562,12 @@ impl Inner {
     ) -> CatalogResult<Vec<Action>> {
         let mut batch = Vec::new();
         for publication in publications {
+            if publication.joins_current_snapshot {
+                return Err(invalid(format!(
+                    "Table {} loads the protected snapshots its transactions publish, so their files do not join its current snapshot",
+                    publication.table_id
+                )));
+            }
             if !publication.files.is_empty() {
                 batch.push(snapshot_manifest_action(
                     publication.table_id,
