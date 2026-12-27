@@ -109115,16 +109115,17 @@ mod tests {
     /// A table with a key finds the rows of a statement by a scan that reads
     /// the time, and refuses each statement that names it. A table with no
     /// key asks a file whether the time is NULL of the column as the file
-    /// stores it, and removes the rows the test is TRUE for: a delete that
-    /// reads a widened column's rows for a comparison leaves the answer of a
-    /// NULL test as it is. A comparison has to read the time, and is refused.
+    /// stores it, alone or within a `NOT` or an `OR`, and removes the rows
+    /// the predicate is TRUE for: a delete that reads a widened column's rows
+    /// for a comparison leaves the answer of a NULL test as it is. A
+    /// comparison has to read the time, and is refused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delete_by_a_time_the_widened_type_cannot_hold_asks_the_file_or_is_refused() {
         use arrow::array::{Int64Array, TimestampMillisecondArray, TimestampSecondArray};
         use arrow::datatypes::TimeUnit;
         use datafusion::prelude::SessionConfig;
         use datafusion_common::ScalarValue;
-        use datafusion_expr::{Expr, col, lit};
+        use datafusion_expr::{Expr, col, lit, not};
         use util::session_state::with_statement_delete;
 
         // Times a thousand, it is beyond the largest `i64`.
@@ -109141,8 +109142,20 @@ mod tests {
         let epoch = || lit(ScalarValue::TimestampMillisecond(Some(0), None));
         // A statement's predicate, then the ids it removes on a table with
         // no key and on a table with a key: none where it is refused.
-        let statements: [(&str, Expr, Option<&[i64]>, Option<&[i64]>); 4] = [
+        let statements: [(&str, Expr, Option<&[i64]>, Option<&[i64]>); 6] = [
             ("t IS NULL", col("t").is_null(), Some(&[3, 5]), None),
+            (
+                "NOT t IS NULL",
+                not(col("t").is_null()),
+                Some(&[1, 2, 4]),
+                None,
+            ),
+            (
+                "t IS NULL OR id = 1",
+                col("t").is_null().or(col("id").eq(lit(1_i64))),
+                Some(&[1, 3, 5]),
+                None,
+            ),
             (
                 "t IS NOT NULL",
                 col("t").is_not_null(),
@@ -109231,6 +109244,195 @@ mod tests {
                 if read != Err(unreadable.clone()) {
                     wrong.push(format!("{name}: a scan of every column answers {read:?}"));
                 }
+
+                let statement =
+                    SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+                let count = match provider
+                    .delete_from(&statement.state(), vec![predicate.clone()])
+                    .await
+                {
+                    Ok(plan) => collect(plan, statement.task_ctx())
+                        .await
+                        .map(|batches| update_count(&batches))
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                let (answer, left) = match removes {
+                    Some(removed) => (
+                        Ok(removed.len() as u64),
+                        IDS.iter()
+                            .copied()
+                            .filter(|id| !removed.contains(id))
+                            .collect::<Vec<i64>>(),
+                    ),
+                    None => (Err(format!("External error: {unreadable}")), IDS.to_vec()),
+                };
+                if count != answer {
+                    wrong.push(format!(
+                        "{name}: DELETE WHERE {said} answers {count:?}, not {answer:?}"
+                    ));
+                }
+                // A scan of the ids alone reads no time.
+                let held = ctx
+                    .read_table(Arc::clone(&provider) as Arc<dyn TableProvider>)
+                    .and_then(|rows| rows.select_columns(&["id"]));
+                let held = match held {
+                    Ok(rows) => rows
+                        .collect()
+                        .await
+                        .map(|batches| {
+                            let mut ids = rows_as_text(&batches);
+                            ids.sort();
+                            ids
+                        })
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                let left: Vec<Vec<Option<String>>> = left
+                    .iter()
+                    .map(|id: &i64| vec![Some(id.to_string())])
+                    .collect();
+                if held != Ok(left.clone()) {
+                    wrong.push(format!(
+                        "{name}: after DELETE WHERE {said} the table holds {held:?}, not {left:?}"
+                    ));
+                }
+            }
+        }
+        assert_eq!(tables, 12, "every table was asked");
+        assert!(
+            wrong.is_empty(),
+            "{} failures of {tables} tables:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// A `DELETE` that asks the rows of a data file its conjuncts, because one
+    /// of them reads a column the file was written without, does not take a
+    /// time the file holds for NULL when the type the time column was widened
+    /// to cannot hold it. A statement that reads the time is refused with the
+    /// error a scan that reads the value answers, and removes nothing, with
+    /// and without a key. A statement that reads no time removes its rows.
+    ///
+    /// The file written before the schema change holds id 1 (a time both
+    /// types hold), id 2 (a time in seconds that milliseconds cannot hold) and
+    /// id 3 (no time). The change widens the time and adds `w`; the file
+    /// written after it holds id 4 (a time, `w` 40) and id 5 (no time, no
+    /// `w`). So `w` has no value in ids 1, 2, 3 and 5, and the time is NULL in
+    /// ids 3 and 5: no statement may remove id 2 for a time that is NULL.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_by_an_added_column_does_not_take_an_unreadable_time_for_null() {
+        use arrow::array::{Int64Array, TimestampMillisecondArray, TimestampSecondArray};
+        use arrow::datatypes::TimeUnit;
+        use datafusion::prelude::SessionConfig;
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::{Expr, col, lit};
+        use util::session_state::with_statement_delete;
+
+        // Times a thousand, it is beyond the largest `i64`.
+        const TOO_FAR_SECONDS: i64 = i64::MAX / 100;
+        const A_TIME_SECONDS: i64 = 1_580_463_000;
+        const IDS: [i64; 5] = [1, 2, 3, 4, 5];
+
+        let narrow = schema_with_time_column(&DataType::Timestamp(TimeUnit::Second, None));
+        let wide: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("t", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+            Field::new("w", DataType::Int64, true),
+        ]));
+        // What a scan that reads the value answers.
+        let unreadable = format!(
+            "Execution error: Cannot cast Timestamp(s) value {TOO_FAR_SECONDS} to Timestamp(ms): converted value exceeds the representable i64 range"
+        );
+        let epoch = || lit(ScalarValue::TimestampMillisecond(Some(0), None));
+        // A statement's predicate, and the ids it removes: none where it is
+        // refused.
+        let statements: [(&str, Expr, Option<&[i64]>); 4] = [
+            (
+                "w IS NULL AND t IS NULL",
+                col("w").is_null().and(col("t").is_null()),
+                None,
+            ),
+            (
+                "w IS NULL AND t IS NOT NULL",
+                col("w").is_null().and(col("t").is_not_null()),
+                None,
+            ),
+            (
+                "w IS NULL AND t > 0",
+                col("w").is_null().and(col("t").gt(epoch())),
+                None,
+            ),
+            // It reads no time.
+            (
+                "w IS NULL AND id = 2",
+                col("w").is_null().and(col("id").eq(lit(2_i64))),
+                Some(&[2]),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        let mut tables = 0;
+        for (asked, (said, predicate, removes)) in statements.into_iter().enumerate() {
+            for key in [FixedCutoffKey::None, FixedCutoffKey::Upsert] {
+                tables += 1;
+                let name = format!("added_and_unreadable_{asked}_{key:?}").to_lowercase();
+                let ctx = SessionContext::new();
+                let (provider, _catalog, _dir) = create_table_with_a_time_column(
+                    &name,
+                    DataType::Timestamp(TimeUnit::Second, None),
+                    None,
+                    ctx.runtime_env(),
+                    rows_inline_or_in_files(false),
+                    key,
+                )
+                .await;
+                insert_batch(
+                    &provider,
+                    RecordBatch::try_new(
+                        Arc::clone(&narrow),
+                        vec![
+                            Arc::new(Int64Array::from(vec![1, 2, 3])),
+                            Arc::new(TimestampSecondArray::from(vec![
+                                Some(A_TIME_SECONDS),
+                                Some(TOO_FAR_SECONDS),
+                                None,
+                            ])),
+                        ],
+                    )
+                    .expect("rows in seconds"),
+                )
+                .await;
+                let SchemaEvolution::Widening(plan) = classify(
+                    &narrow,
+                    &wide,
+                    &EvolutionContext {
+                        constraint_columns: &provider.table_metadata.primary_key,
+                    },
+                ) else {
+                    panic!("{name}: a wider time and an added column must be a widening");
+                };
+                provider
+                    .evolve_schema_live(&plan)
+                    .await
+                    .expect("time widened and column added");
+                insert_batch(
+                    &provider,
+                    RecordBatch::try_new(
+                        Arc::clone(&wide),
+                        vec![
+                            Arc::new(Int64Array::from(vec![4, 5])),
+                            Arc::new(TimestampMillisecondArray::from(vec![
+                                Some(A_TIME_SECONDS * 1000),
+                                None,
+                            ])),
+                            Arc::new(Int64Array::from(vec![Some(40), None])),
+                        ],
+                    )
+                    .expect("rows in milliseconds"),
+                )
+                .await;
+                let provider = Arc::new(provider);
 
                 let statement =
                     SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
