@@ -195,6 +195,14 @@ async fn tables() -> Tables {
     original().await.replaced().await
 }
 
+fn new_data_url(catalog: &ObjectNativeCatalog) -> String {
+    format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder(TABLE)
+    )
+}
+
 /// It has served ids 1 to 5, which wait inline.
 async fn original() -> Original {
     let requests = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
@@ -209,11 +217,7 @@ async fn original() -> Original {
     .expect("open the object-native catalog");
     catalog.init().await.expect("init the catalog");
     let catalog = Arc::new(catalog);
-    let data_url = format!(
-        "s3://bucket/{}/{}/data",
-        catalog.datasets_prefix(),
-        new_dataset_folder(TABLE)
-    );
+    let data_url = new_data_url(&catalog);
     let table = builder(&bucket, &catalog, &data_url)
         .create(options(&data_url))
         .await
@@ -654,13 +658,27 @@ async fn a_table_whose_replacement_failed_after_it_widened_the_schema_serves_on(
 async fn a_table_whose_dataset_was_dropped_is_replaced_before_the_next_is_created() {
     let original = original().await;
     assert!(original.catalog.drop_table(TABLE).await.expect("drop"));
-    original
-        .requests
-        .fail_while(Op::Put, |path| path.as_ref().contains("/blobs/"));
-    let error = original
-        .open_replacement()
-        .await
-        .expect_err("the store fails the create");
+    let data_url = new_data_url(&original.catalog);
+    let folder = data_url
+        .strip_prefix("s3://bucket/")
+        .and_then(|path| path.strip_suffix("/data"))
+        .expect("a folder in the bucket")
+        .to_string();
+    for op in [Op::Create, Op::Cas, Op::Put] {
+        let folder = folder.clone();
+        original
+            .requests
+            .fail_while(op, move |path| path.as_ref().starts_with(&folder));
+    }
+    assert!(!original.table.write_admission.is_replaced(), "before");
+    let error = in_time(
+        "the create",
+        builder(&original.bucket, &original.catalog, &data_url)
+            .with_snapshot_dir_pins(original.table.snapshot_dir_pins())
+            .create(options(&data_url)),
+    )
+    .await
+    .expect_err("the store fails the create");
     assert!(error.to_string().contains("failed before I/O"), "{error}");
     assert!(original.table.write_admission.is_replaced());
 }
