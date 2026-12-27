@@ -852,7 +852,7 @@ impl CayenneDeletionSink {
             };
             match expression {
                 Some(expression) => {
-                    pushed.push(&conjunct, expression, self.schema.as_ref(), &vortex_session)
+                    pushed.push(&conjunct, expression, self.schema.as_ref(), &vortex_session);
                 }
                 None => rest.push(conjunct),
             }
@@ -2625,7 +2625,7 @@ mod tests {
         let w = ("w", int(PType::I64, Nullability::Nullable));
         for (pushed, how) in [
             (reads(&[]), StoredColumns::AsTheTable),
-            (reads(&[id.clone()]), StoredColumns::AsTheTable),
+            (reads(std::slice::from_ref(&id)), StoredColumns::AsTheTable),
             (
                 reads(&[id.clone(), narrow_v.clone()]),
                 StoredColumns::AsTheTable,
@@ -2636,7 +2636,7 @@ mod tests {
                 StoredColumns::AsTheTable,
             ),
             // A column the file was written without.
-            (reads(&[w.clone()]), StoredColumns::Missing),
+            (reads(std::slice::from_ref(&w)), StoredColumns::Missing),
             (reads(&[id.clone(), w.clone()]), StoredColumns::Missing),
             (reads(&[w.clone(), id.clone()]), StoredColumns::Missing),
             // A column's name is matched exactly, as the file's scan matches it.
@@ -2645,7 +2645,10 @@ mod tests {
                 StoredColumns::Missing,
             ),
             // A column the table has as a wider type than the file stores.
-            (reads(&[wide_v.clone()]), StoredColumns::AsAnotherType),
+            (
+                reads(std::slice::from_ref(&wide_v)),
+                StoredColumns::AsAnotherType,
+            ),
             (
                 reads(&[id.clone(), wide_v.clone()]),
                 StoredColumns::AsAnotherType,

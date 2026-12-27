@@ -109132,6 +109132,8 @@ mod tests {
         const TOO_FAR_SECONDS: i64 = i64::MAX / 100;
         const A_TIME_SECONDS: i64 = 1_580_463_000;
         const IDS: [i64; 5] = [1, 2, 3, 4, 5];
+        /// The ids a statement removes, where it is not refused.
+        type Removed = Option<&'static [i64]>;
 
         let narrow = schema_with_time_column(&DataType::Timestamp(TimeUnit::Second, None));
         let wide = schema_with_time_column(&DataType::Timestamp(TimeUnit::Millisecond, None));
@@ -109142,7 +109144,7 @@ mod tests {
         let epoch = || lit(ScalarValue::TimestampMillisecond(Some(0), None));
         // A statement's predicate, then the ids it removes on a table with
         // no key and on a table with a key: none where it is refused.
-        let statements: [(&str, Expr, Option<&[i64]>, Option<&[i64]>); 6] = [
+        let statements: [(&str, Expr, Removed, Removed); 6] = [
             ("t IS NULL", col("t").is_null(), Some(&[3, 5]), None),
             (
                 "NOT t IS NULL",
@@ -109258,11 +109260,11 @@ mod tests {
                     Err(error) => Err(error.to_string()),
                 };
                 let (answer, left) = match removes {
-                    Some(removed) => (
-                        Ok(removed.len() as u64),
+                    Some(gone) => (
+                        Ok(gone.len() as u64),
                         IDS.iter()
                             .copied()
-                            .filter(|id| !removed.contains(id))
+                            .filter(|id| !gone.contains(id))
                             .collect::<Vec<i64>>(),
                     ),
                     None => (Err(format!("External error: {unreadable}")), IDS.to_vec()),
