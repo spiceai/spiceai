@@ -40,6 +40,7 @@ use datafusion_ddl::{
     ddl_output_schema,
 };
 
+use super::SPICE_DEFAULT_CATALOG;
 use super::composed_catalog::ComposedCatalogProvider;
 use super::iceberg_ddl::SharedDataFusionRef;
 use crate::catalogconnector::RefreshingCatalogProvider;
@@ -72,10 +73,8 @@ pub(super) fn with_declared_types(
     let LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(mut create)) = plan else {
         return Ok(plan);
     };
-    let in_ducklake = create
-        .name
-        .catalog()
-        .and_then(|catalog| catalog_list.catalog(catalog))
+    let in_ducklake = catalog_list
+        .catalog(create.name.catalog().unwrap_or(SPICE_DEFAULT_CATALOG))
         .is_some_and(|catalog| ducklake_provider(catalog.as_ref()).is_some());
     if in_ducklake
         && let LogicalPlan::EmptyRelation(EmptyRelation {

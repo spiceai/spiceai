@@ -112,6 +112,11 @@ pub enum Error {
     #[snafu(display("Cannot drop non-empty schema '{schema_name}' without cascade"))]
     SchemaNotEmpty { schema_name: String },
 
+    #[snafu(display(
+        "the name `{name}` holds a double quote, which is not supported. Choose a name without one"
+    ))]
+    UnsupportedName { name: String },
+
     #[snafu(display("schema '{schema_name}' already exists"))]
     SchemaAlreadyExists { schema_name: String },
 
@@ -347,10 +352,12 @@ impl DuckLakeCatalogProvider {
                 schema_name
             }
         );
+        ensure_supported_name(table_name)?;
         let columns = columns
             .fields()
             .iter()
             .map(|field| {
+                ensure_supported_name(field.name())?;
                 let sql_type =
                     column_type_sql(field.data_type()).context(UnsupportedColumnTypeSnafu {
                         column: field.name(),
@@ -446,6 +453,7 @@ impl DuckLakeCatalogProvider {
     /// statement.
     pub async fn create_schema(&self, schema_name: &str, if_not_exists: bool) -> Result<bool> {
         ensure!(self.ddl_enabled, DdlNotAllowedSnafu);
+        ensure_supported_name(schema_name)?;
         let _listing = self.listing_lock.lock().await;
         let existing = self
             .query(format!(
@@ -550,6 +558,11 @@ impl DuckLakeCatalogProvider {
         })?
         .context(QueryFailedSnafu)
     }
+}
+
+fn ensure_supported_name(name: &str) -> Result<()> {
+    ensure!(!name.contains('"'), UnsupportedNameSnafu { name });
+    Ok(())
 }
 
 fn quoted(name: &str) -> String {

@@ -175,6 +175,12 @@ steps:
     expect-error: "column 'at' has type Timestamp(ns), which Spice cannot create in a DuckLake table"
   - query: CREATE TABLE rw.analytics.bad (at TIMESTAMP(9) WITH TIME ZONE)
     expect-error: which Spice cannot create in a DuckLake table
+  - query: CREATE TABLE rw.analytics.bad ("a""b" INT)
+    expect-error: the name `a"b` holds a double quote
+  - query: CREATE TABLE rw.analytics."a""b" (id INT)
+    expect-error: the name `a"b` holds a double quote
+  - query: CREATE SCHEMA rw."a""b"
+    expect-error: the name `a"b` holds a double quote
   - query: CREATE OR REPLACE TABLE rw.analytics.events (id INT)
     expect-error: OR REPLACE is not supported in a DuckLake catalog
   - query: CREATE TABLE rw.analytics.bad (id INT) PARTITION BY (id)
