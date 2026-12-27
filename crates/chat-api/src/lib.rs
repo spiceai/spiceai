@@ -114,6 +114,15 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    /// Loading the model would take more memory than its devices have free. Memory can be freed
+    /// while Spice runs, so it is not a configuration error, and the load is retried.
+    #[snafu(display(
+        "The model needs more memory than is available. Free memory, run Spice on a machine with more, or use a smaller model, such as a GGUF quantization of this one. See: https://spiceai.org/docs/components/models"
+    ))]
+    ModelDoesNotFitMemory {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     /// The model's provider refused, or could not be reached for, the exchange that gives the
     /// model its access token. The source names the provider, its reason and where to look, so it
     /// is the whole message.
@@ -287,6 +296,7 @@ impl Error {
             Self::HealthCheckError { .. }
             | Self::LocalWeightsNotFound { .. }
             | Self::LocalModelFileNotProvided { .. }
+            | Self::ModelDoesNotFitMemory { .. }
             | Self::FailedToRunModel { .. }
             | Self::ModelNotFound { .. }
             | Self::FailedToLoadTokenizer { .. }

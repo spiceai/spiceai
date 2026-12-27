@@ -124,11 +124,24 @@ fn unloadable(
     }
 }
 
+/// What mistral.rs says when a model does not fit in memory. It gives the reason only as text;
+/// `local_model_files` loads such models, so a rewording in the engine fails there.
+const DOES_NOT_FIT: [&str; 3] = [
+    "This model does not fit on the devices",
+    "cannot fit its fixed model components",
+    "The model does not fit on this system",
+];
+
 /// A mistral.rs load error with every cause: its outermost message alone can be as little as
 /// "reading checkpoint tensor inventory", without the file or the reason.
 fn failed_to_load(error: &impl std::fmt::Display) -> ChatError {
-    ChatError::FailedToLoadModel {
-        source: format!("{error:#}.").into(),
+    let message = format!("{error:#}");
+    let source = format!("{}.", message.trim_end_matches('.')).into();
+    if DOES_NOT_FIT.iter().any(|reason| message.contains(reason)) {
+        tracing::debug!("The model does not fit in memory: {source}");
+        ChatError::ModelDoesNotFitMemory { source }
+    } else {
+        ChatError::FailedToLoadModel { source }
     }
 }
 
@@ -566,7 +579,7 @@ impl MistralLlama {
                 None,
                 paged_attn_config,
             )
-            .map_err(|e| ChatError::FailedToLoadModel { source: e.into() })?;
+            .map_err(|e| failed_to_load(&e))?;
 
         Self::from_pipeline(pipeline, paged_attn_requested, ring_config_path, reasoning).await
     }
