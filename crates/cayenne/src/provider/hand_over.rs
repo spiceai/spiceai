@@ -75,10 +75,13 @@ limitations under the License.
 //! A query or another dataset can still hold a replaced instance. In an
 //! object-native location it then follows the dataset head as a replica does
 //! ([`WriteAdmission::is_replaced`]), so it serves what the replacement commits.
+//! Until the replacement has opened or changes the dataset, the replaced
+//! instance answers from the state it loaded, which is still the committed one:
+//! if the open fails because the store does, its queries need not.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
@@ -111,7 +114,13 @@ pub(crate) struct WriteAdmission {
     maintenance_close: Arc<tokio::sync::watch::Sender<bool>>,
     /// Set once a take-over has waited for this instance's writes to end, and
     /// never cleared: only a replacement changes the table from then on.
+    handed_over: AtomicBool,
+    /// Set once a replacement has opened, or is about to change the table, and
+    /// never cleared.
     replaced: tokio::sync::watch::Sender<bool>,
+    /// The instances this one takes over from, until they are marked
+    /// [`Self::replaced`].
+    replaces: ParkingMutex<Vec<Weak<WriteAdmission>>>,
     /// Test-only: told when [`Self::drained`] waits for a write still running
     /// ([`HandOver::on_wait_for_writes`]).
     #[cfg(test)]
@@ -147,7 +156,9 @@ impl WriteAdmission {
             idle: tokio::sync::Notify::new(),
             maintenance_closed,
             maintenance_close,
+            handed_over: AtomicBool::new(false),
             replaced: tokio::sync::watch::channel(false).0,
+            replaces: ParkingMutex::default(),
             #[cfg(test)]
             on_wait: ParkingMutex::new(None),
         })
@@ -176,6 +187,8 @@ impl WriteAdmission {
         }
         state.writes += 1;
         state.turnover += u64::from(!nested);
+        drop(state);
+        self.mark_replaced();
         Ok(WritePermit {
             admission: Arc::clone(self),
             nested,
@@ -192,6 +205,8 @@ impl WriteAdmission {
             return None;
         }
         state.changes += 1;
+        drop(state);
+        self.mark_replaced();
         Some(ChangeGuard {
             admission: Arc::clone(self),
         })
@@ -232,8 +247,24 @@ impl WriteAdmission {
 
     /// Whether a replacement took the table over and every write of this
     /// instance has ended, so that it never writes the table again.
+    pub(crate) fn is_handed_over(&self) -> bool {
+        self.handed_over.load(Ordering::Acquire)
+    }
+
+    /// Whether this instance [handed the table over](Self::is_handed_over) to a
+    /// replacement that has opened or may have changed it since.
     pub(crate) fn is_replaced(&self) -> bool {
         *self.replaced.borrow()
+    }
+
+    /// Mark the instances this one takes over from as replaced. Called before
+    /// this instance changes anything, and once it has opened.
+    fn mark_replaced(&self) {
+        for admission in std::mem::take(&mut *self.replaces.lock()) {
+            if let Some(admission) = admission.upgrade() {
+                admission.replaced.send_replace(true);
+            }
+        }
     }
 
     /// How many wait in [`Self::watch_replaced`].
@@ -403,6 +434,8 @@ impl HandOver {
 #[must_use = "the next open over the same pins waits only while this is held"]
 pub(crate) struct Opening {
     _turn: tokio::sync::OwnedMutexGuard<()>,
+    /// The admission of the instance that opens.
+    next: Arc<WriteAdmission>,
     /// Whether the take-over stopped any instance opened over the pins
     /// before this one.
     replaced: bool,
@@ -413,6 +446,11 @@ impl Opening {
     /// this one, whose changes the open lets settle before it reads the table.
     pub(crate) fn replaced_any(&self) -> bool {
         self.replaced
+    }
+
+    /// The open succeeded: the instances it took over from follow it from now on.
+    pub(crate) fn completed(self) {
+        self.next.mark_replaced();
     }
 }
 
@@ -453,14 +491,24 @@ impl HandOver {
         reopen.closed_here = None;
         // Drained once is drained for good: closed, nothing new is let through.
         for admission in &replaced {
-            admission.replaced.send_replace(true);
+            admission.handed_over.store(true, Ordering::Release);
             admission.close_maintenance();
+        }
+        {
+            // One whose open failed leaves those it took over from to `next`.
+            let mut replaces = next.replaces.lock();
+            for admission in &replaced {
+                replaces.append(&mut admission.replaces.lock());
+                replaces.push(Arc::downgrade(admission));
+            }
+            replaces.retain(|admission| admission.strong_count() > 0);
         }
         self.admissions
             .lock()
             .retain(|admission| !replaced.iter().any(|done| Arc::ptr_eq(done, admission)));
         Opening {
             _turn: turn,
+            next: Arc::clone(next),
             replaced: !replaced.is_empty(),
         }
     }
@@ -1582,6 +1630,54 @@ mod tests {
              it waits, no change is let through once the write ended, the first instance's \
              maintenance is then closed and woken, the second instance writes)"
         );
+    }
+
+    /// Until the replacement changes the table or has opened, the instance it
+    /// took over from is handed over but not replaced.
+    #[tokio::test]
+    async fn an_instance_is_replaced_once_the_next_changes_the_table_or_has_opened() {
+        type Act = fn(&Arc<WriteAdmission>, Opening);
+        let acts: [(&str, Act); 3] = [
+            ("a write", |next, _opening| {
+                drop(next.admit("t").expect("the next instance writes"));
+            }),
+            ("a change", |next, _opening| {
+                drop(next.enter_change().expect("the next instance changes"));
+            }),
+            ("the open", |_, opening| opening.completed()),
+        ];
+        for (what, act) in acts {
+            let hand_over = HandOver::default();
+            let (first, second) = (admission(), admission());
+            drop(hand_over.take_over(&first).await);
+            assert!(!first.is_handed_over(), "{what}: before");
+            let opening = hand_over.take_over(&second).await;
+            assert!(first.is_handed_over(), "{what}: taken over");
+            assert!(!first.is_replaced(), "{what}: taken over");
+            act(&second, opening);
+            assert!(first.is_replaced(), "{what}: after");
+            assert!(!second.is_handed_over(), "{what}: the next");
+        }
+    }
+
+    /// Opens that fail before they change anything replace no instance, and the
+    /// one that succeeds replaces the instance the first of them took over from.
+    #[tokio::test]
+    async fn the_open_that_succeeds_replaces_what_failed_ones_took_over() {
+        let hand_over = HandOver::default();
+        let first = admission();
+        drop(hand_over.take_over(&first).await);
+        for _ in 0..3 {
+            let failed = admission();
+            drop(hand_over.take_over(&failed).await);
+            assert!(!first.is_replaced(), "after a failed open");
+            // The instance, and at most the failed open before this one.
+            assert!(failed.replaces.lock().len() <= 2);
+        }
+        let last = admission();
+        hand_over.take_over(&last).await.completed();
+        assert!(first.is_replaced());
+        assert!(!last.is_handed_over());
     }
 
     /// A catalog change let in beside the last write keeps the take-over

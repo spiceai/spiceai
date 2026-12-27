@@ -472,11 +472,8 @@ async fn a_replaced_table_reports_no_replica_lag() {
     assert!(t.table.replica_lag().is_some(), "while late");
 }
 
-/// The table has handed its dataset over, and nothing replaces it: the store fails
-/// the open. A query then fails or serves each row once.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_table_whose_replacement_failed_to_open_serves_again_with_the_store() {
-    let original = original().await;
+/// The store fails the open of the replacement, which has changed nothing.
+async fn failed_to_open(original: &Original) {
     original
         .requests
         .fail_while(Op::Get, |path| path.as_ref().contains("/blobs/"));
@@ -486,10 +483,97 @@ async fn a_table_whose_replacement_failed_to_open_serves_again_with_the_store() 
         .expect_err("the store fails the open");
     assert!(error.to_string().contains("failed before I/O"), "{error}");
     assert!(original.table.is_handed_over());
-    match query(&original.session).await {
-        Ok(rows) => assert_eq!(ids_in(&rows), [1, 2, 3, 4, 5], "meanwhile"),
-        Err(error) => assert!(error.to_string().contains("failed before I/O"), "{error}"),
-    }
+}
+
+/// The table has handed its dataset over, and nothing replaces it. It serves the
+/// rows it holds while the store fails, and those of the replacement that opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_whose_replacement_failed_to_open_serves_on() {
+    let original = original().await;
+    failed_to_open(&original).await;
+    assert_eq!(ids(&original.session).await, [1, 2, 3, 4, 5], "meanwhile");
     original.requests.clear_rules();
-    assert_eq!(ids(&original.session).await, [1, 2, 3, 4, 5]);
+    assert_eq!(ids(&original.session).await, [1, 2, 3, 4, 5], "afterwards");
+    let t = original.replaced().await;
+    insert(&t.other_session, "(6)").await;
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6], "inline");
+    assert_eq!(flush(&t.other).await, 6);
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6], "in a file");
+}
+
+/// What the table wrote before its renewal was late.
+#[derive(Clone, Copy, Debug)]
+enum Wrote {
+    Inline,
+    File,
+    Both,
+}
+
+/// Nothing replaced the table. While its renewal is late, a query's reload is
+/// dropped or fails part way. Then the renewal lands.
+async fn writer_resumed_after_a_late_reload(wrote: Wrote, end: End) -> (Original, Vec<i64>) {
+    let original = original().await;
+    let mut rows = vec![1, 2, 3, 4, 5];
+    if matches!(wrote, Wrote::File | Wrote::Both) {
+        assert_eq!(flush(&original.table).await, 5);
+    }
+    if matches!(wrote, Wrote::Both) {
+        insert(&original.session, "(5), (6)").await;
+        rows.push(6);
+    }
+    assert!(original.table.table_writes.suspend(), "the gate was open");
+    let (reached, at_inline) = tokio::sync::oneshot::channel();
+    *original.table.test_followed_inline_entries_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = reached.send(());
+            assert!(end != End::Fails, "the reload fails here");
+            std::future::pending::<()>().await;
+        })
+    }));
+    let session = original.session.clone();
+    let following = tokio::spawn(async move { query(&session).await });
+    in_time("reaching the inline rows", at_inline)
+        .await
+        .expect("the reload reaches the inline rows");
+    if end == End::FollowerDropped {
+        following.abort();
+    }
+    in_time("the follower", following)
+        .await
+        .expect_err("the reload does not finish");
+    assert!(unfinished(&original.table), "the reload is part way");
+    original.table.table_writes.set(true);
+    assert!(original.table.writes_dataset(), "the renewal landed");
+    (original, rows)
+}
+
+/// The table holds each row once, and goes on writing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_whose_late_reload_ended_part_way_serves_each_row_once() {
+    for wrote in [Wrote::Inline, Wrote::File, Wrote::Both] {
+        for end in [End::FollowerDropped, End::Fails] {
+            let (original, mut rows) = writer_resumed_after_a_late_reload(wrote, end).await;
+            assert_eq!(ids(&original.session).await, rows, "{wrote:?}");
+            insert(&original.session, "(1), (7)").await;
+            rows.push(7);
+            assert_eq!(ids(&original.session).await, rows, "{wrote:?}: inline");
+            flush(&original.table).await;
+            assert_eq!(ids(&original.session).await, rows, "{wrote:?}: in a file");
+        }
+    }
+}
+
+/// The same table, once a replacement of it failed to open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_reload_that_ended_part_way_serves_each_row_once_after_a_failed_open() {
+    for wrote in [Wrote::Inline, Wrote::File, Wrote::Both] {
+        let (original, rows) =
+            writer_resumed_after_a_late_reload(wrote, End::FollowerDropped).await;
+        failed_to_open(&original).await;
+        if let Ok(batches) = query(&original.session).await {
+            assert_eq!(ids_in(&batches), rows, "{wrote:?}: meanwhile");
+        }
+        original.requests.clear_rules();
+        assert_eq!(ids(&original.session).await, rows, "{wrote:?}: afterwards");
+    }
 }

@@ -17971,10 +17971,10 @@ impl CayenneTableProvider {
             drain_inline_backlog,
             existed,
         } = options;
-        // `_opening` holds the open's turn over its pins until this returns.
+        // `opening` holds the open's turn over its pins until this returns.
         let TakenOver {
             pins: snapshot_dir_pins,
-            opening: _opening,
+            opening,
             admission: write_admission,
             maintenance_closed,
             maintenance_close,
@@ -18927,6 +18927,7 @@ impl CayenneTableProvider {
             super::lookup_index::PersistedRuns::fence(url.to_string()).await;
         }
 
+        opening.completed();
         Ok(provider)
     }
 
@@ -48067,7 +48068,18 @@ impl CayenneTableProvider {
     /// whatever the table's own reuse mode.
     fn serves_from_writer(&self) -> bool {
         self.serves_another_instance()
-            || (self.write_admission.is_replaced() && self.data_in_object_native_location())
+            || (self.follows_replacement() && self.data_in_object_native_location())
+    }
+
+    /// Whether this table handed its dataset over and may no longer answer from
+    /// the state it loaded: its replacement has opened or may have changed the
+    /// dataset, or a reload of its own ended part way.
+    fn follows_replacement(&self) -> bool {
+        self.write_admission.is_replaced()
+            || (self.write_admission.is_handed_over()
+                && self
+                    .replica_catalog_reload_incomplete
+                    .load(Ordering::Acquire))
     }
 
     /// Whether this instance may not write the dataset now, whichever of its
@@ -48080,7 +48092,7 @@ impl CayenneTableProvider {
     /// again itself, so that only [`Self::adopt_followed`] changes its caches.
     /// A writer that waits for its lease renewal may write on.
     fn only_follows(&self) -> bool {
-        (self.table_writes.ended() || self.write_admission.is_replaced())
+        (self.table_writes.ended() || self.follows_replacement())
             && self.data_in_object_native_location()
     }
 
@@ -54147,7 +54159,7 @@ impl CayenneTableProvider {
     /// Why a scan of the table this instance writes got no view once the
     /// instance stopped writing it.
     fn stopped_writing(&self) -> DataFusionError {
-        if self.write_admission.is_replaced() {
+        if self.follows_replacement() {
             let source = CatalogError::TableReloaded {
                 table_name: self.table_metadata.table_name.clone(),
             };
@@ -66569,9 +66581,8 @@ impl CayenneTableProvider {
             }
         }
         let follows = self.serves_from_writer();
-        let overtaken = !confirm_head
-            && self.data_in_object_native_location()
-            && self.write_admission.is_replaced();
+        let overtaken =
+            !confirm_head && self.data_in_object_native_location() && self.follows_replacement();
         if overtaken {
             // Replaced since the scan chose how to read: its view may have been
             // confirmed too long ago for the read deadline, so it reads the head.

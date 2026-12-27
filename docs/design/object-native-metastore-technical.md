@@ -624,7 +624,11 @@ same way; see
   writer never polls its own datasets. A table that a reload of the dataset
   replaced follows the same way, so what still queries it serves the
   replacement's commits; while the instance holds the lease, the state it
-  committed is the head, and a confirmation reads nothing. On a replicated copy, only the
+  committed is the head, and a confirmation reads nothing. Until the replacement
+  has opened or changes the dataset, the replaced table answers from the state it
+  loaded, which is still the committed one, so an open that the store fails does
+  not fail its queries. It follows at once if a reload of its own ended part way.
+  On a replicated copy, only the
   follower reads the dataset head. Queries use the version it last published.
   Freshness on the copy depends on the follow period. Lag behind the writer
   can be longer while objects replicate ([Future: multi-region](#future-multi-region)).
