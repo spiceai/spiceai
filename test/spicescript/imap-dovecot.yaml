@@ -103,8 +103,9 @@ steps:
         - [undisclosed, '', '2003-07-02T08:52:37']
   - query: SELECT subject, array_to_string("to", ',') AS recipients, CAST(date AS VARCHAR) AS sent FROM mail_loaded ORDER BY subject
     expect: *rows
-  - query: SELECT trim(content) AS body FROM mail_loaded WHERE subject = 'team'
-    expect: { rows: [[body of team]] }
+  - query: SELECT content FROM mail_loaded WHERE subject = 'team'
+    # Every line of a message ends in CRLF (RFC 5322 section 2.1).
+    expect: { rows: [["body of team\r\n"]] }
   - query: SELECT subject FROM mail WHERE date >= '2003-07-05' ORDER BY subject
     expect: { rows: [[misdated], [undated]] }
   - query: SELECT subject FROM mail WHERE date < '2003-07-06' AND date > '2003-07-02' ORDER BY subject
