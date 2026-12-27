@@ -235,6 +235,16 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// have committed the batch; sending it again is safe.
     async fn publish_staged_batch(&self, batch: &[u8]) -> Result<PublishOutcome, BoxError>;
 
+    /// Commits `swap`, a swap of files the dataset committed for files another
+    /// instance merged them into, exactly once. The dataset's rows do not
+    /// change: a swap committed now is [`PublishOutcome::Committed`] with 0
+    /// rows, and a resent one is [`PublishOutcome::AlreadyCommitted`].
+    ///
+    /// # Errors
+    /// Returns an error when the commit failed in a way that may or may not
+    /// have committed the swap; sending it again is safe.
+    async fn publish_replaced_files(&self, swap: &[u8]) -> Result<PublishOutcome, BoxError>;
+
     fn is_durable_write_back(&self) -> bool;
 
     /// Refuses a write this table may not take now (another instance writes

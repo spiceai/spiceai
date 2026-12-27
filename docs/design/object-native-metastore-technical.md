@@ -1667,6 +1667,30 @@ input, and the pass has no delete to check or retire:
 A table with a primary key that holds position deletes does not compact in place:
 its key tombstones and position deletes cannot be retired apart.
 
+**Files another instance merged.** An instance that does not write a table can merge two or
+more files the table committed and send the writer the swap: the files replaced, by name and
+size, and the merged files, staged in the table's location as a staged batch's files are. The
+writer commits the swap as the same `ReplaceFiles` action, with no position deletes applied. It
+takes the compaction lock, so the swap and its own pass never run together, and then reads
+under its write and visibility locks what its own pass reads there: every file replaced is a
+file of the current snapshot at the size declared, no position delete covers one, no snapshot
+is protected, and no earlier write's outcome is unknown. Under the write lock it first asks
+again whether it still writes the table, since the waits can outlast that, and it commits the
+table's buffered changes before it reads which files the table has committed. It also checks
+what its own pass knows from having written the output: the merged files are in storage at the
+sizes declared, none is already a file of the table, and their statistics count as many rows as
+the manifest records for the files replaced. It does not read the merged rows: it trusts their
+sender for them as it trusts the sender of a staged batch. The merged files take the sequence
+range of the files replaced, so no row changes its order against a later write. A swap that
+finds no replaced file left while the snapshot names every merged file was sent before and
+landed, and is answered as already committed. A swap that is refused, or whose outcome stays
+unknown, deletes nothing: merged files no commit names are left to the orphan sweep. To the log
+a swap is the compaction pass above with an empty set of applied deletes: the writer's read
+under its locks is the pass's capture of the head, the record follows it, and a swap sent again
+resolves from the head as a lost response does. Only the choice of the inputs and the encode of
+the output moved to another instance, and the log sees neither. Model: `replace-in-place`
+holds.
+
 **Which pass runs.** The small-file pass rewrites the files it picked, in place, and
 takes the full rewrite only for a table clustered or sorted as a whole, for a keyed
 table with position deletes, and for a pick of every file of a keyed table while key

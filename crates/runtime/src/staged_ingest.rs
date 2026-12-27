@@ -403,7 +403,8 @@ pub(crate) async fn handle_commit(
             request.dataset
         )));
     };
-    let (Change::StagedFiles(bytes) | Change::InlineRows(bytes)) = &change;
+    let (Change::StagedFiles(bytes) | Change::InlineRows(bytes) | Change::ReplaceFiles(bytes)) =
+        &change;
     let bytes = bytes.len();
     // Kept for the ingest runtime only while fewer than the bound are. Past
     // it the send waits its turn, starting nothing (its sender that stops
@@ -432,8 +433,9 @@ pub(crate) async fn handle_commit(
         let dataset = request.dataset.clone();
         async move {
             let _permit = permit;
-            let batch = match change {
-                Change::StagedFiles(batch) => batch,
+            let (batch, swap) = match change {
+                Change::StagedFiles(batch) => (batch, false),
+                Change::ReplaceFiles(swap) => (swap, true),
                 Change::InlineRows(rows) => {
                     return append_inline_rows(&df, &dataset, &rows, signal)
                         .await
@@ -442,10 +444,12 @@ pub(crate) async fn handle_commit(
             };
             match staging_store(&df, &dataset, signal).await {
                 Ok(store) => {
-                    let outcome = store
-                        .publish_staged_batch(&batch)
-                        .await
-                        .map_err(|error| Status::internal(error.to_string()));
+                    let outcome = if swap {
+                        store.publish_replaced_files(&batch).await
+                    } else {
+                        store.publish_staged_batch(&batch).await
+                    }
+                    .map_err(|error| Status::internal(error.to_string()));
                     if matches!(
                         outcome,
                         Ok(PublishOutcome::Committed { .. }
@@ -3147,6 +3151,43 @@ pub(crate) mod tests {
         assert_eq!(
             answer,
             Err("Failed to send a staged batch of dataset 'ev' to the instance that writes it, so it was not committed: Unable to get table: Error during planning: No table named 'ev'. Send it again".to_string())
+        );
+    }
+
+    /// A request may carry a change this instance does not know: a variant
+    /// added to `change` after its build. It decodes with no change and is
+    /// refused before the dataset is looked up, so nothing of it commits.
+    #[tokio::test]
+    async fn a_change_this_instance_does_not_know_is_refused_before_the_dataset_is_looked_up() {
+        use prost::Message as _;
+
+        let mut sent = PublishRequest {
+            change: None,
+            ..commit_request()
+        }
+        .encode_to_vec();
+        // Field 15 of the request, which no variant of `change` uses, holding
+        // one byte.
+        sent.extend_from_slice(&[0x7a, 0x01, 0x00]);
+        let request = PublishRequest::decode(sent.as_slice()).expect("the request decodes");
+        assert_eq!(
+            request.change, None,
+            "a variant this instance does not know decodes as no change"
+        );
+
+        let df =
+            Arc::new(instance(&["--allow-insecure-connections"], "nobody", "http://unused").await);
+        let admission = Arc::new(tokio::sync::Semaphore::new(PUBLISHER_MAX_WAITING_COMMITS));
+        let queue = tokio::sync::Semaphore::new(PUBLISHER_QUEUE_PERMITS);
+        let status = handle_commit(&df, &admission, &queue, request)
+            .await
+            .expect_err("a request without a change this instance knows is refused");
+        assert_eq!(
+            (status.code(), status.message()),
+            (
+                tonic::Code::InvalidArgument,
+                "Publish request for dataset 'ev' carries no batch this instance can commit; finish upgrading every instance"
+            )
         );
     }
 }

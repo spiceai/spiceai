@@ -190,6 +190,7 @@ pub use query_admission::set_query_admission_governor;
 pub use retention::TimeRetentionFilterBuilder;
 pub use scan::CayenneAccelerationExec;
 pub use scan_file_statistics::ScanFileStatisticsCounters;
+pub use staged_files::replaced_files::ReplacedFiles;
 pub use staged_files::{
     StageAs, StagedBatch, StagedBatchId, StagedCommit, StagedFile, StagedRows, StagedRowsBound,
     check_test_settings as check_staged_test_settings,
@@ -426,6 +427,22 @@ pub enum Error {
         "Failed to learn whether a staged batch committed to dataset '{table}': its commit stopped before its outcome was known. Send the batch again"
     ))]
     StagedCommitStopped { table: String },
+
+    /// A swap of committed files for files another instance merged them into
+    /// was refused before any record was sent, for the swap itself: sent again
+    /// as it is, it is refused again.
+    #[snafu(display(
+        "Failed to swap merged files into dataset '{table}', so its files and rows are unchanged: {reason}"
+    ))]
+    ReplacedFilesRefused { table: String, reason: String },
+
+    /// A swap of committed files for files another instance merged them into
+    /// was refused before any record was sent, as the dataset changed after the
+    /// files were read: a merge of the files it holds now may commit.
+    #[snafu(display(
+        "Failed to swap merged files into dataset '{table}', so its files and rows are unchanged: {reason}. Merge the dataset's current files again"
+    ))]
+    ReplacedFilesConflict { table: String, reason: String },
 
     /// Operation is not yet implemented.
     #[snafu(display("Unsupported operation: {operation}"))]

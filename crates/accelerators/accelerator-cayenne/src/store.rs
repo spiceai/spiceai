@@ -164,6 +164,24 @@ impl AcceleratedStore for CayenneStore {
         staged_batch_outcome(committed)
     }
 
+    async fn publish_replaced_files(&self, swap: &[u8]) -> Result<PublishOutcome, BoxError> {
+        let committed = match cayenne::provider::ReplacedFiles::decode(self.0.table_name(), swap) {
+            Ok(swap) => self.0.commit_replaced_files(swap).await,
+            Err(error) => Err(error),
+        };
+        // As for a staged batch: a table that handed the dataset over refuses
+        // the swap before anything changed, and sent again as it is, it
+        // commits through the replacement.
+        if matches!(
+            committed,
+            Err(cayenne::provider::Error::WriteConflict { .. })
+        ) && self.0.is_handed_over()
+        {
+            return Ok(PublishOutcome::NotPublisher);
+        }
+        staged_batch_outcome(committed)
+    }
+
     fn is_durable_write_back(&self) -> bool {
         self.0.is_durable_write_back()
     }
@@ -305,15 +323,18 @@ fn staged_batch_outcome(
         // Definite: refused before any record was sent. The files the batch
         // was staged against changed (a write conflict) or its schema no
         // longer fits, so the sender stages its rows again.
-        Err(error @ (Error::StagedBatchConflict { .. } | Error::WriteConflict { .. })) => {
-            Ok(PublishOutcome::Conflict {
-                reason: error.to_string(),
-            })
-        }
+        Err(
+            error @ (Error::StagedBatchConflict { .. }
+            | Error::WriteConflict { .. }
+            | Error::ReplacedFilesConflict { .. }),
+        ) => Ok(PublishOutcome::Conflict {
+            reason: error.to_string(),
+        }),
         Err(
             error @ (Error::StagedAppendUnsupported { .. }
             | Error::StagedBatchRefused { .. }
-            | Error::StagedBatchUndecodable { .. }),
+            | Error::StagedBatchUndecodable { .. }
+            | Error::ReplacedFilesRefused { .. }),
         ) => Ok(PublishOutcome::Refused {
             reason: error.to_string(),
         }),
@@ -491,6 +512,33 @@ mod tests {
             }))
             .is_err(),
             "a commit that stopped mid-way leaves its outcome unknown"
+        );
+    }
+
+    /// A swap refused before its record was sent is answered definitely: as a
+    /// conflict when the dataset changed under it, so its sender merges again,
+    /// and as a refusal when the swap itself does not hold.
+    #[test]
+    fn a_swap_refused_before_its_record_is_a_conflict_or_a_refusal() {
+        assert_eq!(
+            staged_batch_outcome(Err(Error::ReplacedFilesConflict {
+                table: "t".to_string(),
+                reason: "another change took a file it replaces".to_string(),
+            }))
+            .expect("a definite answer"),
+            PublishOutcome::Conflict {
+                reason: "Failed to swap merged files into dataset 't', so its files and rows are unchanged: another change took a file it replaces. Merge the dataset's current files again".to_string(),
+            }
+        );
+        assert_eq!(
+            staged_batch_outcome(Err(Error::ReplacedFilesRefused {
+                table: "t".to_string(),
+                reason: "its file 'a' is not in storage".to_string(),
+            }))
+            .expect("a definite answer"),
+            PublishOutcome::Refused {
+                reason: "Failed to swap merged files into dataset 't', so its files and rows are unchanged: its file 'a' is not in storage".to_string(),
+            }
         );
     }
 }

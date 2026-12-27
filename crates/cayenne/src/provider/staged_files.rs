@@ -228,6 +228,8 @@ use super::{
 use crate::metadata::{DictionaryColumn, InlinedData, PartitionSpecField, RecordedFileStatistics};
 use crate::metastore::object_native::ObjectNativeCatalog;
 
+pub(super) mod replaced_files;
+
 /// The bookkeeping key, before `/<dataset>`, under which a dataset's log keeps
 /// each stager slice's position: the number of the slice's last committed
 /// batch, one counter per slice.

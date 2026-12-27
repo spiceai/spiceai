@@ -675,12 +675,17 @@ message PublishRequest {
         // its own appends, which commit together with the other writes
         // waiting. Answered committed, refused or not the publisher.
         bytes inline_rows = 4;
+        // A swap of data files the dataset committed for files that hold the
+        // same rows, staged in the dataset's location: a merge done by an
+        // instance that does not publish the dataset, as the dataset's engine
+        // encodes it (its own versioned record: the files replaced, and the
+        // merged files with their sizes, statistics and partition keys). The
+        // publisher commits it only while the dataset still holds every file
+        // replaced, with no row deleted from one. Answered committed with 0
+        // rows, as a swap adds none, already committed at position 0, as a
+        // swap has no slice, refused, conflict or not the publisher.
+        bytes replace_files = 5;
     }
-    // Kept for a variant of `change` that replaces data files with others (a
-    // compaction's result), which the publisher resolves against the changes
-    // committed since the files were read.
-    reserved 5;
-    reserved "replace_files";
     // The OpenTelemetry signal whose records the change holds (`logs`,
     // `metrics` or `traces`), or empty for any other rows. The publisher
     // refuses the change unless the dataset stores that signal, so records
