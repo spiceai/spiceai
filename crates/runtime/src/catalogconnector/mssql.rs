@@ -45,7 +45,7 @@ pub enum Error {
     MissingParameter { parameter: String },
 
     #[snafu(display(
-        "Invalid value for `mssql_connection_string`: {source}. Specify an ADO.NET connection string, such as 'Server=host,1433;Database=db;User Id=user;Password=password'. For details, visit: https://spiceai.org/docs/components/catalogs/mssql#params"
+        "Invalid value for `mssql_connection_string`. Specify an ADO.NET connection string, such as 'Server=host,1433;Database=db;User Id=user;Password=password'. For details, visit: https://spiceai.org/docs/components/catalogs/mssql#params. Cause: {source}"
     ))]
     InvalidConnectionString { source: tiberius::error::Error },
 
@@ -322,11 +322,10 @@ mod tests {
         let message = MssqlCatalog::create_config(&params)
             .expect_err("a port that is not a number should be rejected")
             .to_string();
-        assert!(
-            message.starts_with("Invalid value for `mssql_connection_string`: "),
-            "got {message}"
+        assert_eq!(
+            message,
+            "Invalid value for `mssql_connection_string`. Specify an ADO.NET connection string, such as 'Server=host,1433;Database=db;User Id=user;Password=password'. For details, visit: https://spiceai.org/docs/components/catalogs/mssql#params. Cause: Error parsing an integer: invalid digit found in string"
         );
-        assert!(!message.contains("hunter2"), "got {message}");
     }
 
     #[test]
