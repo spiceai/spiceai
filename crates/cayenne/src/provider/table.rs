@@ -41549,7 +41549,7 @@ impl CayenneTableProvider {
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
-        limit: Option<usize>,
+        output_limit: Option<usize>,
         scan_view: Arc<ScanView>,
         max_sorted_runs: usize,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
@@ -41650,6 +41650,10 @@ impl CayenneTableProvider {
         } else {
             None
         };
+
+        // The retention predicate may run above Vortex. Applying a listing or
+        // scan limit before that filter counts expired rows against the limit.
+        let limit = output_limit.filter(|_| retention_keep_filter.is_none());
 
         // Ensure columns referenced by the retention filter are in the projection.
         // Similar to PK column handling: if the user's query doesn't SELECT the time
@@ -42053,13 +42057,14 @@ impl CayenneTableProvider {
         };
 
         let target_partitions = state.config().target_partitions();
-        let mut plan: Arc<dyn ExecutionPlan> = if scan_filters.is_empty() && limit.is_none() {
+        let mut plan: Arc<dyn ExecutionPlan> = if scan_filters.is_empty() && output_limit.is_none()
+        {
             round_robin_repartition_if_needed(Arc::clone(&plan), target_partitions)?.unwrap_or(plan)
         } else {
             plan
         };
 
-        plan = if let Some(limit) = limit {
+        plan = if let Some(limit) = output_limit {
             let local_limit: Arc<dyn ExecutionPlan> = Arc::new(LocalLimitExec::new(plan, limit));
             let single_partition: Arc<dyn ExecutionPlan> =
                 Arc::new(CoalescePartitionsExec::new(local_limit));

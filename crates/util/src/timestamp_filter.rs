@@ -46,6 +46,16 @@ pub enum TimestampFormat {
     Date,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Iso8601Comparison {
+    /// A native text comparison, including for engines without regular expressions.
+    Lexical,
+    /// Expand compact dates before comparing them in DataFusion.
+    Normalize,
+    /// A lower bound for a source scan, rechecked locally with Normalize.
+    SourceLowerBound,
+}
+
 /// Builds a filter expression for a single column and timestamp value.
 ///
 /// Constructs `CAST(col AS Timestamp(ns, tz)) op literal` for timestamp columns,
@@ -56,6 +66,7 @@ fn convert_timestamp_expr(
     time_column: &str,
     time_format: &TimestampFormat,
     op: Operator,
+    iso8601: Iso8601Comparison,
 ) -> Expr {
     match time_format {
         TimestampFormat::UnixTimestamp { scale } => binary_expr(
@@ -64,10 +75,25 @@ fn convert_timestamp_expr(
             lit((timestamp_in_nanos / scale) as u64),
         ),
         TimestampFormat::Iso8601 => {
-            // ISO8601 strings are lexicographically orderable — string comparison
-            // produces correct results without a CAST, which avoids issues with engines
-            // (e.g. Vortex/Cayenne) that lack a utf8→timestamp cast kernel.
             let iso_string = nanos_to_iso8601_string(timestamp_in_nanos);
+            match iso8601 {
+                Iso8601Comparison::Lexical => {
+                    return binary_expr(ident(time_column), op, lit(iso_string));
+                }
+                Iso8601Comparison::SourceLowerBound
+                    if matches!(op, Operator::Gt | Operator::GtEq) =>
+                {
+                    // Extended dates start with YYYY-MM-DD. Compact dates of
+                    // the same year sort after any such prefix ('0' > '-').
+                    // Include the entire boundary day so that even a compact
+                    // time on an extended date reaches the local comparison.
+                    let day = iso_string
+                        .split_once('T')
+                        .map_or(iso_string.as_str(), |(day, _)| day);
+                    return binary_expr(ident(time_column), Operator::GtEq, lit(day));
+                }
+                Iso8601Comparison::Normalize | Iso8601Comparison::SourceLowerBound => {}
+            }
             // Compare the column in its extended spelling, so ISO 8601 basic
             // (compact) values such as `20251220` order the same way as
             // `2025-12-20`. Extended values pass through the rewrite unchanged.
@@ -246,6 +272,7 @@ pub fn data_type_to_timestamp_format(
 pub struct TimestampFilterConvert {
     time_column: String,
     time_format: TimestampFormat,
+    iso8601: Iso8601Comparison,
 
     /// An optional column that represents the same time as `time_column`
     /// but is used for partitioning.
@@ -274,10 +301,40 @@ impl TimestampFilterConvert {
         Self {
             time_column,
             time_format,
+            iso8601: Iso8601Comparison::Normalize,
             time_partition_column,
             time_partition_format,
             time_is_day_granular: false,
             time_partition_is_day_granular: false,
+        }
+    }
+
+    /// Use native text comparisons on engines that cannot evaluate the
+    /// compact-date rewrite. This applies to both time and partition columns.
+    #[must_use]
+    pub fn with_iso8601_rewrite(mut self, enabled: bool) -> Self {
+        self.iso8601 = if enabled {
+            Iso8601Comparison::Normalize
+        } else {
+            Iso8601Comparison::Lexical
+        };
+        self
+    }
+
+    /// For a refresh lower bound, build a source-safe superset if either
+    /// column requires local normalization. Recheck the original predicate
+    /// on the returned rows before writing them.
+    #[must_use]
+    pub fn source_lower_bound(&self) -> Option<Self> {
+        if matches!(self.iso8601, Iso8601Comparison::Normalize)
+            && (matches!(self.time_format, TimestampFormat::Iso8601)
+                || matches!(self.time_partition_format, Some(TimestampFormat::Iso8601)))
+        {
+            let mut source = self.clone();
+            source.iso8601 = Iso8601Comparison::SourceLowerBound;
+            Some(source)
+        } else {
+            None
         }
     }
 
@@ -369,6 +426,7 @@ impl TimestampFilterConvert {
             &self.time_column,
             &self.time_format,
             time.op,
+            self.iso8601,
         );
         match (&self.time_partition_column, &self.time_partition_format) {
             (Some(time_partition_column), Some(time_partition_format)) => {
@@ -377,6 +435,7 @@ impl TimestampFilterConvert {
                     time_partition_column,
                     time_partition_format,
                     time_partition.op,
+                    self.iso8601,
                 );
                 and(time_expr, time_partition_expr)
             }

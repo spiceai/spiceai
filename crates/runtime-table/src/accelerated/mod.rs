@@ -2314,10 +2314,16 @@ impl AcceleratedTable {
                 // would also block those hits on a deferred source.
                 let federated_schema = self.federated.schema();
                 let keep_spec = self.fallback_retention_keep.clone();
+                let normalize_iso8601 = keep_spec.is_some()
+                    && crate::filter_converter::normalize_iso8601(self.accelerator.as_ref());
                 let fallback_keep_filters: FallbackKeepFilters =
                     Arc::new(move || match &keep_spec {
                         Some(keep) => keep
-                            .keep_filters(&federated_schema)
+                            .keep_filters_at(
+                                &federated_schema,
+                                std::time::SystemTime::now(),
+                                normalize_iso8601,
+                            )
                             .map_err(|e| DataFusionError::Plan(e.to_string())),
                         None => Ok(Vec::new()),
                     });

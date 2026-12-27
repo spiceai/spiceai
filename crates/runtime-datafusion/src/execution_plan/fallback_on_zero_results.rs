@@ -306,6 +306,10 @@ async fn scan_fallback_plan(
     keep_filters: &[Expr],
     output_schema: SchemaRef,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    // A keep predicate can use DataFusion's compact-date rewrite. The
+    // source may accept the function but interpret its replacements
+    // differently, so evaluate retention in the local residual only.
+    let pushed = pushdown_filters(federated_provider, &scan_params.filters)?;
     let mut fallback_scan_params = if keep_filters.is_empty() {
         let mut scan_params = scan_params;
         if scan_params.projection.is_some() {
@@ -322,7 +326,7 @@ async fn scan_fallback_plan(
             .with_additional_filters(keep_filters)
     };
     let residual = fallback_scan_params.filters.clone();
-    fallback_scan_params.filters = pushdown_filters(federated_provider, &residual)?;
+    fallback_scan_params.filters = pushed;
     let plan = fallback_scan_params
         .scan_and_optimize(federated_provider, &residual)
         .await?;
