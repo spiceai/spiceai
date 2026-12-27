@@ -9019,6 +9019,8 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         /// back. Counts each setup.
         #[derive(Debug, Default)]
         struct Reopening {
+            /// The connector [`serving`] registered it under.
+            connector: String,
             unreadable: AtomicBool,
             setups: AtomicUsize,
             /// Told of each table that is built and not registered yet.
@@ -9122,15 +9124,20 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         async fn serving(
             others: Vec<spicepod::component::dataset::Dataset>,
         ) -> (Arc<crate::Runtime>, Arc<Reopening>) {
-            let reopening = Arc::new(Reopening::default());
+            // The registry is shared by every test of the process.
+            static SERVED: AtomicUsize = AtomicUsize::new(0);
+            let reopening = Arc::new(Reopening {
+                connector: format!("reopening_{}", SERVED.fetch_add(1, Ordering::Relaxed)),
+                ..Reopening::default()
+            });
             register_connector_factory(
-                "reopening",
+                &reopening.connector,
                 Arc::new(ReopeningConnectorFactory {
                     reopening: Arc::clone(&reopening),
                 }),
             )
             .await;
-            let mut dataset = spicepod_dataset("reopening:any", "orders");
+            let mut dataset = spicepod_dataset(&format!("{}:any", reopening.connector), "orders");
             dataset.acceleration = Some(spicepod::acceleration::Acceleration {
                 enabled: true,
                 ..spicepod::acceleration::Acceleration::default()
@@ -9518,7 +9525,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         /// applied, so it leaves that dataset alone.
         #[tokio::test]
         async fn a_dataset_that_stopped_reading_the_replaced_table_is_not_moved() {
-            let (runtime, _reopening) = serving(vec![
+            let (runtime, reopening) = serving(vec![
                 spicepod_dataset("localpod:orders", "edited"),
                 spicepod_dataset("localpod:orders", "reader"),
             ])
@@ -9561,7 +9568,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 let mut new_app = app.as_deref().expect("an app").clone();
                 for dataset in &mut new_app.datasets {
                     if dataset.name == "edited" {
-                        dataset.from = "reopening:any".to_string();
+                        dataset.from = format!("{}:any", reopening.connector);
                     }
                 }
                 *app = Some(Arc::new(new_app));
@@ -9827,8 +9834,8 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         /// it in place of a table built from other settings.
         #[tokio::test]
         async fn a_dataset_that_can_never_reopen_falls_back_to_a_full_reload() {
-            let (runtime, _reopening) = serving_orders().await;
-            let mut dataset = spicepod_dataset("reopening:any", "orders");
+            let (runtime, reopening) = serving_orders().await;
+            let mut dataset = spicepod_dataset(&format!("{}:any", reopening.connector), "orders");
             dataset.time_column = Some("not_in_the_source_schema".to_string());
             dataset.acceleration = Some(spicepod::acceleration::Acceleration {
                 enabled: true,
