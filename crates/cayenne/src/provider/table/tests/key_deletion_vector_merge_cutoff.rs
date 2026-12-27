@@ -80,13 +80,26 @@ impl Location {
     }
 
     async fn create(&self) -> Arc<CayenneTableProvider> {
+        self.create_with(Some(OnConflict::Upsert(ColumnReference::new(vec![
+            "id".into(),
+        ]))))
+        .await
+    }
+
+    /// A table with no `on_conflict`: an insert of new keys while it holds no
+    /// pending deletes is appended into the current snapshot.
+    async fn create_appending(&self) -> Arc<CayenneTableProvider> {
+        self.create_with(None).await
+    }
+
+    async fn create_with(&self, on_conflict: Option<OnConflict>) -> Arc<CayenneTableProvider> {
         let table = self
             .builder(self.catalog(true).await)
             .create(CreateTableOptions {
                 table_name: TABLE.into(),
                 schema: schema(),
                 primary_key: vec!["id".into()],
-                on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec!["id".into()]))),
+                on_conflict,
                 base_path: url::Url::from_file_path(&self.data)
                     .expect("data url")
                     .to_string(),
@@ -327,6 +340,25 @@ async fn a_key_inserted_again_after_a_bake_between_merged_deletes_survives_resta
     );
 }
 
+/// Append key 60 into the current snapshot. A rewrite beside datalake files
+/// rewrites only the current snapshot's own files and leaves the protected
+/// snapshots, where every upsert and every write behind a pending delete lands.
+async fn append_into_the_current_snapshot(table: &CayenneTableProvider) {
+    insert(table, &[(60, 600)]).await;
+    let current = table
+        .catalog
+        .get_snapshot_files(
+            &table.table_metadata.table_id,
+            &table.get_current_snapshot_id(),
+        )
+        .await
+        .expect("list the current snapshot's files");
+    assert!(
+        !current.is_empty(),
+        "precondition: key 60 is in the current snapshot, so the rewrite has rows to write"
+    );
+}
+
 /// How a test removes tombstones from a table with a cold tier.
 #[derive(Debug, Clone, Copy)]
 enum ColdTombstoneRemoval {
@@ -347,7 +379,10 @@ async fn checkpoint_vector_across_a_cold_cutoff(
     removal: ColdTombstoneRemoval,
 ) -> (Vec<(i64, i64)>, Vec<(i64, i64)>) {
     let location = Location::with_cold_tier();
-    let table = location.create().await;
+    let table = match removal {
+        ColdTombstoneRemoval::Clear => location.create().await,
+        ColdTombstoneRemoval::Rewrite => location.create_appending().await,
+    };
     insert(&table, &[(0, 0), (1, 10)]).await;
     let low = table
         .reserve_sequences_local(1)
@@ -358,6 +393,9 @@ async fn checkpoint_vector_across_a_cold_cutoff(
         table.promote_warm_to_cold().await.expect("promotion"),
         "precondition: the promotion moves the rows to the datalake"
     );
+    if matches!(removal, ColdTombstoneRemoval::Rewrite) {
+        append_into_the_current_snapshot(&table).await;
+    }
     let high = table
         .reserve_sequences_local(1)
         .await
@@ -383,9 +421,6 @@ async fn checkpoint_vector_across_a_cold_cutoff(
         )
         .await
         .expect("commit the checkpoint's vector");
-    if matches!(removal, ColdTombstoneRemoval::Rewrite) {
-        insert(&table, &[(60, 600)]).await;
-    }
     table.quiesce().await;
     drop(table);
     let table = location.reopen().await;
@@ -443,9 +478,10 @@ async fn a_cold_tombstone_clear_inside_a_checkpoint_vector_keeps_a_later_insert(
 async fn a_cold_capped_rewrite_inside_a_checkpoint_vector_keeps_a_later_insert() {
     let (live, recovered) =
         checkpoint_vector_across_a_cold_cutoff(ColdTombstoneRemoval::Rewrite).await;
-    assert!(
-        live.contains(&(50, 500)) && live.contains(&(60, 600)),
-        "live rows: {live:?}"
+    assert_eq!(
+        live,
+        [(0, 0), (1, 10), (2, 20), (3, 30), (50, 500), (60, 600)],
+        "live rows"
     );
     assert_eq!(recovered, live, "rows after restart");
 }
@@ -586,7 +622,7 @@ async fn a_checkpoint_during_a_cold_tombstone_clear_keeps_its_vector_whole() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_checkpoint_during_a_cold_capped_rewrite_keeps_its_vector_whole() {
     let location = Location::with_cold_tier();
-    let table = location.create().await;
+    let table = location.create_appending().await;
     insert(&table, &[(0, 0), (1, 10)]).await;
     let low = table
         .reserve_sequences_local(1)
@@ -601,7 +637,7 @@ async fn a_checkpoint_during_a_cold_capped_rewrite_keeps_its_vector_whole() {
         .reserve_sequences_local(1)
         .await
         .expect("reserve a sequence");
-    insert(&table, &[(60, 600)]).await;
+    append_into_the_current_snapshot(&table).await;
     let fence = Arc::clone(&table.listing_fence);
     let (hook, slot) = checkpoint_at_seam(&table, Some((low, high)), move || {
         fence.try_write().is_err()
@@ -638,9 +674,10 @@ async fn a_checkpoint_during_a_cold_capped_rewrite_keeps_its_vector_whole() {
         [Some(low), Some(high)],
         "the vector stays, so both of its keys stay in memory"
     );
-    assert!(
-        live.contains(&(50, 500)) && live.contains(&(60, 600)),
-        "live rows: {live:?}"
+    assert_eq!(
+        live,
+        [(0, 0), (1, 10), (2, 20), (3, 30), (50, 500), (60, 600)],
+        "live rows"
     );
     assert_eq!(recovered, live, "rows after restart");
 }
