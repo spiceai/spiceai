@@ -57,6 +57,7 @@ steps:
   - query: SELECT id FROM widest WHERE d > 0 ORDER BY id
   - query: SELECT min(d) AS lo, max(d) AS hi, count(d) AS n FROM widest
   - query: SELECT w.id FROM wide w JOIN widest x ON w.id = x.id WHERE w.d IS NOT NULL ORDER BY w.id
-  - query: SELECT id, m FROM maps ORDER BY id
+  - query: SELECT id, map_keys(m) AS k, map_values(m) AS v FROM maps ORDER BY id
+    oracle-sql: SELECT id, mapKeys(m) AS k, mapValues(m) AS v FROM maps ORDER BY id
   - query: SELECT id, d FROM neg ORDER BY id
   - query: SELECT id FROM neg WHERE d < -0.01 ORDER BY id
