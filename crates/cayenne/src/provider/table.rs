@@ -80762,7 +80762,9 @@ mod tests {
     /// the statement's predicate does not read, and in a version of a key
     /// that a later write replaced, which no scan serves. The same time in a
     /// row a scan serves still fails a statement whose predicate reads its
-    /// column.
+    /// column, and so does the same time inside a struct the predicate reads:
+    /// that statement is refused with the text of rows that cannot be read
+    /// under the current schema, and removes nothing.
     ///
     /// The cutoff of a retention period is 2020-01-01T09:30:00Z, and a row
     /// with no time is shown.
@@ -80835,8 +80837,12 @@ mod tests {
             ]))
         };
         for period in [false, true] {
-            for case in ["by id", "every row", "append"] {
-                let name = format!("unread_nested_value_{}_{period}", case.replace(' ', "_"));
+            for case in ["by id", "every row", "append", "by the struct"] {
+                let name = if case == "by the struct" {
+                    format!("read_nested_value_{period}")
+                } else {
+                    format!("unread_nested_value_{}_{period}", case.replace(' ', "_"))
+                };
                 let ctx = SessionContext::new();
                 let (mut provider, _dir) = create_cayenne_table_with_config(
                     &name,
@@ -80926,6 +80932,36 @@ mod tests {
                         let left = ids_held_in_memory(&provider);
                         if !left.is_empty() {
                             wrong.push(format!("{name}: a DELETE of every row leaves {left:?}"));
+                        }
+                    }
+                    "by the struct" => {
+                        // The predicate reads `s`, so the rows written before
+                        // the widening are read as the struct the table has
+                        // now, and id 2 holds a time that struct cannot hold.
+                        let unreadable = format!(
+                            "Data validation failed for table '{name}': In-memory rows were \
+                             written under an earlier schema that cannot be read under the \
+                             current one: Error converting record batch: Arithmetic overflow: \
+                             Overflow happened on: {TOO_FAR_SECONDS} * 1000. Set \
+                             'on_schema_change: drop_and_recreate' to rebuild the acceleration \
+                             on an incompatible schema change. See: \
+                             https://spiceai.org/docs/components/data-accelerators"
+                        );
+                        let counted = deleted(&provider, vec![col("s").is_null()]).await;
+                        if counted != Err(format!("External error: {unreadable}")) {
+                            wrong.push(format!(
+                                "{name}: DELETE WHERE s IS NULL answers {counted:?}"
+                            ));
+                        }
+                        let left = ids_held_in_memory(&provider);
+                        if left != vec![1, 2, 3] {
+                            wrong.push(format!("{name}: the refused DELETE leaves {left:?}"));
+                        }
+                        let appended = append_replacing(&provider, col("s").is_null()).await;
+                        if appended != Err(unreadable) {
+                            wrong.push(format!(
+                                "{name}: an append that replaces the rows with no struct answers {appended:?}"
+                            ));
                         }
                     }
                     _ => {
