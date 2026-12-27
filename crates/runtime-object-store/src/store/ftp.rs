@@ -325,8 +325,9 @@ impl FTPObjectStore {
             .await
             .map_err(|e| listing_error(dir_path, &e))?;
 
-        // Asked for a file, `NLST` answers with that file.
-        if matches!(list.as_slice(), [only] if only == dir_path) {
+        // Asked for a file, `NLST` answers with that file. A path without a `/` could also be
+        // the name of the directory's only entry, so it is looked up below.
+        if dir_path.contains('/') && matches!(list.as_slice(), [only] if only == dir_path) {
             return Err(generic_error(
                 STORE_NAME,
                 format!("the server did not give the size of '/{dir_path}'"),

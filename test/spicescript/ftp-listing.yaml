@@ -106,6 +106,9 @@ spicepod:
     - from: ftp://127.0.0.1/orders/
       name: brief
       params: { file_format: csv, ftp_user: brief, ftp_pass: pw, ftp_port: '${sources.ftp.port.2121}' }
+    - from: ftp://127.0.0.1/same/
+      name: same_name
+      params: { file_format: csv, ftp_user: bare, ftp_pass: pw, ftp_port: '${sources.ftp.port.2121}' }
     - from: ftp://127.0.0.1/orders/
       name: strict_loaded
       params: { file_format: csv, ftp_user: strict, ftp_pass: pw, ftp_port: '${sources.ftp.port.2121}' }
@@ -119,6 +122,9 @@ steps:
         printf 'id,amount\n1,10\n2,20\n' > /srv/orders/2026/east/a.csv
         printf 'id,amount\n3,30\n4,40\n5,50\n' > /srv/orders/2026/west/b.csv
         printf 'id,amount\n6,60\n' > /srv/orders/top.csv
+        # The only entry of the folder has the folder's own name.
+        mkdir -p /srv/same/same
+        printf 'id,amount\n8,80\n' > /srv/same/same/d.csv
   - start: {}
   - query: SELECT count(*) AS n, sum(amount) AS s FROM plain
     expect: { rows: [['6', '210']] }
@@ -128,6 +134,8 @@ steps:
     expect: { rows: [['6', '210']] }
   - query: SELECT count(*) AS n, sum(amount) AS s FROM brief
     expect: { rows: [['6', '210']] }
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM same_name
+    expect: { rows: [['1', '80']] }
   - query: SELECT count(*) AS n, sum(amount) AS s FROM strict_loaded
     expect: { rows: [['6', '210']] }
 
