@@ -6522,9 +6522,10 @@ impl DataFusion {
         matches!(
             self.cluster_config.effective_role(),
             Some(crate::config::ClusterRole::Scheduler)
-        ) && self.state_location_check.get().is_some_and(|check| {
-            crate::state_location::location_is_shared(check.location())
-        })
+        ) && self
+            .state_location_check
+            .get()
+            .is_some_and(|check| crate::state_location::location_is_shared(check.location()))
     }
 
     /// Creates `source`'s accelerator table through the engine registry. On an
