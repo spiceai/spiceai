@@ -76,7 +76,7 @@ fn should_warn_protected_snapshot_age(
         .insert_new(format!("{warning_kind}:{snapshot_id}"))
 }
 
-fn protected_snapshot_age(
+pub(super) fn protected_snapshot_age(
     warning_keys: &ParkingMutex<BoundedFifoSet>,
     snapshot_id: &str,
     now: SystemTime,

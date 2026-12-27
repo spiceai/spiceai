@@ -7191,7 +7191,9 @@ fn protected_merge_input_budget_for_pool(
 /// snapshots OLDER than this tail. The bake needs `K + 2` protected snapshots
 /// to merge a settled prefix, so `K` is capped per table to keep that floor at
 /// or below the size-tier merge's trigger — see
-/// [`CayenneTableProvider::bake_keep_recent_snapshots`].
+/// [`CayenneTableProvider::bake_keep_recent_snapshots`]. A table with fewer
+/// snapshots that no longer takes writes bakes them all — see
+/// [`CayenneTableProvider::protected_snapshots_settled`].
 const BAKE_KEEP_RECENT_SNAPSHOTS: usize = 3;
 
 /// Size below which a seq-prefix bake rewrites an input file even when it
@@ -43779,6 +43781,28 @@ impl CayenneTableProvider {
         )
     }
 
+    /// Whether the protected snapshots `ordered_ids` have settled: the newest was
+    /// written at least `compaction_trigger_snapshot_age_ms` ago. No active write
+    /// stream then makes a bake of the newest snapshots rewrite the same rows again
+    /// ([`BAKE_KEEP_RECENT_SNAPSHOTS`]), and no write may follow to push them into
+    /// the older prefix, so a bake takes them all. Never with the age trigger
+    /// disabled.
+    fn protected_snapshots_settled(&self, ordered_ids: &[String]) -> bool {
+        let Some(settled_age) = self.context.compaction_trigger_snapshot_age() else {
+            return false;
+        };
+        ordered_ids
+            .last()
+            .and_then(|newest| {
+                super::maintenance::protected_snapshot_age(
+                    &self.protected_snapshot_age_warning_keys,
+                    newest,
+                    SystemTime::now(),
+                )
+            })
+            .is_some_and(|age| age >= settled_age)
+    }
+
     async fn bake_seq_prefix_protected_snapshots_inner(
         &self,
         read_held_back: &mut bool,
@@ -43824,7 +43848,6 @@ impl CayenneTableProvider {
         }
 
         let compaction_start = std::time::Instant::now();
-        let keep_recent = self.bake_keep_recent_snapshots();
 
         // --- Phase 1: short fence read — coherent input set. ---
         // Capture the protected set, each input's deletion threshold, the live
@@ -43841,6 +43864,8 @@ impl CayenneTableProvider {
             clears_before_floor,
             deletion_snapshot,
             snapshot_at_capture,
+            settled,
+            mem_tier_empty,
         ) = {
             let _fence = self.listing_fence.read().await;
             // Captured for the Phase-3 overwrite guard (see the subset-merge
@@ -43849,8 +43874,13 @@ impl CayenneTableProvider {
             // protected map (resurrection) or pruning the fresh deletion index.
             let snapshot_at_capture = self.get_current_snapshot_id();
             let protected = self.protected_snapshots.load_full();
-            // Need at least K newest-to-keep + 2 to merge an older prefix.
-            if protected.len() < keep_recent + 2 {
+            let mut ids: Vec<String> = protected.keys().cloned().collect();
+            ids.sort();
+            // Need at least K newest-to-keep + 2 to merge an older prefix. With
+            // fewer, a settled table bakes every snapshot it has.
+            let settled = ids.len() < self.bake_keep_recent_snapshots() + 2
+                && self.protected_snapshots_settled(&ids);
+            if ids.len() < self.bake_keep_recent_snapshots() + 2 && !settled {
                 maintenance_metrics::track_compaction(
                     table_name,
                     CompactionKind::Bake,
@@ -43860,8 +43890,6 @@ impl CayenneTableProvider {
                 *read_held_back = true;
                 return Ok(false);
             }
-            let mut ids: Vec<String> = protected.keys().cloned().collect();
-            ids.sort();
             let thresholds: std::collections::HashMap<String, i64> = ids
                 .iter()
                 .map(|id| (id.clone(), protected.get(id).copied().unwrap_or(0)))
@@ -43883,11 +43911,19 @@ impl CayenneTableProvider {
                 clears_before_floor,
                 deletion_snapshot,
                 snapshot_at_capture,
+                settled,
+                self.mem_tier.is_empty(),
             )
+        };
+        let (keep_recent, min_inputs) = if settled {
+            (0, 1)
+        } else {
+            (self.bake_keep_recent_snapshots(), 2)
         };
 
         // --- Seq-prefix selection (replaces size-tier selection). ---
-        // Candidate prefix = all but the newest K (creation-/sequence-ordered).
+        // Candidate prefix = all but the newest K (creation-/sequence-ordered);
+        // K is 0 on a settled table.
         let split = ordered_ids.len() - keep_recent;
         let candidate_ids = &ordered_ids[..split];
         // Whether a delete still in the mem tier holds back a snapshot the bake
@@ -43997,7 +44033,15 @@ impl CayenneTableProvider {
         }
         *read_held_back = true;
 
-        if selected.len() < 2 {
+        // A settled table bakes again only for a deletion one of its snapshots has
+        // not applied. The index alone does not say so: it stays above the trigger
+        // while a cold file or an inline row needs its tombstones, and a bake for
+        // it would write the same rows again and again.
+        let applied_already = settled
+            && selected
+                .iter()
+                .all(|(_, threshold)| *threshold >= fence_max_delete_seq);
+        if selected.len() < min_inputs || applied_already {
             // The prefix stopped short for one of three materially different
             // reasons, and they call for different responses: an above-fence stop
             // clears itself at the next mem-tier checkpoint, a budget stop needs a
@@ -44020,15 +44064,28 @@ impl CayenneTableProvider {
                 keep_recent,
                 stopped_early = stopped_early.unwrap_or("none"),
                 max_pass_bytes = max_pass_bytes.unwrap_or(u64::MAX),
-                "Skipping seq-prefix bake: fewer than two older snapshots fit the pass memory \
-                 budget"
+                settled,
+                applied_already,
+                "Skipping seq-prefix bake: too few snapshots fit the pass memory budget, or \
+                 they hold no row a deletion still hides"
             );
             return Ok(false);
         }
         // `cutoff` is now the seq-prefix cutoff T (the max max_sequence over the
         // selected older prefix). It was raised above from `i64::MIN` by at least
         // one selected file, so it is a real sequence.
-        let prefix_cutoff = cutoff;
+        //
+        // A bake of every protected snapshot applies every tombstone up to the
+        // delete fence, so the prune may reach the ones newer than the newest file
+        // too: those of a delete no write followed. A row or a delete in the mem
+        // tier could still need one, so the tier must be empty; the gate below
+        // judges the current snapshot, and the prune stays below the cold files and
+        // the inline rows as for any bake.
+        let prefix_cutoff = if settled && selected.len() == ordered_ids.len() && mem_tier_empty {
+            cutoff.max(fence_max_delete_seq)
+        } else {
+            cutoff
+        };
 
         tracing::debug!(
             target: "cayenne::compaction",
@@ -118323,6 +118380,8 @@ mod tests {
     mod bake_isolation;
 
     mod bake_partial;
+
+    mod bake_settled_tail;
 
     mod datalake_full_rewrite;
     mod datalake_tombstone_rewrite;

@@ -1121,8 +1121,10 @@ pub struct VortexConfig {
     /// Maximum age in milliseconds of the oldest protected snapshot before
     /// snapshot-maintenance compaction is eligible to run. This bounds how long
     /// low-volume update/delete workloads can keep extra protected snapshots
-    /// attached to every scan when they do not reach the count trigger. Set to
-    /// 0 to disable the age trigger.
+    /// attached to every scan when they do not reach the count trigger. It is
+    /// also how long a primary-key table must go without a new protected snapshot
+    /// before compaction merges its newest ones, when many deleted or updated keys
+    /// are waiting. Set to 0 to disable both.
     ///
     /// Defaults to 300,000 ms (5 minutes).
     #[serde(default = "default_compaction_trigger_snapshot_age_ms")]
