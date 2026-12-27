@@ -29,18 +29,26 @@ use datafusion::datasource::TableProvider;
 use datafusion::error::Result as DFResult;
 use mysql_async::prelude::Queryable;
 use snafu::prelude::*;
+use util::single_line;
 
 use crate::{
     DESCRIPTION_METADATA_KEY, FieldMetadata, Read, RefreshableCatalogProvider,
     SOURCE_TYPE_METADATA_KEY, catalog_filter::TableSelector, metadata_enriched_table_provider,
 };
 
+const MYSQL_CONNECTOR_DOCS: &str = "https://spiceai.org/docs/components/data-connectors/mysql";
+
+/// Worded to follow the message that names the catalog, or its `Cause:`.
 #[derive(Debug, Snafu)]
 pub enum Error {
-    #[snafu(display("Failed to get connection from MySQL pool: {source}"))]
+    #[snafu(display(
+        "Failed to connect to MySQL: {source}. Check the `mysql_host`, `mysql_tcp_port`, `mysql_user`, `mysql_pass` and `mysql_sslmode` parameters, or `mysql_connection_string`, and that the server is reachable from Spice. Docs: {MYSQL_CONNECTOR_DOCS}"
+    ))]
     ConnectionFailed { source: mysql_async::Error },
 
-    #[snafu(display("Failed to execute MySQL query: {source}"))]
+    #[snafu(display(
+        "Failed to read the databases, tables and columns MySQL lists in `information_schema`: {source}. Check that the server is still reachable from Spice. Docs: {MYSQL_CONNECTOR_DOCS}"
+    ))]
     QueryFailed { source: mysql_async::Error },
 }
 
@@ -76,6 +84,7 @@ type CommentMap = HashMap<String, TableComments>;
 /// A catalog provider for `MySQL` that discovers schemas and tables
 /// by querying `information_schema`.
 pub struct MySQLCatalogProvider {
+    catalog_name: String,
     pool: mysql_async::Pool,
     table_creator: Arc<dyn Read>,
     schemas: RwLock<HashMap<String, Arc<MySQLSchemaProvider>>>,
@@ -92,11 +101,13 @@ impl std::fmt::Debug for MySQLCatalogProvider {
 impl MySQLCatalogProvider {
     #[must_use]
     pub fn new(
+        catalog_name: String,
         pool: mysql_async::Pool,
         table_creator: Arc<dyn Read>,
         selector: TableSelector,
     ) -> Self {
         Self {
+            catalog_name,
             pool,
             table_creator,
             schemas: RwLock::new(HashMap::new()),
@@ -110,6 +121,7 @@ impl MySQLCatalogProvider {
         let mut schemas = HashMap::new();
         for schema_name in schema_names {
             let schema_provider = MySQLSchemaProvider::new(
+                self.catalog_name.clone(),
                 self.pool.clone(),
                 schema_name.clone(),
                 Arc::clone(&self.table_creator),
@@ -177,6 +189,7 @@ impl RefreshableCatalogProvider for MySQLCatalogProvider {
 
 /// A schema provider for `MySQL` that discovers tables within a schema.
 pub struct MySQLSchemaProvider {
+    catalog_name: String,
     pool: mysql_async::Pool,
     schema_name: String,
     table_creator: Arc<dyn Read>,
@@ -195,12 +208,14 @@ impl std::fmt::Debug for MySQLSchemaProvider {
 impl MySQLSchemaProvider {
     #[must_use]
     pub fn new(
+        catalog_name: String,
         pool: mysql_async::Pool,
         schema_name: String,
         table_creator: Arc<dyn Read>,
         selector: TableSelector,
     ) -> Self {
         Self {
+            catalog_name,
             pool,
             schema_name,
             table_creator,
@@ -215,9 +230,8 @@ impl MySQLSchemaProvider {
             Ok(comments) => comments,
             Err(error) => {
                 tracing::warn!(
-                    schema = %self.schema_name,
-                    error = %error,
-                    "Failed to query MySQL comments for schema, continuing without comment metadata"
+                    "{}",
+                    descriptions_warning(&self.catalog_name, &self.schema_name, &error.to_string())
                 );
                 HashMap::new()
             }
@@ -237,7 +251,7 @@ impl MySQLSchemaProvider {
             let escaped_schema = self.schema_name.replace('`', "``");
             let escaped_table = table_name.replace('`', "``");
             let quoted_path = format!("`{escaped_schema}`.`{escaped_table}`");
-            let table_ref: TableReference = quoted_path.clone().into();
+            let table_ref: TableReference = quoted_path.into();
 
             match self.table_creator.table_provider(table_ref).await {
                 Ok(provider) => {
@@ -248,10 +262,13 @@ impl MySQLSchemaProvider {
                 }
                 Err(e) => {
                     tracing::warn!(
-                        schema = %self.schema_name,
-                        table = %table_name,
-                        error = %e,
-                        "Failed to create table provider for MySQL table {quoted_path}, skipping"
+                        "{}",
+                        table_skipped_warning(
+                            &self.catalog_name,
+                            &self.schema_name,
+                            &table_name,
+                            &e.to_string()
+                        )
                     );
                 }
             }
@@ -334,6 +351,22 @@ impl MySQLSchemaProvider {
 
         Ok(comments_by_table)
     }
+}
+
+/// The one-line report for a table or view that was selected but could not be loaded.
+fn table_skipped_warning(catalog: &str, database: &str, table: &str, cause: &str) -> String {
+    let cause = single_line(cause);
+    format!(
+        "MySQL catalog '{catalog}' failed to load table '{database}.{table}', so it is absent from the catalog and queries against '{catalog}.{database}.{table}' will not resolve. It is retried on the next refresh. Cause: {cause}. Check that the MySQL user can read the table, that a view still refers to tables that exist, and that its column types are supported. To leave it out, add it to the catalog's `exclude` patterns. Docs: {MYSQL_CONNECTOR_DOCS}"
+    )
+}
+
+/// The one-line report for a database whose tables loaded without their comments and column types.
+fn descriptions_warning(catalog: &str, database: &str, cause: &str) -> String {
+    let cause = single_line(cause);
+    format!(
+        "MySQL catalog '{catalog}' failed to read the comments and column types of the tables in database '{database}', so the tables can be queried but the descriptions defined in MySQL are missing from them. They are read again on the next refresh. Cause: {cause}"
+    )
 }
 
 fn provider_with_comments(
@@ -430,5 +463,54 @@ impl SchemaProvider for MySQLSchemaProvider {
             Err(e) => e.into_inner(),
         };
         guard.contains_key(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_skipped_warning_names_the_table_the_effect_and_the_fix() {
+        assert_eq!(
+            table_skipped_warning(
+                "my",
+                "sales",
+                "Order Lines",
+                "ERROR 1356 (HY000):\nView 'sales.v' references invalid table(s)"
+            ),
+            "MySQL catalog 'my' failed to load table 'sales.Order Lines', so it is absent from the catalog and queries against 'my.sales.Order Lines' will not resolve. It is retried on the next refresh. Cause: ERROR 1356 (HY000): View 'sales.v' references invalid table(s). Check that the MySQL user can read the table, that a view still refers to tables that exist, and that its column types are supported. To leave it out, add it to the catalog's `exclude` patterns. Docs: https://spiceai.org/docs/components/data-connectors/mysql"
+        );
+    }
+
+    #[test]
+    fn descriptions_warning_says_the_tables_still_answer() {
+        assert_eq!(
+            descriptions_warning("my", "sales", "connection\nclosed"),
+            "MySQL catalog 'my' failed to read the comments and column types of the tables in database 'sales', so the tables can be queried but the descriptions defined in MySQL are missing from them. They are read again on the next refresh. Cause: connection closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_server_is_reported_with_the_parameters_to_check() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds a free port");
+        let port = listener.local_addr().expect("has an address").port();
+        drop(listener);
+        let pool = mysql_async::Pool::new(
+            mysql_async::Opts::from_url(&format!("mysql://u:secret@127.0.0.1:{port}/app"))
+                .expect("valid URL"),
+        );
+        let error = pool
+            .get_conn()
+            .await
+            .context(ConnectionFailedSnafu)
+            .expect_err("nothing listens on the port")
+            .to_string();
+        assert!(error.starts_with("Failed to connect to MySQL: "), "{error}");
+        assert!(
+            error.ends_with(". Check the `mysql_host`, `mysql_tcp_port`, `mysql_user`, `mysql_pass` and `mysql_sslmode` parameters, or `mysql_connection_string`, and that the server is reachable from Spice. Docs: https://spiceai.org/docs/components/data-connectors/mysql"),
+            "{error}"
+        );
+        assert!(!error.contains("secret"), "{error}");
     }
 }
