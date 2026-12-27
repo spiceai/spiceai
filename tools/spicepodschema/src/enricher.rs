@@ -19,7 +19,7 @@ limitations under the License.
 use crate::collector::{CatalogConnectorSchema, ConnectorSchema, ModelSourceSchema};
 use crate::transform::{connector_params_to_schema, to_pascal_case};
 use schemars::Schema;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use spicepod::acceleration::DEFAULT_ENGINE;
 
 /// Enriches the root schema with connector-specific parameter definitions.
@@ -935,6 +935,7 @@ fn update_model_to_use_conditional_schemas(
 
             let mut if_obj = Map::new();
             if_obj.insert("properties".to_string(), Value::Object(if_props));
+            if_obj.insert("required".to_string(), json!(["from"]));
 
             // Build the "then" clause - reference the model-specific schema
             let mut then_ref = Map::new();
@@ -957,7 +958,20 @@ fn update_model_to_use_conditional_schemas(
     defs_obj.insert("GenericModel".to_string(), generic_model);
 
     // Create base model schema
-    let base_model = create_base_model_schema(defs_obj.get("Model"));
+    let mut base_model = create_base_model_schema(defs_obj.get("Model"));
+    if let Some(worker) = defs_obj.get_mut("Worker") {
+        let text = json!({"type":"string","pattern":r"\S"});
+        worker["oneOf"] = json!([
+            {"required":["sql"],"properties":{"sql":{"type":"string"}},"not":{"required":["model"]}},
+            {"required":["model","cron","params"],"not":{"required":["sql"]},
+             "properties":{"model":text,"cron":text,"params":{"type":"object","required":["prompt"],"properties":{"prompt":text}}}}
+        ]);
+    }
+    let source = json!([{"required": ["from"]}, {"required": ["route"]}]);
+    base_model["oneOf"] = source.clone();
+    if let Some(embeddings) = defs_obj.get_mut("Embeddings") {
+        embeddings["oneOf"] = source;
+    }
 
     // Build allOf array: base schema + all conditionals
     let mut all_of: Vec<Value> = vec![base_model];
@@ -968,7 +982,8 @@ fn update_model_to_use_conditional_schemas(
     new_model.insert(
         "description".to_string(),
         Value::String(
-            "A model definition. The params field is validated based on the model source type specified in 'from'.".to_string()
+            "Set from for a model source or route to distribute requests across models."
+                .to_string(),
         ),
     );
     new_model.insert("allOf".to_string(), Value::Array(all_of));
@@ -983,7 +998,6 @@ fn create_base_model_schema(base_schema: Option<&Value>) -> Value {
 
     let mut properties = Map::new();
 
-    // from field - required string
     let mut from_schema = Map::new();
     from_schema.insert("type".to_string(), Value::String("string".to_string()));
     from_schema.insert(
@@ -1013,13 +1027,7 @@ fn create_base_model_schema(base_schema: Option<&Value>) -> Value {
     }
 
     schema.insert("properties".to_string(), Value::Object(properties));
-    schema.insert(
-        "required".to_string(),
-        Value::Array(vec![
-            Value::String("from".to_string()),
-            Value::String("name".to_string()),
-        ]),
-    );
+    schema.insert("required".to_string(), json!(["name"]));
 
     Value::Object(schema)
 }
@@ -1352,6 +1360,32 @@ mod tests {
     #[derive(serde::Serialize, schemars::JsonSchema)]
     struct TestSchema {
         name: String,
+    }
+
+    #[test]
+    fn model_routes_do_not_require_a_provider() {
+        let mut root = schema_for!(spicepod::spec::SpicepodDefinition);
+        let source = ModelSourceSchema {
+            name: "openai",
+            prefix: "openai",
+            parameters: &[],
+        };
+        enrich_params_schema(&mut root, &[], &[], &[], &[source]);
+        let defs = &root.as_object().expect("schema")["$defs"];
+        let model = &defs["Model"]["allOf"];
+        for component in [&model[0], &defs["Embeddings"]] {
+            assert_eq!(component["required"], json!(["name"]));
+            assert_eq!(
+                component["oneOf"],
+                json!([{"required": ["from"]}, {"required": ["route"]}])
+            );
+            assert_eq!(
+                component["properties"]["route"]["$ref"],
+                "#/$defs/ModelRoute"
+            );
+        }
+        assert_eq!(model[1]["if"]["required"], json!(["from"]));
+        assert_eq!(defs["ModelRoute"]["properties"]["targets"]["minItems"], 1);
     }
 
     #[test]
