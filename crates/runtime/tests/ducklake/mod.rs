@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use crate::utils::{register_test_connectors, runtime_ready_check, test_request_context};
 use crate::{configure_test_datafusion, init_tracing};
-use adbc_core::Database as _;
+use adbc_core::{Connection as _, Database as _, Statement as _};
 use app::AppBuilder;
 use arrow::array::RecordBatch;
 use data_components::adbc_helpers::{
@@ -597,6 +597,137 @@ async fn run_write(rt: &Runtime, sql: &str) -> Result<Vec<RecordBatch>, anyhow::
         .try_collect()
         .await
         .map_err(|e| anyhow::anyhow!("`{sql}` failed: {e}"))
+}
+
+/// Two writable datasets and a catalog on one lake whose metadata is a local
+/// file. `DuckDB` corrupts a file that two of its databases open in one
+/// process, so every connector must write through the same one: each sees the
+/// others' rows, and `DuckDB` can still open the lake afterwards.
+#[tokio::test]
+async fn ducklake_connectors_on_one_local_lake_keep_every_write() -> Result<(), anyhow::Error> {
+    const WRITES: usize = 10;
+
+    let _tracing = init_tracing(Some("runtime=DEBUG,data_components=DEBUG"));
+    register_test_connectors().await;
+
+    let tmp_dir = TempDir::new()?;
+    let metadata_file = tmp_dir.path().join("test_shared.ducklake");
+    let metadata_path = metadata_file.display().to_string();
+    let data_path = tmp_dir.path().join("data_shared").display().to_string();
+    std::fs::create_dir_all(&data_path)?;
+
+    bootstrap_ducklake_async(metadata_path.clone(), data_path.clone()).await;
+
+    test_request_context()
+        .scope(async {
+            // The second dataset names the same file another way, and asks for
+            // the lake under another name.
+            let link = tmp_dir.path().join("link.ducklake");
+            std::os::unix::fs::symlink(&metadata_file, &link)?;
+            let dataset = |table: &str, name: &str, params: &[(&str, String)]| {
+                let mut dataset = Dataset::new(format!("ducklake:main.{table}"), name.to_string());
+                dataset.params = Some(Params::from_string_map(
+                    params
+                        .iter()
+                        .map(|(key, value)| ((*key).to_string(), value.clone()))
+                        .collect(),
+                ));
+                dataset.access = AccessMode::ReadWrite;
+                dataset
+            };
+            let mut catalog = Catalog::new("ducklake".to_string(), "lake".to_string());
+            catalog.access = AccessMode::ReadWrite;
+            catalog.params = Some(make_ducklake_catalog_params(&metadata_path));
+
+            let app = AppBuilder::new("ducklake_shared_lake_test")
+                .with_dataset(dataset(
+                    "orders",
+                    "my_orders",
+                    &[("ducklake_connection_string", metadata_path.clone())],
+                ))
+                .with_dataset(dataset(
+                    "customers",
+                    "my_customers",
+                    &[
+                        ("ducklake_connection_string", link.display().to_string()),
+                        ("ducklake_name", "other_name".to_string()),
+                    ],
+                ))
+                .with_catalog(catalog)
+                .build();
+
+            configure_test_datafusion();
+            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            let cloned_rt = Arc::clone(&rt);
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_mins(1)) => {
+                    panic!("Timeout waiting for components to load");
+                }
+                () = cloned_rt.load_components() => {}
+            }
+            runtime_ready_check(&rt).await;
+
+            for i in 0..WRITES {
+                let id = 100 + i;
+                run_write(&rt, &format!("INSERT INTO my_orders VALUES ({id}, 10, 1.0)")).await?;
+                run_write(&rt, &format!("INSERT INTO my_customers VALUES ({id}, 'c{id}')")).await?;
+                run_write(
+                    &rt,
+                    &format!("INSERT INTO lake.main.products VALUES ({id}, 'p{id}', 2.0)"),
+                )
+                .await?;
+            }
+
+            // Each table is read through a connector that did not write it.
+            // The lake starts with 3 orders, 2 customers and 2 products.
+            let counts = run_write(
+                &rt,
+                "SELECT (SELECT count(*) FROM lake.main.orders) AS orders, (SELECT count(*) FROM lake.main.customers) AS customers, (SELECT count(*) FROM lake.main.products) AS products",
+            )
+            .await?;
+            let expected = [
+                "+--------+-----------+----------+",
+                "| orders | customers | products |",
+                "+--------+-----------+----------+",
+                "| 13     | 12        | 12       |",
+                "+--------+-----------+----------+",
+            ];
+            assert_batches_eq!(&expected, &counts);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+
+    // `DuckDB` alone reads the lake as Spice left it, from a copy: this process
+    // still has the original open.
+    let copy = tmp_dir.path().join("copy.ducklake");
+    std::fs::copy(&metadata_file, &copy)?;
+    let wal = tmp_dir.path().join("test_shared.ducklake.wal");
+    if wal.exists() {
+        std::fs::copy(&wal, tmp_dir.path().join("copy.ducklake.wal"))?;
+    }
+    let copy_path = copy.display().to_string();
+    let rows = tokio::task::spawn_blocking(move || -> Result<Vec<String>, anyhow::Error> {
+        let (_database, mut db) = attach_ducklake("test_lake", &copy_path, &data_path);
+        let mut statement = db.new_statement()?;
+        statement.set_sql_query(
+            "SELECT concat_ws(',', (SELECT count(*) FROM test_lake.main.orders), (SELECT count(*) FROM test_lake.main.customers), (SELECT count(*) FROM test_lake.main.products))",
+        )?;
+        let mut rows = Vec::new();
+        for batch in statement.execute()? {
+            let batch = batch?;
+            let column = arrow::compute::cast(batch.column(0), &arrow::datatypes::DataType::Utf8)?;
+            rows.extend(
+                arrow::array::AsArray::as_string::<i32>(column.as_ref())
+                    .iter()
+                    .flatten()
+                    .map(ToString::to_string),
+            );
+        }
+        Ok(rows)
+    })
+    .await??;
+    assert_eq!(rows, ["13,12,12"]);
+    Ok(())
 }
 
 /// Tests the write path of a standalone `DuckLake` dataset beyond a single

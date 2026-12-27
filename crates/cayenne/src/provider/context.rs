@@ -135,7 +135,7 @@ pub struct CayenneContext {
     /// Rows the deletion index's last reclaim removed per tombstone, which scales
     /// both deletion-index triggers (see [`super::deletion_yield`]).
     deletion_index_yield: super::deletion_yield::DeletionIndexYield,
-    /// Key deletion vectors the table's metastore holds, as the last compaction
+    /// Key deletion vectors a whole-table rewrite can clear, as the last compaction
     /// trigger counted them; `0` until the first count. Read by the whole-table
     /// reclaim of a key-delete table (see `deletion_vector_reclaim_decision`).
     key_deletion_vector_files: std::sync::atomic::AtomicUsize,
@@ -777,14 +777,14 @@ impl CayenneContext {
             .scale_trigger(self.configured_deletion_index_trigger())
     }
 
-    /// Key deletion vectors the metastore held at the last count.
+    /// Key deletion vectors a whole-table rewrite could clear at the last count.
     #[must_use]
     pub(crate) fn key_deletion_vector_files(&self) -> usize {
         self.key_deletion_vector_files
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Record how many key deletion vectors the metastore holds.
+    /// Record how many key deletion vectors a whole-table rewrite can clear.
     pub(crate) fn set_key_deletion_vector_files(&self, files: usize) {
         self.key_deletion_vector_files
             .store(files, std::sync::atomic::Ordering::Release);

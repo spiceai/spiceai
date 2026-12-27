@@ -184,7 +184,7 @@ impl CayenneTransaction {
         if t.stage.is_some() {
             return None;
         }
-        Some(t.token)
+        Some(t.token.clone())
     }
 
     /// Register the staged write for `table_id`, after the write path staged it.
@@ -334,6 +334,7 @@ impl CayenneTransaction {
                 if !p.token.staging_clean()
                     || p.provider.transaction_has_conflict(
                         p.token.stage_seq(),
+                        p.token.began(),
                         &p.footprint,
                         !p.footprint_incomplete,
                         write_set,

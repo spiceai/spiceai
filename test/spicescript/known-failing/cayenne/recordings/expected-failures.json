@@ -1318,5 +1318,81 @@
       "signature": "2 log problems in <path>",
       "group": "cayenne"
     }
+  ],
+  "object-native-writer-paused-in-publication": [
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_head]",
+      "who": "b",
+      "key": "query: SELECT count(*) AS n FROM orders WHERE o_id BETWEEN 5001 AND 5100",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"0\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_head]",
+      "who": "b",
+      "key": "assert-status: {\"dataset\":\"orders\",\"fields\":{\"writer\":\"${instances.b.id}\"}}",
+      "kind": "status",
+      "signature": "expected `writer` to be '<instance>', saw {\"acceleration_enabled\":true,\"from\":\"postgres:public.orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"}",
+      "group": "cayenne"
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_head]",
+      "who": "b",
+      "key": "assert-log: {\"lacks\":[\"holds its writer lease but could not take the dataset over\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "cayenne",
+      "with": {
+        "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*/orders-[^/]*/head': local writes remained busy\"]}",
+        "capture": "(?m)^ +(\\S+Z .*)$",
+        "cause-capture": "(?m)^ +(\\S+Z .*)$"
+      }
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_head]",
+      "who": "b",
+      "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*/orders-[^/]*/head': local writes remained busy\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "cayenne"
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_timestamps]",
+      "who": "b",
+      "key": "query: SELECT count(*) AS n FROM orders WHERE o_id BETWEEN 5001 AND 5100",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"0\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_timestamps]",
+      "who": "b",
+      "key": "assert-status: {\"dataset\":\"orders\",\"fields\":{\"writer\":\"${instances.b.id}\"}}",
+      "kind": "status",
+      "signature": "expected `writer` to be '<instance>', saw {\"acceleration_enabled\":true,\"from\":\"postgres:public.orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"}",
+      "group": "cayenne"
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_timestamps]",
+      "who": "b",
+      "key": "assert-log: {\"lacks\":[\"holds its writer lease but could not take the dataset over\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "cayenne",
+      "with": {
+        "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*/orders-[^/]*/[^/]*': local writes remained busy\"]}",
+        "capture": "(?m)^ +(\\S+Z .*)$",
+        "cause-capture": "(?m)^ +(\\S+Z .*)$"
+      }
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_timestamps]",
+      "who": "b",
+      "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*/orders-[^/]*/[^/]*': local writes remained busy\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "cayenne"
+    }
   ]
 }
