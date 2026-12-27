@@ -1471,10 +1471,13 @@ async fn a_recovery_publish_in_progress_holds_the_release_of_files_it_read() {
             })
         })
     });
-    provider
-        .publish_recovered_protected_snapshots()
-        .await
-        .expect("publish the recovered protected snapshots");
+    {
+        let _writer = provider.write_lock().lock().await;
+        provider
+            .publish_recovered_protected_snapshots()
+            .await
+            .expect("publish the recovered protected snapshots");
+    }
     let (paths, before, during) = seen
         .lock()
         .take()
@@ -1533,10 +1536,13 @@ async fn a_recovery_publish_overtaken_by_a_merge_keeps_every_row_readable() {
             })
         })
     });
-    provider
-        .publish_recovered_protected_snapshots()
-        .await
-        .expect("publish the recovered protected snapshots");
+    {
+        let _writer = provider.write_lock().lock().await;
+        provider
+            .publish_recovered_protected_snapshots()
+            .await
+            .expect("publish the recovered protected snapshots");
+    }
     let retired = retired
         .lock()
         .take()
