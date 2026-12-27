@@ -5278,3 +5278,191 @@ async fn a_sort_spills_although_another_operator_takes_the_memory_it_frees() {
     assert!(pool.was_full(), "the sort fills the pool");
     assert!(spills > 0, "the sort spills");
 }
+
+/// spiceai/datafusion#384. A correlated aggregate subquery can have its join key inside a
+/// `CASE`. The key becomes a join key, and the `CASE` still decides which rows are cast.
+/// The rows are those of `DuckDB`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aggregate_subquery_with_its_join_key_inside_a_case_answers() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE case_o(k INT) AS VALUES (1), (2), (3), (NULL)",
+            "CREATE TABLE case_i(k INT, v INT, s VARCHAR) AS VALUES \
+             (1, 10, '10'), (1, NULL, 'x'), (1, 5, '7'), (2, NULL, 'x'), (2, -1, 'y'), \
+             (3, -4, '4'), (3, 8, '8'), (NULL, 20, '20')",
+        ],
+    )
+    .await;
+    for (subquery, expected) in [
+        (
+            "SELECT count(*) FROM case_i i WHERE CASE WHEN i.v > 0 THEN i.k = o.k ELSE false END",
+            ["1,2", "2,0", "3,1", "NULL,0"],
+        ),
+        (
+            "SELECT sum(i.v) FROM case_i i WHERE CASE WHEN i.v <= 0 THEN false ELSE i.k = o.k END",
+            ["1,15", "2,NULL", "3,8", "NULL,NULL"],
+        ),
+        (
+            "SELECT count(*) FROM case_i i WHERE CASE WHEN i.v > 0 AND i.s <> 'x' \
+             THEN i.k = o.k AND CAST(i.s AS INT) > 7 ELSE false END",
+            ["1,1", "2,0", "3,1", "NULL,0"],
+        ),
+    ] {
+        let sql = format!("SELECT k, ({subquery}) FROM case_o o");
+        assert_eq!(
+            sorted_answer(&ctx, &sql).await,
+            Ok(owned(&expected)),
+            "{sql}"
+        );
+    }
+}
+
+/// apache/datafusion#26634. A cast, or a division, that a `CASE` protects stays in the filter
+/// of a nested loop join. Below the join it would run for every row and fail. The rows are
+/// those of `DuckDB`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_case_in_a_nested_loop_join_protects_its_branches() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE guard_o(k INT) AS VALUES (1), (2), (3), (NULL)",
+            "CREATE TABLE guard_i(n INT, s VARCHAR) AS VALUES \
+             (2, '1'), (0, 'x'), (5, '3'), (0, 'y'), (NULL, NULL)",
+        ],
+    )
+    .await;
+    let cast = "CASE WHEN i.s = 'x' OR i.s = 'y' THEN false ELSE CAST(i.s AS INT) = o.k END";
+    for (sql, expected) in [
+        (
+            format!("SELECT o.k, i.s FROM guard_o o LEFT JOIN guard_i i ON {cast}"),
+            &["1,1", "2,NULL", "3,3", "NULL,NULL"][..],
+        ),
+        (
+            format!(
+                "SELECT o.k FROM guard_o o WHERE EXISTS (SELECT 1 FROM guard_i i WHERE {cast})"
+            ),
+            &["1", "3"][..],
+        ),
+        (
+            "SELECT o.k, i.s FROM guard_o o JOIN guard_i i \
+             ON CASE WHEN i.n = 0 THEN false ELSE 10 / i.n > o.k END"
+                .to_string(),
+            &["1,1", "1,3", "2,1", "3,1"][..],
+        ),
+    ] {
+        assert_eq!(
+            sorted_answer(&ctx, &sql).await,
+            Ok(owned(expected)),
+            "{sql}"
+        );
+    }
+}
+
+/// apache/datafusion#27597. The unique key of a grouped subquery stays on its own column in
+/// the outer query. `ORDER BY` drops the sort keys after a unique column, here after `c`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unique_key_stays_on_its_column_when_the_columns_change_places() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &["CREATE TABLE moved_key(k INT) AS VALUES \
+           (7), (3), (5), (1), (3), (5), (1), (7), (2), (2), (2)"],
+    )
+    .await;
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT c, k FROM (SELECT k, count(*) AS c FROM moved_key GROUP BY k \
+             ORDER BY c LIMIT 10) ORDER BY c, k"
+        )
+        .await,
+        Ok(owned(&["2,1", "2,3", "2,5", "2,7", "3,2"]))
+    );
+}
+
+/// apache/datafusion#27620. Rows with a NULL in a column of a `UNIQUE` constraint can be equal
+/// in all its columns, so the sort keys after them count.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nullable_unique_constraint_does_not_end_the_sort_keys() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let file = dir.path().join("unique.csv");
+    std::fs::write(&file, "1,,0,2\n1,,0,1\n").expect("write the file");
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[&format!(
+            "CREATE EXTERNAL TABLE nullable_unique \
+             (a INT NOT NULL, b INT, c INT NOT NULL, v INT NOT NULL, UNIQUE (a, b)) \
+             STORED AS CSV WITH ORDER (a ASC, b ASC, c ASC) LOCATION '{}' \
+             OPTIONS ('format.has_header' 'false')",
+            file.display()
+        )],
+    )
+    .await;
+    for sql in [
+        "SELECT v FROM nullable_unique ORDER BY a, b, c, v",
+        "SELECT v FROM (SELECT v, row_number() OVER (ORDER BY a, b, c, v) AS n \
+         FROM nullable_unique) ORDER BY n",
+    ] {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(&["1", "2"])), "{sql}");
+    }
+}
+
+/// spiceai/datafusion#382. Two `LATERAL` calls of a table function with other arguments have
+/// other plans. The results cache is keyed by the plan, so with equal plans it would answer
+/// one call with the rows of the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn lateral_calls_with_other_arguments_have_other_plans() {
+    let ctx = spice_session(|_| {});
+    let plan = async |end: i32| {
+        let sql = format!("SELECT g.value FROM LATERAL generate_series(1, {end}) AS g");
+        let state = ctx.state();
+        state
+            .create_logical_plan(&sql)
+            .await
+            .expect("plan the call")
+    };
+    assert_eq!(plan(2).await, plan(2).await);
+    assert_ne!(plan(2).await, plan(3).await);
+}
+
+/// spiceai/datafusion#376. An aggregate over input that is sorted by some of its keys declares
+/// that order for its groups, also when it spills. The plan has no sort, so in another order
+/// the `LIMIT` takes the wrong groups. `a` is equal to `b`, and its order is known.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aggregate_that_spills_keeps_the_order_of_its_groups() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let file = dir.path().join("ordered.csv");
+    // `a` and `b` go down from 2 to 1, and `k` goes from 9999 to 0 within each `a`.
+    let rows: String = (0..20_000)
+        .map(|row| (2 - row / 10_000, 9_999 - row % 10_000))
+        .map(|(a, k)| format!("{a},{a},{k}\n"))
+        .collect();
+    std::fs::write(&file, rows).expect("write the file");
+    let ctx = spice_session(|config| {
+        let execution = &mut config.options_mut().execution;
+        execution.target_partitions = 1;
+        execution.batch_size =
+            datafusion::config::ConfigNonZeroUsize::try_new(128).expect("not zero");
+    });
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "CREATE EXTERNAL TABLE ordered_groups(a INT, b INT, k BIGINT) STORED AS CSV \
+                 WITH ORDER (a DESC) LOCATION '{}' OPTIONS ('format.has_header' 'false')",
+                file.display()
+            ),
+            "SET datafusion.runtime.memory_limit = '500K'",
+        ],
+    )
+    .await;
+    let sql = "SELECT a, count(*) FROM ordered_groups WHERE a = b GROUP BY k, a, b \
+               ORDER BY a DESC LIMIT 3";
+    let (groups, spills) = answer_and_spills(&ctx, sql).await;
+    assert_eq!(groups, Ok(owned(&["2,1", "2,1", "2,1"])));
+    assert!(spills > 0, "the aggregate spills");
+}
