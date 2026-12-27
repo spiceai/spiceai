@@ -52,7 +52,13 @@ pub(crate) type SharedCheck = Arc<std::sync::OnceLock<Arc<StateLocationCheck>>>;
 /// A `file://` location names a path on each node's own filesystem, which need
 /// not be one disk, so each executor keeps its own copy.
 pub(crate) fn executors_share_location(state: &RuntimeState) -> bool {
-    url::Url::parse(&state.location).is_ok_and(|location| location.scheme() != "file")
+    location_is_shared(&state.location)
+}
+
+/// Whether `location` is an object store rather than a `file://` path
+/// ([`executors_share_location`]).
+pub(crate) fn location_is_shared(location: &str) -> bool {
+    url::Url::parse(location).is_ok_and(|location| location.scheme() != "file")
 }
 
 /// Installs and starts the check of `state` on a cluster executor, which is built
