@@ -197,13 +197,19 @@ impl WriteAdmission {
     /// while a write it admitted still runs, which the take-over waits for.
     /// Once a closed admission has no write left, it lets no change through.
     fn enter_change(self: &Arc<Self>) -> Option<ChangeGuard> {
+        let change = self.enter_change_that_keeps_rows()?;
+        self.mark_replaced();
+        Some(change)
+    }
+
+    /// [`Self::enter_change`], for a change that leaves the rows of the table as
+    /// they are, so an instance this one takes over from may still serve them.
+    fn enter_change_that_keeps_rows(self: &Arc<Self>) -> Option<ChangeGuard> {
         let mut state = self.state.lock();
         if state.closed && state.writes == 0 {
             return None;
         }
         state.changes += 1;
-        drop(state);
-        self.mark_replaced();
         Some(ChangeGuard {
             admission: Arc::clone(self),
         })
@@ -656,8 +662,15 @@ impl MetadataCatalog for FencedCatalog {
         self.inner.list_table_names().await
     }
 
+    // A reload creates the table again. For one the catalog holds that stores at
+    // most its settings and a wider schema.
     async fn create_table(&self, options: CreateTableOptions) -> CatalogResult<String> {
-        let _change = self.admit_change()?;
+        let _change = self
+            .admission
+            .enter_change_that_keeps_rows()
+            .ok_or_else(|| CatalogError::TableReloaded {
+                table_name: self.table_name.to_string(),
+            })?;
         self.inner.create_table(options).await
     }
 
@@ -1645,6 +1658,7 @@ mod tests {
             assert!(!first.is_closed(), "{what}: before");
             let opening = hand_over.take_over(&second).await;
             assert!(first.is_closed(), "{what}: taken over");
+            drop(second.enter_change_that_keeps_rows().expect("a change"));
             assert!(!first.is_replaced(), "{what}: taken over");
             act(&second, opening);
             assert!(first.is_replaced(), "{what}: after");

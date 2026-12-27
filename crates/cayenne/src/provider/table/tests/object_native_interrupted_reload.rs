@@ -55,6 +55,27 @@ fn builder(
     })
 }
 
+fn options(data_url: &str) -> CreateTableOptions {
+    CreateTableOptions {
+        table_name: TABLE.to_string(),
+        schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        primary_key: vec!["id".to_string()],
+        on_conflict: Some(OnConflict::Upsert(
+            datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                "id".to_string(),
+            ]),
+        )),
+        base_path: data_url.to_string(),
+        partition_column: None,
+        vortex_config: VortexConfig {
+            cdc_durability: crate::metadata::CdcDurability::File,
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            compaction_background_interval_ms: 0,
+            ..VortexConfig::default()
+        },
+    }
+}
+
 fn session_of(table: &Arc<CayenneTableProvider>) -> SessionContext {
     let session = SessionContext::new();
     session
@@ -127,12 +148,16 @@ struct Original {
 }
 
 impl Original {
-    async fn open_replacement(&self) -> Result<CayenneTableProvider> {
+    fn replacement(&self) -> CayenneTableProviderBuilder {
+        builder(&self.bucket, &self.catalog, &self.data_url)
+            .with_snapshot_dir_pins(self.table.snapshot_dir_pins())
+    }
+
+    /// As a reload of the dataset does: it creates the table again.
+    async fn open_replacement(&self) -> CatalogResult<CayenneTableProvider> {
         in_time(
             "opening the replacement",
-            builder(&self.bucket, &self.catalog, &self.data_url)
-                .with_snapshot_dir_pins(self.table.snapshot_dir_pins())
-                .open(TABLE),
+            self.replacement().create(options(&self.data_url)),
         )
         .await
     }
@@ -177,24 +202,7 @@ async fn original() -> Original {
         new_dataset_folder(TABLE)
     );
     let table = builder(&bucket, &catalog, &data_url)
-        .create(CreateTableOptions {
-            table_name: TABLE.to_string(),
-            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
-            primary_key: vec!["id".to_string()],
-            on_conflict: Some(OnConflict::Upsert(
-                datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
-                    "id".to_string(),
-                ]),
-            )),
-            base_path: data_url.clone(),
-            partition_column: None,
-            vortex_config: VortexConfig {
-                cdc_durability: crate::metadata::CdcDurability::File,
-                deletion_mode: crate::metadata::DeletionMode::Key,
-                compaction_background_interval_ms: 0,
-                ..VortexConfig::default()
-            },
-        })
+        .create(options(&data_url))
         .await
         .expect("create the table");
     table.set_replica_view_lag(Duration::ZERO);
@@ -481,6 +489,13 @@ async fn failed_to_open(original: &Original) {
         .open_replacement()
         .await
         .expect_err("the store fails the open");
+    assert!(error.to_string().contains("failed before I/O"), "{error}");
+    let error = in_time(
+        "opening the replacement",
+        original.replacement().open(TABLE),
+    )
+    .await
+    .expect_err("the store fails the open");
     assert!(error.to_string().contains("failed before I/O"), "{error}");
     assert!(original.table.is_handed_over());
 }
