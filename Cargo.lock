@@ -4884,6 +4884,7 @@ dependencies = [
  "data_components",
  "datafusion",
  "imap",
+ "imap-proto",
  "linkme",
  "mailparse",
  "paste",
@@ -4893,6 +4894,7 @@ dependencies = [
  "runtime-parameters",
  "secrecy",
  "snafu",
+ "tokio",
 ]
 
 [[package]]

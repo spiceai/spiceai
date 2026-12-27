@@ -18,21 +18,23 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use async_trait::async_trait;
+use chrono::{DateTime, FixedOffset};
 use datafusion::{
     catalog::{Session, TableProvider},
     datasource::TableType,
-    error::Result as DataFusionResult,
+    error::{DataFusionError, Result as DataFusionResult},
     logical_expr::{Expr, TableProviderFilterPushDown},
     physical_plan::ExecutionPlan,
 };
+use imap_proto::Address;
 use mailparse::{ParsedMail, dateparse, parse_mail};
 use snafu::prelude::*;
 
 use data_components::arrow::write::MemTable;
 
 use super::{
-    EmailMessage, Error, FailedToLogoutSnafu, FailedToParseHeaderSnafu, FetchMessagesSnafu,
-    GetMailboxStatusSnafu, ImapTableProvider, SearchMessagesSnafu, search,
+    EmailMessage, Error, FailedToLogoutSnafu, FetchMessagesSnafu, GetMailboxStatusSnafu,
+    ImapTableProvider, SearchMessagesSnafu, search, session::ImapSession,
 };
 
 /// Longest identifier set to send in a single fetch.
@@ -46,7 +48,8 @@ const MAX_ID_SET_LEN: usize = 8 * 1024;
 /// The message attributes a scan asks the server for, given whether the table
 /// has a `content` column.
 ///
-/// `ENVELOPE` backs the nine header columns and is always needed. `BODY.PEEK[]`
+/// `ENVELOPE` backs the nine header columns and is always needed, and `INTERNALDATE` stands in for
+/// a `Date:` header that is missing or unreadable. `BODY.PEEK[]`
 /// is the *entire* raw message — every MIME part, attachments included — and is
 /// read only to populate `content`, so a table without that column does not ask
 /// for it: transferring a mailbox's attachments only to discard them dominates
@@ -60,9 +63,9 @@ const MAX_ID_SET_LEN: usize = 8 * 1024;
 /// mailbox.
 fn fetch_query(fetch_content: bool) -> &'static str {
     if fetch_content {
-        "(ENVELOPE BODY.PEEK[])"
+        "(ENVELOPE INTERNALDATE BODY.PEEK[])"
     } else {
-        "(ENVELOPE)"
+        "(ENVELOPE INTERNALDATE)"
     }
 }
 
@@ -168,33 +171,146 @@ fn parse_date_millis(raw: &str) -> Result<i64, mailparse::MailParseError> {
     dateparse(raw).map(|seconds| seconds.saturating_mul(1000))
 }
 
-macro_rules! parse_addreses_from_envelope {
-    ($envelope:expr, $segment:ident) => {
-        $envelope
-            .$segment
-            .as_ref()
-            .map(|v| {
-                let mut froms = vec![];
-                for address in v {
-                    let mailbox = address.mailbox.as_ref().map(|v| decode(v));
-                    let host = address.host.as_ref().map(|v| decode(v));
-                    match (mailbox, host) {
-                        (Some(mailbox), Some(host)) => {
-                            froms.push(Some(format!("{mailbox}@{host}")));
-                        }
-                        (Some(_), None) | (None, Some(_)) => {
-                            return Err(Error::EnvelopeNotFound {
-                                segment: stringify!($segment).to_string(),
-                            });
-                        }
-                        (None, None) => {}
-                    }
-                }
+/// When a message was sent, in milliseconds since the Unix epoch, or `None` when neither its
+/// `Date:` header nor the server says.
+///
+/// A header that is missing or cannot be read gives way to `received`, the message's
+/// `INTERNALDATE`, as RFC 5256 §2.2 defines a sent date.
+fn sent_date_millis(header: Option<&[u8]>, received: Option<DateTime<FixedOffset>>) -> Option<i64> {
+    header
+        .and_then(|raw| {
+            let raw = decode(raw);
+            let millis = parse_date_millis(&raw).ok()?;
+            // `dateparse` returns 0 for text that holds no date at all.
+            let is_date = millis != 0
+                || DateTime::parse_from_rfc2822(raw.trim())
+                    .is_ok_and(|date| date.timestamp_millis() == 0);
+            is_date.then_some(millis)
+        })
+        .or_else(|| received.map(|date| date.timestamp_millis()))
+}
 
-                Ok(froms)
-            })
-            .transpose()?
+/// The addresses of an envelope field.
+///
+/// A group such as `team: a@example.com, b@example.com;` arrives as its members between two
+/// markers with no host: the first holds the group's name, the last nothing (RFC 3501 §7.4.2).
+/// The members are returned and the markers are not, so `undisclosed-recipients:;` is an empty
+/// list. A name with no host that no end marker follows is an address of its own, such as `root`.
+fn addresses(list: &[Address<'_>]) -> Vec<Option<String>> {
+    list.iter()
+        .enumerate()
+        .filter_map(|(i, address)| {
+            let mailbox = address.mailbox.as_deref().map(decode);
+            match (mailbox, address.host.as_deref().map(decode)) {
+                (Some(mailbox), Some(host)) => Some(format!("{mailbox}@{host}")),
+                (None, Some(host)) => Some(format!("@{host}")),
+                (Some(mailbox), None) => {
+                    let starts_group = list[i + 1..]
+                        .iter()
+                        .find(|next| next.host.is_none())
+                        .is_some_and(|next| next.mailbox.is_none());
+                    (!starts_group).then_some(mailbox)
+                }
+                (None, None) => None,
+            }
+        })
+        .map(Some)
+        .collect()
+}
+
+/// Fetch the messages a scan needs, blocking the calling thread until the server has answered.
+fn fetch_messages(
+    connection: &ImapSession,
+    criteria: Option<String>,
+    limit: Option<usize>,
+    fetch_content: bool,
+) -> Result<Vec<EmailMessage>, Error> {
+    let mut session = connection.connect()?;
+
+    // Let the server pick the candidate messages where the filters allow it,
+    // so refresh cost tracks new mail rather than mailbox size (#11548).
+    //
+    // The narrowed path addresses messages by UID: a concurrent `EXPUNGE`
+    // renumbers sequence numbers, so a set resolved by `SEARCH` could name
+    // different messages by the time the fetch runs. UIDs never change.
+    let fetch = if let Some(criteria) = criteria {
+        // `limit` is deliberately ignored here. Reporting the filters as
+        // `Inexact` leaves a filter above this scan, so some of the messages
+        // fetched will be discarded — capping the fetch at `limit` could then
+        // yield fewer rows than the query asked for while matching messages
+        // were left in the mailbox. Returning more rows than `limit` is
+        // always allowed; returning fewer than are available is not.
+        let mut uids: Vec<u32> = session
+            .uid_search(&criteria)
+            .context(SearchMessagesSnafu { criteria })?
+            .into_iter()
+            .collect();
+        uids.sort_unstable();
+
+        narrowed_fetch_set(&uids)
+    } else {
+        let status = session
+            .status(connection.mailbox(), "(MESSAGES)")
+            .context(GetMailboxStatusSnafu)?;
+
+        full_fetch_set(status.exists as usize, limit)
     };
+
+    let mut messages = vec![];
+
+    // An empty mailbox, or no message matching the filters, means there is
+    // nothing to ask for — and `1:0` is not a valid identifier set.
+    if let Some(fetch) = fetch {
+        let query = fetch_query(fetch_content);
+        let fetch_messages = match fetch {
+            FetchSet::Uid(uids) => session.uid_fetch(uids, query),
+            FetchSet::Sequence(sequence_set) => session.fetch(sequence_set, query),
+        }
+        .context(FetchMessagesSnafu)?;
+
+        for i in 0..fetch_messages.len() {
+            let message = fetch_messages.get(i).ok_or(Error::MessageNotFound {})?;
+            let envelope = message.envelope().ok_or(Error::EnvelopeNotFound {
+                segment: "envelope".to_string(),
+            })?;
+            let subject = envelope.subject.as_ref().map(|v| decode(v));
+            let date = sent_date_millis(envelope.date.as_deref(), message.internal_date()).ok_or(
+                Error::EnvelopeNotFound {
+                    segment: "date".to_string(),
+                },
+            )?;
+            let message_id = envelope.message_id.as_ref().map(|v| decode(v));
+            let in_reply_to = envelope.in_reply_to.as_ref().map(|v| decode(v));
+            let message_froms = envelope.from.as_deref().map(addresses);
+            let message_tos = envelope.to.as_deref().map(addresses);
+            let message_ccs = envelope.cc.as_deref().map(addresses);
+            let message_blind_ccs = envelope.bcc.as_deref().map(addresses);
+            let message_reply_tos = envelope.reply_to.as_deref().map(addresses);
+            let body = if fetch_content {
+                message.body().as_ref().map(|v| extract_text_body(v))
+            } else {
+                None
+            };
+
+            messages.push(EmailMessage {
+                date,
+                subject,
+                from: message_froms,
+                to: message_tos,
+                cc: message_ccs,
+                bcc: message_blind_ccs,
+                reply_to: message_reply_tos,
+                message_id,
+                in_reply_to,
+                body,
+            });
+        }
+    }
+
+    session.logout().context(FailedToLogoutSnafu)?; // good IMAP etiquette to not leave the session open
+    // logging out will drop the session, which also drops the client, which drops the stream/connection
+
+    Ok(messages)
 }
 
 #[async_trait]
@@ -249,8 +365,8 @@ impl TableProvider for ImapTableProvider {
 
     /// Report the filters the mailbox can narrow with `SEARCH`.
     ///
-    /// Always `Inexact`: `SEARCH` matches on the calendar day of the `Date:`
-    /// header, so the server returns a superset of the rows the filter keeps and
+    /// Always `Inexact`: `SEARCH` matches on the calendar day a message was sent or
+    /// received, so the server returns a superset of the rows the filter keeps and
     /// `DataFusion` has to apply it exactly on top.
     fn supports_filters_pushdown(
         &self,
@@ -275,91 +391,17 @@ impl TableProvider for ImapTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let mut session = self.session.connect()?;
+        let criteria = search::search_criteria(filters);
+        let session = self.session.clone();
+        let fetch_content = self.fetch_content;
 
-        // Let the server pick the candidate messages where the filters allow it,
-        // so refresh cost tracks new mail rather than mailbox size (#11548).
-        //
-        // The narrowed path addresses messages by UID: a concurrent `EXPUNGE`
-        // renumbers sequence numbers, so a set resolved by `SEARCH` could name
-        // different messages by the time the fetch runs. UIDs never change.
-        let fetch = if let Some(criteria) = search::search_criteria(filters) {
-            // `limit` is deliberately ignored here. Reporting the filters as
-            // `Inexact` leaves a filter above this scan, so some of the messages
-            // fetched will be discarded — capping the fetch at `limit` could then
-            // yield fewer rows than the query asked for while matching messages
-            // were left in the mailbox. Returning more rows than `limit` is
-            // always allowed; returning fewer than are available is not.
-            let mut uids: Vec<u32> = session
-                .uid_search(&criteria)
-                .context(SearchMessagesSnafu { criteria })?
-                .into_iter()
-                .collect();
-            uids.sort_unstable();
-
-            narrowed_fetch_set(&uids)
-        } else {
-            let status = session
-                .status(self.session.mailbox(), "(MESSAGES)")
-                .context(GetMailboxStatusSnafu)?;
-
-            full_fetch_set(status.exists as usize, limit)
-        };
-
-        let mut messages = vec![];
-
-        // An empty mailbox, or no message matching the filters, means there is
-        // nothing to ask for — and `1:0` is not a valid identifier set.
-        if let Some(fetch) = fetch {
-            let query = fetch_query(self.fetch_content);
-            let fetch_messages = match fetch {
-                FetchSet::Uid(uids) => session.uid_fetch(uids, query),
-                FetchSet::Sequence(sequence_set) => session.fetch(sequence_set, query),
-            }
-            .context(FetchMessagesSnafu)?;
-
-            for i in 0..fetch_messages.len() {
-                let message = fetch_messages.get(i).ok_or(Error::MessageNotFound {})?;
-                let envelope = message.envelope().ok_or(Error::EnvelopeNotFound {
-                    segment: "envelope".to_string(),
-                })?;
-                let subject = envelope.subject.as_ref().map(|v| decode(v));
-                let date = parse_date_millis(&decode(envelope.date.as_ref().ok_or(
-                    Error::EnvelopeNotFound {
-                        segment: "date".to_string(),
-                    },
-                )?))
-                .context(FailedToParseHeaderSnafu)?;
-                let message_id = envelope.message_id.as_ref().map(|v| decode(v));
-                let in_reply_to = envelope.in_reply_to.as_ref().map(|v| decode(v));
-                let message_froms = parse_addreses_from_envelope!(envelope, from);
-                let message_tos = parse_addreses_from_envelope!(envelope, to);
-                let message_ccs = parse_addreses_from_envelope!(envelope, cc);
-                let message_blind_ccs = parse_addreses_from_envelope!(envelope, bcc);
-                let message_reply_tos = parse_addreses_from_envelope!(envelope, reply_to);
-                let body = if self.fetch_content {
-                    message.body().as_ref().map(|v| extract_text_body(v))
-                } else {
-                    None
-                };
-
-                messages.push(EmailMessage {
-                    date,
-                    subject,
-                    from: message_froms,
-                    to: message_tos,
-                    cc: message_ccs,
-                    bcc: message_blind_ccs,
-                    reply_to: message_reply_tos,
-                    message_id,
-                    in_reply_to,
-                    body,
-                });
-            }
-        }
-
-        session.logout().context(FailedToLogoutSnafu)?; // good IMAP etiquette to not leave the session open
-        // logging out will drop the session, which also drops the client, which drops the stream/connection
+        // The IMAP client blocks on its socket. On a query thread, a server that stops
+        // answering would stop every other query too.
+        let messages = tokio::task::spawn_blocking(move || {
+            fetch_messages(&session, criteria, limit, fetch_content)
+        })
+        .await
+        .map_err(|source| DataFusionError::External(Box::new(source)))??;
 
         let record_batch = self.build_recordbatch(messages)?;
         let table = MemTable::try_new(self.schema(), vec![vec![record_batch]])?;
@@ -412,6 +454,69 @@ mod tests {
         // 1000x the raw seconds mailparse returns — not the seconds themselves.
         assert_eq!(millis, seconds * 1000);
         assert_eq!(millis, 1_057_056_757_000);
+    }
+
+    #[test]
+    fn a_message_without_a_readable_date_was_sent_when_it_was_received() {
+        // RFC 5256 §2.2.
+        let received = DateTime::parse_from_rfc2822("Sat, 5 Jul 2003 08:00:00 +0200").ok();
+        for header in [
+            None,
+            Some("yesterday"),
+            Some(""),
+            Some("1 Foo 2003"),
+            Some("1 Jul"),
+        ] {
+            assert_eq!(
+                sent_date_millis(header.map(str::as_bytes), received),
+                Some(1_057_384_800_000),
+                "{header:?}"
+            );
+            assert_eq!(sent_date_millis(header.map(str::as_bytes), None), None);
+        }
+        for (header, millis) in [
+            ("Tue, 1 Jul 2003 10:52:37 +0000", 1_057_056_757_000),
+            ("Thu, 1 Jan 1970 00:00:00 +0000", 0),
+        ] {
+            assert_eq!(
+                sent_date_millis(Some(header.as_bytes()), received),
+                Some(millis)
+            );
+        }
+    }
+
+    #[test]
+    fn a_group_is_read_as_its_members() {
+        let list = |entries: &[(Option<&'static str>, Option<&'static str>)]| {
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(mailbox, host)| Address {
+                    name: None,
+                    adl: None,
+                    mailbox: mailbox.map(|v| v.as_bytes().into()),
+                    host: host.map(|v| v.as_bytes().into()),
+                })
+                .collect();
+            addresses(&entries)
+                .into_iter()
+                .map(|address| address.expect("an address is never null"))
+                .collect::<Vec<_>>()
+        };
+        let (a, b, root) = (
+            (Some("a"), Some("x.org")),
+            (Some("b"), Some("x.org")),
+            (Some("root"), None),
+        );
+        let (start, end) = ((Some("team"), None), (None, None));
+
+        assert_eq!(list(&[start, end]), Vec::<String>::new());
+        assert_eq!(list(&[start, a, b, end]), ["a@x.org", "b@x.org"]);
+        assert_eq!(
+            list(&[a, start, b, end, start, end, root]),
+            ["a@x.org", "b@x.org", "root"]
+        );
+        assert_eq!(list(&[root, start, a, end]), ["root", "a@x.org"]);
+        assert_eq!(list(&[(None, Some("x.org")), a]), ["@x.org", "a@x.org"]);
     }
 
     #[test]
@@ -605,8 +710,8 @@ mod tests {
         // Regression for #12045: `BODY.PEEK[]` is the whole message — every MIME
         // part and attachment — and is read only to build `content`, so a table
         // without that column must not ask the server for it at all.
-        assert_eq!(fetch_query(true), "(ENVELOPE BODY.PEEK[])");
-        assert_eq!(fetch_query(false), "(ENVELOPE)");
+        assert_eq!(fetch_query(true), "(ENVELOPE INTERNALDATE BODY.PEEK[])");
+        assert_eq!(fetch_query(false), "(ENVELOPE INTERNALDATE)");
     }
 
     #[test]
