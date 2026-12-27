@@ -1107,7 +1107,7 @@ async fn a_location_predicate_reads_only_files_the_glob_selects() {
         );
         dataset
             .metadata
-            .insert("_location".to_string(), serde_json::json!("enabled"));
+            .insert("_location".to_string(), "enabled".to_string());
         let ctx = session();
         ctx.register_table(
             "t",
