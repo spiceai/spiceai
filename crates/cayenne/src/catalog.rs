@@ -1734,7 +1734,7 @@ pub async fn commit_at_acknowledgement_for(
 /// What [`MetadataCatalog::follow_commits`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FollowedCommits {
-    /// The revision of the committed state, which changes whenever it does.
+    /// The catalog's revision. The commit of a change buffered earlier keeps it.
     pub revision: u64,
     /// When the writer prepared the oldest commit after the caller's
     /// `served_revision`, as Unix milliseconds on the writer's clock; `None`

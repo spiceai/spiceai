@@ -48260,13 +48260,20 @@ impl CayenneTableProvider {
         let revision = followed.revision;
         // The commit of a buffered change keeps the revision, so the state is
         // compared too. A follow while this table may write returns no state.
+        // A change of this table's own that has not published is applied to its
+        // caches when it does, so a state that may hold it is not loaded before:
+        // the first query after the publish finds the state changed. None starts
+        // under the write lock.
+        let own_unpublished =
+            self.any_scope_has_unpublished_changes() || self.has_inflight_staging_appends();
         let holds_state = loaded == revision
-            && view.as_ref().is_none_or(|view| {
-                self.loaded_state
-                    .lock()
-                    .as_ref()
-                    .is_some_and(|state| Weak::ptr_eq(state, &Arc::downgrade(&view.reader)))
-            });
+            && (own_unpublished
+                || view.as_ref().is_none_or(|view| {
+                    self.loaded_state
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|state| Weak::ptr_eq(state, &Arc::downgrade(&view.reader)))
+                }));
         if holds_state && !reload_incomplete && !self.lacks_catalog_view() {
             self.note_replica_current(read);
             return Ok(HeadConfirmation::Current);
@@ -48287,9 +48294,10 @@ impl CayenneTableProvider {
             self.adopt_followed(Some(&load.target), load.target.followed, runs)
                 .await?;
             if load.target.followed.revision == revision
-                && view
-                    .as_ref()
-                    .is_none_or(|view| Arc::ptr_eq(&load.target.reader, &view.reader))
+                && (own_unpublished
+                    || view
+                        .as_ref()
+                        .is_none_or(|view| Arc::ptr_eq(&load.target.reader, &view.reader)))
             {
                 self.note_replica_current(read);
                 return Ok(HeadConfirmation::Current);

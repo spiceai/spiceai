@@ -951,3 +951,41 @@ async fn a_late_renewal_serves_a_write_buffered_when_the_table_followed_as_a_wri
     assert!(written.table_writes.suspend(), "the gate was open");
     assert_each_once(&ids(&writer).await, 50, "after the write commits");
 }
+
+/// A query of a late lease renewal finds the table's own delete buffered, and the
+/// next one arrives after the delete commits and before it publishes. The rows the
+/// delete left stay served, during the late renewal and after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_renewal_that_found_its_own_delete_buffered_serves_the_rows_it_left() {
+    let Pair {
+        writer,
+        written,
+        successor,
+        ..
+    } = writer_and_replica().await;
+    written.set_replica_view_lag(Duration::ZERO);
+    let delete = async {
+        writer
+            .sql(&format!("DELETE FROM {TABLE} WHERE id > 15"))
+            .await
+            .expect("plan the delete")
+            .collect()
+            .await
+            .expect("delete");
+    };
+    let ((), commit) = crate::catalog::with_same_record_commits(delete).await;
+    assert!(written.has_held_publishes(), "the delete waits to publish");
+    assert!(written.table_writes.suspend(), "the gate was open");
+    assert_each_once(&ids(&writer).await, 30, "before the delete commits");
+    commit
+        .commit_pending_for(successor.catalog.as_ref(), written.table_id())
+        .await
+        .expect("commit");
+    // Not acknowledged yet, so it need not be served.
+    assert_each_once(&ids(&writer).await, 30, "before the delete publishes");
+    commit.publish().await;
+    commit.run().await;
+    assert_each_once(&ids(&writer).await, 15, "after the delete publishes");
+    written.table_writes.set(true);
+    assert_each_once(&ids(&writer).await, 15, "after the renewal lands");
+}
