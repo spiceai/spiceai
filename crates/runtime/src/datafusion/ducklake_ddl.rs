@@ -116,7 +116,7 @@ pub(super) fn with_declared_columns(
             .find(|o| !matches!(o.option, ColumnOption::Null | ColumnOption::NotNull))
             .map(|option| format!("`{option}` on column '{}'", column.name.value))
             .or_else(|| {
-                (!decimal_fits(&column.data_type))
+                (!precision_fits(&column.data_type))
                     .then(|| format!("`{}` on column '{}'", column.data_type, column.name.value))
             })
     });
@@ -163,9 +163,9 @@ pub(super) fn with_declared_columns(
     Ok(LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(create)))
 }
 
-/// Whether `DuckDB` has the precision and scale of a decimal declaration. The plan does not
-/// tell: it keeps the low byte of each, so `DECIMAL(258, 1)` is `DECIMAL(2, 1)` in it.
-fn decimal_fits(declared: &SqlType) -> bool {
+/// Whether `DuckDB` has the precision and scale of a number's declaration. The plan does not
+/// tell: `DECIMAL(258, 1)` is `DECIMAL(2, 1)` in it, and a `FLOAT` has no precision.
+fn precision_fits(declared: &SqlType) -> bool {
     match declared {
         SqlType::Numeric(info) | SqlType::Decimal(info) | SqlType::Dec(info) => match info {
             ExactNumberInfo::None => true,
@@ -175,11 +175,17 @@ fn decimal_fits(declared: &SqlType) -> bool {
                     && u64::try_from(*scale).is_ok_and(|scale| scale <= *precision)
             }
         },
+        SqlType::Float(info) => {
+            matches!(
+                info,
+                ExactNumberInfo::None | ExactNumberInfo::Precision(1..=53)
+            )
+        }
         SqlType::Array(
             ArrayElemTypeDef::AngleBracket(item)
             | ArrayElemTypeDef::SquareBracket(item, _)
             | ArrayElemTypeDef::Parenthesis(item),
-        ) => decimal_fits(item),
+        ) => precision_fits(item),
         _ => true,
     }
 }
@@ -196,12 +202,7 @@ fn declared_type(planned: &DataType, declared: &SqlType) -> DataType {
             matches!(zone, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz).then(|| "UTC".into()),
         ),
         // `DuckDB` gives a precision of 25 bits or more a `DOUBLE`.
-        (
-            DataType::Float32,
-            SqlType::Float(
-                ExactNumberInfo::Precision(25..) | ExactNumberInfo::PrecisionAndScale(..),
-            ),
-        ) => DataType::Float64,
+        (DataType::Float32, SqlType::Float(ExactNumberInfo::Precision(25..))) => DataType::Float64,
         (DataType::Time64(_), SqlType::Time(None, _)) => DataType::Time64(TimeUnit::Microsecond),
         (
             DataType::List(item),

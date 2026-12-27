@@ -187,6 +187,8 @@ steps:
     expect-error: "`DEFAULT 5` on column 'id' is not supported in a DuckLake catalog"
   - query: CREATE TABLE rw.analytics.bad (d DECIMAL(258, 1))
     expect-error: "on column 'd' is not supported in a DuckLake catalog"
+  - query: CREATE TABLE rw.analytics.bad (f FLOAT(54))
+    expect-error: "`FLOAT(54)` on column 'f' is not supported in a DuckLake catalog"
   - query: CREATE TABLE rw.analytics.bad (d DECIMAL(39, 0)[])
     expect-error: "on column 'd' is not supported in a DuckLake catalog"
   - query: CREATE TABLE rw.analytics.bad (at TIMESTAMP(9))
