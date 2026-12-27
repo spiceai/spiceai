@@ -41891,7 +41891,8 @@ impl CayenneTableProvider {
                 state,
                 projection: effective_projection.as_ref(),
                 filters: scan_filters,
-                limit,
+                // This branch is wrapped in the key-deletion filter too.
+                limit: branch_limit,
                 scan_config: scan_listing_config,
                 read_schema_override: Some(Arc::clone(&read_schema)),
                 file_statistics_schema: Arc::clone(&file_statistics_schema),
