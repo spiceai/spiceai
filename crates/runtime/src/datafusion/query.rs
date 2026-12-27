@@ -2359,12 +2359,17 @@ impl Query {
         // Analyzed against the session's state in place: the analyzer reads only
         // its configuration, and copying the state copies every registered
         // function. Nothing is awaited while the state is read.
+        //
+        // Routing here takes no shared copy's reader turn: only the schema is
+        // kept, and it does not depend on which executor a scan is routed to.
         let analyzed_plan = {
             let state = session_ctx.state_ref();
             let state = state.read();
-            state
-                .analyzer()
-                .execute_and_check(*plan, state.config_options(), |_, _| {})
+            runtime_cluster::executor_registry::without_reader_turn(|| {
+                state
+                    .analyzer()
+                    .execute_and_check(*plan, state.config_options(), |_, _| {})
+            })
         };
         let analyzed_plan = match analyzed_plan {
             Ok(plan) => plan,
