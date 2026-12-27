@@ -171,6 +171,25 @@ fn parse_date_millis(raw: &str) -> Result<i64, mailparse::MailParseError> {
     dateparse(raw).map(|seconds| seconds.saturating_mul(1000))
 }
 
+/// `raw` with every comment, which may hold others and stand between any two parts of a date
+/// (RFC 5322 §4.3), replaced by spaces.
+fn without_comments(raw: &str) -> String {
+    let (mut depth, mut escaped) = (0_usize, false);
+    raw.chars()
+        .map(|c| {
+            let in_comment = depth > 0;
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if in_comment => escaped = true,
+                '(' => depth += 1,
+                ')' if in_comment => depth -= 1,
+                _ => {}
+            }
+            if in_comment || depth > 0 { ' ' } else { c }
+        })
+        .collect()
+}
+
 /// When a message was sent, in milliseconds since the Unix epoch, or `None` when neither its
 /// `Date:` header nor the server says.
 ///
@@ -179,7 +198,7 @@ fn parse_date_millis(raw: &str) -> Result<i64, mailparse::MailParseError> {
 fn sent_date_millis(header: Option<&[u8]>, received: Option<DateTime<FixedOffset>>) -> Option<i64> {
     header
         .and_then(|raw| {
-            let raw = decode(raw);
+            let raw = without_comments(&decode(raw));
             // `dateparse` reads forms RFC 5322 does not allow, but it takes a time zone for the
             // seconds when a header leaves those out, and returns 0 for text that holds no date.
             DateTime::parse_from_rfc2822(raw.trim())
@@ -479,6 +498,10 @@ mod tests {
             ("Thu, 1 Jan 1970 00:00:00 +0000", 0),
             ("Tue, 1 Jul 2003 10:52 -0400", 1_057_071_120_000),
             ("Tue, 1 Jul 2003 10:52 +0200", 1_057_049_520_000),
+            (
+                r"Tue, 1 Jul 2003 (a (b\) c) d) 10:52:37 (generated) +0200 (CEST)",
+                1_057_049_557_000,
+            ),
             // The wrong day of the week.
             ("Mon, 1 Jul 2003 10:52:37 +0000", 1_057_056_757_000),
         ] {
