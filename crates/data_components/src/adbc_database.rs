@@ -119,6 +119,15 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Casts column `index` to `to` if its type is one of `types`. The type is
+/// checked in the statement that reads the column, because it can have changed
+/// since the query was described, and a cast could round a value of another type.
+fn cast_while(index: usize, types: &str, to: &str) -> String {
+    format!(
+        "CASE WHEN typeof({COLUMN}{index}) IN ({types}) THEN CAST({COLUMN}{index} AS {to}) ELSE error('{TYPES_CHANGED}') END"
+    )
+}
+
 /// A query whose wide integers `DuckDB` checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Checked {
@@ -142,12 +151,17 @@ impl Checked {
             let name = quoted(field.name());
             let column = if is_wide_integer(field.data_type()) {
                 cast += 1;
-                format!("CAST({COLUMN}{index} AS DECIMAL(38, 0))")
+                cast_while(
+                    index,
+                    "'HUGEINT', 'UHUGEINT', 'DECIMAL(38,0)'",
+                    "DECIMAL(38, 0)",
+                )
             } else if holds_wide_integer(field.data_type()) {
                 cast += 1;
                 nested.push(field.name().clone());
                 let data_type = types.get(index).ok_or_else(changed)?;
-                format!("CAST({COLUMN}{index} AS {})", narrowed(data_type))
+                let literal = format!("'{}'", data_type.replace('\'', "''"));
+                cast_while(index, &literal, &narrowed(data_type))
             } else {
                 format!("{COLUMN}{index}")
             };
@@ -188,11 +202,11 @@ impl Checked {
     }
 }
 
+const TYPES_CHANGED: &str =
+    "The types of the columns changed in DuckDB while the query was starting. Run the query again";
+
 fn changed() -> Error {
-    Error::with_message_and_status(
-        "The types of the query's columns changed in DuckDB while the query was starting. Run the query again",
-        Status::InvalidState,
-    )
+    Error::with_message_and_status(TYPES_CHANGED, Status::InvalidState)
 }
 
 /// Fails unless every wide integer in the result comes from one of the `cast`
@@ -711,6 +725,16 @@ mod tests {
             (
                 "{'u': 1::HUGEINT} AS s, 1::BIGINT AS h",
                 "{'u': 1::HUGEINT} AS s, [@::UHUGEINT] AS h",
+                "Run the query again",
+            ),
+            (
+                "1::HUGEINT AS h",
+                "1.5::DECIMAL(38, 1) AS h",
+                "Run the query again",
+            ),
+            (
+                "{'u': 1::HUGEINT} AS s",
+                "{'u': 1::HUGEINT, 'added': 1} AS s",
                 "Run the query again",
             ),
         ] {
