@@ -106269,6 +106269,27 @@ mod tests {
         vortex_config: VortexConfig,
         key: FixedCutoffKey,
     ) -> (CayenneTableProvider, Arc<dyn MetadataCatalog>, TempDir) {
+        create_table_of_a_schema_with_a_time_column(
+            table_name,
+            schema_with_time_column(&time),
+            fixed_cutoff,
+            runtime_env,
+            vortex_config,
+            key,
+        )
+        .await
+    }
+
+    /// [`create_table_with_a_time_column`] for a table of `schema`, which has
+    /// an `id` and a time column `t` among its columns.
+    async fn create_table_of_a_schema_with_a_time_column(
+        table_name: &str,
+        schema: SchemaRef,
+        fixed_cutoff: Option<(Option<u128>, i64)>,
+        runtime_env: Arc<RuntimeEnv>,
+        vortex_config: VortexConfig,
+        key: FixedCutoffKey,
+    ) -> (CayenneTableProvider, Arc<dyn MetadataCatalog>, TempDir) {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let metadata_dir = format!("{}/metadata", temp_dir.path().to_str().expect("str path"));
         let data_dir = format!("{}/data", temp_dir.path().to_str().expect("str path"));
@@ -106278,10 +106299,6 @@ mod tests {
             as Arc<dyn MetadataCatalog>;
         catalog.init().await.expect("catalog initialized");
 
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("t", time, true),
-        ]));
         let builder = CayenneTableProviderBuilder::new(Arc::clone(&catalog), runtime_env);
         let builder = match fixed_cutoff {
             Some((unix_timestamp_scale, now_nanos)) => builder.with_time_retention_filter_builder(
@@ -108746,6 +108763,510 @@ mod tests {
             }
         }
         assert_eq!(tables, 5 * 20 + 10, "every table was asked");
+        assert!(
+            wrong.is_empty(),
+            "{} failures of {tables} tables:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// A `DELETE` whose predicate reads a column a live schema change widened
+    /// removes the rows the predicate is TRUE for and no other row, and counts
+    /// those of them a scan shows: with and without a key, with and without a
+    /// retention period, with the rows written before the widening in a data
+    /// file, which stores the column as the narrow type, or in memory, while
+    /// the table is open and once it is opened again.
+    ///
+    /// Each statement is checked twice: against the ids worked out here from
+    /// the rows, and against the ids a query with the same predicate returned
+    /// just before it. Of the rows a scan shows, a statement removes those
+    /// that query returned and no other.
+    ///
+    /// The cutoff of a table with a period is 2020-01-01T09:30:00Z; `before`
+    /// is thirty days before it and `after` thirty days after it, so a period
+    /// hides ids 1 and 8 and no other row. While `v` is `Int32` the table
+    /// takes ids 1 to 4; once it is `Int64`, ids 5 to 8. `w` is `Int64`
+    /// throughout.
+    ///
+    /// | id | t      | v             | w    |
+    /// |----|--------|---------------|------|
+    /// | 1  | before | 10            | 100  |
+    /// | 2  | after  | 20            | 200  |
+    /// | 3  | after  | none          | 300  |
+    /// | 4  | after  | 30            | none |
+    /// | 5  | after  | 20            | 500  |
+    /// | 6  | after  | 5,000,000,000 | 600  |
+    /// | 7  | after  | none          | 700  |
+    /// | 8  | before | 30            | 800  |
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_by_a_widened_column_removes_the_rows_a_query_matches() {
+        use arrow::array::{Int32Array, Int64Array, TimestampSecondArray};
+        use arrow::datatypes::TimeUnit;
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::{Expr, col, lit};
+        use util::session_state::with_statement_delete;
+
+        const CUTOFF_SECONDS: i64 = 1_577_871_000;
+        const THIRTY_DAYS: i64 = 30 * 86_400;
+        const IDS: [i64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        const HIDDEN: [i64; 2] = [1, 8];
+        // A value `Int32` cannot hold.
+        const WIDE_ONLY: i64 = 5_000_000_000;
+
+        /// The ids a query of `provider` returns, of every row or of the
+        /// rows `predicate` is TRUE for, in order.
+        async fn queried(
+            ctx: &SessionContext,
+            provider: &Arc<CayenneTableProvider>,
+            predicate: Option<&Expr>,
+        ) -> std::result::Result<Vec<i64>, String> {
+            let rows = ctx
+                .read_table(Arc::clone(provider) as Arc<dyn TableProvider>)
+                .map_err(|error| error.to_string())?;
+            let rows = match predicate {
+                Some(predicate) => rows
+                    .filter(predicate.clone())
+                    .map_err(|error| error.to_string())?,
+                None => rows,
+            };
+            let batches = rows
+                .select_columns(&["id"])
+                .map_err(|error| error.to_string())?
+                .collect()
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut ids = Vec::new();
+            for batch in &batches {
+                let column = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column is Int64");
+                ids.extend(column.values().iter().copied());
+            }
+            ids.sort_unstable();
+            Ok(ids)
+        }
+
+        let schema_with_v = |v: DataType| -> SchemaRef {
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("t", DataType::Timestamp(TimeUnit::Second, None), true),
+                Field::new("v", v, true),
+                Field::new("w", DataType::Int64, true),
+            ]))
+        };
+        let narrow_schema = schema_with_v(DataType::Int32);
+        let wide_schema = schema_with_v(DataType::Int64);
+        let now_nanos = (CUTOFF_SECONDS + 3600) * 1_000_000_000;
+        let (before, after) = (CUTOFF_SECONDS - THIRTY_DAYS, CUTOFF_SECONDS + THIRTY_DAYS);
+
+        // A statement's predicate and the ids it is TRUE for.
+        let statements: [(&str, Expr, &[i64]); 8] = [
+            // A row of each type.
+            ("v = 20", col("v").eq(lit(20_i64)), &[2, 5]),
+            // A row a period hides, written as the narrow type.
+            ("v = 10", col("v").eq(lit(10_i64)), &[1]),
+            // No row written as the narrow type can hold it.
+            ("v = 5000000000", col("v").eq(lit(WIDE_ONLY)), &[6]),
+            ("v = 77", col("v").eq(lit(77_i64)), &[]),
+            // `v > 15` is TRUE for ids 2, 4, 5, 6 and 8, and `w < 250` for
+            // ids 1 and 2: `w` is stored as the table has it.
+            (
+                "v > 15 AND w < 250",
+                col("v").gt(lit(15_i64)).and(col("w").lt(lit(250_i64))),
+                &[2],
+            ),
+            ("v IS NULL", col("v").is_null(), &[3, 7]),
+            ("v IS NOT NULL", col("v").is_not_null(), &[1, 2, 4, 5, 6, 8]),
+            ("v < 25", col("v").lt(lit(25_i64)), &[1, 2, 5]),
+        ];
+        let mut wrong = Vec::new();
+        let mut tables = 0;
+        for (asked, (said, predicate, matched)) in statements.into_iter().enumerate() {
+            for period in [true, false] {
+                for key in [FixedCutoffKey::None, FixedCutoffKey::Upsert] {
+                    for kept_in in [RowsKeptIn::Files, RowsKeptIn::Inline, RowsKeptIn::Memory] {
+                        for reopened in [false, true] {
+                            // Rows in memory do not outlive the table.
+                            if kept_in == RowsKeptIn::Memory && reopened {
+                                continue;
+                            }
+                            tables += 1;
+                            let name = format!(
+                                "by_widened_{asked}_{period}_{key:?}_{kept_in:?}_{reopened}"
+                            )
+                            .to_lowercase();
+                            let ctx = SessionContext::new();
+                            let (provider, catalog, _dir) =
+                                create_table_of_a_schema_with_a_time_column(
+                                    &name,
+                                    Arc::clone(&narrow_schema),
+                                    period.then_some((None, now_nanos)),
+                                    ctx.runtime_env(),
+                                    match kept_in {
+                                        RowsKeptIn::Memory => VortexConfig {
+                                            memory_mode: true,
+                                            cdc_mem_tier_shards: 1,
+                                            ..VortexConfig::default()
+                                        },
+                                        kept_in => {
+                                            rows_inline_or_in_files(kept_in == RowsKeptIn::Inline)
+                                        }
+                                    },
+                                    key,
+                                )
+                                .await;
+                            write_batch_kept_in(
+                                &provider,
+                                kept_in,
+                                RecordBatch::try_new(
+                                    Arc::clone(&narrow_schema),
+                                    vec![
+                                        Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                                        Arc::new(TimestampSecondArray::from(vec![
+                                            before, after, after, after,
+                                        ])),
+                                        Arc::new(Int32Array::from(vec![
+                                            Some(10),
+                                            Some(20),
+                                            None,
+                                            Some(30),
+                                        ])),
+                                        Arc::new(Int64Array::from(vec![
+                                            Some(100),
+                                            Some(200),
+                                            Some(300),
+                                            None,
+                                        ])),
+                                    ],
+                                )
+                                .expect("rows of the narrow type"),
+                            )
+                            .await;
+                            let SchemaEvolution::Widening(plan) = classify(
+                                &narrow_schema,
+                                &wide_schema,
+                                &EvolutionContext {
+                                    constraint_columns: &provider.table_metadata.primary_key,
+                                },
+                            ) else {
+                                panic!("{name}: Int32 to Int64 must be a widening");
+                            };
+                            provider
+                                .evolve_schema_live(&plan)
+                                .await
+                                .expect("column widened");
+                            write_batch_kept_in(
+                                &provider,
+                                kept_in,
+                                RecordBatch::try_new(
+                                    Arc::clone(&wide_schema),
+                                    vec![
+                                        Arc::new(Int64Array::from(vec![5, 6, 7, 8])),
+                                        Arc::new(TimestampSecondArray::from(vec![
+                                            after, after, after, before,
+                                        ])),
+                                        Arc::new(Int64Array::from(vec![
+                                            Some(20),
+                                            Some(WIDE_ONLY),
+                                            None,
+                                            Some(30),
+                                        ])),
+                                        Arc::new(Int64Array::from(vec![500, 600, 700, 800])),
+                                    ],
+                                )
+                                .expect("rows of the wide type"),
+                            )
+                            .await;
+                            let provider = Arc::new(if reopened {
+                                drop(provider);
+                                let builder = CayenneTableProviderBuilder::new(
+                                    Arc::clone(&catalog),
+                                    ctx.runtime_env(),
+                                );
+                                if period {
+                                    builder.with_time_retention_filter_builder(
+                                        crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                                            "t",
+                                            3600,
+                                            &wide_schema,
+                                            None,
+                                        )
+                                        .expect("retention builder")
+                                        .at(now_nanos),
+                                    )
+                                } else {
+                                    builder
+                                }
+                                .open(&name)
+                                .await
+                                .expect("opened again")
+                            } else {
+                                provider
+                            });
+
+                            let hidden = |id: &i64| period && HIDDEN.contains(id);
+                            let shown_matched: Vec<i64> =
+                                matched.iter().copied().filter(|id| !hidden(id)).collect();
+                            let shown_before: Vec<i64> =
+                                IDS.iter().copied().filter(|id| !hidden(id)).collect();
+
+                            // What a query answers just before the statement.
+                            let query = queried(&ctx, &provider, Some(&predicate)).await;
+                            if query != Ok(shown_matched.clone()) {
+                                wrong.push(format!(
+                                    "{name}: a query WHERE {said} returns {query:?}, not {shown_matched:?}"
+                                ));
+                            }
+                            let scan = queried(&ctx, &provider, None).await;
+                            if scan != Ok(shown_before.clone()) {
+                                wrong.push(format!(
+                                    "{name}: a scan shows {scan:?}, not {shown_before:?}"
+                                ));
+                            }
+
+                            let statement = SessionContext::new_with_config(with_statement_delete(
+                                SessionConfig::new(),
+                            ));
+                            let count = match provider
+                                .delete_from(&statement.state(), vec![predicate.clone()])
+                                .await
+                            {
+                                Ok(plan) => collect(plan, statement.task_ctx())
+                                    .await
+                                    .map(|batches| update_count(&batches))
+                                    .map_err(|error| error.to_string()),
+                                Err(error) => Err(error.to_string()),
+                            };
+                            if count != Ok(shown_matched.len() as u64) {
+                                wrong.push(format!(
+                                    "{name}: DELETE WHERE {said} counts {count:?}, not {}",
+                                    shown_matched.len()
+                                ));
+                            }
+                            // The count is the number of rows the query returned.
+                            if count.clone().ok() != query.clone().ok().map(|ids| ids.len() as u64)
+                            {
+                                wrong.push(format!(
+                                    "{name}: DELETE WHERE {said} counts {count:?}, and a query with the predicate returned {query:?}"
+                                ));
+                            }
+
+                            // Of the rows a scan showed, the statement removed
+                            // those the query returned.
+                            let scan_after = queried(&ctx, &provider, None).await;
+                            let removed_of_shown = match (&scan, &scan_after) {
+                                (Ok(shown), Ok(left)) => Ok(shown
+                                    .iter()
+                                    .copied()
+                                    .filter(|id| !left.contains(id))
+                                    .collect::<Vec<_>>()),
+                                (Err(error), _) | (_, Err(error)) => Err(error.clone()),
+                            };
+                            if removed_of_shown != query {
+                                wrong.push(format!(
+                                    "{name}: DELETE WHERE {said} removes {removed_of_shown:?} of the rows a scan showed, and a query with the predicate returned {query:?}"
+                                ));
+                            }
+                            // Of every row, hidden or shown, it removed those
+                            // the predicate is TRUE for.
+                            let stored = if kept_in == RowsKeptIn::Memory {
+                                ids_held_in_memory(&provider)
+                            } else {
+                                stored_ids(&catalog, &name, &ctx).await
+                            };
+                            let left: Vec<i64> = IDS
+                                .iter()
+                                .copied()
+                                .filter(|id| !matched.contains(id))
+                                .collect();
+                            if stored != left {
+                                wrong.push(format!(
+                                    "{name}: DELETE WHERE {said} leaves {stored:?}, not {left:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(tables, 8 * 20, "every table was asked");
+        assert!(
+            wrong.is_empty(),
+            "{} failures of {tables} tables:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// A data file holds a time, written in seconds, that the type its column
+    /// was widened to, milliseconds, cannot hold. A `DELETE` whose predicate
+    /// reads the column is refused with the error a scan that reads the value
+    /// answers, and removes nothing, whether or not the table has a key. A
+    /// `DELETE` whose predicate does not read the column removes its rows.
+    ///
+    /// The file written before the widening holds id 1 (a time both types
+    /// hold), id 2 (the time milliseconds cannot hold) and id 3 (no time). The
+    /// file written after it holds id 4 (a time) and id 5 (no time).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_by_a_time_a_file_holds_that_the_widened_type_cannot_is_refused() {
+        use arrow::array::{Int64Array, TimestampMillisecondArray, TimestampSecondArray};
+        use arrow::datatypes::TimeUnit;
+        use datafusion::prelude::SessionConfig;
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::{Expr, col, lit};
+        use util::session_state::with_statement_delete;
+
+        // Times a thousand, it is beyond the largest `i64`.
+        const TOO_FAR_SECONDS: i64 = i64::MAX / 100;
+        const A_TIME_SECONDS: i64 = 1_580_463_000;
+        const IDS: [i64; 5] = [1, 2, 3, 4, 5];
+
+        let narrow = schema_with_time_column(&DataType::Timestamp(TimeUnit::Second, None));
+        let wide = schema_with_time_column(&DataType::Timestamp(TimeUnit::Millisecond, None));
+        // What a scan that reads the value answers.
+        let unreadable = format!(
+            "Execution error: Cannot cast Timestamp(s) value {TOO_FAR_SECONDS} to Timestamp(ms): converted value exceeds the representable i64 range"
+        );
+        let epoch = || lit(ScalarValue::TimestampMillisecond(Some(0), None));
+        // A statement's predicate, and the ids it removes when its predicate
+        // does not read the time.
+        let statements: [(&str, Expr, Option<&[i64]>); 4] = [
+            ("t IS NULL", col("t").is_null(), None),
+            ("t IS NOT NULL", col("t").is_not_null(), None),
+            ("t > 0", col("t").gt(epoch()), None),
+            ("id = 1", col("id").eq(lit(1_i64)), Some(&[1])),
+        ];
+        let mut wrong = Vec::new();
+        let mut tables = 0;
+        for (asked, (said, predicate, removes)) in statements.into_iter().enumerate() {
+            for key in [FixedCutoffKey::None, FixedCutoffKey::Upsert] {
+                tables += 1;
+                let name = format!("unreadable_in_a_file_{asked}_{key:?}").to_lowercase();
+                let ctx = SessionContext::new();
+                let (provider, _catalog, _dir) = create_table_with_a_time_column(
+                    &name,
+                    DataType::Timestamp(TimeUnit::Second, None),
+                    None,
+                    ctx.runtime_env(),
+                    rows_inline_or_in_files(false),
+                    key,
+                )
+                .await;
+                insert_batch(
+                    &provider,
+                    RecordBatch::try_new(
+                        Arc::clone(&narrow),
+                        vec![
+                            Arc::new(Int64Array::from(vec![1, 2, 3])),
+                            Arc::new(TimestampSecondArray::from(vec![
+                                Some(A_TIME_SECONDS),
+                                Some(TOO_FAR_SECONDS),
+                                None,
+                            ])),
+                        ],
+                    )
+                    .expect("rows in seconds"),
+                )
+                .await;
+                let SchemaEvolution::Widening(plan) = classify(
+                    &narrow,
+                    &wide,
+                    &EvolutionContext {
+                        constraint_columns: &provider.table_metadata.primary_key,
+                    },
+                ) else {
+                    panic!("{name}: seconds to milliseconds must be a widening");
+                };
+                provider
+                    .evolve_schema_live(&plan)
+                    .await
+                    .expect("time column widened");
+                insert_batch(
+                    &provider,
+                    RecordBatch::try_new(
+                        Arc::clone(&wide),
+                        vec![
+                            Arc::new(Int64Array::from(vec![4, 5])),
+                            Arc::new(TimestampMillisecondArray::from(vec![
+                                Some(A_TIME_SECONDS * 1000),
+                                None,
+                            ])),
+                        ],
+                    )
+                    .expect("rows in milliseconds"),
+                )
+                .await;
+                let provider = Arc::new(provider);
+
+                let read = ctx
+                    .read_table(Arc::clone(&provider) as Arc<dyn TableProvider>)
+                    .expect("table read")
+                    .collect()
+                    .await
+                    .map(|batches| rows_as_text(&batches))
+                    .map_err(|error| error.to_string());
+                if read != Err(unreadable.clone()) {
+                    wrong.push(format!("{name}: a scan of every column answers {read:?}"));
+                }
+
+                let statement =
+                    SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+                let count = match provider
+                    .delete_from(&statement.state(), vec![predicate.clone()])
+                    .await
+                {
+                    Ok(plan) => collect(plan, statement.task_ctx())
+                        .await
+                        .map(|batches| update_count(&batches))
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                let (answer, left) = match removes {
+                    Some(removed) => (
+                        Ok(removed.len() as u64),
+                        IDS.iter()
+                            .copied()
+                            .filter(|id| !removed.contains(id))
+                            .collect::<Vec<i64>>(),
+                    ),
+                    None => (Err(format!("External error: {unreadable}")), IDS.to_vec()),
+                };
+                if count != answer {
+                    wrong.push(format!(
+                        "{name}: DELETE WHERE {said} answers {count:?}, not {answer:?}"
+                    ));
+                }
+                // A scan of the ids alone reads no time.
+                let held = ctx
+                    .read_table(Arc::clone(&provider) as Arc<dyn TableProvider>)
+                    .and_then(|rows| rows.select_columns(&["id"]));
+                let held = match held {
+                    Ok(rows) => rows
+                        .collect()
+                        .await
+                        .map(|batches| {
+                            let mut ids = rows_as_text(&batches);
+                            ids.sort();
+                            ids
+                        })
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                let left: Vec<Vec<Option<String>>> = left
+                    .iter()
+                    .map(|id: &i64| vec![Some(id.to_string())])
+                    .collect();
+                if held != Ok(left.clone()) {
+                    wrong.push(format!(
+                        "{name}: after DELETE WHERE {said} the table holds {held:?}, not {left:?}"
+                    ));
+                }
+            }
+        }
+        assert_eq!(tables, 8, "every table was asked");
         assert!(
             wrong.is_empty(),
             "{} failures of {tables} tables:\n{}",
