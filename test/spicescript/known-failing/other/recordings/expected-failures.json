@@ -65,6 +65,40 @@
       "group": "other"
     }
   ],
+  "embeddings-added-to-acceleration": [
+    {
+      "run": "embeddings-added-to-acceleration",
+      "who": "default",
+      "key": "query: SELECT id, array_element(body_embedding, 1) AS e0, array_element(body_embedding, 2) AS e1 FROM in_memory",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. No field named body_embedding.",
+      "group": "other"
+    },
+    {
+      "run": "embeddings-added-to-acceleration",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"datasets\\\": [\\\"in_memory\\\"], \\\"text\\\": \\\"testing\\\", \\\"limit\\\": 2}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/search\"}",
+      "kind": "error",
+      "signature": "status 500, expected 200; body is not JSON (expected value at line 1 column 1): Search failed during the search pipeline: Error occurred retrieving candidate search results: An internal error occurred during search: Query execution failed: External error: Failed to execute query:",
+      "group": "other"
+    },
+    {
+      "run": "embeddings-added-to-acceleration",
+      "who": "default",
+      "key": "query: SELECT id, array_element(body_embedding, 1) AS e0, array_element(body_embedding, 2) AS e1 FROM on_disk",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"e0\", row_number: 1, expected: \"\\\"1\\\"\", actual: \"None\" }",
+      "group": "other"
+    },
+    {
+      "run": "embeddings-added-to-acceleration",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"datasets\\\": [\\\"on_disk\\\"], \\\"text\\\": \\\"testing\\\", \\\"limit\\\": 2}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/search\"}",
+      "kind": "other",
+      "signature": "json '/results': length 0, expected 1 (1 of 1 values fail); json '/results/0/primary_key/id' reached nothing; the body was:",
+      "group": "other"
+    }
+  ],
   "localpod-follow": [
     {
       "run": "localpod-follow",
