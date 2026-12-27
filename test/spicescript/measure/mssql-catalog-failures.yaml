@@ -91,7 +91,7 @@ steps:
         /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q "ALTER LOGIN [u_${sources.mssql.namespace}] WITH PASSWORD = 'New!Pwd12345'"
   - query: SELECT id + 1 AS id FROM ms.dbo.t2
     expect: { rows: [['3']] }
-  - background: { id: rot, query: 'SELECT a.id FROM ms.dbo.t2 a CROSS JOIN ms.dbo.t3 b', concurrency: 12 }
+  - background: { id: rot, query: 'SELECT id FROM ms.dbo.t3', concurrency: 12 }
   - sleep: 40s
   - stop-background: rot
   - assert-log: { contains: [print] }

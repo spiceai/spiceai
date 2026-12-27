@@ -50,12 +50,12 @@ steps:
   - start: {}
   - source-exec:
       mssql: |
-        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -W -Q "SET NOCOUNT ON; SELECT 'MEASURE sessions', status, COUNT(*) n FROM sys.dm_exec_sessions WHERE login_name = 'u_${sources.mssql.namespace}' GROUP BY status"
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -W -Q "SET NOCOUNT ON; SELECT 'MEASURE sessions', status, COUNT(*) n FROM sys.dm_exec_sessions WHERE login_name = 'u_${sources.mssql.namespace}' GROUP BY status" >&2
         exit 1
   - sleep: 130s
   - source-exec:
       mssql: |
-        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -W -d '${sources.mssql.namespace}' -Q "SET NOCOUNT ON; SELECT 'MEASURE statements', s.execution_count n, DATEDIFF(ms, s.creation_time, s.last_execution_time) span_ms, LEFT(REPLACE(t.text, CHAR(10), ' '), 150) q FROM sys.dm_exec_query_stats s CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) t WHERE t.text LIKE '%INFORMATION_SCHEMA%' AND t.text NOT LIKE '%MEASURE%'; SELECT 'MEASURE max_user_connections', value_in_use FROM sys.configurations WHERE name = 'user connections'"
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -W -d '${sources.mssql.namespace}' -Q "SET NOCOUNT ON; SELECT 'MEASURE statements', s.execution_count n, DATEDIFF(ms, s.creation_time, s.last_execution_time) span_ms, LEFT(REPLACE(t.text, CHAR(10), ' '), 150) q FROM sys.dm_exec_query_stats s CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) t WHERE t.text LIKE '%INFORMATION_SCHEMA%' AND t.text NOT LIKE '%MEASURE%'; SELECT 'MEASURE max_user_connections', value_in_use FROM sys.configurations WHERE name = 'user connections'" >&2
         exit 1
   - query: SELECT * FROM ms.dbo.t2
     expect: { rows: [['2']] }
@@ -68,7 +68,7 @@ steps:
   - sleep: 5s
   - source-exec:
       mssql: |
-        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -W -Q "SET NOCOUNT ON; SELECT 'MEASURE sessions', status, COUNT(*) n FROM sys.dm_exec_sessions WHERE login_name = 'u_${sources.mssql.namespace}' GROUP BY status"
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -W -Q "SET NOCOUNT ON; SELECT 'MEASURE sessions', status, COUNT(*) n FROM sys.dm_exec_sessions WHERE login_name = 'u_${sources.mssql.namespace}' GROUP BY status" >&2
         exit 1
   - query: SELECT id FROM ms.dbo.t2
     expect-error: print
