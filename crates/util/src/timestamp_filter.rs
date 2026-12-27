@@ -657,7 +657,7 @@ impl TimestampFilterConvert {
     /// window, and the source reads every partition.
     #[must_use]
     pub fn convert_window_start(&self, start_in_nanos: i128, partition: PartitionMark) -> Expr {
-        let time_expr = self.time_expr_from(Bound {
+        let time_expr = self.time_expr(Bound {
             timestamp_in_nanos: start_in_nanos,
             op: Operator::Gt,
         });
@@ -693,12 +693,44 @@ impl TimestampFilterConvert {
         timestamp_in_nanos: i128,
         partition: PartitionMark,
     ) -> Expr {
-        let time_expr = self.time_expr_from(high_water_mark_bound(
+        let time_expr = self.time_expr(high_water_mark_bound(
             timestamp_in_nanos,
             self.time_is_day_granular,
             Some(&self.time_format),
         ));
         self.and_partition_from(time_expr, timestamp_in_nanos, partition)
+    }
+
+    /// The converter for the same time column read as the string type `data_type`, which
+    /// the literals compared with it take. Without effect on a column that is not ISO
+    /// 8601 text.
+    #[must_use]
+    pub fn with_text_read_as(mut self, data_type: &DataType) -> Self {
+        if let TimestampFormat::Iso8601(string_type) = &mut self.time_format {
+            string_type.clone_from(data_type);
+        }
+        self
+    }
+
+    /// A further conjunct for the filter an append or a data window reads its source
+    /// with, from `from_in_nanos` on; `None` when the time column is not ISO 8601 text.
+    ///
+    /// A source runs only the text conjuncts of the filter on such a column, and the one
+    /// [`Self::convert`] writes lets the last one to two days before the bound through.
+    /// This one leaves out nearly all of those rows, and no row the filter selects by
+    /// its instant. It uses `LIKE`, which a source can refuse for some collations.
+    #[must_use]
+    pub fn source_text_bound(&self, from_in_nanos: i128) -> Option<Expr> {
+        match &self.time_format {
+            TimestampFormat::Iso8601(string_type) => Some(
+                Iso8601Text {
+                    column: &self.time_column,
+                    string_type,
+                }
+                .at_or_after(from_in_nanos),
+            ),
+            _ => None,
+        }
     }
 
     /// `time_expr`, with the partition column bounded by `partition` for rows read
@@ -776,25 +808,6 @@ impl TimestampFilterConvert {
     }
 
     /// The time column's half of a filter.
-    /// The time column's half of a filter that reads a source from `time` on.
-    ///
-    /// For an ISO 8601 text column a source runs only the text conjuncts, and the one
-    /// [`iso8601_comparison`] writes lets one to two days before `time` through. The
-    /// further conjunct leaves out nearly all of those rows.
-    fn time_expr_from(&self, time: Bound) -> Expr {
-        let expr = self.time_expr(time);
-        match &self.time_format {
-            TimestampFormat::Iso8601(string_type) => expr.and(
-                Iso8601Text {
-                    column: &self.time_column,
-                    string_type,
-                }
-                .at_or_after(time.timestamp_in_nanos),
-            ),
-            _ => expr,
-        }
-    }
-
     fn time_expr(&self, time: Bound) -> Expr {
         convert_timestamp_expr(
             time.timestamp_in_nanos,
@@ -2254,6 +2267,9 @@ mod tests {
                 .iter()
                 .map(|(text, _)| Some(text.as_str()))
                 .collect();
+            let bound = converter
+                .source_text_bound(mark)
+                .expect("the column is ISO 8601 text");
             for (filter, first) in [
                 (
                     converter.convert_high_water_mark(mark, PartitionMark::Unbounded),
@@ -2264,8 +2280,9 @@ mod tests {
                     mark + 1,
                 ),
             ] {
+                let source_filter = text_conjuncts(filter.and(bound.clone()));
                 let returned: std::collections::HashSet<String> =
-                    surviving_iso_rows(&DataType::Utf8, &values, &text_conjuncts(filter))
+                    surviving_iso_rows(&DataType::Utf8, &values, &source_filter)
                         .into_iter()
                         .flatten()
                         .collect();
@@ -2320,7 +2337,7 @@ mod tests {
                 surviving_iso_rows(
                     &DataType::Utf8,
                     &values,
-                    &read.clone().is_not_null().and(differs(read.clone())),
+                    &read.clone().is_not_null().and(differs(read)),
                 ),
                 Vec::<Option<String>>::new(),
                 "{data_type}: read by the cast as another instant"

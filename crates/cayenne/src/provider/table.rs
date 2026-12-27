@@ -66057,8 +66057,8 @@ impl CayenneTableProvider {
         // 1. Appended to scan filters for file-level statistics pruning (Vortex should_prune)
         // 2. Wrapped as a physical FilterExec for row-level filtering
         let retention_keep_filter = if let Some(ref builder) = self.time_retention_filter_builder {
-            let filter = builder.keep_filter();
-            let filter = util::expr::simplify_expr(filter, &self.table_schema())?;
+            let filter = builder.keep_filter_for(&read_schema);
+            let filter = util::expr::simplify_expr(filter, &read_schema)?;
             Some(filter)
         } else {
             None

@@ -940,18 +940,28 @@ async fn text_time_column_retention(
         .map(|row| row + 1_000)
         .collect();
 
-    for (case, (data_type, time_format)) in [
-        (DataType::Utf8, "%Y-%m-%dT%H:%M:%SZ"),
-        (DataType::LargeUtf8, "%Y-%m-%dT%H:%M:%SZ"),
-        (DataType::Utf8View, "%Y-%m-%dT%H:%M:%SZ"),
-        (DataType::Utf8, "%Y%m%d"),
-        (DataType::LargeUtf8, "%Y%m%dT%H%M%S"),
+    // The last value: whether scans return a `Utf8` column as `Utf8View`.
+    for (case, (data_type, time_format, reads_views)) in [
+        (DataType::Utf8, "%Y-%m-%dT%H:%M:%SZ", false),
+        (DataType::LargeUtf8, "%Y-%m-%dT%H:%M:%SZ", false),
+        (DataType::Utf8View, "%Y-%m-%dT%H:%M:%SZ", false),
+        (DataType::Utf8, "%Y%m%d", false),
+        (DataType::LargeUtf8, "%Y%m%dT%H%M%S", false),
+        (DataType::Utf8, "%Y-%m-%dT%H:%M:%SZ", true),
+        (DataType::LargeUtf8, "%Y-%m-%dT%H:%M:%SZ", true),
+        (DataType::Utf8, "%Y%m%d", true),
     ]
     .into_iter()
     .enumerate()
     {
         let table_name = format!("text_time_{}_{case}", primary_key.len());
-        let context = format!("{data_type} as {time_format}, primary key {primary_key:?}");
+        let context = format!(
+            "{data_type} as {time_format}, views {reads_views}, primary key {primary_key:?}"
+        );
+        let read_type = match &data_type {
+            DataType::Utf8 if reads_views => DataType::Utf8View,
+            data_type => data_type.clone(),
+        };
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("event_time", data_type, true),
@@ -959,6 +969,16 @@ async fn text_time_column_retention(
         let ctx = SessionContext::new();
         let retention =
             cayenne::TimeRetentionFilterBuilder::try_new("event_time", RETENTION_SECONDS, &schema)?;
+        let vortex_config = cayenne::metadata::VortexConfig {
+            // Every insert goes to a file, where the scan's limit applies.
+            inline_max_rows: 0,
+            compaction_background_interval_ms: 0,
+            force_view_read_schema: reads_views,
+            ..Default::default()
+        };
+        // Scans take `force_view_read_schema` from the context.
+        let cayenne_context =
+            cayenne::CayenneContext::new(&vortex_config, ctx.runtime_env(), &table_name);
         let options = CreateTableOptions {
             table_name: table_name.clone(),
             schema: Arc::clone(&schema),
@@ -966,12 +986,7 @@ async fn text_time_column_retention(
             on_conflict: None,
             base_path: fixture.data_store.base_path(&table_name),
             partition_column: None,
-            vortex_config: cayenne::metadata::VortexConfig {
-                // Every insert goes to a file, where the scan's limit applies.
-                inline_max_rows: 0,
-                compaction_background_interval_ms: 0,
-                ..Default::default()
-            },
+            vortex_config,
         };
         let provider = Arc::new(
             fixture
@@ -980,9 +995,18 @@ async fn text_time_column_retention(
                     Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
                     ctx.runtime_env(),
                     options,
-                    |builder| builder.with_time_retention_filter_builder(retention),
+                    |builder| {
+                        builder
+                            .with_context(cayenne_context)
+                            .with_time_retention_filter_builder(retention)
+                    },
                 )
                 .await?,
+        );
+        assert_eq!(
+            provider.schema().field(1).data_type(),
+            &read_type,
+            "{context}"
         );
         common::insert_batch(provider.as_ref(), text_time_rows(&schema, time_format)?).await?;
         ctx.register_table(
@@ -1024,9 +1048,7 @@ async fn text_time_column_retention(
         let expired = util::expr::simplify_expr(
             util::timestamp_filter::TimestampFilterConvert::new(
                 "event_time".to_string(),
-                util::timestamp_filter::TimestampFormat::Iso8601(
-                    schema.field(1).data_type().clone(),
-                ),
+                util::timestamp_filter::TimestampFormat::Iso8601(read_type),
                 None,
                 None,
             )
