@@ -29,6 +29,7 @@ mod bedrock_nova_reasoning;
 mod embeddinggemma2;
 #[cfg(feature = "local_llm")]
 mod gguf_hf_cache;
+mod google_chat;
 mod list_models_errors;
 #[cfg(feature = "local_embed")]
 mod local_bert;
