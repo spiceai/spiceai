@@ -23,6 +23,7 @@ limitations under the License.
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cayenne::disk_cache::format_bytes;
 use cayenne::{CAYENNE_DOCS_URL as CAYENNE_DOCS, CAYENNE_VNEXT_PARAM};
 use data_accelerator_api::storage::DiskCacheMount;
 use runtime_component::ClusterRole;
@@ -712,25 +713,6 @@ fn disk_cache_files_failed_message(
     )
 }
 
-/// `bytes` for a log line: whole MiB below 1 GiB, then GiB below 1 TiB and
-/// TiB above, with one decimal (truncated, so a size is never overstated).
-fn format_bytes(bytes: u64) -> String {
-    const MIB: u64 = 1 << 20;
-    const GIB: u64 = 1 << 30;
-    const TIB: u64 = 1 << 40;
-    let tenths = |unit: u64| {
-        let tenths = u128::from(bytes) * 10 / u128::from(unit);
-        format!("{}.{}", tenths / 10, tenths % 10)
-    };
-    if bytes < GIB {
-        format!("{} MiB", bytes / MIB)
-    } else if bytes < TIB {
-        format!("{} GiB", tenths(GIB))
-    } else {
-        format!("{} TiB", tenths(TIB))
-    }
-}
-
 /// The INFO line for a warm tier opened in `dir` with `capacity` bytes of
 /// `budget_bytes`, on a volume with `space` and keeping `reserve` bytes free.
 fn disk_cache_opened_message(
@@ -1023,7 +1005,6 @@ async fn open_disk_cache(
         sizing.container,
         file_bytes,
     );
-    let uncapped_reserve = config.in_container;
     let cache = match object_store_cache::NodeCache::open(config).await {
         Ok(cache) => cache,
         Err(object_store_cache::Error::Locked { .. }) => {
@@ -1055,15 +1036,18 @@ async fn open_disk_cache(
     };
     let stats = cache.stats();
     tracing::debug!(target: "runtime::builder", "{}", disk_cache_reopen_message(&dir, &stats));
-    // The space the warm tier measured when it set its capacity, so the
-    // line's figures agree.
-    let space = cache.volume_space();
-    let reserve =
-        space.map(|space| object_store_cache::volume_floor_bytes(space.total, uncapped_reserve));
-    let capacity = stats.capacity_bytes;
+    // One measurement, so the line's figures agree.
+    let room = cache.volume_room();
+    let capacity = room.map_or(stats.capacity_bytes, |room| room.capacity_bytes);
     if cayenne::disk_cache::install(Arc::clone(&cache), dir.clone()) {
-        let message =
-            disk_cache_opened_message(&dir, budget_bytes, basis, capacity, space, reserve);
+        let message = disk_cache_opened_message(
+            &dir,
+            budget_bytes,
+            basis,
+            capacity,
+            room.map(|room| room.space),
+            room.map(|room| room.reserve_bytes),
+        );
         // A setting the user gave that leaves no room is a problem to fix;
         // the default with no room is reported for information.
         if capacity == 0 && explicit {

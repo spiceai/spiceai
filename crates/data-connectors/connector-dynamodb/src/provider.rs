@@ -28,7 +28,8 @@ use crate::request_builder::DynamoDBRequestPlanBuilder;
 use crate::request_plan::{DynamoDBRequestPlan, QueryParams, ScanParams};
 use crate::schema::infer_arrow_schema_from_rows;
 use crate::stream::{
-    StreamError, process_batch, record_batch_to_change_batch, truncate_change_batch,
+    StreamError, fuse_after_error, process_batch, record_batch_to_change_batch,
+    truncate_change_batch,
 };
 use crate::table_schema::DynamoDBTableSchema;
 use crate::unnest::unnest_dynamodb_rows;
@@ -526,22 +527,23 @@ impl DynamoDBTableProvider {
         let time_format = Arc::clone(&self.table_schema.time_format());
         let projection = self.projection.clone();
 
-        let stream = self
-            .streams_client
-            .stream_from_checkpoint(checkpoint)
-            .await
-            .context(FailedToInitializeCheckpointSnafu)?
-            .map(move |batch| {
-                process_batch(
-                    batch,
-                    &table_schema,
-                    &primary_keys,
-                    unnest_depth,
-                    &time_format,
-                    projection.as_ref(),
-                )
-                .map_err(data_components::cdc::StreamError::from)
-            });
+        let stream = fuse_after_error(
+            self.streams_client
+                .stream_from_checkpoint(checkpoint)
+                .await
+                .context(FailedToInitializeCheckpointSnafu)?
+                .map(move |batch| {
+                    process_batch(
+                        batch,
+                        &table_schema,
+                        &primary_keys,
+                        unnest_depth,
+                        &time_format,
+                        projection.as_ref(),
+                    )
+                    .map_err(data_components::cdc::StreamError::from)
+                }),
+        );
 
         Ok(Box::pin(stream))
     }

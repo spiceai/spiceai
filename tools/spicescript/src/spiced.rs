@@ -63,6 +63,8 @@ pub struct Spiced {
     metrics: u16,
     otel: u16,
     child: Option<Child>,
+    /// Frozen by [`Self::pause`] and not resumed since.
+    paused: bool,
     flight_client: Option<FlightClient>,
     /// Sends the API key, if the runtime requires one, on every request.
     http_client: reqwest::Client,
@@ -140,6 +142,17 @@ fn node_bind_port(args: &[String]) -> Option<u16> {
         .and_then(|i| args.get(i + 1))
         .and_then(|address| address.rsplit_once(':'))
         .and_then(|(_, port)| port.parse().ok())
+}
+
+/// Runs `docker pause` or `docker unpause` on a container.
+async fn docker_pause(name: &str, verb: &str) -> Result<()> {
+    let out = Command::new("docker").args([verb, name]).output().await?;
+    ensure!(
+        out.status.success(),
+        "docker {verb} {name} failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
 }
 
 /// The `docker run --user` a container runs as, so that it may write in, and
@@ -252,6 +265,7 @@ impl Spiced {
             metrics: free_port()?,
             otel: free_port()?,
             child: None,
+            paused: false,
             flight_client: None,
             declared_datasets: Vec::new(),
             executor_data_retention: None,
@@ -931,6 +945,8 @@ impl Spiced {
     /// not exit within `timeout` (it is then killed) or exits unsuccessfully,
     /// since either is a shutdown that was not graceful.
     pub async fn stop(&mut self, timeout: Duration) -> Result<()> {
+        // A paused `spiced` could not act on SIGTERM.
+        self.resume_if_paused().await;
         let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
@@ -965,6 +981,8 @@ impl Spiced {
     /// Kills `spiced` without letting it shut down. With `freeze_first` it is
     /// sent SIGSTOP first, so it is frozen at one point before it dies.
     pub async fn kill(&mut self, freeze_first: bool) -> Result<()> {
+        // Killed while paused, a process or a container dies where it stopped.
+        self.paused = false;
         let Some(mut child) = self.child.take() else {
             bail!("spiced is not running");
         };
@@ -978,6 +996,51 @@ impl Spiced {
         child.kill().await?;
         self.flight_client = None;
         Ok(())
+    }
+
+    /// Freezes `spiced` where it is, as a long pause in the process would:
+    /// `docker pause` for a container, SIGSTOP for a process. It keeps its
+    /// connections and leases but answers nothing until [`Self::resume`].
+    pub async fn pause(&mut self) -> Result<()> {
+        ensure!(!self.paused, "spiced is already paused");
+        // Recorded first: a `docker pause` that reports an error may still have
+        // paused the container, which must run again to stop gracefully.
+        self.paused = true;
+        if let Some(run) = &self.container {
+            docker_pause(&run.name, "pause").await?;
+        } else {
+            let pid = self
+                .child
+                .as_ref()
+                .and_then(Child::id)
+                .context("spiced is not running")?;
+            nix::sys::signal::kill(Pid::from_raw(pid.cast_signed()), Signal::SIGSTOP)?;
+        }
+        Ok(())
+    }
+
+    /// Lets a [`Self::pause`]d `spiced` run again.
+    pub async fn resume(&mut self) -> Result<()> {
+        ensure!(self.paused, "spiced is not paused");
+        if let Some(run) = &self.container {
+            docker_pause(&run.name, "unpause").await?;
+        } else if let Some(pid) = self.child.as_ref().and_then(Child::id) {
+            nix::sys::signal::kill(Pid::from_raw(pid.cast_signed()), Signal::SIGCONT)?;
+        }
+        self.paused = false;
+        Ok(())
+    }
+
+    /// For a stop: `docker unpause` refuses a container whose pause never took
+    /// effect, which must not keep it from being stopped. One left paused does
+    /// not stop within the stop's timeout, and is then killed as it is.
+    async fn resume_if_paused(&mut self) {
+        if self.paused {
+            if let Err(error) = self.resume().await {
+                crate::runner::emit(&format!("   could not resume a paused spiced: {error:#}"));
+            }
+            self.paused = false;
+        }
     }
 
     async fn flight(&mut self) -> Result<&FlightClient> {

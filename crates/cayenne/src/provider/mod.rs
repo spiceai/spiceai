@@ -101,6 +101,7 @@ pub(crate) mod inline_flush;
 pub(crate) mod inlined_cache;
 pub(crate) mod key_conflicts;
 pub(crate) mod key_vector_spans;
+pub(crate) mod left_keys;
 pub(crate) mod lookup_index;
 pub(crate) mod maintenance;
 pub(crate) mod maintenance_metrics;

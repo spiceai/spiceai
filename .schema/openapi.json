@@ -2936,7 +2936,7 @@
           "Workers"
         ],
         "summary": "List Workers",
-        "description": "Returns a list of all registered workers in the runtime. Workers are configurable processing units that can perform tasks like load balancing between models or implementing fallback strategies.",
+        "description": "Lists workers that run SQL or send prompts to chat models and routes.",
         "operationId": "get_workers",
         "parameters": [
           {
@@ -2961,14 +2961,14 @@
                   "object": "list",
                   "data": [
                     {
-                      "name": "round-robin",
-                      "description": "Distributes requests between foo and bar models in a round-robin fashion.\n",
+                      "name": "daily-report",
+                      "description": "Send a daily prompt to the chat model.",
                       "is_llm": true
                     },
                     {
-                      "name": "fallback",
-                      "description": "Attempts bar first, then foo, then baz if previous models fail.\n",
-                      "is_llm": true
+                      "name": "refresh-sales",
+                      "description": "Run a SQL query.",
+                      "is_llm": false
                     }
                   ]
                 }
@@ -2977,7 +2977,7 @@
                 "schema": {
                   "type": "string"
                 },
-                "example": "\nname,description,type,is_llm\nround-robin,\"Distributes requests between foo and bar models in a round-robin fashion.\",load_balance,true\nfallback,\"Attempts bar first, then foo, then baz if previous models fail.\",load_balance,true\n"
+                "example": "\nname,description,is_llm,status\ndaily-report,Send a daily prompt to the chat model.,true,\nrefresh-sales,Run a SQL query.,false,\n"
               }
             }
           },
@@ -15753,7 +15753,7 @@
           },
           "is_llm": {
             "type": "boolean",
-            "description": "Whether this worker can be used as an LLM model"
+            "description": "Whether this worker sends scheduled prompts to a chat model or route"
           },
           "name": {
             "type": "string",
