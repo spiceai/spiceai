@@ -23,18 +23,18 @@ use datafusion::{
     error::{DataFusionError, Result as DataFusionResult},
     execution::SendableRecordBatchStream,
     physical_plan::stream::RecordBatchStreamAdapter,
-    sql::unparser::dialect::{CustomDialect, CustomDialectBuilder, Dialect},
+    sql::unparser::dialect::Dialect,
 };
 use datafusion_federation::sql::{SQLExecutor, SQLFederationProvider, SQLTableSource};
 use datafusion_federation::{FederatedTableProviderAdaptor, FederatedTableSource};
 use futures::Stream;
-use util::sql_string_literal::{BackslashEscapedStrings, QuoteEscape, refuse_variable_reference};
+use util::sql_string_literal::refuse_variable_reference;
 
 use crate::function_support::contains_unsupported_functions;
 use crate::spark_connect::map_error_to_datafusion_err;
 use datafusion::logical_expr::LogicalPlan;
 
-use super::{SparkConnect, SparkConnectTableProvider};
+use super::{SparkConnect, SparkConnectTableProvider, dialect::spark_sql_dialect};
 
 impl SparkConnectTableProvider {
     fn create_federated_table_source(self: Arc<Self>) -> Arc<dyn FederatedTableSource> {
@@ -140,18 +140,6 @@ fn spark_query_to_stream(
     }
 }
 
-fn spark_sql_dialect() -> BackslashEscapedStrings<CustomDialect> {
-    BackslashEscapedStrings::new(
-        CustomDialectBuilder::new()
-            .with_interval_style(datafusion::sql::unparser::dialect::IntervalStyle::SQLStandard)
-            .with_identifier_quote_style('`')
-            .with_utf8_cast_dtype(datafusion::sql::sqlparser::ast::DataType::String(None))
-            .with_large_utf8_cast_dtype(datafusion::sql::sqlparser::ast::DataType::String(None))
-            .build(),
-        QuoteEscape::Unicode,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use datafusion::error::Result as DataFusionResult;
@@ -163,7 +151,7 @@ mod tests {
         read_spark, variable_reference_plans,
     };
 
-    use super::spark_sql_dialect;
+    use super::super::dialect::spark_sql_dialect;
 
     #[test]
     fn string_literals_read_back_as_their_value() {

@@ -1,0 +1,260 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! Which expressions Spark evaluates as Spice does, so they can be sent to it.
+//!
+//! Many functions have the same name in both and another meaning in Spark, so only
+//! the ones `test/spicescript/spark-connect.yaml` compares are sent. The rest are
+//! evaluated in Spice, over the rows Spark returns.
+
+use std::sync::Arc;
+
+use arrow::datatypes::DataType;
+use datafusion::common::{DFSchema, ScalarValue};
+use datafusion::logical_expr::expr::{AggregateFunction, Cast, ScalarFunction, WindowFunction};
+use datafusion::logical_expr::{Expr, ExprSchemable, Operator, WindowFunctionDefinition};
+use runtime_udfs_api::FunctionSupportBuilder;
+
+use crate::function_support::FunctionSupport;
+
+const SCALAR_FUNCTIONS: &[&str] = &[
+    "abs",
+    "character_length",
+    "coalesce",
+    "date_part",
+    "date_trunc",
+    "greatest",
+    "least",
+    "left",
+    "lower",
+    "nullif",
+    "right",
+    "substr",
+    "upper",
+];
+
+/// The parts `date_part` reads the same. Spark counts days of the week from another
+/// day, and its seconds have a fraction.
+const DATE_PARTS: &[&str] = &[
+    "year", "quarter", "month", "week", "day", "doy", "hour", "minute",
+];
+
+const AGGREGATE_FUNCTIONS: &[&str] = &[
+    "avg", "count", "grouping", "max", "min", "stddev", "sum", "var",
+];
+
+/// The window functions that take no frame in Spark.
+pub(super) const UNFRAMED_WINDOW_FUNCTIONS: &[&str] =
+    &["dense_rank", "lag", "lead", "ntile", "rank", "row_number"];
+
+pub(super) fn function_support() -> FunctionSupport {
+    FunctionSupportBuilder::new()
+        .scalar_call(Arc::new(|call: &ScalarFunction, _: Option<&DFSchema>| {
+            scalar_call_reads_the_same(call)
+        }))
+        .aggregate_call(Arc::new(|call: &AggregateFunction| {
+            AGGREGATE_FUNCTIONS.contains(&call.func.name())
+        }))
+        .window_call(Arc::new(|call: &WindowFunction| match &call.fun {
+            WindowFunctionDefinition::AggregateUDF(aggregate) => {
+                AGGREGATE_FUNCTIONS.contains(&aggregate.name())
+            }
+            WindowFunctionDefinition::WindowUDF(window) => {
+                UNFRAMED_WINDOW_FUNCTIONS.contains(&window.name())
+            }
+        }))
+        .expression(Arc::new(|expr: &Expr, scope: Option<&DFSchema>| {
+            expression_reads_the_same(expr, scope.unwrap_or_else(|| DFSchema::empty_ref()))
+        }))
+        .build()
+}
+
+fn scalar_call_reads_the_same(call: &ScalarFunction) -> bool {
+    let name = call.func.name();
+    let at_least = |arg: &Expr, low: i128| integer_literal(arg).is_some_and(|value| value >= low);
+    SCALAR_FUNCTIONS.contains(&name)
+        && match (name, call.args.as_slice()) {
+            // A position before the first character counts from the end in Spark.
+            ("substr", [_, start]) => at_least(start, 1),
+            ("substr", [_, start, length]) => at_least(start, 1) && at_least(length, 0),
+            // A negative count leaves characters out in Spice, and all of them in Spark.
+            ("left" | "right", [_, count]) => at_least(count, 0),
+            ("date_part", [part, _]) => string_literal(part)
+                .is_some_and(|part| DATE_PARTS.contains(&part.to_ascii_lowercase().as_str())),
+            ("substr" | "left" | "right" | "date_part", _) => false,
+            _ => true,
+        }
+}
+
+fn expression_reads_the_same(expr: &Expr, scope: &DFSchema) -> bool {
+    match expr {
+        // Spark rounds the last digit of a decimal quotient, and answers a zero divisor
+        // with NULL unless `spark.sql.ansi.enabled` is set.
+        Expr::BinaryExpr(binary) if matches!(binary.op, Operator::Divide | Operator::Modulo) => {
+            let not_decimal = |operand: &Expr| {
+                operand
+                    .get_type(scope)
+                    .is_ok_and(|data_type| data_type.is_integer() || data_type.is_floating())
+            };
+            not_decimal(&binary.left)
+                && not_decimal(&binary.right)
+                && divides_without_error(&binary.right)
+        }
+        Expr::Cast(cast) => cast_reads_the_same(cast, scope),
+        Expr::TryCast(_) => false,
+        _ => true,
+    }
+}
+
+/// Spark writes dates with a time, floats, decimals and nested values as text in
+/// other forms, and reads text with spaces around it as a number.
+fn cast_reads_the_same(cast: &Cast, scope: &DFSchema) -> bool {
+    if matches!(cast.expr.as_ref(), Expr::Literal(..)) {
+        return true;
+    }
+    let Ok(from) = cast.expr.get_type(scope) else {
+        return false;
+    };
+    match (is_string(&from), is_string(cast.field.data_type())) {
+        (true, to_string) => to_string,
+        (false, true) => from.is_integer() || matches!(from, DataType::Boolean | DataType::Date32),
+        (false, false) => true,
+    }
+}
+
+fn is_string(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+/// Whether `divisor` is a literal that is not zero, and not the `-1` that overflows
+/// the smallest integer.
+fn divides_without_error(divisor: &Expr) -> bool {
+    if let Some(value) = integer_literal(divisor) {
+        return value != 0 && value != -1;
+    }
+    match literal(divisor) {
+        Some(ScalarValue::Float32(Some(value))) => value.is_finite() && value != 0.0,
+        Some(ScalarValue::Float64(Some(value))) => value.is_finite() && value != 0.0,
+        _ => false,
+    }
+}
+
+/// The value of a literal, also under a sign or the cast type coercion adds.
+fn literal(expr: &Expr) -> Option<ScalarValue> {
+    match expr {
+        Expr::Literal(value, _) => Some(value.clone()),
+        Expr::Negative(operand) => literal(operand)?.arithmetic_negate().ok(),
+        Expr::Cast(cast) => literal(&cast.expr)?.cast_to(cast.field.data_type()).ok(),
+        _ => None,
+    }
+}
+
+fn integer_literal(expr: &Expr) -> Option<i128> {
+    let value = literal(expr)?;
+    if !value.data_type().is_integer() {
+        return None;
+    }
+    match value.cast_to(&DataType::Decimal128(38, 0)).ok()? {
+        ScalarValue::Decimal128(value, ..) => value,
+        _ => None,
+    }
+}
+
+fn string_literal(expr: &Expr) -> Option<String> {
+    literal(expr)?
+        .try_as_str()
+        .flatten()
+        .map(ToString::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::datatypes::{Field, Schema};
+    use datafusion::prelude::SessionContext;
+
+    use super::super::expr_to_sql;
+    use super::*;
+
+    fn schema() -> DFSchema {
+        DFSchema::try_from(Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("v", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("d", DataType::Decimal128(10, 2), true),
+            Field::new("f", DataType::Float64, true),
+            Field::new("dt", DataType::Date32, true),
+        ]))
+        .expect("a valid schema")
+    }
+
+    /// The SQL sent to Spark for `sql`, or `None` when Spice evaluates it.
+    fn sent(sql: &str) -> Option<String> {
+        let schema = schema();
+        let expr = SessionContext::new()
+            .parse_sql_expr(sql, &schema)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        function_support()
+            .supports(&expr, Some(&schema))
+            .then(|| expr_to_sql(&expr, schema.inner()).unwrap_or_else(|e| panic!("{sql}: {e}")))
+    }
+
+    /// Each answers differently in Spark 4.3, or fails there.
+    #[test]
+    fn what_spark_reads_differently_stays_in_spice() {
+        for sql in [
+            "concat(s, 'x')",
+            "log(f)",
+            "strpos(s, 'b')",
+            "initcap(s)",
+            "regexp_replace(s, 'b', 'X')",
+            "ltrim(s, 'a')",
+            "rtrim(s, 'b')",
+            "substr(s, 0, 2)",
+            "substr(s, -1)",
+            "substr(s, k)",
+            "left(s, -1)",
+            "date_part('dow', dt)",
+            "date_part('second', dt)",
+            "k / v",
+            "k / 0",
+            "k % 0",
+            "d / 3",
+            "CAST(f AS VARCHAR)",
+            "CAST(d AS VARCHAR)",
+            "CAST(s AS INT)",
+            "upper(concat(s, 'x')) = 'X'",
+        ] {
+            assert_eq!(sent(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn what_spark_reads_the_same_is_sent() {
+        for (sql, expected) in [
+            ("k / 2 = 2", "((`k` DIV 2) = 2)"),
+            ("f / 30000.0", "(`f` / 3E4)"),
+            ("substr(s, 2, 2)", "substr(`s`, 2, 2)"),
+            ("date_part('year', dt)", "date_part('year', `dt`)"),
+            ("CAST(k AS VARCHAR)", "CAST(`k` AS STRING)"),
+        ] {
+            let sql_sent = sent(sql).unwrap_or_else(|| panic!("{sql} stayed in Spice"));
+            assert_eq!(sql_sent, expected, "{sql}");
+        }
+    }
+}
