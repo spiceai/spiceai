@@ -386,6 +386,8 @@ impl FTPObjectStore {
         while let Some(dir_path) = queue.pop_front() {
             let mut listed = Self::list_directory(&mut client, &dir_path).await;
             if listed.is_err() {
+                // Frees its slot on a server that limits sessions.
+                drop(client);
                 client = self.inner.config.get_fresh_client().await?;
                 listed = Self::list_directory(&mut client, &dir_path).await;
             }
