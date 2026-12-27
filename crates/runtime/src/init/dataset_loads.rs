@@ -258,6 +258,17 @@ impl DatasetLoads {
         let _no_attempt_running = attempt_lock.lock().await;
         true
     }
+
+    /// Waits for the load attempt of `name` that is running, if any, and keeps
+    /// its loads from another until the guard drops. `None` when it has no load.
+    pub(crate) async fn hold_attempts(&self, name: &TableReference) -> Option<OwnedMutexGuard<()>> {
+        let attempt_lock = self
+            .loads
+            .lock()
+            .get(&resolve_table_reference(name.clone()))
+            .map(|entry| Arc::clone(&entry.attempt_lock))?;
+        Some(attempt_lock.lock_owned().await)
+    }
 }
 
 impl DatasetLoad {

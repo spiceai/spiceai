@@ -7701,7 +7701,7 @@ impl DataFusion {
                 dataset_name: dataset.name.to_string(),
             },
         )?;
-        if !self.table_instance_is_current(instance).await {
+        if instance.provider.is_none() || !self.table_instance_is_current(instance).await {
             return Ok(false);
         }
         self.replace_table(&dataset.name, provider)?;

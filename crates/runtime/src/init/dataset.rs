@@ -17,7 +17,7 @@ limitations under the License.
 use crate::dataconnector::parameters::RuntimeConnectorContext;
 use crate::datafusion::resolve_table_reference;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     pin::Pin,
     sync::Arc,
@@ -2143,17 +2143,8 @@ impl Runtime {
                         self.df.results_cache_provider().is_some()
                     )
                 );
-                if data_connector
-                    .initialization_for_dataset(&ds)
-                    .is_dataset_health_monitor_enabled()
-                    && let Some(datasets_health_monitor) = &self.datasets_health_monitor
-                    && let Err(err) = datasets_health_monitor.register_dataset(&ds).await
-                {
-                    tracing::warn!(
-                        "Unable to add dataset {} for availability monitoring: {err}",
-                        &ds.name
-                    );
-                }
+                self.monitor_availability(&ds, data_connector.as_ref())
+                    .await;
                 let engine = ds.acceleration.as_ref().map_or_else(
                     || "None".to_string(),
                     |acc| {
@@ -2317,7 +2308,7 @@ impl Runtime {
     ) {
         use crate::datafusion::WriterRoleChange;
 
-        let mut queued = std::collections::VecDeque::new();
+        let mut queued = VecDeque::new();
         // Building a replacement first stops the tasks of the table it
         // replaces, the watch that asks for the reload among them, so a reload
         // that leaves that table registered is tried again from here.
@@ -2370,12 +2361,11 @@ impl Runtime {
             let Some(app) = this.read_app().await else {
                 continue;
             };
-            let datasets = Arc::clone(&this).get_valid_datasets(&app, LogErrors(false));
             // A catalog's tables are synthesized, not declared in the Spicepod.
-            let Some(dataset) = datasets
-                .iter()
+            let Some(dataset) = Arc::clone(&this)
+                .get_valid_datasets(&app, LogErrors(false))
+                .into_iter()
                 .find(|ds| ds.name == name)
-                .cloned()
                 .or_else(|| this.synthesized_datasets.read().get(&name).cloned())
             else {
                 continue;
@@ -2405,7 +2395,7 @@ impl Runtime {
                     Arc::clone(&runtime)
                         .load_dataset(Arc::clone(&dataset), bootstrap, load_semaphore, load)
                         .await;
-                    runtime.move_passthroughs_of(&dataset, &datasets).await;
+                    runtime.move_passthroughs_of(&dataset.name).await;
                 });
             } else if let Some(served) = served
                 && this.df.table_instance_is_current(&served).await
@@ -2413,7 +2403,8 @@ impl Runtime {
                 let at = tokio::time::Instant::now() + WRITER_ROLE_RELOAD_RETRY;
                 kept.insert(name.clone(), (at, served));
             } else {
-                this.move_passthroughs_of(&dataset, &datasets).await;
+                let runtime = Arc::clone(&this);
+                tokio::spawn(async move { runtime.move_passthroughs_of(&dataset.name).await });
             }
             // Requests for this dataset that arrived during its reload were
             // made by the table it replaced (a table still serving the wrong
@@ -2437,52 +2428,91 @@ impl Runtime {
     /// acceleration of their own ([`reads_its_parents_table`]), to the table
     /// registered for it now: each holds the one it was registered with. One that
     /// cannot be moved keeps that table, which serves what its replacement commits.
-    async fn move_passthroughs_of(&self, parent: &Arc<Dataset>, datasets: &[Arc<Dataset>]) {
-        let passthroughs: Vec<_> = datasets
-            .iter()
-            .filter(|ds| reads_its_parents_table(ds))
-            .cloned()
-            .collect();
-        let moving = with_localpod_dependents(vec![Arc::clone(parent)], &passthroughs);
-        for ds in moving.into_iter().skip(1) {
-            if !self.df.table_exists(&ds.name) {
-                continue;
-            }
-            match self.move_passthrough(&ds).await {
-                Ok(true) => {
-                    tracing::debug!(
-                        "Dataset {} reads the table that replaced the one of its parent {}",
-                        ds.name,
-                        parent.name
-                    );
-                    self.df.clear_cached_plans().await;
-                    self.invalidate_cached_results_for(&ds.name).await;
+    ///
+    /// Holds the apply lock, so each is moved as the installed Spicepod defines
+    /// it, and waits for a load attempt of one to end, as the attempt may register
+    /// the table that was replaced.
+    async fn move_passthroughs_of(self: Arc<Self>, parent: &TableReference) {
+        let _serialize = self.apply_app_lock.lock().await;
+        if self.status.is_shutdown() {
+            return;
+        }
+        let Some(app) = self.read_app().await else {
+            return;
+        };
+        let mut unmoved = Arc::clone(&self).get_valid_datasets(&app, LogErrors(false));
+        unmoved.retain(|ds| reads_its_parents_table(ds));
+        let mut parents = VecDeque::from([resolve_table_reference(parent.clone())]);
+        while let Some(parent) = parents.pop_front() {
+            let (children, others) = unmoved
+                .into_iter()
+                .partition(|ds| localpod_parent(ds).as_ref() == Some(&parent));
+            unmoved = others;
+            for ds in children {
+                let _no_attempt_running = self.dataset_loads.hold_attempts(&ds.name).await;
+                if self.df.table_exists(&ds.name) {
+                    self.move_passthrough(&ds, &parent).await;
                 }
-                Ok(false) => {}
-                Err(error) => tracing::debug!(
-                    "Dataset {} keeps reading the table its parent {} replaced: {error}",
-                    ds.name,
-                    parent.name
-                ),
+                parents.push_back(resolve_table_reference(ds.name.clone()));
             }
         }
     }
 
-    async fn move_passthrough(&self, ds: &Arc<Dataset>) -> Result<bool> {
-        let registered = self.df.capture_table_instance(&ds.name).await;
-        let connector = self.get_dataconnector_from_dataset(Arc::clone(ds)).await?;
-        let provider = connector
-            .read_provider(&RuntimeConnectorContext::for_dataset(ds), ds)
-            .await
-            .boxed()
-            .context(UnableToInitializeDataConnectorSnafu)?;
-        self.df
-            .replace_federated_table(&registered, ds, &connector, provider)
-            .await
-            .context(UnableToAttachDataConnectorSnafu {
-                data_connector: ds.source(),
-                connector_component: ConnectorComponent::from(ds.as_ref()),
-            })
+    async fn move_passthrough(&self, ds: &Arc<Dataset>, parent: &ResolvedTableReference) {
+        let moved = async {
+            let registered = self.df.capture_table_instance(&ds.name).await;
+            let connector = self.get_dataconnector_from_dataset(Arc::clone(ds)).await?;
+            let provider = connector
+                .read_provider(&RuntimeConnectorContext::for_dataset(ds), ds)
+                .await
+                .boxed()
+                .context(UnableToInitializeDataConnectorSnafu)?;
+            let moved = self
+                .df
+                .replace_federated_table(&registered, ds, &connector, provider)
+                .await
+                .context(UnableToAttachDataConnectorSnafu {
+                    data_connector: ds.source(),
+                    connector_component: ConnectorComponent::from(ds.as_ref()),
+                })?;
+            Ok::<_, Error>(moved.then_some(connector))
+        }
+        .await;
+        match moved {
+            Ok(Some(connector)) => {
+                tracing::debug!(
+                    "Dataset {} reads the table that replaced the one of its parent {parent}",
+                    ds.name
+                );
+                self.df.clear_cached_plans().await;
+                self.invalidate_cached_results_for(&ds.name).await;
+                self.monitor_availability(ds, connector.as_ref()).await;
+            }
+            Ok(None) => tracing::debug!(
+                "Dataset {} was registered again while its parent {parent} was replaced",
+                ds.name
+            ),
+            Err(error) => tracing::debug!(
+                "Dataset {} keeps reading the table its parent {parent} replaced: {error}",
+                ds.name
+            ),
+        }
+    }
+
+    /// Check the availability of the table registered for `ds` from now on, if it
+    /// asks for that.
+    async fn monitor_availability(&self, ds: &Dataset, connector: &dyn DataConnector) {
+        if connector
+            .initialization_for_dataset(ds)
+            .is_dataset_health_monitor_enabled()
+            && let Some(datasets_health_monitor) = &self.datasets_health_monitor
+            && let Err(err) = datasets_health_monitor.register_dataset(ds).await
+        {
+            tracing::warn!(
+                "Unable to add dataset {} for availability monitoring: {err}",
+                &ds.name
+            );
+        }
     }
 
     async fn update_dataset_with_bootstrap(
@@ -9097,7 +9127,13 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 )
                 .with_dataset(dataset)
                 .build();
-            let runtime = Arc::new(crate::Runtime::builder().with_app(app).build().await);
+            let runtime = Arc::new(
+                crate::Runtime::builder()
+                    .with_app(app)
+                    .with_datasets_health_monitor()
+                    .build()
+                    .await,
+            );
             Arc::clone(&runtime).set_components_initializing().await;
             Arc::clone(&runtime).load_datasets().await;
             expect_orders(&runtime).await;
@@ -9332,31 +9368,14 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         #[tokio::test]
         async fn a_change_of_writer_moves_the_datasets_that_read_the_replaced_table() {
             const READERS: [&str; 2] = ["reader", "readers_reader"];
+            let mut monitored = spicepod_dataset("localpod:orders", "reader");
+            monitored.check_availability_interval = Some("1h".to_string());
             let (runtime, reopening) = serving(vec![
                 spicepod_dataset("localpod:reader", "readers_reader"),
-                spicepod_dataset("localpod:orders", "reader"),
+                monitored,
             ])
             .await;
-            let loaded =
-                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
-                    READERS
-                        .iter()
-                        .all(|name| runtime.df.table_exists(&TableReference::bare(*name)))
-                })
-                .await;
-            assert!(loaded, "the readers must load");
-            let first = table_under(&runtime, "orders").await;
-            for name in READERS {
-                assert!(
-                    Arc::ptr_eq(&first, &table_under(&runtime, name).await),
-                    "premise: {name} reads the table of orders"
-                );
-            }
-            let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
-            tokio::spawn(crate::Runtime::reload_on_writer_changes(
-                Arc::downgrade(&runtime),
-                requests,
-            ));
+            let (changes, first) = writer_changes_of(&runtime, &READERS).await;
             let stop = tokio_util::sync::CancellationToken::new();
             let queries = tokio::spawn({
                 let (runtime, stop) = (Arc::clone(&runtime), stop.clone());
@@ -9409,11 +9428,180 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             stop.cancel();
             let answered = queries.await.expect("no query may fail");
             assert!(moved, "the readers must move to the table that replaced it");
+            let reader = TableReference::bare("reader");
+            let monitor = runtime.datasets_health_monitor().expect("a monitor");
+            let checks_what_it_reads =
+                test_framework::utils::wait_until_true(Duration::from_secs(10), || async {
+                    let registered = runtime.df.get_table(&reader).await;
+                    let checked = monitor.monitored_table("reader").await;
+                    matches!((registered, checked), (Some(a), Some(b)) if Arc::ptr_eq(&a, &b))
+                })
+                .await;
+            assert!(
+                checks_what_it_reads,
+                "the availability of the reader must be checked on the table it reads now"
+            );
             expect_orders(&runtime).await;
             for name in READERS {
                 assert_eq!(ids_of(&runtime, name).await, Ok(vec![1, 2, 3]), "{name}");
             }
             assert!(answered > 0, "premise: queries ran meanwhile");
+
+            runtime.status.mark_shutdown();
+        }
+
+        /// Starts the reload loop over `runtime`, serving `orders` and the datasets
+        /// `names`, which read its table.
+        async fn writer_changes_of(
+            runtime: &Arc<crate::Runtime>,
+            names: &[&str],
+        ) -> (
+            tokio::sync::mpsc::UnboundedSender<WriterRoleChange>,
+            Arc<dyn TableProvider>,
+        ) {
+            let loaded =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    names
+                        .iter()
+                        .all(|name| runtime.df.table_exists(&TableReference::bare(*name)))
+                })
+                .await;
+            assert!(loaded, "the readers must load");
+            let first = table_under(runtime, "orders").await;
+            for name in names {
+                assert!(
+                    Arc::ptr_eq(&first, &table_under(runtime, name).await),
+                    "premise: {name} reads the table of orders"
+                );
+            }
+            let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                Arc::downgrade(runtime),
+                requests,
+            ));
+            (changes, first)
+        }
+
+        /// Waits for `name` to read a table other than `first`.
+        async fn leaves(
+            runtime: &crate::Runtime,
+            name: &str,
+            first: &Arc<dyn TableProvider>,
+        ) -> bool {
+            test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                !Arc::ptr_eq(first, &table_under(runtime, name).await)
+            })
+            .await
+        }
+
+        /// A Spicepod change that is applied while the parent reopens gives a
+        /// dataset that read the parent's table another source. The change of
+        /// writer moves the datasets as the Spicepod defines them once it is
+        /// applied, so it leaves that dataset alone.
+        #[tokio::test]
+        async fn a_dataset_that_stopped_reading_the_replaced_table_is_not_moved() {
+            let (runtime, _reopening) = serving(vec![
+                spicepod_dataset("localpod:orders", "edited"),
+                spicepod_dataset("localpod:orders", "reader"),
+            ])
+            .await;
+            let (changes, first) = writer_changes_of(&runtime, &["edited", "reader"]).await;
+
+            let applying = runtime.apply_app_lock.lock().await;
+            changes
+                .send(WriterRoleChange::Dataset(orders()))
+                .expect("the reload loop runs");
+            assert!(
+                leaves(&runtime, "orders", &first).await,
+                "premise: the parent reopens while the change is applied"
+            );
+            // Long enough for a move that does not wait for the change.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            for name in ["edited", "reader"] {
+                assert!(
+                    Arc::ptr_eq(&first, &table_under(&runtime, name).await),
+                    "{name} must not move while the change is applied"
+                );
+            }
+            let edited = TableReference::bare("edited");
+            let source: Arc<dyn TableProvider> =
+                Arc::new(datafusion::datasource::empty::EmptyTable::new(Arc::new(
+                    arrow::datatypes::Schema::empty(),
+                )));
+            runtime
+                .df
+                .ctx
+                .deregister_table(edited.clone())
+                .expect("the previous definition is removed");
+            runtime
+                .df
+                .ctx
+                .register_table(edited.clone(), Arc::clone(&source))
+                .expect("the new definition is loaded");
+            {
+                let mut app = runtime.app.write().await;
+                let mut changed = app.as_deref().expect("an app").clone();
+                for dataset in &mut changed.datasets {
+                    if dataset.name == "edited" {
+                        dataset.from = "reopening:any".to_string();
+                    }
+                }
+                *app = Some(Arc::new(changed));
+            }
+            drop(applying);
+
+            assert!(
+                leaves(&runtime, "reader", &first).await,
+                "the dataset that still reads the parent must move"
+            );
+            let registered = runtime.df.get_table(&edited).await.expect("edited");
+            assert!(
+                Arc::ptr_eq(&source, &registered),
+                "the dataset must keep the table of its new definition"
+            );
+
+            runtime.status.mark_shutdown();
+        }
+
+        /// A dataset may be part way through loading while its parent's table is
+        /// replaced: it holds the table that was replaced, and registers it
+        /// afterwards. It must move as well, or nothing would move it later.
+        #[tokio::test]
+        async fn a_dataset_that_loads_while_its_parent_is_replaced_moves_afterwards() {
+            let (runtime, _reopening) = serving(vec![
+                spicepod_dataset("localpod:orders", "reader"),
+                spicepod_dataset("localpod:orders", "loading"),
+            ])
+            .await;
+            let (changes, first) = writer_changes_of(&runtime, &["reader", "loading"]).await;
+            let loading = TableReference::bare("loading");
+            let load = runtime.dataset_loads.begin(&loading, None);
+            let attempt = load.start_attempt().await.expect("the attempt starts");
+            let read = runtime.df.get_table(&loading).await.expect("loading");
+            runtime
+                .df
+                .ctx
+                .deregister_table(loading.clone())
+                .expect("the dataset is not registered yet");
+
+            changes
+                .send(WriterRoleChange::Dataset(orders()))
+                .expect("the reload loop runs");
+            assert!(leaves(&runtime, "reader", &first).await, "premise");
+            // Long enough for a move that does not wait for the attempt to pass it by.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            runtime
+                .df
+                .ctx
+                .register_table(loading.clone(), read)
+                .expect("the load registers what it read");
+            drop(attempt);
+
+            assert!(
+                leaves(&runtime, "loading", &first).await,
+                "the dataset must move once its load has registered it"
+            );
+            assert_eq!(ids_of(&runtime, "loading").await, Ok(vec![1, 2, 3]));
 
             runtime.status.mark_shutdown();
         }
