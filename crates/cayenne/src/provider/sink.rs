@@ -1327,11 +1327,12 @@ mod tests {
         tokio::pin!(write);
         let finished = tokio::time::timeout(limit, &mut write).await;
         resume.notify_one();
-        let rows = refresh.await.expect("join");
-        let (in_time, result) = match finished {
-            Ok(result) => (true, result),
-            Err(_) => (false, write.await),
+        // A late write can hold the lock the refresh needs next: poll both.
+        let (in_time, (rows, result)) = match finished {
+            Ok(result) => (true, (refresh.await, result)),
+            Err(_) => (false, tokio::join!(refresh, write)),
         };
+        let rows = rows.expect("join");
         clear_global_encode_budget();
 
         went_silent.expect("the refresh reads its source until that is silent");

@@ -1800,7 +1800,7 @@ impl<'a> AppendMutationWriter<'a> {
 
         // The caller holds the write lock, so the table stays empty or not.
         let policy = if super::sink::inserts_as_one_write(self.task_context)
-            && !self.table.holds_no_rows().await
+            && matches!(self.table.holds_rows().await, Ok(true))
         {
             crate::provider::delta_encoding::WritePolicy::REFRESH_APPEND
         } else {
