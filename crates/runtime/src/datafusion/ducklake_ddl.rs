@@ -189,6 +189,11 @@ impl DuckLakeDdlHandler {
         let catalog = catalog_list
             .catalog(statement.catalog_name())
             .ok_or_else(|| statement.refused("the catalog is no longer loaded"))?;
+        if catalog.downcast_ref::<ComposedCatalogProvider>().is_some()
+            && ComposedCatalogProvider::is_internal_schema(statement.schema_name())
+        {
+            return Err(statement.refused("Spice keeps its own tables in this schema"));
+        }
         Ok(Arc::new(DuckLakeDdlExec {
             statement,
             catalog,
@@ -309,6 +314,15 @@ impl Statement {
             Self::DropTable(p) => &p.catalog_name,
             Self::CreateSchema(p) => &p.catalog_name,
             Self::DropSchema(p) => &p.catalog_name,
+        }
+    }
+
+    fn schema_name(&self) -> &str {
+        match self {
+            Self::CreateTable(p) => &p.schema_name,
+            Self::DropTable(p) => &p.schema_name,
+            Self::CreateSchema(p) => &p.schema_name,
+            Self::DropSchema(p) => &p.schema_name,
         }
     }
 
@@ -438,16 +452,26 @@ impl ExecutionPlan for DuckLakeDdlExec {
         let datafusion = Arc::clone(&self.datafusion);
         let schema = self.schema();
         let stream = futures::stream::once(async move {
-            let provider = ducklake_provider(catalog.as_ref())
-                .ok_or_else(|| statement.refused("the catalog is no longer a DuckLake catalog"))?;
-            let changed = statement.run(provider).await.map_err(|error| {
-                let cause = error.to_string();
-                DataFusionError::Execution(statement.message(cause.trim_end_matches('.')))
-            })?;
-            // A plan or result cached for a table of this name reads the table that was there.
-            if changed && let Some(df) = datafusion.get().and_then(std::sync::Weak::upgrade) {
-                df.clear_cached_plans_and_results().await;
-            }
+            // Once `DuckDB` has the statement it runs to the end, so what follows it must as
+            // well when the query is cancelled.
+            let running = statement.clone();
+            let changed = tokio::spawn(async move {
+                let provider = ducklake_provider(catalog.as_ref()).ok_or_else(|| {
+                    running.refused("the catalog is no longer a DuckLake catalog")
+                })?;
+                let changed = running.run(provider).await.map_err(|error| {
+                    let cause = error.to_string();
+                    DataFusionError::Execution(running.message(cause.trim_end_matches('.')))
+                })?;
+                // A plan or result cached for a table of this name reads the table that was
+                // there. Also when another writer made the change.
+                if let Some(df) = datafusion.get().and_then(std::sync::Weak::upgrade) {
+                    df.clear_cached_plans_and_results().await;
+                }
+                Ok::<_, DataFusionError>(changed)
+            })
+            .await
+            .map_err(|error| DataFusionError::Execution(statement.message(&error.to_string())))??;
             let outcome = match (statement.action(), changed) {
                 ("create", true) => "created",
                 ("create", false) => "already exists",
