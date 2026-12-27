@@ -48231,6 +48231,12 @@ impl CayenneTableProvider {
             revision
         });
         let read = ReplicaHeadRead::now();
+        // A change of this table's own that has not published is applied to its
+        // caches when it does, so a state that may hold it is not loaded before:
+        // the first query after the publish finds the state changed. None starts
+        // under the write lock, and one that publishes during the follow counts.
+        let own_unpublished =
+            self.any_scope_has_unpublished_changes() || self.has_inflight_staging_appends();
         let (followed, view) = if self.follows_late_arrival() {
             let native = self
                 .catalog
@@ -48260,12 +48266,6 @@ impl CayenneTableProvider {
         let revision = followed.revision;
         // The commit of a buffered change keeps the revision, so the state is
         // compared too. A follow while this table may write returns no state.
-        // A change of this table's own that has not published is applied to its
-        // caches when it does, so a state that may hold it is not loaded before:
-        // the first query after the publish finds the state changed. None starts
-        // under the write lock.
-        let own_unpublished =
-            self.any_scope_has_unpublished_changes() || self.has_inflight_staging_appends();
         let holds_state = loaded == revision
             && (own_unpublished
                 || view.as_ref().is_none_or(|view| {
@@ -48311,7 +48311,10 @@ impl CayenneTableProvider {
 
         // A cancelled or failed catalog reload may have partially updated the
         // caches. Repair them before allowing any scan to use an older view.
+        // A load outlives the write lock. A table that may write again could
+        // write before it ends, so a changed state alone starts none there.
         if !reload_incomplete
+            && (self.only_follows() || self.loaded_revision.load(Ordering::Acquire) != revision)
             && let Some(view) = &view
             && let Some(index) = &self.lookup_index
             && index.follows_persisted_runs()
