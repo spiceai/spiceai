@@ -358,3 +358,25 @@ async fn a_replaced_table_follows_its_replacement_between_queries() {
     );
     assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6]);
 }
+
+/// A query reads the replaced table between the buffering and the commit of the
+/// replacement's write. The next one serves the write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_table_serves_a_write_it_first_found_buffered() {
+    let t = tables().await;
+    // Reserves the sequence numbers the buffered write takes one of.
+    insert(&t.other_session, "(6)").await;
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6], "before");
+    let ((), commit) =
+        crate::catalog::with_same_record_commits(insert(&t.other_session, "(7)")).await;
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6], "while buffered");
+    commit
+        .commit_pending_for(t.other.metadata_catalog().as_ref(), t.other.table_id())
+        .await
+        .expect("commit");
+    commit.publish().await;
+    commit.run().await;
+    let all = [1, 2, 3, 4, 5, 6, 7];
+    assert_eq!(ids(&t.other_session).await, all, "of the replacement");
+    assert_eq!(ids(&t.session).await, all, "of the replaced table");
+}
