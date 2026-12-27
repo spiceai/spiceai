@@ -1169,11 +1169,10 @@ fn chunk_choices_to_openai(choice: &ChunkChoice) -> Result<ChatChoiceStream, Ope
             // empty.
             reasoning_content: delta.reasoning_content.clone().filter(|r| !r.is_empty()),
             function_call: None,
-            tool_calls: delta.tool_calls.as_ref().map(|t| {
-                t.iter()
-                    .map(|x| parse_tool_call_response(*index as u32, x))
-                    .collect()
-            }),
+            tool_calls: delta
+                .tool_calls
+                .as_ref()
+                .map(|t| t.iter().map(parse_tool_call_response).collect()),
             role: Some(role),
             refusal: None,
         },
@@ -1519,13 +1518,11 @@ pub fn convert_tool(x: &ChatCompletionTools) -> Tool {
     }
 }
 
-fn parse_tool_call_response(
-    index: u32,
-    r: &ToolCallResponse,
-) -> ChatCompletionMessageToolCallChunk {
+#[expect(clippy::cast_possible_truncation)]
+fn parse_tool_call_response(r: &ToolCallResponse) -> ChatCompletionMessageToolCallChunk {
     ChatCompletionMessageToolCallChunk {
         id: Some(r.id.clone()),
-        index,
+        index: r.index as u32,
         r#type: Some(FunctionType::Function),
         function: Some(FunctionCallStream {
             name: Some(r.function.name.clone()),
