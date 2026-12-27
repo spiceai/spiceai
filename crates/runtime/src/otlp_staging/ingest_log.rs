@@ -981,10 +981,10 @@ impl Committer {
             return;
         };
         match outcome {
-            Outcome::Committed => self.committed(&batch),
+            Outcome::Committed { .. } => self.committed(&batch),
             // The log gives up its one copy of the records, so the dataset's position has to
             // say that they are stored: the answer alone does not.
-            Outcome::CommittedBefore => {
+            Outcome::CommittedBefore { .. } => {
                 let stored = staged_ingest::staged_checkpoint(
                     &self.df,
                     &self.dataset.get(),

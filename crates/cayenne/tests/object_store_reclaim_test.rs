@@ -65,7 +65,8 @@ const RECLAIM_DEADLINE: Duration = Duration::from_secs(60);
 enum Storage {
     Local(std::path::PathBuf),
     /// A table placed in an object-native fixture's location: `config` is the
-    /// fixture's store, `base` the table's data path in it.
+    /// fixture's store, `base` the data path to create it with. The catalog
+    /// picks the folder, so the table's own path says where its files are.
     Store {
         config: ObjectStoreConfig,
         base: url::Url,
@@ -108,8 +109,8 @@ impl Storage {
         }
     }
 
-    /// Every file under the table's data path, by path relative to it, with its size.
-    async fn files(&self) -> TestResult<BTreeMap<String, u64>> {
+    /// Every file under `table`'s data path, by path relative to it, with its size.
+    async fn files(&self, table: &CayenneTableProvider) -> TestResult<BTreeMap<String, u64>> {
         match self {
             Self::Local(dir) => {
                 let root = dir.clone();
@@ -142,7 +143,8 @@ impl Storage {
                 }
                 Ok(files)
             }
-            Self::Store { config, base } => {
+            Self::Store { config, .. } => {
+                let base = url::Url::parse(table.table_path_str())?;
                 let prefix = object_store::path::Path::from_url_path(base.path())?;
                 let root = format!("{prefix}/");
                 let listed: Vec<_> = config.store.list(Some(&prefix)).try_collect().await?;
@@ -284,7 +286,7 @@ async fn named_by_catalog(
         .collect();
     let root = match storage {
         Storage::Local(dir) => format!("{}/", dir.to_string_lossy()),
-        Storage::Store { base, .. } => format!("{}/", base.as_str().trim_end_matches('/')),
+        Storage::Store { .. } => format!("{}/", table.table_path_str().trim_end_matches('/')),
     };
     for delete_file in catalog.get_table_delete_files(&table_id).await? {
         let relative = delete_file
@@ -367,7 +369,7 @@ async fn merge_upserts(fixture: &TestFixture, storage: &Storage) -> TestResult<M
             .await?,
     );
     table.drain_in_flight_maintenance().await?;
-    let before = reclaimable(&storage.files().await?);
+    let before = reclaimable(&storage.files(&table).await?);
     assert_eq!(
         before.keys().cloned().collect::<BTreeSet<_>>(),
         named_by_catalog(&catalog, &table, storage).await?,
@@ -400,7 +402,7 @@ async fn compaction_leftovers_are_reclaimed(fixture: TestFixture, storage: Stora
         before,
         expected_rows,
     } = merge_upserts(&fixture, &storage).await?;
-    let after_merge = reclaimable(&storage.files().await?);
+    let after_merge = reclaimable(&storage.files(&table).await?);
     let named = named_by_catalog(&catalog, &table, &storage).await?;
     assert!(
         after_merge.keys().any(|path| !named.contains(path)),
@@ -414,7 +416,7 @@ async fn compaction_leftovers_are_reclaimed(fixture: TestFixture, storage: Stora
     // No write from here on: only maintenance the table schedules for itself runs.
     let deadline = Instant::now() + RECLAIM_DEADLINE;
     let reclaimed_files = loop {
-        let files = reclaimable(&storage.files().await?);
+        let files = reclaimable(&storage.files(&table).await?);
         let named = named_by_catalog(&catalog, &table, &storage).await?;
         let missing: Vec<_> = named
             .iter()
@@ -507,7 +509,7 @@ async fn compaction_leftovers_are_reclaimed_placed(fixture: TestFixture) -> Test
     } = merge_upserts(&fixture, &storage).await?;
     let table_id = table.table_id().to_string();
 
-    let stored = storage.files().await?;
+    let stored = storage.files(&table).await?;
     let after_merge = reclaimable(&stored);
     let retired_keys = catalog
         .retired_files(&table_id)
@@ -565,7 +567,7 @@ async fn compaction_leftovers_are_reclaimed_placed(fixture: TestFixture) -> Test
         Some(vec![]),
         "the sweep deleted and forgot every retired file"
     );
-    let stored = storage.files().await?;
+    let stored = storage.files(&table).await?;
     assert!(
         retired_blobs.iter().all(|path| !stored.contains_key(path)),
         "the sweep deleted the retired blobs"
@@ -662,7 +664,7 @@ async fn unnamed_files(
     storage: &Storage,
 ) -> TestResult<Vec<String>> {
     let named = named_by_catalog(catalog, table, storage).await?;
-    Ok(reclaimable(&storage.files().await?)
+    Ok(reclaimable(&storage.files(table).await?)
         .into_keys()
         .filter(|path| !named.contains(path))
         .collect())
