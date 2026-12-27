@@ -1,0 +1,162 @@
+name: abfs-azurite
+duration: 30s
+description: >
+  Datasets on Azure Blob Storage, read from an Azurite server: a folder (with
+  its subfolders), one file, a JSONL file, blob names with spaces, `%`, `#`
+  and letters outside ASCII, an account key, a SAS and a public container, and
+  a Cayenne acceleration that picks up a new blob on refresh. A wrong key, an
+  expired SAS and a missing container each leave the dataset in Error with the
+  setting to check, and never print the credential. While the server is down a
+  query fails with the store's error, and it answers again once the server is back.
+
+sources:
+  az:
+    kind: docker
+    image: mcr.microsoft.com/azure-storage/azurite:3.35.0
+    command: [azurite-blob, --blobHost, 0.0.0.0, --blobPort, '10000']
+    ports: [10000]
+    ready: wget -q -O /dev/null http://127.0.0.1:10000/devstoreaccount1?comp=list 2>&1 | grep -q 403 || wget -S -q -O /dev/null http://127.0.0.1:10000/devstoreaccount1?comp=list 2>&1 | grep -q HTTP/
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: abfs-azurite
+  datasets:
+    - from: abfs://data/orders/
+      name: orders
+      params: &key
+        file_format: csv
+        abfs_account: devstoreaccount1
+        abfs_endpoint: 'http://127.0.0.1:${sources.az.port.10000}/devstoreaccount1'
+        allow_http: 'true'
+        abfs_max_retries: '0'
+        # Azurite's published account key.
+        abfs_access_key: Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==
+    - from: abfs://data/orders/2026/b.csv
+      name: one_file
+      params: *key
+    - from: abfs://data/events/e.jsonl
+      name: events
+      params: { <<: *key, file_format: jsonl }
+    - from: abfs://data/names/
+      name: odd_names
+      params: *key
+    - from: abfs://data/orders/
+      name: orders_accelerated
+      params: *key
+      acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+    - from: abfs://open/
+      name: public_container
+      params: &anonymous
+        file_format: csv
+        abfs_account: devstoreaccount1
+        abfs_endpoint: 'http://127.0.0.1:${sources.az.port.10000}/devstoreaccount1'
+        allow_http: 'true'
+        abfs_max_retries: '0'
+        abfs_skip_signature: 'true'
+    # Service SASs for container `sasdata` (read and list, version 2021-08-06), signed with
+    # the published key. The first expires on 2099-01-01, the second did on 2020-01-01.
+    - from: abfs://sasdata/orders/
+      name: valid_sas
+      params: &sas
+        file_format: csv
+        abfs_account: devstoreaccount1
+        abfs_endpoint: 'http://127.0.0.1:${sources.az.port.10000}/devstoreaccount1'
+        allow_http: 'true'
+        abfs_max_retries: '0'
+        abfs_sas_string: 'sv=2021-08-06&sr=c&sp=rl&se=2099-01-01T00%3A00%3A00Z&sig=rPxhZkYhLs21j1XnZaCup%2BMVMyqcJYPaqm8xO3Vbm2k%3D'
+    - from: abfs://sasdata/orders/
+      name: expired_sas
+      params: { <<: *sas, abfs_sas_string: 'sv=2021-08-06&sr=c&sp=rl&se=2020-01-01T00%3A00%3A00Z&sig=9j0qcbQ2hBfe8%2FHEOW9AuCi9o1UEW6cZDyOfaoe91OU%3D' }
+    - from: abfs://data/orders/
+      name: wrong_key
+      params: { <<: *key, abfs_access_key: Q0FOQVJZLUtFWS0x }
+    - from: abfs://data/orders/
+      name: private_unsigned
+      params: *anonymous
+    - from: abfs://nosuch/orders/
+      name: missing_container
+      params: *key
+
+steps:
+  - source-exec:
+      az: |
+        cat > /tmp/put.js <<'JS'
+        // SharedKey-signed writes: put.js <container> [<blob> <body>] [public]
+        const crypto = require("crypto"), http = require("http");
+        const account = "devstoreaccount1";
+        const key = Buffer.from("Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==", "base64");
+        const [container, blob, text, access] = process.argv.slice(2);
+        const body = blob ? text.replace(/\\n/g, "\n") : "";
+        const path = "/" + account + "/" + container + (blob ? "/" + blob.split("/").map(encodeURIComponent).join("/") : "");
+        const query = blob ? {} : { restype: "container" };
+        const headers = { "x-ms-date": new Date().toUTCString(), "x-ms-version": "2021-08-06" };
+        if (blob) headers["x-ms-blob-type"] = "BlockBlob";
+        else if (access) headers["x-ms-blob-public-access"] = "container";
+        const length = body ? String(Buffer.byteLength(body)) : "";
+        const canonical = Object.keys(headers).sort().map(k => k + ":" + headers[k] + "\n").join("");
+        const resource = "/" + account + path + Object.keys(query).map(k => "\n" + k + ":" + query[k]).join("");
+        const toSign = ["PUT", "", "", length, "", "", "", "", "", "", "", ""].join("\n") + "\n" + canonical + resource;
+        headers.Authorization = "SharedKey " + account + ":" + crypto.createHmac("sha256", key).update(toSign, "utf8").digest("base64");
+        if (body) headers["Content-Length"] = length;
+        const target = path + (blob ? "" : "?restype=container");
+        const req = http.request({ host: "127.0.0.1", port: 10000, method: "PUT", path: target, headers }, res => {
+          res.resume();
+          res.on("end", () => { if (res.statusCode >= 300) { console.error(target + ": " + res.statusCode); process.exit(1); } });
+        });
+        req.on("error", e => { console.error(e.message); process.exit(1); });
+        req.end(body);
+        JS
+        set -e
+        node /tmp/put.js data
+        node /tmp/put.js data orders/a.csv 'id,name\n1,alice\n2,\n'
+        node /tmp/put.js data orders/2026/b.csv 'id,name\n3,carol\n'
+        node /tmp/put.js data orders/notes.txt 'not an order'
+        node /tmp/put.js data events/e.jsonl '{"id":1,"ok":true}\n{"id":2,"ok":null}\n'
+        node /tmp/put.js data 'names/with space.csv' 'id\n1\n'
+        node /tmp/put.js data 'names/100%.csv' 'id\n2\n'
+        node /tmp/put.js data 'names/a#b.csv' 'id\n3\n'
+        node /tmp/put.js data 'names/déjà.csv' 'id\n4\n'
+        node /tmp/put.js data 'names/50%25.csv' 'id\n5\n'
+        node /tmp/put.js open '' '' public
+        node /tmp/put.js open p.csv 'id\n7\n'
+        node /tmp/put.js sasdata
+        node /tmp/put.js sasdata orders/s.csv 'id,name\n9,ines\n'
+  - start: { ready: false }
+
+  - query: SELECT id, name FROM orders ORDER BY id
+    expect: &orders { rows: [['1', alice], ['2', null], ['3', carol]] }
+    eventually: 60s
+  - { query: 'SELECT id, name FROM orders_accelerated ORDER BY id', expect: *orders, eventually: 60s }
+  - { query: 'SELECT id, name FROM orders WHERE id > 1 AND name IS NOT NULL', expect: { rows: [['3', carol]] } }
+  - { query: 'SELECT id, name FROM one_file', expect: { rows: [['3', carol]] }, eventually: 60s }
+  - { query: 'SELECT id, ok FROM events ORDER BY id', expect: { rows: [['1', 'true'], ['2', null]] }, eventually: 60s }
+  - { query: 'SELECT id FROM odd_names ORDER BY id', expect: { rows: [['1'], ['2'], ['3'], ['4'], ['5']] }, eventually: 60s }
+  - { query: 'SELECT id FROM public_container', expect: { rows: [['7']] }, eventually: 60s }
+  - { query: 'SELECT id, name FROM valid_sas', expect: { rows: [['9', ines]] }, eventually: 60s }
+
+  - assert-status: { dataset: wrong_key, status: Error, message-contains: 'Azure refused the request. Verify that `abfs_access_key` is a current key of the storage account.' }
+    eventually: 60s
+  - assert-status: { dataset: expired_sas, status: Error, message-contains: 'Azure refused the request. Verify that `abfs_sas_string` has not expired' }
+    eventually: 60s
+  - assert-status: { dataset: missing_container, status: Error, message-contains: 'The container or file does not exist. Verify `from` and `abfs_account`.' }
+    eventually: 60s
+  # Azure hides a private container from an unsigned request.
+  - assert-status: { dataset: private_unsigned, status: Error }
+    eventually: 60s
+  - http: { path: /v1/datasets, query: { status: 'true' } }
+    expect: { status: 200, body-lacks: '9j0qcbQ2hBfe8' }
+  - assert-log: { lacks: ['9j0qcbQ2hBfe8', 'Q0FOQVJZLUtFWS0x', 'Eby8vdM02xNOcqFlqUwJ'] }
+
+  - source-exec: { az: "node /tmp/put.js data orders/c.csv 'id,name\\n4,dan\\n'" }
+  - refresh: orders_accelerated
+  - query: SELECT id, name FROM orders_accelerated ORDER BY id
+    expect: &four { rows: [['1', alice], ['2', null], ['3', carol], ['4', dan]] }
+    eventually: 30s
+
+  - stop-source: az
+  - query: SELECT count(*) FROM events
+    expect-error: 'error sending request'
+  - { query: 'SELECT id, name FROM orders_accelerated ORDER BY id', expect: *four }
+  - start-source: az
+  - { query: 'SELECT id, ok FROM events ORDER BY id', expect: { rows: [['1', 'true'], ['2', null]] }, eventually: 60s }

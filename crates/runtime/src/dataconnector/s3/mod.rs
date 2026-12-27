@@ -620,6 +620,38 @@ mod tests {
         );
     }
 
+    /// An `InvalidConfiguration` error is permanent, so a short outage must not become one.
+    #[tokio::test]
+    async fn an_unavailable_store_is_not_an_iam_role_failure() {
+        let params =
+            create_test_parameters(vec![("auth".to_string(), "iam_role".to_string().into())]).await;
+        let connector = create_test_connector(params);
+        let dataset =
+            create_test_dataset("s3://spice-datasets-gjezag77s0hu/taxi_small_samples/").await;
+
+        for (status, blames_the_role) in [
+            ("503 Service Unavailable", false),
+            ("404 Not Found", false),
+            ("403 Forbidden", true),
+        ] {
+            let error = connector.handle_object_store_error(
+                &dataset,
+                object_store::Error::Generic {
+                    store: "S3",
+                    source: format!("Server returned non-2xx status code: {status}: ").into(),
+                },
+            );
+            let message = error.to_string();
+            assert!(message.contains(status), "{message}");
+            assert_eq!(
+                message.contains("IAM role authentication failed"),
+                blames_the_role,
+                "{message}"
+            );
+            assert_eq!(error.is_retriable(), !blames_the_role, "{message}");
+        }
+    }
+
     #[tokio::test]
     async fn handle_object_store_error_redacts_s3_403_access_key() {
         const KEY: &str = "AKIAMINREPRO0000TEST";
