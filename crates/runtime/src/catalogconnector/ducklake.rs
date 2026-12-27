@@ -235,6 +235,7 @@ impl CatalogConnector for DuckLakeCatalog {
         // Create the catalog provider with the pool (which has ducklake extension and catalog attached)
         let catalog_provider = Arc::new(
             DuckLakeCatalogProvider::new(
+                catalog.name.clone(),
                 pool,
                 writable,
                 ddl_enabled,

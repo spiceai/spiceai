@@ -74,7 +74,10 @@ steps:
       SELECT table_name FROM information_schema.tables
       WHERE table_catalog = 'limited' AND table_schema <> 'information_schema' ORDER BY 1
     expect: { rows: [[typed]] }
-  - assert-log: { contains: ['stale_view', 'shapes'] }
+  - assert-log:
+      contains:
+        - "MySQL catalog 'my' failed to load table '[^']+[.]stale_view', so it is absent from the catalog"
+        - "MySQL catalog 'my' failed to load table '[^']+[.]shapes', so it is absent from the catalog"
 
   - query: SELECT * FROM my."${sources.src.namespace}".orders
     oracle-sql: SELECT * FROM orders
