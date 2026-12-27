@@ -103,10 +103,10 @@ pub mod spice_cloud;
 pub mod unity_catalog;
 
 pub mod catalog_filter;
-pub mod skipped_table;
 pub mod key_filter;
 pub mod pk_filter_expr;
 pub mod rate_limit;
+pub mod skipped_table;
 
 pub mod cdc;
 pub mod csv_header_projection;
