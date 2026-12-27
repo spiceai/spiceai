@@ -114,6 +114,21 @@ impl MemoryPool for GreedyPoolWithSpillHeadroom {
         }
     }
 
+    /// The bytes only change their owner, so `used` stays. The default grows `to`
+    /// before it shrinks `from`, and can refuse another consumer that asks in between.
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        let (from, to) = (from.consumer().can_spill(), to.consumer().can_spill());
+        if from == to {
+            return;
+        }
+        let mut state = self.state.lock();
+        state.spillable_used = if to {
+            state.spillable_used.saturating_add(bytes)
+        } else {
+            state.spillable_used.saturating_sub(bytes)
+        };
+    }
+
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
         let remaining = {
             let mut state = self.state.lock();
@@ -204,6 +219,78 @@ mod tests {
             .try_grow(1)
             .expect_err("spillable must not take the headroom (TPC-DS Q97 ExternalSorter)");
         assert_eq!(memory.reserved(), cap);
+    }
+
+    /// Sorts that hold 80 of 100 bytes keep moving them to their merges and back.
+    /// The other 20 are free all the time, so a scan always gets them.
+    #[test]
+    fn memory_that_changes_its_owner_is_counted_once() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const SORTS: usize = 8;
+        let memory = pool(100);
+        let sorts: Vec<_> = (0..SORTS)
+            .map(|_| {
+                let run = MemoryConsumer::new("ExternalSorter")
+                    .with_can_spill(true)
+                    .register(&memory);
+                let merge = MemoryConsumer::new("ExternalSorterMerge").register(&memory);
+                run.try_grow(80 / SORTS).expect("the sorts fit");
+                (run, merge)
+            })
+            .collect();
+        let scan = MemoryConsumer::new("cayenne_scan").register(&memory);
+        let (stop, moved) = (AtomicBool::new(false), Barrier::new(SORTS + 1));
+        let refused = std::thread::scope(|scope| {
+            for (run, merge) in sorts {
+                let (memory, stop, moved) = (&memory, &stop, &moved);
+                scope.spawn(move || {
+                    memory.transfer(&run, &merge, 80 / SORTS);
+                    memory.transfer(&merge, &run, 80 / SORTS);
+                    moved.wait();
+                    while !stop.load(Ordering::Relaxed) {
+                        memory.transfer(&run, &merge, 80 / SORTS);
+                        memory.transfer(&merge, &run, 80 / SORTS);
+                        for _ in 0..1000 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                });
+            }
+            moved.wait();
+            let refused = (0..200_000).find_map(|_| {
+                let error = scan.try_grow(20).err();
+                scan.free();
+                error
+            });
+            stop.store(true, Ordering::Relaxed);
+            refused
+        });
+        assert!(refused.is_none(), "20 bytes are free: {refused:?}");
+        assert_eq!(memory.reserved(), 0);
+    }
+
+    #[test]
+    fn a_transfer_moves_bytes_in_and_out_of_the_spillable_share() {
+        let memory = pool(4096);
+        let cap = 4096 - spillable_headroom_bytes(4096);
+        let sorter = MemoryConsumer::new("sorter")
+            .with_can_spill(true)
+            .register(&memory);
+        let scan = MemoryConsumer::new("cayenne_scan").register(&memory);
+        sorter.try_grow(cap).expect("the spillable share");
+
+        memory.transfer(&sorter, &scan, 1024);
+        assert_eq!(memory.reserved(), cap);
+        sorter
+            .try_grow(1)
+            .expect("the scan's bytes left the spillable share");
+        sorter.shrink(1);
+
+        memory.transfer(&scan, &sorter, 1024);
+        assert_eq!(memory.reserved(), cap);
+        sorter.try_grow(1).expect_err("the spillable share is full");
     }
 
     #[test]

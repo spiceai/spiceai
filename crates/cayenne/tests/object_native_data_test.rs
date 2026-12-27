@@ -453,7 +453,7 @@ async fn create_in_with_deletion_vectors(
     let catalog = open_catalog_at(&store, &format!("{root}/state/cayenne/v1")).await;
     let folder = new_dataset_folder(name);
     let data_prefix = format!("{}/{folder}/data", catalog.datasets_prefix());
-    let setup = Setup {
+    let mut setup = Setup {
         counting,
         store,
         faults,
@@ -477,6 +477,8 @@ async fn create_in_with_deletion_vectors(
             .await
             .expect("create the table"),
     );
+    setup.data_url = table.table_path_str().to_string();
+    setup.data_prefix = crate::common::data_prefix_in(root, &table);
     ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register");
     (setup, catalog, table, ctx)
@@ -626,7 +628,12 @@ async fn add_dataset_with_retention(
     );
     ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register");
-    (data_url, data_prefix, table, ctx)
+    (
+        table.table_path_str().to_string(),
+        crate::common::data_prefix_in("s3://bucket", &table),
+        table,
+        ctx,
+    )
 }
 
 /// `<location>/cayenne/v1/datasets` from a dataset's data prefix.
@@ -1811,6 +1818,12 @@ impl KeyedSetup {
         )
     }
 
+    /// Reads the data path `table` was created at.
+    fn created(&mut self, table: &CayenneTableProvider) {
+        self.data_url = table.table_path_str().to_string();
+        self.data_prefix = crate::common::data_prefix_in("s3://bucket", table);
+    }
+
     /// The bucket, or the bucket behind `latency` for every request.
     fn store(&self, latency: Option<Duration>) -> Arc<dyn ObjectStore> {
         let bucket: Arc<dyn ObjectStore> = Arc::clone(&self.bucket) as Arc<dyn ObjectStore>;
@@ -1842,7 +1855,7 @@ impl KeyedSetup {
     }
 
     async fn create(
-        &self,
+        &mut self,
         name: &str,
         store: &Arc<dyn ObjectStore>,
         catalog: Arc<dyn MetadataCatalog>,
@@ -1865,6 +1878,7 @@ impl KeyedSetup {
                 .await
                 .expect("create the keyed table"),
         );
+        self.created(&table);
         ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
             .expect("register");
         (table, ctx)
@@ -2026,7 +2040,7 @@ async fn sorted_rows(ctx: &SessionContext, name: &str) -> Vec<(i64, i64)> {
 /// acknowledged rows, with no reload.
 async fn change_stream_reopens_from_the_store_alone(durability: CdcDurability) {
     let name = "cdc_orders";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let (table, ctx) = setup
@@ -2167,7 +2181,7 @@ async fn cdc_delete_key_list(table: &Arc<CayenneTableProvider>, ids: &[i64]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_list_delete_hides_inline_rows_without_rewriting_them() {
     let name = "cdc_inline_key_deletes";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let config = VortexConfig {
@@ -2285,7 +2299,7 @@ async fn a_key_list_delete_hides_inline_rows_without_rewriting_them() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bake_keeps_the_key_deletes_that_hide_inline_rows() {
     let name = "cdc_inline_key_deletes_bake";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let config = VortexConfig {
@@ -2392,7 +2406,7 @@ async fn sql_delete_count(ctx: &SessionContext, name: &str, id: i64) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scope_reads_its_key_list_delete_of_inline_rows_as_applied() {
     let name = "cdc_inline_scope_deletes";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let config = VortexConfig {
@@ -2574,7 +2588,7 @@ async fn a_rewrite_between_a_bursts_commit_and_its_publish_counts_its_rows_once(
 async fn a_checkpoint_writes_one_deletion_vector_object_per_commit() {
     const TRANSACTIONS: i64 = 40;
     let name = "dv_per_checkpoint";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let (table, ctx) = setup
@@ -2638,7 +2652,7 @@ async fn deletion_vectors_are_read_concurrently_at_open() {
     const UPSERTS: i64 = 200;
     const DELAY: Duration = Duration::from_millis(20);
     let name = "dv_open";
-    let (setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
+    let (mut setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     // No compaction, so every vector the upserts write is still there at open.
@@ -2701,7 +2715,7 @@ async fn deletion_vectors_are_read_concurrently_at_open() {
 async fn a_failed_deletion_vector_read_at_open_is_an_error_not_more_rows() {
     const UPSERTS: i64 = 20;
     let name = "dv_fault";
-    let (setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
+    let (mut setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let (table, ctx) = setup
@@ -2770,7 +2784,7 @@ async fn a_failed_deletion_vector_read_at_open_is_an_error_not_more_rows() {
 async fn every_new_query_session_reads_the_datasets_files() {
     const SESSIONS: usize = 200;
     let name = "sessions";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let (table, ctx) = setup
@@ -3736,7 +3750,7 @@ async fn run_seal_arm(seal: bool) -> SealArm {
         Field::new("v", DataType::Int64, false),
         Field::new("note", DataType::Utf8, false),
     ]));
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(Some(DELAY));
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let ctx = SessionContext::new();
@@ -3757,6 +3771,7 @@ async fn run_seal_arm(seal: bool) -> SealArm {
             .await
             .expect("create"),
     );
+    setup.created(&table);
     table.install_slot_advancer(Arc::new(NoopSlotAdvancer));
     let (log_before, log_objects_before) =
         bytes_and_objects(&setup.bucket, &setup.data_prefix, false).await;
@@ -4102,7 +4117,7 @@ async fn deletion_vectors_stay_bounded_under_a_steady_change_stream() {
     // Eight cycles of vectors: what one slow rewrite may leave beyond the floor.
     const FLOOR_SLACK: usize = 16;
     let name = "dv_churn";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let config = VortexConfig {
@@ -5080,6 +5095,7 @@ async fn timed_table(
     ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register");
     table.wait_for_orphan_sweep().await;
+    let url = table.table_path_str().to_string();
     (setup, url, table, ctx)
 }
 
@@ -6361,6 +6377,7 @@ async fn compaction_publishes_full_text_for_the_rewritten_vortex_files() {
         .await
         .expect("create indexed table"),
     );
+    let data_prefix = crate::common::data_prefix_in("s3://bucket", &table);
     ctx.register_table("docs", Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register indexed table");
 
@@ -7199,6 +7216,7 @@ async fn a_new_file_is_read_several_ranges_at_a_time(new_files: u64, edge: bool)
         .await
         .expect("create the table"),
     );
+    let data_prefix = crate::common::data_prefix_in("s3://bucket", &table);
     ctx.register_table("logs", Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register");
 
