@@ -60,6 +60,9 @@ steps:
   - stop-background: { id: inserts0 }
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(bal) AS total FROM acct
     eventually: 60s
+  # Each scan of the shared copy reads it whole from one executor, the
+  # executors taking turns, so two scans in a row reach both.
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(bal) AS total FROM acct
   - wait-metric: { name: dataset_acceleration_cdc_apply_burst_rows_total, labels: { dataset: acct }, executor: { writer: acct }, increases: true, since: quiet, timeout: 30s }
   - wait-metric: { name: dataset_acceleration_cdc_apply_burst_rows_total, labels: { dataset: acct }, executor: { replica: acct }, increased-at-most: 0, since: quiet }
   - wait-metric: { name: flight_requests, labels: { method: do_get, command: statement_query }, executor: 0, increases: true, since: quiet, timeout: 30s }

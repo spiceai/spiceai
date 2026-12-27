@@ -1,4 +1,5 @@
 name: cluster-distinct-local-state
+duration: 84s
 description: >
   A cluster of two executors, each in a container of its own, with a Cayenne
   file acceleration partitioned by a non-key column and refreshed in full every
