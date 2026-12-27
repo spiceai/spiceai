@@ -60,16 +60,16 @@ use crate::snapshot_restore_over_leftovers::{manager, process, publish};
 /// beside a `SQLite` metastore, or the state location `runtime.params.cayenne_vnext`
 /// uses, where a snapshot names its files and none is copied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Storage {
+pub(crate) enum Storage {
     Sqlite,
     StateLocation,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Shape {
-    partitioned: bool,
-    keyed: bool,
-    storage: Storage,
+pub(crate) struct Shape {
+    pub(crate) partitioned: bool,
+    pub(crate) keyed: bool,
+    pub(crate) storage: Storage,
 }
 
 /// The shape whose appends copy files that deletes name.
@@ -154,7 +154,7 @@ fn source(dir: &Path, shape: Shape) -> TestAccelerationSource {
 
 /// `t` in `shape`, stored under `dir`, as a start of the runtime creates or
 /// reopens it.
-async fn open(
+pub(crate) async fn open(
     ctx: &SessionContext,
     dir: &Path,
     shape: Shape,
@@ -192,7 +192,7 @@ async fn open_source(
 }
 
 /// Open `t` again from what is stored, as a restart does.
-async fn restart(
+pub(crate) async fn restart(
     ctx: &SessionContext,
     dir: &Path,
     shape: Shape,
@@ -217,7 +217,11 @@ fn values(ids: std::ops::RangeInclusive<i64>) -> String {
 }
 
 /// Append the rows of `ids` to `t` and to `expected`.
-async fn insert(ctx: &SessionContext, expected: &mut Vec<Row>, ids: std::ops::RangeInclusive<i64>) {
+pub(crate) async fn insert(
+    ctx: &SessionContext,
+    expected: &mut Vec<Row>,
+    ids: std::ops::RangeInclusive<i64>,
+) {
     sql(
         ctx,
         &format!("INSERT INTO t VALUES {}", values(ids.clone())),
@@ -268,7 +272,7 @@ async fn change(
 }
 
 /// `None` when `t` holds exactly `expected`; otherwise the ids that differ.
-async fn difference(ctx: &SessionContext, expected: &[Row]) -> Option<String> {
+pub(crate) async fn difference(ctx: &SessionContext, expected: &[Row]) -> Option<String> {
     let mut expected = expected.to_vec();
     expected.sort_unstable();
     let found = rows(ctx).await;
@@ -353,7 +357,7 @@ async fn partition_snapshots(table: &Arc<dyn TableProvider>) -> Vec<(String, Str
 }
 
 /// The metastore of the table stored under `dir`.
-fn catalog(dir: &Path) -> cayenne::CayenneCatalog {
+pub(crate) fn catalog(dir: &Path) -> cayenne::CayenneCatalog {
     cayenne::CayenneCatalog::new(format!(
         "sqlite://{}/cayenne.db",
         dir.join("metadata").display()

@@ -33,3 +33,4 @@ mod snapshot_restore_over_leftovers;
 mod source_ack_cancellation;
 mod stored_data_files;
 mod stored_partitioning;
+mod transactions_without_key;
