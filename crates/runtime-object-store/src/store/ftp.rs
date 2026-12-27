@@ -313,8 +313,8 @@ impl FTPObjectStore {
     ///
     /// `NLST` answers with names only, with or without the directory in front of each. `SIZE`
     /// tells files from the rest: a server refuses it with 550 for anything that is not a
-    /// regular file. An entry that is neither a file with a size nor a directory that can be
-    /// entered is left out with a warning.
+    /// regular file. Such an entry is returned as a directory, and listing it in turn fails
+    /// when it is not one.
     async fn list_directory(
         conn: &mut AsyncFtpStream,
         dir_path: &str,
@@ -324,6 +324,14 @@ impl FTPObjectStore {
             .nlst(path)
             .await
             .map_err(|e| listing_error(dir_path, &e))?;
+
+        // Asked for a file, `NLST` answers with that file.
+        if matches!(list.as_slice(), [only] if only == dir_path) {
+            return Err(generic_error(
+                STORE_NAME,
+                format!("the server did not give the size of '/{dir_path}'"),
+            ));
+        }
 
         let mut entries = Vec::with_capacity(list.len());
 
@@ -336,15 +344,10 @@ impl FTPObjectStore {
 
             let size = match conn.size(&full_path).await {
                 Ok(size) => size,
-                Err(e) if is_unavailable(&e) => {
-                    if Self::is_directory(conn, &full_path)
-                        .await
-                        .map_err(|e| listing_error(&full_path, &e))?
-                    {
-                        entries.push(DirEntry::directory(name.to_string()));
-                    } else {
-                        tracing::warn!("Failed to list directory {full_path}: {e}");
-                    }
+                Err(FtpError::UnexpectedResponse(response))
+                    if response.status == Status::FileUnavailable =>
+                {
+                    entries.push(DirEntry::directory(name.to_string()));
                     continue;
                 }
                 Err(e) => return Err(listing_error(&full_path, &e)),
@@ -362,20 +365,6 @@ impl FTPObjectStore {
         }
 
         Ok(entries)
-    }
-
-    /// Whether `path` can be entered as a directory. Returns to the directory it started in,
-    /// which every other path is relative to.
-    async fn is_directory(conn: &mut AsyncFtpStream, path: &str) -> Result<bool, FtpError> {
-        let start = conn.pwd().await?;
-        match conn.cwd(path).await {
-            Ok(()) => {
-                conn.cwd(&start).await?;
-                Ok(true)
-            }
-            Err(e) if is_unavailable(&e) => Ok(false),
-            Err(e) => Err(e),
-        }
     }
 
     /// List all files recursively using sequential directory traversal.
@@ -419,19 +408,12 @@ impl FTPObjectStore {
         &self,
         prefix: Option<&Path>,
     ) -> object_store::Result<ListResult> {
-        // Not a pooled connection: listing changes its working directory.
-        let mut conn = self.inner.config.get_fresh_client().await?;
+        let mut conn = self.inner.get_connection().await?;
         let prefix_str = prefix.map_or(String::new(), Path::to_string);
 
         let entries = Self::list_directory(&mut conn, &prefix_str).await?;
         Ok(process_directory_entries_shallow(&prefix_str, entries))
     }
-}
-
-/// Whether the server refused a command with 550: no such file, no access, or not that kind of
-/// file.
-fn is_unavailable(error: &FtpError) -> bool {
-    matches!(error, FtpError::UnexpectedResponse(response) if response.status == Status::FileUnavailable)
 }
 
 fn listing_error(path: &str, error: &FtpError) -> object_store::Error {

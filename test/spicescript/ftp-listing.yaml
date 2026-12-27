@@ -28,7 +28,7 @@ sources:
         lock = threading.Condition()
 
         def serve(c):
-            f, user, binary, rest, pasv, slot, cwd, listed = c.makefile("rb"), "", False, 0, None, None, ROOT, 0
+            f, user, binary, rest, pasv, slot, listed = c.makefile("rb"), "", False, 0, None, None, 0
             say = lambda s: c.sendall((s + "\r\n").encode())
             def release():
                 nonlocal pasv, slot
@@ -47,15 +47,11 @@ sources:
             try:
                 for line in f:
                     cmd, _, arg = line.decode().rstrip("\r\n").partition(" ")
-                    cmd, path = cmd.upper(), os.path.join(cwd, arg)
+                    cmd, path = cmd.upper(), os.path.join(ROOT, arg)
                     if cmd == "USER": user = arg; say("331 password")
                     elif cmd == "PASS": say("230 ok")
                     elif cmd == "TYPE": binary = arg.upper().startswith("I"); say("200 ok")
                     elif cmd == "NOOP": say("200 ok")
-                    elif cmd == "PWD": say(f'257 "{cwd}" is the current directory')
-                    elif cmd == "CWD":
-                        if os.path.isdir(path): cwd = path; say("250 ok")
-                        else: say("550 No such directory")
                     elif cmd == "PASV":
                         release()
                         with lock:
