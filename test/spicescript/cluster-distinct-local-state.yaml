@@ -10,7 +10,9 @@ description: >
   each mount a local volume at one path. Every query must return the source's
   rows: after the first load, after rows move between partitions, are deleted
   and are inserted into a new partition, and on each of many repeated queries,
-  which the scheduler spreads over both executors.
+  which the scheduler spreads over both executors. A `file://` location is
+  never taken as shared, so each executor keeps its own copy in the SQLite
+  metastore, as without `cayenne_vnext`, in both variants.
 
 sources:
   src: { kind: postgres }
@@ -68,3 +70,5 @@ steps:
   - background: { id: changed, query: 'SELECT count(*) AS n, sum(id) AS ids, sum(v) AS vs FROM acct', expect: { n: '103', ids: '5366', vs: '53670' }, every: 0ms }
   - sleep: 20s
   - stop-background: changed
+  - assert-log: { executor: 0, contains: "Dataset 'acct' uses the SQLite Cayenne metastore although" }
+  - assert-log: { executor: 1, contains: "Dataset 'acct' uses the SQLite Cayenne metastore although" }
