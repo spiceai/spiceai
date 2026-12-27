@@ -5016,11 +5016,15 @@ pub struct CayenneTableProvider {
     /// merged its picked files into fewer, and taken by the pass that ran it
     /// once it releases the compaction lock: only such a pass asks for the next
     /// one at once, so a merge that cannot shrink its tier does not repeat back
-    /// to back.
-    subset_pass_shrank: Arc<AtomicBool>,
+    /// to back. Set too by a pass that found nothing to merge but ended the wait
+    /// of a file it was not offered ([`Self::returned_files`]).
+    small_file_pass_follows: Arc<AtomicBool>,
     /// Files whose position deletes changed during the last subset encode. The next
     /// pick tries the other files once, so repeated deletes cannot block their merge.
     subset_delete_collisions: Arc<ParkingMutex<HashSet<String>>>,
+    /// The files the small-file pass's merges wrote back as they read them, which
+    /// sit out its next picks. Shared across writer clones.
+    returned_files: Arc<ParkingMutex<super::compaction::ReturnedFiles>>,
     /// Last successful current-snapshot small-file compact path
     /// ([`LastSmallFileCompactPath`] as `u8`). Shared across writer clones so
     /// benches/tests can assert subset vs full after any compact entry point.
@@ -9717,6 +9721,31 @@ fn one_merge_picker_config(
 /// relative to the table, and a position deletion vector by its full location.
 fn file_name_of(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The rows and bytes the catalog records for `file`; `None` when its rows are
+/// unknown. A commit records 0 for a file whose footer statistics it could not
+/// read ([`CayenneTableProvider::file_record_to_commit`]), so 0 is unknown, never
+/// an empty file.
+fn file_shape(file: &SnapshotFile) -> Option<(u64, i64)> {
+    let rows = u64::try_from(file.row_count)
+        .ok()
+        .filter(|&rows| rows > 0)?;
+    Some((rows, file.file_size_bytes))
+}
+
+/// The names of the Mid-tier files of `files`.
+fn mid_file_names<'a>(
+    files: &'a [(String, u64)],
+    tiers: &super::compaction::CompactionTiers,
+) -> HashSet<&'a str> {
+    files
+        .iter()
+        .filter(|(_, size)| {
+            super::compaction::Tier::classify(*size, tiers) == Some(super::compaction::Tier::Mid)
+        })
+        .map(|(path, _)| file_name_of(path))
+        .collect()
 }
 
 /// Whether every position deletion vector in `positions` that names one of `picked`,
@@ -18710,8 +18739,9 @@ impl CayenneTableProvider {
             small_files_found_at_open_counted: Arc::new(AtomicBool::new(false)),
             small_file_pass_declined_at: Arc::new(AtomicU64::new(0)),
             small_files_owing_no_pass: Arc::new(AtomicUsize::new(0)),
-            subset_pass_shrank: Arc::new(AtomicBool::new(false)),
+            small_file_pass_follows: Arc::new(AtomicBool::new(false)),
             subset_delete_collisions: Arc::default(),
+            returned_files: Arc::default(),
             last_small_file_compact_path: Arc::new(AtomicU8::new(
                 LastSmallFileCompactPath::None as u8,
             )),
@@ -21815,8 +21845,9 @@ impl CayenneTableProvider {
             small_files_found_at_open_counted: Arc::clone(&self.small_files_found_at_open_counted),
             small_file_pass_declined_at: Arc::clone(&self.small_file_pass_declined_at),
             small_files_owing_no_pass: Arc::clone(&self.small_files_owing_no_pass),
-            subset_pass_shrank: Arc::clone(&self.subset_pass_shrank),
+            small_file_pass_follows: Arc::clone(&self.small_file_pass_follows),
             subset_delete_collisions: Arc::clone(&self.subset_delete_collisions),
+            returned_files: Arc::clone(&self.returned_files),
             last_small_file_compact_path: Arc::clone(&self.last_small_file_compact_path),
             compaction_backoff: Arc::clone(&self.compaction_backoff),
             current_dir_generation: Arc::clone(&self.current_dir_generation),
@@ -30783,7 +30814,8 @@ impl CayenneTableProvider {
     /// pass at `trigger_files` files below the mid tier's bound beyond those
     /// that owe no pass ([`Self::small_files_owing_no_pass`]), in a file set
     /// other than the one a pass last found nothing to merge in under the same
-    /// picker settings. The credits this instance's writes add owe a pass too,
+    /// picker settings. The credits this instance's writes add owe a
+    /// pass too,
     /// while the count holds at least `trigger_files` files below the mid bound:
     /// the files the last pass wrote are subtracted as a number, which stays
     /// behind when retention removes them in place, and the credits then still
@@ -30797,6 +30829,9 @@ impl CayenneTableProvider {
     /// Elsewhere the credits writes add decide
     /// ([`Self::new_files_since_last_compaction`]).
     fn small_file_pass_owed(&self, cfg: &super::compaction::CompactionPickerConfig) -> bool {
+        if self.delete_ends_a_wait() {
+            return true;
+        }
         match self.committed_compaction_eligible(&self.get_current_snapshot_id(), cfg) {
             Some(eligible) => {
                 small_file_decline_key(eligible.stamp, cfg, self.one_merge_decline_term(cfg))
@@ -30813,6 +30848,21 @@ impl CayenneTableProvider {
                 self.new_files_since_last_compaction.load(Ordering::Relaxed) >= cfg.trigger_files
             }
         }
+    }
+
+    /// Whether a position delete names a file that sits out picks. That owes a
+    /// small-file pass whatever the counts say: its pick ends the file's wait
+    /// ([`Self::files_offered_to_pick`]), so it can find a merge where the last
+    /// one found none, though the snapshot's files are the same.
+    fn delete_ends_a_wait(&self) -> bool {
+        let returned = self.returned_files.lock();
+        returned.any_sits_out()
+            && self
+                .pk_deletion_strategy
+                .position_cache()
+                .load()
+                .keys()
+                .any(|location| returned.sits_out(file_name_of(location)))
     }
 
     /// After a small-file pass listed `snapshot_id` and its selection found
@@ -31393,13 +31443,13 @@ impl CayenneTableProvider {
             Err(error) if !error.is_resources_exhausted() => {}
             _ => self.compaction_backoff.record(&outcome, started),
         }
-        // A pass that merged its picks into fewer files asked for the next pass
-        // while it held the lock, which turns away a pass that is not the one the
+        // A pass that merged its picks into fewer files, or ended the wait of a file
+        // it was not offered, asked for the next pass while it held the lock, which turns away a pass that is not the one the
         // write-driven task runs (as when the periodic tick ran this one). Ask
         // again with the lock released, so a backlog drains without waiting for
-        // the next write or tick. A pass that did not shrink asks for none. Taken
+        // the next write or tick. Any other pass asks for none. Taken
         // while the lock is held, so the signal is this pass's own.
-        if matches!(outcome, Ok(true)) && self.subset_pass_shrank.swap(false, Ordering::AcqRel) {
+        if outcome.is_ok() && self.small_file_pass_follows.swap(false, Ordering::AcqRel) {
             drop(compaction_guard);
             self.schedule_post_write_compaction();
         }
@@ -31469,18 +31519,22 @@ impl CayenneTableProvider {
             }
             return Ok(false);
         }
-        // Only the pick excludes files that lost the last pass to a delete. The
-        // rewrite still needs the full listing to carry them and their deletes.
-        // If the others cannot merge, use the ordinary pick on this same trigger.
+        // Only the pick excludes the files that sit it out. The rewrite needs the
+        // full listing to carry them.
+        let mid_files = mid_file_names(&files, &cfg.tiers);
+        let offered = self.files_offered_to_pick(&files, &mid_files);
+        // Likewise the files that lost the last pass to a delete, which the rewrite
+        // carries with their deletes. If the others cannot merge, use the ordinary
+        // pick on this same trigger.
         let collisions = std::mem::take(&mut *self.subset_delete_collisions.lock());
         let others = (!collisions.is_empty()).then(|| {
-            files
+            offered
                 .iter()
                 .filter(|(path, _)| !collisions.contains(file_name_of(path)))
                 .cloned()
                 .collect::<Vec<_>>()
         });
-        let mut pick_from = others.as_deref().unwrap_or(&files);
+        let mut pick_from: &[(String, u64)] = others.as_deref().unwrap_or(&offered);
         let merge_set = loop {
             let selected = match self
                 .small_file_merge_set(&snapshot_id, pick_from, &cfg)
@@ -31493,8 +31547,8 @@ impl CayenneTableProvider {
                 }
                 selected => selected,
             };
-            if matches!(selected, Ok(None)) && pick_from.len() < files.len() {
-                pick_from = &files;
+            if matches!(selected, Ok(None)) && pick_from.len() < offered.len() {
+                pick_from = &offered;
             } else {
                 break selected;
             }
@@ -31522,14 +31576,19 @@ impl CayenneTableProvider {
             // trigger until then. The credits kept let the next write's file admit
             // a pass that re-checks (with any retuned settings). A partitioned
             // table whose keys each hold one small file stays in this state,
-            // however many keys it has.
-            self.note_small_file_pass_found_nothing(
-                &snapshot_id,
-                listed_decline_key,
-                credits_seen,
-                cfg.trigger_files,
-            )
-            .await;
+            // however many keys it has. A file whose wait this pick ended was not
+            // offered to it, so another pass follows at once.
+            if self.count_pick_toward_waits(&mid_files, false) {
+                self.small_file_pass_follows.store(true, Ordering::Release);
+            } else {
+                self.note_small_file_pass_found_nothing(
+                    &snapshot_id,
+                    listed_decline_key,
+                    credits_seen,
+                    cfg.trigger_files,
+                )
+                .await;
+            }
             return Ok(false);
         };
 
@@ -31555,6 +31614,13 @@ impl CayenneTableProvider {
         });
         let candidate = self.with_position_deleted_files(candidate, pick_from);
         let candidate = self.pick_within_one_merge(candidate, pick_from);
+        if candidate
+            .paths
+            .iter()
+            .any(|path| mid_files.contains(file_name_of(path)))
+        {
+            self.count_pick_toward_waits(&mid_files, true);
+        }
 
         let total_bytes: u64 = files.iter().map(|(_, sz)| *sz).sum();
         let write_amp_x100 = subset_write_amp_x100(total_bytes, candidate.total_bytes);
@@ -31767,6 +31833,46 @@ impl CayenneTableProvider {
                 Some(post_sample.saturating_add(retained_sampled))
             },
         );
+    }
+
+    /// `files` without those that sit out this pick because the last merges wrote
+    /// them back as they read them ([`super::compaction::ReturnedFiles`]). They
+    /// count for nothing in the pick: neither toward a tier's files and bytes nor
+    /// as a neighbour of their key. A file outside `mid_files`, the Mid files of
+    /// `files`, or with a position delete, whose rows only a merge drops, sits out
+    /// no longer. When a delete ends a wait, the last pass that found nothing to
+    /// merge is forgotten: it was not offered that file.
+    fn files_offered_to_pick<'a>(
+        &self,
+        files: &'a [(String, u64)],
+        mid_files: &HashSet<&str>,
+    ) -> Cow<'a, [(String, u64)]> {
+        let mut returned = self.returned_files.lock();
+        returned.retain(mid_files);
+        if !returned.any_sits_out() {
+            return Cow::Borrowed(files);
+        }
+        for location in self.pk_deletion_strategy.position_cache().load().keys() {
+            if returned.forget(file_name_of(location)) {
+                self.small_file_pass_declined_at.store(0, Ordering::Release);
+            }
+        }
+        files
+            .iter()
+            .filter(|(path, _)| !returned.sits_out(file_name_of(path)))
+            .cloned()
+            .collect()
+    }
+
+    /// Count a pick toward the waits of the files that sit it out
+    /// ([`super::compaction::ReturnedFiles::count_pick`]). When a wait ends, forget
+    /// the last pass that found nothing to merge: it was not offered that file.
+    fn count_pick_toward_waits(&self, mid_files: &HashSet<&str>, took_mid: bool) -> bool {
+        let ended = self.returned_files.lock().count_pick(mid_files, took_mid);
+        if ended {
+            self.small_file_pass_declined_at.store(0, Ordering::Release);
+        }
+        ended
     }
 
     /// The picker's candidate for a small-file pass over `files`. A table with no primary key
@@ -32381,7 +32487,7 @@ impl CayenneTableProvider {
                 .await?
                 .map(|picked| (picked, Vec::new(), None))
         };
-        let Some((source_picked, mut carried, picked_row_count)) = named else {
+        let Some((source_picked, mut carried, picked_shapes)) = named else {
             tracing::debug!(
                 target: "cayenne::compaction",
                 table = self.table_metadata.table_name.as_str(),
@@ -32389,6 +32495,13 @@ impl CayenneTableProvider {
             );
             return Ok(false);
         };
+        // The rows the catalog records for the picked files, which their merge must
+        // account for; `None` when a count is unknown.
+        let picked_row_count = picked_shapes.as_ref().and_then(|shapes| {
+            shapes.iter().try_fold(0_u64, |total, shape| {
+                shape.map(|(rows, _)| total.saturating_add(rows))
+            })
+        });
         // The position deletes the scan applies: the picked files' vectors, which the
         // commit retires and re-checks with writers held. Those of other files stay
         // with them. A table with a primary key holds none here
@@ -33235,6 +33348,32 @@ impl CayenneTableProvider {
             // the reclaim that takes them out counts the rows they hid here.
             self.reclaim_yield_inputs
                 .record_rows_removed_before_reclaim(rows_deleted_by_filters);
+            if append_only
+                && candidate.tier == super::compaction::Tier::Mid
+                && let (Some(shapes), Some(manifest)) = (&picked_shapes, &native_manifest)
+            {
+                let tiers = self.context.compaction_picker_config().tiers;
+                let kept: HashSet<&str> =
+                    read_files.iter().map(|path| file_name_of(path)).collect();
+                self.returned_files.lock().record_merge(
+                    picked_list
+                        .iter()
+                        .zip(shapes)
+                        .filter_map(|(path, shape)| Some((file_name_of(path), (*shape)?))),
+                    manifest
+                        .files
+                        .iter()
+                        .map(|file| (file_name_of(&file.file_path), file))
+                        .filter(|(name, _)| !kept.contains(name))
+                        .filter(|(_, file)| {
+                            u64::try_from(file.file_size_bytes).is_ok_and(|bytes| {
+                                super::compaction::Tier::classify(bytes, &tiers)
+                                    == Some(super::compaction::Tier::Mid)
+                            })
+                        })
+                        .filter_map(|(name, file)| Some((name, file_shape(file)?))),
+                );
+            }
             // An append-only table keeps the compaction-eligible files this pass left
             // unmerged (excluding settled files at or above `mid_max_bytes` and newly
             // written outputs) on the trigger counter so remaining Small/Mid backlogs
@@ -33278,7 +33417,7 @@ impl CayenneTableProvider {
             files.saturating_sub(unpicked.len() + carried_files) < candidate.paths.len()
         });
         if append_only && merged_into_fewer {
-            self.subset_pass_shrank.store(true, Ordering::Release);
+            self.small_file_pass_follows.store(true, Ordering::Release);
             self.schedule_post_write_compaction();
         }
 
@@ -33690,7 +33829,13 @@ impl CayenneTableProvider {
         source_snapshot_id: &str,
         picked: &[&str],
         unpicked: &[&str],
-    ) -> Result<Option<(CapturedSnapshotFiles, Vec<SnapshotFile>, Option<u64>)>> {
+    ) -> Result<
+        Option<(
+            CapturedSnapshotFiles,
+            Vec<SnapshotFile>,
+            Option<Vec<Option<(u64, i64)>>>,
+        )>,
+    > {
         let table_id = self.table_metadata.table_id.as_str();
         let rows: HashMap<String, SnapshotFile> =
             self.snapshot_rows_by_name(source_snapshot_id).await?;
@@ -33700,16 +33845,7 @@ impl CayenneTableProvider {
         let (Some(picked_rows), Some(unpicked_rows)) = (named(picked), named(unpicked)) else {
             return Ok(None);
         };
-        // The rows the catalog records for the picked files, which their merge must
-        // account for; `None` when a count is unknown. A commit records 0 for a file
-        // whose footer statistics it could not read (`Self::file_record_to_commit`),
-        // so 0 is unknown, never an empty file.
-        let picked_row_count = picked_rows
-            .iter()
-            .map(|file| u64::try_from(file.row_count).ok().filter(|&rows| rows > 0))
-            .try_fold(0_u64, |total, rows| {
-                rows.map(|rows| total.saturating_add(rows))
-            });
+        let picked_shapes = Some(picked_rows.iter().map(file_shape).collect());
         let url = Self::snapshot_listing_url(self.data_root(), table_id, source_snapshot_id)
             .map_err(|source| Error::DataFusion { source })?;
         let files = Self::manifest_files_as_partitioned_files(
@@ -33725,7 +33861,7 @@ impl CayenneTableProvider {
                 self.pk_deletion_strategy.position_cache().load_full(),
             ),
             unpicked_rows,
-            picked_row_count,
+            picked_shapes,
         )))
     }
 
@@ -36976,7 +37112,7 @@ impl CayenneTableProvider {
                     self.record_small_file_compact_path(LastSmallFileCompactPath::Subset);
                     // This caller runs its next pass itself; the signal is for
                     // the pass that asks for one once it releases the lock.
-                    self.subset_pass_shrank.store(false, Ordering::Release);
+                    self.small_file_pass_follows.store(false, Ordering::Release);
                     tracing::debug!(
                         target: "cayenne::compaction",
                         table = self.table_metadata.table_name.as_str(),

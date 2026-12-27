@@ -39,6 +39,7 @@ limitations under the License.
 //! periodically invokes the runner. The task is `Semaphore`-gated so a fleet of
 //! tables can't overwhelm the writer pool.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
@@ -1240,6 +1241,112 @@ pub(crate) fn pick_append_only_candidates<P: Clone>(
             total_bytes: picked.iter().map(|entry| entry.size_bytes).sum(),
         })
     })
+}
+
+/// The Mid-tier files that merges wrote back with the rows and bytes they read.
+///
+/// The writer cuts a merge's rows, in their order, into files near the target
+/// size. A file whose rows come before its neighbours' and fill one such cut
+/// comes back as it was read, and where that cut is below the Mid tier's bound,
+/// every Mid merge would take it again for nothing. So after the first such
+/// merge the file sits out one pick, and after each further one in a row twice
+/// as many as before. Then it is offered again, since it may merge with files
+/// written meanwhile.
+///
+/// Held in memory only: a process that opens the table merges such a file once
+/// more.
+#[derive(Debug, Default)]
+pub(crate) struct ReturnedFiles {
+    /// By file name. A file whose wait is over stays, for the length of its next.
+    files: HashMap<String, ReturnedFile>,
+    /// The Mid files listed for the last pick that took Mid files or counted
+    /// toward the waits.
+    listed: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReturnedFile {
+    /// How many merges in a row wrote the file back.
+    merges: u32,
+    /// How many picks it still sits out.
+    picks_left: u64,
+}
+
+impl ReturnedFiles {
+    /// Forget every file not in `mid`, the names of the snapshot's Mid files: one
+    /// merged or removed, and one a change of the target size moved to another tier.
+    pub(crate) fn retain(&mut self, mid: &HashSet<&str>) {
+        self.files.retain(|name, _| mid.contains(name.as_str()));
+    }
+
+    /// Forget the file `name`, so the next pick is offered it. Returns whether it
+    /// sat out picks.
+    pub(crate) fn forget(&mut self, name: &str) -> bool {
+        self.files
+            .remove(name)
+            .is_some_and(|file| file.picks_left > 0)
+    }
+
+    /// Whether the file sits out this pick.
+    #[must_use]
+    pub(crate) fn sits_out(&self, name: &str) -> bool {
+        self.files.get(name).is_some_and(|file| file.picks_left > 0)
+    }
+
+    /// Whether any file sits out this pick.
+    #[must_use]
+    pub(crate) fn any_sits_out(&self) -> bool {
+        self.files.values().any(|file| file.picks_left > 0)
+    }
+
+    /// Count a pick from a snapshot whose Mid files are `mid` toward the waits,
+    /// when it took Mid files (`took_mid`) or found nothing to merge though a Mid
+    /// file was written since the last pick that counted. Any other pick would
+    /// find the same files again, and a table without writes would go on merging
+    /// them. Returns whether a file's wait ended, so the next pick can differ.
+    pub(crate) fn count_pick(&mut self, mid: &HashSet<&str>, took_mid: bool) -> bool {
+        let written_since = || {
+            mid.iter()
+                .any(|name| !self.listed.contains(*name) && !self.files.contains_key(*name))
+        };
+        if !took_mid && (self.files.is_empty() || !written_since()) {
+            return false;
+        }
+        self.listed = mid.iter().map(|name| (*name).to_string()).collect();
+        let mut ended = false;
+        for file in self.files.values_mut().filter(|file| file.picks_left > 0) {
+            file.picks_left -= 1;
+            ended |= file.picks_left == 0;
+        }
+        ended
+    }
+
+    /// Record a committed merge of Mid files, whose pick
+    /// [`count_pick`](Self::count_pick) counted: each of `written`, the Mid files
+    /// it wrote, with the rows and bytes of one of `read` is that file written
+    /// back. Both are `(name, (rows, bytes))`.
+    pub(crate) fn record_merge<'a>(
+        &mut self,
+        read: impl IntoIterator<Item = (&'a str, (u64, i64))>,
+        written: impl IntoIterator<Item = (&'a str, (u64, i64))>,
+    ) {
+        let mut unmatched: HashMap<(u64, i64), Vec<u32>> = HashMap::new();
+        for (name, shape) in read {
+            let merges = self.files.remove(name).map_or(0, |file| file.merges);
+            unmatched.entry(shape).or_default().push(merges);
+        }
+        for (name, shape) in written {
+            if let Some(merges) = unmatched.get_mut(&shape).and_then(Vec::pop) {
+                self.files.insert(
+                    name.to_string(),
+                    ReturnedFile {
+                        merges: merges.saturating_add(1),
+                        picks_left: 1 << merges.min(63),
+                    },
+                );
+            }
+        }
+    }
 }
 
 /// How far [`extend_candidate_to_bytes`] extends a candidate.
@@ -3627,5 +3734,100 @@ mod tests {
                 }
             }
         }
+    }
+
+    const MIB: i64 = 1024 * 1024;
+
+    fn mid(names: &[&'static str]) -> HashSet<&'static str> {
+        names.iter().copied().collect()
+    }
+
+    /// A file merges keep writing back sits out 1, 2 and then 4 picks, and is
+    /// offered to the pick after each wait. A merge that changes it ends the
+    /// count: written back again later, it sits out one pick.
+    #[test]
+    fn a_file_written_back_sits_out_twice_as_many_picks_each_time() {
+        let shape = (281, 124 * MIB);
+        let mut returned = ReturnedFiles::default();
+        let mut name = "w0";
+        for (next, picks) in [("w1", 1), ("w2", 2), ("w3", 4)] {
+            returned.record_merge([("a", (9, MIB)), (name, shape)], [(next, shape)]);
+            for left in (0..picks).rev() {
+                assert!(
+                    returned.sits_out(next),
+                    "{next} with {left} picks after this one"
+                );
+                assert_eq!(returned.count_pick(&mid(&[next, "b"]), true), left == 0);
+            }
+            assert!(
+                !returned.sits_out(next),
+                "{next} is offered after {picks} picks"
+            );
+            name = next;
+        }
+        returned.record_merge([("w3", shape)], [("changed", (281, 125 * MIB))]);
+        assert!(
+            !returned.any_sits_out(),
+            "a changed output is not a file written back"
+        );
+        returned.record_merge([("changed", shape)], [("w4", shape)]);
+        assert!(
+            returned.count_pick(&mid(&["w4"]), true),
+            "one pick, as the first time"
+        );
+    }
+
+    /// Each output stands for one input: two outputs with one input's rows and
+    /// bytes are not both that file.
+    #[test]
+    fn an_output_is_matched_to_one_input() {
+        let shape = (281, 124 * MIB);
+        let mut returned = ReturnedFiles::default();
+        returned.record_merge(
+            [("a", shape), ("b", (300, 70 * MIB))],
+            [("x", shape), ("y", shape), ("z", (300, 71 * MIB))],
+        );
+        let waiting = ["x", "y", "z"].map(|name| returned.sits_out(name));
+        assert_eq!(waiting, [true, false, false]);
+    }
+
+    /// A pick that finds nothing counts toward the waits only once for each time
+    /// Mid files were written, so a table without writes stops merging, and one
+    /// with writes offers the file again even if nothing else ever merges.
+    #[test]
+    fn only_new_files_end_a_wait_when_nothing_merges() {
+        let shape = (281, 124 * MIB);
+        let mut returned = ReturnedFiles::default();
+        assert!(!returned.count_pick(&mid(&["w", "b"]), true));
+        returned.record_merge([("w", shape)], [("w1", shape)]);
+        returned.record_merge([("w1", shape)], [("w2", shape)]);
+        for _ in 0..8 {
+            assert!(!returned.count_pick(&mid(&["w2", "b"]), false));
+        }
+        assert!(returned.sits_out("w2"), "no file was written since");
+        assert!(!returned.count_pick(&mid(&["w2", "b", "c"]), false));
+        assert!(!returned.count_pick(&mid(&["w2", "b", "c"]), false));
+        assert!(returned.sits_out("w2"), "one new file counts for one pick");
+        assert!(returned.count_pick(&mid(&["w2", "b", "c", "d"]), false));
+        assert!(!returned.sits_out("w2"));
+    }
+
+    /// Files the snapshot no longer holds as Mid files leave no entry behind.
+    #[test]
+    fn files_that_are_gone_are_forgotten() {
+        let names: Vec<String> = (0..1000).map(|i| format!("f{i}")).collect();
+        let files = || {
+            names
+                .iter()
+                .enumerate()
+                .map(|(rows, name)| (name.as_str(), (rows as u64, 100 * MIB)))
+        };
+        let mut returned = ReturnedFiles::default();
+        returned.record_merge(files(), files());
+        assert_eq!(returned.files.len(), 1000);
+        returned.retain(&mid(&["f7"]));
+        assert_eq!(returned.files.keys().collect::<Vec<_>>(), ["f7"]);
+        assert!(returned.forget("f7"));
+        assert!(returned.files.is_empty());
     }
 }
