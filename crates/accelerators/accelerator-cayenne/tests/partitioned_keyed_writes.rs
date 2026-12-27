@@ -44,9 +44,9 @@ use runtime_acceleration::{
 };
 use tokio::runtime::Handle;
 
-type Row = (i64, i64, i64);
+pub(crate) type Row = (i64, i64, i64);
 
-fn schema() -> SchemaRef {
+pub(crate) fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("w", DataType::Int64, false),
@@ -124,7 +124,7 @@ async fn try_partitioned_table(
 }
 
 /// Every row of `t`, ordered.
-async fn rows(ctx: &SessionContext) -> Vec<Row> {
+pub(crate) async fn rows(ctx: &SessionContext) -> Vec<Row> {
     let batches = ctx
         .sql("SELECT id, w, v FROM t ORDER BY id, w, v")
         .await
@@ -151,7 +151,7 @@ async fn rows(ctx: &SessionContext) -> Vec<Row> {
         .collect()
 }
 
-async fn sql(ctx: &SessionContext, statement: &str) {
+pub(crate) async fn sql(ctx: &SessionContext, statement: &str) {
     ctx.sql(statement)
         .await
         .expect("plan")
@@ -330,7 +330,7 @@ async fn an_unkeyed_partitioned_table_keeps_every_row() {
 }
 
 /// The partition children of `table`, each with the `w` its rows hold.
-async fn children(table: &Arc<dyn TableProvider>) -> Vec<(i64, Arc<dyn TableProvider>)> {
+pub(crate) async fn children(table: &Arc<dyn TableProvider>) -> Vec<(i64, Arc<dyn TableProvider>)> {
     let partitioned = spice_table::find_concrete::<
         runtime_table_partition::provider::PartitionTableProvider,
     >(table.as_ref(), spice_table::LayerWalk::Write)
@@ -364,7 +364,7 @@ async fn children(table: &Arc<dyn TableProvider>) -> Vec<(i64, Arc<dyn TableProv
 /// staged files into its target, then, when `committed`, run the shared catalog
 /// transaction. The receipts and their payloads are leaked, not dropped, so no
 /// cleanup runs.
-async fn crash_partitioned_append(
+pub(crate) async fn crash_partitioned_append(
     dir: &Path,
     table: &Arc<dyn TableProvider>,
     writes: &[(i64, Vec<Row>)],
@@ -512,7 +512,7 @@ async fn crash_partitioned_append(
 }
 
 /// The cross-partition WALs left at the table root.
-fn partitioned_wals(dir: &Path) -> usize {
+pub(crate) fn partitioned_wals(dir: &Path) -> usize {
     std::fs::read_dir(dir.join("data").join("t").join("_partitioned_wal"))
         .map_or(0, Iterator::count)
 }

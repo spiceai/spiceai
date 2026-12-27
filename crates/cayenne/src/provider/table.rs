@@ -44,8 +44,8 @@ use super::delete::{
     KeyBasedDeletionFilterExec,
 };
 use super::inlined_cache::{
-    self, DecodedInlinedEntry, InlinedCache, InlinedDurableCommit, InlinedViewEntry,
-    VisibleInlineRows, inline_entry_bytes,
+    self, DecodedInlinedEntry, InlineStoredCount, InlineStoredDelta, InlinedCache,
+    InlinedDurableCommit, InlinedViewEntry, VisibleInlineRows, inline_entry_bytes,
 };
 use super::left_keys::{Began, LeftKeys};
 use super::maintenance::{
@@ -621,23 +621,12 @@ const MIN_CONSECUTIVE_INLIST_REWRITE_VALUES: usize = 4;
 const MAX_PK_SELECTIVE_INLIST_VALUES: usize = 32;
 /// Upper bound on PK `BETWEEN` span (inclusive) for selective scan fan-out control.
 const MAX_PK_SELECTIVE_RANGE_SPAN: i64 = 32;
-/// Maximum tombstone keys pushed into the Vortex scan predicate as `NOT IN`.
-///
-/// Sized so sparse-to-moderate key-delete sets still get Vortex chunk pruning
-/// (fewer rows decoded) without building an unbounded expression tree. Dense
-/// `MoR` exceeds the bound and falls through to the post-decode deletion filter.
-const MAX_VORTEX_KEY_DELETE_PUSHDOWN: usize = 2048;
-
-/// What a scan planned from a scan view is for, which decides whether it
-/// pushes the keys its tombstones hide into its scan filters as
-/// `pk NOT IN (...)` (see `vortex_key_delete_pushdown_filter`) and whether it
-/// stops at a read deadline.
+/// What a scan planned from a scan view is for, which decides how many sorted
+/// runs it may merge and whether it stops at a read deadline.
 #[derive(Debug, Clone)]
 enum ViewScanFor {
-    /// A query. Pushes the hidden keys, so listing and Vortex skip the files
-    /// and chunks they cover, and stops at `read_deadline` when the table
-    /// serves another instance's writes (see
-    /// [`crate::provider::scan::ReadDeadline`]).
+    /// A query. Stops at `read_deadline` when the table serves another
+    /// instance's writes (see [`crate::provider::scan::ReadDeadline`]).
     Query {
         read_deadline: Option<crate::provider::scan::ReadDeadline>,
     },
@@ -647,11 +636,6 @@ enum ViewScanFor {
     /// datalake row in its output would be in the table twice. One that does
     /// not fold the protected snapshots reads the current snapshot alone, and
     /// drops a row there that a key's newer version in one of them replaced.
-    ///
-    /// Leaves every hidden row to the deletion filters: a
-    /// rewrite reads every file anyway, and its filters' `rows_deleted` counts
-    /// are the yield its reclaim records (see [`super::deletion_yield`]): a
-    /// file pruned from the scan would remove rows that no filter counts.
     Rewrite { folds_protected_snapshots: bool },
 }
 
@@ -4553,6 +4537,12 @@ pub struct CayenneTableProvider {
     /// overwrite. Conservative: the fast path requires exactly 0; any other
     /// value falls through to the full metastore read.
     durable_inlined_row_count: Arc<AtomicI64>,
+    /// The entries of the durable inline corpus and the bytes of their stored
+    /// payloads ([`InlineStoredCount`]), kept at every site that keeps
+    /// `durable_inlined_row_count`. With the row count it tells whether the
+    /// write buffer is behind its flushes
+    /// ([`Self::inline_backlog_is_behind`]).
+    durable_inlined_stored: Arc<InlineStoredCount>,
     /// Durable rows superseded/deleted by mem-tier appends since the last
     /// checkpoint (accumulated `OnConflictDeletions::total_superseded`, which
     /// counts file+inline supersedes — NOT in-tier ones, which the flushed-row
@@ -5470,6 +5460,8 @@ pub struct CayenneTableProvider {
 pub(crate) struct InlinedOverwritePublish {
     /// Rows in the inline entry — the whole table's contents on this path.
     pub(crate) row_count: i64,
+    /// The length of the entry's stored payload.
+    pub(crate) stored_bytes: usize,
     /// Sequence assigned to the entry; the inline visibility watermark must
     /// reach it before a scan will materialize the entry.
     pub(crate) sequence_number: i64,
@@ -12042,6 +12034,8 @@ impl CayenneTableProvider {
     pub(super) fn prepublish_inlined_overwrite(&self, inlined_rows: InlinedOverwritePublish) {
         self.durable_inlined_row_count
             .fetch_max(inlined_rows.row_count, Ordering::Relaxed);
+        self.durable_inlined_stored
+            .raise_to_one_entry(inlined_rows.stored_bytes);
         self.published_inlined_seq
             .fetch_max(inlined_rows.sequence_number, Ordering::Release);
         self.bump_inlined_structural_epoch();
@@ -12187,6 +12181,8 @@ impl CayenneTableProvider {
                 .store(inlined.row_count, Ordering::Relaxed);
             self.durable_inlined_row_count
                 .store(inlined.row_count, Ordering::Relaxed);
+            self.durable_inlined_stored
+                .set_one_entry(inlined.stored_bytes);
             self.published_inlined_seq
                 .fetch_max(inlined.sequence_number, Ordering::Release);
             self.bump_inlined_structural_epoch();
@@ -12219,11 +12215,17 @@ impl CayenneTableProvider {
     }
 
     /// Apply a prepared append snapshot while the caller holds this table's
-    /// `listing_fence` write guard.
+    /// `listing_fence` write guard. The snapshot is a clone of the current one, so
+    /// the position deletes of the current one's files are keyed at the clones, as
+    /// [`crate::CayenneCatalog::set_current_snapshots_in_txn`] pointed their rows.
     pub(crate) fn publish_append_snapshot_under_held_fence(
         &self,
         prepared: PreparedAppendSnapshotPublish,
     ) {
+        self.retire_position_deletes(
+            &HashSet::new(),
+            Some((&self.get_current_snapshot_id(), &prepared.snapshot_id)),
+        );
         self.update_current_snapshot_id(&prepared.snapshot_id);
         self.listing_table.store(prepared.listing_table);
         self.current_dir_generation.fetch_add(1, Ordering::Relaxed);
@@ -14639,10 +14641,41 @@ impl CayenneTableProvider {
             .collect::<Result<Vec<_>>>()?;
         let search_config = config.search_config();
         let target_rows = search_config.run_target_rows.get();
+        // Files whose run was uploaded as they were staged, and the rest, in file order.
+        let mut early = Vec::new();
+        let mut rest = Vec::new();
+        for (key, observed) in inputs {
+            match observed.content() {
+                crate::full_text_index::ObservedContent::Run {
+                    key: run_key,
+                    upload,
+                    ..
+                } => {
+                    // The run names the file by the key it was written at.
+                    if *run_key != key {
+                        return Err(Error::Internal {
+                            table: table.to_owned(),
+                            message: format!(
+                                "Full-text run of '{run_key}' was built for another key than '{key}'"
+                            ),
+                        });
+                    }
+                    early.push(upload.clone());
+                }
+                crate::full_text_index::ObservedContent::Rows { .. } => rest.push((key, observed)),
+            }
+        }
+        // An early run's upload can be awaited again, so a retried publication reuses it.
+        let mut records = futures::future::try_join_all(early)
+            .await
+            .map_err(|message| Error::Internal {
+                table: table.to_owned(),
+                message,
+            })?;
         // Consecutive files, about `target_rows` rows per group; a file is never split.
         let mut groups: Vec<Vec<(String, Arc<crate::full_text_index::ObservedFile>)>> = Vec::new();
         let mut group_rows = 0_usize;
-        for input in inputs {
+        for input in rest {
             if groups.is_empty() || group_rows >= target_rows {
                 groups.push(Vec::new());
                 group_rows = 0;
@@ -14661,7 +14694,6 @@ impl CayenneTableProvider {
         let encode_and_upload =
             |group: Vec<(String, Arc<crate::full_text_index::ObservedFile>)>| {
                 let pool = Arc::clone(&self.context.runtime_env().memory_pool);
-                let worker_config = Arc::clone(config);
                 let store = Arc::clone(&store);
                 let prefix = url.prefix().clone();
                 let table_id = self.table_id().to_owned();
@@ -14670,7 +14702,7 @@ impl CayenneTableProvider {
                     let (send, receive) = tokio::sync::oneshot::channel();
                     rayon::spawn(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            crate::full_text_index::encode_observed(&worker_config, &group, &pool)
+                            crate::full_text_index::encode_observed(&group, &pool)
                         }))
                         .unwrap_or_else(|_| {
                             Err("Full-text index encoding task panicked".to_owned())
@@ -14711,11 +14743,39 @@ impl CayenneTableProvider {
         let parallelism = cpu_budget::cpu_budget()
             .cayenne_write_concurrency_ceiling()
             .min(search_config.run_max_parallel.get());
-        futures::stream::iter(groups)
+        let grouped: Vec<_> = futures::stream::iter(groups)
             .map(encode_and_upload)
             .buffered(parallelism)
             .try_collect()
-            .await
+            .await?;
+        records.extend(grouped);
+        Ok(records)
+    }
+
+    /// Where a write into `snapshot_id` uploads a large file's run as the file is staged:
+    /// only when the files it writes there keep their names as their final keys (a flat
+    /// table), so the run is the one the publication would build. `None` otherwise.
+    fn early_full_text_runs(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<crate::full_text_index::EarlyRuns>> {
+        if !Self::is_flat(&self.table_metadata.path, snapshot_id) {
+            return Ok(None);
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Ok(None);
+        };
+        let url = ListingTableUrl::parse(Self::snapshot_dir_url(
+            self.data_root(),
+            self.table_id(),
+            snapshot_id,
+        ))?;
+        Ok(Some(crate::full_text_index::EarlyRuns {
+            store: self.context.runtime_env().object_store(&url)?,
+            prefix: url.prefix().clone(),
+            table_id: self.table_id().to_owned(),
+            runtime,
+        }))
     }
 
     pub(super) fn require_object_store(&self) -> Result<&crate::metadata::ObjectStoreConfig> {
@@ -18599,6 +18659,7 @@ impl CayenneTableProvider {
             // At open the mem tier is empty, so the metastore count fetched
             // above is exactly the durable-corpus row count.
             durable_inlined_row_count: Arc::new(AtomicI64::new(inlined_row_count)),
+            durable_inlined_stored: Arc::new(InlineStoredCount::of(&inlined_stats)),
             mem_tier_pending_superseded: Arc::new(AtomicI64::new(0)),
             inlined_generation: Arc::new(AtomicU64::new(0)),
             inlined_structural_epoch: Arc::new(AtomicU64::new(0)),
@@ -19589,6 +19650,16 @@ impl CayenneTableProvider {
                     observer.file_written(file_path, size, footer, partition, digest, e_tag);
                 }
             }
+
+            fn file_staged(
+                &self,
+                file_path: &object_store::path::Path,
+                footer: &vortex::file::Footer,
+            ) {
+                for observer in &self.0 {
+                    observer.file_staged(file_path, footer);
+                }
+            }
         }
 
         let super::delta_encoding::WritePolicy {
@@ -19989,6 +20060,7 @@ impl CayenneTableProvider {
                 snapshot_id.to_owned(),
                 Arc::clone(&self.uncommitted_files),
                 &self.context.runtime_env().memory_pool,
+                self.early_full_text_runs(snapshot_id)?,
             ));
         }
         let observer = match observers.len() {
@@ -21729,6 +21801,7 @@ impl CayenneTableProvider {
             inlined_row_count: Arc::clone(&self.inlined_row_count),
             inline_appended: Arc::clone(&self.inline_appended),
             durable_inlined_row_count: Arc::clone(&self.durable_inlined_row_count),
+            durable_inlined_stored: Arc::clone(&self.durable_inlined_stored),
             mem_tier_pending_superseded: Arc::clone(&self.mem_tier_pending_superseded),
             inlined_generation: Arc::clone(&self.inlined_generation),
             inlined_structural_epoch: Arc::clone(&self.inlined_structural_epoch),
@@ -27245,12 +27318,11 @@ impl CayenneTableProvider {
     /// index only and never clears the durable delete vector, so a key deleted,
     /// absorbed by an earlier checkpoint, pruned, then re-inserted has a durable
     /// delete-only tombstone but no in-memory entry. Without a reinsert record,
-    /// reopen's `load_deletion_vectors_all` reloads that durable tombstone and the
-    /// sequence-blind key-delete pushdown filter hides the just-flushed row —
-    /// silent data loss. So when the table has ANY durable delete file, record
-    /// EVERY flushed PK (the flush is the latest sequence, so any durable
-    /// `delete_sequence < flush_sequence` becomes visible again; a never-deleted
-    /// PK's record is inert — no matching delete vector). With no durable delete
+    /// reopen's `load_deletion_vectors_all` reloads that durable tombstone as a
+    /// delete no re-insert follows. So when the table has ANY durable delete
+    /// file, record EVERY flushed PK (the record is newer than a durable delete
+    /// from before the flush's sequence; a never-deleted PK's record is inert —
+    /// no matching delete vector). With no durable delete
     /// file there is nothing to reload, so only the PKs a live in-memory
     /// tombstone hides are recorded, and delete-free tables keep the
     /// metadata-only-publish fast path.
@@ -27308,12 +27380,10 @@ impl CayenneTableProvider {
         by_delete_seq
     }
 
-    /// Stamp `insert_seq=flush_sequence` on the live in-memory tombstones that
-    /// still hide a flushed PK, so scans see the flushed rows: otherwise
-    /// listing-time pruning via `vortex_key_delete_pushdown_filter` and the
-    /// runtime `Int64PkDeletionFilterExec` drop them from the new file. The
-    /// durable side is [`Self::flushed_pk_insert_records`], committed with the
-    /// flush before this runs.
+    /// Stamp `insert_seq=flush_sequence` on the live in-memory tombstones of
+    /// flushed PKs that record no later re-insert: the flush wrote the key
+    /// again. The durable side is [`Self::flushed_pk_insert_records`], committed
+    /// with the flush before this runs.
     fn upgrade_flushed_pk_tombstones_in_memory(&self, flushed_pks: &[i64], flush_sequence: i64) {
         let PkDeletionStrategyWithCache::Int64Pk {
             deletion_snapshot, ..
@@ -27375,6 +27445,7 @@ impl CayenneTableProvider {
         };
 
         let removed_rows = rewrite.removed_rows;
+        let stored = InlineStoredDelta::appended_entries(&data).plus(rewrite.stored_delta());
         let published_seq = self
             .catalog
             .commit_inlined_mutation(
@@ -27390,22 +27461,26 @@ impl CayenneTableProvider {
         Ok(Some(InlinedDurableCommit {
             removed_rows: i64::try_from(removed_rows).unwrap_or(i64::MAX),
             published_seq,
+            stored,
         }))
     }
 
     /// Publish a previously-durable inlined mutation into the in-memory caches:
-    /// adjust the cached live-row count and bump `inlined_generation` so the
-    /// next scan rebuilds the inlined view.
+    /// adjust the cached live-row count, and the count of stored entries and
+    /// bytes by `stored`, and bump `inlined_generation` so the next scan
+    /// rebuilds the inlined view.
     fn publish_inlined_mutation(
         &self,
         appended_rows: usize,
         removed_rows: i64,
         published_seq: Option<i64>,
+        stored: InlineStoredDelta,
     ) {
         self.publish_inlined_mutation_with_own_append(
             appended_rows,
             removed_rows,
             published_seq,
+            stored,
             None,
         );
     }
@@ -27421,6 +27496,7 @@ impl CayenneTableProvider {
         appended_rows: usize,
         removed_rows: i64,
         published_seq: Option<i64>,
+        stored: InlineStoredDelta,
         own_append: Option<DecodedInlinedEntry>,
     ) {
         // Judged before the watermark moves: the cache must hold everything
@@ -27447,6 +27523,7 @@ impl CayenneTableProvider {
             Ordering::Relaxed,
             |current| Some(current.saturating_add(durable_delta)),
         );
+        self.durable_inlined_stored.add(stored);
         // Advance the visibility watermark BEFORE bumping the generation: the
         // generation bump's `Release` store (paired with the Acquire load in
         // `read_inlined_batches`) publishes the watermark store, so a scan that
@@ -27675,6 +27752,7 @@ impl CayenneTableProvider {
             0,
             i64::try_from(rewrite.removed_rows).unwrap_or(i64::MAX),
             None,
+            rewrite.stored_delta(),
         );
     }
 
@@ -27920,9 +27998,8 @@ impl CayenneTableProvider {
     ///
     /// - REINSERTED keys (a visible row for the key is in the flushed corpus —
     ///   an upsert supersede, or a delete followed by a re-insert): committed
-    ///   with the reinsert marker (`insert_sequence = snapshot_sequence`), so
-    ///   the flushed row stays visible under `tombstone_visible` and the
-    ///   sequence-blind key-delete pushdown filter.
+    ///   with the reinsert marker (`insert_sequence = snapshot_sequence`): the
+    ///   flush wrote the key again after the delete.
     /// - PURE-DELETE keys (no row in the corpus — absorbed CDC deletes, or
     ///   in-tier rows deleted before the flush): committed DELETE-ONLY. A
     ///   phantom reinsert marker here would flip `tombstone_visible` to true
@@ -47394,6 +47471,7 @@ impl CayenneTableProvider {
         // The durable corpus was wiped atomically with the catalog operation
         // that triggered this invalidation.
         self.durable_inlined_row_count.store(0, Ordering::Relaxed);
+        self.durable_inlined_stored.clear();
         // That same operation clears `cayenne_inlined_delete` (`commit_overwrite`
         // deletes both inline tables in its transaction).
         self.inlined_tombstone_bytes.store(0, Ordering::Relaxed);
@@ -47467,6 +47545,18 @@ impl CayenneTableProvider {
         step: super::inline_flush::InlineFlushStep,
     ) -> super::inline_flush::InlineFlushHold {
         self.inline_flush_gates.hold(step).await
+    }
+
+    /// The write buffer's entries and the bytes of their stored payloads, as
+    /// this process counts them between its reads of the catalog. Exposed for
+    /// tests that compare the count with the catalog's own statistics.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn counted_inline_entries_and_stored_bytes(&self) -> (i64, i64) {
+        (
+            self.durable_inlined_stored.entries(),
+            self.durable_inlined_stored.bytes(),
+        )
     }
 
     /// How many inline flushes discarded their file because their input
@@ -48644,6 +48734,16 @@ impl CayenneTableProvider {
                 .map(|_| view),
             None => None,
         };
+        // A write that committed before this table lost its lease can still
+        // publish, under this lock. The extended view then lacks its change.
+        let _publishes = self.scan_state_lock.write().await;
+        let extended_view = extended_view.filter(|view| {
+            view.generation
+                == self
+                    .inlined_generation
+                    .load(Ordering::Acquire)
+                    .saturating_add(1)
+        });
         // Drop the materialized inline view first, unless it was extended:
         // invalidating also zeroes the counters, which are then set to what the
         // catalog holds, and the bump below publishes them to the next scan.
@@ -48654,6 +48754,7 @@ impl CayenneTableProvider {
             .store(inlined.record_count, Ordering::Release);
         self.durable_inlined_row_count
             .store(inlined.record_count, Ordering::Release);
+        self.durable_inlined_stored.set(&inlined);
         self.inlined_tombstone_bytes
             .store(inlined.tombstone_metastore_bytes(), Ordering::Release);
         self.published_inlined_seq
@@ -48663,8 +48764,14 @@ impl CayenneTableProvider {
             // Stored before the bump. A scan that saw the new generation without
             // this view would extend the old one by sequence, and an entry the
             // writer committed late can lie below the old view's boundary.
+            let removed =
+                view.structural_epoch != self.inlined_structural_epoch.load(Ordering::Acquire);
             self.store_inlined_cache(&Arc::new(view));
-            self.bump_inlined_generation();
+            if removed {
+                self.bump_inlined_structural_epoch();
+            } else {
+                self.bump_inlined_generation();
+            }
         } else {
             self.bump_inlined_structural_epoch();
         }
@@ -48690,8 +48797,9 @@ impl CayenneTableProvider {
     }
 
     /// The inline entries of the state just followed, and that state with the
-    /// inline view of the one followed before it, the added entries decoded into
-    /// it. There is no view when an entry was removed or rewritten, when the
+    /// inline view of the one followed before it: without the entries removed
+    /// since, and with the added and rewritten ones decoded. The view is of the
+    /// next structural epoch when an entry left it. There is no view when the
     /// schema changed, or when the cached view is not of exactly the entries
     /// followed before: the next scan rebuilds it.
     ///
@@ -48727,15 +48835,20 @@ impl CayenneTableProvider {
                     .iter()
                     .all(|entry| entries.contains(&entry.envelope.inlined_id))
         });
-        let (entries, added) = state.inlined_data_since(
-            &self.table_metadata.table_id,
-            held.as_ref().map(|(_, entries)| entries),
-        );
-        let entries = Some(entries);
-        let Some(added) = added else {
-            return Ok((entries, None));
+        let table_id = &self.table_metadata.table_id;
+        let entries = state.inline_entry_digests(table_id);
+        let Some((_, held)) = held else {
+            return Ok((Some(entries), None));
         };
-        let mut view = (*base.view).clone();
+        let added = state.inlined_data_not_in(table_id, &held);
+        let mut view: Vec<_> = base
+            .view
+            .iter()
+            .filter(|entry| entries.both_hold(&held, &entry.envelope.inlined_id))
+            .map(Arc::clone)
+            .collect();
+        let removed = view.len() < base.view.len();
+        let entries = Some(entries);
         if !added.is_empty() {
             self.count_inline_cache_refill(true);
             if let Err(error) = self
@@ -48750,7 +48863,7 @@ impl CayenneTableProvider {
         }
         let view = Self::assemble_inlined_cache(
             base.generation.saturating_add(1),
-            base.structural_epoch,
+            base.structural_epoch.saturating_add(u64::from(removed)),
             base.materialized_through_sequence,
             base.tombstone_delta_seq,
             view,
@@ -50869,6 +50982,7 @@ impl CayenneTableProvider {
         &self,
         rows: usize,
         sequence: i64,
+        stored_bytes: usize,
         batches: Vec<RecordBatch>,
         envelope: Option<InlinedData>,
     ) -> RecordedInlineAppend {
@@ -50878,6 +50992,7 @@ impl CayenneTableProvider {
         RecordedInlineAppend {
             rows,
             sequence,
+            stored_bytes,
             slot,
             batches,
             view,
@@ -50919,6 +51034,7 @@ impl CayenneTableProvider {
             ready.push((
                 append.rows,
                 append.sequence,
+                append.stored_bytes,
                 append.slot,
                 append.batches,
                 view,
@@ -50926,8 +51042,14 @@ impl CayenneTableProvider {
         }
         let _view_guard = self.scan_state_lock.write().await;
         let mut stored = Vec::new();
-        for (rows, sequence, slot, batches, view) in ready {
-            self.publish_inlined_mutation_with_own_append(rows, 0, Some(sequence), view);
+        for (rows, sequence, stored_bytes, slot, batches, view) in ready {
+            self.publish_inlined_mutation_with_own_append(
+                rows,
+                0,
+                Some(sequence),
+                InlineStoredDelta::appended(stored_bytes),
+                view,
+            );
             slot.release();
             if feeds_aggregates {
                 stored.extend(batches);
@@ -53746,7 +53868,8 @@ impl CayenneTableProvider {
     /// dataset wakes to notice the table's teardown, while it waits for the
     /// table to stop writing.
     const WRITER_REFRESH_RECHECK: Duration = Duration::from_secs(30);
-    /// The shortest period between a replica's background view refreshes.
+    /// The shortest period between a replica's background view refreshes, and
+    /// the shortest pause between two of them.
     const REPLICA_VIEW_REFRESH_MIN_PERIOD: Duration = Duration::from_millis(100);
     /// How long after its last round the disk-cache reconciler runs one
     /// without a reload waking it.
@@ -53779,8 +53902,11 @@ impl CayenneTableProvider {
     }
 
     /// Background refresh of a replica's scan view: while queries use the
-    /// table, it confirms the head and rebuilds the view every half lag (every
-    /// [`Self::REPLICA_STRICT_REFRESH_PERIOD`] for a strict replica). A lagging
+    /// table, it confirms the head and rebuilds the view every half lag, counted
+    /// from the start of each round, or [`Self::REPLICA_VIEW_REFRESH_MIN_PERIOD`]
+    /// after a round that took longer than that. A strict replica, and one whose
+    /// last round failed, pauses for the whole period after a round
+    /// ([`Self::REPLICA_STRICT_REFRESH_PERIOD`] for a strict one). A lagging
     /// replica's queries then find a view within their lag and read nothing
     /// themselves; a strict replica's queries still confirm the head, but
     /// usually find it unchanged and the view already built. A table no query
@@ -53791,6 +53917,8 @@ impl CayenneTableProvider {
     /// serves another writer.
     async fn run_replica_view_refresh(weak: std::sync::Weak<Self>) {
         let mut last_idle_confirm: Option<Instant> = None;
+        // When the last round started, if it refreshed a lagging replica's view.
+        let mut last_refresh: Option<Instant> = None;
         loop {
             let (period, writes) = {
                 let Some(provider) = weak.upgrade() else {
@@ -53814,7 +53942,12 @@ impl CayenneTableProvider {
                 }
                 continue;
             }
-            tokio::time::sleep(period).await;
+            let pause = last_refresh.take().map_or(period, |started| {
+                period
+                    .saturating_sub(started.elapsed())
+                    .max(Self::REPLICA_VIEW_REFRESH_MIN_PERIOD)
+            });
+            tokio::time::sleep(pause).await;
             let Some(provider) = weak.upgrade() else {
                 return;
             };
@@ -53866,7 +53999,7 @@ impl CayenneTableProvider {
                 provider
                     .scan_view_confirming_head(ScanViewReuse::WithinLag(period / 2), true, false)
                     .await
-                    .map(|_| ())
+                    .map(|_| last_refresh = Some(now))
                     .map_err(|error| error.to_string())
             };
             if let Err(error) = refreshed {
@@ -56775,8 +56908,7 @@ impl CayenneTableProvider {
         // on a keyed strategy — and ALWAYS for `Int64Pk`, where the flushed
         // PKs additionally feed `flushed_pk_insert_records`: a row
         // re-inserted cleanly (no in-tier tombstone) after an EARLIER
-        // checkpoint's delete-only tombstone would otherwise stay hidden by
-        // the sequence-blind pushdown filter once flushed to a file.
+        // checkpoint's delete-only tombstone has its re-insert recorded too.
         let corpus_keys = if !self.pk_deletion_strategy.is_position_based()
             && (Self::mem_tier_has_tombstones(&snapshot)
                 || matches!(
@@ -57315,13 +57447,10 @@ impl CayenneTableProvider {
                 .await;
                 // Pair every flushed PK with this checkpoint's sequence on any
                 // PRE-EXISTING delete-only tombstone (a re-insert after an
-                // absorbed delete from an earlier checkpoint): the
-                // sequence-blind key-delete pushdown filter treats delete-only
-                // PKs as fully hidden and would prune the just-flushed rows.
-                // Must run AFTER the publish above (its `deletion_snapshot`
-                // store extends the just-published index, not a stale capture)
-                // and BEFORE the listing refresh (the new file must not become
-                // scannable while its PKs are still pushdown-hidden).
+                // absorbed delete from an earlier checkpoint). Must run AFTER
+                // the publish above (its `deletion_snapshot` store extends the
+                // just-published index, not a stale capture) and before
+                // `_fence` is released, which lets scans read the new file.
                 self.upgrade_flushed_pk_tombstones_in_memory(&flushed_pks, sequence_number);
                 self.clear_flushed_mem_tier_state_all_shards(
                     &flushed_counts,
@@ -59350,6 +59479,7 @@ impl CayenneTableProvider {
         // Authoritative catalog read: re-sync the durable-corpus counter.
         self.durable_inlined_row_count
             .store(stats.record_count, Ordering::Relaxed);
+        self.durable_inlined_stored.set(&stats);
         // Authoritative read: re-sync the advisory reclamation budget, so a
         // rolled-back tombstone write cannot leave it permanently over the
         // threshold.
@@ -59426,6 +59556,7 @@ impl CayenneTableProvider {
         };
         let mut entry_ids = Vec::with_capacity(view.len());
         let mut stored_rows = 0_i64;
+        let mut stored_bytes = 0_i64;
         let mut batches = Vec::new();
         let mut entries = Vec::with_capacity(view.len());
         let mut taken_bytes = 0_usize;
@@ -59446,6 +59577,8 @@ impl CayenneTableProvider {
             entries.push(Arc::clone(entry));
             entry_ids.push(entry.envelope.inlined_id.clone());
             stored_rows = stored_rows.saturating_add(entry.envelope.record_count);
+            stored_bytes = stored_bytes
+                .saturating_add(i64::try_from(entry.envelope.data_ipc.len()).unwrap_or(i64::MAX));
             batches.extend(entry.batches.iter().filter(|b| b.num_rows() > 0).cloned());
         }
         // Inline tombstones hide inline rows only, and the view applied them, so
@@ -59467,6 +59600,7 @@ impl CayenneTableProvider {
             batches,
             entry_ids,
             stored_rows,
+            stored_bytes,
             tombstone_ids: tombstones
                 .into_iter()
                 .map(|tombstone| tombstone.inlined_id)
@@ -59526,6 +59660,7 @@ impl CayenneTableProvider {
         let mut batches = Vec::new();
         let mut entry_ids = Vec::new();
         let mut stored_rows = 0_i64;
+        let mut stored_bytes = 0_i64;
         let mut view = Vec::new();
         let mut slice_bytes = 0_usize;
         let mut partial = false;
@@ -59606,6 +59741,9 @@ impl CayenneTableProvider {
                 last_taken = Some(sequence);
                 entry_ids.push(entry.envelope.inlined_id.clone());
                 stored_rows = stored_rows.saturating_add(entry.envelope.record_count);
+                stored_bytes = stored_bytes.saturating_add(
+                    i64::try_from(entry.envelope.data_ipc.len()).unwrap_or(i64::MAX),
+                );
                 batches.extend(entry.batches.iter().filter(|b| b.num_rows() > 0).cloned());
                 view.push(Arc::new(entry.charged(charge)));
             }
@@ -59638,6 +59776,7 @@ impl CayenneTableProvider {
             batches,
             entry_ids,
             stored_rows,
+            stored_bytes,
             tombstone_ids: Vec::new(),
             tombstone_bytes: 0,
             structural_epoch,
@@ -59950,10 +60089,8 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         capture: &InlineFlushCapture,
     ) -> Result<()> {
-        // After the flush these PKs live in the new file at `sequence_number`.
-        // Any pending tombstone with `insert_seq=None` for one of them would
-        // otherwise make `vortex_key_delete_pushdown_filter` add the PK to its
-        // `pk NOT IN (...)` filter and prune the brand-new file.
+        // After the flush these PKs live in the new file at `sequence_number`,
+        // and a pending tombstone of one of them records that re-insert.
         let flushed_int64_pks = self.flushed_int64_pks(&capture.batches);
         let table_id = self.table_metadata.table_id.clone();
         drop(
@@ -60052,9 +60189,8 @@ impl CayenneTableProvider {
         self.commit_protected_snapshot_with_scan_lock(snapshot_id, sequence_number)
             .await;
         // Pair every PK now in the new file with `sequence_number` on any
-        // pre-existing delete-only tombstone, so listing-time pruning and the
-        // runtime deletion filter stop hiding rows from the just-written file.
-        // Its durable half rode the commit as insert records.
+        // pre-existing delete-only tombstone. Its durable half rode the commit
+        // as insert records.
         self.upgrade_flushed_pk_tombstones_in_memory(&flushed_int64_pks, sequence_number);
         self.clear_flushed_inline_state(capture);
         #[cfg(test)]
@@ -60463,6 +60599,7 @@ impl CayenneTableProvider {
             .store(stats.record_count, Ordering::Relaxed);
         self.durable_inlined_row_count
             .store(stats.record_count, Ordering::Relaxed);
+        self.durable_inlined_stored.set(&stats);
         self.inlined_tombstone_bytes
             .store(stats.tombstone_metastore_bytes(), Ordering::Relaxed);
         self.pending_tombstone_deltas.lock().drain_through(u64::MAX);
@@ -60481,6 +60618,10 @@ impl CayenneTableProvider {
             Ordering::Relaxed,
             |current| Some(current.saturating_sub(capture.stored_rows).max(0)),
         );
+        self.durable_inlined_stored.add(InlineStoredDelta::removed(
+            capture.entry_ids.len(),
+            capture.stored_bytes,
+        ));
         let _ = self.inlined_tombstone_bytes.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
@@ -60595,6 +60736,7 @@ impl CayenneTableProvider {
         // The durable corpus is now empty: arm the zero-corpus rebuild fast
         // path (the structural bump below forces that rebuild).
         self.durable_inlined_row_count.store(0, Ordering::Relaxed);
+        self.durable_inlined_stored.clear();
         // The checkpoint transaction deleted every inline
         // row for this table, INCLUDING any unpublished seal shadow — so the bake
         // no longer needs to force the clear. Reset the flag (`AcqRel`: the result is
@@ -60669,11 +60811,46 @@ impl CayenneTableProvider {
         bytes >= (limit / INLINE_VIEW_POOL_PART).max(1)
     }
 
+    /// The write buffer as this process counts it: its rows, its entries and
+    /// the bytes of their stored payloads, each as the catalog's statistics
+    /// count them. Read without a lock or a catalog round trip.
+    fn counted_inline_backlog(&self) -> InlinedDataStats {
+        InlinedDataStats {
+            record_count: self.cached_inlined_row_count(),
+            entry_count: self.durable_inlined_stored.entries(),
+            ipc_bytes: self.durable_inlined_stored.bytes(),
+            ..InlinedDataStats::default()
+        }
+    }
+
+    /// Whether `backlog` holds `caps` times what makes a flush due, in rows,
+    /// entries or stored bytes.
+    fn inline_backlog_over_caps(&self, backlog: InlinedDataStats, caps: i64) -> bool {
+        inline_memtable_pressure_with_thresholds(
+            backlog,
+            self.context
+                .inline_flush_max_rows()
+                .max(1)
+                .saturating_mul(caps),
+            self.context
+                .inline_flush_max_segments()
+                .max(1)
+                .saturating_mul(caps),
+            self.context
+                .inline_flush_max_bytes()
+                .max(1)
+                .saturating_mul(caps),
+        )
+        .is_some()
+    }
+
     /// Whether the write buffer is behind its flushes: it holds `caps` times
-    /// the rows that make a flush due, or its decoded rows fill their part of
-    /// the query memory pool ([`Self::inline_rows_fill_their_pool_part`]).
-    /// Read from the count this process keeps, without a lock or a catalog
-    /// round trip.
+    /// the rows, the entries or the stored bytes that make a flush due
+    /// ([`Self::counted_inline_backlog`]), or its decoded rows fill their part
+    /// of the query memory pool ([`Self::inline_rows_fill_their_pool_part`]).
+    /// A stream of very small batches comes due on its entries first, and one
+    /// of very wide rows on its bytes, long before either holds that many
+    /// rows.
     ///
     /// One flush runs at a time, and it encodes rows whose writes were
     /// answered already, so nothing slows the writes that outrun it. A staged
@@ -60682,26 +60859,41 @@ impl CayenneTableProvider {
     /// before its exports are answered, several batches at a time, and that
     /// wait is what bounds the buffer.
     fn inline_backlog_is_behind(&self, caps: i64) -> bool {
-        let due = self.context.inline_flush_max_rows().max(1);
-        self.cached_inlined_row_count() >= due.saturating_mul(caps)
+        self.inline_backlog_over_caps(self.counted_inline_backlog(), caps)
             || self.inline_rows_fill_their_pool_part()
     }
 
+    /// Whether the counted entries or stored bytes alone keep staged batches
+    /// from carrying their rows ([`Self::inline_backlog_stops_staged_rows`]).
+    /// A corpus that large is due for a flush, so the pass that flushes it
+    /// runs, and that pass sets the counts to what the catalog holds: a count
+    /// that read high cannot keep a table writing data files past one pass.
+    /// Only a table that takes staged batches reads the count
+    /// ([`Self::stages_files`]), so no other table runs a pass for it.
+    fn inline_stored_count_reads_behind(&self) -> bool {
+        let stored = InlinedDataStats {
+            record_count: 0,
+            ..self.counted_inline_backlog()
+        };
+        self.inline_backlog_over_caps(stored, INLINE_VIEW_ADMITTED_CAPS / 2) && self.stages_files()
+    }
+
     /// Whether this table stages no more batches carrying their rows until a
-    /// flush catches up: its buffer holds half the rows a read is given
+    /// flush catches up: its buffer holds half of what a read is given
     /// without a reservation in the query memory pool
     /// ([`INLINE_VIEW_ADMITTED_CAPS`]), which is twice what makes a flush
-    /// due, so a flush took in more rows than it moved out.
+    /// due, so a flush took in more than it moved out. The table that writes
+    /// the dataset tells its stagers so with each batch it answers.
     pub(crate) fn inline_backlog_stops_staged_rows(&self) -> bool {
         self.inline_backlog_is_behind(INLINE_VIEW_ADMITTED_CAPS / 2)
     }
 
     /// Whether this table, as its dataset's writer, refuses a batch that
-    /// carries its rows: its buffer holds the rows a read is given without a
+    /// carries its rows: its buffer holds what a read is given without a
     /// reservation ([`INLINE_VIEW_ADMITTED_CAPS`]). That is twice the backlog
-    /// at which it stops staging such batches itself, so the batches it staged
-    /// just before still commit, and another instance's stager, which cannot
-    /// see this buffer, is told to write data files.
+    /// at which it stops staging such batches itself, so the batches staged
+    /// just before still commit. It bounds the buffer against a stager that
+    /// has not yet been told that the buffer is behind.
     pub(crate) fn inline_backlog_refuses_staged_rows(&self) -> bool {
         self.inline_backlog_is_behind(INLINE_VIEW_ADMITTED_CAPS)
     }
@@ -60747,7 +60939,7 @@ impl CayenneTableProvider {
         if self.pending_inline_tombstones.load(Ordering::Acquire) > 0 {
             return Ok(false);
         }
-        if self.inline_tombstone_reclaim_due() {
+        if self.inline_tombstone_reclaim_due() || self.inline_stored_count_reads_behind() {
             return Ok(true);
         }
         if self.inline_corpus_provably_under_caps() {
@@ -60842,7 +61034,10 @@ impl CayenneTableProvider {
         // `inline_tombstone_reclaim_due` reads one in-process atomic, so the
         // round-trip-free property of this fast path is preserved.
         let reclaim_tombstones = self.inline_tombstone_reclaim_due();
-        if !reclaim_tombstones && self.inline_corpus_provably_under_caps() {
+        if !reclaim_tombstones
+            && self.inline_corpus_provably_under_caps()
+            && !self.inline_stored_count_reads_behind()
+        {
             return Ok(InlineFlushOutcome::default());
         }
 
@@ -60855,6 +61050,7 @@ impl CayenneTableProvider {
         // Authoritative catalog read: re-sync the durable-corpus counter.
         self.durable_inlined_row_count
             .store(stats.record_count, Ordering::Relaxed);
+        self.durable_inlined_stored.set(&stats);
 
         // Authoritative read: re-sync the advisory budget the fast path above
         // consulted, so a rolled-back tombstone write cannot leave it permanently
@@ -65090,44 +65286,6 @@ impl CayenneTableProvider {
             .iter()
             .any(|expr| pk_selective_in_or_range(expr, pk_name))
     }
-
-    /// Build a Vortex-pushdown tombstone exclusion filter for sparse Int64 PK
-    /// deletes on the main scan path. Rows guaranteed hidden by the deletion
-    /// index are expressed as `pk NOT IN (...)` so Vortex can prune chunks and
-    /// listing can drop non-overlapping files before decode.
-    ///
-    /// The filter reaches every branch of the scan, the cold tier included, and
-    /// a cold file holds the live copy of a key whose newest delete is not newer
-    /// than the file. `newest_cold_sequence` — the highest `max_sequence` among
-    /// the scan's cold files, if it has any — therefore bounds the keys pushed:
-    /// only a key whose newest delete is newer than every cold file is hidden in
-    /// all of them by the cold deletion filter too, so excluding it from every
-    /// branch hides nothing that filter would keep.
-    fn vortex_key_delete_pushdown_filter(
-        &self,
-        deletion_snapshot: &PkDeletionSnapshot,
-        newest_cold_sequence: Option<i64>,
-    ) -> Option<Expr> {
-        let PkDeletionSnapshot::Int64Pk { tombstones } = deletion_snapshot else {
-            return None;
-        };
-        if self.pk_column_indices.len() != 1 {
-            return None;
-        }
-        let pk_name = self
-            .table_metadata
-            .schema
-            .field(self.pk_column_indices[0])
-            .name();
-        super::file_pruning::tombstone_exclusion_filter(
-            pk_name,
-            tombstones,
-            InsertRecordHandling::Apply,
-            None,
-            newest_cold_sequence,
-            MAX_VORTEX_KEY_DELETE_PUSHDOWN,
-        )
-    }
 }
 
 /// A scan built after its table took up a wider schema, projected back to the
@@ -65936,31 +66094,12 @@ impl CayenneTableProvider {
         // row (two `i64` comparisons vs an N-element set probe). See
         // `pk_in_list_vs_range_rewrite` bench.
         let effective_filters = rewritten_scan_filters(filters, retention_keep_filter.as_ref());
-        let mut scan_filters_owned = effective_filters.unwrap_or_else(|| filters.to_vec());
-        let mem_tier_pruning_filters = scan_filters_owned.clone();
-        let (push_tombstones, read_deadline) = match scan_for {
+        let scan_filters_owned = effective_filters.unwrap_or_else(|| filters.to_vec());
+        let scan_filters: &[Expr] = &scan_filters_owned;
+        let (is_query, read_deadline) = match scan_for {
             ViewScanFor::Query { read_deadline } => (true, read_deadline),
             ViewScanFor::Rewrite { .. } => (false, None),
         };
-        if push_tombstones
-            && let Some(tombstone_filter) = self.vortex_key_delete_pushdown_filter(
-                &deletion_snapshot,
-                cold_files.as_ref().and_then(|files| {
-                    files
-                        .iter()
-                        .filter(|f| f.file_size_bytes > 0)
-                        .map(|f| f.max_sequence)
-                        .max()
-                }),
-            )
-        {
-            tracing::trace!(
-                table = %self.table_metadata.table_name,
-                "Injected sparse key-delete tombstone exclusion into Vortex scan filters"
-            );
-            scan_filters_owned.push(tombstone_filter);
-        }
-        let scan_filters: &[Expr] = &scan_filters_owned;
         if retention_keep_filter.is_some() {
             tracing::trace!(
                 table = %self.table_metadata.table_name,
@@ -65973,7 +66112,7 @@ impl CayenneTableProvider {
             // Predicate columns and column-indexed statistics must use the
             // same captured schema, including columns added by live evolution.
             &file_statistics_schema,
-            &mem_tier_pruning_filters,
+            scan_filters,
         )?;
         let inlined_batches = self
             .pruned_inlined_batches_with_removal(
@@ -66070,8 +66209,8 @@ impl CayenneTableProvider {
         {
             SortedScanOrdering::Runs {
                 order,
-                // Only a query pushes tombstones; a rewrite merges more runs.
-                max_partitions: if push_tombstones {
+                // A rewrite merges more runs than a query.
+                max_partitions: if is_query {
                     super::sorted_runs::MIN_QUERY_SORTED_RUNS
                 } else {
                     super::sorted_runs::MAX_REWRITE_SORTED_RUNS
@@ -67163,6 +67302,9 @@ struct InlineFlushCapture {
     /// The stored row count of those entries, rows their tombstones hide
     /// included, as the inline row counters count them.
     stored_rows: i64,
+    /// The bytes of those entries' stored payloads, as
+    /// `durable_inlined_stored` counts them.
+    stored_bytes: i64,
     /// The inline tombstones present at the capture, by id.
     tombstone_ids: Vec<String>,
     /// The metastore bytes those tombstones occupy, as
@@ -67516,6 +67658,7 @@ impl InlinedWritePublish {
                     self.total_rows,
                     commit.removed_rows,
                     commit.published_seq,
+                    commit.stored,
                     own_append,
                 );
             }
@@ -67717,6 +67860,8 @@ impl PublishOrder {
 pub(crate) struct RecordedInlineAppend {
     rows: usize,
     sequence: i64,
+    /// The length of the entry's stored payload.
+    stored_bytes: usize,
     /// Registered from when the entry was recorded until its publish.
     slot: InlineAppendSlot,
     /// The batches the entry stores.
@@ -80101,9 +80246,9 @@ mod tests {
     }
 
     /// Composite-key twin of `mem_tier_reinsert_over_stale_insert_tombstone_stays_visible`.
-    /// Composite keys have no sequence-blind pushdown, so the re-inserted key must
-    /// stay visible through checkpoints, a subset merge, the full rewrite that
-    /// folds protected snapshots into the current snapshot, and a restart.
+    /// The re-inserted key must stay visible through checkpoints, a subset merge,
+    /// the full rewrite that folds protected snapshots into the current snapshot,
+    /// and a restart.
     #[tokio::test]
     async fn composite_mem_tier_reinsert_over_stale_insert_tombstone_stays_visible() {
         use arrow::array::Int64Array;
@@ -106147,6 +106292,56 @@ mod tests {
         );
     }
 
+    /// Only a table that takes staged batches reads its count of the write
+    /// buffer's entries and stored bytes, so a keyed table whose count reads
+    /// high runs no flush pass to set it: that pass takes the write lock,
+    /// and would run after every write until the count came down.
+    #[tokio::test]
+    async fn a_table_that_takes_no_staged_batches_runs_no_pass_for_its_stored_count() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) =
+            create_inline_enabled_upsert_table("stored_count_unread", ctx.runtime_env()).await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[1], &[10])).await;
+        provider
+            .drain_in_flight_maintenance()
+            .await
+            .expect("no pass is running");
+        assert!(
+            !provider.stages_files(),
+            "precondition: a keyed table takes no staged batches"
+        );
+        assert_eq!(
+            provider.durable_inlined_stored.entries(),
+            1,
+            "precondition: the table counts its one entry"
+        );
+        assert!(
+            !provider
+                .inline_checkpoint_may_be_due()
+                .await
+                .expect("read whether a pass is due"),
+            "precondition: one row makes no pass due"
+        );
+
+        provider.durable_inlined_stored.set(&InlinedDataStats {
+            entry_count: 1_000_000,
+            ipc_bytes: 1 << 40,
+            ..InlinedDataStats::default()
+        });
+        assert!(
+            !provider.inline_stored_count_reads_behind(),
+            "a table that takes no staged batches does not read the count"
+        );
+        assert!(
+            !provider
+                .inline_checkpoint_may_be_due()
+                .await
+                .expect("read whether a pass is due"),
+            "a count that reads high makes no pass due on a table that does not read it"
+        );
+    }
+
     #[tokio::test]
     async fn durable_delete_only_publish_decrements_durable_inline_counter() {
         let ctx = SessionContext::new();
@@ -106162,7 +106357,7 @@ mod tests {
             "precondition: one row is resident in the durable inline corpus"
         );
 
-        provider.publish_inlined_mutation(0, 1, None);
+        provider.publish_inlined_mutation(0, 1, None, InlineStoredDelta::default());
 
         assert_eq!(
             provider.durable_inlined_row_count.load(Ordering::Relaxed),
@@ -118844,6 +119039,7 @@ mod tests {
     mod repeated_keys;
     mod replica_read_deadline;
     mod retired_segment_release;
+    mod rows_written_after_delete;
     mod scan_deletes_across_compaction;
     mod scan_statistics_overtaken_by_delete;
     mod small_file_pass_trigger;

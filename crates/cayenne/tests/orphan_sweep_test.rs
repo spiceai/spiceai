@@ -292,7 +292,6 @@ impl Rig {
                 new_dataset_folder(name)
             )
         });
-        let data_prefix = data_url.trim_start_matches("s3://bucket/").to_string();
         let ctx = SessionContext::new();
         let catalog: Arc<dyn MetadataCatalog> = Arc::clone(&native) as Arc<dyn MetadataCatalog>;
         let builder = crate::common::table_builder_on_store(
@@ -329,6 +328,8 @@ impl Rig {
                 .expect("create the table")
         };
         let table = Arc::new(table);
+        let data_url = table.table_path_str().to_string();
+        let data_prefix = crate::common::data_prefix_in("s3://bucket", &table);
         table.set_orphan_age_floor(FLOOR);
         ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
             .expect("register");

@@ -98,7 +98,7 @@ fn source(dir: &Path) -> TestAccelerationSource {
 }
 
 /// A fresh process: an accelerator and the registry that serves it.
-async fn process() -> (Arc<CayenneAccelerator>, Arc<AcceleratorEngineRegistry>) {
+pub(crate) async fn process() -> (Arc<CayenneAccelerator>, Arc<AcceleratorEngineRegistry>) {
     let accelerator = Arc::new(CayenneAccelerator::new());
     let registry = Arc::new(AcceleratorEngineRegistry::new());
     registry
@@ -237,7 +237,7 @@ impl DatasetCheckpointer for NoCheckpoint {
 
 /// The dataset's snapshot manager as the runtime builds it, over a `file://`
 /// snapshot location.
-async fn manager(
+pub(crate) async fn manager(
     accelerator: &CayenneAccelerator,
     source: &TestAccelerationSource,
     location: &Path,
@@ -278,11 +278,11 @@ async fn manager(
     }))
 }
 
-async fn publish(manager: &SnapshotManager, rows: i64) {
+pub(crate) async fn publish(manager: &SnapshotManager, schema: &SchemaRef, rows: i64) {
     let lock = Arc::new(Mutex::new(())).lock_owned().await;
     manager
         .create_snapshot(
-            &schema(),
+            schema,
             lock,
             runtime_acceleration::snapshot::LocalData::synced(None),
             Some(u64::try_from(rows).expect("positive")),
@@ -333,7 +333,7 @@ async fn a_restart_over_a_partial_restore_serves_the_full_newer_snapshot() {
         .await
         .expect("kafka checkpoint");
     let writer_manager = manager(&writer_accelerator, &writer_source, &location, &secrets).await;
-    publish(&writer_manager, OLD_ROWS).await;
+    publish(&writer_manager, &schema(), OLD_ROWS).await;
     let (reader_accelerator, reader_registry) = process().await;
     let old = manager(&reader_accelerator, &reader_source, &location, &secrets)
         .await
@@ -359,7 +359,7 @@ async fn a_restart_over_a_partial_restore_serves_the_full_newer_snapshot() {
     // The writer publishes N+1. A reader killed while extracting it leaves part
     // of N+1's data files behind; its metastore still holds N.
     overwrite(&writer, 0..NEW_ROWS).await;
-    publish(&writer_manager, NEW_ROWS).await;
+    publish(&writer_manager, &schema(), NEW_ROWS).await;
     let writer_table = cayenne(&writer);
     let new_dir = writer_table.current_snapshot_id();
     let relative = PathBuf::from(&writer_table.metadata().table_id).join(&new_dir);
@@ -475,7 +475,7 @@ async fn a_slice_left_by_an_earlier_restore_does_not_block_the_next() {
         .expect("open the writer");
     overwrite(&writer, 0..OLD_ROWS).await;
     let writer_manager = manager(&writer_accelerator, &writer_source, &location, &secrets).await;
-    publish(&writer_manager, OLD_ROWS).await;
+    publish(&writer_manager, &schema(), OLD_ROWS).await;
     let (reader_accelerator, reader_registry) = process().await;
     let old = manager(&reader_accelerator, &reader_source, &location, &secrets)
         .await
@@ -485,7 +485,7 @@ async fn a_slice_left_by_an_earlier_restore_does_not_block_the_next() {
         .expect("N is published");
 
     overwrite(&writer, 0..NEW_ROWS).await;
-    publish(&writer_manager, NEW_ROWS).await;
+    publish(&writer_manager, &schema(), NEW_ROWS).await;
     let leftover = root
         .path()
         .join("reader")

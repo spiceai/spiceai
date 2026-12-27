@@ -25,6 +25,7 @@ use crate::metastore::object_native::{
 };
 use arrow::array::Int64Array;
 use object_store::memory::InMemory;
+use tokio::sync::Notify;
 
 const TABLE: &str = "logs";
 const CATALOG_PREFIX: &str = "state/cayenne/v1/catalog";
@@ -98,11 +99,17 @@ async fn ids(ctx: &SessionContext) -> Vec<i64> {
         .collect()
 }
 
-/// The writer flushes and appends, and another table's follow of the same log
-/// reaches both while this table reloads the append before them: every row is
-/// served once.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_flush_followed_while_a_replica_reloads_an_append_serves_every_row_once() {
+/// A writer's table and a strict replica of it, which serves rows 1 to 30 in
+/// three waiting entries.
+struct Pair {
+    writer: SessionContext,
+    written: Arc<CayenneTableProvider>,
+    replica: SessionContext,
+    replica_catalog: Arc<ObjectNativeCatalog>,
+    followed: Arc<CayenneTableProvider>,
+}
+
+async fn writer_and_replica() -> Pair {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let writer_catalog = open_catalog(&bucket, Access::Writer).await;
     let data_url = format!(
@@ -145,6 +152,27 @@ async fn a_flush_followed_while_a_replica_reloads_an_append_serves_every_row_onc
         insert(&writer, first, first + 9).await;
         assert_eq!(ids(&replica).await, Vec::from_iter(1..=first + 9));
     }
+    Pair {
+        writer,
+        written,
+        replica,
+        replica_catalog,
+        followed,
+    }
+}
+
+/// The writer flushes and appends, and another table's follow of the same log
+/// reaches both while this table reloads the append before them: every row is
+/// served once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flush_followed_while_a_replica_reloads_an_append_serves_every_row_once() {
+    let Pair {
+        writer,
+        written,
+        replica,
+        replica_catalog,
+        followed,
+    } = writer_and_replica().await;
 
     insert(&writer, 31, 40).await;
     let flushed = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -170,4 +198,75 @@ async fn a_flush_followed_while_a_replica_reloads_an_append_serves_every_row_onc
         40,
         "the flush ran meanwhile"
     );
+}
+
+/// A flush takes the entries waiting when it began. The replica drops those from
+/// the view it holds and does not decode the ones left again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_keeps_the_decoded_rows_a_followed_flush_left() {
+    let Pair {
+        writer,
+        written,
+        replica,
+        followed,
+        ..
+    } = writer_and_replica().await;
+    let (session, follower) = (writer.clone(), replica.clone());
+    *written.test_inline_flush_post_write_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            insert(&session, 31, 40).await;
+            assert_eq!(ids(&follower).await, Vec::from_iter(1..=40));
+        })
+    }));
+    let flushed = written.checkpoint_inlined_data().await.expect("flush");
+    assert!(flushed >= 30, "the flush takes the first entries");
+
+    insert(&writer, 41, 50).await;
+    let before = followed.inline_entries_decoded();
+    assert_eq!(ids(&replica).await, Vec::from_iter(1..=50));
+    assert_eq!(
+        followed.inline_entries_decoded() - before,
+        1,
+        "only the entry appended after the flush is decoded"
+    );
+}
+
+/// A query that comes while the replica takes a followed commit over waits for
+/// it, however young the view it could reuse, and serves the commit's rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_during_a_replicas_reload_serves_the_followed_commit() {
+    let Pair {
+        writer,
+        replica,
+        followed,
+        ..
+    } = writer_and_replica().await;
+    followed.set_replica_view_lag(Duration::from_secs(60));
+    assert_eq!(ids(&replica).await, Vec::from_iter(1..=30));
+    insert(&writer, 31, 40).await;
+    assert_eq!(
+        ids(&replica).await,
+        Vec::from_iter(1..=30),
+        "the view is reused within its lag"
+    );
+
+    let (reached, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (at, go) = (Arc::clone(&reached), Arc::clone(&resume));
+    *followed.test_followed_inline_entries_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            at.notify_one();
+            go.notified().await;
+        })
+    }));
+    let table = Arc::clone(&followed);
+    let reload = tokio::spawn(async move { table.follow_committed_revision().await });
+    reached.notified().await;
+    let query = tokio::spawn(async move { ids(&replica).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let waited = !query.is_finished();
+    resume.notify_one();
+    reload.await.expect("join").expect("follow");
+    let served = query.await.expect("join");
+    assert!(waited, "the query waits for the reload");
+    assert_eq!(served, Vec::from_iter(1..=40));
 }

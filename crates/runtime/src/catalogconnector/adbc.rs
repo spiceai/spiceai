@@ -39,6 +39,7 @@ use data_components::adbc_helpers::{
     scrub_connection_secrets, skip_bigquery_query_result_tables,
 };
 use data_components::catalog_filter::TableSelector;
+use data_components::skipped_table::SkippedTable;
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::common::TableReference;
 use datafusion::datasource::TableProvider;
@@ -642,10 +643,15 @@ impl AdbcCatalogProvider {
                 }
                 Err(e) => {
                     tracing::warn!(
-                        schema = %schema_name,
-                        table = %table_name,
-                        error = %e,
-                        "Failed to create table provider for ADBC table, skipping"
+                        "{}",
+                        SkippedTable {
+                            source: "ADBC",
+                            catalog: &self.catalog_name,
+                            schema: schema_name,
+                            table: &table_name,
+                            docs_page: "adbc",
+                        }
+                        .warning(&e.to_string())
                     );
                 }
             }
