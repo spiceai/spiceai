@@ -30814,8 +30814,7 @@ impl CayenneTableProvider {
     /// pass at `trigger_files` files below the mid tier's bound beyond those
     /// that owe no pass ([`Self::small_files_owing_no_pass`]), in a file set
     /// other than the one a pass last found nothing to merge in under the same
-    /// picker settings. The credits this instance's writes add owe a
-    /// pass too,
+    /// picker settings. The credits this instance's writes add owe a pass too,
     /// while the count holds at least `trigger_files` files below the mid bound:
     /// the files the last pass wrote are subtracted as a number, which stays
     /// behind when retention removes them in place, and the credits then still
@@ -31444,11 +31443,12 @@ impl CayenneTableProvider {
             _ => self.compaction_backoff.record(&outcome, started),
         }
         // A pass that merged its picks into fewer files, or ended the wait of a file
-        // it was not offered, asked for the next pass while it held the lock, which turns away a pass that is not the one the
-        // write-driven task runs (as when the periodic tick ran this one). Ask
-        // again with the lock released, so a backlog drains without waiting for
-        // the next write or tick. Any other pass asks for none. Taken
-        // while the lock is held, so the signal is this pass's own.
+        // it was not offered, asked for the next pass while it held the lock, which
+        // turns away a pass that is not the one the write-driven task runs (as when
+        // the periodic tick ran this one). Ask again with the lock released, so a
+        // backlog drains without waiting for the next write or tick. Any other pass
+        // asks for none. Taken while the lock is held, so the signal is this pass's
+        // own.
         if outcome.is_ok() && self.small_file_pass_follows.swap(false, Ordering::AcqRel) {
             drop(compaction_guard);
             self.schedule_post_write_compaction();

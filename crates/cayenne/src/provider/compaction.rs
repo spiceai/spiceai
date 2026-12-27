@@ -1251,7 +1251,8 @@ pub(crate) fn pick_append_only_candidates<P: Clone>(
 /// every Mid merge would take it again for nothing. So after the first such
 /// merge the file sits out one pick, and after each further one in a row twice
 /// as many as before. Then it is offered again, since it may merge with files
-/// written meanwhile.
+/// written meanwhile. The wait needs no upper limit: it is at most one pick longer
+/// than all the file's waits before it together, and scans read the file as ever.
 ///
 /// Held in memory only: a process that opens the table merges such a file once
 /// more.
