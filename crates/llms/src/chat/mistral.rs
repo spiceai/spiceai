@@ -124,12 +124,13 @@ fn unloadable(
     }
 }
 
-/// What mistral.rs says when a model does not fit in memory. It gives the reason only as text;
-/// `local_model_files` loads such models, so a rewording in the engine fails there.
+/// What mistral.rs says when a model does not fit in memory: for its layers, for the parts that
+/// cannot be split, and on a GPU that shares the machine's memory. It gives the reason only as
+/// text; `local_model_files` loads such models, so a rewording in the engine fails there.
 const DOES_NOT_FIT: [&str; 3] = [
     "This model does not fit on the devices",
     "cannot fit its fixed model components",
-    "The model does not fit on this system",
+    "within the unified-memory budget",
 ];
 
 /// A mistral.rs load error with every cause: its outermost message alone can be as little as
