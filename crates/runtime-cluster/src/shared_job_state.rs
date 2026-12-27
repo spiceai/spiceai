@@ -1625,6 +1625,7 @@ mod tests {
         use ballista_scheduler::config::SchedulerConfig;
         use ballista_scheduler::metrics::NoopMetricsCollector;
         use ballista_scheduler::planner::{DefaultDistributedPlanner, DistributedPlanner};
+        use ballista_scheduler::scheduler_server::event::QueryStageSchedulerEvent;
         use ballista_scheduler::scheduler_server::{SchedulerServer, job_state_event};
         use datafusion::common::JoinType;
         use datafusion::datasource::MemTable;
@@ -1715,6 +1716,47 @@ mod tests {
                 ballista_protocol_version: ballista_core::BALLISTA_PROTOCOL_VERSION,
                 ..Default::default()
             }
+        }
+
+        /// Submits a job of two stages and polls for the tasks of the first. Returns the poll
+        /// that reports their success.
+        async fn job_with_a_first_stage_to_report(
+            scheduler: &Scheduler,
+        ) -> (JobId, tonic::Request<PollWorkParams>) {
+            let config = SessionConfig::new_with_ballista().with_target_partitions(2);
+            let ctx = SessionContext::new_with_config(config);
+            let query = ctx.sql("SELECT k, count(*) FROM (VALUES (1), (2)) t(k) GROUP BY k");
+            let query = query.await.expect("the query plans");
+            let job = scheduler
+                .submit_job("", Arc::new(ctx), query.logical_plan(), None)
+                .await
+                .expect("submit");
+            let tasks = &scheduler.state.task_manager;
+            let planned = async {
+                while tasks.total_pending_tasks().await == 0 {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let planned = timeout(Duration::from_mins(1), planned).await;
+            planned.expect("the job has a task");
+
+            let bound = scheduler.poll_work(poll()).await.expect("the poll");
+            let mut report = poll();
+            report.get_mut().num_free_vcores = 0;
+            for task in bound.into_inner().tasks {
+                report.get_mut().task_status.push(TaskStatus {
+                    task_id: task.task_id,
+                    job_id: task.job_id,
+                    stage_id: task.stage_id,
+                    stage_attempt_num: task.stage_attempt_num,
+                    status: Some(task_status::Status::Successful(SuccessfulTask {
+                        executor_id: "executor-1".to_string(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                });
+            }
+            (job, report)
         }
 
         fn executor(work_dir: &Path) -> Arc<Executor> {
@@ -2180,40 +2222,9 @@ mod tests {
             let state = Arc::new(test_state_on(Arc::clone(&slow) as _));
             let cluster = Arc::new(InMemoryClusterState::default());
             let scheduler = scheduler(BallistaCluster::new(cluster, state)).await;
-            let config = SessionConfig::new_with_ballista().with_target_partitions(2);
-            let ctx = SessionContext::new_with_config(config);
-            let query = ctx.sql("SELECT k, count(*) FROM (VALUES (1), (2)) t(k) GROUP BY k");
-            let query = query.await.expect("the query plans");
-            let job = scheduler
-                .submit_job("", Arc::new(ctx), query.logical_plan(), None)
-                .await
-                .expect("submit");
+            let (job, report) = job_with_a_first_stage_to_report(&scheduler).await;
             let tasks = &scheduler.state.task_manager;
-            let planned = async {
-                while tasks.total_pending_tasks().await == 0 {
-                    sleep(Duration::from_millis(1)).await;
-                }
-            };
-            let planned = timeout(Duration::from_mins(1), planned).await;
-            planned.expect("the job has a task");
-
             // The first stage succeeds, and the scheduler saves the job with its next stage.
-            let bound = scheduler.poll_work(poll()).await.expect("the poll");
-            let mut report = poll();
-            report.get_mut().num_free_vcores = 0;
-            for task in bound.into_inner().tasks {
-                report.get_mut().task_status.push(TaskStatus {
-                    task_id: task.task_id,
-                    job_id: task.job_id,
-                    stage_id: task.stage_id,
-                    stage_attempt_num: task.stage_attempt_num,
-                    status: Some(task_status::Status::Successful(SuccessfulTask {
-                        executor_id: "executor-1".to_string(),
-                        ..Default::default()
-                    })),
-                    ..Default::default()
-                });
-            }
             assert_eq!(tasks.total_pending_tasks().await, 0);
             slow.config_mut(|config| config.wait_put_per_call = Duration::from_secs(4));
             scheduler.poll_work(report).await.expect("the poll");
@@ -2243,6 +2254,36 @@ mod tests {
                 matches!(during_save, Some(Status::Running(_))),
                 "the cancel did not wait for a save: {during_save:?}"
             );
+        }
+
+        /// A later poll can start a stage whose event was lost. Until one does, the
+        /// scheduler's sweep must, or the stage's tasks do not count as waiting.
+        #[tokio::test(start_paused = true)]
+        async fn a_stage_whose_event_was_lost_is_started_without_a_poll() {
+            let scheduler = scheduler_in_memory().await;
+            let (job, report) = job_with_a_first_stage_to_report(&scheduler).await;
+            let tasks = &scheduler.state.task_manager;
+            let executors = &scheduler.state.executor_manager;
+            let executor = executors.get_executor_metadata("executor-1").await;
+            let graph = Arc::clone(&tasks.get_running_job_cache()[&job].execution_graph);
+            let lost = graph
+                .write()
+                .await
+                .update_task_status(
+                    &executor.expect("the executor registered"),
+                    report.into_inner().task_status,
+                    1,
+                    1,
+                )
+                .expect("the first stage succeeds");
+            assert!(
+                matches!(&lost[..], [QueryStageSchedulerEvent::JobUpdated(id)] if *id == job),
+                "{lost:?}"
+            );
+            assert_eq!(tasks.total_pending_tasks().await, 0);
+
+            sleep(Duration::from_mins(1)).await;
+            assert_eq!(tasks.total_pending_tasks().await, 2);
         }
 
         /// A lock on the job table held while waiting for one job's graph can block every
@@ -2323,6 +2364,46 @@ mod tests {
             );
             let holders = Arc::strong_count(&graph);
             assert_eq!(holders, 1, "the scheduler still holds the closed job");
+        }
+
+        /// The first retry comes after about 100 ms, and later ones about 30 seconds apart.
+        /// Each wait is drawn from within half of its length.
+        #[tokio::test(start_paused = true)]
+        async fn an_executor_polls_less_often_while_its_scheduler_is_down() {
+            let test = "shared_job_state::tests::ballista_fork::an_executor_polls_less_often_while_its_scheduler_is_down";
+            if !run_test_in_own_process(test) {
+                return;
+            }
+            let work_dir = tempfile::tempdir().expect("dir");
+            let polls = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&polls);
+            let client =
+                SchedulerGrpcClient::new(tonic::service::interceptor::InterceptedService::new(
+                    SchedulerGrpcServer::new(scheduler_in_memory().await),
+                    move |request| match counted.fetch_add(1, Ordering::Relaxed) {
+                        0 => Ok(request),
+                        _ => Err(tonic::Status::unavailable("the scheduler is down")),
+                    },
+                ));
+            let mut poll_loop = std::pin::pin!(execution_loop::poll_loop(
+                client,
+                executor(work_dir.path()),
+                BallistaCodec::<LogicalPlanNode, PhysicalPlanNode>::default(),
+                None,
+                None,
+                None,
+                ExecutorHealth::new(),
+            ));
+
+            let second = timeout(Duration::from_secs(1), &mut poll_loop).await;
+            second.expect_err("the executor goes on");
+            let in_a_second = polls.load(Ordering::Relaxed);
+            assert!(in_a_second > 4, "{in_a_second} polls in a second");
+            // At most 15 waits before they reach 30 seconds, and then 80 to 240 an hour.
+            let hour = timeout(Duration::from_hours(1), &mut poll_loop).await;
+            hour.expect_err("the executor goes on");
+            let later = polls.load(Ordering::Relaxed) - in_a_second;
+            assert!((80..=255).contains(&later), "{later} polls in an hour");
         }
 
         /// The scheduler learns that a task ended from the executor's next poll. A query
