@@ -1737,11 +1737,7 @@ mod tests {
     async fn writes_during_refresh(stored: usize, sent: usize, into: &str) -> bool {
         use datafusion_expr::{col, lit};
 
-        // One partition, as on one core: a write that may use more encoders reads
-        // a small input before it takes its permits.
-        let ctx = SessionContext::new_with_config(
-            datafusion_execution::config::SessionConfig::new().with_target_partitions(1),
-        );
+        let ctx = SessionContext::new();
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let metadata_dir = format!("{}/metadata", temp_dir.path().to_str().expect("path"));
         std::fs::create_dir_all(&metadata_dir).expect("metadata dir");
@@ -1755,6 +1751,9 @@ mod tests {
         for name in ["t", "u"] {
             let vortex_config = VortexConfig {
                 stream_publish_interval_ms: 100,
+                // As on one core: a write that may use more encoders reads a small
+                // input before it takes its permits.
+                write_concurrency: Some(1),
                 ..VortexConfig::default()
             };
             let context = CayenneContext::new(&vortex_config, ctx.runtime_env(), name);
