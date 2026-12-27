@@ -5470,3 +5470,970 @@ async fn an_aggregate_that_spills_keeps_the_order_of_its_groups() {
     assert_eq!(groups, Ok(owned(&["2,1", "2,1", "2,1"])));
     assert!(spills > 0, "the aggregate spills");
 }
+
+/// A source that reports the statistics it is given, whatever its rows are.
+mod stated_leaf {
+    use std::sync::Arc;
+
+    use arrow::array::RecordBatch;
+    use arrow::datatypes::SchemaRef;
+    use datafusion::catalog::{Session, TableProvider};
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    use datafusion::common::{ColumnStatistics, Result, Statistics, stats::Precision};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+    use datafusion::logical_expr::{Expr, TableType};
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_plan::statistics::StatisticsArgs;
+    use datafusion::physical_plan::{
+        DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, projection::ProjectionExec,
+    };
+
+    #[derive(Debug, Clone)]
+    pub(super) struct StatedLeaf {
+        rows: Arc<dyn ExecutionPlan>,
+        statistics: Arc<Statistics>,
+    }
+
+    impl StatedLeaf {
+        pub(super) fn new(rows: &[RecordBatch], statistics: Statistics) -> Self {
+            let partitions = [rows.to_vec()];
+            Self {
+                rows: MemorySourceConfig::try_new_exec(&partitions, rows[0].schema(), None)
+                    .expect("build the source"),
+                statistics: Arc::new(statistics),
+            }
+        }
+    }
+
+    /// The statistics of `rows` rows whose columns have these numbers of distinct values.
+    pub(super) fn distinct(rows: usize, columns: &[usize]) -> Statistics {
+        let columns = columns.iter().map(|count| {
+            ColumnStatistics::new_unknown().with_distinct_count(Precision::Inexact(*count))
+        });
+        Statistics {
+            num_rows: Precision::Inexact(rows),
+            total_byte_size: Precision::Absent,
+            column_statistics: columns.collect(),
+        }
+    }
+
+    impl DisplayAs for StatedLeaf {
+        fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "StatedLeaf")
+        }
+    }
+
+    impl ExecutionPlan for StatedLeaf {
+        fn name(&self) -> &'static str {
+            "StatedLeaf"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            self.rows.properties()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn apply_expressions(
+            &self,
+            _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn statistics_from_inputs(
+            &self,
+            _: &[Arc<Statistics>],
+            _: &StatisticsArgs,
+        ) -> Result<Arc<Statistics>> {
+            Ok(Arc::clone(&self.statistics))
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            self.rows.execute(partition, context)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TableProvider for StatedLeaf {
+        fn schema(&self) -> SchemaRef {
+            self.rows.schema()
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        async fn scan(
+            &self,
+            _: &dyn Session,
+            projection: Option<&[usize]>,
+            _: &[Expr],
+            _: Option<usize>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            let leaf = Arc::new(self.clone());
+            let schema = self.rows.schema();
+            let Some(projection) = projection.filter(|kept| kept.len() < schema.fields().len())
+            else {
+                return Ok(leaf);
+            };
+            let columns = projection.iter().map(|&index| {
+                let name = schema.field(index).name();
+                let column = datafusion::physical_expr::expressions::Column::new(name, index);
+                (Arc::new(column) as Arc<dyn PhysicalExpr>, name.clone())
+            });
+            Ok(Arc::new(ProjectionExec::try_new(columns, leaf)?))
+        }
+    }
+}
+
+/// The estimated statistics of `plan`.
+fn statistics_of(
+    plan: &dyn datafusion::physical_plan::ExecutionPlan,
+) -> std::sync::Arc<datafusion::common::Statistics> {
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+
+    StatisticsContext::new()
+        .compute(plan, &StatisticsArgs::new())
+        .expect("estimate the plan")
+}
+
+/// A join returns about |L| * |R| / D rows, where D is the number of distinct values of all its
+/// keys together. For a computed key D comes from the side whose key is a column.
+#[test]
+fn a_join_estimate_uses_every_key_and_the_known_side_of_a_computed_key() {
+    use std::sync::Arc;
+
+    use datafusion::common::{JoinType, NullEquality};
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+
+    let rows =
+        arrow::array::record_batch!(("a", Int64, [1]), ("b", Int64, [1])).expect("build the rows");
+    let leaf = |count, columns: &[usize]| {
+        Arc::new(stated_leaf::StatedLeaf::new(
+            std::slice::from_ref(&rows),
+            stated_leaf::distinct(count, columns),
+        ))
+    };
+    let column = |name, index| Arc::new(Column::new(name, index)) as Arc<dyn PhysicalExpr>;
+    let both_keys = || {
+        vec![
+            (column("a", 0), column("a", 0)),
+            (column("b", 1), column("b", 1)),
+        ]
+    };
+    let a_mod_10 = Arc::new(BinaryExpr::new(
+        column("a", 0),
+        Operator::Modulo,
+        lit(10_i64),
+    )) as Arc<dyn PhysicalExpr>;
+    for (left, right, on, expected) in [
+        // 1,000 * 1,000 / (10 * 20), with the larger count of each key
+        (
+            leaf(1_000, &[10, 4]),
+            leaf(1_000, &[5, 20]),
+            both_keys(),
+            5_000,
+        ),
+        // 1,000 * 500 / 1,000, as 1,000 rows cannot have 50 * 40 different keys
+        (
+            leaf(1_000, &[50, 40]),
+            leaf(500, &[50, 40]),
+            both_keys(),
+            500,
+        ),
+        // 1,000 * 50 / 10, from the side whose key is a column
+        (
+            leaf(1_000, &[1_000, 1_000]),
+            leaf(50, &[10, 10]),
+            vec![(a_mod_10, column("a", 0))],
+            5_000,
+        ),
+    ] {
+        let join = HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .expect("build the join");
+        assert_eq!(
+            statistics_of(&join).num_rows.get_value(),
+            Some(&expected),
+            "{:?}",
+            join.on()
+        );
+    }
+}
+
+/// The size of a projection is that of the columns it keeps, also when one of them is a string.
+#[test]
+fn a_projection_is_as_large_as_the_columns_it_keeps() {
+    use std::sync::Arc;
+
+    use datafusion::common::{ColumnStatistics, Statistics, stats::Precision};
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_plan::projection::ProjectionExec;
+
+    let rows = arrow::array::record_batch!(
+        ("id", Int64, [1]),
+        ("wide", Utf8, ["b"]),
+        ("s", Utf8, ["a"])
+    )
+    .expect("build the rows");
+    let sized = |bytes| ColumnStatistics::new_unknown().with_byte_size(Precision::Inexact(bytes));
+    let leaf = stated_leaf::StatedLeaf::new(
+        &[rows],
+        Statistics {
+            num_rows: Precision::Inexact(100),
+            total_byte_size: Precision::Inexact(1_000_000),
+            column_statistics: vec![sized(800), sized(998_000), sized(1_200)],
+        },
+    );
+    let kept = [("id", 0), ("s", 2)].map(|(name, index)| {
+        let column = Arc::new(Column::new(name, index)) as Arc<dyn PhysicalExpr>;
+        (column, name.to_string())
+    });
+    let projection = ProjectionExec::try_new(kept, Arc::new(leaf)).expect("build the projection");
+    assert_eq!(
+        statistics_of(&projection).total_byte_size,
+        Precision::Inexact(2_000)
+    );
+}
+
+/// A cast that only packs a column into a dictionary keeps its values, so it keeps their counts
+/// and bounds.
+#[test]
+fn a_cast_into_a_dictionary_keeps_the_statistics_of_the_column() {
+    use std::sync::Arc;
+
+    use arrow::datatypes::DataType;
+    use datafusion::common::{ColumnStatistics, ScalarValue, Statistics, stats::Precision};
+    use datafusion::physical_expr::expressions::{CastExpr, Column};
+    use datafusion::physical_plan::projection::ProjectionExec;
+
+    let rows = arrow::array::record_batch!(("s", Utf8, ["a"])).expect("build the rows");
+    let text = |value: &str| ScalarValue::Utf8(Some(value.to_string()));
+    let leaf = stated_leaf::StatedLeaf::new(
+        &[rows],
+        Statistics {
+            num_rows: Precision::Exact(100),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![
+                ColumnStatistics::new_unknown()
+                    .with_null_count(Precision::Exact(4))
+                    .with_distinct_count(Precision::Exact(3))
+                    .with_min_value(Precision::Exact(text("a")))
+                    .with_max_value(Precision::Exact(text("c")))
+                    .with_byte_size(Precision::Exact(500)),
+            ],
+        },
+    );
+    let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+    let cast = CastExpr::new(Arc::new(Column::new("s", 0)), dictionary, None);
+    let projection =
+        ProjectionExec::try_new([(Arc::new(cast) as _, "s".to_string())], Arc::new(leaf))
+            .expect("build the projection");
+    let statistics = statistics_of(&projection);
+    let column = &statistics.column_statistics[0];
+    let packed = |value| {
+        Precision::Exact(ScalarValue::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(text(value)),
+        ))
+    };
+    assert_eq!(column.null_count, Precision::Exact(4));
+    assert_eq!(column.distinct_count, Precision::Exact(3));
+    assert_eq!(column.min_value, packed("a"));
+    assert_eq!(column.max_value, packed("c"));
+    // The dictionary has another size in memory, so the size of the column is an estimate.
+    assert_eq!(column.byte_size, Precision::Inexact(500));
+}
+
+/// A sum moves below a join also when a projection renames its columns, but not when the join
+/// keeps few groups: 100,000 rows of `dim` keep at most a fifth of the 500,000 groups of `fact`.
+#[tokio::test(flavor = "multi_thread")]
+async fn eager_aggregation_is_used_through_a_renaming_and_not_below_a_selective_join() {
+    use std::sync::Arc;
+
+    let fact = arrow::array::record_batch!(("fk", Int64, [1, 1, 2]), ("amount", Int64, [1, 2, 4]))
+        .expect("build the rows");
+    let dim = arrow::array::record_batch!(("dk", Int64, [1, 2]), ("name", Utf8, ["a", "b"]))
+        .expect("build the rows");
+    for (groups, dim_rows, is_pushed) in [(100, 100, true), (500_000, 100_000, false)] {
+        let ctx = spice_session(|config| {
+            let options = config.options_mut();
+            options.execution.target_partitions = 4;
+            options.optimizer.enable_eager_aggregation = true;
+        });
+        let table = |rows: &arrow::array::RecordBatch, statistics| {
+            Arc::new(stated_leaf::StatedLeaf::new(
+                std::slice::from_ref(rows),
+                statistics,
+            ))
+        };
+        let statistics = stated_leaf::distinct(10_000_000, &[groups, 1_000]);
+        ctx.register_table("fact", table(&fact, statistics))
+            .expect("register the table");
+        let statistics = stated_leaf::distinct(dim_rows, &[dim_rows, dim_rows]);
+        ctx.register_table("dim", table(&dim, statistics))
+            .expect("register the table");
+        let sql = "SELECT label, sum(value) FROM (SELECT d.name AS label, f.amount AS value \
+                   FROM fact f JOIN dim d ON f.fk = d.dk) GROUP BY label";
+        let plan = answer(&ctx, &format!("EXPLAIN {sql}"))
+            .await
+            .expect("the query plans")
+            .join("\n");
+        assert_eq!(plan.contains("__eager_p0_0"), is_pushed, "{plan}");
+        assert_eq!(sorted_answer(&ctx, sql).await, Ok(owned(&["a,3", "b,4"])));
+    }
+}
+
+/// A filter that a scan refuses twice, from the `FilterExec` above it and from further up, is
+/// evaluated once for a row. A condition with a volatile function keeps each evaluation.
+#[test]
+fn a_filter_that_a_scan_refuses_twice_is_applied_once() {
+    use std::sync::Arc;
+
+    use datafusion::config::ConfigOptions;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
+    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+    use datafusion::physical_optimizer::PhysicalOptimizerRule;
+    use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
+    use datafusion::physical_plan::{ExecutionPlan, displayable, filter::FilterExec};
+
+    let rows = arrow::array::record_batch!(("a", Int64, [1])).expect("build the rows");
+    let leaf = stated_leaf::StatedLeaf::new(&[rows], stated_leaf::distinct(1, &[1]));
+    let is_one = || {
+        let a = Arc::new(Column::new("a", 0));
+        Arc::new(BinaryExpr::new(a, Operator::Eq, lit(1_i64)))
+    };
+    let inner = FilterExec::try_new(is_one(), Arc::new(leaf.clone())).expect("build the filter");
+    let outer = FilterExec::try_new(is_one(), Arc::new(inner)).expect("build the filter");
+    let plan = FilterPushdown::new()
+        .optimize(Arc::new(outer), &ConfigOptions::new())
+        .expect("the rule runs");
+    assert_eq!(
+        displayable(plan.as_ref()).indent(true).to_string(),
+        "FilterExec: a@0 = 1\n  StatedLeaf\n"
+    );
+
+    let random = || {
+        let config = Arc::new(ConfigOptions::new());
+        let random = datafusion::functions::math::random();
+        let random = ScalarFunctionExpr::try_new(random, vec![], &leaf.schema(), config);
+        let random = Arc::new(random.expect("build the call"));
+        Arc::new(BinaryExpr::new(random, Operator::Lt, lit(0.5_f64))) as Arc<dyn PhysicalExpr>
+    };
+    let twice = Arc::new(BinaryExpr::new(random(), Operator::And, random()));
+    let filter = FilterExec::try_new(twice, Arc::new(leaf.clone())).expect("build the filter");
+    let plan = FilterPushdown::new()
+        .optimize(Arc::new(filter), &ConfigOptions::new())
+        .expect("the rule runs");
+    assert_eq!(
+        displayable(plan.as_ref()).indent(true).to_string(),
+        "FilterExec: random() < 0.5 AND random() < 0.5\n  StatedLeaf\n"
+    );
+}
+
+/// A row limit that reaches a projection goes on to its input.
+#[test]
+fn a_projection_passes_a_row_limit_to_its_input() {
+    use std::sync::Arc;
+
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_plan::{
+        ExecutionPlan, projection::ProjectionExec, sorts::sort::SortExec,
+    };
+
+    let sort = SortExec::new(sorted_leaf::order(), sorted_leaf::sorted_leaf(1));
+    let projection = ProjectionExec::try_new(
+        [(Arc::new(Column::new("v", 0)) as _, "renamed".to_string())],
+        Arc::new(sort),
+    )
+    .expect("build the projection");
+    assert_eq!(projection.fetch(), None);
+    let limited = projection
+        .with_fetch(Some(3))
+        .expect("the projection takes the limit");
+    assert_eq!(limited.fetch(), Some(3));
+    assert_eq!(limited.children()[0].fetch(), Some(3));
+    assert_eq!(limited.schema(), projection.schema());
+}
+
+/// A Parquet scan asks the bloom filter of a row group also for a `DECIMAL` of more than 38
+/// digits. The bounds of the one row group here hold both values.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wide_decimal_is_looked_up_in_the_bloom_filter() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let file = dir.path().join("wide.parquet");
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[&format!(
+            "COPY (SELECT CAST(d AS DECIMAL(50, 2)) AS d FROM (VALUES (1), (3)) AS t(d)) \
+             TO '{}' STORED AS PARQUET OPTIONS ('format.bloom_filter_on_write' 'true')",
+            file.display()
+        )],
+    )
+    .await;
+    create_parquet_table(&ctx, "wide_decimals", &file).await;
+    for (value, count, matched) in [(2, "0", 0), (3, "1", 1)] {
+        let sql =
+            format!("SELECT count(*) FROM wide_decimals WHERE d = CAST({value} AS DECIMAL(50, 2))");
+        assert_eq!(answer(&ctx, &sql).await, Ok(owned(&[count])), "{sql}");
+        let plan = answer(&ctx, &format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .expect("the query runs")
+            .join("\n");
+        let metric = format!("row_groups_pruned_bloom_filter=1 total → {matched} matched");
+        assert!(plan.contains(&metric), "{sql}: no `{metric}` in\n{plan}");
+    }
+}
+
+/// Async functions get batches of the smallest size that one of them states, or of the batch size
+/// of the session, so a `LIMIT` above them stops early. Each row can cost a call to a model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_stops_an_async_function_after_its_ideal_batch() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use arrow::array::BooleanArray;
+    use arrow::datatypes::DataType;
+    use datafusion::common::{Result, not_impl_err};
+    use datafusion::logical_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
+    use datafusion::logical_expr::{
+        ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    };
+
+    static ROWS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Is true for each row, and counts the rows it gets. Has a name and an ideal batch size.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Accept(&'static str, Option<usize>, Signature);
+
+    impl ScalarUDFImpl for Accept {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn signature(&self) -> &Signature {
+            &self.2
+        }
+        fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Boolean)
+        }
+        fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            not_impl_err!("`accept` is async")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncScalarUDFImpl for Accept {
+        fn ideal_batch_size(&self) -> Option<usize> {
+            self.1
+        }
+        async fn invoke_async_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            ROWS.fetch_add(args.number_rows, Ordering::Relaxed);
+            let accepted = BooleanArray::from(vec![true; args.number_rows]);
+            Ok(ColumnarValue::Array(Arc::new(accepted)))
+        }
+    }
+
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    for (name, size) in [("tens", Some(10)), ("hundreds", Some(100)), ("any", None)] {
+        let signature = Signature::exact(vec![DataType::Int64], Volatility::Volatile);
+        let function = Accept(name, size, signature);
+        ctx.register_udf(AsyncScalarUDF::new(Arc::new(function)).into_scalar_udf());
+    }
+    // The table has batches of 50 rows.
+    run_statements(
+        &ctx,
+        &[
+            "SET datafusion.execution.batch_size = 50",
+            "CREATE TABLE prompts AS SELECT value AS id FROM generate_series(1, 1000)",
+            "SET datafusion.execution.batch_size = 200",
+        ],
+    )
+    .await;
+    for (condition, expected) in [
+        ("tens(id)", 10),
+        // Each of the two functions gets 10 rows.
+        ("tens(id) AND hundreds(id)", 20),
+        ("hundreds(id) AND tens(id)", 20),
+        ("any(id)", 200),
+    ] {
+        let sql = format!("SELECT id FROM prompts WHERE {condition} LIMIT 3");
+        let rows = answer(&ctx, &sql).await.expect("the query runs");
+        assert_eq!(rows.len(), 3, "{sql}");
+        assert_eq!(ROWS.swap(0, Ordering::Relaxed), expected, "{sql}");
+    }
+}
+
+/// Work spawned through `JoinSet` or `SpawnedTask` runs with what the `IoWaitHook` carries from
+/// the spawning task. The hook needs that to tell which query waits on I/O.
+#[tokio::test(flavor = "multi_thread")]
+async fn spawned_work_is_carried_by_the_io_wait_hook() {
+    use std::any::Any;
+
+    use datafusion::common::runtime::{IoWaitHook, JoinSet, SpawnedTask, set_io_wait_hook};
+    use futures::future::{BoxFuture, LocalBoxFuture};
+
+    tokio::task_local! {
+        static QUERY: u32;
+    }
+
+    fn query() -> Option<u32> {
+        QUERY.try_with(|query| *query).ok()
+    }
+
+    /// Carries `QUERY`, and leaves work that has none as it is.
+    struct Carry;
+
+    impl IoWaitHook for Carry {
+        fn before_wait(&self) {}
+        fn after_wait(&self) {}
+        fn carry_future(
+            &self,
+            future: BoxFuture<'static, Box<dyn Any + Send>>,
+        ) -> BoxFuture<'static, Box<dyn Any + Send>> {
+            match query() {
+                Some(query) => Box::pin(QUERY.scope(query, future)),
+                None => future,
+            }
+        }
+        fn carry_local_future(
+            &self,
+            future: LocalBoxFuture<'static, Box<dyn Any>>,
+        ) -> LocalBoxFuture<'static, Box<dyn Any>> {
+            match query() {
+                Some(query) => Box::pin(QUERY.scope(query, future)),
+                None => future,
+            }
+        }
+        fn carry_block(
+            &self,
+            block: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
+        ) -> Box<dyn FnOnce() -> Box<dyn Any + Send> + Send> {
+            match query() {
+                Some(query) => Box::new(move || QUERY.sync_scope(query, block)),
+                None => block,
+            }
+        }
+    }
+
+    set_io_wait_hook(&Carry).expect("no other test sets the hook");
+    QUERY
+        .scope(7, async {
+            let mut tasks = JoinSet::new();
+            tasks.spawn(async { query() });
+            tasks.spawn_blocking(query);
+            let runtime = tokio::runtime::Handle::current();
+            tasks.spawn_on(async { query() }, &runtime);
+            tasks.spawn_blocking_on(query, &runtime);
+            while let Some(carried) = tasks.join_next().await {
+                assert_eq!(carried.expect("the task runs"), Some(7));
+            }
+            let task = SpawnedTask::spawn(async { query() });
+            assert_eq!(task.join().await.expect("the task runs"), Some(7));
+            let task = SpawnedTask::spawn_blocking(query);
+            assert_eq!(task.join().await.expect("the task runs"), Some(7));
+        })
+        .await;
+    // The local set runs its tasks outside the scope of the query.
+    let local = tokio::task::LocalSet::new();
+    let mut tasks = JoinSet::new();
+    QUERY.sync_scope(7, || tasks.spawn_local_on(async { query() }, &local));
+    let carried = local.run_until(async {
+        QUERY.sync_scope(7, || tasks.spawn_local(async { query() }));
+        tasks.join_all().await
+    });
+    assert_eq!(carried.await, [Some(7), Some(7)]);
+}
+
+/// parquet-rs before 53.1.0, and so `DataFusion` before 42.1.0, leaves a null count of zero out of a
+/// file, so there a missing count is zero. After any other writer it is not known.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_null_count_that_an_old_parquet_rs_left_out_is_zero() {
+    use datafusion::common::stats::Precision;
+    use datafusion::parquet::arrow::ArrowWriter;
+    use datafusion::parquet::file::properties::WriterProperties;
+    use datafusion::parquet::file::statistics::Statistics;
+
+    let ctx = spice_session(|_| {});
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let rows = arrow::array::record_batch!(("v", Int64, [1, 2])).expect("build the rows");
+    for (table, created_by, expected) in [
+        ("old", "parquet-rs version 52.2.0", Precision::Exact(0)),
+        ("new", "parquet-rs version 53.1.0", Precision::Absent),
+        ("old_df", "datafusion version 42.0.0", Precision::Exact(0)),
+        ("new_df", "datafusion version 42.1.0", Precision::Absent),
+        ("other", "a writer version 1.0.0", Precision::Absent),
+    ] {
+        let path = dir.path().join(format!("{table}.parquet"));
+        let properties = WriterProperties::builder()
+            .set_created_by(created_by.to_string())
+            .build();
+        let file = std::fs::File::create(&path).expect("create the file");
+        let mut writer =
+            ArrowWriter::try_new(file, rows.schema(), Some(properties)).expect("open the writer");
+        writer.write(&rows).expect("write the rows");
+        writer.close().expect("close the file");
+        replace_statistics(
+            &path,
+            &[Statistics::int64(Some(1), Some(2), None, None, false)],
+        );
+        create_parquet_table(&ctx, table, &path).await;
+        let plan = ctx
+            .sql(&format!("SELECT v FROM {table}"))
+            .await
+            .expect("plan the query")
+            .create_physical_plan()
+            .await
+            .expect("plan the scan");
+        assert_eq!(
+            statistics_of(plan.as_ref()).column_statistics[0].null_count,
+            expected,
+            "{created_by}"
+        );
+    }
+}
+
+/// The results cache finds a plan by its hash. Two calls that take a column and differ in a
+/// constant argument have other rows, so their plans have other hashes.
+#[tokio::test(flavor = "multi_thread")]
+async fn correlated_calls_with_other_constant_arguments_have_other_plan_hashes() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::Arc;
+
+    use runtime_datafusion_udfs::flatten_json::FlattenJsonTableFunc;
+
+    let ctx = spice_session(|_| {});
+    ctx.register_udtf("flatten_json", Arc::new(FlattenJsonTableFunc::new()));
+    run_statements(
+        &ctx,
+        &[r#"CREATE TABLE docs(body VARCHAR) AS VALUES ('{"a":{"b":1}}')"#],
+    )
+    .await;
+    let call = |depth: u32| {
+        format!(
+            "SELECT f.path FROM docs d CROSS JOIN LATERAL \
+             flatten_json(d.body, max_depth => {depth}) AS f"
+        )
+    };
+    let hash = async |depth: u32| {
+        let plan = ctx.state().create_logical_plan(&call(depth)).await;
+        let mut hasher = DefaultHasher::new();
+        plan.expect("plan the call").hash(&mut hasher);
+        hasher.finish()
+    };
+    assert_ne!(
+        sorted_answer(&ctx, &call(0)).await.expect("the call runs"),
+        sorted_answer(&ctx, &call(5)).await.expect("the call runs")
+    );
+    assert_eq!(hash(5).await, hash(5).await);
+    assert_ne!(hash(0).await, hash(5).await);
+}
+
+/// A plan with a scan in a format that this build cannot read is refused with an error.
+#[test]
+fn a_scan_in_a_format_that_is_not_compiled_in_is_refused() {
+    use datafusion_proto::logical_plan::{AsLogicalPlan, DefaultLogicalExtensionCodec};
+    use datafusion_proto::protobuf::{
+        AvroFormat, ListingTableScanNode, LogicalPlanNode, Schema, VortexFormat,
+        listing_table_scan_node::FileFormatType, logical_plan_node::LogicalPlanType,
+    };
+
+    let ctx = spice_session(|_| {});
+    for (format, expected) in [
+        (
+            FileFormatType::Vortex(VortexFormat::default()),
+            "Unable to decode a Vortex file scan since the `vortex` feature is not enabled",
+        ),
+        (
+            FileFormatType::Avro(AvroFormat::default()),
+            "Unable to decode an Avro file scan since the `avro` feature is not enabled",
+        ),
+    ] {
+        let node = LogicalPlanNode {
+            logical_plan_type: Some(LogicalPlanType::ListingScan(ListingTableScanNode {
+                schema: Some(Schema::default()),
+                file_format_type: Some(format),
+                ..Default::default()
+            })),
+        };
+        let error = node
+            .try_into_logical_plan(&ctx.task_ctx(), &DefaultLogicalExtensionCodec {})
+            .expect_err("the format is not compiled in");
+        assert_eq!(
+            error.strip_backtrace(),
+            format!("This feature is not implemented: {expected}")
+        );
+    }
+}
+
+/// A source that gives one batch and then waits.
+#[derive(Debug)]
+struct OneBatchThenWait(arrow::array::RecordBatch);
+
+impl datafusion::physical_plan::streaming::PartitionStream for OneBatchThenWait {
+    fn schema(&self) -> &arrow::datatypes::SchemaRef {
+        self.0.schema_ref()
+    }
+
+    fn execute(
+        &self,
+        _: std::sync::Arc<datafusion::execution::TaskContext>,
+    ) -> datafusion::execution::SendableRecordBatchStream {
+        use futures::StreamExt;
+
+        let rows = futures::stream::iter([Ok(self.0.clone())]).chain(futures::stream::pending());
+        Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(self.0.schema(), rows),
+        )
+    }
+}
+
+/// A write of files whose tasks are cancelled, as when their runtime shuts down, returns an
+/// error.
+#[test]
+fn a_file_write_whose_runtime_shuts_down_returns_an_error() {
+    use std::sync::Arc;
+
+    use datafusion::catalog::streaming::StreamingTable;
+    use datafusion::common::DataFusionError;
+    use datafusion::physical_plan::collect;
+    use futures::{FutureExt, TryFutureExt};
+
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("start a runtime")
+    };
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    let rows = arrow::array::record_batch!(("v", Int64, [1, 2])).expect("build the rows");
+    let source = StreamingTable::try_new(rows.schema(), vec![Arc::new(OneBatchThenWait(rows))]);
+    ctx.register_table("waits", Arc::new(source.expect("build the table")))
+        .expect("register the table");
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = |name: &str| dir.path().join(name).display().to_string();
+    let plan = |sql: &str| {
+        let query = runtime().block_on(ctx.sql(sql)).expect("plan the query");
+        runtime()
+            .block_on(query.create_physical_plan())
+            .expect("plan the query")
+    };
+    let copy = |format: &str| {
+        let sql = format!("COPY waits TO '{}' STORED AS {format}", path(format));
+        collect(plan(&sql), ctx.task_ctx()).map_ok(|_| ()).boxed()
+    };
+    let scan = || plan("SELECT v FROM waits");
+    // A `COPY` has a task that reads the rows, and starts the one that writes the file later.
+    for (name, tasks, mut write) in [
+        ("COPY to Arrow", 2, copy("ARROW")),
+        ("COPY to Parquet", 2, copy("PARQUET")),
+        ("CSV", 1, ctx.write_csv(scan(), path("csv")).boxed()),
+        ("JSON", 1, ctx.write_json(scan(), path("json")).boxed()),
+        (
+            "Parquet",
+            1,
+            ctx.write_parquet(scan(), path("parquet"), None).boxed(),
+        ),
+    ] {
+        let write_runtime = runtime();
+        write_runtime.block_on(async {
+            let started = || write_runtime.metrics().num_alive_tasks() >= tasks;
+            for _ in 0..1_000 {
+                if started() {
+                    break;
+                }
+                assert!(write.as_mut().now_or_never().is_none(), "{name} waits");
+                tokio::task::yield_now().await;
+            }
+            assert!(started(), "{name} starts its tasks");
+        });
+        drop(write_runtime);
+        let error = runtime()
+            .block_on(write)
+            .expect_err("the tasks are cancelled");
+        assert!(
+            matches!(error.find_root(), DataFusionError::ExecutionJoin(e) if e.is_cancelled()),
+            "{name}: {error}"
+        );
+    }
+}
+
+/// The final merge of a spilled sort leaves memory for the partitions of the sort that still
+/// read their input. Without that, each of these limits is too low for the second partition.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partition_can_sort_while_another_one_merges_its_spilled_runs() {
+    use std::sync::Arc;
+
+    use arrow::array::{Int64Array, RecordBatch, StringArray};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, expressions::Column};
+    use datafusion::physical_plan::{ExecutionPlan, sorts::sort::SortExec};
+    use futures::TryStreamExt;
+
+    // 7919 and 65537 have no common factor, so no key comes twice.
+    let keys =
+        |partition: i64| (0..16_384).map(move |row| (partition * 16_384 + row) * 7919 % 65537);
+    let partitions: Vec<Vec<RecordBatch>> = (0..2)
+        .map(|partition| {
+            let pad =
+                StringArray::from_iter_values(keys(partition).map(|key| format!("{key:0500}")));
+            let keys = Int64Array::from_iter_values(keys(partition));
+            let rows = RecordBatch::try_from_iter([
+                ("k", Arc::new(keys) as _),
+                ("pad", Arc::new(pad) as _),
+            ])
+            .expect("build a partition");
+            (0..64).map(|batch| rows.slice(batch * 256, 256)).collect()
+        })
+        .collect();
+    let sorted_keys = |batches: &[RecordBatch]| -> Vec<i64> {
+        let columns = batches.iter().map(|batch| {
+            let keys = batch.column(0).as_any().downcast_ref::<Int64Array>();
+            keys.expect("the keys are integers").values().to_vec()
+        });
+        columns.collect::<Vec<_>>().concat()
+    };
+    let expected = |partition: i64| {
+        let mut all: Vec<i64> = keys(partition).collect();
+        all.sort_unstable();
+        all
+    };
+    for limit_kib in [1_700, 1_800, 3_200, 3_300] {
+        let source = MemorySourceConfig::try_new_exec(&partitions, partitions[0][0].schema(), None)
+            .expect("build the source");
+        let order =
+            LexOrdering::from([PhysicalSortExpr::new_default(Arc::new(Column::new("k", 0)))]);
+        let sort = SortExec::new(order, source).with_preserve_partitioning(true);
+        let mut config = get_df_default_config();
+        let execution = &mut config.options_mut().execution;
+        execution.batch_size =
+            datafusion::config::ConfigNonZeroUsize::try_new(256).expect("not zero");
+        execution.sort_spill_reservation_bytes = 128 << 10;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(limit_kib << 10)))
+            .build_arc()
+            .expect("build the runtime");
+        let task = SessionContext::new_with_config_rt(config, runtime).task_ctx();
+
+        let mut merging = sort.execute(0, Arc::clone(&task)).expect("start the sort");
+        let first = merging.try_next().await.expect("merge the first rows");
+        let mut merged = vec![first.expect("the sort has rows")];
+        let spills = sort.metrics().and_then(|metrics| metrics.spill_count());
+        assert!(spills > Some(2), "{limit_kib} KiB: {spills:?} runs");
+        let other = sort.execute(1, task).expect("start the other partition");
+        let other: Result<Vec<RecordBatch>, _> = other.try_collect().await;
+        let other = other.unwrap_or_else(|error| panic!("{limit_kib} KiB: {error}"));
+        assert_eq!(sorted_keys(&other), expected(1));
+        merged.extend(
+            merging
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("merge the rest"),
+        );
+        assert_eq!(sorted_keys(&merged), expected(0));
+    }
+}
+
+/// A spill keeps an order by group columns only. The input here is also sorted by an expression
+/// over them, and the first groups by that expression are still the right ones after a spill.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aggregate_that_spills_is_sorted_again_by_an_expression() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let file = dir.path().join("ordered.csv");
+    // `c - 10000 * a` goes up from -20000 to -1, and `c, a` is another order.
+    let rows: Vec<String> = (0..20_000)
+        .map(|row| format!("0,{},{}\n", 2 - row / 10_000, row % 10_000))
+        .collect();
+    std::fs::write(&file, rows.concat()).expect("write the file");
+    let ctx = spice_session(|config| {
+        let execution = &mut config.options_mut().execution;
+        execution.target_partitions = 1;
+        execution.batch_size =
+            datafusion::config::ConfigNonZeroUsize::try_new(128).expect("not zero");
+    });
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "CREATE EXTERNAL TABLE ordered_by_expression(g BIGINT, a BIGINT, c BIGINT) \
+                 STORED AS CSV WITH ORDER (g, c - 10000 * a) LOCATION '{}' \
+                 OPTIONS ('format.has_header' 'false')",
+                file.display()
+            ),
+            "SET datafusion.runtime.memory_limit = '500K'",
+        ],
+    )
+    .await;
+    let sql = "SELECT c - 10000 * a, count(*) FROM ordered_by_expression GROUP BY c, a, g \
+               ORDER BY g, c - 10000 * a LIMIT 3";
+    let (groups, spills) = answer_and_spills(&ctx, sql).await;
+    assert_eq!(groups, Ok(owned(&["-20000,1", "-19999,1", "-19998,1"])));
+    assert!(spills > 0, "the aggregate spills");
+}
+
+/// A sort copies the rows of a batch that is a slice of a large one, also when its strings are
+/// views. Otherwise it reserves the bytes of the large batch for each slice, and spills.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sort_over_slices_of_one_batch_of_string_views_does_not_spill() {
+    use std::sync::Arc;
+
+    use arrow::array::{RecordBatch, StringViewArray};
+    use datafusion::datasource::MemTable;
+
+    // 7919 and 8192 have no common factor, so the keys are 0 to 8191 in another order.
+    let text = |key: usize| format!("{key:0100}");
+    let views = StringViewArray::from_iter_values((0..8192).map(|row| text(row * 7919 % 8192)));
+    let slices: Vec<RecordBatch> = (0..64)
+        .map(|slice| {
+            RecordBatch::try_from_iter([("s", Arc::new(views.slice(slice * 128, 128)) as _)])
+                .expect("build a slice")
+        })
+        .collect();
+    let ctx = spice_session(|config| {
+        let execution = &mut config.options_mut().execution;
+        execution.target_partitions = 1;
+        execution.sort_spill_reservation_bytes = 1 << 20;
+    });
+    let table = MemTable::try_new(slices[0].schema(), vec![slices]).expect("build the table");
+    ctx.register_table("sliced", Arc::new(table))
+        .expect("register the table");
+    // The rows take about 1 MB, and the sort twice as much.
+    run_statements(&ctx, &["SET datafusion.runtime.memory_limit = '8M'"]).await;
+    let (sorted, spills) = answer_and_spills(&ctx, "SELECT s FROM sliced ORDER BY s").await;
+    assert_eq!(sorted, Ok((0..8192).map(text).collect()));
+    assert_eq!(spills, 0);
+}
