@@ -41,11 +41,12 @@ impl SkippedTable<'_> {
             table,
             docs_page,
         } = self;
-        let cause = single_line(cause);
         let cause = cause.trim_end_matches('.');
-        format!(
+        // The names come from the source, which may allow a newline in them.
+        single_line(&format!(
             "{source} catalog '{catalog}' failed to load table '{schema}.{table}', so it is absent from the catalog and queries against '{catalog}.{schema}.{table}' will not resolve. It is retried on the next refresh. Cause: {cause}. Check that the account Spice connects with can read the table, that a view still refers to tables that exist, and that the column types are supported. To leave the table out, add it to the catalog's `exclude` patterns. Docs: https://spiceai.org/docs/components/data-connectors/{docs_page}"
-        )
+        ))
+        .into_owned()
     }
 }
 
@@ -59,7 +60,7 @@ mod tests {
             source: "MySQL",
             catalog: "my",
             schema: "sales",
-            table: "Order Lines",
+            table: "Order\nLines",
             docs_page: "mysql",
         }
         .warning("ERROR 1356 (HY000):\nView 'sales.v' references invalid table(s).");

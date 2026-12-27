@@ -358,10 +358,10 @@ impl MySQLSchemaProvider {
 
 /// The one-line report for a database whose tables loaded without their comments and column types.
 fn descriptions_warning(catalog: &str, database: &str, cause: &str) -> String {
-    let cause = single_line(cause);
-    format!(
+    single_line(&format!(
         "MySQL catalog '{catalog}' failed to read the comments and column types of the tables in database '{database}', so the tables can be queried but the descriptions defined in MySQL are missing from them. They are read again on the next refresh. Cause: {cause}"
-    )
+    ))
+    .into_owned()
 }
 
 fn provider_with_comments(
@@ -468,8 +468,8 @@ mod tests {
     #[test]
     fn descriptions_warning_says_the_tables_still_answer() {
         assert_eq!(
-            descriptions_warning("my", "sales", "connection\nclosed"),
-            "MySQL catalog 'my' failed to read the comments and column types of the tables in database 'sales', so the tables can be queried but the descriptions defined in MySQL are missing from them. They are read again on the next refresh. Cause: connection closed"
+            descriptions_warning("my", "sa\nles", "connection\nclosed"),
+            "MySQL catalog 'my' failed to read the comments and column types of the tables in database 'sa les', so the tables can be queried but the descriptions defined in MySQL are missing from them. They are read again on the next refresh. Cause: connection closed"
         );
     }
 
