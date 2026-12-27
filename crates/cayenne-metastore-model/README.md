@@ -1335,25 +1335,28 @@ history: a cancel followed by a crash is explored only by the deep runs, whose
 budget of two covers every pair. Each run must reach `cancel after staging` (a cancel
 that drops staged changes), except the SQLite runs, whose engine stages none.
 
-All six mutations are based on `mem-tier-seal-delete-only`. Five are negative
+All six mutations are based on `mem-tier-seal-delete-only`. Three are negative
 controls: they keep requiring their named downstream failure even if exhaustive
 exploration finds none, and a missing failure is reported rather than relabeled
 safe or hidden. `mem-tier-cancel-no-flush` reloads after a cancel without committing what the
 table buffered, so a later commit carries the cancelled operation's changes
 into a catalog the reloaded table never read; it requires `recovered reads
-match the source`. The sixth, `mem-tier-late-stamp`, is a `rule-not-required` run:
-it expects to hold, because its
-mutation is unobservable rather than unexplored: an insert stamp makes a row
+match the source`. The other three, `mem-tier-late-stamp`, `mem-tier-no-insert-records`
+and `mem-tier-no-one-call`, are `rule-not-required` runs: they expect to hold.
+The first two mutate insert stamps, which is
+unobservable rather than unexplored: an insert stamp makes a row
 visible only on the current snapshot's scan, and only while no protected
-snapshot exists (`table.rs`, `InsertRecordHandling`; the key-delete pushdown
-also reads stamps, but only to skip keys before that filter), and every
+snapshot exists (`table.rs`, `InsertRecordHandling`), and every
 checkpoint that writes
 insert records also publishes a protected snapshot. A full rewrite removes that
-snapshot only together with every stamp at or below its cutoff. The run checks
-that a late stamp stays safe under that rule; the
+snapshot only together with every stamp at or below its cutoff. The runs check
+that a late or missing stamp stays safe under that rule; the
 [object-native design](../../docs/design/object-native-metastore-technical.md#commit-numbers-and-sequence-numbers)
 records why a design that read the stamp elsewhere would make it required
-again. Bounds
+again. `mem-tier-no-one-call` splits two calls. A crash inside a split seal leaves
+its applies unacknowledged, and their redelivery repairs what the first call wrote. A
+crash inside a split checkpoint loses its insert records, which nothing reads, as in
+`mem-tier-no-insert-records`. Bounds
 are three source applies, two seals, two explicit checkpoints, two bakes,
 one full-rewrite attempt and one crash/recovery, with budgets retained across
 restart. The second seal is what lets a later seal acknowledge an apply that
@@ -1427,7 +1430,7 @@ arm; ordinary compaction with zero output returns without publication. No cold
 tier, replacement writer or append-to-current writer is modeled, so the cold cap,
 current-directory generation guard and replacement CAS cannot change in flight.
 
-The full rewrite scan skips query-only tombstone pushdown. Its durable fenced
+The full rewrite's durable fenced
 commit removes delete-vector catalog entries with DELETE sequence <= cutoff
 (including each removed vector's reinsert stamp), removes standalone insert
 records with INSERT sequence <= cutoff, unregisters exactly the folded protected
@@ -1478,12 +1481,11 @@ Mandatory positive witnesses cover checkpoint stage/flush, stage/crash before
 publish, recovered seal shadow, bake/prune/reinsert/checkpoint, a bake whose tag
 the pruned-delete floor raises, full rewrite,
 an apply overlapping rewrite, and a later protected snapshot retained by rewrite.
-The optional `protected survivor excluded by pushdown` diagnostic is hypothesis B.
 
 | Control | Mutation | Required failure |
 |---|---|---|
-| `mem-tier-no-one-call` | Stage seal shadow before pure vectors; stage checkpoint insert records after snapshot/vectors/clear, allowing flush/crash between | `recovered reads match the source` |
-| `mem-tier-no-insert-records` | Omit checkpoint insert records and hidden-key RAM upgrade, retaining checkpoint vector stamps | `recovered reads match the source` |
+| `mem-tier-no-one-call` | Stage seal shadow before pure vectors; stage checkpoint insert records after snapshot/vectors/clear, allowing flush/crash between | none: holds (see above) |
+| `mem-tier-no-insert-records` | Omit checkpoint insert records and hidden-key RAM upgrade, retaining checkpoint vector stamps | none: holds (see above) |
 | `mem-tier-no-capture-reservation` | Reserve the pure-delete seal's shadow sequence after releasing capture | `recovered reads match the source` |
 | `mem-tier-no-pruned-floor` | Tag a bake from the RAM index's delete max alone, without the pruned-delete floor | `recovered reads match the source` |
 | `mem-tier-late-stamp` | Reserve a fresh insert-record stamp at checkpoint staging after a post-capture apply | none: holds (see above) |
@@ -1511,9 +1513,9 @@ independent of these physical bookkeeping rules.
 
 Split staging and omitted insert records are checked as catalog-content
 properties in replay even when reinsert vectors or source redelivery preserve the
-logical rows. A trace that preserves rows is not a data-loss reproduction. The
-control runs retain their original required row-failure predicates; missing
-failures must be reported, never relabeled or hidden. Historical control JSONL
+logical rows. A trace that preserves rows is not a data-loss reproduction. A
+control whose required row failure is missing is reported, never relabeled or hidden;
+the `rule-not-required` runs have none. Historical control JSONL
 schedules remain useful for driving partial-publication interleavings, but their
 old FAIL labels are not a verdict of a revised model.
 
@@ -1526,16 +1528,15 @@ plus the existing worktree changes (locations relative to `crates/cayenne/src/`)
 | Upsert existing-key or delete-side probe; delete always; tier has no inserts | `provider/table.rs:16901`, `:17147`, `:35344`, `:35537`, `:36027` |
 | Independent delete/insert max, delete-side-only tombstone probe | `provider/deletion_index.rs:253` (`merged_entry`), `:1528`; `provider/delete/filter_exec.rs:193` |
 | Main applies reinserts only without protected plans; protected cutoff ignores reinserts | `provider/table.rs:43328`, `:41553`; `provider/delete/filter_exec.rs:156` |
-| Sequence-blind pushdown shared by file scans, separate memory filters | `provider/table.rs:42327`, `:43025`; `provider/file_pruning.rs:128`; `provider/table.rs:33630`, `:34869`, `:34935` |
+| Separate memory filters | `provider/table.rs:33630`, `:34869`, `:34935` |
 | Merge tier tombstones by delete max into file-side scan index | `provider/table.rs:33868` (`merged_deletions_for_build`) |
 | Seal capture/reservation, shadow and grouped vectors, mark/ack | `provider/table.rs:37249`–`:37434`; `metastore/object_native.rs:1891` |
 | Checkpoint capture, empty/data arms, precomputed insert records, atomic visibility publish | `provider/table.rs:36381`, `:36481`, `:36682`, `:36923`, `:37001`; `:18294` and `:18348` |
 | Buffered catalog-live state, table flush, position commit before ack | `metastore/object_native.rs:595`, `:642`, `:712`; `provider/table.rs:37878` |
-| Bake fence, clean-prefix gate, partial-filter scan without query pushdown, per-side RAM prune | `provider/table.rs:30780`, `:28799`, `:29210`, `:29430`, `:31338`; `provider/deletion_index.rs:843` |
+| Bake fence, clean-prefix gate, partial-filter scan, per-side RAM prune | `provider/table.rs:30780`, `:28799`, `:29210`, `:29430`, `:31338`; `provider/deletion_index.rs:843` |
 | Bake tag raised to the pruned-delete floor, clamped to the index's delete max (#16706) | `provider/table.rs` `protected_merge_delete_fence`, `pruned_through`, `raise_pruned_delete_floor` |
 | Recovery merges vector and record inserts; inline watermark; protected reload | `provider/table.rs:39454`, `:39571`, `:39709`; `provider/delete/vector_io.rs:657`; `provider/table.rs:33190` |
 | Full rewrite capture, drain and fenced publication | `provider/table.rs:25608`, `:25912`, `:25950`, `:26325`, `:26401` |
-| Rewrite scan skips tombstone pushdown | `provider/table.rs:26546`, `:26561` |
 | Fenced catalog commit removes vectors/records by separate cutoffs and only folded snapshots | `provider/table.rs:6795`, `:6832`; `metastore/object_native.rs:1433`; `../cayenne-metastore-actions/src/state.rs:478`, `:615` |
 | RAM full-rewrite prune and folded-set removal | `provider/table.rs:30962`, `:31338`; `provider/deletion_index.rs:843` |
 
@@ -1550,8 +1551,8 @@ manifest min/max ranges and optimizer statistics. Acknowledgement and recovered
 rows are checked separately. The bake scope requires all protected inputs eligible;
 partial-prefix bakes retaining an above-fence suffix are outside this model.
 The requested protected S=1 genesis supersedes the original brief's current-file
-genesis. Bake scans and rewrite scans skip query-only tombstone pushdown; using the
-query visibility helper for either would misrepresent their materialized rows.
+genesis. Bake scans read the protected snapshots alone; using the query visibility
+helper for them would misrepresent their materialized rows.
 The engine's full rewrite drains memory before capture, and its fenced catalog
 commit does remove old durable vectors and insert records; bake retains them.
 Source acknowledgement also includes a committed source-position action in the
