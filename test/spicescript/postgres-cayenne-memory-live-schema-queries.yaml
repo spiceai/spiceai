@@ -1,5 +1,5 @@
 name: postgres-cayenne-memory-live-schema-queries
-duration: 5s
+duration: 7s
 description: >
   Concurrent queries keep serving during a PostgreSQL CDC column widening
   from integer to double precision. The invariant query has the same exact
