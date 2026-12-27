@@ -24,6 +24,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use snafu::{ResultExt, Snafu, ensure};
 use tokio::sync::oneshot;
@@ -133,6 +134,9 @@ impl Options {
     }
 }
 
+/// How long the log is idle before it writes a witness after its last group.
+const WITNESS_AFTER: Duration = Duration::from_millis(100);
+
 enum Command {
     Append(Vec<u8>, oneshot::Sender<Result<u64>>),
     Release(u64),
@@ -198,7 +202,8 @@ impl Log {
     }
 
     /// Queues `payload` as the next record. Records are numbered in the order of these calls, and
-    /// while the log is full of records that are not released the acknowledgement waits.
+    /// while the log is full of records that are not released the acknowledgement waits. The
+    /// queue has no bound of its own: the caller bounds how many appends wait at once.
     #[must_use]
     pub fn append(&self, payload: Vec<u8>) -> Ack {
         if payload.len() > self.max_record {
@@ -240,9 +245,20 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>) 
     let mut full = false;
     loop {
         let mut next = if waiting.is_empty() || full {
-            match commands.recv() {
+            let command = commands.recv_timeout(WITNESS_AFTER).or_else(|idle| {
+                if failed.is_none()
+                    && let Err(error) = engine.witness()
+                {
+                    failed = Some(error);
+                }
+                match idle {
+                    mpsc::RecvTimeoutError::Timeout => commands.recv().map_err(|_| ()),
+                    mpsc::RecvTimeoutError::Disconnected => Err(()),
+                }
+            });
+            match command {
                 Ok(command) => Some(command),
-                Err(_) => return,
+                Err(()) => return,
             }
         } else {
             commands.try_recv().ok()

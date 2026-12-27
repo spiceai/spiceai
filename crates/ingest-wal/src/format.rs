@@ -76,9 +76,12 @@ impl SegmentHeader {
     }
 }
 
+/// A record, or a witness: a frame without a record, numbered as the next record will be, that
+/// only states how far the log was acknowledged when it was written.
 pub(crate) struct Frame<'a> {
     pub seq: u64,
     pub durable: u64,
+    pub witness: bool,
     pub payload: &'a [u8],
     pub end: usize,
 }
@@ -92,6 +95,7 @@ pub(crate) fn encode_frame(
     log_id: &LogId,
     seq: u64,
     durable: u64,
+    witness: bool,
     len: u32,
     payload: &[u8],
 ) {
@@ -99,7 +103,7 @@ pub(crate) fn encode_frame(
     buf.extend_from_slice(&seq.to_le_bytes());
     buf.extend_from_slice(&durable.to_le_bytes());
     buf.extend_from_slice(&len.to_le_bytes());
-    buf.extend_from_slice(&[0; 4]);
+    buf.extend_from_slice(&u32::from(witness).to_le_bytes());
     let sum = checksum(log_id, &buf[start..], payload);
     buf.extend_from_slice(&sum.to_le_bytes());
     buf.extend_from_slice(payload);
@@ -112,9 +116,12 @@ pub(crate) fn decode_frame<'a>(segment: &'a [u8], at: usize, log_id: &LogId) -> 
     let seq = u64_at(head, 0);
     let len = usize::try_from(u32_at(head, 16)).ok()?;
     let payload = segment.get(start..start.checked_add(len)?)?;
-    (seq > 0 && u64_at(head, 24) == checksum(log_id, &head[..24], payload)).then(|| Frame {
+    let kind = u32_at(head, 20);
+    let sound = seq > 0 && kind <= 1 && u64_at(head, 24) == checksum(log_id, &head[..24], payload);
+    sound.then(|| Frame {
         seq,
         durable: u64_at(head, 8),
+        witness: kind == 1,
         payload,
         end: (start + len).next_multiple_of(8),
     })

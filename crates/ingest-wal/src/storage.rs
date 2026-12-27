@@ -41,6 +41,14 @@ pub(crate) trait SegmentFile: Send + 'static {
 pub(crate) struct Directory(pub PathBuf);
 
 const EXTENSION: &str = "seg";
+const IN_PROGRESS: &str = "tmp";
+
+impl Directory {
+    /// Where a segment file is written until it is complete.
+    pub(crate) fn in_progress(&self, slot: u32) -> PathBuf {
+        self.0.join(format!("{slot:06}.{EXTENSION}.{IN_PROGRESS}"))
+    }
+}
 
 impl Storage for Directory {
     type File = File;
@@ -58,6 +66,11 @@ impl Storage for Directory {
         for entry in std::fs::read_dir(&self.0)? {
             let path = entry?.path();
             if path
+                .extension()
+                .is_some_and(|extension| extension == IN_PROGRESS)
+            {
+                std::fs::remove_file(&path)?;
+            } else if path
                 .extension()
                 .is_some_and(|extension| extension == EXTENSION)
                 && let Some(slot) = path
@@ -82,11 +95,16 @@ impl Storage for Directory {
     }
 
     fn create(&self, slot: u32, len: usize) -> io::Result<File> {
+        let (path, in_progress) = (self.path(slot), self.in_progress(slot));
+        if path.try_exists()? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create_new(true)
-            .open(self.path(slot))?;
+            .create(true)
+            .truncate(true)
+            .open(&in_progress)?;
         let zeros = vec![0u8; len.min(1 << 20)];
         let mut written = 0;
         while written < len {
@@ -95,6 +113,7 @@ impl Storage for Directory {
             written += chunk;
         }
         file.sync_all()?;
+        std::fs::rename(&in_progress, &path)?;
         #[cfg(unix)]
         File::open(&self.0)?.sync_all()?;
         Ok(file)

@@ -46,6 +46,7 @@ pub(crate) struct Engine<S: Storage> {
     offset: usize,
     next_seq: u64,
     durable: u64,
+    unwitnessed: bool,
     failed: bool,
     buf: Vec<u8>,
 }
@@ -195,10 +196,12 @@ impl<S: Storage> Engine<S> {
                     .filter_map(|at| decode_frame(&image, at, &log_id))
                     .find(|frame| frame.seq == expected);
                 if let Some(frame) = frame {
-                    if frame.seq >= from_seq {
-                        on_record(frame.seq, frame.payload);
+                    if !frame.witness {
+                        if frame.seq >= from_seq {
+                            on_record(frame.seq, frame.payload);
+                        }
+                        expected += 1;
                     }
-                    expected += 1;
                     pos = frame.end;
                     continue;
                 }
@@ -226,9 +229,10 @@ impl<S: Storage> Engine<S> {
             acknowledged = claims(&image, tail_pos, expected, &log_id);
             dirty_tail = image[tail_pos..].iter().any(|byte| *byte != 0);
         }
+        let mut released = Vec::new();
         for (no, (slot, _)) in &valid {
             match (start, tail) {
-                (Some(start), _) if *no < start => free.push(*slot),
+                (Some(start), _) if *no < start => released.push(*slot),
                 (_, Some((_, tail_no))) if *no > tail_no => discard.push(*slot),
                 _ => {}
             }
@@ -279,12 +283,21 @@ impl<S: Storage> Engine<S> {
             offset: 0,
             next_seq: from_seq,
             durable: from_seq - 1,
+            unwitnessed: false,
             failed: false,
             buf: Vec::new(),
         };
         if expected < from_seq {
-            engine.free.extend(chain.iter().map(|segment| segment.slot));
+            // The log restarts at `from_seq`. No file may keep a header from before the records
+            // it skips, or a later open would walk from that file into the gap.
+            released.extend(chain.iter().map(|segment| segment.slot));
+            for slot in &released {
+                overwrite(&engine.storage, *slot, 0, &image[..BLOCK])?;
+            }
+            engine.free.append(&mut released);
         } else if let Some((slot, _)) = tail {
+            engine.free.append(&mut released);
+            engine.unwitnessed = true;
             let (file, _) = at(&engine.storage, "open", slot, engine.storage.open(slot))?;
             engine.file = Some(file);
             engine.offset = tail_pos;
@@ -317,6 +330,47 @@ impl<S: Storage> Engine<S> {
         let result = self.write_group(first.len(), payloads);
         self.failed = result.is_err();
         result
+    }
+
+    /// Writes a witness after the last group, so that an open can tell its records were
+    /// acknowledged. Until a frame follows a group, a damaged record in it reads as a torn write.
+    pub(crate) fn witness(&mut self) -> Result<()> {
+        if self.failed || !self.unwitnessed {
+            return Ok(());
+        }
+        let result = self.write_witness();
+        self.failed = result.is_err();
+        result
+    }
+
+    fn write_witness(&mut self) -> Result<()> {
+        if self.offset + BLOCK > self.options.segment_bytes && !self.roll()? {
+            return Ok(());
+        }
+        self.buf.clear();
+        encode_frame(
+            &mut self.buf,
+            &self.log_id,
+            self.next_seq,
+            self.durable,
+            true,
+            0,
+            &[],
+        );
+        self.buf.resize(BLOCK, 0);
+        let (Some(file), Some(segment)) = (self.file.as_mut(), self.active.back()) else {
+            return ClosedSnafu.fail();
+        };
+        at(
+            &self.storage,
+            "write",
+            segment.slot,
+            file.write_at(self.offset, &self.buf),
+        )?;
+        at(&self.storage, "sync", segment.slot, file.sync())?;
+        self.offset += BLOCK;
+        self.unwitnessed = false;
+        Ok(())
     }
 
     pub(crate) fn release_through(&mut self, seq: u64) {
@@ -355,6 +409,7 @@ impl<S: Storage> Engine<S> {
                 &self.log_id,
                 seq,
                 self.durable,
+                false,
                 payload_len,
                 payload,
             );
@@ -375,24 +430,26 @@ impl<S: Storage> Engine<S> {
         self.offset += self.buf.len();
         self.next_seq = seq;
         self.durable = seq - 1;
+        self.unwitnessed = true;
         Ok(taken)
     }
 
     /// Starts the next segment in a free file. Its header is on the device before a record is
     /// written to it, so a file only ever holds records under the header it shows.
     fn roll(&mut self) -> Result<bool> {
+        if self.active.len() >= self.options.max_segments {
+            return Ok(false);
+        }
         let (slot, mut file) = if let Some(slot) = self.free.pop() {
             (
                 slot,
                 at(&self.storage, "open", slot, self.storage.open(slot))?.0,
             )
-        } else if self.active.len() < self.options.max_segments {
+        } else {
             let slot = self.next_slot;
             let created = self.storage.create(slot, self.options.segment_bytes);
             self.next_slot += 1;
             (slot, at(&self.storage, "create", slot, created)?)
-        } else {
-            return Ok(false);
         };
         let header = SegmentHeader {
             log_id: self.log_id,

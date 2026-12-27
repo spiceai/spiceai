@@ -224,6 +224,122 @@ fn a_damaged_header_is_reported_unless_its_records_were_released() {
     );
 }
 
+fn idle(engine: &mut Engine<SimDisk>) {
+    engine.witness().expect("write a witness");
+}
+
+#[test]
+fn a_damaged_record_of_the_last_group_is_reported_once_the_log_has_been_idle() {
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, options(8, 2), 1).0.expect("open");
+    let sent: Vec<Vec<u8>> = (1..=3).map(|seq| payload(seq, 100)).collect();
+    let group: Vec<&[u8]> = sent.iter().map(Vec::as_slice).collect();
+    assert_eq!(engine.append(&group).expect("one group of three"), 3);
+    idle(&mut engine);
+    drop(engine);
+
+    disk.flip(0, BLOCK + 40);
+    let (engine, records) = open(&disk, options(8, 2), 1);
+    assert_eq!(records, vec![]);
+    match engine {
+        Err(Error::Unreadable {
+            seq: 1,
+            acknowledged_through: 3,
+            ..
+        }) => {}
+        other => panic!("expected record 1 to be reported, got {:?}", other.err()),
+    }
+}
+
+#[test]
+fn a_log_that_restarted_past_its_end_names_the_records_it_no_longer_holds() {
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, options(2, 4), 1).0.expect("open");
+    for seq in 1..=2 {
+        let record = payload(seq, 3000);
+        assert_eq!(
+            engine.append(&[record.as_slice()]).expect("a segment each"),
+            1
+        );
+    }
+    drop(engine);
+
+    let (engine, records) = open(&disk, options(2, 4), 20);
+    assert_eq!(records, vec![]);
+    let mut engine = engine.expect("the caller stored records 3 to 19 elsewhere");
+    assert_eq!(engine.next_seq(), 20);
+    assert_eq!(engine.append(&[b"twenty".as_slice()]).expect("append"), 1);
+    drop(engine);
+
+    let (engine, records) = open(&disk, options(2, 4), 20);
+    assert_eq!(records, vec![(20, b"twenty".to_vec())]);
+    drop(engine.expect("reopen where it restarted"));
+
+    match open(&disk, options(2, 4), 15).0 {
+        Err(Error::MissingRecords {
+            from_seq: 15,
+            oldest: 20,
+            ..
+        }) => {}
+        other => panic!(
+            "expected records 15 to 19 to be missing, got {:?}",
+            other.err()
+        ),
+    }
+}
+
+#[test]
+fn a_reopened_log_keeps_to_a_smaller_bound_on_its_segments() {
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, options(2, 4), 1).0.expect("open");
+    let record = payload(1, 3000);
+    let group: [&[u8]; 1] = [&record];
+    for _ in 0..4 {
+        assert_eq!(engine.append(&group).expect("a segment each"), 1);
+    }
+    engine.release_through(3);
+    drop(engine);
+
+    let mut engine = open(&disk, options(2, 2), 4)
+        .0
+        .expect("reopen with two segments");
+    assert_eq!(engine.append(&group).expect("the second segment"), 1);
+    assert_eq!(
+        engine.append(&group).expect("a third would pass the bound"),
+        0
+    );
+}
+
+#[test]
+fn a_segment_file_whose_creation_was_interrupted_does_not_stop_the_log() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let options = Options::new(4 * BLOCK, 4);
+    let log = Log::open(dir.path(), options, 1, &mut |_, _| {}).expect("open");
+    assert_eq!(
+        log.append(b"record".to_vec())
+            .wait_blocking()
+            .expect("append"),
+        1
+    );
+    drop(log);
+    let interrupted = crate::storage::Directory(dir.path().to_path_buf()).in_progress(1);
+    std::fs::write(&interrupted, vec![0u8; BLOCK]).expect("a file one block long");
+
+    let mut replayed = Records::new();
+    let reopened = Log::open(dir.path(), options, 1, &mut |seq, record| {
+        replayed.push((seq, record.to_vec()));
+    });
+    assert_eq!(replayed, vec![(1, b"record".to_vec())]);
+    let log = reopened.unwrap_or_else(|error| panic!("the log did not reopen: {error}"));
+    for seq in 2..=8 {
+        let ack = log.append(vec![7; 3 * BLOCK - 64]).wait_blocking();
+        assert_eq!(ack.expect("append into a new segment"), seq);
+        log.release_through(seq);
+    }
+    assert!(dir.path().join("000001.seg").exists());
+    assert!(!dir.path().join("000001.seg.tmp").exists());
+}
+
 /// Appends, releases and loses power at random, several times over, and requires of every reopen
 /// that it replays exactly the records from the first one not released: each acknowledged record,
 /// then at most the records of the group that was being written, with the bytes they were given.
@@ -253,6 +369,7 @@ fn lose_power_at_random(seed: u64, skip_syncs: bool) -> Result<(), String> {
                 disk.fail_after(rng.below(5));
                 Ok(())
             }
+            2 => engine.witness(),
             _ => {
                 for _ in 0..=rng.below(3) {
                     tag += 1;
