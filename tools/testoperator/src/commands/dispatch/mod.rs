@@ -36,9 +36,12 @@ pub async fn dispatch(args: DispatchArgs) -> Result<()> {
         update_snapshots,
         max_concurrent,
         max_concurrent_wait_timeout_mins,
+        dry_run,
         schedule,
-        ..
     } = args;
+    // `GH_TOKEN` is often set in the environment, so a dry run drops it: nothing below can send a
+    // request without a token.
+    let github_token = github_token.filter(|_| !dry_run);
     if !path.is_dir() && !path.is_file() {
         return Err(anyhow::anyhow!("Path must be a directory or a file"));
     }
@@ -224,7 +227,7 @@ pub async fn dispatch(args: DispatchArgs) -> Result<()> {
             path.display(),
         );
 
-        // If github token is none, `--dry-run true` is forced by `clap`'s `required_if_eq` constraint.
+        // No token means a dry run: `clap`'s `required_if_eq` requires one otherwise.
         let Some(gh_token) = github_token.as_deref() else {
             let url = format!(
                 "https://api.github.com/repos/spiceai/spiceai/actions/workflows/{}/dispatches",
@@ -354,4 +357,35 @@ async fn wait_for_slot(
         tokio::time::sleep(Duration::from_secs(30)).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::dispatch;
+    use crate::args::dispatch::DispatchArgs;
+
+    #[tokio::test]
+    async fn a_dry_run_with_a_token_sends_nothing() {
+        let config = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/dispatch/tpcds/sf1/federated/mssql.yaml"
+        );
+        // GitHub rejects this token, so a request that is sent makes `dispatch` fail.
+        let args = DispatchArgs::try_parse_from([
+            "dispatch",
+            config,
+            "--workflow",
+            "load",
+            "--github-token",
+            "not-a-token",
+            "--dry-run",
+        ])
+        .expect("the arguments parse");
+
+        dispatch(args)
+            .await
+            .expect("a dry run prints the request instead of sending it");
+    }
 }
