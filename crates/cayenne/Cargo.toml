@@ -592,6 +592,14 @@ name = "listing_after_overwrite"
 harness = false
 name = "protected_snapshot_scan_capture"
 
+[[bench]]
+harness = false
+name = "retention_scan_filter"
+
+[[bench]]
+harness = false
+name = "mem_tier_projected_scan"
+
 [lints]
 workspace = true
 
