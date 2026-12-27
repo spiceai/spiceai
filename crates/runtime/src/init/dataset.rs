@@ -2155,7 +2155,8 @@ impl Runtime {
                 // The move of the parent's readers may have run before this one
                 // was registered.
                 if let Some((parent, instance)) = read_from
-                    && !self.df.table_instance_is_current(&instance).await
+                    && !(instance.was_registered()
+                        && self.df.table_instance_is_current(&instance).await)
                 {
                     let runtime = Arc::clone(&self);
                     tokio::spawn(async move { runtime.move_passthroughs_of(&parent).await });
@@ -9581,9 +9582,18 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         /// Reads the table of `orders`, and returns it once a change of writer
         /// has replaced it and moved `reader`.
         struct ReadsBeforeTheChange {
+            /// The table to register for `orders` before reading it.
+            removed: Option<Arc<dyn TableProvider>>,
             runtime: Arc<crate::Runtime>,
             changes: tokio::sync::mpsc::UnboundedSender<WriterRoleChange>,
             first: Arc<dyn TableProvider>,
+        }
+
+        impl std::fmt::Debug for ReadsBeforeTheChange {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("ReadsBeforeTheChange")
+                    .finish_non_exhaustive()
+            }
         }
 
         #[async_trait]
@@ -9597,6 +9607,13 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 _context: &dyn crate::dataconnector::ConnectorContext,
                 _dataset: &DatasetSpec,
             ) -> DataConnectorResult<Arc<dyn TableProvider>> {
+                if let Some(removed) = &self.removed {
+                    self.runtime
+                        .df
+                        .ctx
+                        .register_table(orders(), Arc::clone(removed))
+                        .expect("orders is registered again");
+                }
                 let read = self.runtime.df.get_table(&orders()).await.expect("orders");
                 self.changes
                     .send(WriterRoleChange::Dataset(orders()))
@@ -9614,6 +9631,17 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         /// afterwards. It must move as well, or nothing would move it later.
         #[tokio::test]
         async fn a_dataset_that_loads_while_its_parent_is_replaced_moves_afterwards() {
+            a_dataset_loads_while_its_parent_is_replaced(false).await;
+        }
+
+        /// The parent may also be unregistered when the load begins, as while it
+        /// is loaded anew.
+        #[tokio::test]
+        async fn a_dataset_that_starts_loading_without_its_parent_moves_afterwards() {
+            a_dataset_loads_while_its_parent_is_replaced(true).await;
+        }
+
+        async fn a_dataset_loads_while_its_parent_is_replaced(starts_without_it: bool) {
             // The move comes to `loading` before `reader`.
             let (runtime, _reopening) = serving(vec![
                 spicepod_dataset("localpod:orders", "loading"),
@@ -9633,7 +9661,18 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 .into_iter()
                 .find(|ds| ds.name == loading)
                 .expect("loading");
+            let removed = if starts_without_it {
+                runtime
+                    .df
+                    .ctx
+                    .deregister_table(orders())
+                    .expect("the parent is not registered")
+            } else {
+                None
+            };
+            assert_eq!(removed.is_some(), starts_without_it, "premise");
             let connector = ReadsBeforeTheChange {
+                removed,
                 runtime: Arc::clone(&runtime),
                 changes,
                 first: Arc::clone(&first),

@@ -1672,6 +1672,13 @@ pub struct TableInstance {
     provider: Option<Weak<dyn TableProvider>>,
 }
 
+impl TableInstance {
+    /// Whether a table was registered under the name when it was captured.
+    pub(crate) fn was_registered(&self) -> bool {
+        self.provider.is_some()
+    }
+}
+
 /// The identity of a registered accelerated view and when it can run its cron.
 pub(crate) struct ViewRegistration {
     pub(crate) instance: TableInstance,
@@ -7701,7 +7708,7 @@ impl DataFusion {
                 dataset_name: dataset.name.to_string(),
             },
         )?;
-        if instance.provider.is_none() || !self.table_instance_is_current(instance).await {
+        if !instance.was_registered() || !self.table_instance_is_current(instance).await {
             return Ok(false);
         }
         self.replace_table(&dataset.name, provider)?;

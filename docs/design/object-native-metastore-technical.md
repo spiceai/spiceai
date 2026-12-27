@@ -629,9 +629,10 @@ same way; see
   loaded, which is still the committed one while the instance holds the lease, so
   an open that the store fails does not by itself fail its queries. Once the
   replacement is registered, each `localpod` dataset that read the replaced table
-  directly, and has loaded, is registered over the replacement in one step, as
-  the Spicepod in force defines it. One that has its own acceleration, embeddings
-  or full-text search is not. On a replicated copy, only the
+  directly or through another, and has loaded, is registered over the replacement
+  in one step, as the Spicepod in force defines it. One that cannot be keeps the
+  replaced table, and one that has its own acceleration, embeddings or full-text
+  search is left as it is. On a replicated copy, only the
   follower reads the dataset head. Queries use the version it last published.
   Freshness on the copy depends on the follow period. Lag behind the writer
   can be longer while objects replicate ([Future: multi-region](#future-multi-region)).
