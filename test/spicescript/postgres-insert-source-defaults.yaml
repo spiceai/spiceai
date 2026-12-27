@@ -1,5 +1,5 @@
 name: postgres-insert-source-defaults
-duration: 4s
+duration: 5s
 description: >
   An INSERT through a PostgreSQL dataset (`access: read_write`) that leaves out
   a column PostgreSQL fills in itself (a DEFAULT, a serial key or an identity
@@ -14,7 +14,8 @@ description: >
   PostgreSQL always generates takes no value, so the refusal says to run the
   INSERT on PostgreSQL. A dataset on a view refuses every column the INSERT
   leaves out, because the defaults are those of the table beneath, and takes
-  an INSERT that gives each column a value. A dataset whose writes stay in
+  an INSERT that gives each column a value; the log says so when the dataset
+  loads. A dataset whose writes stay in
   its acceleration takes the INSERT and stores NULL.
   postgres-insert-column-defaults.yaml (known failing) records that the
   default itself is not stored yet.
@@ -72,6 +73,12 @@ steps:
         INSERT INTO through_view (id) VALUES (1);
         CREATE TABLE kept_local (id int, name text DEFAULT 'dflt');
   - start: {}
+  # The log says at load what an INSERT into the view will meet, and says it
+  # of no other dataset.
+  - assert-log:
+      count:
+        'Failed to read which columns PostgreSQL fills in for dataset ''through_view'' \(postgres\), so an INSERT into it that leaves out a column is refused\. Cause: the table is a view, or PostgreSQL did not resolve its name\. Give every column a value in the INSERT\. See: https://spiceai\.org/docs/components/data-connectors/postgres': 1
+        'Failed to read which columns PostgreSQL fills in': 1
 
   # Refused: each names the first column it leaves to PostgreSQL.
   - spice-exec: INSERT INTO defaults (id) VALUES (1)

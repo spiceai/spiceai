@@ -593,23 +593,27 @@ const SOURCE_DEFAULT_COLUMNS_SQL: &str = "\
         AND NOT a.attisdropped \
         AND (a.atthasdef OR COALESCE(to_jsonb(a) ->> 'attidentity', '') <> '')";
 
-/// The columns `PostgreSQL` sets a default for, for the writes to `table_path`.
-/// [`SourceDefaultColumns::Unknown`] when the catalog does not say, so that no
-/// `INSERT` stores `NULL` where `PostgreSQL` would have stored a default.
+/// The columns `PostgreSQL` sets a default for, for the writes of `dataset` to
+/// `table_path`. [`SourceDefaultColumns::Unknown`] when the catalog does not
+/// say, so that no `INSERT` stores `NULL` where `PostgreSQL` would have stored
+/// a default.
 async fn postgres_source_default_columns(
     pool: &Arc<PostgresConnectionPool>,
+    dataset: &str,
     table_path: &str,
 ) -> SourceDefaultColumns {
+    let unknown = |cause: &dyn std::fmt::Display, fix: &str| {
+        tracing::warn!("{}", unread_source_defaults_message(dataset, cause, fix));
+        SourceDefaultColumns::Unknown
+    };
+    let reload = "Reload the dataset to read them again.";
     let rows = match pool.connect_direct().await {
         Ok(conn) => {
             conn.conn
                 .query(SOURCE_DEFAULT_COLUMNS_SQL, &[&table_path])
                 .await
         }
-        Err(error) => {
-            tracing::debug!(%error, table_path, "Failed to connect to PostgreSQL to read column defaults");
-            return SourceDefaultColumns::Unknown;
-        }
+        Err(error) => return unknown(&error, reload),
     };
     match rows {
         Ok(rows) if rows.iter().all(|row| row.get::<_, bool>("resolved")) && !rows.is_empty() => {
@@ -627,11 +631,38 @@ async fn postgres_source_default_columns(
                     .collect(),
             )
         }
-        Ok(_) => SourceDefaultColumns::Unknown,
-        Err(error) => {
-            tracing::debug!(%error, table_path, "Failed to query PostgreSQL column defaults");
-            SourceDefaultColumns::Unknown
-        }
+        Ok(_) => unknown(
+            &"the table is a view, or PostgreSQL did not resolve its name",
+            "Give every column a value in the INSERT.",
+        ),
+        Err(error) => unknown(&error, reload),
+    }
+}
+
+fn unread_source_defaults_message(
+    dataset: &str,
+    cause: &dyn std::fmt::Display,
+    fix: &str,
+) -> String {
+    format!(
+        "Failed to read which columns PostgreSQL fills in for dataset '{dataset}' (postgres), so an INSERT into it that leaves out a column is refused. Cause: {cause}. {fix} See: https://spiceai.org/docs/components/data-connectors/postgres"
+    )
+}
+
+#[cfg(test)]
+mod source_defaults_tests {
+    use super::unread_source_defaults_message;
+
+    #[test]
+    fn the_warning_names_the_dataset_what_is_refused_the_cause_and_the_fix() {
+        assert_eq!(
+            unread_source_defaults_message(
+                "orders",
+                &"connection refused",
+                "Reload the dataset to read them again."
+            ),
+            "Failed to read which columns PostgreSQL fills in for dataset 'orders' (postgres), so an INSERT into it that leaves out a column is refused. Cause: connection refused. Reload the dataset to read them again. See: https://spiceai.org/docs/components/data-connectors/postgres"
+        );
     }
 }
 
@@ -1389,7 +1420,12 @@ impl DataConnector for Postgres {
                     provider,
                     &dataset.name.to_string(),
                     "postgres",
-                    postgres_source_default_columns(&self.pool, dataset.path()).await,
+                    postgres_source_default_columns(
+                        &self.pool,
+                        &dataset.name.to_string(),
+                        dataset.path(),
+                    )
+                    .await,
                 );
                 // PostgreSQL evaluates the `UPDATE` and `DELETE` this provider renders.
                 Some(
