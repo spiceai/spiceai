@@ -21,6 +21,7 @@ limitations under the License.
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use bytes::Bytes;
 use huggingface_hub::settings::{Environment, Settings};
 use huggingface_hub::snapshot::{Requester, Snapshot};
@@ -1212,6 +1213,56 @@ async fn a_gated_repo_names_the_page_that_grants_access() {
             fixture.mock.endpoint()
         )
     );
+}
+
+/// The Hub answers an account that has asked for access with the same status and error code as
+/// one that has not, and tells them apart in `x-error-message` alone. The texts are the Hub's.
+#[tokio::test]
+async fn a_gated_repo_says_when_the_access_request_is_pending_or_rejected() {
+    let fixture = Fixture::new().await;
+    fixture.mock.commit(MODEL, C1, model_files());
+    fixture.mock.branch(MODEL, "main", C1);
+    let page = format!("{}/o/m", fixture.mock.endpoint());
+    let not_asked = format!(
+        "the repo is gated. Accept its access conditions at {page} with the account the token from `HF_TOKEN` belongs to."
+    );
+
+    for (answer, expected) in [
+        (
+            "Your request to access model o/m is awaiting a review from the repo authors.",
+            format!(
+                "the repo is gated, and its authors have not yet reviewed the access request of the account the token from `HF_TOKEN` belongs to. Spice retries the download; check the request at {page}."
+            ),
+        ),
+        (
+            "Your request to access model o/m has been rejected by the repo's authors.",
+            format!(
+                "the repo is gated, and its authors rejected the access request of the account the token from `HF_TOKEN` belongs to. Use a token of an account with access to {page}."
+            ),
+        ),
+        (
+            "Access to model o/m is restricted and you are not in the authorized list. Visit https://huggingface.co/o/m to ask for access.",
+            not_asked.clone(),
+        ),
+        ("", not_asked),
+    ] {
+        fixture.mock.gate_with(MODEL, StatusCode::FORBIDDEN, answer);
+        let snapshot = fixture.open(None, &[("HF_TOKEN", "hf_token")]).await;
+        for file in ["config.json", "model.safetensors"] {
+            let error = snapshot
+                .download(&[file])
+                .await
+                .expect_err("the repo is gated");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Failed to download '{file}' for model 'test' from Hugging Face repo 'o/m' (revision 'main'): {expected} See: https://spiceai.org/docs/components/models/huggingface"
+                ),
+                "{answer}"
+            );
+            assert!(!error.is_configuration_error());
+        }
+    }
 }
 
 #[tokio::test]

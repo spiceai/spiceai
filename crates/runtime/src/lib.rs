@@ -127,6 +127,7 @@ mod metrics_server;
 pub mod model;
 pub mod opentelemetry;
 pub mod opentelemetry_logs;
+pub mod opentelemetry_profiles;
 pub mod opentelemetry_store;
 pub mod opentelemetry_traces;
 pub mod otlp_datasets;
@@ -252,6 +253,10 @@ pub enum Error {
     UnableToInitializeEmbeddingModel {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+
+    /// An embeddings route that the Spicepod sets up wrong. Each problem says what to change.
+    #[snafu(display("{problems}"))]
+    InvalidEmbeddingRoute { problems: String },
 
     #[snafu(display("Failed to initialize LLM tool: {source}"))]
     UnableToInitializeLlmTool {
@@ -679,10 +684,8 @@ pub enum Error {
         name: String,
     },
 
-    #[snafu(display(
-        "Failed to infer the worker type for the worker '{name}'. Ensure the worker has a valid configuration, and try again. For details, visit: https://spiceai.org/docs/components/workers"
-    ))]
-    FailedToInferWorkerType { name: String },
+    #[snafu(display("{message}"))]
+    InvalidWorker { message: String },
 
     #[snafu(display(
         "Dataset {dataset_name}: acceleration is required for full text search. Ensure the dataset has an acceleration configuration, and try again. For details, visit: https://spiceai.org/docs/reference/spicepod/datasets#acceleration"
@@ -888,6 +891,8 @@ pub struct Runtime {
     /// the instance that does. A cluster executor learns it with the
     /// scheduler's Spicepod.
     cayenne_vnext: Arc<std::sync::atomic::AtomicBool>,
+    /// The `runtime.zero_data_retention` this process started with. A reload does not change it.
+    zero_data_retention: spicepod::component::runtime::ZeroDataRetention,
 }
 
 impl Debug for Runtime {
@@ -986,6 +991,12 @@ impl Runtime {
         self.llm_runtime_stores.completion_llms()
     }
 
+    /// Each chat model without its runtime tools, by name: what a route sends requests to.
+    #[must_use]
+    pub fn chat_models_without_tools(&self) -> Arc<RwLock<LLMChatCompletionsModelStore>> {
+        self.llm_runtime_stores.chat_models_without_tools()
+    }
+
     #[must_use]
     pub fn evaluate_models(&self) -> Arc<RwLock<crate::model::EvaluateModelStore>> {
         self.llm_runtime_stores.evaluate_models()
@@ -1025,7 +1036,7 @@ impl Runtime {
         );
         let through_chat = match &own {
             Err(Refusal::Unsupported(found)) => found.has(Capability::Chat),
-            // A worker router serves chat completions without a capability entry of its own.
+            // A chat model may have no capability entry.
             Err(Refusal::NotFound) => true,
             Ok(_) | Err(Refusal::Unavailable) => false,
         };
@@ -1039,7 +1050,7 @@ impl Runtime {
     }
 
     /// The models `/v1/responses` serves: those [`Self::responses_model`] answers for, of the
-    /// models and the worker routers that serve chat completions.
+    /// models and routes that serve chat completions.
     pub async fn responses_supported_model_names(&self) -> HashSet<String> {
         let names: HashSet<String> = {
             let capabilities = self.llm_runtime_stores.capabilities();
@@ -1127,6 +1138,12 @@ impl Runtime {
     /// [`staged_ingest::serves_publisher`]: only an instance that shares
     /// state through `runtime.state.location` is sent batches. Staging and
     /// committing its own batches does not depend on it.
+    /// The `runtime.zero_data_retention` this process started with.
+    #[must_use]
+    pub fn zero_data_retention(&self) -> spicepod::component::runtime::ZeroDataRetention {
+        self.zero_data_retention
+    }
+
     pub(crate) fn serves_publisher(&self) -> bool {
         self.cayenne_vnext()
             && staged_ingest::serves_publisher(
@@ -2845,6 +2862,18 @@ impl Runtime {
         // Clean up DataFusion first as there could be datasets loading and accessing registries below.
         self.df.shutdown().await;
 
+        // The change streams have ended and their last writes have landed, so no source
+        // has more to acknowledge.
+        let unclosed = data_components::cdc::close_ended_sources(
+            shutdown_timeout
+                .saturating_sub(start_time.elapsed())
+                .min(CLOSE_SOURCES_TIMEOUT),
+        )
+        .await;
+        if unclosed > 0 {
+            tracing::debug!("Shutdown gave up closing {unclosed} change source(s)");
+        }
+
         if let Some(engine) = &self.df.accelerator_engine {
             let in_flight = engine.in_flight_tasks();
             if in_flight > 0 {
@@ -3025,6 +3054,10 @@ pub(crate) fn log_refused_components(app: &App, previous: Option<&App>) {
         tracing::error!("{}", refused.message());
     }
 }
+
+/// How long shutdown waits for change sources to let go of what the next instance
+/// waits for. A broker that answers takes milliseconds.
+const CLOSE_SOURCES_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Hands writing of shared accelerations to other instances (`hand_over`),
 /// giving it only what remains of `shutdown_timeout` since `start`. Returns how

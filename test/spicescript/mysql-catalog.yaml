@@ -1,0 +1,159 @@
+name: mysql-catalog
+duration: 79s
+tags: [long]
+description: >
+  A MySQL catalog registers exactly the tables and views its include and exclude
+  patterns select, in every database they name, answers each one as MySQL does
+  (mixed-case and spaced names, a reserved word as a column, the same table name
+  in two databases), skips a view and a table it cannot read without losing the
+  others, and follows tables, databases and grants added and removed at the
+  source on its own refresh, without a restart. A second catalog on the same
+  server connects as a user who may read one table, and lists only that one.
+
+sources:
+  src: { kind: mysql }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-catalog
+  catalogs:
+    - from: mysql
+      name: my
+      include: ['${sources.src.namespace}.*', '${sources.src.namespace}_other*.*']
+      exclude: ['${sources.src.namespace}.secret', '*.tmp_*']
+      params: ${sources.src.params}
+    - from: mysql
+      name: limited
+      params: { $merge: '${sources.src.params}', mysql_user: 'r_${sources.src.namespace}', mysql_pass: pw }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(40) NOT NULL, price DECIMAL(10, 2));
+        INSERT INTO items WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 50) SELECT i, CONCAT('item ', i), i * 2.5 FROM s;
+        CREATE TABLE orders (id INT PRIMARY KEY, item_id INT, qty INT, placed DATETIME, note TEXT);
+        INSERT INTO orders WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 500) SELECT i, 1 + i % 50, i % 7, TIMESTAMP('2024-01-01') + INTERVAL i HOUR, IF(i % 5 = 0, NULL, CONCAT('n', i)) FROM s;
+        CREATE VIEW item_totals AS SELECT item_id, COUNT(*) AS orders, SUM(qty) AS qty FROM orders GROUP BY item_id;
+        CREATE TABLE typed (id INT PRIMARY KEY, big BIGINT UNSIGNED, amount DECIMAL(20, 6), at DATETIME(6), kind ENUM('a', 'b'), doc JSON);
+        INSERT INTO typed VALUES (1, 18446744073709551615, -12345678901234.567890, '2024-02-29 23:59:59.123456', 'b', '{"tags": ["spice", null]}'), (2, NULL, NULL, NULL, NULL, NULL), (3, 0, 0, '1970-01-01 00:00:00', 'a', '[]');
+        CREATE TABLE `Order Lines` (`OrderId` INT PRIMARY KEY, `select` INT, `Unit Price` DECIMAL(8, 2));
+        INSERT INTO `Order Lines` VALUES (1, 10, 1.25), (2, NULL, 99.99), (3, 30, NULL);
+        CREATE TABLE secret (id INT);
+        CREATE TABLE tmp_load (id INT);
+        CREATE TABLE empty_t (id INT PRIMARY KEY, v TEXT);
+        CREATE TABLE doomed (id INT);
+        CREATE VIEW stale_view AS SELECT id FROM doomed;
+        DROP TABLE doomed;
+        CREATE TABLE shapes (id INT PRIMARY KEY, p POINT);
+        CREATE DATABASE `${sources.src.namespace}_other`;
+        CREATE TABLE `${sources.src.namespace}_other`.orders (id INT, v VARCHAR(10));
+        INSERT INTO `${sources.src.namespace}_other`.orders VALUES (1, 'one'), (2, NULL);
+        CREATE DATABASE `${sources.src.namespace}_ignored`;
+        CREATE TABLE `${sources.src.namespace}_ignored`.x (id INT);
+        CREATE USER 'r_${sources.src.namespace}'@'%' IDENTIFIED BY 'pw';
+        GRANT SELECT ON typed TO 'r_${sources.src.namespace}'@'%';
+  - start: {}
+
+  - query: &main >
+      SELECT replace(table_schema, '${sources.src.namespace}', 'main') AS db, table_name
+      FROM information_schema.tables WHERE table_catalog = 'my' AND table_schema <> 'information_schema' ORDER BY 1, 2
+    expect:
+      rows:
+        - [main, Order Lines]
+        - [main, empty_t]
+        - [main, item_totals]
+        - [main, items]
+        - [main, orders]
+        - [main, typed]
+        - [main_other, orders]
+  - query: &limited >
+      SELECT table_name FROM information_schema.tables
+      WHERE table_catalog = 'limited' AND table_schema <> 'information_schema' ORDER BY 1
+    expect: { rows: [[typed]] }
+  - assert-log: { contains: ['stale_view', 'shapes'] }
+
+  - query: SELECT * FROM my."${sources.src.namespace}".orders
+    oracle-sql: SELECT * FROM orders
+  - query: SELECT * FROM my."${sources.src.namespace}_other".orders
+    oracle-sql: SELECT * FROM `${sources.src.namespace}_other`.orders
+  - query: SELECT * FROM my."${sources.src.namespace}".item_totals
+    oracle-sql: SELECT * FROM item_totals
+  - query: SELECT * FROM my."${sources.src.namespace}".typed
+    oracle-sql: SELECT * FROM typed
+  - query: SELECT * FROM limited."${sources.src.namespace}".typed
+    oracle-sql: SELECT * FROM typed
+  - query: SELECT * FROM my."${sources.src.namespace}"."Order Lines"
+    oracle-sql: SELECT * FROM `Order Lines`
+  - query: SELECT "OrderId", "select" FROM my."${sources.src.namespace}"."Order Lines" WHERE "Unit Price" > 1 AND "select" IS NOT NULL
+    oracle-sql: SELECT `OrderId`, `select` FROM `Order Lines` WHERE `Unit Price` > 1 AND `select` IS NOT NULL
+  - query: SELECT count(*) AS n, sum(id) AS total FROM my."${sources.src.namespace}".empty_t
+    oracle-sql: SELECT COUNT(*) AS n, SUM(id) AS total FROM empty_t
+  - query: >
+      SELECT i.name, count(*) AS n, sum(o.qty) AS qty FROM my."${sources.src.namespace}".orders o
+      JOIN my."${sources.src.namespace}".items i ON o.item_id = i.id WHERE o.note IS NOT NULL GROUP BY i.name
+    oracle-sql: >
+      SELECT i.name, COUNT(*) AS n, SUM(o.qty) AS qty FROM orders o
+      JOIN items i ON o.item_id = i.id WHERE o.note IS NOT NULL GROUP BY i.name
+  - query: >
+      SELECT o.id, o.note, p.v FROM my."${sources.src.namespace}".orders o
+      LEFT JOIN my."${sources.src.namespace}_other".orders p ON o.id = p.id WHERE o.id <= 5
+    oracle-sql: SELECT o.id, o.note, p.v FROM orders o LEFT JOIN `${sources.src.namespace}_other`.orders p ON o.id = p.id WHERE o.id <= 5
+  - query: SELECT * FROM my."${sources.src.namespace}".secret
+    expect-error: not found
+  - query: SELECT * FROM my."${sources.src.namespace}".tmp_load
+    expect-error: not found
+  - query: SELECT * FROM my."${sources.src.namespace}_ignored".x
+    expect-error: not found
+  - query: SELECT * FROM limited."${sources.src.namespace}".orders
+    expect-error: not found
+
+  # Source DDL and grants reach the catalogs on their own periodic refresh. Each query below has
+  # text not asked before: known-failing/schema-evolution/catalog-refresh-repeated-query.yaml
+  # covers a repeated one.
+  - source-exec:
+      src: |
+        CREATE TABLE later (id INT PRIMARY KEY, v TEXT);
+        INSERT INTO later VALUES (1, 'new'), (2, NULL);
+        DROP VIEW item_totals;
+        DROP TABLE items;
+        RENAME TABLE orders TO orders_v2;
+        ALTER TABLE typed ADD COLUMN added INT DEFAULT 7;
+        CREATE DATABASE `${sources.src.namespace}_other2`;
+        CREATE TABLE `${sources.src.namespace}_other2`.t2 (id INT);
+        INSERT INTO `${sources.src.namespace}_other2`.t2 VALUES (42);
+        DROP DATABASE `${sources.src.namespace}_other`;
+        GRANT SELECT ON later TO 'r_${sources.src.namespace}'@'%';
+        REVOKE SELECT ON typed FROM 'r_${sources.src.namespace}'@'%';
+  - query: *main
+    expect:
+      rows:
+        - [main, Order Lines]
+        - [main, empty_t]
+        - [main, later]
+        - [main, orders_v2]
+        - [main, typed]
+        - [main_other2, t2]
+    eventually: 150s
+  - query: *limited
+    expect: { rows: [[later]] }
+    eventually: 150s
+  - query: SELECT * FROM my."${sources.src.namespace}".later
+    oracle-sql: SELECT * FROM later
+  - query: SELECT * FROM limited."${sources.src.namespace}".later
+    oracle-sql: SELECT * FROM later
+  - query: SELECT * FROM my."${sources.src.namespace}".orders_v2
+    oracle-sql: SELECT * FROM orders_v2
+  - query: SELECT * FROM my."${sources.src.namespace}".typed AS t
+    oracle-sql: SELECT * FROM typed
+  - query: SELECT * FROM my."${sources.src.namespace}_other2".t2
+    oracle-sql: SELECT * FROM `${sources.src.namespace}_other2`.t2
+  - query: SELECT id FROM my."${sources.src.namespace}".orders
+    expect-error: not found
+  - query: SELECT id FROM my."${sources.src.namespace}_other".orders
+    expect-error: not found
+  - query: SELECT id FROM limited."${sources.src.namespace}".typed
+    expect-error: not found

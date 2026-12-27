@@ -16,8 +16,8 @@ limitations under the License.
 
 //! The node cache's read path over an in-memory object store: results equal
 //! the store's for every range shape, the store's namespace is part of the
-//! key (two backends behind one URL never share blocks), HEAD
-//! and conditional reads and rejected paths bypass, cache errors (corrupt,
+//! key (two backends behind one URL never share blocks), HEAD and rejected
+//! paths bypass, only a matching `ETag` can hit, cache errors (corrupt,
 //! unwritable, deleted, failing block store) serve from the store, an
 //! unreachable store still serves cached ranges and fails the rest, entry
 //! writes stay off the read path, and a wait on a stalled shared fetch is
@@ -437,7 +437,7 @@ fn summarize(o: &Outcome) -> String {
 }
 
 #[tokio::test]
-async fn head_and_conditional_reads_bypass() {
+async fn head_and_conditional_reads_bypass_except_matching_if_match() {
     let store = Arc::new(TestStore::default());
     let head_v1 = data(1, 4096);
     let head_v2 = data(2, 4096);
@@ -477,12 +477,37 @@ async fn head_and_conditional_reads_bypass() {
     assert_same(&got, &head_v2, "head v2");
 
     let a = Path::from("t/data/a.vortex");
-    let got = cached.get_range(&a, 10..1000).await.expect("range");
-    assert_same(&got, &obj.slice(10..1000), "cacheable range");
+    let wrong_tag = GetOptions {
+        if_match: Some("\"not-the-etag\"".to_string()),
+        ..GetOptions::default()
+    };
+    let before = store.gets();
+    let cold = cached.get_opts(&a, wrong_tag.clone()).await;
+    assert!(
+        matches!(cold, Err(object_store::Error::Precondition { .. })),
+        "cold if_match: {cold:?}"
+    );
+    assert_eq!(store.gets() - before, 1);
     let etag = store.inner.head(&a).await.expect("head").e_tag;
+    let before = store.gets();
+    let got = cached
+        .get_opts(
+            &a,
+            GetOptions::new()
+                .with_if_match(etag.clone())
+                .with_range(Some(10..1000)),
+        )
+        .await
+        .expect("range")
+        .bytes()
+        .await
+        .expect("bytes");
+    assert_same(&got, &obj.slice(10..1000), "cacheable range");
+    assert_eq!(store.gets() - before, 1);
+    cache.wait_idle().await;
     let etag_before_rewrite = etag.clone();
 
-    // Conditional reads go to the store and return its result.
+    // Only a matching ETag by itself can be answered from resident blocks.
     let not_modified = cached
         .get_opts(
             &a,
@@ -496,19 +521,15 @@ async fn head_and_conditional_reads_bypass() {
         matches!(not_modified, Err(object_store::Error::NotModified { .. })),
         "if_none_match: {not_modified:?}"
     );
-    let precondition = cached
-        .get_opts(
-            &a,
-            GetOptions {
-                if_match: Some("\"not-the-etag\"".to_string()),
-                ..GetOptions::default()
-            },
-        )
-        .await;
+    let before = store.gets();
+    let precondition = cached.get_opts(&a, wrong_tag).await;
     assert!(
         matches!(precondition, Err(object_store::Error::Precondition { .. })),
         "if_match: {precondition:?}"
     );
+    assert_eq!(store.gets() - before, 1);
+    let before = store.gets();
+    let warm = cache.stats().warm_read_bytes;
     let matching = cached
         .get_opts(
             &a,
@@ -524,6 +545,8 @@ async fn head_and_conditional_reads_bypass() {
         .await
         .expect("bytes");
     assert_same(&matching, &obj.slice(0..100), "if_match current");
+    assert_eq!(store.gets() - before, 0);
+    assert_eq!(cache.stats().warm_read_bytes - warm, 100);
 
     // A HEAD request reports the store's current metadata, not the metadata
     // the wrapper sized its blocks by: rewrite the object with the same size
@@ -540,11 +563,29 @@ async fn head_and_conditional_reads_bypass() {
     assert_eq!(via_cache, direct);
 
     let stats = cache.stats();
-    // get(head) x2, if_none_match, if_match (wrong), if_match (current), HEAD.
-    assert_eq!(stats.bypass_reads, 6, "{stats:?}");
+    // get(head) x2, if_none_match, if_match (wrong with a record), HEAD.
+    assert_eq!(stats.bypass_reads, 5, "{stats:?}");
     // Only the cacheable range was cached: one block.
     cache.wait_idle().await;
     assert_eq!(cache.stats().entries, 1);
+
+    // A missing block of the pinned file must surface the store's 412 once.
+    let before = store.gets();
+    let stale = cached
+        .get_opts(
+            &a,
+            GetOptions {
+                if_match: etag_before_rewrite,
+                range: Some(GetRange::Bounded(MIB..MIB + 100)),
+                ..GetOptions::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(stale, Err(object_store::Error::Precondition { .. })),
+        "stale if_match: {stale:?}"
+    );
+    assert_eq!(store.gets() - before, 1);
 }
 
 #[tokio::test]

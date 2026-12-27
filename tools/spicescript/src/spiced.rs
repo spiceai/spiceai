@@ -63,6 +63,8 @@ pub struct Spiced {
     metrics: u16,
     otel: u16,
     child: Option<Child>,
+    /// Frozen by [`Self::pause`] and not resumed since.
+    paused: bool,
     flight_client: Option<FlightClient>,
     /// Sends the API key, if the runtime requires one, on every request.
     http_client: reqwest::Client,
@@ -76,6 +78,9 @@ pub struct Spiced {
     extra_args: Vec<String>,
     /// The datasets the spicepod of the latest start declares.
     declared_datasets: Vec<String>,
+    /// For an executor, which reads no Spicepod: the scheduler Spicepod's
+    /// `runtime.zero_data_retention`, passed as an override, as the operator passes it.
+    executor_data_retention: Option<String>,
     /// Flight SQL clients kept by session name, for statements that share one.
     sessions: std::collections::HashMap<
         String,
@@ -85,8 +90,6 @@ pub struct Spiced {
     container: Option<ContainerRun>,
     /// The `binary` last copied into `dir` for a container to run.
     staged_from: Option<PathBuf>,
-    /// Frozen by [`Self::pause`] and not resumed since.
-    paused: bool,
     /// Where the latest start's output begins in `spiced.log`, which keeps the
     /// output of every start.
     log_start: u64,
@@ -173,6 +176,50 @@ fn container_user(rootless: bool, uid: u32, gid: u32) -> String {
 /// An HTTP response: its status, its headers (names lowercased) and its body.
 pub type HttpResponse = (u16, Vec<(String, String)>, String);
 
+/// An HTTP response with its body both as text and as the bytes received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawHttpResponse {
+    pub status: u16,
+    /// The headers, their names lowercased.
+    pub headers: Vec<(String, String)>,
+    /// The body as text: decoded in the charset its `content-type` names, UTF-8 when it
+    /// names none, without a byte-order mark, and with a byte that is not text as U+FFFD.
+    pub text: String,
+    /// The body as received.
+    pub bytes: Vec<u8>,
+}
+
+impl RawHttpResponse {
+    /// The response of `status` and `headers` whose body is `bytes`, sent as
+    /// `content_type`.
+    ///
+    /// A response reads its body once, as text or as bytes. The text is read from a
+    /// response rebuilt around the bytes, so it is the text the one received gives.
+    pub(crate) async fn received(
+        status: u16,
+        headers: Vec<(String, String)>,
+        content_type: Option<reqwest::header::HeaderValue>,
+        bytes: bytes::Bytes,
+    ) -> Result<Self> {
+        let mut rebuilt = http::Response::new(bytes.clone());
+        if let Some(content_type) = content_type {
+            rebuilt
+                .headers_mut()
+                .insert(reqwest::header::CONTENT_TYPE, content_type);
+        }
+        let text = reqwest::Response::from(rebuilt)
+            .text()
+            .await
+            .context("failed to read the response body as text")?;
+        Ok(Self {
+            status,
+            headers,
+            text,
+            bytes: bytes.to_vec(),
+        })
+    }
+}
+
 /// Which API key a request presents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Key {
@@ -218,8 +265,10 @@ impl Spiced {
             metrics: free_port()?,
             otel: free_port()?,
             child: None,
+            paused: false,
             flight_client: None,
             declared_datasets: Vec::new(),
+            executor_data_retention: None,
             http_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()?,
@@ -232,7 +281,6 @@ impl Spiced {
             sessions: std::collections::HashMap::new(),
             container: None,
             staged_from: None,
-            paused: false,
             log_start: 0,
         })
     }
@@ -246,7 +294,12 @@ impl Spiced {
     /// Runs `spiced` in `run`'s container. A bridged one publishes its ports
     /// on every interface, so they are given out again from those free on
     /// every interface: a loopback probe misses a listener on another address.
-    pub fn set_container(&mut self, run: ContainerRun) -> Result<()> {
+    pub fn set_container(&mut self, mut run: ContainerRun) -> Result<()> {
+        // `docker run` pulls a missing image: by the digest
+        // `test/container_images.json` pins for its tag, and never one the
+        // file does not pin.
+        run.image = container_images::pinned(&run.image)
+            .with_context(|| format!("not running {} in a container", run.name))?;
         if run.bridge.is_some() {
             let every = std::net::Ipv4Addr::UNSPECIFIED.into();
             self.http = crate::docker::free_port_on(every)?;
@@ -422,6 +475,19 @@ impl Spiced {
         Ok(())
     }
 
+    /// For an executor: start it with the scheduler Spicepod's `runtime.zero_data_retention`, as the
+    /// operator does. An executor reads no Spicepod, and must run with its scheduler's mode.
+    pub fn set_executor_data_retention(&mut self, scheduler_spicepod_yaml: &str) {
+        self.executor_data_retention = yaml::from_str::<serde_json::Value>(scheduler_spicepod_yaml)
+            .ok()
+            .and_then(|spicepod| {
+                spicepod
+                    .pointer("/runtime/zero_data_retention")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|mode| format!("zero_data_retention={mode}"))
+            });
+    }
+
     /// Writes the spicepod and starts `spiced`; does not wait for readiness.
     pub fn start(&mut self, spicepod_yaml: &str) -> Result<()> {
         if self.is_running() {
@@ -474,6 +540,11 @@ impl Spiced {
             .args(["--flight", &format!("{host}:{}", self.flight)])
             .args(["--metrics", &format!("{host}:{}", self.metrics)])
             .args(["--open_telemetry", &format!("{host}:{}", self.otel)])
+            .args(
+                self.executor_data_retention
+                    .iter()
+                    .flat_map(|value| ["--set-runtime", value.as_str()]),
+            )
             .args(&self.extra_args)
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -921,9 +992,8 @@ impl Spiced {
     /// not exit within `timeout` (it is then killed) or exits unsuccessfully,
     /// since either is a shutdown that was not graceful.
     pub async fn stop(&mut self, timeout: Duration) -> Result<()> {
-        // A paused `spiced` could not act on SIGTERM. A failed resume still
-        // lets the stop go on, which kills it after `timeout`.
-        self.resume_for_teardown().await;
+        // A paused `spiced` could not act on SIGTERM.
+        self.resume_if_paused().await;
         let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
@@ -961,9 +1031,7 @@ impl Spiced {
     /// Kills `spiced` without letting it shut down. With `freeze_first` it is
     /// sent SIGSTOP first, so it is frozen at one point before it dies.
     pub async fn kill(&mut self, freeze_first: bool) -> Result<()> {
-        // A paused process or container dies of SIGKILL where it stopped, never
-        // running again: `docker kill` stops a paused container without
-        // unpausing it.
+        // Killed while paused, a process or a container dies where it stopped.
         self.paused = false;
         let Some(mut child) = self.child.take() else {
             bail!("spiced is not running");
@@ -1019,17 +1087,16 @@ impl Spiced {
         Ok(())
     }
 
-    /// Resumes a paused `spiced` before it is stopped or killed. A failed
-    /// resume is logged, not returned, so that it never keeps the process or
-    /// container from being stopped.
-    async fn resume_for_teardown(&mut self) {
-        if !self.paused {
-            return;
+    /// For a stop: `docker unpause` refuses a container whose pause never took
+    /// effect, which must not keep it from being stopped. One left paused does
+    /// not stop within the stop's timeout, and is then killed as it is.
+    async fn resume_if_paused(&mut self) {
+        if self.paused {
+            if let Err(error) = self.resume().await {
+                crate::runner::emit(&format!("   could not resume a paused spiced: {error:#}"));
+            }
+            self.paused = false;
         }
-        if let Err(e) = self.resume().await {
-            eprintln!("could not resume paused spiced before stopping it: {e:#}");
-        }
-        self.paused = false;
     }
 
     /// Whether [`Self::pause`] froze it and nothing resumed it since.
@@ -1345,10 +1412,11 @@ impl Spiced {
         method: &str,
         path: &str,
         headers: &[(String, String)],
-        body: Option<&str>,
+        body: Option<&[u8]>,
         key: &Key,
     ) -> Result<HttpResponse> {
-        self.http_request(method, path, headers, body, key)?.await
+        let response = self.http_request(method, path, headers, body, key)?.await?;
+        Ok((response.status, response.headers, response.text))
     }
 
     /// [`Self::http`]'s request, owning everything it needs, so it can be
@@ -1358,9 +1426,9 @@ impl Spiced {
         method: &str,
         path: &str,
         headers: &[(String, String)],
-        body: Option<&str>,
+        body: Option<&[u8]>,
         key: &Key,
-    ) -> Result<impl std::future::Future<Output = Result<HttpResponse>> + Send + 'static> {
+    ) -> Result<impl std::future::Future<Output = Result<RawHttpResponse>> + Send + 'static> {
         let url = format!("{}://127.0.0.1:{}{path}", self.scheme(), self.http);
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .with_context(|| format!("'{method}' is not an HTTP method"))?;
@@ -1373,7 +1441,7 @@ impl Spiced {
             request = request.header(name, value);
         }
         if let Some(body) = body {
-            request = request.body(body.to_string());
+            request = request.body(body.to_vec());
         }
         Ok(async move {
             let response = request.send().await?;
@@ -1388,11 +1456,15 @@ impl Spiced {
                     )
                 })
                 .collect();
-            let body = response
-                .text()
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .cloned();
+            let bytes = response
+                .bytes()
                 .await
                 .context("connection lost while reading the response body")?;
-            Ok((status, headers, body))
+            RawHttpResponse::received(status, headers, content_type, bytes).await
         })
     }
 
@@ -1554,6 +1626,61 @@ fn not_yet_loaded(text: &str, declared: &[String]) -> Vec<String> {
         .filter_map(|d| d.get("name").and_then(serde_json::Value::as_str))
         .map(str::to_string);
     missing.chain(loading).collect()
+}
+
+#[cfg(test)]
+mod container_image_tests {
+    use std::collections::BTreeMap;
+
+    use super::{ContainerRun, Spiced};
+
+    fn run(image: &str) -> ContainerRun {
+        ContainerRun {
+            image: image.into(),
+            name: "spicescript-pin-test".into(),
+            volumes: Vec::new(),
+            rootless: false,
+            bridge: None,
+        }
+    }
+
+    #[test]
+    fn spiced_runs_in_a_container_only_from_a_pinned_image() {
+        let dir = std::env::temp_dir().join(format!("spicescript-pin-test-{}", std::process::id()));
+        let mut spiced =
+            Spiced::new("spiced".into(), dir.clone(), BTreeMap::new()).expect("instance");
+        spiced
+            .set_container(run("ubuntu:26.04"))
+            .expect("a pinned image");
+        let image = &spiced.container.as_ref().expect("a container").image;
+        assert!(
+            image.starts_with("docker.io/library/ubuntu:26.04@sha256:"),
+            "{image}"
+        );
+        // Under a reserved domain, so nothing could be pulled even if it were
+        // not refused.
+        for (image, refusal) in [
+            (
+                "registry.invalid/nosuch/image:1",
+                "is not pinned: test/container_images.json records no digest",
+            ),
+            (
+                "registry.invalid/nosuch/image:latest",
+                "names `latest`, a tag that moves",
+            ),
+        ] {
+            let message = format!(
+                "{:#}",
+                spiced.set_container(run(image)).expect_err("refused")
+            );
+            assert!(
+                message.starts_with("not running spicescript-pin-test in a container: "),
+                "{message}"
+            );
+            assert!(message.contains(refusal), "{message}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

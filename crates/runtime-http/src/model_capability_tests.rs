@@ -37,7 +37,6 @@ use runtime_search::search_engine::{SearchEngine, parse_explicit_primary_keys};
 use serde_json::{Value, json};
 use spicepod::component::model::Model;
 use spicepod::component::runtime::CorsConfig;
-use spicepod::component::worker::Worker;
 use tower::ServiceExt;
 
 use runtime::{Runtime, config::Config};
@@ -230,20 +229,18 @@ fn model(name: &str, from: &str, endpoint: &str) -> Model {
     model
 }
 
-/// A worker that routes every request to `model`.
-fn worker_for(model: &str) -> Worker {
+fn route_for(model: &str) -> Model {
     serde_json::from_value(json!({
-        "name": format!("{model}_worker"),
-        "load_balance": {"routing": [{"from": model}]}
+        "name": format!("{model}_route"),
+        "route": {"targets": [model]}
     }))
-    .expect("worker")
+    .expect("route")
 }
 
-/// A runtime with `models` (and a worker for each) loaded, and its HTTP routes.
 async fn runtime_with(models: Vec<Model>) -> (Arc<Runtime>, Router) {
     let mut app = AppBuilder::new("model_capabilities");
     for model in models {
-        app = app.with_worker(worker_for(&model.name)).with_model(model);
+        app = app.with_model(route_for(&model.name)).with_model(model);
     }
     let rt = Arc::new(Runtime::builder().with_app(app.build()).build().await);
     // Starting the runtime registers `list_udfs`, which the NSQL context lists functions from.
@@ -254,7 +251,6 @@ async fn runtime_with(models: Vec<Model>) -> (Arc<Runtime>, Router) {
         ))),
     );
     Arc::clone(&rt).load_models().await;
-    Arc::clone(&rt).load_workers().await;
 
     let search = Arc::new(SearchEngine::new(
         rt.datafusion() as Arc<dyn runtime_query_engine::query_engine::QueryEngine>,
@@ -361,7 +357,7 @@ enum Path {
     ChatCompletions,
     Nsql,
     Ai,
-    Worker,
+    Route,
     Responses,
     Messages,
     Decisions,
@@ -374,7 +370,7 @@ impl Path {
         Path::ChatCompletions,
         Path::Nsql,
         Path::Ai,
-        Path::Worker,
+        Path::Route,
         Path::Responses,
         Path::Messages,
         Path::Decisions,
@@ -393,11 +389,11 @@ impl Path {
                 )
                 .await
             }
-            Path::Worker => {
+            Path::Route => {
                 post_json(
                     routes,
                     "/v1/chat/completions",
-                    &json!({"model": format!("{name}_worker"), "messages": [{"role": "user", "content": "ping"}]}),
+                    &json!({"model": format!("{name}_route"), "messages": [{"role": "user", "content": "ping"}]}),
                 )
                 .await
             }
@@ -459,7 +455,7 @@ impl Path {
     /// Text that the answer of a call that succeeded contains.
     fn answer(self) -> &'static str {
         match self {
-            Path::ChatCompletions | Path::Worker | Path::Ai | Path::Responses | Path::Messages => {
+            Path::ChatCompletions | Path::Route | Path::Ai | Path::Responses | Path::Messages => {
                 "pong"
             }
             Path::Nsql => "42",
@@ -479,7 +475,7 @@ impl Path {
             None => vec![],
         };
         match self {
-            Path::ChatCompletions | Path::Nsql | Path::Ai | Path::Worker => {
+            Path::ChatCompletions | Path::Nsql | Path::Ai | Path::Route => {
                 if capabilities.has(Capability::Chat) {
                     vec![chat]
                 } else {

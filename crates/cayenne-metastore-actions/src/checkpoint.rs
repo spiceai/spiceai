@@ -212,10 +212,10 @@ mod tests {
     use crate::pages::state_as_root_pages;
     use crate::state::{Inlined, InlinedDel, Partition, TableStats};
     use crate::{DatasetState, ObjRef};
-    use std::sync::Arc;
+    use std::{collections::BTreeSet, sync::Arc};
 
-    #[test]
-    fn checkpoint_roundtrip() {
+    /// A table with an entry in every collection.
+    fn full_table() -> TableState {
         let mut s = TableState {
             name: "table".into(),
             seq: 19,
@@ -234,6 +234,27 @@ mod tests {
             );
             s.groups.insert(snapshot.into(), 7);
         }
+        let gone = p::SnapshotDelta {
+            successor: "live".into(),
+            own: vec![p::FileEntry {
+                path: "replaced".into(),
+                rows: 3,
+                ..Default::default()
+            }],
+            added: vec!["second".into()],
+            range: Some(p::SeqRange { min: 1, max: 5 }),
+            exceptions: vec![p::SeqRangeException {
+                path: "file".into(),
+                range: Some(p::SeqRange { min: 2, max: 3 }),
+            }],
+            generation: 1,
+            ..Default::default()
+        };
+        s.replaced.insert(
+            "gone".into(),
+            Arc::new(crate::snapshots::SnapshotDelta::from_proto(&gone).expect("a delta")),
+        );
+        s.snapshot_departures = 1;
         s.partition_spec = Some(Arc::from(
             [p::PartitionField {
                 name: "hour".into(),
@@ -339,6 +360,12 @@ mod tests {
                 size: 2,
             },
         );
+        s
+    }
+
+    #[test]
+    fn checkpoint_roundtrip() {
+        let s = full_table();
         // Through the wire format, as a reader replays it: an action kind or
         // field the decoder does not take would be lost or refused here.
         let bytes = prost::Message::encode_to_vec(&state_as_record(&s, "id"));
@@ -365,6 +392,226 @@ mod tests {
             assert_eq!(rebuilt.tables["id"], s, "target {target}");
             assert_eq!(pages, state_as_root_pages(&whole, target), "deterministic");
         }
+    }
+
+    /// `bytes` as a length-delimited field at `tag`.
+    fn field(tag: u32, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        prost::encoding::bytes::encode(tag, &bytes.to_vec(), &mut out);
+        out
+    }
+
+    /// A field no message has, as a later build might write it.
+    fn unknown_field() -> Vec<u8> {
+        field(1000, b"from a later build")
+    }
+
+    /// `record` encoded, with an unknown field in each action's message, in each
+    /// action and in the record itself.
+    fn with_unknown_fields(record: &Record) -> Vec<u8> {
+        let mut out = unknown_field();
+        for action in &record.actions {
+            let bytes = prost::Message::encode_to_vec(action);
+            let mut message = bytes.as_slice();
+            let (kind, _) = prost::encoding::decode_key(&mut message).expect("the kind's tag");
+            prost::encoding::decode_varint(&mut message).expect("its length");
+            let message = field(kind, &[message, &unknown_field()].concat());
+            out.extend(field(1, &[message, unknown_field()].concat()));
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Record {
+        prost::Message::decode(bytes).expect("decodes")
+    }
+
+    /// Every message of the format drops a field it does not know, without an
+    /// error. What a record applies, and the checkpoint after it, are then the
+    /// same as without the field. A new message belongs in this list.
+    #[test]
+    fn every_message_drops_an_unknown_field() {
+        type Recode = fn(&[u8]) -> Result<Vec<u8>, prost::DecodeError>;
+        macro_rules! messages {
+            ($($name:ident)+) => {
+                [$((stringify!($name), (|bytes| {
+                    <p::$name as prost::Message>::decode(bytes)
+                        .map(|message| prost::Message::encode_to_vec(&message))
+                }) as Recode)),+]
+            };
+        }
+        let messages = messages![
+            ObjRef FileEntry PartitionValues PartitionField SetPartitionSpec RecordedStats
+            DictionaryColumns DictionaryColumn DvEntry InlineDeletes ColdEntry PkSeq CreateTable
+            TableRef SetSchema SetConfig SetCurrentSnapshot AdvanceSeq AddFiles RemoveBySnapshot
+            FileKeys SnapshotDelta SeqRange SeqRangeException SetGroup RemoveGroups
+            AddDeleteFiles RemoveDeleteFiles SetTableStats AddColdFiles SetPkIndex IndexRun
+            InlinedData UpdateInlinedData RemoveInlined InlinedDelete SetInlinedDeletesPublished
+            AddKeys ClearInsertRecords AddPartition AdvanceSourcePosition Unconverted Prepare
+            Resolve Intent Participant Decision Action Record
+        ];
+
+        let source = include_str!("proto.rs");
+        let source = &source[..source.find("#[cfg(test)]").expect("the tests")];
+        let declared: BTreeSet<&str> = source
+            .lines()
+            .filter_map(|line| {
+                line.trim_start()
+                    .strip_prefix("pub struct ")?
+                    .split_whitespace()
+                    .next()
+            })
+            .collect();
+        let listed: BTreeSet<&str> = messages.iter().map(|(name, _)| *name).collect();
+        assert_eq!(listed, declared, "the list holds every message of proto.rs");
+
+        for (name, recode) in messages {
+            assert_eq!(recode(&unknown_field()), Ok(Vec::new()), "{name}");
+        }
+    }
+
+    /// An unknown field in any action of a checkpoint is gone from the next one.
+    #[test]
+    fn a_checkpoint_drops_unknown_fields() {
+        let mut written = DatasetState::default();
+        written.tables.insert("id".into(), full_table());
+        let pages = state_as_root_pages(&written, 1);
+        let later: Vec<u8> = pages
+            .iter()
+            .flat_map(|page| with_unknown_fields(&decode(page)))
+            .collect();
+
+        let mut state = DatasetState::default();
+        state.apply(&decode(&later)).expect("applies");
+        assert_eq!(state, written);
+        assert_eq!(state_as_root_pages(&state, 1), pages);
+    }
+
+    /// A removal whose `Select` value this build does not know is refused, alone
+    /// and inside a [`p::Prepare`], and nothing of its record applies.
+    #[test]
+    fn an_unknown_selection_is_refused() {
+        let table_id = || "id".to_string();
+        let ids = || vec!["old".to_string()];
+        let select = 3;
+        let by_snapshot = |snapshot: &str| p::RemoveBySnapshot {
+            table_id: table_id(),
+            select,
+            snapshot_ids: vec![snapshot.to_string()],
+        };
+        let inlined = || p::RemoveInlined {
+            table_id: table_id(),
+            select,
+            ids: ids(),
+        };
+        let mut state = DatasetState::default();
+        state.tables.insert("id".into(), full_table());
+        for removal in [
+            Kind::RemoveFiles(by_snapshot("old")),
+            Kind::ForgetSnapshots(by_snapshot("gone")),
+            Kind::RemoveGroups(p::RemoveGroups {
+                table_id: table_id(),
+                select,
+                snapshot_ids: ids(),
+                ..Default::default()
+            }),
+            Kind::RemoveDeleteFiles(p::RemoveDeleteFiles {
+                table_id: table_id(),
+                select,
+                ids: ids(),
+                ..Default::default()
+            }),
+            Kind::RemoveInlinedData(inlined()),
+            Kind::RemoveInlinedDeletes(inlined()),
+            Kind::SetInlinedDeletesPublished(p::SetInlinedDeletesPublished {
+                table_id: table_id(),
+                select,
+                ids: ids(),
+                ..Default::default()
+            }),
+        ] {
+            let advance = Action::new(Kind::AdvanceSeq(p::AdvanceSeq {
+                table_id: table_id(),
+                to: 20,
+            }));
+            let removal = Action::new(removal);
+            let name = removal.name();
+            let record = Record {
+                committed_unix_ms: 0,
+                actions: vec![advance, removal],
+            };
+            let refused = Err(crate::ApplyError::UnknownSelect {
+                action: name,
+                table_id: table_id(),
+                select,
+            });
+            let mut after = state.clone();
+            assert_eq!(after.apply(&record), refused);
+            assert_eq!(after, state, "{name} applied nothing");
+
+            let prepare = Record {
+                committed_unix_ms: 0,
+                actions: vec![Action::new(Kind::Prepare(p::Prepare {
+                    txn: "txn".into(),
+                    footprint: vec![table_id()],
+                    actions: prost::Message::encode_to_vec(&record),
+                }))],
+            };
+            assert_eq!(after.apply(&prepare), refused, "in a Prepare");
+            assert_eq!(after, state, "{name} prepared nothing");
+        }
+    }
+
+    /// The actions of a [`p::Prepare`] stay encoded as they were written, so an
+    /// unknown field in one lasts through checkpoints until its `Resolve`. An
+    /// unknown action kind is refused, inside a `Prepare` as anywhere else.
+    #[test]
+    fn a_prepared_action_keeps_an_unknown_field_until_it_resolves() {
+        let one = |kind| Record {
+            committed_unix_ms: 0,
+            actions: vec![Action::new(kind)],
+        };
+        let prepare = |actions| {
+            one(Kind::Prepare(p::Prepare {
+                txn: "txn".into(),
+                footprint: vec!["id".into()],
+                actions,
+            }))
+        };
+        let holds_it = |state: &DatasetState| {
+            let checkpoint = prost::Message::encode_to_vec(&state_as_root(state));
+            let field = unknown_field();
+            checkpoint.windows(field.len()).any(|bytes| bytes == field)
+        };
+        let mut state = DatasetState::default();
+        state.tables.insert("id".into(), full_table());
+
+        let no_kind = field(1, &unknown_field());
+        assert_eq!(
+            state.clone().apply(&decode(&no_kind)),
+            Err(crate::ApplyError::EmptyAction)
+        );
+        assert!(state.clone().apply(&prepare(no_kind)).is_err());
+
+        let advance = with_unknown_fields(&one(Kind::AdvanceSeq(p::AdvanceSeq {
+            table_id: "id".into(),
+            to: 20,
+        })));
+        state.apply(&prepare(advance)).expect("prepares");
+        for _ in 0..2 {
+            assert!(holds_it(&state), "the checkpoint keeps the field");
+            let checkpoint = prost::Message::encode_to_vec(&state_as_root(&state));
+            state = DatasetState::default();
+            state.apply(&decode(&checkpoint)).expect("replays");
+        }
+        state
+            .apply(&one(Kind::Resolve(p::Resolve {
+                txn: "txn".into(),
+                footprint: vec!["id".into()],
+                commit: true,
+            })))
+            .expect("commits");
+        assert_eq!(state.tables["id"].seq, 20);
+        assert!(!holds_it(&state), "the next checkpoint drops it");
     }
 
     /// Column statistics carried in the record survive a checkpoint, whole

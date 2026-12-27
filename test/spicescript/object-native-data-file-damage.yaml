@@ -1,18 +1,11 @@
-# Known failing (#17487): in a local object-native state location, a data file
-# damaged without a change to its size is served: Spice starts, reports the
-# dataset Ready and returns rows that differ from the source. Nothing checks
-# that a data file is the object its commit recorded.
 name: object-native-data-file-damage
 duration: 8s
 description: >
   An object-native Cayenne acceleration whose data is damaged while Spice is
   stopped, without a change to its size, never returns rows that differ from
-  the source once Spice starts again. In a local state location the damaged
-  copy is the `.vortex` data file itself, the only copy: a query refuses it,
-  naming `mode: file_create`, which reloads the dataset from the source. In an
-  S3 location it is the warm tier's local copy of the file's blocks, which the
-  warm tier rejects and reads again from the store, so queries answer as the
-  source does.
+  the source once Spice starts again. A changed local file or S3 object stops
+  the query and names the recovery options. A damaged warm-tier copy alone
+  is discarded and read again from the store.
 
 sources:
   src: { kind: postgres }
@@ -20,6 +13,12 @@ sources:
   # file in place, keeping its size.
   disk: { kind: sqlite }
   lake: { kind: rustfs }
+  client:
+    kind: docker
+    image: python:3.12-slim
+    host-network: true
+    command: [sleep, infinity]
+    ready: python -c 'import boto3' 2>/dev/null || pip install -q --disable-pip-version-check boto3==1.40.0
 
 variants:
   local:
@@ -28,7 +27,7 @@ variants:
     spicepod:
       runtime:
         params: { cayenne_vnext: enabled, cayenne_warm_tier_mb: '1024' }
-        state:
+        state: &bucket
           location: s3://${sources.lake.bucket}/state/
           params:
             s3_endpoint: ${sources.lake.endpoint}
@@ -37,6 +36,11 @@ variants:
             s3_key: ${sources.lake.key}
             s3_secret: ${sources.lake.secret}
             allow_http: 'true'
+  s3-replaced:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled, cayenne_warm_tier_mb: '0' }
+        state: *bucket
 
 spicepod:
   version: v1
@@ -99,9 +103,37 @@ steps:
         FROM (SELECT name, data FROM fsdir('${instance.dir}/.spice/data/warm') WHERE name LIKE '%.dat' ORDER BY name LIMIT 1);
     only: s3
 
+  # Change the authoritative object while the server is stopped. The warm
+  # tier is off because it may still serve the original, correct bytes.
+  - source-exec:
+      client: |
+        python - <<'PY'
+        import boto3
+        endpoint = '${sources.lake.endpoint}'.replace('127.0.0.1', '${sources.client.host_from_container}')
+        s3 = boto3.client('s3', endpoint_url=endpoint, region_name='us-east-1',
+                          aws_access_key_id='${sources.lake.key}', aws_secret_access_key='${sources.lake.secret}')
+        bucket = '${sources.lake.bucket}'
+        pages = s3.get_paginator('list_objects_v2').paginate(Bucket=bucket, Prefix='state/cayenne/v1/datasets/facts-')
+        key = next(obj['Key'] for page in pages for obj in page.get('Contents', []) if obj['Key'].endswith('.vortex'))
+        original = s3.get_object(Bucket=bucket, Key=key)
+        changed = bytearray(original['Body'].read())
+        changed[len(changed) // 2] ^= 0xff
+        written = s3.put_object(Bucket=bucket, Key=key, Body=changed)
+        assert written['ETag'] != original['ETag']
+        assert len(changed) == original['ContentLength']
+        assert s3.get_object(Bucket=bucket, Key=key)['Body'].read() == changed
+        PY
+    only: s3-replaced
+
   - start: {}
   - query: SELECT * FROM facts
+    expect-error: 'it changed after Spice wrote it'
+    only: [local, s3-replaced]
+  - query: SELECT id, v FROM facts
     expect-error: file_create
-    only: local
+    only: [local, s3-replaced]
+  - query: SELECT v FROM facts
+    expect-error: 'cayenne_integrity_checksums: false'
+    only: [local, s3-replaced]
   - query: SELECT * FROM facts
     only: s3

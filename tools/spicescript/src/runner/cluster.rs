@@ -111,6 +111,7 @@ pub(super) async fn start_executors(
                 // run took it meanwhile, or for a restart.
                 crate::keyquota::wait_for_room(1, &format!("executor container {name}")).await?;
             }
+            executor.set_executor_data_retention(&instance.spicepod_yaml);
             executor.start(&instance.spicepod_yaml)?;
             executor.wait_health(timeout).await?;
             // Healthy, so its container is running and holds its own key.

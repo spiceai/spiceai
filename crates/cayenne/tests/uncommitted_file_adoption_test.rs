@@ -284,10 +284,6 @@ impl Rig {
 
     async fn create(&self, name: &str, compaction_trigger_files: usize) -> Table {
         let base_path = self.fixture.data_store.base_path(name);
-        let data_prefix =
-            Path::from_url_path(url::Url::parse(&base_path).expect("data url").path())
-                .expect("data prefix")
-                .to_string();
         let ctx = SessionContext::new();
         let provider = Arc::new(
             self.fixture
@@ -308,6 +304,13 @@ impl Rig {
                 .await
                 .expect("create the table"),
         );
+        let data_prefix = Path::from_url_path(
+            url::Url::parse(provider.table_path_str())
+                .expect("data url")
+                .path(),
+        )
+        .expect("data prefix")
+        .to_string();
         ctx.register_table(name, Arc::clone(&provider) as Arc<dyn TableProvider>)
             .expect("register");
         Table {

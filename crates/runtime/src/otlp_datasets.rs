@@ -14,13 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! The datasets that store OpenTelemetry signals: `from: otlp:logs`, `from: otlp:metrics` and
-//! `from: otlp:traces`.
+//! The datasets that store OpenTelemetry signals: `from: otlp:logs`, `from: otlp:metrics`,
+//! `from: otlp:traces` and `from: otlp:profiles`.
 //!
 //! Each signal has one store: a fixed schema whose columns are the OTLP fields, with attributes
 //! as JSON objects, so a new attribute key never changes it. Every dataset of a signal receives
 //! every record of every export of that signal, over OTLP/gRPC on the Flight port and OTLP/HTTP
-//! (`/v1/logs`, `/v1/metrics`, `/v1/traces`).
+//! (`/v1/logs`, `/v1/metrics`, `/v1/traces`, `/v1development/profiles`).
 //!
 //! A dataset's `columns:` keeps only the store columns it lists, in its order. The columns
 //! that identify a record (its time, and for metrics its series) cannot be left out.
@@ -50,6 +50,7 @@ use util::warn_once;
 use crate::Runtime;
 use crate::component::dataset::acceleration::{Acceleration, Engine, Mode};
 use crate::opentelemetry_logs::{LOGS_STORE_SCHEMA, LOGS_TIME_COLUMN};
+use crate::opentelemetry_profiles::{PROFILES_STORE_SCHEMA, PROFILES_TIME_COLUMN};
 use crate::opentelemetry_store::{METRICS_STORE_SCHEMA, OTLP_METRICS_PARAM};
 use crate::opentelemetry_traces::{TRACES_STORE_SCHEMA, TRACES_TIME_COLUMN};
 
@@ -69,11 +70,12 @@ pub enum OtlpSignal {
     Logs,
     Metrics,
     Traces,
+    Profiles,
 }
 
 impl OtlpSignal {
     /// Every signal, in the order messages list them.
-    pub const ALL: [Self; 3] = [Self::Logs, Self::Metrics, Self::Traces];
+    pub const ALL: [Self; 4] = [Self::Logs, Self::Metrics, Self::Traces, Self::Profiles];
 
     /// The signal a `from: otlp:<path>` names; `None` for any other path.
     #[must_use]
@@ -88,6 +90,7 @@ impl OtlpSignal {
             Self::Logs => "logs",
             Self::Metrics => "metrics",
             Self::Traces => "traces",
+            Self::Profiles => "profiles",
         }
     }
 
@@ -98,6 +101,7 @@ impl OtlpSignal {
             Self::Logs => Arc::clone(&LOGS_STORE_SCHEMA),
             Self::Metrics => Arc::clone(&METRICS_STORE_SCHEMA),
             Self::Traces => Arc::clone(&TRACES_STORE_SCHEMA),
+            Self::Profiles => Arc::clone(&PROFILES_STORE_SCHEMA),
         }
     }
 
@@ -109,6 +113,7 @@ impl OtlpSignal {
             Self::Logs => &[LOGS_TIME_COLUMN],
             Self::Metrics => &["time_unix_nano", "series_hash"],
             Self::Traces => &[TRACES_TIME_COLUMN],
+            Self::Profiles => &[PROFILES_TIME_COLUMN],
         }
     }
 
@@ -119,6 +124,7 @@ impl OtlpSignal {
             Self::Logs => (LOGS_TIME_COLUMN, "timestamptz"),
             Self::Metrics => ("time_unix_nano", "unix_nanos"),
             Self::Traces => (TRACES_TIME_COLUMN, "timestamptz"),
+            Self::Profiles => (PROFILES_TIME_COLUMN, "timestamptz"),
         }
     }
 }
@@ -235,7 +241,8 @@ fn missing_column_message(column: &str) -> String {
 }
 
 /// The sentence listing the accepted `from` values, ending E4.
-const USE_A_SIGNAL: &str = "Use `from: otlp:logs`, `otlp:metrics` or `otlp:traces`.";
+const USE_A_SIGNAL: &str =
+    "Use `from: otlp:logs`, `otlp:metrics`, `otlp:traces` or `otlp:profiles`.";
 
 /// E4, for a dataset that sets the retired `params.otlp_logs`.
 #[must_use]
@@ -1383,7 +1390,7 @@ mod tests {
                 .expect("the dataset keeps its acceleration")
                 .mode
         };
-        for from in ["otlp:logs", "otlp:metrics", "otlp:traces"] {
+        for from in ["otlp:logs", "otlp:metrics", "otlp:traces", "otlp:profiles"] {
             assert_eq!(built(from, None), Mode::File, "from: {from}");
             assert_eq!(
                 built(from, Some(SpecMode::Memory)),
@@ -1403,6 +1410,11 @@ mod tests {
             Some(Ok(OtlpSignal::Metrics))
         );
         assert_eq!(signal_of_from("otlp:traces"), Some(Ok(OtlpSignal::Traces)));
+        assert_eq!(
+            signal_of_from("otlp:profiles"),
+            Some(Ok(OtlpSignal::Profiles))
+        );
+        assert_eq!(signal_of_from("otlp:profile"), Some(Err(())));
         // The connector and the signal split as every `from` does, at the first `://`, `:`
         // or `/`, as the dataset's source and path do.
         assert_eq!(signal_of_from("otlp/traces"), Some(Ok(OtlpSignal::Traces)));
@@ -1890,11 +1902,11 @@ mod tests {
     fn messages_name_the_fix() {
         assert_eq!(
             retired_logs_param_message(),
-            "`params.otlp_logs` is now `from: otlp:logs`. Use `from: otlp:logs`, `otlp:metrics` or `otlp:traces`. See: https://spiceai.org/docs/components/data-connectors/otlp"
+            "`params.otlp_logs` is now `from: otlp:logs`. Use `from: otlp:logs`, `otlp:metrics`, `otlp:traces` or `otlp:profiles`. See: https://spiceai.org/docs/components/data-connectors/otlp"
         );
         assert_eq!(
             unknown_signal_message("otlp:spans"),
-            "`from: otlp:spans` names no OpenTelemetry signal. Use `from: otlp:logs`, `otlp:metrics` or `otlp:traces`. See: https://spiceai.org/docs/components/data-connectors/otlp"
+            "`from: otlp:spans` names no OpenTelemetry signal. Use `from: otlp:logs`, `otlp:metrics`, `otlp:traces` or `otlp:profiles`. See: https://spiceai.org/docs/components/data-connectors/otlp"
         );
         assert_eq!(
             acceleration_required_message(OtlpSignal::Traces),

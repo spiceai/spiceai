@@ -18,6 +18,9 @@ limitations under the License.
 // under the full feature set; raise the recursion limit for layout computation.
 #![recursion_limit = "256"]
 
+#[cfg(feature = "dial9")]
+mod dial9_recording;
+
 use std::mem::size_of;
 
 // Spice runtime requires at least 64-bit pointer size (8 bytes).
@@ -230,14 +233,20 @@ fn load_and_run(
         Ok::<_, Box<dyn std::error::Error>>(app_bundle)
     })?;
 
+    let main_worker_threads = cpu_budget::cpu_budget().main_runtime_worker_threads();
+    #[cfg(not(feature = "dial9"))]
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(cpu_budget::cpu_budget().main_runtime_worker_threads())
+        .worker_threads(main_worker_threads)
         .enable_all()
         .build()?;
+    #[cfg(feature = "dial9")]
+    let (recorder, tokio_runtime) = dial9_recording::start(main_worker_threads)?;
     let result = tokio_runtime.block_on(spiced::run(args, app_bundle, open_file_limit));
     // However the run ended: a request, a cache or a load can hold a model past the runtime that
     // served it, as when a second signal cuts the shutdown short.
     spiced::unload_models();
+    #[cfg(feature = "dial9")]
+    dial9_recording::finish(recorder, tokio_runtime);
     result?;
     Ok(())
 }

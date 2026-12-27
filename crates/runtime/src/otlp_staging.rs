@@ -51,9 +51,18 @@ limitations under the License.
 //! dataset. A writer can refuse one: its dataset no longer keeps the rows as
 //! they were staged. The refusal is definite and nothing of the batch
 //! committed, so the lane does not fail its exports: it stages them again,
-//! with those of the slice's later batches, as data files in a new slice, and
-//! keeps to data files until a batch of it commits. A batch of files that is
-//! refused fails its exports, as before, so no export is staged a third time.
+//! with those of the slice's later batches, as data files in a new slice. A
+//! writer on another instance also answers every batch it commits with
+//! whether its table takes a batch that carries its rows: it takes none while
+//! its write buffer is behind its flushes, or when it keeps no rows inline.
+//! After a refusal, or an answer that says so, every lane of the dataset
+//! stages data files: the lanes send to one writer, so what it says to one
+//! of them is what all of them go by. They pick each batch's form again once
+//! a batch started after that is committed and answered without it; the
+//! answer to an older batch may be older than the refusal, and changes
+//! nothing ([`RowsBackOff`]). A lane whose own instance writes the dataset
+//! reads the table for each batch instead. A batch of files that is refused fails its exports, as
+//! before, so no export is staged a third time.
 //!
 //! The first lane takes whatever is waiting whenever it has room. The others
 //! open with the load: one takes a batch only when at least [`OPEN_ROWS`]
@@ -284,7 +293,20 @@ pub(crate) fn check_settings() {
 /// whenever its acceleration commits them
 /// ([`staged_ingest::commits_staged_batches`]).
 pub(crate) async fn stages(df: &DataFusion, table: &TableReference) -> bool {
-    staged_ingest::commits_staged_batches(df, &table.to_string()).await
+    staged_ingest::commits_staged_batches(df, &staged_name(table)).await
+}
+
+/// `table` as the text staged ingest takes a dataset by. Staged ingest reads its name as
+/// SQL, so the text is one that reads back as `table`: the name as it is displayed when
+/// that does, and with what SQL would fold or split in quotes otherwise. `"Mixed"` stays
+/// the table it is, and is never read as `mixed`, another table.
+fn staged_name(table: &TableReference) -> String {
+    let shown = table.to_string();
+    if TableReference::parse_str(&shown) == *table {
+        shown
+    } else {
+        table.to_quoted_string()
+    }
 }
 
 /// One export waiting for a lane.
@@ -326,6 +348,68 @@ struct Stager {
     /// A moving average of how long the dataset's recent batches took to
     /// stage, in microseconds; 0 before the first.
     stage_micros: AtomicU64,
+    /// Whether the dataset's lanes stage their batches as data files, as its
+    /// writer takes none that carries its rows for now.
+    rows_back_off: RowsBackOff,
+}
+
+/// Whether a dataset's lanes stage their batches as data files because its
+/// writer takes none that carries its rows for now: it refused such a batch,
+/// or, from another instance, answered a commit saying that its table takes
+/// none (its write buffer is behind its flushes, or it keeps no rows inline).
+///
+/// Every lane of the dataset sends to the same writer, each with batches
+/// unanswered, so the writer's answers reach the lanes in no order of its
+/// own. "Takes none" is kept whenever it is heard: data files are always
+/// taken, so one that is out of date costs a round of them and no more.
+/// "Takes rows" is kept only from the answer to a batch started after "takes
+/// none" was last heard ([`Self::hears_rows_taken`]): the writer gave that
+/// answer after every "takes none" heard so far, so it is its later word.
+/// The answer to an older batch may have been given before one of them. A
+/// writer that says nothing of it reads as "takes rows": one from before it
+/// did, and this instance, where a lane reads the table itself for each
+/// batch ([`Lane::carried_rows_bound`]).
+#[derive(Default)]
+struct RowsBackOff {
+    /// Twice the number of times "takes none" was heard, plus one while the
+    /// lanes stage data files.
+    word: AtomicU64,
+}
+
+impl RowsBackOff {
+    /// Whether the lanes stage data files, and how many times "takes none"
+    /// has been heard: what a batch started now is answered against.
+    fn read(&self) -> (bool, u64) {
+        let word = self.word.load(Ordering::Relaxed);
+        (word & 1 == 1, word >> 1)
+    }
+
+    /// The writer takes no batch that carries its rows. Whether the lanes
+    /// picked each batch's form until now.
+    fn hears_none_taken(&self) -> bool {
+        let before = self
+            .word
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+                Some((word | 1).wrapping_add(2))
+            });
+        before.is_ok_and(|word| word & 1 == 0)
+    }
+
+    /// The writer committed a batch, started when "takes none" had been
+    /// heard `heard` times, without saying that it takes no rows. Whether
+    /// the lanes staged data files until now and pick each batch's form
+    /// again: not when "takes none" was heard since the batch started.
+    fn hears_rows_taken(&self, heard: u64) -> bool {
+        let stages_files = (heard << 1) | 1;
+        self.word
+            .compare_exchange(
+                stages_files,
+                heard << 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
 }
 
 impl Stager {
@@ -369,28 +453,48 @@ impl Stager {
 /// to another spelling of the same table changes the name each later staging and send uses,
 /// a send repeated until its outcome is known included.
 #[derive(Clone)]
-struct DatasetName(Arc<parking_lot::Mutex<String>>);
+struct DatasetName(Arc<parking_lot::Mutex<Spellings>>);
 
-impl DatasetName {
-    fn new(name: &str) -> Self {
-        Self(Arc::new(parking_lot::Mutex::new(name.to_string())))
-    }
+/// A dataset's name as staged ingest takes it ([`staged_name`]) and as log lines and
+/// answers show it.
+#[derive(PartialEq, Eq)]
+struct Spellings {
+    staged: String,
+    shown: String,
+}
 
-    fn get(&self) -> String {
-        self.0.lock().clone()
-    }
-
-    fn set(&self, name: &str) {
-        let mut current = self.0.lock();
-        if *current != name {
-            *current = name.to_string();
+impl Spellings {
+    fn of(table: &TableReference) -> Self {
+        Self {
+            staged: staged_name(table),
+            shown: table.to_string(),
         }
     }
 }
 
+impl DatasetName {
+    fn new(table: &TableReference) -> Self {
+        Self(Arc::new(parking_lot::Mutex::new(Spellings::of(table))))
+    }
+
+    /// The name staged ingest takes the dataset by.
+    fn get(&self) -> String {
+        self.0.lock().staged.clone()
+    }
+
+    fn set(&self, table: &TableReference) {
+        let spellings = Spellings::of(table);
+        let mut current = self.0.lock();
+        if *current != spellings {
+            *current = spellings;
+        }
+    }
+}
+
+/// The name as log lines and answers show it.
 impl std::fmt::Display for DatasetName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0.lock())
+        f.write_str(&self.0.lock().shown)
     }
 }
 
@@ -437,7 +541,7 @@ pub(crate) async fn store_export(
     let rows = batches.iter().map(RecordBatch::num_rows).sum();
     let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
     let (stored, answer) = oneshot::channel();
-    let stager = stager(df, &dataset, signal);
+    let stager = stager(df, table, signal);
     let place = Arc::clone(&stager.places)
         .acquire_owned()
         .await
@@ -514,24 +618,25 @@ impl Stager {
 /// what the dataset stores refuses the exports of the old signal still
 /// waiting, as retryable. The lanes name their slices by signal, so two
 /// stagers of one dataset never share a slice.
-fn stager(df: &Arc<DataFusion>, dataset: &str, signal: OtlpSignal) -> Arc<Stager> {
+fn stager(df: &Arc<DataFusion>, table: &TableReference, signal: OtlpSignal) -> Arc<Stager> {
     let key = (
-        crate::datafusion::resolve_table_reference(TableReference::from(dataset)),
+        crate::datafusion::resolve_table_reference(table.clone()),
         signal,
     );
     let mut stagers = STAGERS.lock();
     if let Some(stager) = stagers.get(&key) {
-        stager.name.set(dataset);
+        stager.name.set(table);
         return Arc::clone(stager);
     }
     let runtime = df.ingest_runtime();
     let stager = Arc::new(Stager {
-        name: DatasetName::new(dataset),
+        name: DatasetName::new(table),
         waiting: parking_lot::Mutex::new(Waiting::default()),
         changed: Notify::new(),
         places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
         turns: Arc::new(Semaphore::new(IN_FLIGHT)),
         stage_micros: AtomicU64::new(0),
+        rows_back_off: RowsBackOff::default(),
     });
     for lane in 0..MAX_LANES {
         runtime.spawn(run_lane(
@@ -561,8 +666,11 @@ fn slice_name(signal: OtlpSignal, lane: usize, generation: u64) -> String {
 /// How a lane's batch ended once sent.
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
-    /// Committed: its exports are stored.
-    Committed,
+    /// Committed: its exports are stored. `writer_takes_no_rows` is what its
+    /// writer answered it with: whether its table takes no batch that carries
+    /// its rows for now
+    /// ([`staged_ingest::Answer::publisher_takes_no_rows`]).
+    Committed { writer_takes_no_rows: bool },
     /// Refused, or of an outcome never learned by the deadline: its exports
     /// fail, and so do those of the later batches of its slice.
     Failed(String),
@@ -576,9 +684,24 @@ enum Outcome {
 struct InFlight {
     number: u64,
     exports: Vec<Export>,
+    /// How many times the dataset's writer had been heard to take no rows
+    /// when the batch started ([`RowsBackOff`]).
+    heard_none_taken: u64,
     /// Sends the batch until its outcome is definite or the deadline passes.
     sending: JoinHandle<Outcome>,
     _turn: Turn,
+}
+
+/// A batch a lane starts: its exports and its turn, with the form it is
+/// staged in and the count the lane keeps for its answer, both picked as the
+/// batch is taken ([`Lane::form_of_next_batch`]).
+struct TakenBatch {
+    exports: Vec<Export>,
+    turn: Turn,
+    stage_as: StageBatchAs,
+    /// How many times the dataset's writer had been heard to take no rows
+    /// when the batch's form was picked ([`RowsBackOff`]).
+    heard_none_taken: u64,
 }
 
 /// The batch a lane is staging.
@@ -590,6 +713,9 @@ struct Staging {
     /// sent.
     started: tokio::time::Instant,
     exports: Vec<Export>,
+    /// How many times the dataset's writer had been heard to take no rows
+    /// when the batch's form was picked ([`RowsBackOff`]).
+    heard_none_taken: u64,
     task: JoinHandle<Result<data_accelerator_api::StagedBatch, String>>,
     turn: Turn,
 }
@@ -625,9 +751,6 @@ struct Lane {
     /// first. An attempt whose staging failed sends nothing, so it does not
     /// count: the writer sees no commit from it.
     last_staged: Option<tokio::time::Instant>,
-    /// Whether the lane stages its batches as data files until one commits:
-    /// its writer refused a batch that carried its rows.
-    files_until_committed: bool,
 }
 
 async fn run_lane(
@@ -652,7 +775,6 @@ async fn run_lane(
         logged_overlap: false,
         logged_out_of_order: Arc::new(AtomicBool::new(false)),
         last_staged: None,
-        files_until_committed: false,
     };
     loop {
         // Listening before looking, so a change after the look still wakes
@@ -671,8 +793,8 @@ async fn run_lane(
             } else {
                 state.carried_rows_bound().await
             };
-            if let Some((exports, turn)) = state.take_batch(carried) {
-                state.start_staging(exports, turn);
+            if let Some(batch) = state.take_batch(carried) {
+                state.start_staging(batch);
                 continue;
             }
             late_at = state.late_wake(carried);
@@ -841,13 +963,39 @@ impl Lane {
     }
 
     /// The form the lane stages its next batch in: data files while a test
-    /// says so ([`FORM`]) or the lane's writer refused a batch of rows and
-    /// none has committed since; the engine's choice otherwise.
+    /// says so ([`FORM`]) or the dataset's writer takes no batch that carries
+    /// its rows ([`Stager::rows_back_off`]); the engine's choice otherwise.
     fn stage_as(&self) -> StageBatchAs {
-        if self.files_until_committed {
+        self.form_now().0
+    }
+
+    /// [`Self::stage_as`], with how many times the dataset's writer has been
+    /// heard to take no rows: what a batch started now keeps, to tell
+    /// whether its answer is later than the last of them.
+    fn form_now(&self) -> (StageBatchAs, u64) {
+        let (stages_files, heard_none_taken) = self.stager.rows_back_off.read();
+        let form = if stages_files {
             StageBatchAs::Files
         } else {
             *FORM
+        };
+        (form, heard_none_taken)
+    }
+
+    /// The form of the batch the lane starts now, with the count it keeps
+    /// ([`Self::form_now`]). A lane starts a batch behind unanswered batches
+    /// only when it cannot carry its rows ([`starts_batch`]), so that batch
+    /// is staged as data files whatever the dataset stages by now. What made
+    /// it start (the largest batch the dataset carried, or that it carried
+    /// none) was read before this, and an answer to another lane or a flush
+    /// may have changed it since: picked again, the form could be rows, and
+    /// a refusal of that batch would stage every batch behind it again.
+    fn form_of_next_batch(&self) -> (StageBatchAs, u64) {
+        let (form, heard_none_taken) = self.form_now();
+        if self.in_flight.is_empty() {
+            (form, heard_none_taken)
+        } else {
+            (StageBatchAs::Files, heard_none_taken)
         }
     }
 
@@ -862,15 +1010,24 @@ impl Lane {
     }
 
     /// The lane's next batch, when it starts one now: `carried` is the
-    /// largest batch its dataset stages as rows ([`starts_batch`]).
-    fn take_batch(&mut self, carried: Option<StagedRowsBound>) -> Option<(Vec<Export>, Turn)> {
+    /// largest batch its dataset stages as rows ([`starts_batch`]). The
+    /// batch's form is picked here, once, with the unanswered batches that
+    /// let it start ([`Self::form_of_next_batch`]).
+    fn take_batch(&mut self, carried: Option<StagedRowsBound>) -> Option<TakenBatch> {
         let unanswered = self.in_flight.len();
-        take_if(
+        let (exports, turn) = take_if(
             &self.stager,
             self.index,
             &mut self.waiting,
             |rows, bytes| starts_batch(unanswered, rows, bytes, carried),
-        )
+        )?;
+        let (stage_as, heard_none_taken) = self.form_of_next_batch();
+        Some(TakenBatch {
+            exports,
+            turn,
+            stage_as,
+            heard_none_taken,
+        })
     }
 
     /// When the lane, with room for a batch it did not take, looks again
@@ -912,8 +1069,15 @@ impl Lane {
         self.last_staged = None;
     }
 
-    /// Stage `exports` as the slice's next batch, in a task of its own.
-    fn start_staging(&mut self, exports: Vec<Export>, turn: Turn) {
+    /// Stage `batch` as the slice's next batch, in a task of its own, in the
+    /// form picked when it was taken.
+    fn start_staging(&mut self, batch: TakenBatch) {
+        let TakenBatch {
+            exports,
+            turn,
+            stage_as,
+            heard_none_taken,
+        } = batch;
         let now = tokio::time::Instant::now();
         self.roll_idle_slice(now);
         let slice = self.slice();
@@ -943,7 +1107,6 @@ impl Lane {
         let df = Arc::clone(&self.df);
         let dataset = self.dataset.get();
         let signal = self.signal;
-        let stage_as = self.stage_as();
         let stager = Arc::clone(&self.stager);
         let task = tokio::spawn(async move {
             let started = tokio::time::Instant::now();
@@ -994,6 +1157,7 @@ impl Lane {
             number,
             started: now,
             exports,
+            heard_none_taken,
             task,
             turn,
         });
@@ -1007,6 +1171,7 @@ impl Lane {
             number,
             started,
             exports,
+            heard_none_taken,
             turn,
             ..
         }) = self.staging.take()
@@ -1091,6 +1256,7 @@ impl Lane {
         self.in_flight.push_back(InFlight {
             number,
             exports,
+            heard_none_taken,
             sending,
             _turn: turn,
         });
@@ -1104,23 +1270,37 @@ impl Lane {
     /// wait, first, to be staged again as data files in a new slice.
     fn answer_front(&mut self, outcome: Outcome) {
         let Some(InFlight {
-            number, exports, ..
+            number,
+            exports,
+            heard_none_taken,
+            ..
         }) = self.in_flight.pop_front()
         else {
             return;
         };
         let cause = match outcome {
-            Outcome::Committed => {
+            Outcome::Committed {
+                writer_takes_no_rows,
+            } => {
                 self.committed.send_replace(number);
-                self.files_until_committed = false;
+                if writer_takes_no_rows {
+                    self.heard_no_rows_taken();
+                } else {
+                    self.heard_rows_taken(heard_none_taken);
+                }
                 answer(exports, &Ok(()));
                 return;
             }
             Outcome::StageAgainAsFiles(cause) => {
                 tracing::debug!(
-                    "Staging the OpenTelemetry log exports of batch {number} of staged slice '{}' of dataset '{}' again as data files, with those of its later batches: its writer did not take the rows it carried. Cause: {cause}",
-                    self.slice(),
-                    self.dataset
+                    "{}",
+                    staged_again_as_files(
+                        self.signal,
+                        number,
+                        &self.slice(),
+                        &self.dataset,
+                        &cause
+                    )
                 );
                 // Nothing of the batch committed, and no later batch of the
                 // slice commits after it: none of them is sent again.
@@ -1132,7 +1312,7 @@ impl Lane {
                 for export in again.into_iter().rev() {
                     self.waiting.push_front(export);
                 }
-                self.files_until_committed = true;
+                self.heard_no_rows_taken();
                 self.new_slice();
                 return;
             }
@@ -1154,6 +1334,35 @@ impl Lane {
     }
 }
 
+impl Lane {
+    /// The dataset's writer takes no batch that carries its rows for now: it
+    /// answered a committed batch saying so, or refused such a batch. A lane
+    /// sees that table only where its instance writes the dataset, so every
+    /// lane of the dataset stages its next batches by it.
+    fn heard_no_rows_taken(&self) {
+        if self.stager.rows_back_off.hears_none_taken() {
+            tracing::debug!(
+                "The writer of dataset '{}' takes no batch that carries its rows for now, so this instance stages its OpenTelemetry {} of it as data files until it does",
+                self.dataset,
+                exports_noun(self.signal)
+            );
+        }
+    }
+
+    /// The dataset's writer committed a batch of this lane, started when it
+    /// had been heard to take no rows `heard_none_taken` times, without
+    /// saying that it takes none ([`RowsBackOff::hears_rows_taken`]).
+    fn heard_rows_taken(&self, heard_none_taken: u64) {
+        if self.stager.rows_back_off.hears_rows_taken(heard_none_taken) {
+            tracing::debug!(
+                "The writer of dataset '{}' takes batches that carry their rows again, so this instance picks the form of each batch of its OpenTelemetry {} again",
+                self.dataset,
+                exports_noun(self.signal)
+            );
+        }
+    }
+}
+
 /// Answer every export of a batch. An exporter that stopped waiting is told
 /// nothing.
 fn answer(exports: Vec<Export>, answer: &Result<(), String>) {
@@ -1163,13 +1372,29 @@ fn answer(exports: Vec<Export>, answer: &Result<(), String>) {
 }
 
 /// How the lanes' log lines name a signal's exports: `log exports`,
-/// `metric exports` or `trace exports`.
+/// `metric exports`, `trace exports` or `profile exports`.
 const fn exports_noun(signal: OtlpSignal) -> &'static str {
     match signal {
         OtlpSignal::Logs => "log exports",
         OtlpSignal::Metrics => "metric exports",
         OtlpSignal::Traces => "trace exports",
+        OtlpSignal::Profiles => "profile exports",
     }
+}
+
+/// The line for a batch of `signal`'s exports whose writer did not take the rows it carried:
+/// what is staged again, and why.
+fn staged_again_as_files(
+    signal: OtlpSignal,
+    number: u64,
+    slice: &str,
+    dataset: &DatasetName,
+    cause: &str,
+) -> String {
+    format!(
+        "Staging the OpenTelemetry {} of batch {number} of staged slice '{slice}' of dataset '{dataset}' again as data files, with those of its later batches: its writer did not take the rows it carried. Cause: {cause}",
+        exports_noun(signal)
+    )
 }
 
 /// A staged batch: batch `number` of `slice`, encoded for its writer, in the
@@ -1238,9 +1463,14 @@ async fn send_until_definite(
                     .to_string(),
             );
         };
-        let cause = match sent {
+        let writer_takes_no_rows = sent
+            .as_ref()
+            .is_ok_and(|answer| answer.publisher_takes_no_rows);
+        let cause = match sent.map(|answer| answer.sent) {
             Ok(Sent::Committed { .. } | Sent::AlreadyCommitted { .. }) => {
-                return Outcome::Committed;
+                return Outcome::Committed {
+                    writer_takes_no_rows,
+                };
             }
             Ok(Sent::Refused { reason }) => {
                 return not_committed(form, format!("its writer refused it: {reason}"));
@@ -1323,12 +1553,13 @@ mod tests {
     /// A stager for [`take`] alone: no lanes.
     fn empty_stager() -> Arc<Stager> {
         Arc::new(Stager {
-            name: DatasetName::new("ev"),
+            name: DatasetName::new(&TableReference::bare("ev")),
             waiting: parking_lot::Mutex::new(Waiting::default()),
             changed: Notify::new(),
             places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
             turns: Arc::new(Semaphore::new(IN_FLIGHT)),
             stage_micros: AtomicU64::new(0),
+            rows_back_off: RowsBackOff::default(),
         })
     }
 
@@ -1397,6 +1628,66 @@ mod tests {
         exports.iter().map(|export| export.rows).collect()
     }
 
+    /// A batch staged again as data files is logged as its own signal's exports.
+    #[test]
+    fn a_batch_staged_again_as_files_is_logged_as_its_signals_exports() {
+        let dataset = DatasetName::new(&TableReference::bare("p"));
+        for (signal, exports) in [
+            (OtlpSignal::Logs, "log exports"),
+            (OtlpSignal::Traces, "trace exports"),
+            (OtlpSignal::Profiles, "profile exports"),
+        ] {
+            assert_eq!(
+                staged_again_as_files(signal, 3, "otlp-0-1", &dataset, "no"),
+                format!(
+                    "Staging the OpenTelemetry {exports} of batch 3 of staged slice 'otlp-0-1' of dataset 'p' again as data files, with those of its later batches: its writer did not take the rows it carried. Cause: no"
+                )
+            );
+        }
+    }
+
+    /// Staged ingest reads the name it is given as SQL. The name a table is given by
+    /// reads back as that table, also when SQL would fold it or split it, and is the name
+    /// as it is displayed whenever that reads back as the table.
+    #[test]
+    fn the_name_given_to_staged_ingest_reads_back_as_the_table() {
+        for table in [
+            TableReference::bare("p"),
+            TableReference::bare("Mixed"),
+            TableReference::bare("a.b"),
+            TableReference::bare("with space"),
+            TableReference::bare("a\"b"),
+            TableReference::bare("valid@identifier"),
+            TableReference::partial("audit", "p"),
+            TableReference::partial("Audit", "p"),
+            TableReference::full("spice", "public", "Mixed Case"),
+        ] {
+            let staged = staged_name(&table);
+            assert_eq!(TableReference::parse_str(&staged), table, "{staged}");
+            if TableReference::parse_str(&table.to_string()) == table {
+                assert_eq!(staged, table.to_string());
+            }
+        }
+        // A name SQL reads as it is written is given as it is displayed.
+        assert_eq!(staged_name(&TableReference::bare("p")), "p");
+        assert_eq!(
+            staged_name(&TableReference::partial("audit", "p")),
+            "audit.p"
+        );
+        // As it is displayed, `Mixed` reads back as `mixed`, another table, and `a.b` as
+        // the table `b` of the schema `a`: each is given in quotes.
+        assert_eq!(staged_name(&TableReference::bare("Mixed")), "\"Mixed\"");
+        assert_eq!(staged_name(&TableReference::bare("a.b")), "\"a.b\"");
+        // Log lines and answers show the name as it is displayed, whatever it is staged by.
+        let name = DatasetName::new(&TableReference::bare("Mixed"));
+        assert_eq!(
+            (name.get().as_str(), name.to_string().as_str()),
+            ("\"Mixed\"", "Mixed")
+        );
+        name.set(&TableReference::bare("p"));
+        assert_eq!((name.get().as_str(), name.to_string().as_str()), ("p", "p"));
+    }
+
     /// A lane keeps its slice until it has gone `SLICE_IDLE_ROLL` without a
     /// batch staged, and never leaves one with a batch waiting for an answer,
     /// whose later batches must follow it in the same slice.
@@ -1431,7 +1722,7 @@ mod tests {
         let stager = empty_stager();
         let mut lane = Lane {
             df,
-            dataset: DatasetName::new("no_such_dataset"),
+            dataset: DatasetName::new(&TableReference::bare("no_such_dataset")),
             signal: OtlpSignal::Logs,
             index: 0,
             stager: Arc::clone(&stager),
@@ -1444,14 +1735,13 @@ mod tests {
             logged_overlap: false,
             logged_out_of_order: Arc::new(AtomicBool::new(false)),
             last_staged: None,
-            files_until_committed: false,
         };
         // The slice's batch 1 was staged and sent at `sent`, and answered.
         let sent = tokio::time::Instant::now();
         lane.last_staged = Some(sent);
         stager.queue(export(&stager, 1));
-        let (exports, turn) = lane.take_batch(None).expect("a batch");
-        lane.start_staging(exports, turn);
+        let batch = lane.take_batch(None).expect("a batch");
+        lane.start_staging(batch);
         let attempt = staged_batch(&mut lane.staging).await;
         assert!(
             attempt.is_err(),
@@ -1666,7 +1956,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(
             lane.take_batch(Some(CARRIED))
-                .map(|(exports, _turn)| taken(&exports)),
+                .map(|batch| taken(&batch.exports)),
             None,
             "premise: the late batch waits for the lane's batch to be answered"
         );
@@ -1781,7 +2071,7 @@ mod tests {
         );
         Lane {
             df,
-            dataset: DatasetName::new("no_such_dataset"),
+            dataset: DatasetName::new(&TableReference::bare("no_such_dataset")),
             signal: OtlpSignal::Logs,
             index: 0,
             stager: Arc::clone(stager),
@@ -1794,7 +2084,6 @@ mod tests {
             logged_overlap: false,
             logged_out_of_order: Arc::new(AtomicBool::new(false)),
             last_staged: None,
-            files_until_committed: false,
         }
     }
 
@@ -1814,6 +2103,7 @@ mod tests {
         lane.in_flight.push_back(InFlight {
             number,
             exports,
+            heard_none_taken: stager.rows_back_off.read().1,
             sending: tokio::spawn(std::future::pending()),
             _turn: turn,
         });
@@ -1828,10 +2118,8 @@ mod tests {
     async fn a_lane_keeps_one_small_batch_in_flight_and_then_takes_all_that_waited() {
         let stager = empty_stager();
         let mut lane = idle_lane(&stager).await;
-        let took = |lane: &mut Lane, carried| {
-            lane.take_batch(carried)
-                .map(|(exports, _turn)| taken(&exports))
-        };
+        let took =
+            |lane: &mut Lane, carried| lane.take_batch(carried).map(|batch| taken(&batch.exports));
 
         unanswered(&mut lane, &stager);
         stager.queue(export(&stager, 10));
@@ -1897,10 +2185,148 @@ mod tests {
         )
     }
 
+    /// A lane starts a batch behind unanswered batches only when the batch
+    /// cannot carry its rows, so that batch is staged as data files even when
+    /// the dataset's writer takes rows by the time the batch is taken. The
+    /// form is the one the lane's loop stages the batch in
+    /// ([`Lane::take_batch`]).
+    #[tokio::test]
+    async fn a_batch_started_behind_unanswered_batches_is_staged_as_data_files() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        stager.queue(export(&stager, 10));
+        let first = lane
+            .take_batch(Some(CARRIED))
+            .expect("a lane with no batch unanswered starts one");
+        assert_eq!(
+            first.stage_as,
+            StageBatchAs::EngineChoice,
+            "with no batch unanswered the lane picks the form"
+        );
+        drop(first);
+
+        // The dataset carried no rows when the lane last looked (`None`), so
+        // a batch small enough to carry its rows starts behind the unanswered
+        // one. By now its writer takes rows again.
+        unanswered(&mut lane, &stager);
+        stager.queue(export(&stager, 10));
+        assert_eq!(
+            lane.stage_as(),
+            StageBatchAs::EngineChoice,
+            "precondition: the dataset's writer takes rows"
+        );
+        let behind = lane
+            .take_batch(None)
+            .expect("a batch starts behind an unanswered one while the dataset carries no rows");
+        assert_eq!(taken(&behind.exports), vec![10]);
+        assert_eq!(
+            behind.stage_as,
+            StageBatchAs::Files,
+            "behind an unanswered batch"
+        );
+        drop(behind);
+
+        lane.in_flight.clear();
+        stager.queue(export(&stager, 10));
+        let after = lane
+            .take_batch(Some(CARRIED))
+            .expect("a lane whose batches are answered starts one");
+        assert_eq!(
+            after.stage_as,
+            StageBatchAs::EngineChoice,
+            "once its batches are answered"
+        );
+    }
+
+    /// The lanes of a dataset are answered in no order of its writer's, so an
+    /// answer that says it takes rows returns them to rows only when it
+    /// answers a batch started after the writer was last heard to take none.
+    /// The answer to an older batch may be the writer's older word: it stores
+    /// the batch's exports and changes nothing else.
+    #[tokio::test]
+    async fn an_older_answer_does_not_return_the_lanes_to_rows_the_writer_takes_none_of() {
+        for refused in [false, true] {
+            let how = if refused { "a refusal" } else { "an answer" };
+            let stager = empty_stager();
+            let mut early = idle_lane(&stager).await;
+            let mut late = idle_lane(&stager).await;
+            // Both batches start while the writer takes rows. It commits
+            // `early`'s and answers that it takes rows, then says of `late`'s
+            // that it takes none: the second answer arrives first.
+            let (export, mut early_answer) = answered_export(&stager, 5);
+            unanswered_with(&mut early, &stager, vec![export]);
+            let (export, _late_answer) = answered_export(&stager, 7);
+            unanswered_with(&mut late, &stager, vec![export]);
+            late.answer_front(if refused {
+                not_committed(StagedBatchForm::Rows, "why".to_string())
+            } else {
+                Outcome::Committed {
+                    writer_takes_no_rows: true,
+                }
+            });
+            assert_eq!(early.stage_as(), StageBatchAs::Files, "after {how}");
+            early.answer_front(Outcome::Committed {
+                writer_takes_no_rows: false,
+            });
+            assert_eq!(
+                early_answer.try_recv(),
+                Ok(Ok(())),
+                "the older batch's export is stored all the same"
+            );
+            for lane in [&early, &late] {
+                assert_eq!(
+                    lane.stage_as(),
+                    StageBatchAs::Files,
+                    "the answer to a batch started before {how} does not undo it"
+                );
+            }
+            // A batch started since is answered after it.
+            let (export, _since_answer) = answered_export(&stager, 9);
+            unanswered_with(&mut early, &stager, vec![export]);
+            // And one more "takes none" heard after that batch started keeps
+            // the lanes on data files past its answer too.
+            let (export, _between_answer) = answered_export(&stager, 11);
+            unanswered_with(&mut late, &stager, vec![export]);
+            let (export, _again_answer) = answered_export(&stager, 13);
+            unanswered_with(&mut late, &stager, vec![export]);
+            late.answer_front(Outcome::Committed {
+                writer_takes_no_rows: true,
+            });
+            early.answer_front(Outcome::Committed {
+                writer_takes_no_rows: false,
+            });
+            assert_eq!(
+                early.stage_as(),
+                StageBatchAs::Files,
+                "a second \"takes none\" was heard since that batch started, after {how}"
+            );
+            // `late`'s last batch started before that second one too.
+            late.answer_front(Outcome::Committed {
+                writer_takes_no_rows: false,
+            });
+            assert_eq!(late.stage_as(), StageBatchAs::Files, "after {how}");
+            let (export, _last_answer) = answered_export(&stager, 15);
+            unanswered_with(&mut late, &stager, vec![export]);
+            late.answer_front(Outcome::Committed {
+                writer_takes_no_rows: false,
+            });
+            for lane in [&early, &late] {
+                assert_eq!(
+                    lane.stage_as(),
+                    StageBatchAs::EngineChoice,
+                    "the answer to a batch started after the last \"takes none\" returns the lanes to rows, after {how}"
+                );
+            }
+        }
+    }
+
     /// A writer's definite refusal of a batch that carried its rows fails no
     /// export: the batch's exports, and those of the slice's later batch,
-    /// wait first, in order, unanswered, for a new slice, and the lane stages
-    /// its batches as data files until one commits. The next batch takes
+    /// wait first, in order, unanswered, for a new slice, and every lane of
+    /// the dataset stages its batches as data files until a batch started
+    /// since commits, answered by a writer that does not say its table takes
+    /// no rows: the lanes send to one writer, so one answer serves them all.
+    /// The next batch takes
     /// them with what waited meanwhile, and its commit answers every export,
     /// once. A refused batch of files fails its exports.
     #[tokio::test]
@@ -1947,6 +2373,13 @@ mod tests {
         );
         assert_eq!((lane.generation, lane.next), (1, 1), "for a new slice");
         assert_eq!(lane.stage_as(), StageBatchAs::Files);
+        // Another lane of the dataset, which sent the writer nothing.
+        let other = idle_lane(&stager).await;
+        assert_eq!(
+            other.stage_as(),
+            StageBatchAs::Files,
+            "a lane of the dataset whose own batch was not the one refused"
+        );
         assert_eq!(lane.carried_rows_bound().await, None);
         for answer in [
             &mut first_answer,
@@ -1961,17 +2394,21 @@ mod tests {
             );
         }
 
-        let (exports, turn) = lane.take_batch(None).expect("the lane's next batch");
+        let TakenBatch { exports, turn, .. } =
+            lane.take_batch(None).expect("the lane's next batch");
         assert_eq!(taken(&exports), vec![10, 20, 30, 40]);
         let number = lane.next;
         lane.next += 1;
         lane.in_flight.push_back(InFlight {
             number,
             exports,
+            heard_none_taken: stager.rows_back_off.read().1,
             sending: tokio::spawn(std::future::pending()),
             _turn: turn,
         });
-        lane.answer_front(Outcome::Committed);
+        lane.answer_front(Outcome::Committed {
+            writer_takes_no_rows: false,
+        });
         for answer in [
             &mut first_answer,
             &mut second_answer,
@@ -1989,6 +2426,59 @@ mod tests {
             lane.stage_as(),
             StageBatchAs::EngineChoice,
             "once a batch commits the lane picks the form again"
+        );
+
+        // The same refusal from a writer that answers each commit with
+        // whether its table takes rows: the commits that say it takes none
+        // keep the lane on data files, so it does not stage a batch of rows
+        // for every batch of files that commits.
+        let (again, mut again_answer) = answered_export(&stager, 6);
+        unanswered_with(&mut lane, &stager, vec![again]);
+        lane.answer_front(not_committed(
+            StagedBatchForm::Rows,
+            "its writer refused it: the dataset's write buffer is behind its flushes".to_string(),
+        ));
+        assert_eq!(lane.stage_as(), StageBatchAs::Files);
+        for (commit, writer_takes_no_rows, form) in [
+            (1, true, StageBatchAs::Files),
+            (2, true, StageBatchAs::Files),
+            (3, false, StageBatchAs::EngineChoice),
+        ] {
+            let TakenBatch { exports, turn, .. } = lane
+                .take_batch(None)
+                .or_else(|| {
+                    let (export, _answer) = answered_export(&stager, 1);
+                    stager.queue(export);
+                    lane.take_batch(None)
+                })
+                .expect("the lane's next batch");
+            let number = lane.next;
+            lane.next += 1;
+            lane.in_flight.push_back(InFlight {
+                number,
+                exports,
+                heard_none_taken: stager.rows_back_off.read().1,
+                sending: tokio::spawn(std::future::pending()),
+                _turn: turn,
+            });
+            lane.answer_front(Outcome::Committed {
+                writer_takes_no_rows,
+            });
+            assert_eq!(
+                other.stage_as(),
+                form,
+                "another lane of the dataset, after commit {commit} of this one, answered with writer_takes_no_rows = {writer_takes_no_rows}"
+            );
+            assert_eq!(
+                lane.stage_as(),
+                form,
+                "after commit {commit}, answered with writer_takes_no_rows = {writer_takes_no_rows}"
+            );
+        }
+        assert_eq!(
+            again_answer.try_recv(),
+            Ok(Ok(())),
+            "the refused export is stored"
         );
 
         let (refused, mut refused_answer) = answered_export(&stager, 5);
@@ -2020,7 +2510,7 @@ mod tests {
             NEVER,
             send_until_definite(
                 df,
-                DatasetName::new("ev"),
+                DatasetName::new(&TableReference::bare("ev")),
                 OtlpSignal::Logs,
                 StagedBatch {
                     slice: "s".to_string(),
