@@ -3,13 +3,14 @@ duration: 10s
 description: >
   A folder on an FTP server returns the rows of every file below it, whichever way
   the server names what it lists and whether or not it gives a file's size in ASCII
-  mode. A link that leads nowhere does not hide the files beside it.
+  mode. Neither a link that leads nowhere nor a session the server ends hides any file.
 
 sources:
   # The user name picks how the server answers:
   # plain: NLST puts the directory in front of each name, and SIZE always works (vsftpd).
   # strict: SIZE is refused in ASCII, the type a session starts in (ProFTPD, pyftpdlib).
   # bare: NLST gives each name without its directory (pyftpdlib).
+  # brief: as plain, but the server ends a session that asks for a second folder.
   ftp:
     kind: docker
     image: docker.io/library/python:3.12-slim
@@ -27,7 +28,7 @@ sources:
         lock = threading.Condition()
 
         def serve(c):
-            f, user, binary, rest, pasv, slot, cwd = c.makefile("rb"), "", False, 0, None, None, ROOT
+            f, user, binary, rest, pasv, slot, cwd, listed = c.makefile("rb"), "", False, 0, None, None, ROOT, 0
             say = lambda s: c.sendall((s + "\r\n").encode())
             def release():
                 nonlocal pasv, slot
@@ -64,6 +65,8 @@ sources:
                         pasv.bind(("0.0.0.0", slot[0])); pasv.listen(1)
                         say(f"227 Entering Passive Mode (127,0,0,1,{slot[1] >> 8},{slot[1] & 255})")
                     elif cmd == "NLST":
+                        listed += 1
+                        if user == "brief" and listed > 1: say("421 Session limit reached"); break
                         if os.path.isdir(path):
                             pre = "" if user == "bare" or not arg else arg.rstrip("/") + "/"
                             send("".join(f"{pre}{n}\r\n" for n in sorted(os.listdir(path))).encode())
@@ -105,6 +108,9 @@ spicepod:
       name: bare
       params: { file_format: csv, ftp_user: bare, ftp_pass: pw, ftp_port: '${sources.ftp.port.2121}' }
     - from: ftp://127.0.0.1/orders/
+      name: brief
+      params: { file_format: csv, ftp_user: brief, ftp_pass: pw, ftp_port: '${sources.ftp.port.2121}' }
+    - from: ftp://127.0.0.1/orders/
       name: strict_loaded
       params: { file_format: csv, ftp_user: strict, ftp_pass: pw, ftp_port: '${sources.ftp.port.2121}' }
       acceleration: { enabled: true, engine: cayenne, refresh_mode: full }
@@ -123,6 +129,8 @@ steps:
   - query: SELECT count(*) AS n, sum(amount) AS s FROM strict
     expect: { rows: [['6', '210']] }
   - query: SELECT count(*) AS n, sum(amount) AS s FROM bare
+    expect: { rows: [['6', '210']] }
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM brief
     expect: { rows: [['6', '210']] }
   - query: SELECT count(*) AS n, sum(amount) AS s FROM strict_loaded
     expect: { rows: [['6', '210']] }

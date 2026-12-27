@@ -380,8 +380,9 @@ impl FTPObjectStore {
 
     /// List all files recursively using sequential directory traversal.
     ///
-    /// Every directory is listed on the same connection, one at a time. A failure can leave
-    /// that connection between replies, so the next directory then gets a new one.
+    /// Every directory is listed on the same connection, one at a time. The server may have
+    /// closed it since the last directory, so a directory that fails is tried once more on a
+    /// new one.
     async fn list_all_files(
         &self,
         location: Option<Path>,
@@ -393,7 +394,12 @@ impl FTPObjectStore {
         let mut client = self.inner.config.get_fresh_client().await?;
 
         while let Some(dir_path) = queue.pop_front() {
-            match Self::list_directory(&mut client, &dir_path).await {
+            let mut listed = Self::list_directory(&mut client, &dir_path).await;
+            if listed.is_err() {
+                client = self.inner.config.get_fresh_client().await?;
+                listed = Self::list_directory(&mut client, &dir_path).await;
+            }
+            match listed {
                 Ok(entries) => {
                     let (files, dirs) = process_directory_entries(&dir_path, entries);
                     results.extend(files);
@@ -401,7 +407,6 @@ impl FTPObjectStore {
                 }
                 Err(e) => {
                     tracing::warn!("Failed to list directory {dir_path}: {e}");
-                    client = self.inner.config.get_fresh_client().await?;
                 }
             }
         }
@@ -414,7 +419,8 @@ impl FTPObjectStore {
         &self,
         prefix: Option<&Path>,
     ) -> object_store::Result<ListResult> {
-        let mut conn = self.inner.get_connection().await?;
+        // Not a pooled connection: listing changes its working directory.
+        let mut conn = self.inner.config.get_fresh_client().await?;
         let prefix_str = prefix.map_or(String::new(), Path::to_string);
 
         let entries = Self::list_directory(&mut conn, &prefix_str).await?;
