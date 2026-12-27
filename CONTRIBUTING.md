@@ -187,31 +187,25 @@ Its manifests should allow custom builds where heavy dependencies are optional.
 Other workspace crates shouldn't include large features by default. This makes excluding features less error prone.
 Alternatively, crates that depend on those workspace crates need to set `default-features = false`.
 
-For example, to support a newly popular database called `newdb`, add it by default to `bin/Cargo.toml`:
-
-```diff
- [features]
--default = ["duckdb", "postgres", "mysql"]
-+default = ["duckdb", "postgres", "mysql", "newdb"]
-```
-
-Next, create the same feature in crates that implement a `newdb` connector or dataset:
+A capability is its own crate, not a feature of a library crate: `cfg(feature)` and `dep:` gates belong only in `spiced` and `spice`.
+For example, to support a newly popular database called `newdb`, add a `crates/data-connectors/connector-newdb` crate, then gate it from `spiced` in `bin/spiced/Cargo.toml`:
 
 ```toml
-newdb = ["runtime/newdb", "spicepod/newdb", "app/newdb"]
+[dependencies]
+connector-newdb = { path = "../../crates/data-connectors/connector-newdb", optional = true }
+
+[features]
+newdb = ["connector-newdb"]
 ```
 
-Include external dependencies optionally and with `dep:` prefix in `features`:
+To ship it in default builds, also add `"newdb"` to the `default` feature list; leave it out for an opt-in connector. Link it in `bin/spiced/src/lib.rs`:
 
-```toml
-newdb = [
-    "dep:newdb-tokio",
-    "db_connection_pool/newdb",
-    ...
-]
+```rust
+#[cfg(feature = "newdb")]
+use connector_newdb as _;
 ```
 
-Finally, tag code and module imports with `#[cfg(feature = "newdb")]`.
+Add the feature to the Makefile feature lists. [Adding a data connector](docs/EXTENSIBILITY.md#adding-a-data-connector) has the full steps.
 To build `spiced` with only `newdb` and some other desired features:
 
 ```console
