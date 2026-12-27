@@ -170,7 +170,7 @@ steps:
   - query: CREATE TABLE rw.analytics.bad (id INT UNIQUE)
     expect-error: "`UNIQUE` on column 'id' is not supported in a DuckLake catalog"
   - query: CREATE TABLE rw.analytics.bad (id INT, CHECK (id > 0))
-    expect-error: is not supported in a DuckLake catalog
+    expect-error: Check constraints are not currently supported
   - query: CREATE TABLE rw.analytics.bad (id INT, twice INT GENERATED ALWAYS AS (id * 2) STORED)
     expect-error: on column 'twice' is not supported in a DuckLake catalog
   - query: CREATE TABLE rw.analytics.bad (id INT DEFAULT 5)

@@ -16,6 +16,7 @@ limitations under the License.
 
 //! `CREATE` and `DROP` statements for the tables and schemas of a `DuckLake` catalog.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -58,6 +59,10 @@ fn ducklake_provider(provider: &dyn CatalogProvider) -> Option<&DuckLakeCatalogP
         .downcast_ref::<ComposedCatalogProvider>()
         .and_then(|composed| ducklake_provider(composed.external().as_ref()))
 }
+
+/// Schema metadata set by [`with_declared_columns`]. The handler creates no table without it,
+/// so a `CREATE TABLE` that reaches it another way, as `PREPARE` does, loses no clause.
+const DECLARED_COLUMNS: &str = "spice.ducklake.declared_columns";
 
 /// `plan`, with the time columns of a `CREATE TABLE` in a `DuckLake` catalog typed as the
 /// statement declares them. `DataFusion` reads `TIMESTAMP` and `TIME` as nanoseconds, which
@@ -121,7 +126,10 @@ pub(super) fn with_declared_columns(
             .collect();
         create.input = Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
             produce_one_row: false,
-            schema: Arc::new(DFSchema::try_from(Schema::new(fields))?),
+            schema: Arc::new(DFSchema::try_from(Schema::new_with_metadata(
+                fields,
+                HashMap::from([(DECLARED_COLUMNS.to_string(), String::new())]),
+            ))?),
         }));
     }
     Ok(LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(create)))
@@ -230,9 +238,18 @@ impl CatalogDdlHandler for DuckLakeDdlHandler {
         _session_state: &SessionState,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let unsupported = unsupported_clause(&params);
+        let declared = params
+            .arrow_schema
+            .metadata()
+            .contains_key(DECLARED_COLUMNS);
         let statement = Statement::CreateTable(Box::new(params));
         if let Some(clause) = unsupported {
             return Err(statement.refused(&not_supported(clause)));
+        }
+        if !declared {
+            return Err(
+                statement.refused("it cannot be prepared. Run the CREATE TABLE statement itself")
+            );
         }
         self.plan(statement, &catalog_list)
     }
