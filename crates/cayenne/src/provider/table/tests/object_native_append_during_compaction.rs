@@ -2159,6 +2159,56 @@ async fn a_replaced_provider_commits_no_maintenance() {
     assert_eq!(rows_after_reopen, expected, "the rows after a reopen");
 }
 
+/// As above, for a rewrite that has read its rows when the take-over closes the
+/// provider's maintenance, so its commit is what the catalog refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewrite_that_a_take_over_overtakes_commits_nothing() {
+    let placed = Arc::new(Placed::seeded("overtaken_rewrite_commits_nothing").await);
+    let (opened, mut replacement) = tokio::sync::oneshot::channel();
+    let overtaking = Arc::clone(&placed);
+    *placed.provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            // Unlike a reload, it does not wait for the rewrite to end.
+            let ctx = SessionContext::new();
+            let replacement = Placed::builder(
+                &overtaking.bucket,
+                &overtaking.data_url,
+                Arc::clone(&overtaking.provider.catalog),
+                &ctx,
+            )
+            .with_snapshot_dir_pins(overtaking.provider.snapshot_dir_pins())
+            .open(overtaking.name)
+            .await
+            .expect("open the replacement over the pins");
+            let snapshot = replacement.get_current_snapshot_id();
+            let _ = opened.send((replacement, snapshot));
+        })
+    }));
+    let rewritten = tokio::time::timeout(
+        Duration::from_secs(60),
+        placed.provider.force_full_compaction(),
+    )
+    .await
+    .expect("the overtaken rewrite ends");
+    let (replacement, snapshot_before) = replacement
+        .try_recv()
+        .expect("the rewrite reached its commit");
+    let error = rewritten.expect_err("the catalog refuses the rewrite's commit");
+    assert!(
+        error.to_string().contains(&format!(
+            "Table '{}' was reloaded while this change ran, so the change was not committed",
+            placed.name
+        )),
+        "{error}"
+    );
+    let expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    assert_eq!(sorted_rows(&replacement).await, expected, "the replacement");
+    replacement.quiesce().await;
+    let reopened = placed.reopen().await;
+    assert_eq!(reopened.get_current_snapshot_id(), snapshot_before);
+    assert_eq!(sorted_rows(&reopened).await, expected, "after a reopen");
+}
+
 /// A table without a primary key in `dir`, whose catalog is a `SQLite` file
 /// there, with no compaction it did not ask for. With `inline`, small writes
 /// stay inline, and its inline flush writes into the current snapshot's

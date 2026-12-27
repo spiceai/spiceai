@@ -54148,10 +54148,10 @@ impl CayenneTableProvider {
     /// instance stopped writing it.
     fn stopped_writing(&self) -> DataFusionError {
         if self.write_admission.is_replaced() {
-            return Error::WriteConflict {
-                table: self.table_metadata.table_name.clone(),
-            }
-            .into();
+            let source = CatalogError::TableReloaded {
+                table_name: self.table_metadata.table_name.clone(),
+            };
+            return Error::Catalog { source }.into();
         }
         DataFusionError::Execution(
             self.table_writes
