@@ -45,7 +45,7 @@ use secrecy::SecretString;
 use crate::hub::{Hub, HubConfig};
 use crate::location::RepoId;
 use crate::store::{HuggingFaceStore, store_url};
-use crate::{HuggingFace, PARAMETERS};
+use crate::{DataConnectorError, HuggingFace, PARAMETERS};
 use huggingface_hub::settings::{Environment, Token, TokenScope, TokenSource};
 
 const C1: &str = "1111111111111111111111111111111111111111";
@@ -94,6 +94,16 @@ struct Faults {
     /// API responses cut off half way through their body, by endpoint (`revision`, `tree`,
     /// `paths-info`).
     api_truncated: HashMap<&'static str, u32>,
+    /// How the CDN fails every read of a CSV header.
+    header_reads: Option<HeaderFault>,
+}
+
+#[derive(Clone, Copy)]
+enum HeaderFault {
+    /// Answered 503.
+    Refused,
+    /// Cut off half way through what is left of the body.
+    CutOff,
 }
 
 #[derive(Default)]
@@ -609,6 +619,17 @@ async fn cdn_handler(State(mock): State<Mock>, request: Request<Body>) -> Respon
             .expect("a well-formed response");
     }
     let full = ranged(&bytes, range.as_deref(), &[]);
+    // A header is read as the first `MAX_HEADER_BYTES`, and a resumed read keeps the end.
+    let header_end = format!("-{}", super::MAX_HEADER_BYTES - 1);
+    if range.is_some_and(|range| range.ends_with(&header_end)) {
+        match state.faults.header_reads {
+            Some(HeaderFault::Refused) => {
+                return response(StatusCode::SERVICE_UNAVAILABLE, &[], "busy");
+            }
+            Some(HeaderFault::CutOff) => return cut_off(full),
+            None => {}
+        }
+    }
     if state.faults.truncated > 0 {
         state.faults.truncated -= 1;
         return cut_off(full);
@@ -1182,6 +1203,57 @@ async fn a_glob_that_selects_nothing_fails_registration() {
         "{}",
         messages[1]
     );
+}
+
+/// Registers a CSV dataset while its header cannot be read, then once it can.
+async fn register_through_header_fault(repo: &str, fault: HeaderFault) {
+    let mock = Mock::start().await;
+    // Longer than the halves a cut-off download delivers over every attempt.
+    let long_name = "n".repeat(4_000);
+    let file = File {
+        bytes: Bytes::from(format!("id,{long_name}\n1,a\n")),
+        lfs: true,
+    };
+    mock.commit(repo, C1, vec![("t.csv", file)]);
+    mock.branch(repo, "main", C1);
+    mock.0.lock().faults.header_reads = Some(fault);
+    let connector = connector(&mock, None, &[]);
+    let dataset = DatasetSpec::new(
+        format!("hf://datasets/{repo}/t.csv"),
+        TableReference::bare("t"),
+    );
+    let error = connector
+        .table(&dataset, &unbounded_pool())
+        .await
+        .expect_err("the header cannot be read");
+    assert!(
+        matches!(error, DataConnectorError::UnableToConnectInternal { .. }) && error.is_retriable(),
+        "{error:?}"
+    );
+
+    mock.0.lock().faults.header_reads = None;
+    let ctx = session();
+    ctx.register_table(
+        "t",
+        connector
+            .table(&dataset, &unbounded_pool())
+            .await
+            .expect("registers once the header can be read"),
+    )
+    .expect("registered");
+    assert_eq!(names(&ctx, "SELECT id FROM t").await, ["1"]);
+}
+
+/// An outage while a CSV header is checked says nothing about the file's columns, so it is
+/// retried like any other outage, not reported as an invalid configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_header_read_is_retried() {
+    register_through_header_fault("o/refused", HeaderFault::Refused).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_read_that_breaks_off_is_retried() {
+    register_through_header_fault("o/brokenoff", HeaderFault::CutOff).await;
 }
 
 /// A glob infers its schema from a file it selects, not from any file in its folder.

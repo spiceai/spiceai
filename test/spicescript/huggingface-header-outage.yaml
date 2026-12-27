@@ -1,0 +1,63 @@
+name: huggingface-header-outage
+duration: 10s
+description: >
+  Spice reads the header of each CSV file of a Hugging Face dataset before it
+  loads the dataset. When the Hub answers 503 to those reads alone, the dataset
+  loads once the Hub answers again: an outage is not a configuration error,
+  which would leave the dataset unloaded until a restart.
+
+sources:
+  hub: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: huggingface-header-outage
+  datasets:
+    - from: hf://datasets/o/csv/t.csv
+      name: t
+      params: { hf_endpoint: '${sources.hub.url}', hf_token: hf_test }
+
+steps:
+  - source-exec:
+      hub:
+        - |
+          path: /api/datasets/o/csv/revision/main
+          headers: { content-type: application/json }
+          body: '{"sha": "1111111111111111111111111111111111111111", "lastModified": "2026-01-01T00:00:00.000Z"}'
+        - |
+          path: /api/datasets/o/csv/paths-info/1111111111111111111111111111111111111111
+          method: POST
+          headers: { content-type: application/json }
+          body: '[{"type":"file","path":"t.csv","size":16,"oid":"2222222222222222222222222222222222222222"}]'
+        - |
+          path: /datasets/o/csv/resolve/1111111111111111111111111111111111111111/t.csv
+          body: "id,name\n1,a\n2,b\n"
+        - |
+          path: /datasets/o/csv/resolve/1111111111111111111111111111111111111111/t.csv
+          status: 206
+          headers-match: { range: bytes=0-0 }
+          headers: { content-range: bytes 0-0/16 }
+          body: i
+        - |
+          path: /datasets/o/csv/resolve/1111111111111111111111111111111111111111/t.csv
+          status: 206
+          headers-match: { range: bytes=0-1048575 }
+          headers: { content-range: bytes 0-15/16 }
+          body: "id,name\n1,a\n2,b\n"
+        # The five attempts of one read.
+        - |
+          path: /datasets/o/csv/resolve/1111111111111111111111111111111111111111/t.csv
+          status: 503
+          headers-match: { range: bytes=0-1048575 }
+          times: 5
+  - start: { ready: false }
+  - query: SELECT id, name FROM t ORDER BY id
+    eventually: 30s
+    expect:
+      rows:
+        - ['1', a]
+        - ['2', b]
+  - assert-log:
+      contains:
+        - "Cannot connect to the dataset t \\(hf\\)\\. .*HTTP 503 for dataset 'o/csv' after 5 attempt"

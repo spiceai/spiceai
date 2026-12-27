@@ -118,6 +118,25 @@ enum ColumnsError {
         file: String,
         reason: String,
     },
+
+    /// The Hub did not give the header, so nothing is known about the file's columns.
+    #[snafu(display(
+        "Failed to read the header of '{file}' of Hugging Face dataset '{repo}' at commit {commit}, so its columns cannot be checked against the dataset's: {source}"
+    ))]
+    Unavailable {
+        repo: location::RepoId,
+        commit: String,
+        file: String,
+        source: object_store::Error,
+    },
+}
+
+/// Why the header of a CSV or TSV file is not known.
+enum HeaderError {
+    /// The file could not be read.
+    Read(object_store::Error),
+    /// The file was read, and holds no header the CSV reader accepts.
+    Malformed(String),
 }
 
 static PARAMETERS: LazyLock<Vec<ParameterSpec>> = LazyLock::new(|| {
@@ -390,13 +409,20 @@ impl HuggingFace {
                     options: csv.options().clone(),
                     columns: column_names(template.file_schema()),
                 };
-                check.verify(&commit.sha, &files).await.map_err(|error| {
-                    DataConnectorError::InvalidConfigurationNoSource {
-                        dataconnector: CONNECTOR_NAME.to_string(),
-                        connector_component: ConnectorComponent::from(dataset),
-                        message: error.to_string(),
-                    }
-                })?;
+                check
+                    .verify(&commit.sha, &files)
+                    .await
+                    .map_err(|error| match *error {
+                        // As when any other read of the files fails, so an outage is retried.
+                        ColumnsError::Unavailable { source, .. } => {
+                            listing.handle_object_store_error(dataset, source)
+                        }
+                        error => DataConnectorError::InvalidConfigurationNoSource {
+                            dataconnector: CONNECTOR_NAME.to_string(),
+                            connector_component: ConnectorComponent::from(dataset),
+                            message: error.to_string(),
+                        },
+                    })?;
                 Some(check.into_commit_check())
             }
             None => None,
@@ -764,7 +790,7 @@ impl PositionalCheck {
             // Without a header every file is positional by definition: nothing to compare.
             return Ok(());
         }
-        let headers: Vec<(String, Result<Vec<String>, String>)> =
+        let headers: Vec<(String, Result<Vec<String>, HeaderError>)> =
             futures::stream::iter(files.iter().cloned())
                 .map(|file| async move {
                     let header = self.header(commit, &file).await;
@@ -774,12 +800,23 @@ impl PositionalCheck {
                 .collect()
                 .await;
         for (file, header) in headers {
-            let found = header.map_err(|reason| {
-                Box::new(ColumnsError::Unreadable {
-                    repo: self.location.repo().clone(),
-                    commit: commit.to_string(),
-                    file: file.clone(),
-                    reason,
+            let found = header.map_err(|error| {
+                let repo = self.location.repo().clone();
+                let commit = commit.to_string();
+                let file = file.clone();
+                Box::new(match error {
+                    HeaderError::Read(source) => ColumnsError::Unavailable {
+                        repo,
+                        commit,
+                        file,
+                        source,
+                    },
+                    HeaderError::Malformed(reason) => ColumnsError::Unreadable {
+                        repo,
+                        commit,
+                        file,
+                        reason,
+                    },
                 })
             })?;
             if found != self.columns {
@@ -796,14 +833,14 @@ impl PositionalCheck {
     }
 
     /// The column names in the header of `file` at `commit`.
-    async fn header(&self, commit: &str, file: &str) -> Result<Vec<String>, String> {
+    async fn header(&self, commit: &str, file: &str) -> Result<Vec<String>, HeaderError> {
         let repo = self.location.repo();
         let path = object_store::path::Path::parse(format!(
             "{}/{}@{commit}/{file}",
             repo.owner(),
             repo.name()
         ))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| HeaderError::Malformed(e.to_string()))?;
         let read = self
             .store
             .get_opts(
@@ -814,17 +851,35 @@ impl PositionalCheck {
                 },
             )
             .await
-            .map_err(|e| e.to_string())?;
-        let stream = read.into_stream().map_err(DataFusionError::from).boxed();
+            .map_err(HeaderError::Read)?;
+        // A download that breaks off reaches `first_record` as a decoding error, so the
+        // download's own error is kept here.
+        let broken_off = Arc::new(Mutex::new(None));
+        let stream = read
+            .into_stream()
+            .map_err({
+                let broken_off = Arc::clone(&broken_off);
+                move |error| {
+                    let reported = DataFusionError::External(error.to_string().into());
+                    *broken_off.lock() = Some(error);
+                    reported
+                }
+            })
+            .boxed();
         let decoded = FileCompressionType::from(self.options.compression)
             .convert_stream(stream)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| HeaderError::Malformed(e.to_string()))?;
         let scanner = RecordScanner::new(
             self.options.quote,
             self.options.escape,
             self.options.terminator,
         );
-        let bytes = first_record(decoded, scanner).await?;
+        let bytes = first_record(decoded, scanner).await.map_err(|reason| {
+            match broken_off.lock().take() {
+                Some(error) => HeaderError::Read(error),
+                None => HeaderError::Malformed(reason),
+            }
+        })?;
         let mut format = datafusion::arrow::csv::reader::Format::default()
             .with_header(true)
             .with_delimiter(self.options.delimiter)
@@ -837,7 +892,7 @@ impl PositionalCheck {
         }
         let (schema, _) = format
             .infer_schema(std::io::Cursor::new(bytes), Some(0))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| HeaderError::Malformed(e.to_string()))?;
         Ok(column_names(&Arc::new(schema)))
     }
 

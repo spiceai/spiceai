@@ -840,15 +840,14 @@ impl TableProvider for LocationPruningListingTable {
                 continue;
             }
 
+            let path = Path::from(url.path().trim_start_matches('/'));
             if self
                 .selection
                 .as_ref()
-                .is_some_and(|selection| !selection.selects(location_listing.prefix()))
+                .is_some_and(|selection| !selection.selects(&path))
             {
                 continue;
             }
-
-            let path = Path::from(url.path().trim_start_matches('/'));
 
             let meta = match self.object_store.head(&path).await {
                 Ok(m) => m,
