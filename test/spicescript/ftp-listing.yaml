@@ -67,7 +67,10 @@ sources:
                             pre = "" if user == "bare" or not arg else arg.rstrip("/") + "/"
                             send("".join(f"{pre}{n}\r\n" for n in sorted(os.listdir(path))).encode())
                         elif os.path.exists(path): send(((os.path.basename(arg) if user == "bare" else arg) + "\r\n").encode())
-                        else: release(); say("550 No such file or directory")
+                        else:
+                            # Take the client's data connection before another session can have
+                            # the port: Docker's proxy may deliver it late.
+                            pasv.accept()[0].close(); release(); say("550 No such file or directory")
                     elif cmd in ("SIZE", "MDTM", "RETR") and not os.path.isfile(path): say("550 Not a regular file")
                     elif cmd == "SIZE":
                         say("550 SIZE not allowed in ASCII mode" if user == "strict" and not binary else f"213 {os.path.getsize(path)}")

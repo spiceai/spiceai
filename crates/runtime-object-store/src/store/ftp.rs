@@ -428,6 +428,7 @@ fn listing_error(path: &str, error: &FtpError) -> object_store::Error {
 /// `read_to_eof` is set when the range ends at the file size. Such a download is read
 /// to end of file and finished: the server's completion reply is read, and a reply
 /// other than success fails the read, because the bytes received may be truncated.
+/// So does a download that ends before `read_size` bytes, even when the server reports success.
 /// A range that ends before the file does is aborted with `ABOR` once `read_size` bytes
 /// have arrived; those bytes already hold the whole range, so a failed abort is only
 /// logged. So is a download that turns out longer than `read_size` (the file grew after
@@ -489,6 +490,12 @@ async fn read_ftp_data(
                     ),
                 ));
             }
+        }
+        if total < read_size {
+            return Err(generic_error(
+                STORE_NAME,
+                format!("reading '{location}': got {total} of {read_size} bytes"),
+            ));
         }
     } else {
         match tokio::time::timeout(reply_timeout, client.abort(stream)).await {
@@ -883,6 +890,27 @@ mod tests {
         );
         // No `REST` from offset 0, and no `ABOR`: the completion reply is read instead.
         assert_eq!(commands, ["USER", "PASS", "TYPE", "PASV", "RETR"]);
+    }
+
+    #[tokio::test]
+    async fn read_fails_when_the_server_sends_fewer_bytes_than_the_file_has() {
+        for sent in [0, 4_000] {
+            let (result, _) = read_from_scripted_server(
+                file_bytes(sent),
+                "226 transfer complete",
+                0,
+                10_000,
+                true,
+            )
+            .await;
+            let error = result.expect_err("a short download must not pass for the whole file");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("got {sent} of 10000 bytes")),
+                "the error says how much arrived: {error}"
+            );
+        }
     }
 
     #[tokio::test]
