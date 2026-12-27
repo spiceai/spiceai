@@ -133,12 +133,12 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "schema '{schema_name}' still holds {count} tables or views. Drop them first"
+        "schema '{schema_name}' is not empty: it holds {count} table(s) or view(s). Drop them first"
     ))]
     SchemaHasTables { schema_name: String, count: usize },
 
     #[snafu(display(
-        "column '{column}' has type {data_type}, which DuckLake cannot store. Declare it with another type"
+        "column '{column}' has type {data_type}, which Spice cannot create in a DuckLake table. Declare another type, or create the table with DuckDB"
     ))]
     UnsupportedColumnType { column: String, data_type: DataType },
 }
@@ -560,8 +560,8 @@ fn literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-/// The `DuckDB` type of a column that `CREATE TABLE` declares, or `None` for a type a
-/// `DuckLake` table cannot hold. `TIMESTAMP` and `TIME`, which `DataFusion` reads as
+/// The `DuckDB` type of a column that `CREATE TABLE` declares, or `None` for a type
+/// that has no equal in a `DuckLake` table. `TIMESTAMP` and `TIME`, which `DataFusion` reads as
 /// nanoseconds, are `DuckDB`'s types of those names, which hold microseconds.
 fn column_type_sql(data_type: &DataType) -> Option<String> {
     let name = match data_type {
@@ -589,16 +589,6 @@ fn column_type_sql(data_type: &DataType) -> Option<String> {
         }
         DataType::List(item) | DataType::LargeList(item) => {
             return column_type_sql(item.data_type()).map(|item| format!("{item}[]"));
-        }
-        DataType::Struct(fields) => {
-            let fields = fields
-                .iter()
-                .map(|field| {
-                    column_type_sql(field.data_type())
-                        .map(|sql_type| format!("{} {sql_type}", quoted(field.name())))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            return Some(format!("STRUCT({})", fields.join(", ")));
         }
         _ => return None,
     };

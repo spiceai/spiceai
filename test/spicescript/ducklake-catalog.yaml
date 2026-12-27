@@ -183,7 +183,7 @@ steps:
   - query: DROP TABLE rw.main.item_totals
     expect-error: is of type View
   - query: DROP SCHEMA rw.analytics
-    expect-error: schema 'analytics' still holds 1 tables or views
+    expect-error: schema 'analytics' is not empty
   - query: DROP SCHEMA rw.analytics CASCADE
     expect-error: CASCADE is not supported in a DuckLake catalog
   - source-query:
