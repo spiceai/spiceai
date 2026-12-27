@@ -56,6 +56,7 @@ use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::expr::BoundExpression;
+use vortex::expr::and_collect;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
 use vortex::io::InstrumentedReadAt;
@@ -87,6 +88,7 @@ use crate::persistent::conjunct_evaluator::FileConjunctEvaluator;
 use crate::persistent::deferred_projection::DeferredProjectionReader;
 use crate::persistent::format::file_with_footer_bounds_for_pruning;
 use crate::persistent::key_blocks;
+use crate::persistent::live_filter;
 use crate::persistent::proven_true::FileFacts;
 use crate::persistent::proven_true::ProvenTrue;
 use crate::persistent::reader::VortexReaderFactory;
@@ -509,6 +511,7 @@ impl FileOpener for VortexOpener {
             // still engages under position-delete scans. Filters Vortex can't translate
             // (`skipped_dynamic`) are dropped here but still feed the coarser per-file
             // `FilePruner`/`PrunableStream` above.
+            let mut followed = Vec::new();
             let filter = filter
                 .and_then(|f| {
                     // Verify that all filters we've accepted from DataFusion get pushed down.
@@ -521,6 +524,7 @@ impl FileOpener for VortexOpener {
                         pushed_from_dynamic,
                         unpushed,
                         skipped_dynamic,
+                        dynamic_filters,
                     } = match split_vortex_pushdown_conjuncts(
                         expr_convertor.as_ref(),
                         &f,
@@ -569,16 +573,22 @@ impl FileOpener for VortexOpener {
                             Err(err) => return Some(Err(err)),
                         };
                     }
+                    followed = dynamic_filters
+                        .iter()
+                        .flat_map(|dynamic_filter| {
+                            live_filter::conjuncts(&expr_convertor, dynamic_filter, &this_file_schema)
+                        })
+                        .collect();
                     match make_vortex_predicate(expr_convertor.as_ref(), &pushed) {
                         Ok(predicate) => predicate.map(Ok),
                         Err(err) => Some(Err(err)),
                     }
                 })
                 .transpose()?;
-            // The scan takes the filter bound to the file's type; a point read splits
-            // and optimizes the unbound filter before binding each conjunct.
-            let bound_filter = filter
-                .as_ref()
+            // The scan takes the filter bound to the file's type, and with it each dynamic
+            // filter to follow; a point read splits and optimizes the unbound filter before
+            // binding each conjunct, and takes what a dynamic filter said at the open.
+            let bound_filter = and_collect(filter.iter().cloned().chain(followed))
                 .map(|predicate| predicate.bind(vxf.dtype()))
                 .transpose()
                 .map_err(|e| exec_datafusion_err!("Failed to bind the Vortex filter to the file's type: {e}"))?;
@@ -1097,6 +1107,8 @@ struct PushdownConjuncts {
     pushed_from_dynamic: Vec<bool>,
     unpushed: Vec<PhysicalExprRef>,
     skipped_dynamic: Vec<PhysicalExprRef>,
+    /// The dynamic filters themselves, which the scan follows while it reads the file.
+    dynamic_filters: Vec<PhysicalExprRef>,
 }
 
 fn split_vortex_pushdown_conjuncts(
@@ -1109,6 +1121,7 @@ fn split_vortex_pushdown_conjuncts(
         pushed_from_dynamic: Vec::new(),
         unpushed: Vec::new(),
         skipped_dynamic: Vec::new(),
+        dynamic_filters: Vec::new(),
     };
 
     for conjunct in split_conjunction(expr).into_iter().cloned() {
@@ -1126,6 +1139,7 @@ fn collect_vortex_pushdown_conjunct(
     conjuncts: &mut PushdownConjuncts,
 ) -> DFResult<()> {
     if let Some(dynamic_filter) = expr.downcast_ref::<df_expr::DynamicFilterPhysicalExpr>() {
+        conjuncts.dynamic_filters.push(Arc::clone(&expr));
         let current = match dynamic_filter.current() {
             Ok(current) => current,
             Err(err) => {
@@ -1175,7 +1189,7 @@ fn collect_vortex_pushdown_conjunct(
 ///
 /// `None` when an alternative does not restrict the column, and when the disjunction is the
 /// bound already.
-fn implied_single_column_bound(expr: &PhysicalExprRef) -> Option<PhysicalExprRef> {
+pub(super) fn implied_single_column_bound(expr: &PhysicalExprRef) -> Option<PhysicalExprRef> {
     let alternatives = split_disjunction(expr);
     if alternatives.len() < 2 {
         return None;
@@ -3235,6 +3249,95 @@ mod tests {
             .update(current)
             .expect("dynamic filter update should succeed");
         dynamic_filter as PhysicalExprRef
+    }
+
+    /// A dynamic filter that says nothing when a file is opened and gets its threshold before
+    /// the file is read. The scan reads the file by that threshold, where a filter read once at
+    /// the open passes on every row.
+    #[tokio::test]
+    async fn a_threshold_set_after_a_files_open_filters_its_rows() -> anyhow::Result<()> {
+        use datafusion::logical_expr::lit as df_lit;
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_datasource::file::FileSource;
+        use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
+        use datafusion_execution::object_store::ObjectStoreUrl;
+
+        use crate::VortexSource;
+
+        let batch = record_batch!(
+            (
+                "d",
+                Int64,
+                vec![Some(1), Some(9), Some(5), Some(5), Some(7), Some(5)]
+            ),
+            (
+                "t",
+                Utf8,
+                vec![
+                    Some("a"),
+                    Some("b"),
+                    Some("c"),
+                    Some("x"),
+                    Some("d"),
+                    Some("k")
+                ]
+            )
+        )
+        .expect("top-K test batch should build");
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file_path = "/path/top_k.vortex";
+        let data_size =
+            write_arrow_to_vortex(Arc::clone(&object_store), file_path, batch.clone()).await?;
+        let schema = batch.schema();
+
+        let top_k = Arc::new(df_expr::DynamicFilterPhysicalExpr::new(
+            vec![
+                Arc::new(df_expr::Column::new("d", 0)) as PhysicalExprRef,
+                Arc::new(df_expr::Column::new("t", 1)) as PhysicalExprRef,
+            ],
+            Arc::new(df_expr::Literal::new(ScalarValue::Boolean(Some(true)))),
+        ));
+        let planned = VortexSource::new(
+            TableSchema::builder(Arc::clone(&schema)).build(),
+            SESSION.clone(),
+        )
+        .try_pushdown_filters(
+            vec![Arc::clone(&top_k) as PhysicalExprRef],
+            &ConfigOptions::default(),
+        )?;
+        let source = planned
+            .updated_node
+            .expect("pushing a filter should update the source")
+            .with_batch_size(100);
+        let file = PartitionedFile::new(file_path.to_string(), data_size);
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::parse("memory:///")?, Arc::clone(&source))
+                .with_file(file.clone())
+                .build();
+        let opened = source
+            .create_file_opener(Arc::clone(&object_store), &config, 0)?
+            .open(file)?
+            .await?;
+
+        // `ORDER BY d DESC, t LIMIT k` with the threshold (5, "m").
+        let tied = col("d").eq(df_lit(5_i64));
+        top_k.update(logical2physical(
+            &col("d")
+                .is_null()
+                .or(col("d").gt(df_lit(5_i64)))
+                .or(tied.and(col("t").lt(df_lit("m")))),
+            &schema,
+        ))?;
+
+        let batches = opened.try_collect::<Vec<_>>().await?;
+        let read = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
+        let expected = record_batch!(
+            ("d", Int64, vec![Some(9), Some(5), Some(7), Some(5)]),
+            ("t", Utf8, vec![Some("b"), Some("c"), Some("d"), Some("k")])
+        )
+        .expect("expected rows should build");
+        assert_eq!(read, expected);
+        Ok(())
     }
 
     /// A hash-join dynamic filter on a partition column, scanned through the

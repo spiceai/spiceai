@@ -13,6 +13,7 @@ mod deferred_projection;
 mod encode_lease;
 mod format;
 mod key_blocks;
+mod live_filter;
 pub mod metrics;
 mod opener;
 mod proven_true;
