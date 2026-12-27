@@ -18,7 +18,7 @@ use app::App;
 use data_connector_api::ConnectorContext;
 use data_connector_api::listing::{
     LISTING_TABLE_PARAMETERS, ListingTableConnector, ObjectVersionType, build_fragments,
-    object_store_timeout_message,
+    credentials_can_explain, object_store_failure, object_store_timeout_message,
 };
 use data_connector_api::parameters::{Validator, gcs::GcsAuthValidator};
 use data_connector_api::{
@@ -265,6 +265,8 @@ impl ListingTableConnector for GoogleCloudStorage {
                     };
                 }
 
+                let credentials_can_explain =
+                    credentials_can_explain(object_store_failure(source.as_ref()));
                 let source = self.params.redact_error_source(source);
                 let has_service_account_path = self
                     .params
@@ -285,7 +287,8 @@ impl ListingTableConnector for GoogleCloudStorage {
                     .ok()
                     .is_some_and(|v| v.eq_ignore_ascii_case("true"));
 
-                if has_service_account_path || has_service_account_key {
+                if credentials_can_explain && (has_service_account_path || has_service_account_key)
+                {
                     let err = Error::ServiceAccountAuthenticationFailed { source };
                     DataConnectorError::InvalidConfiguration {
                         dataconnector: format!("{self}"),
@@ -293,7 +296,7 @@ impl ListingTableConnector for GoogleCloudStorage {
                         connector_component: ConnectorComponent::from(dataset),
                         source: err.into(),
                     }
-                } else if has_application_default_credentials {
+                } else if credentials_can_explain && has_application_default_credentials {
                     let err = Error::ApplicationDefaultCredentialsAuthenticationFailed { source };
                     DataConnectorError::InvalidConfiguration {
                         dataconnector: format!("{self}"),

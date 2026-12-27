@@ -461,8 +461,13 @@ impl ListingTableConnector for S3 {
                     };
                 }
 
+                let credentials_can_explain = listing::credentials_can_explain(
+                    listing::object_store_failure(source.as_ref()),
+                );
                 let source = self.params.redact_error_source(source);
-                if self.params.get("auth").expose().ok() == Some("iam_role") {
+                if credentials_can_explain
+                    && self.params.get("auth").expose().ok() == Some("iam_role")
+                {
                     let err = Error::InvalidIAMRoleAuthentication { source };
 
                     DataConnectorError::InvalidConfiguration {
