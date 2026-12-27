@@ -5007,7 +5007,7 @@ mod tests {
             let kind = format!("{time} (scale {scale:?})");
             let schema = Arc::new(Schema::new(vec![
                 Field::new("id", DataType::Int64, false),
-                Field::new("time", time.clone(), true),
+                Field::new("time", time, true),
             ]));
             let written_at = |now_nanos: i64| {
                 let keep = crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
