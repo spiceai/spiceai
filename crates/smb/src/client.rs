@@ -24,7 +24,7 @@ use std::time::Duration;
 use bytes::{Buf, BufMut, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::auth;
 use crate::crypto;
@@ -89,8 +89,102 @@ pub struct SmbClient {
     read_timeout: Duration,
     client_guid: [u8; 16],
     signing_key: Option<[u8; 16]>,
-    /// Set on read timeout — connection framing is desynchronized.
+    /// Set when an exchange did not run to its end: the connection is closed, or
+    /// a response may still be on its way that the next request would read.
     poisoned: AtomicBool,
+}
+
+/// One use of the connection: requests sent, then their responses received.
+///
+/// Dropped before [`Exchange::complete`], by an error or by a caller that stops
+/// waiting (a cancelled query), it poisons the connection, so no later request
+/// reads a response meant for this one.
+struct Exchange<'a> {
+    client: &'a SmbClient,
+    stream: MutexGuard<'a, TcpStream>,
+    completed: bool,
+}
+
+impl Drop for Exchange<'_> {
+    fn drop(&mut self) {
+        // Runs before `stream` unlocks, so the next holder sees the flag.
+        if !self.completed {
+            self.client.poisoned.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Exchange<'_> {
+    async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
+        self.stream
+            .write_all(packet)
+            .await
+            .map_err(|e| connection_lost(&e))
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush().await.map_err(|e| connection_lost(&e))
+    }
+
+    async fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        match tokio::time::timeout(self.client.read_timeout, self.stream.read_exact(buf)).await {
+            Ok(result) => result.map(|_| ()).map_err(|e| connection_lost(&e)),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "SMB server read timed out; connection poisoned",
+            )),
+        }
+    }
+
+    /// The next message from the server, without its `NetBIOS` length.
+    async fn receive(&mut self) -> io::Result<Vec<u8>> {
+        let mut len_buf = [0u8; 4];
+        self.read_exact(&mut len_buf).await?;
+        let msg_len = u32::from_be_bytes(len_buf) as usize;
+        if !(SMB2_HEADER_SIZE..=16 * 1024 * 1024).contains(&msg_len) {
+            tracing::warn!(target: "smb", "invalid message length: {msg_len}");
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid SMB2 message length: {msg_len}"),
+            ));
+        }
+        let mut msg = vec![0u8; msg_len];
+        self.read_exact(&mut msg).await?;
+        Ok(msg)
+    }
+
+    /// Every response has arrived: the connection can take the next request.
+    fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+/// Whether `err` says the connection, or the session on it, ended. The request
+/// can be sent again on another connection.
+pub(crate) fn is_connection_lost(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::ConnectionAborted
+}
+
+fn connection_lost(err: &io::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        format!("the SMB server closed the connection: {err}"),
+    )
+}
+
+/// Fail when `status` says the server dropped the session or the share connection.
+/// The reply can be unsigned, because the session its key belongs to is gone.
+fn ensure_session(status: u32) -> io::Result<()> {
+    match status {
+        0xC000_00C9 // STATUS_NETWORK_NAME_DELETED
+        | 0xC000_0203 // STATUS_USER_SESSION_DELETED
+        | 0xC000_035C // STATUS_NETWORK_SESSION_EXPIRED
+        => Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            format!("the SMB server ended the session: status=0x{status:08X}"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 impl SmbClient {
@@ -132,46 +226,30 @@ impl SmbClient {
         Ok(Arc::new(client))
     }
 
-    /// Whether this connection has been poisoned by a timeout.
+    /// Whether this connection can no longer be used.
     #[must_use]
     pub fn is_poisoned(&self) -> bool {
         self.poisoned.load(Ordering::Relaxed)
-    }
-
-    /// Mark the connection as poisoned. Used when an early-exit error path
-    /// leaves unread response frames in the TCP stream — subsequent
-    /// operations would otherwise read those stale frames and corrupt
-    /// request/response framing.
-    fn poison(&self) {
-        self.poisoned.store(true, Ordering::Relaxed);
     }
 
     fn next_message_id(&self) -> u64 {
         self.message_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Read exactly `buf.len()` bytes from the stream with a timeout.
-    ///
-    /// On timeout the stream framing is desynchronized, so we poison the
-    /// connection (all future operations fail fast) and drop the underlying
-    /// socket to fully close both halves.
-    async fn read_exact_timeout(&self, stream: &mut TcpStream, buf: &mut [u8]) -> io::Result<()> {
-        if self.poisoned.load(Ordering::Relaxed) {
+    /// Take the connection for one exchange.
+    async fn exchange(&self) -> io::Result<Exchange<'_>> {
+        let stream = self.stream.lock().await;
+        if self.is_poisoned() {
             return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "SMB connection poisoned by previous timeout",
+                io::ErrorKind::ConnectionAborted,
+                "the SMB connection was closed by an earlier failure",
             ));
         }
-        if let Ok(result) = tokio::time::timeout(self.read_timeout, stream.read_exact(buf)).await {
-            result.map(|_| ())
-        } else {
-            self.poisoned.store(true, Ordering::Relaxed);
-            let _ = stream.shutdown().await;
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "SMB server read timed out; connection poisoned",
-            ))
-        }
+        Ok(Exchange {
+            client: self,
+            stream,
+            completed: false,
+        })
     }
 
     async fn send_recv_raw(&self, packet: &mut [u8]) -> io::Result<(Header, Vec<u8>, Vec<u8>)> {
@@ -184,29 +262,17 @@ impl SmbClient {
     }
 
     async fn send_recv_inner(&self, packet: &mut [u8]) -> io::Result<(Header, Vec<u8>, Vec<u8>)> {
-        let mut stream = self.stream.lock().await;
+        let sent = Header::decode(&packet[4..]).map(|header| header.message_id);
+        let mut exchange = self.exchange().await?;
 
         if let Some(ref key) = self.signing_key {
             sign_packet(packet, key);
         }
-        stream.write_all(packet).await?;
-        stream.flush().await?;
+        exchange.send(packet).await?;
+        exchange.flush().await?;
 
         loop {
-            let mut len_buf = [0u8; 4];
-            self.read_exact_timeout(&mut stream, &mut len_buf).await?;
-            let msg_len = u32::from_be_bytes(len_buf) as usize;
-
-            if !(SMB2_HEADER_SIZE..=16 * 1024 * 1024).contains(&msg_len) {
-                tracing::warn!(target: "smb", "invalid message length: {msg_len}");
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid SMB2 message length: {msg_len}"),
-                ));
-            }
-
-            let mut msg = vec![0u8; msg_len];
-            self.read_exact_timeout(&mut stream, &mut msg).await?;
+            let mut msg = exchange.receive().await?;
 
             let header = Header::decode(&msg).ok_or_else(|| {
                 tracing::warn!(target: "smb", "invalid header");
@@ -217,27 +283,24 @@ impl SmbClient {
             if header.status == STATUS_PENDING {
                 continue;
             }
+            ensure_session(header.status)?;
 
             // Verify the server-side signature once signing is established.
             // Per [MS-SMB2] §3.2.5.1.3, after auth completes every signed
             // request must be answered with a signed response, and the
             // client MUST verify the CMAC. Without this verification, a
             // MITM or corrupted proxy can tamper with reads, metadata, and
-            // directory listings even after signing is negotiated. We poison
-            // and tear down the connection on any mismatch so subsequent
-            // operations can't read attacker-controlled bytes.
+            // directory listings even after signing is negotiated. Any
+            // mismatch ends the exchange, which closes the connection to
+            // later requests, so none reads attacker-controlled bytes.
             if let Some(ref key) = self.signing_key {
                 if header.flags & SMB2_FLAGS_SIGNED == 0 {
-                    self.poison();
-                    let _ = stream.shutdown().await;
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "SMB2 response missing signature after signing established",
                     ));
                 }
                 if !verify_signature(&mut msg, key) {
-                    self.poison();
-                    let _ = stream.shutdown().await;
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "SMB2 response signature verification failed",
@@ -245,6 +308,17 @@ impl SmbClient {
                 }
             }
 
+            if sent != Some(header.message_id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "SMB2 response to message {} arrived in place of the one to {sent:?}",
+                        header.message_id
+                    ),
+                ));
+            }
+
+            exchange.complete();
             let body = msg[SMB2_HEADER_SIZE..].to_vec();
             return Ok((header, body, msg));
         }
@@ -362,7 +436,11 @@ impl SmbClient {
             tracing::warn!(target: "smb", "auth failed: 0x{:08X}", resp_hdr.status);
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("authentication failed: status=0x{:08X}", resp_hdr.status),
+                format!(
+                    "authentication failed: {}status=0x{:08X}",
+                    refusal(resp_hdr.status),
+                    resp_hdr.status
+                ),
             ));
         }
 
@@ -427,7 +505,8 @@ impl SmbClient {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
-                    "tree connect to '{share}' failed: 0x{:08X}",
+                    "tree connect to '{share}' failed: {}0x{:08X}",
+                    refusal(resp_hdr.status),
                     resp_hdr.status
                 ),
             ));
@@ -601,33 +680,18 @@ impl SmbClient {
             }
         }
 
-        let mut stream = self.stream.lock().await;
+        let mut exchange = self.exchange().await?;
         for packet in &packets {
-            stream.write_all(packet).await?;
+            exchange.send(packet).await?;
         }
-        stream.flush().await?;
+        exchange.flush().await?;
 
-        // Any early exit from the receive loop leaves unread response frames
-        // in the TCP stream, so the connection is poisoned and the socket
-        // shut down to prevent future operations reading stale frames.
         let mut slots: Vec<Option<bytes::Bytes>> = (0..count).map(|_| None).collect();
         let mut received = 0usize;
         let mut eof_after = count;
         let recv_result: io::Result<()> = async {
             while received < count {
-                let mut len_buf = [0u8; 4];
-                self.read_exact_timeout(&mut stream, &mut len_buf).await?;
-                let msg_len = u32::from_be_bytes(len_buf) as usize;
-
-                if !(SMB2_HEADER_SIZE..=16 * 1024 * 1024).contains(&msg_len) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid SMB2 message length: {msg_len}"),
-                    ));
-                }
-
-                let mut msg = vec![0u8; msg_len];
-                self.read_exact_timeout(&mut stream, &mut msg).await?;
+                let mut msg = exchange.receive().await?;
 
                 let header = Header::decode(&msg).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid SMB2 header")
@@ -636,6 +700,7 @@ impl SmbClient {
                 if header.status == STATUS_PENDING {
                     continue;
                 }
+                ensure_session(header.status)?;
 
                 // Verify the per-response CMAC before honoring its body. A
                 // tampered or unsigned read response could otherwise hand a
@@ -693,11 +758,8 @@ impl SmbClient {
         }
         .await;
 
-        if let Err(e) = recv_result {
-            self.poison();
-            let _ = stream.shutdown().await;
-            return Err(e);
-        }
+        recv_result?;
+        exchange.complete();
 
         Ok(slots
             .into_iter()
@@ -807,11 +869,11 @@ impl SmbClient {
             }
         }
 
-        let mut stream = self.stream.lock().await;
+        let mut exchange = self.exchange().await?;
         for packet in &packets {
-            stream.write_all(packet).await?;
+            exchange.send(packet).await?;
         }
-        stream.flush().await?;
+        exchange.flush().await?;
 
         // Track per-slot expected length so we can detect short writes and
         // out-of-batch responses.  Any early exit poisons the connection
@@ -825,19 +887,7 @@ impl SmbClient {
         let mut count = 0usize;
         let recv_result: io::Result<()> = async {
             while count < n {
-                let mut len_buf = [0u8; 4];
-                self.read_exact_timeout(&mut stream, &mut len_buf).await?;
-                let msg_len = u32::from_be_bytes(len_buf) as usize;
-
-                if !(SMB2_HEADER_SIZE..=16 * 1024 * 1024).contains(&msg_len) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid SMB2 message length: {msg_len}"),
-                    ));
-                }
-
-                let mut msg = vec![0u8; msg_len];
-                self.read_exact_timeout(&mut stream, &mut msg).await?;
+                let mut msg = exchange.receive().await?;
 
                 let header = Header::decode(&msg).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid SMB2 header")
@@ -846,6 +896,7 @@ impl SmbClient {
                 if header.status == STATUS_PENDING {
                     continue;
                 }
+                ensure_session(header.status)?;
 
                 if let Some(ref key) = self.signing_key {
                     if header.flags & SMB2_FLAGS_SIGNED == 0 {
@@ -901,11 +952,8 @@ impl SmbClient {
         }
         .await;
 
-        if let Err(e) = recv_result {
-            self.poison();
-            let _ = stream.shutdown().await;
-            return Err(e);
-        }
+        recv_result?;
+        exchange.complete();
 
         Ok(total_written)
     }
@@ -1034,6 +1082,7 @@ impl SmbClient {
         requests: Vec<(Header, BytesMut)>,
     ) -> io::Result<Vec<(Header, Vec<u8>)>> {
         let n = requests.len();
+        let first_id = requests.first().map_or(0, |(header, _)| header.message_id);
 
         let sizes: Vec<usize> = requests
             .iter()
@@ -1075,31 +1124,21 @@ impl SmbClient {
             }
         }
 
-        let mut stream = self.stream.lock().await;
-        stream.write_all(&buf).await?;
-        stream.flush().await?;
+        let mut exchange = self.exchange().await?;
+        exchange.send(&buf).await?;
+        exchange.flush().await?;
 
-        loop {
-            let mut len_buf = [0u8; 4];
-            self.read_exact_timeout(&mut stream, &mut len_buf).await?;
-            let msg_len = u32::from_be_bytes(len_buf) as usize;
+        // A server may answer the requests of one compound in several messages,
+        // for example when it has to wait for one of them.
+        let mut responses = Vec::with_capacity(n);
+        while responses.len() < n {
+            let mut msg = exchange.receive().await?;
 
-            if !(SMB2_HEADER_SIZE..=16 * 1024 * 1024).contains(&msg_len) {
-                tracing::warn!(target: "smb", "invalid message length: {msg_len}");
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid SMB2 message length: {msg_len}"),
-                ));
-            }
-
-            let mut msg = vec![0u8; msg_len];
-            self.read_exact_timeout(&mut stream, &mut msg).await?;
-
-            if let Some(h) = Header::decode(&msg)
-                && h.status == STATUS_PENDING
-                && h.next_command == 0
-            {
-                continue;
+            if let Some(h) = Header::decode(&msg) {
+                if h.status == STATUS_PENDING && h.next_command == 0 {
+                    continue;
+                }
+                ensure_session(h.status)?;
             }
 
             // Verify the per-sub-message CMAC signatures on the compound
@@ -1107,16 +1146,33 @@ impl SmbClient {
             // (`sign_message` in the loop above); the receive path must
             // mirror that and reject any tampered or unsigned reply once
             // signing is established.
-            if let Some(ref key) = self.signing_key
-                && let Err(e) = verify_compound_signatures(&mut msg, key)
-            {
-                self.poison();
-                let _ = stream.shutdown().await;
-                return Err(e);
+            if let Some(ref key) = self.signing_key {
+                verify_compound_signatures(&mut msg, key)?;
             }
 
-            return Ok(parse_compound_response(&msg));
+            let parsed = parse_compound_response(&msg);
+            if parsed.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid SMB2 compound response",
+                ));
+            }
+            for (header, body) in parsed {
+                let expected = first_id + responses.len() as u64;
+                if header.message_id != expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "SMB2 response to message {} arrived in place of the one to {expected}",
+                            header.message_id
+                        ),
+                    ));
+                }
+                responses.push((header, body));
+            }
         }
+        exchange.complete();
+        Ok(responses)
     }
 
     /// Compound Create + Close (1 round trip).
@@ -1450,6 +1506,24 @@ fn update_preauth_hash(hash: &mut [u8; 64], message: &[u8]) {
     input.extend_from_slice(hash);
     input.extend_from_slice(message);
     *hash = crypto::sha512(&input);
+}
+
+/// What a refused login or share means, as a clause to put before the status code.
+fn refusal(status: u32) -> &'static str {
+    match status {
+        0xC000_006D // STATUS_LOGON_FAILURE
+        | 0xC000_0064 // STATUS_NO_SUCH_USER
+        | 0xC000_006A // STATUS_WRONG_PASSWORD
+        => "the server refused the user name or password; ",
+        0xC000_0071 // STATUS_PASSWORD_EXPIRED
+        | 0xC000_0224 // STATUS_PASSWORD_MUST_CHANGE
+        => "the password has expired; ",
+        0xC000_0072 => "the account is disabled; ", // STATUS_ACCOUNT_DISABLED
+        0xC000_0234 => "the account is locked; ", // STATUS_ACCOUNT_LOCKED_OUT
+        0xC000_00CC => "the server has no share of that name; ", // STATUS_BAD_NETWORK_NAME
+        0xC000_0022 => "the user may not read it; ", // STATUS_ACCESS_DENIED
+        _ => "",
+    }
 }
 
 fn smb_status_to_io_error(status: u32, path: &str) -> io::Error {
@@ -1787,59 +1861,12 @@ mod tests {
     /// under the spec-derived signing key.
     async fn run_mock_server(listener: TcpListener, behavior: TreeConnectBehavior) -> bool {
         let (mut stream, _) = listener.accept().await.expect("mock server: accept");
-        let mut preauth = [0u8; 64];
-
-        // ── NEGOTIATE ──
-        let req = read_frame(&mut stream).await;
-        let req_hdr = Header::decode(&req).expect("mock server: negotiate header");
-        assert_eq!(req_hdr.command, Command::Negotiate as u16);
-        update_preauth_hash(&mut preauth, &req);
-        let resp = build_response(&req_hdr, 0, 0, &negotiate_response_body());
-        update_preauth_hash(&mut preauth, &resp);
-        write_frame(&mut stream, &resp).await;
-
-        // ── SESSION_SETUP #1 (NTLM NEGOTIATE → CHALLENGE) ──
-        let req = read_frame(&mut stream).await;
-        let req_hdr = Header::decode(&req).expect("mock server: session setup 1 header");
-        assert_eq!(req_hdr.command, Command::SessionSetup as u16);
-        update_preauth_hash(&mut preauth, &req);
-        let challenge = ntlm_challenge_message(*b"SrvChal8");
-        let resp = build_response(
-            &req_hdr,
-            STATUS_MORE_PROCESSING_REQUIRED,
-            TEST_SESSION_ID,
-            &session_setup_response_body(&challenge),
-        );
-        update_preauth_hash(&mut preauth, &resp);
-        write_frame(&mut stream, &resp).await;
-
-        // ── SESSION_SETUP #2 (NTLM AUTH → SUCCESS) ──
-        let req = read_frame(&mut stream).await;
-        let req_hdr = Header::decode(&req).expect("mock server: session setup 2 header");
-        assert_eq!(req_hdr.command, Command::SessionSetup as u16);
-        update_preauth_hash(&mut preauth, &req);
-
-        // Key derivation happens HERE: the transcript ends with the final
-        // session-setup request. The success response below is excluded.
-        let session_base_key = server_session_base_key(session_setup_security_blob(&req));
-        let signing_key = auth::derive_signing_key(&session_base_key, &preauth);
-
-        let mut resp = build_response(
-            &req_hdr,
-            0,
-            TEST_SESSION_ID,
-            &session_setup_response_body(&[]),
-        );
-        // A real server signs the final session-setup response with the key
-        // it just derived — proof that the key cannot include this response.
-        sign_message(&mut resp, &signing_key);
-        if matches!(behavior, TreeConnectBehavior::CorruptFinalSetupSignature) {
-            resp[48] ^= 0xFF; // flip bits in the first signature byte
-            write_frame(&mut stream, &resp).await;
+        let corrupt = matches!(behavior, TreeConnectBehavior::CorruptFinalSetupSignature);
+        let signing_key = mock_login(&mut stream, corrupt).await;
+        if corrupt {
             // The client rejects this response and never sends TREE_CONNECT.
             return false;
         }
-        write_frame(&mut stream, &resp).await;
 
         // ── TREE_CONNECT (first signed request/response exchange) ──
         let mut req = read_frame(&mut stream).await;
@@ -1867,6 +1894,61 @@ mod tests {
         write_frame(&mut stream, &resp).await;
 
         client_sig_ok
+    }
+
+    /// Negotiate and log one client in; returns the session's signing key.
+    async fn mock_login(stream: &mut TcpStream, corrupt: bool) -> [u8; 16] {
+        let mut preauth = [0u8; 64];
+
+        // ── NEGOTIATE ──
+        let req = read_frame(stream).await;
+        let req_hdr = Header::decode(&req).expect("mock server: negotiate header");
+        assert_eq!(req_hdr.command, Command::Negotiate as u16);
+        update_preauth_hash(&mut preauth, &req);
+        let resp = build_response(&req_hdr, 0, 0, &negotiate_response_body());
+        update_preauth_hash(&mut preauth, &resp);
+        write_frame(stream, &resp).await;
+
+        // ── SESSION_SETUP #1 (NTLM NEGOTIATE → CHALLENGE) ──
+        let req = read_frame(stream).await;
+        let req_hdr = Header::decode(&req).expect("mock server: session setup 1 header");
+        assert_eq!(req_hdr.command, Command::SessionSetup as u16);
+        update_preauth_hash(&mut preauth, &req);
+        let challenge = ntlm_challenge_message(*b"SrvChal8");
+        let resp = build_response(
+            &req_hdr,
+            STATUS_MORE_PROCESSING_REQUIRED,
+            TEST_SESSION_ID,
+            &session_setup_response_body(&challenge),
+        );
+        update_preauth_hash(&mut preauth, &resp);
+        write_frame(stream, &resp).await;
+
+        // ── SESSION_SETUP #2 (NTLM AUTH → SUCCESS) ──
+        let req = read_frame(stream).await;
+        let req_hdr = Header::decode(&req).expect("mock server: session setup 2 header");
+        assert_eq!(req_hdr.command, Command::SessionSetup as u16);
+        update_preauth_hash(&mut preauth, &req);
+
+        // Key derivation happens HERE: the transcript ends with the final
+        // session-setup request. The success response below is excluded.
+        let session_base_key = server_session_base_key(session_setup_security_blob(&req));
+        let signing_key = auth::derive_signing_key(&session_base_key, &preauth);
+
+        let mut resp = build_response(
+            &req_hdr,
+            0,
+            TEST_SESSION_ID,
+            &session_setup_response_body(&[]),
+        );
+        // A real server signs the final session-setup response with the key
+        // it just derived — proof that the key cannot include this response.
+        sign_message(&mut resp, &signing_key);
+        if corrupt {
+            resp[48] ^= 0xFF; // flip bits in the first signature byte
+        }
+        write_frame(stream, &resp).await;
+        signing_key
     }
 
     async fn connect_client(port: u16) -> io::Result<Arc<SmbClient>> {
@@ -1988,5 +2070,104 @@ mod tests {
             client_sig_ok,
             "client request signature should still verify"
         );
+    }
+
+    /// Answer the next request, a TREE_CONNECT, with `tree_id`.
+    async fn answer_tree_connect(stream: &mut TcpStream, signing_key: &[u8; 16], tree_id: u32) {
+        let req = read_frame(stream).await;
+        write_tree_connect_response(stream, signing_key, &req, tree_id).await;
+    }
+
+    async fn write_tree_connect_response(
+        stream: &mut TcpStream,
+        signing_key: &[u8; 16],
+        req: &[u8],
+        tree_id: u32,
+    ) {
+        let mut hdr = Header::decode(req).expect("mock server: tree connect header");
+        assert_eq!(hdr.command, Command::TreeConnect as u16);
+        hdr.flags = SMB2_FLAGS_RESPONSE;
+        hdr.session_id = TEST_SESSION_ID;
+        hdr.tree_id = tree_id;
+        let mut buf = BytesMut::new();
+        hdr.encode(&mut buf);
+        buf.put_slice(&[16, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut resp = buf.to_vec();
+        sign_message(&mut resp, signing_key);
+        write_frame(stream, &resp).await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_the_server_closed_is_not_used_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("mock server addr").port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("mock server: accept");
+            let key = mock_login(&mut stream, false).await;
+            answer_tree_connect(&mut stream, &key, 1).await;
+        });
+        let client = connect_client(port).await.expect("log in");
+        assert_eq!(client.tree_connect("data").await.expect("tree connect"), 1);
+        server.await.expect("mock server task");
+
+        let err = client
+            .tree_connect("data")
+            .await
+            .expect_err("the server closed the connection");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted, "{err}");
+        assert!(
+            client.is_poisoned(),
+            "the pool must replace this connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_response_to_a_cancelled_request_is_never_read_as_the_next_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("mock server addr").port();
+        let (received, request_received) = tokio::sync::oneshot::channel();
+        let (cancelled, request_cancelled) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("mock server: accept");
+            let key = mock_login(&mut stream, false).await;
+            let first = read_frame(&mut stream).await;
+            received.send(()).expect("the test waits for this");
+            request_cancelled.await.expect("the test sends this");
+            write_tree_connect_response(&mut stream, &key, &first, 1).await;
+            answer_tree_connect(&mut stream, &key, 2).await;
+        });
+        let client = connect_client(port).await.expect("log in");
+        {
+            let first = client.tree_connect("first");
+            tokio::pin!(first);
+            tokio::select! {
+                _ = &mut first => panic!("the server has not answered yet"),
+                result = request_received => result.expect("the server got the request"),
+            }
+        }
+        cancelled.send(()).expect("the server waits for this");
+
+        let err = client
+            .tree_connect("second")
+            .await
+            .expect_err("the first request's response may still arrive");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted, "{err}");
+        assert!(
+            client.is_poisoned(),
+            "the pool must replace this connection"
+        );
+    }
+
+    #[test]
+    fn a_refused_login_or_share_says_why() {
+        assert_eq!(
+            refusal(0xC000_006D),
+            "the server refused the user name or password; "
+        );
+        assert_eq!(
+            refusal(0xC000_00CC),
+            "the server has no share of that name; "
+        );
+        assert_eq!(refusal(0xC000_9999), "");
     }
 }

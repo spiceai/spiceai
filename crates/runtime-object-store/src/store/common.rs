@@ -84,12 +84,24 @@ pub fn build_full_path(parent: &str, name: &str) -> String {
     }
 }
 
+/// The location of a listed file or directory, spelled as the server names it.
+///
+/// `Path::from` percent-encodes characters such as `#`, `%`, `[`, `~` and all
+/// non-ASCII ones, and the server has no file by the encoded name. A name `Path`
+/// cannot hold as it is (one with a control character) stays encoded, so opening it
+/// fails instead of leaving the file out.
+#[must_use]
+pub fn listed_location(full_path: &str) -> Path {
+    let trimmed = full_path.trim_start_matches('/');
+    Path::parse(trimmed).unwrap_or_else(|_| Path::from(trimmed))
+}
+
 /// Convert a `DirEntry` to an `ObjectMeta` for files.
 #[inline]
 #[must_use]
-pub fn entry_to_object_meta(full_path: String, entry: &DirEntry) -> ObjectMeta {
+pub fn entry_to_object_meta(full_path: &str, entry: &DirEntry) -> ObjectMeta {
     ObjectMeta {
-        location: Path::from(full_path),
+        location: listed_location(full_path),
         size: entry.size,
         last_modified: entry.last_modified,
         e_tag: None,
@@ -125,7 +137,7 @@ pub fn process_directory_entries(
         if entry.is_dir {
             dirs.push(full_path);
         } else {
-            files.push(entry_to_object_meta(full_path, &entry));
+            files.push(entry_to_object_meta(&full_path, &entry));
         }
     }
 
@@ -150,9 +162,9 @@ pub fn process_directory_entries_shallow(
 
         if entry.is_dir {
             // Directory paths are stored without trailing slashes (Path normalizes them)
-            common_prefixes.push(Path::from(full_path));
+            common_prefixes.push(listed_location(&full_path));
         } else {
-            objects.push(entry_to_object_meta(full_path, &entry));
+            objects.push(entry_to_object_meta(&full_path, &entry));
         }
     }
 
@@ -222,6 +234,20 @@ mod tests {
         assert_eq!(build_full_path("", "file.txt"), "file.txt");
         assert_eq!(build_full_path("dir", "file.txt"), "dir/file.txt");
         assert_eq!(build_full_path("a/b/c", "file.txt"), "a/b/c/file.txt");
+    }
+
+    #[test]
+    fn a_listed_location_is_the_name_the_server_uses() {
+        for name in [
+            "100% [final]/report #2.csv",
+            "budget~1 {draft}.csv",
+            "a\u{f1}o 2026/donn\u{e9}es.csv",
+            "already%20encoded.csv",
+        ] {
+            assert_eq!(listed_location(name).as_ref(), name);
+            assert_eq!(listed_location(&format!("//{name}")).as_ref(), name);
+        }
+        assert_eq!(listed_location("bell\u{7}.csv").as_ref(), "bell%07.csv");
     }
 
     #[test]

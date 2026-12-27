@@ -182,7 +182,7 @@ fn reroot_meta(share: &str, meta: ObjectMeta) -> ObjectMeta {
 }
 
 fn reroot(share: &str, location: &Path) -> Path {
-    std::iter::once(PathPart::from(share))
+    std::iter::once(PathPart::parse(share).unwrap_or_else(|_| PathPart::from(share)))
         .chain(location.parts())
         .collect()
 }
