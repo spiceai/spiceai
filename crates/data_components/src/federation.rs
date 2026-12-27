@@ -5067,10 +5067,16 @@ mod tests {
 
         let batch = RecordBatch::try_new(Arc::clone(&remote), vec![Arc::new(overflowing) as _])
             .expect("an Int64 batch matching its own schema");
-        assert!(
-            try_cast_to(batch, Arc::clone(&declared)).is_err(),
+        let error = try_cast_to(batch, Arc::clone(&declared)).expect_err(
             "one past i32::MAX has to fail the cast; the safe cast above hands it back as NULL, \
-             so the query answers with a NULL where the remote sent a number and reports no error"
+             so the query answers with a NULL where the remote sent a number and reports no error",
+        );
+        // Arrow's own message names neither the column nor the type the source sent.
+        assert!(
+            error
+                .to_string()
+                .contains("Unable to cast column 0 'n' from Int64 to Int32"),
+            "{error}"
         );
 
         let in_range = RecordBatch::try_new(
@@ -5966,6 +5972,7 @@ mod tests {
     mod scan_pushdown {
         use super::*;
         use datafusion::arrow::compute::SortOptions;
+        use datafusion::catalog::MemorySchemaProvider;
         use datafusion::execution::session_state::SessionStateBuilder;
         use datafusion::physical_expr::{PhysicalSortExpr, expressions::Column as PhysicalColumn};
         use datafusion::physical_plan::sort_pushdown::SortOrderPushdownResult;
@@ -6138,7 +6145,7 @@ mod tests {
         #[tokio::test]
         async fn an_executor_that_does_not_opt_in_keeps_the_sort_local() {
             let ctx = context();
-            register_silent(&ctx);
+            register_silent(&ctx, RemoteTableRef::from(TableReference::bare("r")));
 
             let sql = "SELECT json_get_str(val) AS j, id FROM r ORDER BY id";
             let plan = physical_plan(&ctx, sql).await;
@@ -6154,11 +6161,11 @@ mod tests {
             );
         }
 
-        /// Registers the table `r` of a `SilentExecutor`.
-        fn register_silent(ctx: &SessionContext) {
+        /// Registers the dataset `r` over the table `source` of a `SilentExecutor`.
+        fn register_silent(ctx: &SessionContext, source: RemoteTableRef) {
             let source = SQLTableSource::new_with_schema(
                 Arc::new(SQLFederationProvider::new(Arc::new(SilentExecutor))),
-                RemoteTableRef::from(TableReference::bare("r")),
+                source,
                 owned_test_sql_table().schema(),
             );
             let table = FederatedTableProviderAdaptor::new(Arc::new(source));
@@ -6171,7 +6178,7 @@ mod tests {
         #[tokio::test]
         async fn a_scan_that_needs_no_column_keeps_its_rows() {
             let ctx = context();
-            register_silent(&ctx);
+            register_silent(&ctx, RemoteTableRef::from(TableReference::bare("r")));
             let batches = ctx
                 .sql("SELECT json_get_str('x') AS x FROM r")
                 .await
@@ -6182,6 +6189,23 @@ mod tests {
             assert_eq!(
                 rows_in_order(&batches),
                 vec![vec![Some("x".to_string())]; 3]
+            );
+        }
+
+        /// `EXPLAIN` shows the SQL that is sent. A name of four parts is written into
+        /// the SQL text after the plan is unparsed, so the unparsed text is not it.
+        #[tokio::test]
+        async fn explain_shows_the_sql_that_is_sent() {
+            let ctx = context();
+            let source = RemoteTableRef::try_from("host.db.sales.orders").expect("a name");
+            register_silent(&ctx, source);
+            let plan = physical_plan(&ctx, "SELECT max(id) FROM r").await;
+            let rendered = rendered(&plan);
+            assert!(
+                rendered.contains(
+                    "rewritten_sql=SELECT max(host.db.sales.orders.id) FROM host.db.sales.orders"
+                ),
+                "{rendered}"
             );
         }
 
@@ -6209,7 +6233,7 @@ mod tests {
             let ctx = context();
             register_shared_tables(&ctx);
             // Its executor does not itself refuse any of these plans.
-            register_silent(&ctx);
+            register_silent(&ctx, RemoteTableRef::from(TableReference::bare("r")));
             ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
                 .await
                 .expect("a dialect with MATERIALIZED");
@@ -6245,6 +6269,13 @@ mod tests {
                         "SELECT 1 FROM u AS v WHERE v.id IN (SELECT w.id FROM u AS w WHERE EXISTS (SELECT 1 FROM u AS x WHERE ((x.id = w.id) AND (x.val = v.val))))",
                     ],
                     &["FilterExec"],
+                ),
+                // A table of the same name in another schema is not the one referred to.
+                (
+                    "SELECT id FROM public.t WHERE json_get_str(val) = 'x' AND EXISTS \
+                  (SELECT 1 FROM other.t WHERE other.t.val = public.t.val)",
+                    vec!["SELECT t.id, t.val FROM t", "SELECT u.val FROM u"],
+                    &["HashJoinExec"],
                 ),
                 (
                     "SELECT a.id, b.id FROM r a ASOF JOIN r b MATCH_CONDITION (a.id > b.id)",
@@ -6328,7 +6359,7 @@ mod tests {
             use datafusion::optimizer::AnalyzerRule;
 
             let ctx = context();
-            register_silent(&ctx);
+            register_silent(&ctx, RemoteTableRef::from(TableReference::bare("r")));
             let scan = ctx.table("r").await.expect("the table");
             let none = LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: false,
@@ -6443,13 +6474,19 @@ mod tests {
         fn register_shared_tables(ctx: &SessionContext) {
             let pool: Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync> =
                 Arc::new(SharedContextPool {});
-            for name in ["t", "u"] {
-                let table = shared_context_sql_table(&pool, name);
+            let other = Arc::new(MemorySchemaProvider::new());
+            ctx.catalog("datafusion")
+                .expect("the default catalog")
+                .register_schema("other", other)
+                .expect("register a second schema");
+            // `other.t` is the source's table `u`.
+            for (name, remote) in [("t", "t"), ("u", "u"), ("other.t", "u")] {
+                let table = shared_context_sql_table(&pool, remote);
                 let schema = table.schema();
                 let provider = create_spice_federated_table_provider(
                     table,
                     schema,
-                    TableReference::bare(name),
+                    TableReference::bare(remote),
                     Some(deny_support(&["json_get_str"])),
                 );
                 ctx.register_table(name, Arc::new(provider))

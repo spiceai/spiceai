@@ -2250,8 +2250,10 @@ mod function_support_tests {
         InfoCode, ObjectDepth, OptionConnection, OptionDatabase, OptionStatement, OptionValue,
     };
     use adbc_core::{Connection, Database, Optionable, PartitionedResult, Statement};
-    use arrow::array::{ArrayRef, Int32Array, RecordBatch, RecordBatchReader, StringArray};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::array::{
+        ArrayRef, Int32Array, RecordBatch, RecordBatchReader, StringArray, UInt32Array, UnionArray,
+    };
+    use arrow::datatypes::{DataType, Field, Schema, UnionFields};
     use arrow::record_batch::RecordBatchIterator;
     use arrow::util::pretty::pretty_format_batches;
     use datafusion::common::TableReference;
@@ -2273,7 +2275,9 @@ mod function_support_tests {
         FederationAnalyzerForLogicalPlan,
     };
     use datafusion_table_providers::sql::db_connection_pool::DbConnectionPool;
-    use datafusion_table_providers::sql::db_connection_pool::adbcpool::ADBCPool;
+    use datafusion_table_providers::sql::db_connection_pool::adbcpool::{
+        ADBCPool, AdbcConnectionPoolBuilder,
+    };
 
     use super::{AdbcTableFactoryWithPolicy, dialect_for_driver};
     use runtime_datafusion::analyzer_rule::AnalyzerRulesBuilder;
@@ -2294,12 +2298,20 @@ mod function_support_tests {
         ])
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum StubDriver {
+        DescribesQueries,
+        /// Has no `execute_schema`, and refuses to run this text.
+        RunsAllBut(&'static str),
+        PostgreSql,
+    }
+
     /// Minimal in-process ADBC driver: enough for the connection pool to hand
     /// out connections, resolve table schemas, and optionally return fixed
     /// batches while recording executed SQL. Everything else reports
     /// `NotImplemented`.
     struct StubDatabase {
-        describes_queries: bool,
+        driver: StubDriver,
         schemas: Arc<HashMap<TableReference, Schema>>,
         statement_attempts: Arc<AtomicUsize>,
         batches: Option<Arc<Vec<RecordBatch>>>,
@@ -2309,7 +2321,7 @@ mod function_support_tests {
     impl Default for StubDatabase {
         fn default() -> Self {
             Self {
-                describes_queries: true,
+                driver: StubDriver::DescribesQueries,
                 schemas: Arc::new([(TableReference::bare("t"), table_schema())].into()),
                 statement_attempts: Arc::default(),
                 batches: None,
@@ -2323,7 +2335,7 @@ mod function_support_tests {
             let submitted_sql = Arc::new(Mutex::new(Vec::new()));
             (
                 Self {
-                    describes_queries: true,
+                    driver: StubDriver::DescribesQueries,
                     schemas: Arc::new([(TableReference::bare("t"), table_schema())].into()),
                     statement_attempts: Arc::default(),
                     batches: Some(Arc::new(batches)),
@@ -2335,7 +2347,7 @@ mod function_support_tests {
     }
 
     struct StubConnection {
-        describes_queries: bool,
+        driver: StubDriver,
         schemas: Arc<HashMap<TableReference, Schema>>,
         statement_attempts: Arc<AtomicUsize>,
         batches: Option<Arc<Vec<RecordBatch>>>,
@@ -2345,7 +2357,7 @@ mod function_support_tests {
     // same statement, which the ADBC table factory requires of every driver.
     #[derive(Clone)]
     struct StubStatement {
-        describes_queries: bool,
+        driver: StubDriver,
         statement_attempts: Arc<AtomicUsize>,
         schema: Schema,
         batches: Option<Arc<Vec<RecordBatch>>>,
@@ -2377,7 +2389,7 @@ mod function_support_tests {
 
         fn new_connection(&self) -> AdbcResult<StubConnection> {
             Ok(StubConnection {
-                describes_queries: self.describes_queries,
+                driver: self.driver,
                 schemas: Arc::clone(&self.schemas),
                 statement_attempts: Arc::clone(&self.statement_attempts),
                 batches: self.batches.clone(),
@@ -2398,7 +2410,10 @@ mod function_support_tests {
         fn set_option(&mut self, _key: Self::Option, _value: OptionValue) -> AdbcResult<()> {
             Err(not_implemented("set_option"))
         }
-        fn get_option_string(&self, _key: Self::Option) -> AdbcResult<String> {
+        fn get_option_string(&self, key: Self::Option) -> AdbcResult<String> {
+            if self.driver == StubDriver::PostgreSql && key == OptionConnection::AutoCommit {
+                return Ok("true".to_string());
+            }
             Err(not_implemented("get_option_string"))
         }
         fn get_option_bytes(&self, _key: Self::Option) -> AdbcResult<Vec<u8>> {
@@ -2417,7 +2432,7 @@ mod function_support_tests {
 
         fn new_statement(&mut self) -> AdbcResult<StubStatement> {
             Ok(StubStatement {
-                describes_queries: self.describes_queries,
+                driver: self.driver,
                 statement_attempts: Arc::clone(&self.statement_attempts),
                 schema: table_schema(),
                 batches: self.batches.clone(),
@@ -2434,7 +2449,15 @@ mod function_support_tests {
             &self,
             _codes: Option<HashSet<InfoCode>>,
         ) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
-            Err(not_implemented("get_info"))
+            if self.driver != StubDriver::PostgreSql {
+                return Err(not_implemented("get_info"));
+            }
+            let name: ArrayRef = Arc::new(StringArray::from(vec!["ADBC PostgreSQL Driver"]));
+            let fields = UnionFields::try_new([0], [Field::new("string", DataType::Utf8, true)])?;
+            let value = UnionArray::try_new(fields, vec![0].into(), None, vec![name])?;
+            let code: ArrayRef =
+                Arc::new(UInt32Array::from(vec![u32::from(&InfoCode::DriverName)]));
+            fixed_reader(vec![("info_name", code), ("info_value", Arc::new(value))])
         }
 
         fn get_objects(
@@ -2560,6 +2583,14 @@ mod function_support_tests {
                 .lock()
                 .expect("stub SQL recorder lock")
                 .push(self.sql.clone());
+            if matches!(self.driver, StubDriver::RunsAllBut(refused) if refused == self.sql) {
+                return Err(not_implemented("this form of a query"));
+            }
+            if self.sql.contains("current_setting('TimeZone')") {
+                let text = |text: &str| Arc::new(StringArray::from(vec![text])) as ArrayRef;
+                let version = text("PostgreSQL 17.0 on x86_64-pc-linux-gnu");
+                return fixed_reader(vec![("version", version), ("zone", text("UTC"))]);
+            }
             let indices = projected_column_indices(&self.sql, &self.schema);
             let schema = Arc::new(self.schema.project(&indices).map_err(|error| {
                 AdbcError::with_message_and_status(error.to_string(), Status::Internal)
@@ -2579,11 +2610,18 @@ mod function_support_tests {
         }
 
         fn execute_update(&mut self) -> AdbcResult<Option<i64>> {
-            Err(not_implemented("execute_update"))
+            if self.driver != StubDriver::PostgreSql {
+                return Err(not_implemented("execute_update"));
+            }
+            self.submitted_sql
+                .lock()
+                .expect("stub SQL recorder lock")
+                .push(self.sql.clone());
+            Ok(None)
         }
 
         fn execute_schema(&mut self) -> AdbcResult<Schema> {
-            if !self.describes_queries {
+            if matches!(self.driver, StubDriver::RunsAllBut(_)) {
                 return Err(not_implemented("execute_schema"));
             }
             let indices = projected_column_indices(&self.sql, &self.schema);
@@ -2623,19 +2661,54 @@ mod function_support_tests {
         }
     }
 
-    /// A driver that cannot describe a query is asked for no rows of it instead. A join
-    /// that returns two columns of one name, and `WITH RECURSIVE`, stay at the top level
-    /// of that query: `MySQL` refuses the one inside a CTE and `BigQuery` the other.
+    fn fixed_reader(
+        columns: Vec<(&str, ArrayRef)>,
+    ) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
+        let batch = RecordBatch::try_from_iter(columns)?;
+        let schema = batch.schema();
+        Ok(Box::new(RecordBatchIterator::new([Ok(batch)], schema)))
+    }
+
+    /// Two columns of one name and `WITH RECURSIVE` have to stay at the top level: `MySQL`
+    /// refuses the first inside a CTE and `BigQuery` the second.
     #[tokio::test]
     async fn the_schema_of_a_query_is_read_with_the_query_at_the_top_level() {
-        let mut mismatches = vec![];
-        for sql in [
-            "SELECT a.id, b.id FROM t AS a JOIN t AS b ON a.id = b.id",
-            "WITH RECURSIVE n AS (SELECT 1 AS id UNION ALL SELECT id + 1 FROM n WHERE id < 3) \
-             SELECT n.id, t.val FROM n JOIN t ON n.id = t.id",
+        const JOIN: &str = "SELECT a.id, b.id FROM t AS a JOIN t AS b ON a.id = b.id";
+        const RECURSIVE: &str = "WITH RECURSIVE n AS (SELECT 1 AS id UNION ALL \
+             SELECT id + 1 FROM n WHERE id < 3) SELECT n.id, t.val FROM n JOIN t ON n.id = t.id";
+        const LIMITED: &str = "SELECT id FROM t ORDER BY id LIMIT 2";
+        const LIMITED_CTE: &str = "WITH n AS (SELECT id FROM t) SELECT id FROM n LIMIT 2";
+        let no_refusal = StubDriver::RunsAllBut("");
+        let refusal = StubDriver::RunsAllBut("SELECT id FROM t\nLIMIT 0");
+        let no_wrapper = StubDriver::RunsAllBut(
+            "WITH fetch_schema AS (SELECT id FROM t ORDER BY id LIMIT 2) \
+             SELECT * FROM fetch_schema LIMIT 0",
+        );
+        let wrapped =
+            |sql: &str| format!("WITH fetch_schema AS ({sql}) SELECT * FROM fetch_schema LIMIT 0");
+        let mut submitted = vec![];
+        let mut expected = vec![];
+        for (driver, sql, probes) in [
+            (
+                no_wrapper,
+                LIMITED,
+                vec![wrapped(LIMITED), format!("({LIMITED})\nLIMIT 0")],
+            ),
+            (no_refusal, JOIN, vec![format!("{JOIN}\nLIMIT 0")]),
+            (no_refusal, RECURSIVE, vec![format!("{RECURSIVE}\nLIMIT 0")]),
+            (no_refusal, LIMITED, vec![wrapped(LIMITED)]),
+            (no_refusal, LIMITED_CTE, vec![LIMITED_CTE.to_string()]),
+            (
+                refusal,
+                "SELECT id FROM t",
+                vec![
+                    "SELECT id FROM t\nLIMIT 0".to_string(),
+                    wrapped("SELECT id FROM t"),
+                ],
+            ),
         ] {
             let (mut database, submitted_sql) = StubDatabase::with_batches(vec![ilike_fixture()]);
-            database.describes_queries = false;
+            database.driver = driver;
             let pool = ADBCPool::new(database, None).expect("build the stub ADBC pool");
             let connection = pool.connect().await.expect("a connection");
             let connection = connection.as_sync().expect("a sync connection");
@@ -2645,12 +2718,43 @@ mod function_support_tests {
             datafusion::physical_plan::common::collect(rows)
                 .await
                 .expect("read the rows");
-            let submitted_sql = submitted_sql.lock().expect("stub SQL recorder lock");
-            if *submitted_sql != [format!("{sql}\nLIMIT 0"), sql.to_string()] {
-                mismatches.push(submitted_sql.clone());
-            }
+            submitted.push(
+                submitted_sql
+                    .lock()
+                    .expect("stub SQL recorder lock")
+                    .clone(),
+            );
+            expected.push([probes, vec![sql.to_string()]].concat());
         }
-        assert_eq!(mismatches, Vec::<Vec<String>>::new());
+        assert_eq!(submitted, expected);
+    }
+
+    /// Every connection of a pool on the `PostgreSQL` driver runs in UTC, so that the
+    /// server reads and truncates a time as Spice does.
+    #[tokio::test]
+    async fn every_adbc_session_on_postgres_runs_in_utc() {
+        for connections in [1, 3] {
+            let (mut database, submitted_sql) = StubDatabase::with_batches(vec![]);
+            database.driver = StubDriver::PostgreSql;
+            let _pool = AdbcConnectionPoolBuilder::new(database)
+                .with_max_size(Some(connections))
+                .build()
+                .expect("build the stub ADBC pool");
+            let mut submitted_sql = submitted_sql
+                .lock()
+                .expect("stub SQL recorder lock")
+                .clone();
+            // Several connections open at the same time, so only one shows the order.
+            if connections > 1 {
+                submitted_sql.sort_by_key(|sql| !sql.starts_with("SET"));
+            }
+            let each = |sql: &str| vec![sql.to_string(); connections as usize];
+            let read = "SELECT pg_catalog.version(), pg_catalog.current_setting('TimeZone')";
+            assert_eq!(
+                submitted_sql,
+                [each("SET timezone TO 'UTC'"), each(read)].concat()
+            );
+        }
     }
 
     fn projected_column_indices(sql: &str, schema: &Schema) -> Vec<usize> {

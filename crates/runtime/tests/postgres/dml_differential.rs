@@ -42,6 +42,8 @@ limitations under the License.
 //! holds quotes. The tables live in a database whose sessions default to a
 //! time zone west of UTC, so a literal rendered as a `timestamptz` changes the
 //! rows a statement writes.
+//!
+//! It also names instants by their hour in a time zone.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -80,7 +82,7 @@ const ORACLE: &str = "dml_oracle";
 
 /// The columns of the fixture, as `CREATE TABLE` declares them.
 const COLUMNS: &str = "id integer PRIMARY KEY, grp integer, qty bigint, name text, \
-     price numeric(10, 2), flag boolean, d date, ts timestamp";
+     price numeric(10, 2), flag boolean, d date, ts timestamp, at_utc timestamptz, mark integer";
 
 /// The rows every table starts from.
 const SEED_ROWS: &str = r"
@@ -101,9 +103,15 @@ const SEED_ROWS: &str = r"
    (15, NULL, 15, 'back\slash', 15.15, NULL, '2024-12-31', '2024-12-31 23:59:59'),
    (16, 6, -2147483649, 'a\%b', -99999999.99, false, '2024-07-04', '2024-07-04 12:00:00')";
 
+/// Gives every row the instant its `ts` names in UTC.
+const SEED_INSTANTS: &str = "SET at_utc = ts AT TIME ZONE 'UTC'";
+
 /// One statement of the history, with `{t}` standing for the table.
 struct Step {
     sql: &'static str,
+    /// The statement for `PostgreSQL` where `sql` means another thing there: Spice reads a
+    /// `timestamptz` in UTC, and `PostgreSQL` in the zone of the session.
+    in_postgres: Option<&'static str>,
     /// Whether changing no row is the right answer. Every other step must
     /// change rows in the oracle table, so a statement that matched nothing on
     /// every side cannot pass for agreement.
@@ -126,6 +134,7 @@ const UNSUPPORTED_EXPRESSION: &str = "Expression not supported";
 const fn changes(sql: &'static str) -> Step {
     Step {
         sql,
+        in_postgres: None,
         none: false,
         refused: false,
     }
@@ -134,12 +143,20 @@ const fn changes(sql: &'static str) -> Step {
 const fn no_change(sql: &'static str) -> Step {
     Step {
         sql,
+        in_postgres: None,
         none: true,
         refused: false,
     }
 }
 
 impl Step {
+    const fn in_postgres(self, sql: &'static str) -> Self {
+        Self {
+            in_postgres: Some(sql),
+            ..self
+        }
+    }
+
     const fn refused(self) -> Self {
         Self {
             refused: true,
@@ -151,6 +168,20 @@ impl Step {
 /// The statements, applied in order to every table. Each one is valid, and
 /// means the same, in `PostgreSQL` and in Spice's SQL dialect.
 const HISTORY: &[Step] = &[
+    // Instants: an hour in UTC, an hour in a zone given by its offset, whose sign
+    // `PostgreSQL` reads the other way round, and text with an offset.
+    changes("UPDATE {t} SET mark = 1 WHERE extract(hour FROM at_utc) = 12").in_postgres(
+        "UPDATE {t} SET mark = 1 WHERE extract(hour FROM at_utc AT TIME ZONE 'UTC') = 12",
+    ),
+    changes("UPDATE {t} SET mark = 2 WHERE extract(hour FROM at_utc AT TIME ZONE '+09:00') = 9")
+        .in_postgres(
+            "UPDATE {t} SET mark = 2 \
+         WHERE extract(hour FROM at_utc AT TIME ZONE INTERVAL '09:00') = 9",
+        ),
+    changes(
+        "UPDATE {t} SET mark = 3 WHERE at_utc >= TIMESTAMPTZ '2024-02-29T21:30:00+09:00' \
+         AND at_utc < TIMESTAMPTZ '2024-02-29T21:31:00+09:00'",
+    ),
     // Predicates whose NULL semantics a translation can lose.
     no_change("DELETE FROM {t} WHERE grp NOT IN (1, NULL)"),
     no_change("UPDATE {t} SET qty = 0 WHERE NOT (grp = 1 OR grp IS NULL) AND grp IS NULL")
@@ -184,7 +215,7 @@ const HISTORY: &[Step] = &[
         "UPDATE {t} SET qty = 1 WHERE ts > TIMESTAMP '1999-12-31 23:59:59.999998' AND ts < TIMESTAMP '2000-01-01 00:00:00'",
     ),
     // Inserts: NULLs, boundaries, a quote, an empty string, an explicit column list.
-    changes("INSERT INTO {t} VALUES (17, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"),
+    changes("INSERT INTO {t} VALUES (17, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"),
     changes(
         "INSERT INTO {t} (id, name, price, qty) VALUES \
          (18, 'x''y', 12.34, -9223372036854775808), (19, '', -0.01, 9223372036854775807)",
@@ -196,6 +227,13 @@ const HISTORY: &[Step] = &[
     changes("UPDATE {t} SET d = DATE '2150-12-31' WHERE d = DATE '2100-06-15'"),
     changes("DELETE FROM {t} WHERE d < DATE '1900-01-01'"),
     changes("DELETE FROM {t} WHERE d > DATE '2100-01-01'"),
+    // An instant whose hour is 16 in UTC and 1 in the zone the filter casts to.
+    changes("INSERT INTO {t} (id, at_utc) VALUES (22, TIMESTAMPTZ '2024-06-15T16:00:00Z')"),
+    changes(
+        "DELETE FROM {t} WHERE extract(hour FROM \
+         arrow_cast(at_utc, 'Timestamp(Nanosecond, Some(\"Asia/Seoul\"))')) = 1",
+    )
+    .in_postgres("DELETE FROM {t} WHERE extract(hour FROM at_utc AT TIME ZONE 'Asia/Seoul') = 1"),
     // Text shaped like SQL is a value that no row holds.
     no_change("UPDATE {t} SET qty = 0 WHERE name = 'x'' OR ''1''=''1'"),
     no_change("DELETE FROM {t} WHERE name = 'x'' OR ''1''=''1'"),
@@ -281,10 +319,13 @@ fn source_rows_sql(table: &str) -> String {
 /// text as they are, `numeric` and `date` cast to text, `boolean` as an
 /// integer. The `timestamp` column, which the two render differently, is
 /// compared on the `PostgreSQL` side by [`source_rows_sql`].
+///
+/// An instant is read as its hour in a named zone.
 fn shared_rows_sql(table: &str) -> String {
     format!(
         "SELECT id, grp, qty, name, CAST(price AS VARCHAR), \
-         CASE WHEN flag THEN 1 WHEN NOT flag THEN 0 END, CAST(d AS VARCHAR) \
+         CASE WHEN flag THEN 1 WHEN NOT flag THEN 0 END, CAST(d AS VARCHAR), \
+         CAST(EXTRACT(HOUR FROM at_utc AT TIME ZONE 'Asia/Seoul') AS INTEGER), mark \
          FROM {table} ORDER BY id"
     )
 }
@@ -432,7 +473,8 @@ async fn dml_through_spice_matches_postgres() -> Result<(), anyhow::Error> {
                 client
                     .batch_execute(&format!(
                         "DROP TABLE IF EXISTS {table}; CREATE TABLE {table} ({COLUMNS}); \
-                         INSERT INTO {table} VALUES {SEED_ROWS}"
+                         INSERT INTO {table} VALUES {SEED_ROWS}; \
+                         UPDATE {table} {SEED_INSTANTS}"
                     ))
                     .await?;
             }
@@ -471,7 +513,8 @@ async fn dml_through_spice_matches_postgres() -> Result<(), anyhow::Error> {
             let mut refused = Vec::new();
             for (i, step) in HISTORY.iter().enumerate() {
                 let label = format!("step {}: {}", i + 1, step.sql);
-                let oracle_sql = step.sql.replace("{t}", ORACLE);
+                let in_postgres = step.in_postgres.unwrap_or(step.sql);
+                let oracle_sql = in_postgres.replace("{t}", ORACLE);
                 let expected = postgres_changed(&client, &oracle_sql)
                     .await
                     .map_err(|e| anyhow::anyhow!("PostgreSQL rejected `{oracle_sql}`: {e}"))?;
@@ -522,7 +565,7 @@ async fn dml_through_spice_matches_postgres() -> Result<(), anyhow::Error> {
                                 ));
                             }
                             refused.push(format!("{} step {}: {e}", subject.name, i + 1));
-                            postgres_changed(&client, &sql)
+                            postgres_changed(&client, &in_postgres.replace("{t}", subject.table))
                                 .await
                                 .map_err(|e| anyhow::anyhow!("PostgreSQL rejected `{sql}`: {e}"))?;
                         }
