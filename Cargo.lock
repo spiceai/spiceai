@@ -5177,7 +5177,6 @@ dependencies = [
  "paste",
  "percent-encoding",
  "reqwest 0.13.4",
- "runtime",
  "runtime-component",
  "runtime-datafusion",
  "runtime-object-store",
