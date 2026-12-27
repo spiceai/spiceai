@@ -3439,7 +3439,7 @@ mod sorted_leaf {
 async fn a_source_without_column_statistics_can_be_filtered_joined_and_grouped() {
     use std::sync::Arc;
 
-    use datafusion::common::{JoinType, NullEquality, Result};
+    use datafusion::common::{ColumnStatistics, JoinType, NullEquality, Result};
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::PhysicalExpr;
     use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
@@ -3482,16 +3482,16 @@ async fn a_source_without_column_statistics_can_be_filtered_joined_and_grouped()
         let group = AggregateExec::try_new(mode, keys, vec![], vec![], input, schema)?;
         Ok(Arc::new(group))
     };
-    // The source has the rows 0, 10, 20 and 30.
-    for (plan, expected) in [(filter(), 1), (join(), 4), (group(), 4)] {
+    // The source has the rows 0, 10, 20 and 30. Only the aggregate has to describe its columns.
+    for (plan, expected, described) in [(filter(), 1, 0), (join(), 4, 0), (group(), 4, 2)] {
         let plan = plan.expect("build the plan");
         let statistics = StatisticsContext::new()
             .compute(plan.as_ref(), &StatisticsArgs::new())
             .expect("estimate the plan");
-        for column in &statistics.column_statistics {
-            let bounds = [&column.min_value, &column.max_value];
-            assert!(bounds.iter().all(|bound| bound.is_exact() != Some(true)));
-            assert_ne!(column.null_count.is_exact(), Some(true));
+        let columns = &statistics.column_statistics;
+        assert!(columns.len() >= described, "{}", plan.name());
+        for column in columns {
+            assert_eq!(*column, ColumnStatistics::new_unknown(), "{}", plan.name());
         }
         let batches = collect(plan, SessionContext::new().task_ctx())
             .await
@@ -5362,10 +5362,12 @@ async fn a_case_in_a_nested_loop_join_protects_its_branches() {
 }
 
 /// apache/datafusion#27597. The unique key of a grouped subquery stays on its own column in
-/// the outer query. `ORDER BY` drops the sort keys after a unique column, here after `c`.
+/// the outer query. `ORDER BY` drops the sort keys after a unique column, but `c` is not one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_unique_key_stays_on_its_column_when_the_columns_change_places() {
-    let ctx = spice_session(|_| {});
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
     run_statements(
         &ctx,
         &["CREATE TABLE moved_key(k INT) AS VALUES \
@@ -5417,7 +5419,7 @@ async fn a_nullable_unique_constraint_does_not_end_the_sort_keys() {
 #[tokio::test(flavor = "multi_thread")]
 async fn lateral_calls_with_other_arguments_have_other_plans() {
     let ctx = spice_session(|_| {});
-    let plan = async |end: i32| {
+    let plan = async |end: &str| {
         let sql = format!("SELECT g.value FROM LATERAL generate_series(1, {end}) AS g");
         let state = ctx.state();
         state
@@ -5425,8 +5427,10 @@ async fn lateral_calls_with_other_arguments_have_other_plans() {
             .await
             .expect("plan the call")
     };
-    assert_eq!(plan(2).await, plan(2).await);
-    assert_ne!(plan(2).await, plan(3).await);
+    assert_eq!(plan("2").await, plan("2").await);
+    assert_ne!(plan("2").await, plan("3").await);
+    // A plan shows both of these ends without the parentheses.
+    assert_ne!(plan("5 - (2 - 1)").await, plan("5 - 2 - 1").await);
 }
 
 /// spiceai/datafusion#376. An aggregate over input that is sorted by some of its keys declares
@@ -5437,11 +5441,11 @@ async fn an_aggregate_that_spills_keeps_the_order_of_its_groups() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let file = dir.path().join("ordered.csv");
     // `a` and `b` go down from 2 to 1, and `k` goes from 9999 to 0 within each `a`.
-    let rows: String = (0..20_000)
+    let rows: Vec<String> = (0..20_000)
         .map(|row| (2 - row / 10_000, 9_999 - row % 10_000))
         .map(|(a, k)| format!("{a},{a},{k}\n"))
         .collect();
-    std::fs::write(&file, rows).expect("write the file");
+    std::fs::write(&file, rows.concat()).expect("write the file");
     let ctx = spice_session(|config| {
         let execution = &mut config.options_mut().execution;
         execution.target_partitions = 1;
