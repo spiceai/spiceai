@@ -107,15 +107,14 @@ pub fn ensure_distinct(
     store: &'static str,
     files: Vec<ObjectMeta>,
 ) -> object_store::Result<Vec<ObjectMeta>> {
-    // Only an encoded name can equal another file's, and it holds a `%`.
-    let mut encoded = HashSet::new();
+    let mut seen = HashSet::with_capacity(files.len());
     for file in &files {
         let location = file.location.as_ref();
-        if location.contains('%') && !encoded.insert(location) {
+        if !seen.insert(location) {
             return Err(generic_error(
                 store,
                 format!(
-                    "two files are listed as '{location}', one of them with a control character in its name. Rename that file"
+                    "two files are listed as '{location}', because a name holds a control character or is not valid Unicode. Rename that file"
                 ),
             ));
         }
@@ -291,12 +290,18 @@ mod tests {
                 .len(),
             3
         );
-        let err = list(&["bell\u{7}.csv", "bell%07.csv"]).expect_err("one location for two files");
-        assert!(
-            err.to_string()
-                .contains("two files are listed as 'd/bell%07.csv'"),
-            "{err}"
-        );
+        // A store decodes a name that is not valid Unicode to U+FFFD.
+        for (names, shared) in [
+            (["bell\u{7}.csv", "bell%07.csv"], "bell%07.csv"),
+            (["row\u{fffd}.csv", "row\u{fffd}.csv"], "row\u{fffd}.csv"),
+        ] {
+            let err = list(&names).expect_err("one location for two files");
+            assert!(
+                err.to_string()
+                    .contains(&format!("two files are listed as 'd/{shared}'")),
+                "{err}"
+            );
+        }
     }
 
     #[test]
