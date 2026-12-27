@@ -27,7 +27,7 @@ use url::Url;
 
 use arrow::{
     array::{
-        ArrayRef, AsArray, BooleanBufferBuilder, Int64Builder, RecordBatch, StringBuilder,
+        Array, ArrayRef, AsArray, BooleanBufferBuilder, Int64Builder, RecordBatch, StringBuilder,
         TimestampMillisecondBuilder,
     },
     buffer::BooleanBuffer,
@@ -638,7 +638,9 @@ fn selects_files(filter: &Expr, schema: &Schema) -> bool {
             escape_char: None,
             ..
         }) => compares(expr, pattern),
-        Expr::InList(InList { expr, list, .. }) => list.iter().all(|value| compares(expr, value)),
+        Expr::InList(InList { expr, list, .. }) => {
+            !list.is_empty() && list.iter().all(|value| compares(expr, value))
+        }
         Expr::Between(Between {
             expr, low, high, ..
         }) => compares(expr, low) && compares(expr, high),
