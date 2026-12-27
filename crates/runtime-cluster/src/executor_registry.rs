@@ -22,7 +22,7 @@ limitations under the License.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use arrow::datatypes::SchemaRef;
 use bytes::Bytes;
@@ -185,6 +185,9 @@ struct TableCoverage {
     /// The partitions of the table when a query last found every partition
     /// loaded on a ready executor.
     last_complete: Option<HashSet<PartitionKey>>,
+    /// Counts the table's scans while its executors share one copy, so the
+    /// executors that loaded it take turns reading it.
+    shared_scans: AtomicUsize,
 }
 
 /// Cheap-to-clone handles returned to the control-stream inbound dispatcher
@@ -1593,6 +1596,9 @@ impl ExecutorRegistry {
                 current: &current,
                 discovered,
                 shared,
+                turn: coverage.get(&key).filter(|_| shared).map_or(0, |coverage| {
+                    coverage.shared_scans.fetch_add(1, Ordering::Relaxed)
+                }),
             };
             get_partitions_from_store(
                 &self.accelerations_partition_store,
@@ -1625,6 +1631,8 @@ struct LoadGate<'a> {
     /// loaded serves any of its partitions, filtered to it, and holds no rows
     /// only some executors may return.
     shared: bool,
+    /// On a shared copy, which of the executors that loaded it reads this scan.
+    turn: usize,
 }
 
 impl LoadGate<'_> {
@@ -1632,6 +1640,19 @@ impl LoadGate<'_> {
     fn loaded(&self, executor_id: &str) -> Option<&HashSet<PartitionKey>> {
         let loaded = self.coverage?.loaded.get(executor_id)?;
         (self.current.get(executor_id) == Some(&loaded.process_id)).then_some(&loaded.partitions)
+    }
+
+    /// On a shared copy, the executor of `executors` whose turn it is to read the
+    /// whole table, among those whose current process reported it loaded.
+    fn shared_reader<'e, T>(&self, executors: &'e HashMap<String, T>) -> Option<(&'e str, &'e T)> {
+        let mut loaded: Vec<(&str, &T)> = executors
+            .iter()
+            .filter(|(id, _)| self.loaded(id).is_some())
+            .map(|(id, executor)| (id.as_str(), executor))
+            .collect();
+        loaded.sort_unstable_by_key(|(id, _)| *id);
+        let turn = self.turn.checked_rem(loaded.len())?;
+        loaded.get(turn).copied()
     }
 
     /// Whether every partition of the last set read whole is still `covered`,
@@ -2035,11 +2056,7 @@ fn get_partitions_from_store(
         // no partition (the source was emptied before the copy refreshed), so
         // one executor that loaded the table reads it whole.
         if let Some(gate) = gate.filter(|gate| gate.shared) {
-            let Some((executor_id, (_, client))) = executors
-                .iter()
-                .filter(|(id, _)| gate.loaded(id).is_some())
-                .min_by_key(|(id, _)| id.as_str())
-            else {
+            let Some((executor_id, (_, client))) = gate.shared_reader(executors) else {
                 if let Some(node_id) = node_id {
                     metrics::record_query_planning_failure(
                         node_id,
@@ -2106,6 +2123,31 @@ fn get_partitions_from_store(
             (!holds_others).then_some((executor_id.as_str(), Some(loaded)))
         })
         .collect();
+
+    // On a shared copy, one executor that loaded the table reads it whole, at one
+    // snapshot: no partition filter to plan, and one request to wait for.
+    if let Some((executor_id, (_, client))) = gate
+        .filter(|gate| gate.shared)
+        .and_then(|gate| gate.shared_reader(executors))
+    {
+        if let Some(node_id) = node_id {
+            metrics::record_query_executor_count(node_id, 1);
+        }
+        let statistics = stamp_executor_statistics(executor_statistics, executor_id, table, schema);
+        return Ok(Routed {
+            providers: vec![(
+                flight_sql_table_provider(
+                    executor_id,
+                    (*client).clone(),
+                    table,
+                    Arc::clone(schema),
+                    statistics,
+                ),
+                Vec::new(),
+            )],
+            complete: Some(owners.into_keys().collect()),
+        });
+    }
 
     // Build executor -> partitions map from the executors that can serve each
     // partition. Per-executor row-count statistics (used below to size the
@@ -3955,7 +3997,15 @@ mod tests {
 
     /// Seeds `t` with one partition per entry of `owners`, assigned to it.
     async fn seed_assigned(registry: &ExecutorRegistry, owners: &[&str]) -> TableReference {
-        let table = TableReference::bare("t");
+        seed_named(registry, "t", owners).await
+    }
+
+    async fn seed_named(
+        registry: &ExecutorRegistry,
+        name: &str,
+        owners: &[&str],
+    ) -> TableReference {
+        let table = TableReference::bare(name.to_string());
         let store = registry.accelerations_partition_store();
         let partitions: Vec<PartitionValue> = (0_i64..).take(owners.len()).map(bucket).collect();
         store
@@ -4049,6 +4099,150 @@ mod tests {
             .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect("no partition to read");
         assert!(partitions.is_empty());
+    }
+
+    /// Stamps a row count per executor on `table`, so a scan shows which executor
+    /// it reads: 1,000 rows for `executor-1`, 2,000 for `executor-2`.
+    fn stamp_rows_per_executor(registry: &ExecutorRegistry, table: &TableReference) {
+        for (executor, rows) in [("executor-1", 1_000), ("executor-2", 2_000)] {
+            registry.record_executor_statistics(
+                table,
+                executor.to_string(),
+                Statistics {
+                    num_rows: Precision::Exact(rows),
+                    total_byte_size: Precision::Absent,
+                    column_statistics: vec![datafusion::common::ColumnStatistics::new_unknown()],
+                },
+                vec!["id".to_string()],
+            );
+        }
+    }
+
+    /// Resolves one scan of the shared copy `table`, requires a single executor
+    /// reading it unfiltered, and returns the row count stamped for that executor.
+    async fn shared_scan_rows(
+        registry: &ExecutorRegistry,
+        table: &TableReference,
+    ) -> Precision<usize> {
+        let partitions = registry
+            .resolve_accelerated_partitions(table, &id_schema(), true, true)
+            .expect("a loaded executor reads the table");
+        assert_eq!(partitions.len(), 1, "one executor reads the table");
+        assert!(partitions[0].1.is_empty(), "with no partition filter");
+        let state = datafusion::prelude::SessionContext::new().state();
+        let scan = partitions[0]
+            .0
+            .scan(&state, None, &[], None)
+            .await
+            .expect("plan the scan");
+        datafusion::physical_plan::StatisticsContext::new()
+            .compute(&*scan, &datafusion::physical_plan::StatisticsArgs::new())
+            .expect("the scan carries its executor's statistics")
+            .num_rows
+    }
+
+    /// Requires `seen` to alternate between the two executors, each reading half.
+    fn assert_alternates(seen: &[Precision<usize>]) {
+        for pair in seen.windows(2) {
+            assert_ne!(
+                pair[0], pair[1],
+                "consecutive scans go to different executors: {seen:?}"
+            );
+        }
+        let ones = seen
+            .iter()
+            .filter(|rows| **rows == Precision::Inexact(1_000))
+            .count();
+        let twos = seen
+            .iter()
+            .filter(|rows| **rows == Precision::Inexact(2_000))
+            .count();
+        assert_eq!((ones, twos), (seen.len() / 2, seen.len() / 2), "{seen:?}");
+    }
+
+    /// On a shared copy every executor that loaded the table holds every row, so
+    /// one of them reads the whole table at one snapshot, the executors taking
+    /// turns; an executor that has not loaded it is not chosen.
+    #[tokio::test]
+    async fn one_executor_that_loaded_a_shared_copy_reads_it_whole() {
+        let registry = make_registry().await;
+        ready_executor(&registry, "executor-1", "").await;
+        ready_executor(&registry, "executor-2", "").await;
+        let table = seed_assigned(&registry, &["executor-1", "executor-2"]).await;
+        stamp_rows_per_executor(&registry, &table);
+
+        registry.set_loaded_partitions(
+            &table,
+            HashMap::from([("executor-2".to_string(), loaded("", &[0, 1]))]),
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                shared_scan_rows(&registry, &table).await,
+                Precision::Inexact(2_000)
+            );
+        }
+
+        registry.set_loaded_partitions(
+            &table,
+            HashMap::from([
+                ("executor-1".to_string(), loaded("", &[0, 1])),
+                ("executor-2".to_string(), loaded("", &[0, 1])),
+            ]),
+        );
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            seen.push(shared_scan_rows(&registry, &table).await);
+        }
+        assert_alternates(&seen);
+    }
+
+    /// Each shared table's scans take turns on their own, so scans of two tables
+    /// that interleave do not pin each table to one executor.
+    #[tokio::test]
+    async fn each_shared_table_takes_turns_on_its_own() {
+        let registry = make_registry().await;
+        ready_executor(&registry, "executor-1", "").await;
+        ready_executor(&registry, "executor-2", "").await;
+        let t = seed_named(&registry, "t", &["executor-1", "executor-2"]).await;
+        let u = seed_named(&registry, "u", &["executor-1", "executor-2"]).await;
+        let both = HashMap::from([
+            ("executor-1".to_string(), loaded("", &[0, 1])),
+            ("executor-2".to_string(), loaded("", &[0, 1])),
+        ]);
+        for table in [&t, &u] {
+            stamp_rows_per_executor(&registry, table);
+            registry.set_loaded_partitions(table, both.clone());
+        }
+        let (mut seen_t, mut seen_u) = (Vec::new(), Vec::new());
+        for _ in 0..4 {
+            seen_t.push(shared_scan_rows(&registry, &t).await);
+            seen_u.push(shared_scan_rows(&registry, &u).await);
+        }
+        assert_alternates(&seen_t);
+        assert_alternates(&seen_u);
+    }
+
+    /// When discovery lists no partition of a shared copy, the executors that
+    /// loaded it still take turns reading it whole.
+    #[tokio::test]
+    async fn a_shared_copy_with_no_discovered_partition_takes_turns() {
+        let registry = make_registry().await;
+        ready_executor(&registry, "executor-1", "").await;
+        ready_executor(&registry, "executor-2", "").await;
+        let table = seed_assigned(&registry, &[]).await;
+        stamp_rows_per_executor(&registry, &table);
+        registry.set_loaded_partitions(
+            &table,
+            HashMap::from([
+                ("executor-1".to_string(), loaded("", &[])),
+                ("executor-2".to_string(), loaded("", &[])),
+            ]),
+        );
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push(shared_scan_rows(&registry, &table).await);
+        }
+        assert_alternates(&seen);
     }
 
     /// Partitions an earlier process of the executor reported loaded do not

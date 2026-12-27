@@ -106,10 +106,10 @@ impl TablePartitionProvider for AcceleratedPartitionProvider {
         schema: &SchemaRef,
     ) -> datafusion::error::Result<PartitionProviders> {
         let table = &scan.table_name;
-        // On a copy the executors share, every executor holds every partition's
-        // rows, so each scan keeps the filter for the partitions it reads.
-        // Otherwise an executor holds only its assigned partitions, and the
-        // filters are redundant and expensive to evaluate per row.
+        // On a copy the executors share, one executor that loaded it reads it
+        // whole, unfiltered. Otherwise an executor holds only its assigned
+        // partitions, and the filters are redundant and expensive to evaluate
+        // per row.
         let shared = executor_held_table(scan).is_some_and(AcceleratedTable::executors_share);
         let discovered = self.is_discovered(table);
         let providers = self
