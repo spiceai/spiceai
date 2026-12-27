@@ -107,19 +107,26 @@ pub fn ensure_distinct(
     store: &'static str,
     files: Vec<ObjectMeta>,
 ) -> object_store::Result<Vec<ObjectMeta>> {
-    let mut seen = HashSet::with_capacity(files.len());
-    for file in &files {
-        let location = file.location.as_ref();
+    ensure_distinct_locations(store, files.iter().map(|file| &file.location))?;
+    Ok(files)
+}
+
+fn ensure_distinct_locations<'a>(
+    store: &'static str,
+    locations: impl Iterator<Item = &'a Path>,
+) -> object_store::Result<()> {
+    let mut seen = HashSet::new();
+    for location in locations {
         if !seen.insert(location) {
             return Err(generic_error(
                 store,
                 format!(
-                    "two files are listed as '{location}', because a name holds a control character or is not valid Unicode. Rename that file"
+                    "two files or folders are listed as '{location}', because a name holds a control character or is not valid Unicode. Rename that one"
                 ),
             ));
         }
     }
-    Ok(files)
+    Ok(())
 }
 
 /// Convert a `DirEntry` to an `ObjectMeta` for files.
@@ -175,7 +182,7 @@ pub fn process_directory_entries(
 ///
 /// # Errors
 ///
-/// Returns an error when two files share a location (see [`ensure_distinct`]).
+/// Returns an error when two files, or two directories, share a location.
 pub fn process_directory_entries_shallow(
     store: &'static str,
     prefix: &str,
@@ -199,9 +206,11 @@ pub fn process_directory_entries_shallow(
         }
     }
 
+    ensure_distinct_locations(store, objects.iter().map(|object| &object.location))?;
+    ensure_distinct_locations(store, common_prefixes.iter())?;
     Ok(ListResult {
         common_prefixes,
-        objects: ensure_distinct(store, objects)?,
+        objects,
     })
 }
 
@@ -295,10 +304,20 @@ mod tests {
                 .len(),
             3
         );
-        let shallow = ["bell\u{7}.csv", "bell%07.csv"]
-            .map(|name| DirEntry::file(name.to_string(), 1, Utc::now()));
-        process_directory_entries_shallow("SMB", "d", shallow)
-            .expect_err("one location for two files");
+        let names = ["bell\u{7}", "bell%07"].map(ToString::to_string);
+        let files = names
+            .clone()
+            .map(|name| DirEntry::file(name, 1, Utc::now()));
+        let folders = names.map(DirEntry::directory);
+        for shallow in [files, folders] {
+            let err = process_directory_entries_shallow("SMB", "d", shallow)
+                .expect_err("one location for two entries");
+            assert!(
+                err.to_string()
+                    .contains("two files or folders are listed as 'd/bell%07'"),
+                "{err}"
+            );
+        }
 
         // A store decodes a name that is not valid Unicode to U+FFFD.
         for (names, shared) in [
@@ -308,7 +327,7 @@ mod tests {
             let err = list(&names).expect_err("one location for two files");
             assert!(
                 err.to_string()
-                    .contains(&format!("two files are listed as 'd/{shared}'")),
+                    .contains(&format!("two files or folders are listed as 'd/{shared}'")),
                 "{err}"
             );
         }
