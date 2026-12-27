@@ -172,10 +172,15 @@ pub fn process_directory_entries(
 
 /// Process directory entries for a shallow listing (`list_with_delimiter`).
 /// Returns a `ListResult` with objects (files) and `common_prefixes` (directories).
+///
+/// # Errors
+///
+/// Returns an error when two files share a location (see [`ensure_distinct`]).
 pub fn process_directory_entries_shallow(
+    store: &'static str,
     prefix: &str,
     entries: impl IntoIterator<Item = DirEntry>,
-) -> ListResult {
+) -> object_store::Result<ListResult> {
     let mut objects = Vec::new();
     let mut common_prefixes = Vec::new();
 
@@ -194,10 +199,10 @@ pub fn process_directory_entries_shallow(
         }
     }
 
-    ListResult {
+    Ok(ListResult {
         common_prefixes,
-        objects,
-    }
+        objects: ensure_distinct(store, objects)?,
+    })
 }
 
 /// Resolve a `GetRange` option to a concrete byte range given the total file size.
@@ -290,6 +295,11 @@ mod tests {
                 .len(),
             3
         );
+        let shallow = ["bell\u{7}.csv", "bell%07.csv"]
+            .map(|name| DirEntry::file(name.to_string(), 1, Utc::now()));
+        process_directory_entries_shallow("SMB", "d", shallow)
+            .expect_err("one location for two files");
+
         // A store decodes a name that is not valid Unicode to U+FFFD.
         for (names, shared) in [
             (["bell\u{7}.csv", "bell%07.csv"], "bell%07.csv"),
@@ -392,7 +402,8 @@ mod tests {
             DirEntry::directory("..".to_string()),
         ];
 
-        let result = process_directory_entries_shallow("data", entries);
+        let result = process_directory_entries_shallow("SMB", "data", entries)
+            .expect("the files have distinct locations");
 
         assert_debug_snapshot!(result);
     }

@@ -167,7 +167,7 @@ impl NFSObjectStore {
         tokio::task::spawn_blocking(move || {
             let nfs = config.connect()?;
             let entries = Self::list_directory_blocking(&nfs, &prefix_str)?;
-            Ok(process_directory_entries_shallow(&prefix_str, entries))
+            process_directory_entries_shallow(STORE_NAME, &prefix_str, entries)
         })
         .await
         .map_err(|e| generic_error(STORE_NAME, e))?

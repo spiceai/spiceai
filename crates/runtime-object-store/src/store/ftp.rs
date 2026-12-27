@@ -426,7 +426,7 @@ impl FTPObjectStore {
         let prefix_str = prefix.map_or(String::new(), Path::to_string);
 
         let entries = Self::list_directory(&mut conn, &prefix_str).await?;
-        Ok(process_directory_entries_shallow(&prefix_str, entries))
+        process_directory_entries_shallow(STORE_NAME, &prefix_str, entries)
     }
 }
 

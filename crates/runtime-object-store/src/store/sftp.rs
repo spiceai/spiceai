@@ -462,7 +462,7 @@ impl SFTPObjectStore {
         tokio::task::spawn_blocking(move || {
             let session = config.connect(&endpoint, &known_hosts)?;
             let entries = Self::list_directory_blocking(&session, &prefix_str)?;
-            Ok(process_directory_entries_shallow(&prefix_str, entries))
+            process_directory_entries_shallow(STORE_NAME, &prefix_str, entries)
         })
         .await
         .map_err(|e| generic_error(STORE_NAME, e))?

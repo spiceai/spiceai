@@ -396,7 +396,7 @@ impl SMBObjectStore {
         let entries = Self::list_dir_entries(&session, config, share, path).await?;
         Ok(reroot_listing(
             share,
-            process_directory_entries_shallow(path, entries),
+            process_directory_entries_shallow(STORE_NAME, path, entries)?,
         ))
     }
 
@@ -901,12 +901,14 @@ mod tests {
         let listing = reroot_listing(
             share,
             process_directory_entries_shallow(
+                STORE_NAME,
                 path,
                 vec![
                     DirEntry::file("sales.parquet".to_string(), 10, modified),
                     DirEntry::directory("sub".to_string()),
                 ],
-            ),
+            )
+            .expect("the files have distinct locations"),
         );
         let requested = Path::from("data/sales");
         assert_eq!(
