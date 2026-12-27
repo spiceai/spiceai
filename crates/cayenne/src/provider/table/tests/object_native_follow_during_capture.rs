@@ -732,14 +732,15 @@ async fn a_cancelled_querys_late_follow_leaves_the_next_query_one_state() {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Compaction {
+enum Publication {
     Merge,
     Bake,
+    Upsert,
 }
 
-/// The first writer commits a merge of two runs. Its successor merges that
-/// output with a third run before the first writer publishes its own output.
-async fn former_writer_compaction(pass: Compaction, adopt_first: bool) {
+/// A successor merges a committed run with another run before the first
+/// writer publishes the committed run in memory.
+async fn former_writer_publication(pass: Publication, adopt_first: bool) {
     const QUERY: &str = r#"SELECT "OrderId" FROM logs ORDER BY "OrderId""#;
     const EXPECTED: [i64; 6] = [1, 2, 3, 4, 5, 6];
     let ctx = SessionContext::new();
@@ -761,17 +762,19 @@ async fn former_writer_compaction(pass: Compaction, adopt_first: bool) {
     let table = Arc::new(table);
     table.set_replica_view_lag(Duration::ZERO);
     register(&ctx, &table);
-    let quiet = table.compaction_lock.write().await;
-    for first in [1, 3] {
-        insert_batch(
-            &table,
-            id_value_batch_for_range(table.table_schema(), first, 2),
-        )
-        .await;
+    if !matches!(pass, Publication::Upsert) {
+        let quiet = table.compaction_lock.write().await;
+        for first in [1, 3] {
+            insert_batch(
+                &table,
+                id_value_batch_for_range(table.table_schema(), first, 2),
+            )
+            .await;
+        }
+        release_compaction_quiet(&table, quiet).await;
+        assert_eq!(table.protected_snapshot_ids().len(), 2);
+        assert_eq!(int64s(&ctx, QUERY).await, EXPECTED[..4]);
     }
-    release_compaction_quiet(&table, quiet).await;
-    assert_eq!(table.protected_snapshot_ids().len(), 2);
-    assert_eq!(int64s(&ctx, QUERY).await, EXPECTED[..4]);
 
     let former = Arc::clone(&table);
     *table.test_pre_publish_hook.lock() = Some(Box::new(move || {
@@ -794,7 +797,7 @@ async fn former_writer_compaction(pass: Compaction, adopt_first: bool) {
             assert!(
                 next.compact_protected_snapshots_subset(usize::MAX)
                     .await
-                    .expect("second merge")
+                    .expect("successor merge")
             );
             assert_eq!(next.protected_snapshot_ids().len(), 1);
             assert_eq!(
@@ -822,12 +825,30 @@ async fn former_writer_compaction(pass: Compaction, adopt_first: bool) {
             }
         })
     }));
-    let committed = match pass {
-        Compaction::Merge => table.compact_protected_snapshots_subset(usize::MAX).await,
-        Compaction::Bake => table.bake_seq_prefix_protected_snapshots().await,
+    match pass {
+        Publication::Merge => assert!(
+            table
+                .compact_protected_snapshots_subset(usize::MAX)
+                .await
+                .expect("merge")
+        ),
+        Publication::Bake => assert!(
+            table
+                .bake_seq_prefix_protected_snapshots()
+                .await
+                .expect("bake")
+        ),
+        Publication::Upsert => {
+            let batch = id_value_batch_for_range(table.table_schema(), 1, 4);
+            let staged = table
+                .write_cdc_append_stream(single_batch_stream(batch), &ctx.task_ctx())
+                .await
+                .expect("stage an upsert");
+            assert!(staged.has_pending_finalize());
+            assert_eq!(staged.finish().await.expect("publish the upsert"), 4);
+        }
     }
-    .expect("first compaction");
-    assert!(committed && table.test_pre_publish_hook.lock().is_none());
+    assert!(table.test_pre_publish_hook.lock().is_none());
     if !adopt_first {
         table
             .follow_committed_revision()
@@ -843,20 +864,30 @@ async fn former_writer_compaction(pass: Compaction, adopt_first: bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn former_writer_merge_before_adoption() {
-    former_writer_compaction(Compaction::Merge, false).await;
+    former_writer_publication(Publication::Merge, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn former_writer_bake_before_adoption() {
-    former_writer_compaction(Compaction::Bake, false).await;
+    former_writer_publication(Publication::Bake, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn former_writer_merge_after_adoption() {
-    former_writer_compaction(Compaction::Merge, true).await;
+    former_writer_publication(Publication::Merge, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn former_writer_bake_after_adoption() {
-    former_writer_compaction(Compaction::Bake, true).await;
+    former_writer_publication(Publication::Bake, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn former_writer_upsert_before_adoption() {
+    former_writer_publication(Publication::Upsert, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn former_writer_upsert_after_adoption() {
+    former_writer_publication(Publication::Upsert, true).await;
 }

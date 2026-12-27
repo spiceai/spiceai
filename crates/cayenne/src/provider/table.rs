@@ -1349,6 +1349,8 @@ impl OneRecordPublish {
         } = self;
         prepared.mark_catalog_committed();
         prepared_append.mark_final_key_files_committed();
+        #[cfg(test)]
+        table.run_test_pre_publish_hook().await;
         let superseded = prepared.superseded;
         let reserved_live_rows_delta = table.reserve_live_rows_delta();
         let publish_start = Instant::now();
@@ -4104,12 +4106,9 @@ pub struct CayenneTableProvider {
     /// cold file's persisted statistics once rather than on every query. Shared
     /// across writer clones like the manifest.
     cold_file_statistics: Arc<super::cold_file_stats::ColdFileStatisticsCache>,
-    /// Test-only seam fired just before a pass publishes, so a test can commit a
-    /// snapshot replacement (overwrite/promotion) inside the exact window the
-    /// pass's overwrite guard defends: between the catalog CAS commit and the
-    /// fenced in-memory publish of the subset-merge/seq-prefix-bake passes, and
-    /// before the full compaction takes the fence it commits under. Consumed on
-    /// first fire.
+    /// Test-only seam between the catalog commit and the fenced publication
+    /// of a subset merge, seq-prefix bake or staged upsert. A full compaction
+    /// fires it before taking the fence it commits under. Consumed on first fire.
     #[cfg(test)]
     test_pre_publish_hook: Arc<ParkingMutex<Option<TestPrePublishHook>>>,
     /// Test-only seam fired inside a protected-snapshot merge's plan, after it
