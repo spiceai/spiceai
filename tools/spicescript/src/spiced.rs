@@ -63,6 +63,8 @@ pub struct Spiced {
     metrics: u16,
     otel: u16,
     child: Option<Child>,
+    /// Frozen by [`Self::pause`] and not resumed since.
+    paused: bool,
     flight_client: Option<FlightClient>,
     /// Sends the API key, if the runtime requires one, on every request.
     http_client: reqwest::Client,
@@ -140,6 +142,17 @@ fn node_bind_port(args: &[String]) -> Option<u16> {
         .and_then(|i| args.get(i + 1))
         .and_then(|address| address.rsplit_once(':'))
         .and_then(|(_, port)| port.parse().ok())
+}
+
+/// Runs `docker pause` or `docker unpause` on a container.
+async fn docker_pause(name: &str, verb: &str) -> Result<()> {
+    let out = Command::new("docker").args([verb, name]).output().await?;
+    ensure!(
+        out.status.success(),
+        "docker {verb} {name} failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
 }
 
 /// The `docker run --user` a container runs as, so that it may write in, and
@@ -252,6 +265,7 @@ impl Spiced {
             metrics: free_port()?,
             otel: free_port()?,
             child: None,
+            paused: false,
             flight_client: None,
             declared_datasets: Vec::new(),
             executor_data_retention: None,
@@ -280,7 +294,12 @@ impl Spiced {
     /// Runs `spiced` in `run`'s container. A bridged one publishes its ports
     /// on every interface, so they are given out again from those free on
     /// every interface: a loopback probe misses a listener on another address.
-    pub fn set_container(&mut self, run: ContainerRun) -> Result<()> {
+    pub fn set_container(&mut self, mut run: ContainerRun) -> Result<()> {
+        // `docker run` pulls a missing image: by the digest
+        // `test/container_images.json` pins for its tag, and never one the
+        // file does not pin.
+        run.image = container_images::pinned(&run.image)
+            .with_context(|| format!("not running {} in a container", run.name))?;
         if run.bridge.is_some() {
             let every = std::net::Ipv4Addr::UNSPECIFIED.into();
             self.http = crate::docker::free_port_on(every)?;
@@ -931,6 +950,8 @@ impl Spiced {
     /// not exit within `timeout` (it is then killed) or exits unsuccessfully,
     /// since either is a shutdown that was not graceful.
     pub async fn stop(&mut self, timeout: Duration) -> Result<()> {
+        // A paused `spiced` could not act on SIGTERM.
+        self.resume_if_paused().await;
         let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
@@ -965,6 +986,8 @@ impl Spiced {
     /// Kills `spiced` without letting it shut down. With `freeze_first` it is
     /// sent SIGSTOP first, so it is frozen at one point before it dies.
     pub async fn kill(&mut self, freeze_first: bool) -> Result<()> {
+        // Killed while paused, a process or a container dies where it stopped.
+        self.paused = false;
         let Some(mut child) = self.child.take() else {
             bail!("spiced is not running");
         };
@@ -978,6 +1001,51 @@ impl Spiced {
         child.kill().await?;
         self.flight_client = None;
         Ok(())
+    }
+
+    /// Freezes `spiced` where it is, as a long pause in the process would:
+    /// `docker pause` for a container, SIGSTOP for a process. It keeps its
+    /// connections and leases but answers nothing until [`Self::resume`].
+    pub async fn pause(&mut self) -> Result<()> {
+        ensure!(!self.paused, "spiced is already paused");
+        // Recorded first: a `docker pause` that reports an error may still have
+        // paused the container, which must run again to stop gracefully.
+        self.paused = true;
+        if let Some(run) = &self.container {
+            docker_pause(&run.name, "pause").await?;
+        } else {
+            let pid = self
+                .child
+                .as_ref()
+                .and_then(Child::id)
+                .context("spiced is not running")?;
+            nix::sys::signal::kill(Pid::from_raw(pid.cast_signed()), Signal::SIGSTOP)?;
+        }
+        Ok(())
+    }
+
+    /// Lets a [`Self::pause`]d `spiced` run again.
+    pub async fn resume(&mut self) -> Result<()> {
+        ensure!(self.paused, "spiced is not paused");
+        if let Some(run) = &self.container {
+            docker_pause(&run.name, "unpause").await?;
+        } else if let Some(pid) = self.child.as_ref().and_then(Child::id) {
+            nix::sys::signal::kill(Pid::from_raw(pid.cast_signed()), Signal::SIGCONT)?;
+        }
+        self.paused = false;
+        Ok(())
+    }
+
+    /// For a stop: `docker unpause` refuses a container whose pause never took
+    /// effect, which must not keep it from being stopped. One left paused does
+    /// not stop within the stop's timeout, and is then killed as it is.
+    async fn resume_if_paused(&mut self) {
+        if self.paused {
+            if let Err(error) = self.resume().await {
+                crate::runner::emit(&format!("   could not resume a paused spiced: {error:#}"));
+            }
+            self.paused = false;
+        }
     }
 
     async fn flight(&mut self) -> Result<&FlightClient> {
@@ -1497,6 +1565,61 @@ fn not_yet_loaded(text: &str, declared: &[String]) -> Vec<String> {
         .filter_map(|d| d.get("name").and_then(serde_json::Value::as_str))
         .map(str::to_string);
     missing.chain(loading).collect()
+}
+
+#[cfg(test)]
+mod container_image_tests {
+    use std::collections::BTreeMap;
+
+    use super::{ContainerRun, Spiced};
+
+    fn run(image: &str) -> ContainerRun {
+        ContainerRun {
+            image: image.into(),
+            name: "spicescript-pin-test".into(),
+            volumes: Vec::new(),
+            rootless: false,
+            bridge: None,
+        }
+    }
+
+    #[test]
+    fn spiced_runs_in_a_container_only_from_a_pinned_image() {
+        let dir = std::env::temp_dir().join(format!("spicescript-pin-test-{}", std::process::id()));
+        let mut spiced =
+            Spiced::new("spiced".into(), dir.clone(), BTreeMap::new()).expect("instance");
+        spiced
+            .set_container(run("ubuntu:26.04"))
+            .expect("a pinned image");
+        let image = &spiced.container.as_ref().expect("a container").image;
+        assert!(
+            image.starts_with("docker.io/library/ubuntu:26.04@sha256:"),
+            "{image}"
+        );
+        // Under a reserved domain, so nothing could be pulled even if it were
+        // not refused.
+        for (image, refusal) in [
+            (
+                "registry.invalid/nosuch/image:1",
+                "is not pinned: test/container_images.json records no digest",
+            ),
+            (
+                "registry.invalid/nosuch/image:latest",
+                "names `latest`, a tag that moves",
+            ),
+        ] {
+            let message = format!(
+                "{:#}",
+                spiced.set_container(run(image)).expect_err("refused")
+            );
+            assert!(
+                message.starts_with("not running spicescript-pin-test in a container: "),
+                "{message}"
+            );
+            assert!(message.contains(refusal), "{message}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
