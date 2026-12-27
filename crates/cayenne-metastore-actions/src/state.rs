@@ -352,6 +352,7 @@ impl TableState {
     /// a key that is no live data file.
     #[must_use]
     pub fn live_key_sizes(&self, keys: &[&String]) -> Vec<u64> {
+        debug_assert!(keys.is_sorted(), "keys must be in ascending order");
         let mut sizes = vec![0; keys.len()];
         let mut others: Vec<usize> = (0..keys.len()).collect();
         for snapshot in self.live_snapshots() {
@@ -411,19 +412,49 @@ impl TableState {
     }
 
     /// A copy of what [`Self::live_key_sizes`] reads, and nothing else: each
-    /// map shares its structure, so the copy costs nothing per file.
+    /// map shares its structure, so the copy costs nothing per file. Every
+    /// field is named, so a new one is copied here if that function reads it.
     fn sizing_copy(&self) -> Self {
+        let Self {
+            path,
+            path_is_relative,
+            current_snapshot_id,
+            groups,
+            files,
+            delete_files,
+            schema,
+            stats,
+            pk_index,
+            cold,
+            name: _,
+            primary_key_json: _,
+            on_conflict_json: _,
+            partition_column: _,
+            vortex_config_json: _,
+            seq: _,
+            index_runs: _,
+            inlined_data: _,
+            inlined_deletes: _,
+            insert_records: _,
+            pending_write_back: _,
+            partitions: _,
+            partition_spec: _,
+            retired: _,
+            unsketched: _,
+            replaced: _,
+            snapshot_departures: _,
+        } = self;
         Self {
-            path: self.path.clone(),
-            path_is_relative: self.path_is_relative,
-            current_snapshot_id: self.current_snapshot_id.clone(),
-            groups: self.groups.clone(),
-            files: self.files.clone(),
-            delete_files: self.delete_files.clone(),
-            schema: self.schema.clone(),
-            stats: self.stats.clone(),
-            pk_index: self.pk_index.clone(),
-            cold: self.cold.clone(),
+            path: path.clone(),
+            path_is_relative: *path_is_relative,
+            current_snapshot_id: current_snapshot_id.clone(),
+            groups: groups.clone(),
+            files: files.clone(),
+            delete_files: delete_files.clone(),
+            schema: schema.clone(),
+            stats: stats.clone(),
+            pk_index: pk_index.clone(),
+            cold: cold.clone(),
             ..Self::default()
         }
     }
@@ -995,9 +1026,10 @@ impl DatasetState {
     /// take a file out of the live set of, or bring a whole snapshot into it,
     /// with the first such action's name. The actions of a `Resolve` that
     /// commits count as the record's own. A table whose actions change only
-    /// its blob references (a statistics record) has only its blob keys
-    /// listed, and `false` beside them: its data files and deletion vectors
-    /// keep their liveness, so the record need not list every file.
+    /// its blob references (a statistics record) has [`LiveBefore::Blobs`]: its
+    /// blob keys and its data files as they were, since its data files and
+    /// deletion vectors keep their liveness and the record need not list every
+    /// key. Any other table has [`LiveBefore::Keys`].
     fn live_keys_before(&self, actions: &[Action]) -> BTreeMap<String, (&'static str, LiveBefore)> {
         let mut resolved = Vec::new();
         for action in actions {
@@ -2877,10 +2909,6 @@ mod tests {
         );
     }
 
-    /// Each key is retired at the size its data file entry, deletion vector or
-    /// blob reference recorded, and keeps it once every entry that named it is
-    /// gone, through a checkpoint too: the sweep counts that size when it
-    /// deletes the object. The expected sizes are the ones written below.
     /// A statistics record that drops a blob whose key also names a live data
     /// file retires it at the size that file had before the record, even when
     /// the record also rewrites the file's entry.
@@ -2992,6 +3020,10 @@ mod tests {
         }
     }
 
+    /// Each key is retired at the size its data file entry, deletion vector or
+    /// blob reference recorded, and keeps it once every entry that named it is
+    /// gone, through a checkpoint too: the sweep counts that size when it
+    /// deletes the object. The expected sizes are the ones written below.
     #[test]
     fn a_retired_key_keeps_the_size_it_was_retired_at() {
         let sized = |snapshot: &str, files: &[(&str, i64)]| {

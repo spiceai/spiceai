@@ -35298,14 +35298,15 @@ impl CayenneTableProvider {
             report.skipped = Some("a transaction across datasets is prepared on the table");
             return Ok(report);
         }
-        let claim = match claim {
-            Some(claim) => self.maintenance_still_admitted().then_some(claim),
-            None => self.claim_file_deletions(),
-        };
+        let claim = claim.or_else(|| Arc::clone(&self.file_deletion_fence).try_write_owned().ok());
         let Some(_deleting) = claim else {
             report.skipped = Some("another sweep is deleting the table's files");
             return Ok(report);
         };
+        if !self.maintenance_still_admitted() {
+            report.skipped = Some("the table is closing");
+            return Ok(report);
+        }
         *self.last_orphan_sweep.lock() = Instant::now();
         let config = self.require_object_store()?;
         let store = Arc::clone(&config.store);
