@@ -475,54 +475,6 @@
     {
       "run": "cayenne-writes-known[layout=partitioned,mode=file,policy=none]",
       "who": "none-partitioned",
-      "key": "query: SELECT id, region, name, v, f, ts FROM ev #9",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 11, actual: 15 }",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-writes-known[layout=partitioned,mode=file,policy=none]",
-      "who": "none-partitioned",
-      "key": "query: SELECT id, region, name, v, f, ts FROM ev #10",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 11, actual: 15 }",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-writes-known[layout=partitioned,mode=file,policy=none]",
-      "who": "none-partitioned",
-      "key": "query: SELECT id, region, name, v, f, ts FROM ev #11",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1011, actual: 1018 }",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-writes-known[layout=partitioned,mode=file,policy=none]",
-      "who": "none-partitioned",
-      "key": "query: SELECT count(*) AS n, sum(id) AS s, count(DISTINCT region) AS r FROM ev",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"1011\\\"\", actual: \"\\\"1018\\\"\" }",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-writes-known[layout=partitioned,mode=file,policy=none]",
-      "who": "none-partitioned",
-      "key": "query: SELECT id, region, name, v, f, ts FROM ev #12",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1014, actual: 1021 }",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-writes-known[layout=partitioned,mode=file,policy=none]",
-      "who": "none-partitioned",
-      "key": "query: SELECT id, region, name, v, f, ts FROM ev #13",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 514, actual: 521 }",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-writes-known[layout=partitioned,mode=file,policy=none]",
-      "who": "none-partitioned",
       "key": "spice-exec: DELETE FROM ev",
       "kind": "error",
       "signature": "Spice rejected the statement: 400 Bad Request: External error: Internal error in table 'ev_p<id>': Position-based deletion without primary key is not yet supported for delete-all operations",
@@ -533,7 +485,7 @@
       "who": "none-partitioned",
       "key": "query: SELECT count(*) AS n FROM ev",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"521\\\"\" }",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"514\\\"\" }",
       "group": "cayenne"
     },
     {
@@ -541,7 +493,7 @@
       "who": "none-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #14",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1, actual: 688 }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1, actual: 515 }",
       "group": "cayenne"
     },
     {
