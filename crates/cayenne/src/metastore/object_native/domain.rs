@@ -474,6 +474,27 @@ impl Domain {
         Ok(true)
     }
 
+    /// Commit `actions`, which unregister the dataset under `entry`, only while
+    /// `names_folder` accepts the value of `entry`, checked against the state the commit applies to:
+    /// a drop that another instance finished must not unregister the dataset created
+    /// since. Returns whether it committed.
+    pub(super) async fn unregister_if_named(
+        &self,
+        entry: &(String, String),
+        names_folder: impl Fn(&[u8]) -> CatalogResult<bool>,
+        actions: Vec<Action>,
+    ) -> CatalogResult<bool> {
+        let mut inner = self.inner.take().await;
+        let named = match inner.reader.state.positions.get(entry) {
+            Some(value) => names_folder(value)?,
+            None => false,
+        };
+        if named {
+            inner.commit(actions).await?;
+        }
+        Ok(named)
+    }
+
     /// The transactions prepared on this log and not yet resolved, with their
     /// footprints.
     pub(super) async fn unresolved(&self) -> Vec<(String, Vec<String>)> {
@@ -1957,11 +1978,26 @@ impl Domain {
             .await
     }
 
+    /// Create a table on the log of a dataset that exists, or open the one there is.
+    /// A log whose dataset is gone never holds a table again: the drop that removed it
+    /// deletes the log's folder, whichever instance writes the log by then. So this
+    /// returns [`CatalogError::TableNotFound`] for the dataset, checked against the
+    /// state the create commits to.
+    pub(super) async fn create_on_existing_dataset(
+        &self,
+        options: CreateTableOptions,
+    ) -> CatalogResult<String> {
+        let id = uuid::Uuid::now_v7().to_string();
+        let snapshot = uuid::Uuid::now_v7().to_string();
+        self.create_identified(options, id, snapshot, true).await
+    }
+
     pub(crate) async fn create_identified(
         &self,
         mut options: CreateTableOptions,
         id: String,
         snapshot: String,
+        dataset_exists: bool,
     ) -> CatalogResult<String> {
         if !crate::metastore_layout::is_object_native_data_path(&options.base_path) {
             return Err(CatalogError::InvalidOperationNoSource {
@@ -1981,6 +2017,19 @@ impl Domain {
             .any(|table| table.name == options.table_name)
         {
             return inner.reopen_table(&options).await;
+        }
+        if dataset_exists
+            && !self.name.is_empty()
+            && !inner
+                .reader
+                .state
+                .tables
+                .values()
+                .any(|table| table.name == *self.name)
+        {
+            return Err(CatalogError::TableNotFound {
+                table_name: self.name.to_string(),
+            });
         }
         if !crate::is_object_store_path(&options.base_path) && !options.vortex_config.memory_mode {
             let table_root = std::path::PathBuf::from(&options.base_path).join(&id);
