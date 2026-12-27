@@ -1597,11 +1597,7 @@ impl ExecutorRegistry {
                 discovered,
                 shared,
                 turn: coverage.get(&key).filter(|_| shared).map_or(0, |coverage| {
-                    if TAKES_NO_READER_TURN.try_with(|()| ()).is_ok() {
-                        coverage.shared_scans.load(Ordering::Relaxed)
-                    } else {
-                        coverage.shared_scans.fetch_add(1, Ordering::Relaxed)
-                    }
+                    coverage.shared_scans.fetch_add(1, Ordering::Relaxed)
                 }),
             };
             get_partitions_from_store(
@@ -1619,19 +1615,6 @@ impl ExecutorRegistry {
         }
         Ok(routed.providers)
     }
-}
-
-tokio::task_local! {
-    /// Set while a query is planned only to derive its schema.
-    static TAKES_NO_READER_TURN: ();
-}
-
-/// Runs `plan`, which routes scans only to derive a schema and never executes
-/// them (a Flight SQL query's schema, derived before the query runs), so that
-/// it takes no shared copy's reader turn. Its routing is discarded, and the
-/// query's execution routes again, taking a turn then.
-pub fn without_reader_turn<R>(plan: impl FnOnce() -> R) -> R {
-    TAKES_NO_READER_TURN.sync_scope((), plan)
 }
 
 /// Lets a query read a partition only from an executor whose current process
@@ -4209,50 +4192,6 @@ mod tests {
         let mut seen = Vec::new();
         for _ in 0..6 {
             seen.push(shared_scan_rows(&registry, &table).await);
-        }
-        assert_alternates(&seen);
-    }
-
-    /// A query planned only for its schema (Flight SQL `GetFlightInfo`) takes no
-    /// reader turn, so the executions alone take turns, whether each schema pass
-    /// comes right before its execution or several come before theirs. A schema
-    /// pass may be routed to another executor than its execution; only the schema
-    /// is kept, and it is the table's whichever executor is routed.
-    #[tokio::test]
-    async fn planning_a_query_for_its_schema_takes_no_reader_turn() {
-        let registry = make_registry().await;
-        ready_executor(&registry, "executor-1", "").await;
-        ready_executor(&registry, "executor-2", "").await;
-        let table = seed_assigned(&registry, &["executor-1", "executor-2"]).await;
-        stamp_rows_per_executor(&registry, &table);
-        registry.set_loaded_partitions(
-            &table,
-            HashMap::from([
-                ("executor-1".to_string(), loaded("", &[0, 1])),
-                ("executor-2".to_string(), loaded("", &[0, 1])),
-            ]),
-        );
-        let schema_pass = || {
-            let providers = without_reader_turn(|| {
-                registry.resolve_accelerated_partitions(&table, &id_schema(), true, true)
-            })
-            .expect("a loaded executor reads the table");
-            assert_eq!(providers.len(), 1, "one executor reads the table");
-            assert_eq!(providers[0].0.schema(), id_schema());
-        };
-        let mut seen = Vec::new();
-        for _ in 0..4 {
-            schema_pass();
-            seen.push(shared_scan_rows(&registry, &table).await);
-        }
-        // Three clients each derive a schema before any of them executes.
-        for _ in 0..2 {
-            for _ in 0..3 {
-                schema_pass();
-            }
-            for _ in 0..3 {
-                seen.push(shared_scan_rows(&registry, &table).await);
-            }
         }
         assert_alternates(&seen);
     }
