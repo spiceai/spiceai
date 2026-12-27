@@ -3177,9 +3177,9 @@ mod tests {
         );
 
         // A second key that sorts nulls first compares under an `OR` of its own.
-        let nulls_first = first_key.clone().or(tied
+        let nulls_first = first_key
             .clone()
-            .and(col("t").is_null().or(col("t").lt(lit("m")))));
+            .or(tied.and(col("t").is_null().or(col("t").lt(lit("m")))));
         assert_eq!(
             pushed_as_text(&dynamic_filter_of(&nulls_first, &schema), &schema),
             [
