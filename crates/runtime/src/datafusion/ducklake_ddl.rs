@@ -115,6 +115,10 @@ pub(super) fn with_declared_columns(
             .iter()
             .find(|o| !matches!(o.option, ColumnOption::Null | ColumnOption::NotNull))
             .map(|option| format!("`{option}` on column '{}'", column.name.value))
+            .or_else(|| {
+                (!decimal_fits(&column.data_type))
+                    .then(|| format!("`{}` on column '{}'", column.data_type, column.name.value))
+            })
     });
     if let Some(clause) =
         column_clause.or_else(|| table.constraints.first().map(|c| format!("`{c}`")))
@@ -157,6 +161,27 @@ pub(super) fn with_declared_columns(
         }));
     }
     Ok(LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(create)))
+}
+
+/// Whether `DuckDB` has the precision and scale of a decimal declaration. The plan does not
+/// tell: it keeps the low byte of each, so `DECIMAL(258, 1)` is `DECIMAL(2, 1)` in it.
+fn decimal_fits(declared: &SqlType) -> bool {
+    match declared {
+        SqlType::Numeric(info) | SqlType::Decimal(info) | SqlType::Dec(info) => match info {
+            ExactNumberInfo::None => true,
+            ExactNumberInfo::Precision(precision) => (1..=38).contains(precision),
+            ExactNumberInfo::PrecisionAndScale(precision, scale) => {
+                (1..=38).contains(precision)
+                    && u64::try_from(*scale).is_ok_and(|scale| scale <= *precision)
+            }
+        },
+        SqlType::Array(
+            ArrayElemTypeDef::AngleBracket(item)
+            | ArrayElemTypeDef::SquareBracket(item, _)
+            | ArrayElemTypeDef::Parenthesis(item),
+        ) => decimal_fits(item),
+        _ => true,
+    }
 }
 
 /// The Arrow type of a column declared as `declared`, which `DataFusion` planned as `planned`.

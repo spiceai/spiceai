@@ -22,7 +22,7 @@ limitations under the License.
 //! Write mechanism:
 //! 1. Bridges async `RecordBatchStream` to sync via an mpsc channel
 //! 2. Bulk ingests into a temporary staging table through ADBC
-//! 3. Executes `INSERT INTO <table> SELECT * FROM temp.main.<stage>` in the same transaction
+//! 3. Executes `INSERT INTO <table> (<columns>) SELECT <columns> FROM temp.main.<stage>` in the same transaction
 //! 4. Drops the staging table and commits (or rolls back on error)
 
 use std::borrow::Cow;
@@ -265,6 +265,14 @@ impl DataSink for DuckDbFederatedDataSink {
         let table_ref_quoted = self.table_reference.to_quoted_string();
         let insert_op = self.insert_op;
         let schema = data.schema();
+        // By name: another writer can recreate the table with its columns in another order.
+        let columns = self
+            .schema
+            .fields()
+            .iter()
+            .map(|field| format!("\"{}\"", field.name().replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
 
         // Channel to bridge async RecordBatch stream → sync DuckDB write
         let (batch_tx, batch_rx) = mpsc::channel::<RecordBatch>(100);
@@ -274,8 +282,8 @@ impl DataSink for DuckDbFederatedDataSink {
         // from a dropped sender (e.g. stream error after partial data).
         let (commit_tx, commit_rx) = oneshot::channel::<()>();
 
-        let write_handle: JoinHandle<datafusion::common::Result<u64>> =
-            tokio::task::spawn_blocking(move || {
+        let write_handle: JoinHandle<datafusion::common::Result<u64>> = tokio::task::spawn_blocking(
+            move || {
                 // Keep the write lock in the blocking task too: cancelling the
                 // async producer must not release it before rollback completes.
                 let _write_guard = _write_guard;
@@ -334,7 +342,7 @@ impl DataSink for DuckDbFederatedDataSink {
                     execute_sql(
                         connection,
                         &format!(
-                            "INSERT INTO {table_ref_quoted} SELECT * FROM temp.main.\"{stage}\""
+                            "INSERT INTO {table_ref_quoted} ({columns}) SELECT {columns} FROM temp.main.\"{stage}\""
                         ),
                     )?;
                     execute_sql(connection, &format!("DROP TABLE temp.main.\"{stage}\""))?;
@@ -347,7 +355,8 @@ impl DataSink for DuckDbFederatedDataSink {
                         .map_err(|source| DataFusionError::External(Box::new(source)))?;
                 }
                 result.map_err(DataFusionError::External)
-            });
+            },
+        );
 
         // Feed batches from the async stream into the sync channel.
         // If the stream yields an error, we must still await the blocking task

@@ -185,6 +185,10 @@ steps:
     expect-error: on column 'twice' is not supported in a DuckLake catalog
   - query: CREATE TABLE rw.analytics.bad (id INT DEFAULT 5)
     expect-error: "`DEFAULT 5` on column 'id' is not supported in a DuckLake catalog"
+  - query: CREATE TABLE rw.analytics.bad (d DECIMAL(258, 1))
+    expect-error: "on column 'd' is not supported in a DuckLake catalog"
+  - query: CREATE TABLE rw.analytics.bad (d DECIMAL(39, 0)[])
+    expect-error: "on column 'd' is not supported in a DuckLake catalog"
   - query: CREATE TABLE rw.analytics.bad (at TIMESTAMP(9))
     expect-error: "column 'at' has type Timestamp(ns), which Spice cannot create in a DuckLake table"
   - query: CREATE TABLE rw.analytics.bad (at TIMESTAMP(9) WITH TIME ZONE)
@@ -257,6 +261,19 @@ steps:
     expect-error: table 'other.fleeting' does not exist
   - query: SELECT id FROM rw.other.fleeting
     expect-error: not found
+
+  # Recreated by another writer with its columns in another order, a table still gets
+  # each value in the column the INSERT names.
+  - query: CREATE TABLE rw.other.ledger (debit INT, credit INT)
+    expect: { rows: [["Table 'rw.other.ledger' created"]] }
+  - source-exec:
+      lake: |
+        DROP TABLE other.ledger;
+        CREATE TABLE other.ledger (credit INTEGER, debit INTEGER);
+  - spice-exec: INSERT INTO rw.other.ledger (debit, credit) VALUES (10, 20)
+  - source-query:
+      lake: SELECT debit, credit FROM other.ledger
+    expect: { rows: [['10', '20']] }
 
   # Changes by either writer reach the other catalog on its refresh.
   - query: CREATE SCHEMA rw.other_two
