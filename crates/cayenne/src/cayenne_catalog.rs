@@ -552,8 +552,11 @@ impl CayenneCatalog {
             .await
     }
 
-    /// Atomically update the current snapshot pointer for multiple tables and
-    /// invalidate statistics derived from the previous snapshots.
+    /// Atomically point multiple tables at snapshots cloned from their current
+    /// ones, and invalidate statistics derived from the previous snapshots.
+    ///
+    /// A position delete names its data file by path, so those of the previous
+    /// snapshot's files are pointed at the clones, which keep the file names.
     ///
     /// # Errors
     ///
@@ -573,13 +576,13 @@ impl CayenneCatalog {
                     ),
                 });
             }
-            let count_values = txn
+            let current_values = txn
                 .query_row_values(QueryRowParams {
-                    sql: "SELECT COUNT(*) FROM cayenne_table WHERE table_id = ?1",
+                    sql: "SELECT COUNT(*), MAX(current_snapshot_id) FROM cayenne_table WHERE table_id = ?1",
                     params: vec![MetastoreValue::Text((*table_id).to_string())],
                 })
                 .await?;
-            let count = i64::from_value(metastore_value_at(&count_values, 0)?)?;
+            let count = i64::from_value(metastore_value_at(&current_values, 0)?)?;
             if count != 1 {
                 return Err(CatalogError::InvalidOperationNoSource {
                     message: format!(
@@ -587,6 +590,18 @@ impl CayenneCatalog {
                     ),
                 });
             }
+            let previous_snapshot_id = String::from_value(metastore_value_at(&current_values, 1)?)?;
+            txn.execute(ExecuteParams {
+                sql: "UPDATE cayenne_delete_file \
+                      SET source_data_file_path = replace(source_data_file_path, ?1, ?2) \
+                      WHERE table_id = ?3 AND instr(source_data_file_path, ?1) > 0",
+                params: vec![
+                    MetastoreValue::Text(format!("/{previous_snapshot_id}/")),
+                    MetastoreValue::Text(format!("/{snapshot_id}/")),
+                    MetastoreValue::Text((*table_id).to_string()),
+                ],
+            })
+            .await?;
             txn.execute(ExecuteParams {
                 sql: "UPDATE cayenne_table SET current_snapshot_id = ?1 WHERE table_id = ?2",
                 params: vec![
@@ -2017,6 +2032,39 @@ impl CayenneCatalog {
         .await
     }
 
+    /// The sequences recorded for `table`'s protected snapshots. A partition without a
+    /// primary key has no such snapshot in this catalog, as a transaction writes to no
+    /// partitioned table, so a sequence recorded for one stands for no rows.
+    async fn protected_snapshot_sequences(
+        &self,
+        table: &TableMetadata,
+    ) -> CatalogResult<HashMap<String, i64>> {
+        let sequences = self.get_all_snapshot_sequences(&table.table_id).await?;
+        if sequences.is_empty()
+            || !table.primary_key.is_empty()
+            || !self.is_partition(table).await?
+        {
+            return Ok(sequences);
+        }
+        Ok(HashMap::new())
+    }
+
+    /// Whether `table` holds one partition of a partitioned table: the partition's
+    /// record names the directory its table is created in.
+    async fn is_partition(&self, table: &TableMetadata) -> CatalogResult<bool> {
+        let partitions = self
+            .metastore
+            .query_row_helper(
+                QueryRowParams {
+                    sql: "SELECT COUNT(*) FROM cayenne_partition WHERE path = ?1",
+                    params: vec![MetastoreValue::Text(table.path.clone())],
+                },
+                |row| row.get_i64(0),
+            )
+            .await?;
+        Ok(partitions > 0)
+    }
+
     async fn verify_stored_data_files_with(
         &self,
         table: &TableMetadata,
@@ -2029,7 +2077,7 @@ impl CayenneCatalog {
             memory_mode,
             settings_change,
             verify_digests,
-            self.get_all_snapshot_sequences(&table.table_id),
+            self.protected_snapshot_sequences(table),
             |snapshot_id| async move {
                 self.get_snapshot_files(&table.table_id, &snapshot_id).await
             },
@@ -5471,7 +5519,7 @@ impl MetadataCatalog for CayenneCatalog {
         let Some((damage, leaves_rows_unreadable)) = find_stored_data_file_damage(
             &table,
             verify_digests,
-            self.get_all_snapshot_sequences(&table.table_id),
+            self.protected_snapshot_sequences(&table),
             |snapshot_id| {
                 let table_id = table.table_id.clone();
                 async move { self.get_snapshot_files(&table_id, &snapshot_id).await }
