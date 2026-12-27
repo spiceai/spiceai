@@ -39,8 +39,8 @@ use smb::{ShareSession, SmbConfig, SmbPool, WalWriter};
 use tokio::sync::{Mutex as TokioMutex, OnceCell};
 
 use super::common::{
-    DirEntry, build_byte_range, build_object_meta, generic_error, process_directory_entries,
-    process_directory_entries_shallow, resolve_range,
+    DirEntry, build_byte_range, build_object_meta, ensure_distinct, generic_error,
+    process_directory_entries, process_directory_entries_shallow, resolve_range,
 };
 
 const STORE_NAME: &str = "SMB";
@@ -381,7 +381,7 @@ impl SMBObjectStore {
             queue.extend(dirs);
         }
 
-        Ok(results)
+        ensure_distinct(STORE_NAME, results)
     }
 
     async fn list_directory_shallow(

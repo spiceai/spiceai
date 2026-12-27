@@ -37,8 +37,8 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::OnceCell;
 
 use super::common::{
-    DirEntry, build_byte_range, build_object_meta, generic_error, process_directory_entries,
-    process_directory_entries_shallow, resolve_range, should_skip_entry,
+    DirEntry, build_byte_range, build_object_meta, ensure_distinct, generic_error,
+    process_directory_entries, process_directory_entries_shallow, resolve_range, should_skip_entry,
 };
 
 const STORE_NAME: &str = "FTP";
@@ -414,7 +414,7 @@ impl FTPObjectStore {
             }
         }
 
-        Ok(results)
+        ensure_distinct(STORE_NAME, results)
     }
 
     /// List a single directory level (for `list_with_delimiter`).

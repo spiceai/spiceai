@@ -19,6 +19,7 @@ limitations under the License.
 //! This module provides shared functionality to reduce code duplication across
 //! network filesystem connectors.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use chrono::{DateTime, Utc};
@@ -89,11 +90,37 @@ pub fn build_full_path(parent: &str, name: &str) -> String {
 /// `Path::from` percent-encodes characters such as `#`, `%`, `[`, `~` and all
 /// non-ASCII ones, and the server has no file by the encoded name. A name `Path`
 /// cannot hold as it is (one with a control character) stays encoded, so opening it
-/// fails instead of leaving the file out.
+/// fails instead of leaving the file out; [`ensure_distinct`] refuses a listing where
+/// another file has that encoded name.
 #[must_use]
 pub fn listed_location(full_path: &str) -> Path {
     let trimmed = full_path.trim_start_matches('/');
     Path::parse(trimmed).unwrap_or_else(|_| Path::from(trimmed))
+}
+
+/// Refuse a listing in which two files share a location: both would be read as one.
+///
+/// # Errors
+///
+/// Returns an error naming the shared location.
+pub fn ensure_distinct(
+    store: &'static str,
+    files: Vec<ObjectMeta>,
+) -> object_store::Result<Vec<ObjectMeta>> {
+    // Only an encoded name can equal another file's, and it holds a `%`.
+    let mut encoded = HashSet::new();
+    for file in &files {
+        let location = file.location.as_ref();
+        if location.contains('%') && !encoded.insert(location) {
+            return Err(generic_error(
+                store,
+                format!(
+                    "two files are listed as '{location}', one of them with a control character in its name. Rename that file"
+                ),
+            ));
+        }
+    }
+    Ok(files)
 }
 
 /// Convert a `DirEntry` to an `ObjectMeta` for files.
@@ -248,6 +275,28 @@ mod tests {
             assert_eq!(listed_location(&format!("//{name}")).as_ref(), name);
         }
         assert_eq!(listed_location("bell\u{7}.csv").as_ref(), "bell%07.csv");
+    }
+
+    #[test]
+    fn two_files_with_one_location_are_refused() {
+        let list = |names: &[&str]| {
+            let entries = names
+                .iter()
+                .map(|name| DirEntry::file((*name).to_string(), 1, Utc::now()));
+            ensure_distinct("SMB", process_directory_entries("d", entries).0)
+        };
+        assert_eq!(
+            list(&["Icon\r", "bell%07.csv", "a.csv"])
+                .expect("three locations")
+                .len(),
+            3
+        );
+        let err = list(&["bell\u{7}.csv", "bell%07.csv"]).expect_err("one location for two files");
+        assert!(
+            err.to_string()
+                .contains("two files are listed as 'd/bell%07.csv'"),
+            "{err}"
+        );
     }
 
     #[test]

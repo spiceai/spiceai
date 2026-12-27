@@ -74,7 +74,9 @@ impl SmbConfig {
 
 /// An authenticated SMB2 session.
 pub struct SmbClient {
-    stream: Mutex<TcpStream>,
+    /// `None` once the connection is poisoned: dropping the socket closes it, so the
+    /// server releases the files this session held open.
+    stream: Mutex<Option<TcpStream>>,
     message_id: AtomicU64,
     session_id: u64,
     config: SmbConfig,
@@ -97,11 +99,11 @@ pub struct SmbClient {
 /// One use of the connection: requests sent, then their responses received.
 ///
 /// Dropped before [`Exchange::complete`], by an error or by a caller that stops
-/// waiting (a cancelled query), it poisons the connection, so no later request
+/// waiting (a cancelled query), it closes the connection, so no later request
 /// reads a response meant for this one.
 struct Exchange<'a> {
     client: &'a SmbClient,
-    stream: MutexGuard<'a, TcpStream>,
+    stream: MutexGuard<'a, Option<TcpStream>>,
     completed: bool,
 }
 
@@ -110,24 +112,33 @@ impl Drop for Exchange<'_> {
         // Runs before `stream` unlocks, so the next holder sees the flag.
         if !self.completed {
             self.client.poisoned.store(true, Ordering::Relaxed);
+            *self.stream = None;
         }
     }
 }
 
 impl Exchange<'_> {
+    fn stream(&mut self) -> io::Result<&mut TcpStream> {
+        self.stream.as_mut().ok_or_else(already_closed)
+    }
+
     async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
-        self.stream
+        self.stream()?
             .write_all(packet)
             .await
             .map_err(|e| connection_lost(&e))
     }
 
     async fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush().await.map_err(|e| connection_lost(&e))
+        self.stream()?
+            .flush()
+            .await
+            .map_err(|e| connection_lost(&e))
     }
 
     async fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
-        match tokio::time::timeout(self.client.read_timeout, self.stream.read_exact(buf)).await {
+        let wait = self.client.read_timeout;
+        match tokio::time::timeout(wait, self.stream()?.read_exact(buf)).await {
             Ok(result) => result.map(|_| ()).map_err(|e| connection_lost(&e)),
             Err(_) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -172,6 +183,13 @@ fn connection_lost(err: &io::Error) -> io::Error {
     )
 }
 
+fn already_closed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "the SMB connection was closed by an earlier failure",
+    )
+}
+
 /// Fail when `status` says the server dropped the session or the share connection.
 /// The reply can be unsigned, because the session its key belongs to is gone.
 fn ensure_session(status: u32) -> io::Result<()> {
@@ -208,7 +226,7 @@ impl SmbClient {
 
         let read_timeout = config.read_timeout.unwrap_or(DEFAULT_READ_TIMEOUT);
         let mut client = Self {
-            stream: Mutex::new(stream),
+            stream: Mutex::new(Some(stream)),
             message_id: AtomicU64::new(0),
             session_id: 0,
             config,
@@ -239,11 +257,8 @@ impl SmbClient {
     /// Take the connection for one exchange.
     async fn exchange(&self) -> io::Result<Exchange<'_>> {
         let stream = self.stream.lock().await;
-        if self.is_poisoned() {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "the SMB connection was closed by an earlier failure",
-            ));
+        if stream.is_none() {
+            return Err(already_closed());
         }
         Ok(Exchange {
             client: self,
@@ -2127,14 +2142,19 @@ mod tests {
         let port = listener.local_addr().expect("mock server addr").port();
         let (received, request_received) = tokio::sync::oneshot::channel();
         let (cancelled, request_cancelled) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("mock server: accept");
             let key = mock_login(&mut stream, false).await;
             let first = read_frame(&mut stream).await;
             received.send(()).expect("the test waits for this");
             request_cancelled.await.expect("the test sends this");
+            // A client that kept the connection sends its second request here.
+            let mut next = [0u8; 1];
+            if stream.read(&mut next).await.unwrap_or(0) == 0 {
+                return true;
+            }
             write_tree_connect_response(&mut stream, &key, &first, 1).await;
-            answer_tree_connect(&mut stream, &key, 2).await;
+            false
         });
         let client = connect_client(port).await.expect("log in");
         {
@@ -2155,6 +2175,10 @@ mod tests {
         assert!(
             client.is_poisoned(),
             "the pool must replace this connection"
+        );
+        assert!(
+            server.await.expect("mock server task"),
+            "the server must see the connection close"
         );
     }
 

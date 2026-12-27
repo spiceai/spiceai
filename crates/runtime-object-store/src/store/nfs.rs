@@ -31,8 +31,8 @@ use object_store::{
 };
 
 use super::common::{
-    DirEntry, build_byte_range, build_object_meta, generic_error, process_directory_entries,
-    process_directory_entries_shallow, resolve_range,
+    DirEntry, build_byte_range, build_object_meta, ensure_distinct, generic_error,
+    process_directory_entries, process_directory_entries_shallow, resolve_range,
 };
 
 const STORE_NAME: &str = "NFS";
@@ -150,7 +150,7 @@ impl NFSObjectStore {
                 queue.extend(dirs);
             }
 
-            Ok(results)
+            ensure_distinct(STORE_NAME, results)
         })
         .await
         .map_err(|e| generic_error(STORE_NAME, e))?
