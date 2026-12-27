@@ -1,0 +1,109 @@
+name: otlp-ingest-wal
+duration: 7s
+tags: []
+description: >
+  An OTLP dataset whose data is in a local directory
+  (`runtime.state.location: file://…`, `runtime.params.cayenne_vnext: enabled`)
+  acknowledges an export once the dataset's ingest write-ahead log holds it,
+  and commits it to the dataset afterwards. A query reads every record of an
+  acknowledged export at once, before its commit, and each record once.
+  The instance is killed (SIGKILL) while it takes exports: it is ready again
+  within 10 s, once the log is replayed, and then reads every record of
+  every acknowledged export, none twice, and no record that was not sent.
+  A DELETE removes the records of exports acknowledged before it, committed
+  or not. The instance is killed again right after an idle load, with
+  acknowledged exports the dataset may not have committed: the same holds,
+  and the deleted records stay deleted.
+
+variants:
+  log: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-ingest-wal
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${instance.dir}/state/' }
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+
+steps:
+  - start: {}
+
+  # An acknowledged export is read at once: these checks do not wait.
+  - background: { id: first, otlp-logs: { exports: 200, records: 20 }, concurrency: 4 }
+  - stop-background: first
+  - &first_read
+    query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['4000', '4000']] }
+  - query: >
+      SELECT count(DISTINCT split_part(body, '/', 3)) AS exports, min(n) AS fewest, max(n) AS most
+      FROM (SELECT body, count(*) OVER (PARTITION BY split_part(body, '/', 3)) AS n FROM otel_logs) AS e
+    expect: { rows: [['200', '20', '20']] }
+  # The log is kept beside the dataset's data.
+  - assert-files: { contains: '^state/cayenne/v1/datasets/otel_logs-[^/]+/ingest-wal/' }
+  # The rows are committed behind the acknowledgement, and are read once
+  # while they move from the log to the dataset and after.
+  - assert-log: { contains: "Staged batch \\d+ of staged slice '[^']+' of dataset 'otel_logs', records \\d+ to \\d+ of its ingest log" }
+    eventually: 30s
+  - *first_read
+
+  # Killed while it takes exports, 8 at a time.
+  - background: { id: load, otlp-logs: { exports: 4000, records: 20 }, concurrency: 8 }
+  - sleep: 2s
+  - kill-spiced: {}
+  - stop-background: { id: load, allow: ['got no answer', 'connection lost', 'error sending request', 'refused'] }
+  # Ready once the log is replayed, and the acknowledged exports are read at
+  # once: these checks do not wait either.
+  - start: { ready-timeout: 10s }
+  - &load_acknowledged
+    query: >
+      SELECT count(*) = ${captured.load_acked_records} AS acknowledged_read FROM otel_logs
+      WHERE split_part(body, '/', 2) = 'load'
+        AND CAST(split_part(body, '/', 3) AS BIGINT) IN (${captured.load_acked_exports})
+    expect: { rows: [['true']] }
+  - &each_once
+    query: >
+      SELECT count(*) = count(DISTINCT body) AS each_once,
+        count(*) FILTER (WHERE split_part(body, '/', 2) = 'first') AS first,
+        count(*) FILTER (WHERE split_part(body, '/', 2) = 'load') <= 80000 AS none_invented
+      FROM otel_logs
+    expect: { rows: [['true', '4000', 'true']] }
+  - assert-log: { contains: "Replaying \\d+ acknowledged OpenTelemetry log exports of dataset 'otel_logs' from its ingest log" }
+
+  # A DELETE applies to the exports acknowledged before it, whether or not
+  # the dataset had committed them, and a replay does not bring them back.
+  - background: { id: gone, otlp-logs: { exports: 40, records: 20 }, concurrency: 8 }
+  - stop-background: gone
+  - spice-exec: DELETE FROM otel_logs WHERE split_part(body, '/', 2) = 'gone'
+  - &none_gone
+    query: SELECT count(*) AS gone FROM otel_logs WHERE split_part(body, '/', 2) = 'gone'
+    expect: { rows: [['0']] }
+
+  # Killed right after a short load, with nothing else arriving: what the
+  # dataset had not committed is in the log alone.
+  - background: { id: last, otlp-logs: { exports: 40, records: 20 }, concurrency: 8 }
+  - stop-background: last
+  - kill-spiced: {}
+  - start: { ready-timeout: 10s }
+  - query: >
+      SELECT count(*) AS last FROM otel_logs WHERE split_part(body, '/', 2) = 'last'
+    expect: { rows: [['800']] }
+  - *none_gone
+  - *load_acknowledged
+  - *each_once
+  # A clean stop commits the log, and a start after it replays nothing.
+  - restart: {}
+  - *none_gone
+  - *load_acknowledged
+  - *each_once
