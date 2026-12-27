@@ -117015,7 +117015,7 @@ mod tests {
         let token = provider.transaction_write_token().await;
         txn.register(
             provider.table_id().to_owned(),
-            token,
+            token.clone(),
             provider.clone_for_write_operations(),
         );
         let staged = provider
