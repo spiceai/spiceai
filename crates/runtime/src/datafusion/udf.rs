@@ -997,8 +997,8 @@ mod tests {
         assert_eq!(effective_user_function_volatility(&function), "volatile");
     }
 
-    /// A table function that declares no volatility counts as volatile, and `IN`,
-    /// `ANY` and `ALL` refuse a subquery over it. Only `rerank` is volatile: a model
+    /// A table function that declares no volatility counts as volatile, and `ANY`
+    /// and `ALL` refuse a subquery over it. Only `rerank` is volatile: a model
     /// scores its rows.
     #[tokio::test]
     async fn only_rerank_is_a_volatile_table_function() {

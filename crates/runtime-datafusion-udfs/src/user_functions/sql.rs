@@ -1524,10 +1524,11 @@ mod tests {
         assert!(matches!(err, SqlBuildError::ParseBody { .. }));
     }
 
-    /// `IN` reads a table function that is declared `immutable` or `stable`, and
-    /// refuses a `volatile` one, whose rows two reads can disagree on.
+    /// `ANY` reads a table function that is declared `immutable` or `stable`, and
+    /// refuses a `volatile` one, whose rows two reads can disagree on. `IN` reads
+    /// the function once, so it takes each of them.
     #[tokio::test]
-    async fn in_reads_a_table_function_by_its_declared_volatility() {
+    async fn any_and_in_read_a_table_function_by_its_declared_volatility() {
         use datafusion::prelude::SessionContext;
 
         for volatility in [
@@ -1543,24 +1544,31 @@ mod tests {
                     .expect("builds");
             let ctx = SessionContext::new();
             ctx.register_udtf(&d.name, udtf);
-            let result = ctx
-                .sql(
-                    "SELECT k FROM (VALUES (3), (4), (5)) AS t(k) \
-                     WHERE k IN (SELECT value FROM emit_pair(4))",
-                )
-                .await
-                .expect("sql compiles")
-                .collect()
-                .await;
-            if volatility == Volatility::Volatile {
-                let error = result.expect_err("a volatile function is refused");
-                assert!(error.to_string().contains("volatile function"), "{error}");
-            } else {
-                let batches = result.expect("runs");
-                datafusion::assert_batches_eq!(
-                    ["+---+", "| k |", "+---+", "| 4 |", "+---+"],
-                    &batches
-                );
+            for comparison in ["IN", "= ANY"] {
+                let result = ctx
+                    .sql(&format!(
+                        "SELECT k FROM (VALUES (3), (4), (5)) AS t(k) \
+                         WHERE k {comparison} (SELECT value FROM emit_pair(4))"
+                    ))
+                    .await
+                    .expect("sql compiles")
+                    .collect()
+                    .await;
+                if volatility == Volatility::Volatile && comparison == "= ANY" {
+                    let error = result.expect_err("a volatile function is refused");
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("ANY or ALL over a subquery with a volatile function"),
+                        "{error}"
+                    );
+                } else {
+                    let batches = result.expect("runs");
+                    datafusion::assert_batches_eq!(
+                        ["+---+", "| k |", "+---+", "| 4 |", "+---+"],
+                        &batches
+                    );
+                }
             }
         }
     }

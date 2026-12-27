@@ -2881,8 +2881,8 @@ async fn a_correlated_aggregate_keeps_or_refuses_the_outer_rows_with_no_match() 
 
 /// spiceai/datafusion#357. An outer row with no inner row compares with the row that the
 /// aggregate has over no input when the `HAVING` that reads an outer column keeps it.
-/// A volatile function on either side is refused, because the two sides of the rewritten
-/// comparison would read different evaluations of it: the `IN` below was true for every row.
+/// A volatile function on either side of `ANY` and `ALL` is refused, because the plan can
+/// evaluate it more than once. So is one in an `IN` that cannot use a hash join.
 #[tokio::test(flavor = "multi_thread")]
 async fn any_all_and_in_read_one_value_of_each_side() {
     let ctx = spice_session(|_| {});
@@ -2918,19 +2918,218 @@ async fn any_all_and_in_read_one_value_of_each_side() {
             "{sql}"
         );
     }
-    for sql in [
-        "SELECT k FROM one_value_outer WHERE 0.0 IN (SELECT (SELECT random()) - (SELECT random()))",
-        "SELECT k FROM one_value_outer WHERE 0.0 NOT IN (SELECT random() FROM one_value_inner)",
-        "SELECT k FROM one_value_outer WHERE random() = ANY (SELECT v FROM one_value_inner)",
-        "SELECT k FROM one_value_outer WHERE v > ALL (SELECT random() FROM one_value_inner)",
+    let any_all = "ANY or ALL over a subquery with a volatile function or table function";
+    for (sql, refusal) in [
+        (
+            "SELECT k FROM one_value_outer WHERE random() = ANY (SELECT v FROM one_value_inner)",
+            any_all,
+        ),
+        (
+            "SELECT k FROM one_value_outer WHERE v > ALL (SELECT random() FROM one_value_inner)",
+            any_all,
+        ),
+        (
+            r#"SELECT k FROM one_value_outer o
+               WHERE arrow_cast(v, 'RunEndEncoded("run_ends": non-null Int32, "values": Int32)') NOT IN (
+                 SELECT arrow_cast(v, 'RunEndEncoded("run_ends": non-null Int32, "values": Int32)')
+                 FROM one_value_inner i WHERE i.k = o.k AND random() >= 0)"#,
+            "cannot use a hash join",
+        ),
     ] {
         let error = answer(&ctx, sql)
             .await
-            .expect_err("a volatile side must be refused");
-        assert!(
-            error.contains("ANY, ALL or IN over a subquery with a volatile function"),
-            "{sql}: {error}"
+            .expect_err("a volatile value that the plan can read twice must be refused");
+        assert!(error.contains(refusal), "{sql}: {error}");
+        assert!(error.contains("MATERIALIZED"), "{sql}: {error}");
+    }
+}
+
+/// `IN` and `NOT IN` over a subquery with a volatile function are one
+/// join, which reads the subquery once. `random()` is in `[0, 1)`, so each volatile condition
+/// below has one possible value, and the rows follow from SQL's rules for `IN` and NULL.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_and_not_in_over_a_volatile_subquery_are_answered() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE volatile_in_outer(k INT, v INT) AS VALUES (1, 10), (2, 20), (3, NULL)",
+            "CREATE TABLE volatile_in_inner(k INT, v INT) AS VALUES (1, 10), (2, 30), (2, NULL)",
+        ],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT k FROM volatile_in_outer WHERE v IN (SELECT v FROM volatile_in_inner WHERE random() >= 0)",
+            &["1"][..],
+        ),
+        (
+            "SELECT k FROM volatile_in_outer WHERE v IN (SELECT v FROM volatile_in_inner WHERE random() < 0)",
+            &[][..],
+        ),
+        // The NULL in the subquery leaves no row that is known not to be in it.
+        (
+            "SELECT k FROM volatile_in_outer WHERE v NOT IN (SELECT v FROM volatile_in_inner WHERE random() >= 0)",
+            &[][..],
+        ),
+        (
+            "SELECT k FROM volatile_in_outer WHERE v NOT IN (SELECT v FROM volatile_in_inner WHERE v IS NOT NULL AND random() >= 0)",
+            &["2"][..],
+        ),
+        // Nothing is in an empty subquery, a NULL included.
+        (
+            "SELECT k FROM volatile_in_outer WHERE v NOT IN (SELECT v FROM volatile_in_inner WHERE random() < 0)",
+            &["1", "2", "3"][..],
+        ),
+        (
+            "SELECT k FROM volatile_in_outer WHERE -1.0 NOT IN (SELECT random() FROM volatile_in_inner)",
+            &["1", "2", "3"][..],
+        ),
+        (
+            "SELECT k FROM volatile_in_outer o WHERE v NOT IN (SELECT v FROM volatile_in_inner i WHERE i.k = o.k AND random() >= 0)",
+            &["3"][..],
+        ),
+        (
+            "SELECT k, v IN (SELECT v FROM volatile_in_inner WHERE random() >= 0) FROM volatile_in_outer",
+            &["1,true", "2,NULL", "3,NULL"][..],
+        ),
+        (
+            "SELECT k, v NOT IN (SELECT v FROM volatile_in_inner i WHERE i.k = o.k AND random() >= 0) FROM volatile_in_outer o",
+            &["1,false", "2,NULL", "3,true"][..],
+        ),
+    ] {
+        assert_eq!(
+            sorted_answer(&ctx, sql).await,
+            Ok(sorted(expected)),
+            "{sql}"
         );
+    }
+}
+
+/// `random()` is in `[0, 1)` and no subquery value is, so the rows
+/// do not depend on chance.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_and_not_in_take_a_volatile_left_side() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE volatile_left_outer(k INT) AS VALUES (1), (2), (3)",
+            "CREATE TABLE volatile_left_inner(v INT) AS VALUES (10), (30)",
+        ],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT k FROM volatile_left_outer WHERE random() IN (SELECT v FROM volatile_left_inner)",
+            &[][..],
+        ),
+        (
+            "SELECT k FROM volatile_left_outer WHERE random() NOT IN (SELECT v FROM volatile_left_inner)",
+            &["1", "2", "3"][..],
+        ),
+    ] {
+        assert_eq!(
+            sorted_answer(&ctx, sql).await,
+            Ok(sorted(expected)),
+            "{sql}"
+        );
+    }
+}
+
+/// The filter of a correlated `NOT IN` gets each pair of rows once,
+/// also where both keys are NULL: a second call of a volatile filter could drop a row that
+/// the first one kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_volatile_filter_of_not_in_is_tested_once_for_each_pair() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use arrow::datatypes::DataType;
+    use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+
+    let ctx = spice_session(|_| {});
+    let pairs = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&pairs);
+    ctx.register_udf(create_udf(
+        "counted",
+        vec![DataType::Boolean],
+        DataType::Boolean,
+        Volatility::Volatile,
+        Arc::new(move |args: &[ColumnarValue]| {
+            let rows = match &args[0] {
+                ColumnarValue::Array(array) => array.len(),
+                ColumnarValue::Scalar(_) => 1,
+            };
+            counter.fetch_add(rows, Ordering::SeqCst);
+            Ok(args[0].clone())
+        }),
+    ));
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE pair_outer(k INT, v INT) AS VALUES (1, NULL)",
+            "CREATE TABLE pair_inner(k INT, v INT) AS VALUES (1, NULL)",
+        ],
+    )
+    .await;
+    // The filter is false for the one pair, so the subquery is empty and the row stays.
+    let sql = "SELECT k FROM pair_outer o WHERE v NOT IN (SELECT v FROM pair_inner i WHERE counted(i.k > o.k))";
+    assert_eq!(answer(&ctx, sql).await, Ok(owned(&["1"])));
+    assert_eq!(pairs.load(Ordering::SeqCst), 1);
+}
+
+/// Two calls of a volatile function are two values, so a condition
+/// on one call says nothing about the compared one: not that it is not NULL, and not that
+/// the comparison is true.
+#[tokio::test(flavor = "multi_thread")]
+async fn not_in_keeps_the_null_of_a_volatile_value() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use arrow::array::Int32Array;
+    use arrow::datatypes::DataType;
+    use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+
+    let ctx = spice_session(|_| {});
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    // NULL for the first row it gets, which is the compared value, and 1 after it.
+    ctx.register_udf(create_udf(
+        "null_first",
+        vec![DataType::Int32],
+        DataType::Int32,
+        Volatility::Volatile,
+        Arc::new(move |args: &[ColumnarValue]| {
+            let rows = ColumnarValue::values_to_arrays(args)?[0].len();
+            let values: Int32Array = (0..rows)
+                .map(|_| (counter.fetch_add(1, Ordering::SeqCst) > 0).then_some(1))
+                .collect();
+            Ok(ColumnarValue::Array(Arc::new(values)))
+        }),
+    ));
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE null_first_outer(k INT) AS VALUES (7)",
+            "CREATE TABLE null_first_inner(v INT NOT NULL, y INT) AS VALUES (1, 0), (1, -1)",
+        ],
+    )
+    .await;
+    for (sql, expected) in [
+        // The subquery has rows, so NULL is not known to be outside it.
+        (
+            "SELECT k FROM null_first_outer o WHERE null_first(k) NOT IN (SELECT v FROM null_first_inner WHERE null_first(o.k) > y)",
+            &[][..],
+        ),
+        // The subquery is empty, so even NULL is not in it.
+        (
+            "SELECT k FROM null_first_outer o WHERE null_first(k) NOT IN (SELECT y FROM null_first_inner WHERE null_first(o.k) = y)",
+            &["7"][..],
+        ),
+    ] {
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(expected)), "{sql}");
     }
 }
 
@@ -4891,10 +5090,11 @@ async fn a_scalar_function_reads_the_names_of_its_arguments() {
     }
 }
 
-/// spiceai/datafusion#357. `IN` over a table function that does not say whether two calls
-/// return the same rows is refused, because the rewritten comparison reads it twice.
+/// spiceai/datafusion#357. `ANY` over a table function that does not say whether two calls
+/// return the same rows is refused, because the rewritten comparison can read it twice.
+/// `IN` reads it once, so it is answered.
 #[tokio::test(flavor = "multi_thread")]
-async fn in_over_a_table_function_of_unknown_volatility_is_refused() {
+async fn any_over_a_table_function_of_unknown_volatility_is_refused() {
     use std::sync::Arc;
 
     use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
@@ -4927,15 +5127,18 @@ async fn in_over_a_table_function_of_unknown_volatility_is_refused() {
     let ctx = spice_session(|_| {});
     ctx.register_udtf("stable_one", Arc::new(One(Some(Volatility::Stable))));
     ctx.register_udtf("unknown_one", Arc::new(One(None)));
-    assert_eq!(
-        answer(&ctx, "SELECT 1 IN (SELECT v FROM stable_one())").await,
-        Ok(owned(&["true"]))
-    );
-    let error = answer(&ctx, "SELECT 1 IN (SELECT v FROM unknown_one())")
+    for sql in [
+        "SELECT 1 = ANY (SELECT v FROM stable_one())",
+        "SELECT 1 IN (SELECT v FROM stable_one())",
+        "SELECT 1 IN (SELECT v FROM unknown_one())",
+    ] {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(&["true"])), "{sql}");
+    }
+    let error = answer(&ctx, "SELECT 1 = ANY (SELECT v FROM unknown_one())")
         .await
         .expect_err("two calls may return other rows");
     assert!(
-        error.contains("over a subquery with a volatile function or table function"),
+        error.contains("ANY or ALL over a subquery with a volatile function or table function"),
         "{error}"
     );
 }
