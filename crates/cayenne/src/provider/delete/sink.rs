@@ -5199,17 +5199,19 @@ mod tests {
         fn nanos() -> DataType {
             DataType::Timestamp(TimeUnit::Nanosecond, None)
         }
+        /// A comparison that reads the text it is given as a literal.
+        type ReadsALiteral = Box<dyn Fn(&str) -> Expr>;
 
         // A literal that is read as a time: under a cast, as the argument of
         // a function, and of another type than what it is compared with.
-        let read_as_a_time: Vec<Box<dyn Fn(&str) -> Expr>> = vec![
+        let read_as_a_time: Vec<ReadsALiteral> = vec![
             Box::new(|text: &str| cast(lit(text), nanos()).lt_eq(cast(col("time"), nanos()))),
             Box::new(|text: &str| to_timestamp(vec![lit(text)]).lt_eq(cast(col("time"), nanos()))),
             Box::new(|text: &str| cast(col("time"), nanos()).gt_eq(lit(text))),
         ];
         // A literal that is read as it is written: a pattern, and a text
         // beside another column.
-        let read_as_written: Vec<Box<dyn Fn(&str) -> Expr>> = vec![
+        let read_as_written: Vec<ReadsALiteral> = vec![
             Box::new(|text: &str| cast(col("time"), DataType::Utf8).like(lit(text))),
             Box::new(|text: &str| cast(col("other"), DataType::Utf8).gt_eq(lit(text))),
         ];
