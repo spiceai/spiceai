@@ -1,5 +1,5 @@
 name: smb-two-users
-duration: 15s
+duration: 6s
 description: >
   Two datasets on one Samba server that log in as different users each read the share
   their own user may read.

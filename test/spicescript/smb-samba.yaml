@@ -1,5 +1,5 @@
 name: smb-samba
-duration: 60s
+duration: 33s
 description: >
   A folder on a Samba server returns the rows of every file below it, whatever the
   names of its files and folders, and keeps returning them after queries that stop
@@ -77,8 +77,7 @@ spicepod:
     - from: smb://127.0.0.1/nowhere/
       name: no_share
       params: *smb
-    # Another name for the host, because the datasets of one host share its login.
-    - from: smb://localhost/data/orders/
+    - from: smb://127.0.0.1/data/orders/
       name: wrong_password
       params: { <<: *smb, smb_pass: wrong }
 
@@ -144,10 +143,10 @@ steps:
   - query: *orders
     expect: *orders_rows
 
-  - query: SELECT * FROM no_share
-    expect-error: nowhere
-  - query: SELECT * FROM wrong_password
-    expect-error: wrong_password
+  - assert-log:
+      contains:
+        - 'dataset no_share .*127\.0\.0\.1/nowhere.* the server has no share of that name'
+        - 'dataset wrong_password .*127\.0\.0\.1/data.* the server refused the user name or password'
 
   - stop-source: nas
   - query: *orders
