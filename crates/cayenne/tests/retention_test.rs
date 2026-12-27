@@ -20,7 +20,9 @@ limitations under the License.
 
 use crate::common;
 
-use arrow::array::{Array, Int64Array, RecordBatch, TimestampMicrosecondArray, UInt64Array};
+use arrow::array::{
+    Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray, UInt64Array,
+};
 
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
@@ -888,6 +890,204 @@ async fn test_now_retention_sql_deletes_expired_pk_impl(
 
 test_on_data_store!(test_now_retention_sql_deletes_expired_no_pk_impl);
 test_on_data_store!(test_now_retention_sql_deletes_expired_pk_impl);
+
+/// Expired rows written before the visible ones, so a file's first rows are all
+/// expired.
+const TEXT_TIME_EXPIRED: usize = 1_000;
+const TEXT_TIME_VISIBLE: usize = 10;
+
+/// Rows of one text-time file: ids `0..TEXT_TIME_EXPIRED` are 400 days old and the
+/// `TEXT_TIME_VISIBLE` after them one day old, spelled by `time_format`.
+fn text_time_rows(
+    schema: &Arc<Schema>,
+    time_format: &str,
+) -> Result<RecordBatch, Box<dyn std::error::Error>> {
+    let spelled = |days: i64| {
+        (chrono::Utc::now() - chrono::Duration::days(days))
+            .format(time_format)
+            .to_string()
+    };
+    let (expired, visible) = (spelled(400), spelled(1));
+    let rows = TEXT_TIME_EXPIRED + TEXT_TIME_VISIBLE;
+    let times: StringArray = (0..rows)
+        .map(|row| {
+            Some(if row < TEXT_TIME_EXPIRED {
+                expired.as_str()
+            } else {
+                visible.as_str()
+            })
+        })
+        .collect();
+    let times = arrow::compute::cast(&times, schema.field(1).data_type())?;
+    Ok(RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..i64::try_from(rows)?)),
+            times,
+        ],
+    )?)
+}
+
+/// A `retention_period` of 365 days on an ISO 8601 text column hides the expired
+/// rows from every query, also one with a `LIMIT`, and the retention delete
+/// removes them from storage.
+async fn text_time_column_retention(
+    fixture: &TestFixture,
+    primary_key: Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const RETENTION_SECONDS: u64 = 365 * 24 * 60 * 60;
+    let visible: Vec<i64> = (0..i64::try_from(TEXT_TIME_VISIBLE)?)
+        .map(|row| row + 1_000)
+        .collect();
+
+    for (case, (data_type, time_format)) in [
+        (DataType::Utf8, "%Y-%m-%dT%H:%M:%SZ"),
+        (DataType::LargeUtf8, "%Y-%m-%dT%H:%M:%SZ"),
+        (DataType::Utf8View, "%Y-%m-%dT%H:%M:%SZ"),
+        (DataType::Utf8, "%Y%m%d"),
+        (DataType::LargeUtf8, "%Y%m%dT%H%M%S"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let table_name = format!("text_time_{}_{case}", primary_key.len());
+        let context = format!("{data_type} as {time_format}, primary key {primary_key:?}");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("event_time", data_type, true),
+        ]));
+        let ctx = SessionContext::new();
+        let retention =
+            cayenne::TimeRetentionFilterBuilder::try_new("event_time", RETENTION_SECONDS, &schema)?;
+        let options = CreateTableOptions {
+            table_name: table_name.clone(),
+            schema: Arc::clone(&schema),
+            primary_key: primary_key.clone(),
+            on_conflict: None,
+            base_path: fixture.data_store.base_path(&table_name),
+            partition_column: None,
+            vortex_config: cayenne::metadata::VortexConfig {
+                // Every insert goes to a file, where the scan's limit applies.
+                inline_max_rows: 0,
+                compaction_background_interval_ms: 0,
+                ..Default::default()
+            },
+        };
+        let provider = Arc::new(
+            fixture
+                .data_store
+                .create_with(
+                    Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                    ctx.runtime_env(),
+                    options,
+                    |builder| builder.with_time_retention_filter_builder(retention),
+                )
+                .await?,
+        );
+        common::insert_batch(provider.as_ref(), text_time_rows(&schema, time_format)?).await?;
+        ctx.register_table(
+            table_name.as_str(),
+            Arc::clone(&provider) as Arc<dyn TableProvider>,
+        )?;
+        let limited = async |limit: usize| -> Result<Vec<i64>, Box<dyn std::error::Error>> {
+            let sql = format!("SELECT id FROM {table_name} LIMIT {limit}");
+            let mut ids = Vec::new();
+            for batch in ctx.sql(&sql).await?.collect().await? {
+                let column = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column");
+                ids.extend(column.values().iter().copied());
+            }
+            Ok(ids)
+        };
+
+        for limit in [1, 5, TEXT_TIME_VISIBLE, TEXT_TIME_VISIBLE + 5, 5_000] {
+            let ids = limited(limit).await?;
+            assert_eq!(
+                ids.len(),
+                limit.min(TEXT_TIME_VISIBLE),
+                "{context}: LIMIT {limit} with {TEXT_TIME_VISIBLE} visible rows"
+            );
+            assert!(
+                ids.iter().all(|id| visible.contains(id)),
+                "{context}: LIMIT {limit} returned an expired row: {ids:?}"
+            );
+        }
+
+        // The retention check's own filter, simplified as the check does.
+        let cutoff = (chrono::Utc::now()
+            - chrono::Duration::seconds(i64::try_from(RETENTION_SECONDS)?))
+        .timestamp_nanos_opt()
+        .expect("a cutoff in range");
+        let expired = util::expr::simplify_expr(
+            util::timestamp_filter::TimestampFilterConvert::new(
+                "event_time".to_string(),
+                util::timestamp_filter::TimestampFormat::Iso8601(
+                    schema.field(1).data_type().clone(),
+                ),
+                None,
+                None,
+            )
+            .convert(i128::from(cutoff), datafusion::logical_expr::Operator::Lt),
+            &provider.schema(),
+        )?;
+        for (check, expected) in [("first", TEXT_TIME_EXPIRED), ("second", 0)] {
+            let plan = provider
+                .delete_from(&ctx.state(), vec![expired.clone()])
+                .await?;
+            let deleted: u64 = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                .await?
+                .iter()
+                .map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .expect("count column")
+                        .value(0)
+                })
+                .sum();
+            assert_eq!(
+                deleted,
+                u64::try_from(expected)?,
+                "{context}: rows removed by the {check} retention check"
+            );
+        }
+        assert_eq!(
+            query_ids(
+                ctx.runtime_env(),
+                Arc::clone(&provider) as Arc<dyn TableProvider>,
+                "after"
+            )
+            .await?,
+            visible,
+            "{context}: rows after the retention check"
+        );
+        assert_eq!(
+            limited(5).await?.len(),
+            5,
+            "{context}: LIMIT 5 after the retention check"
+        );
+    }
+    Ok(())
+}
+
+async fn text_time_column_retention_no_pk_impl(
+    fixture: TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    text_time_column_retention(&fixture, vec![]).await
+}
+
+async fn text_time_column_retention_pk_impl(
+    fixture: TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    text_time_column_retention(&fixture, vec!["id".to_string()]).await
+}
+
+test_on_data_store!(text_time_column_retention_no_pk_impl);
+test_on_data_store!(text_time_column_retention_pk_impl);
 
 /// The positions of a `SortedPositions` inline payload, decoded from its
 /// documented format rather than through the crate's decoder: each position is

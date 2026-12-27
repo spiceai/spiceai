@@ -66238,6 +66238,13 @@ impl CayenneTableProvider {
         // own files.
         let protected_lookup_selection = lookup_selection.clone();
         let protected_pinned_lookup_index = pinned_lookup_index.clone();
+        // The time-retention filter goes above every branch, so a limit handed to one
+        // would count expired rows against it.
+        let scan_limit = if retention_keep_filter.is_some() {
+            None
+        } else {
+            limit
+        };
         // The file and protected-snapshot branches are wrapped in a key-deletion
         // filter built from this scan's captured deletions, which include CDC
         // deletes still held in the in-memory tier. A limit handed to those
@@ -66248,7 +66255,7 @@ impl CayenneTableProvider {
         // deletion state, which does not see the in-memory tier. Keep the limit
         // out of both branches whenever this scan applies a key-deletion filter;
         // the `GlobalLimitExec` below still applies it over live rows.
-        let branch_limit = if need_pk_deletion { None } else { limit };
+        let branch_limit = if need_pk_deletion { None } else { scan_limit };
         // One predicate cache view for the whole query: its main and protected
         // snapshot branches count as one use of each conjunct.
         let predicate_scan = super::predicate_cache::PredicateCacheScan::for_filters(
@@ -66333,7 +66340,7 @@ impl CayenneTableProvider {
                     state,
                     projection: effective_projection.as_ref(),
                     filters: scan_filters,
-                    limit,
+                    limit: scan_limit,
                     scan_config: scan_listing_config,
                     read_schema_override: Some(Arc::clone(&read_schema)),
                     file_statistics_schema: Arc::clone(&file_statistics_schema),

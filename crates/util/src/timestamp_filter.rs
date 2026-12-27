@@ -17,10 +17,10 @@ limitations under the License.
 //! Shared timestamp filter conversion logic for building `DataFusion` filter
 //! expressions from timestamp values.
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, TimeUnit};
 use datafusion::{
     logical_expr::{
-        Expr, Operator, binary_expr, cast, lit, try_cast, utils::split_conjunction_owned,
+        Case, Expr, Operator, binary_expr, cast, lit, try_cast, utils::split_conjunction_owned,
     },
     prelude::{and, ident},
     scalar::ScalarValue,
@@ -67,20 +67,8 @@ fn convert_timestamp_expr(
         TimestampFormat::UnixTimestamp { scale, data_type } => {
             unix_comparison(time_column, data_type, timestamp_in_nanos, *scale, op)
         }
-        // ISO 8601 strings are compared as instants, not as text. Text order only
-        // matches time order when every value shares one spelling: a space separator
-        // sorts before `T`, and an offset (`-07:00`) or `Z` suffix is ignored. Casting
-        // parses each spelling to the UTC instant it names (a value without an offset
-        // is read as UTC). Engines do not all parse a string the way `DataFusion`
-        // does, so the pushdown gates keep that cast local; the text bound ANDed in
-        // front of it is a superset of the rows it selects, written so every engine
-        // compares it the same way, and is what a scan can push down.
         TimestampFormat::Iso8601(string_type) => {
-            let exact = iso8601_instant_comparison(time_column, timestamp_in_nanos, op);
-            match iso8601_text_superset(time_column, string_type, timestamp_in_nanos, op) {
-                Some(superset) => and(superset, exact),
-                None => exact,
-            }
+            iso8601_comparison(time_column, string_type, timestamp_in_nanos, op)
         }
         TimestampFormat::Date | TimestampFormat::Timestamp => {
             instant_comparison(time_column, timestamp_in_nanos, op)
@@ -286,18 +274,6 @@ fn iso8601_extended_spelling(col: Expr) -> Expr {
     regexp_replace(time, lit(r"([+-]\d{2})(\d{2})$"), lit("${1}:${2}"), None)
 }
 
-/// Render `expr` with the ISO 8601 basic-to-extended rewrite wrapping of
-/// `columns` removed, so a test can assert the comparison itself.
-#[must_use]
-pub fn without_iso8601_rewrite(expr: &str, columns: &[&str]) -> String {
-    let mut out = expr.to_string();
-    for column in columns {
-        let rewritten = iso8601_extended_spelling(ident(*column)).to_string();
-        out = out.replace(&rewritten, column);
-    }
-    out
-}
-
 /// `CAST(col AS Timestamp(ns)) op <timestamp_in_nanos>`.
 fn instant_comparison(time_column: &str, timestamp_in_nanos: i128, op: Operator) -> Expr {
     binary_expr(
@@ -313,8 +289,126 @@ fn instant_comparison(time_column: &str, timestamp_in_nanos: i128, op: Operator)
     )
 }
 
+/// `col op <timestamp_in_nanos>` for an ISO 8601 string column.
+///
+/// The strings are compared as instants, not as text. Text order only matches
+/// time order when every value shares one spelling: a space separator sorts before
+/// `T`, and an offset (`-07:00`) or `Z` suffix is ignored. But a value's local date
+/// is within one day of its UTC date, because a UTC offset is less than a day, so
+/// the text alone decides for every value whose date is further from the bound's.
+/// Only the values near the bound are parsed ([`iso8601_instant_comparison`]).
+///
+/// The parse stays local: engines do not all read a string the way `DataFusion`
+/// does, so the pushdown gates refuse the cast. The conjunct in front of it is plain
+/// text that every value the comparison selects satisfies, in any collation, and is
+/// what a scan can push down.
+///
+/// A value is selected by its text alone only for `>` and `>=`. A delete's `<` or
+/// `<=` parses every value it selects, so text that is no timestamp is never deleted.
+fn iso8601_comparison(
+    time_column: &str,
+    string_type: &DataType,
+    timestamp_in_nanos: i128,
+    op: Operator,
+) -> Expr {
+    let exact = iso8601_instant_comparison(time_column, timestamp_in_nanos, op);
+    let text = Iso8601Text {
+        column: time_column,
+        string_type,
+    };
+    let day =
+        chrono::DateTime::from_timestamp_nanos(saturating_i64(timestamp_in_nanos)).date_naive();
+    let two_days_after = day + chrono::Days::new(2);
+    let from_day_before = text.compare(
+        Operator::GtEq,
+        (day - chrono::Days::new(1)).format("%Y-%m-%d"),
+    );
+    match op {
+        // `IS TRUE`, because an `OR` skips its right side only where its left side has
+        // no NULL.
+        Operator::Gt | Operator::GtEq => {
+            from_day_before.and(text.local_date_from(two_days_after).is_true().or(exact))
+        }
+        Operator::Lt | Operator::LtEq => text.local_date_before(two_days_after).and(exact),
+        Operator::Eq => from_day_before
+            .and(text.local_date_before(two_days_after))
+            .and(exact),
+        _ => exact,
+    }
+}
+
+/// Plain text comparisons of an ISO 8601 string column.
+///
+/// Every spelling starts with its local date, `YYYY-MM-DD` (extended) or `YYYYMMDD`
+/// (basic), and a string compares against a bare date by that prefix alone. `-`
+/// sorts before the digits, so within one year every extended value sorts before
+/// `YYYY0` and every basic one after it.
+struct Iso8601Text<'a> {
+    column: &'a str,
+    /// The column's own type, which a literal takes so that an engine that compares
+    /// without coercion sees matching types.
+    string_type: &'a DataType,
+}
+
+impl Iso8601Text<'_> {
+    fn literal(&self, text: impl std::fmt::Display) -> Expr {
+        let text = Some(text.to_string());
+        let literal = match self.string_type {
+            DataType::LargeUtf8 => ScalarValue::LargeUtf8(text),
+            DataType::Utf8View => ScalarValue::Utf8View(text),
+            _ => ScalarValue::Utf8(text),
+        };
+        Expr::Literal(literal, None)
+    }
+
+    fn compare(&self, op: Operator, text: impl std::fmt::Display) -> Expr {
+        binary_expr(ident(self.column), op, self.literal(text))
+    }
+
+    fn like(&self, pattern: &str) -> Expr {
+        ident(self.column).like(self.literal(pattern))
+    }
+
+    /// The values whose local date is `date` or later.
+    fn local_date_from(&self, date: chrono::NaiveDate) -> Expr {
+        self.compare(Operator::GtEq, date.format("%Y%m%d")).or(self
+            .compare(Operator::GtEq, date.format("%Y-%m-%d"))
+            .and(self.compare(Operator::Lt, date.format("%Y0"))))
+    }
+
+    /// The values whose local date is before `date`.
+    fn local_date_before(&self, date: chrono::NaiveDate) -> Expr {
+        self.compare(Operator::Lt, date.format("%Y-%m-%d")).or(self
+            .compare(Operator::GtEq, date.format("%Y0"))
+            .and(self.compare(Operator::Lt, date.format("%Y%m%d"))))
+    }
+
+    /// Every value at or after `timestamp_in_nanos`, and few before it, as text a
+    /// source evaluates in its own collation.
+    ///
+    /// The comparisons decide for a value spelled `YYYY-MM-DD?hh:mm:ss` with any
+    /// separator: its local time is no earlier than its UTC time, so it sorts at or
+    /// after the bound. Not so for one with a negative offset (a `-` after the date)
+    /// or a zone name west of UTC (each has a `/`, an `S` or an `a`), so those are all
+    /// selected, as is every other spelling. The bound is a whole second, one second
+    /// early, because second `60` is the first of the next minute.
+    fn at_or_after(&self, timestamp_in_nanos: i128) -> Expr {
+        let bound = chrono::DateTime::from_timestamp_nanos(saturating_i64(timestamp_in_nanos))
+            - chrono::TimeDelta::seconds(1);
+        self.compare(Operator::GtEq, bound.format("%Y-%m-%dT%H:%M:%S"))
+            .or(self
+                .compare(Operator::GtEq, bound.format("%Y-%m-%d %H:%M:%S"))
+                .and(self.compare(Operator::Lt, bound.format("%Y-%m-%dT"))))
+            .or(ident(self.column).not_like(self.literal("____-__-_____:__:__%")))
+            .or(self.like("__________%-%"))
+            .or(self.like("%/%"))
+            .or(self.like("%S%"))
+            .or(self.like("%a%"))
+    }
+}
+
 /// `col op <timestamp_in_nanos>` for an ISO 8601 string column, over every
-/// year it can spell.
+/// year it can spell, by parsing the value.
 ///
 /// A `Timestamp(ns)` spans only 1677–2262, so casting a sentinel such as
 /// `9999-12-31T23:59:59Z` to it fails the whole filter. The comparison is made
@@ -324,31 +418,39 @@ fn instant_comparison(time_column: &str, timestamp_in_nanos: i128, op: Operator)
 /// rather than failing. For `>`: `us > floor(b) OR (us = floor(b) AND ns > b)`.
 fn iso8601_instant_comparison(time_column: &str, timestamp_in_nanos: i128, op: Operator) -> Expr {
     let bound = saturating_i64(timestamp_in_nanos);
-    let bound_micros = bound.div_euclid(1_000);
-    let micros = || {
-        cast(
-            iso8601_extended_spelling(ident(time_column)),
-            DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),
-        )
-    };
     let micros_bound = || {
         Expr::Literal(
-            ScalarValue::TimestampMicrosecond(Some(bound_micros), None),
+            ScalarValue::TimestampMicrosecond(Some(bound.div_euclid(1_000)), None),
             None,
         )
     };
+    let micros = || {
+        iso8601_instant(time_column, TimeUnit::Microsecond, |extended, data_type| {
+            cast(extended, data_type)
+        })
+    };
     let within_bound_micro = || {
         binary_expr(micros(), Operator::Eq, micros_bound()).and(binary_expr(
-            try_cast(
-                iso8601_extended_spelling(ident(time_column)),
-                DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, None),
-            ),
+            iso8601_instant(time_column, TimeUnit::Nanosecond, try_cast),
             op,
             Expr::Literal(ScalarValue::TimestampNanosecond(Some(bound), None), None),
         ))
     };
     let strict = match op {
-        Operator::Gt | Operator::GtEq => Operator::Gt,
+        // The plain cast alone selects the rows of most batches, which the `OR` then
+        // does not evaluate the rest for.
+        Operator::Gt | Operator::GtEq => {
+            return binary_expr(
+                try_cast(
+                    ident(time_column),
+                    DataType::Timestamp(TimeUnit::Microsecond, None),
+                ),
+                Operator::Gt,
+                micros_bound(),
+            )
+            .or(binary_expr(micros(), Operator::Gt, micros_bound()))
+            .or(within_bound_micro());
+        }
         Operator::Lt | Operator::LtEq => Operator::Lt,
         Operator::Eq => return within_bound_micro(),
         _ => return instant_comparison(time_column, timestamp_in_nanos, op),
@@ -356,59 +458,27 @@ fn iso8601_instant_comparison(time_column: &str, timestamp_in_nanos: i128, op: O
     binary_expr(micros(), strict, micros_bound()).or(within_bound_micro())
 }
 
-/// A text comparison that every ISO 8601 value satisfying
-/// `CAST(col AS Timestamp) op <timestamp_in_nanos>` also satisfies.
+/// The instant an ISO 8601 string column names, as a timestamp in `unit`.
 ///
-/// Every spelling starts with its local `YYYY-MM-DD`, and a UTC offset is less
-/// than a day, so a value's local date is within one day of its UTC date. A value
-/// after the bound therefore starts with a date no earlier than the day before
-/// the bound's, and one before it with a date earlier than two days after. A
-/// string compares against a bare `YYYY-MM-DD` by that prefix alone, so the
-/// comparison is plain text in any engine. The literal takes the column's string
-/// type, so an engine that compares without coercion sees matching types. `None`
-/// for an operator with no such bound, or a bound outside the dates `chrono` can
-/// spell.
-fn iso8601_text_superset(
+/// Most values are spelled the way the cast reads them. Only a value it does not
+/// read goes through the regular expressions of [`iso8601_extended_spelling`], which
+/// take far longer, and then through `cast_extended`. A `CASE` evaluates each branch
+/// for its own rows alone; the optimizer keeps that so for a `CASE` that is not a
+/// boolean.
+fn iso8601_instant(
     time_column: &str,
-    string_type: &DataType,
-    timestamp_in_nanos: i128,
-    op: Operator,
-) -> Option<Expr> {
-    let day =
-        chrono::DateTime::from_timestamp_nanos(saturating_i64(timestamp_in_nanos)).date_naive();
-    // A basic-format value starts `YYYYMMDD`, and `'0' > '-'`, so within one
-    // calendar year it sorts after every extended value of that year. For `>`/`>=`
-    // that only widens the bound, which stays a superset. For `<`/`<=` an expired
-    // basic value of the bound's own year sorts after a `YYYY-MM-DD` literal of
-    // that year, so the bound moves up to January 1 of the year after next: every
-    // value before the bound has a local date at most one day after it, so its
-    // year is at most the bound's year + 1 (when the bound is December 31), and
-    // both spellings of that year sort before `<next year + 1>-01-01`.
-    let (text_op, date) = match op {
-        Operator::Gt | Operator::GtEq => (
-            Operator::GtEq,
-            day.checked_sub_days(chrono::Days::new(1))?
-                .format("%Y-%m-%d")
-                .to_string(),
-        ),
-        Operator::Lt | Operator::LtEq => {
-            let year = chrono::Datelike::year(&day).checked_add(2)?;
-            if !(0..=9999).contains(&year) {
-                return None;
-            }
-            (Operator::Lt, format!("{year:04}-01-01"))
-        }
-        _ => return None,
-    };
-    let literal = match string_type {
-        DataType::LargeUtf8 => ScalarValue::LargeUtf8(Some(date)),
-        DataType::Utf8View => ScalarValue::Utf8View(Some(date)),
-        _ => ScalarValue::Utf8(Some(date)),
-    };
-    Some(binary_expr(
-        ident(time_column),
-        text_op,
-        Expr::Literal(literal, None),
+    unit: TimeUnit,
+    cast_extended: impl Fn(Expr, DataType) -> Expr,
+) -> Expr {
+    let data_type = DataType::Timestamp(unit, None);
+    let read = || try_cast(ident(time_column), data_type.clone());
+    Expr::Case(Case::new(
+        None,
+        vec![(Box::new(read().is_not_null()), Box::new(read()))],
+        Some(Box::new(cast_extended(
+            iso8601_extended_spelling(ident(time_column)),
+            data_type.clone(),
+        ))),
     ))
 }
 
@@ -587,7 +657,7 @@ impl TimestampFilterConvert {
     /// window, and the source reads every partition.
     #[must_use]
     pub fn convert_window_start(&self, start_in_nanos: i128, partition: PartitionMark) -> Expr {
-        let time_expr = self.time_expr(Bound {
+        let time_expr = self.time_expr_from(Bound {
             timestamp_in_nanos: start_in_nanos,
             op: Operator::Gt,
         });
@@ -623,7 +693,7 @@ impl TimestampFilterConvert {
         timestamp_in_nanos: i128,
         partition: PartitionMark,
     ) -> Expr {
-        let time_expr = self.time_expr(high_water_mark_bound(
+        let time_expr = self.time_expr_from(high_water_mark_bound(
             timestamp_in_nanos,
             self.time_is_day_granular,
             Some(&self.time_format),
@@ -706,6 +776,25 @@ impl TimestampFilterConvert {
     }
 
     /// The time column's half of a filter.
+    /// The time column's half of a filter that reads a source from `time` on.
+    ///
+    /// For an ISO 8601 text column a source runs only the text conjuncts, and the one
+    /// [`iso8601_comparison`] writes lets one to two days before `time` through. The
+    /// further conjunct leaves out nearly all of those rows.
+    fn time_expr_from(&self, time: Bound) -> Expr {
+        let expr = self.time_expr(time);
+        match &self.time_format {
+            TimestampFormat::Iso8601(string_type) => expr.and(
+                Iso8601Text {
+                    column: &self.time_column,
+                    string_type,
+                }
+                .at_or_after(time.timestamp_in_nanos),
+            ),
+            _ => expr,
+        }
+    }
+
     fn time_expr(&self, time: Bound) -> Expr {
         convert_timestamp_expr(
             time.timestamp_in_nanos,
@@ -922,10 +1011,7 @@ mod tests {
             data_type_to_timestamp_format(data_type, unix_scale).expect("format should resolve");
         let converter = TimestampFilterConvert::new("timestamp".to_string(), format, None, None);
         let expr = converter.convert(timestamp, Operator::Gt);
-        assert_eq!(
-            without_iso8601_rewrite(&expr.to_string(), &["timestamp"]),
-            expected
-        );
+        assert_eq!(expr.to_string(), expected);
     }
 
     #[test]
@@ -996,13 +1082,24 @@ mod tests {
         );
     }
 
+    /// The first conjunct is what a scan can push down, and text decides for a value two
+    /// days or more after the bound.
     #[test]
     fn test_utf8_iso8601() {
-        test_convert(
-            &DataType::Utf8,
-            None,
-            1_620_000_000_000_000_000,
-            "timestamp >= Utf8(\"2021-05-02\") AND (CAST(timestamp AS Timestamp(µs)) > TimestampMicrosecond(1620000000000000, None) OR CAST(timestamp AS Timestamp(µs)) = TimestampMicrosecond(1620000000000000, None) AND TRY_CAST(timestamp AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None))",
+        let filter = iso_converter(&DataType::Utf8).convert(TS_NANOS, Operator::Gt);
+        let conjuncts: Vec<String> = split_conjunction_owned(filter)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let [text, exact] = conjuncts.as_slice() else {
+            panic!("expected a text bound and the comparison, got {conjuncts:?}");
+        };
+        assert_eq!(text, "ts >= Utf8(\"2021-05-02\")");
+        assert!(
+            exact.starts_with(
+                "ts >= Utf8(\"20210505\") OR ts >= Utf8(\"2021-05-05\") AND ts < Utf8(\"20210\") IS TRUE OR TRY_CAST(ts AS Timestamp(µs)) > "
+            ),
+            "{exact}"
         );
     }
 
@@ -1118,20 +1215,14 @@ mod tests {
     const TS_STRICT: &str =
         "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None)";
 
-    /// Expected high-water-mark comparison for an ISO 8601 string column named `ts`.
-    const ISO_INCLUSIVE: &str = "CAST(ts AS Timestamp(µs)) > TimestampMicrosecond(1620000000000000, None) OR CAST(ts AS Timestamp(µs)) = TimestampMicrosecond(1620000000000000, None) AND TRY_CAST(ts AS Timestamp(ns)) >= TimestampNanosecond(1620000000000000000, None)";
-
     /// Build the high-water-mark filter for a single column of `data_type`.
     fn high_water_mark_expr(data_type: &DataType) -> String {
         let format = data_type_to_timestamp_format(data_type, None).expect("format resolves");
         let converter = TimestampFilterConvert::new("ts".to_string(), format, None, None)
             .with_day_granular_columns(is_day_granular(data_type), false);
-        without_iso8601_rewrite(
-            &converter
-                .convert_high_water_mark(TS_NANOS, PartitionMark::Unbounded)
-                .to_string(),
-            &["ts"],
-        )
+        converter
+            .convert_high_water_mark(TS_NANOS, PartitionMark::Unbounded)
+            .to_string()
     }
 
     #[test]
@@ -1176,10 +1267,6 @@ mod tests {
         // A row at the instant of the newest loaded row is read again, and the append's
         // exact-row dedupe drops the copies already loaded, so one written later at that
         // instant still loads.
-        assert_eq!(
-            high_water_mark_expr(&DataType::Utf8),
-            format!("ts >= Utf8(\"2021-05-02\") AND ({ISO_INCLUSIVE})")
-        );
         let values = [
             Some("2021-05-02T23:59:59.999999999Z"),
             Some("2021-05-03T00:00:00Z"),
@@ -1573,6 +1660,15 @@ mod tests {
         values: &[Option<&str>],
         filter: &Expr,
     ) -> Vec<Option<String>> {
+        try_surviving_iso_rows(data_type, values, filter).expect("filter should evaluate")
+    }
+
+    /// [`surviving_iso_rows`], or the error the filter fails with on these values.
+    fn try_surviving_iso_rows(
+        data_type: &DataType,
+        values: &[Option<&str>],
+        filter: &Expr,
+    ) -> datafusion::common::Result<Vec<Option<String>>> {
         use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch};
         use datafusion::arrow::compute::{cast, filter_record_batch};
         use datafusion::common::DFSchema;
@@ -1595,8 +1691,7 @@ mod tests {
         .expect("filter should plan without a type error");
         let mask = physical
             .evaluate(&batch)
-            .and_then(|v| v.into_array(batch.num_rows()))
-            .expect("filter should evaluate");
+            .and_then(|v| v.into_array(batch.num_rows()))?;
         let mask = mask
             .as_any()
             .downcast_ref::<BooleanArray>()
@@ -1607,9 +1702,9 @@ mod tests {
             .as_any()
             .downcast_ref::<datafusion::arrow::array::StringArray>()
             .expect("utf8");
-        (0..kept.len())
+        Ok((0..kept.len())
             .map(|i| (!kept.is_null(i)).then(|| kept.value(i).to_string()))
-            .collect()
+            .collect())
     }
 
     /// The cutoff the ISO tests compare against: 2021-05-03T00:00:00Z.
@@ -1785,10 +1880,7 @@ mod tests {
             "day_text >= Utf8(\"2021-05-02\") OR day_text IS NULL"
         );
         assert!(
-            instant_bound.starts_with("CAST(regexp_replace(")
-                && instant_bound.ends_with(
-                    " AS Timestamp(ns)) >= TimestampNanosecond(1620000000000000000, None) OR day_text IS NULL"
-                ),
+            instant_bound.contains("CAST(") && instant_bound.ends_with(" OR day_text IS NULL"),
             "{instant_bound}"
         );
     }
@@ -1961,5 +2053,309 @@ mod tests {
             })
             .map(|value| value.map(str::to_string))
             .collect()
+    }
+
+    /// Texts of instants around `mark`, each with the instant it names, computed here
+    /// from the parts it is written with: every combination of a distance from the
+    /// mark, a date and time spelling and a UTC offset.
+    fn spellings_around(mark: i128) -> Vec<(String, i128)> {
+        const SECOND: i128 = 1_000_000_000;
+        const HOUR: i128 = 3_600 * SECOND;
+        let distances = [
+            0,
+            1,
+            -1,
+            999,
+            -1_000,
+            SECOND / 2,
+            -SECOND,
+            -HOUR,
+            -25 * HOUR,
+            47 * HOUR,
+            -400 * 24 * HOUR,
+            400 * 24 * HOUR,
+        ];
+        // The spelling's `strftime` form, and the precision it keeps.
+        let clocks = [
+            ("%H:%M:%S", SECOND),
+            ("%H:%M:%S%.3f", 1_000_000),
+            ("%H:%M:%S%.9f", 1),
+            ("%H%M%S", SECOND),
+            ("%H%M%S%.6f", 1_000),
+            ("%H%M", 60 * SECOND),
+            ("%H", HOUR),
+        ];
+        let zones = [
+            ("", 0),
+            ("Z", 0),
+            ("+05:30", 330),
+            ("-05:00", -300),
+            ("+0530", 330),
+            ("-0500", -300),
+            (" -08", -480),
+            ("+23:59", 1_439),
+            ("-23:59", -1_439),
+        ];
+        let mut spellings = Vec::new();
+        let mut separator = 0;
+        for distance in distances {
+            for (zone, offset_minutes) in zones {
+                let offset = offset_minutes * 60 * SECOND;
+                let local = mark + distance + offset;
+                let mut spell = |form: &str, precision: i128, zone: &str| {
+                    let local = local - local.rem_euclid(precision);
+                    let text = chrono::DateTime::from_timestamp_nanos(saturating_i64(local))
+                        .format(form)
+                        .to_string();
+                    spellings.push((text + zone, local - offset));
+                };
+                for date in ["%Y-%m-%d", "%Y%m%d"] {
+                    for (clock, precision) in clocks {
+                        // Only a clock with seconds may be followed by a space.
+                        if zone.starts_with(' ') && !clock.contains("%S") {
+                            continue;
+                        }
+                        // One of the separators in turn, so that each meets every form.
+                        separator = (separator + 1) % 3;
+                        let separator = ["T", " ", "t"][separator];
+                        spell(&format!("{date}{separator}{clock}"), precision, zone);
+                    }
+                    if zone.is_empty() {
+                        spell(date, 24 * HOUR, zone);
+                    }
+                }
+            }
+        }
+        spellings
+    }
+
+    /// Bounds at which the text around them changes its shape: the turn of a year, the
+    /// days next to it, a leap day, and times of day with and without a fraction.
+    fn marks() -> Vec<i128> {
+        [
+            "2026-01-01T00:00:00Z",
+            "2025-12-31T23:59:59.999999999Z",
+            "2025-12-30T12:00:00Z",
+            "2026-01-02T00:00:00.000000001Z",
+            "2024-02-29T10:30:00Z",
+            "2026-10-10T09:59:59.250Z",
+        ]
+        .iter()
+        .map(|mark| parse_iso8601_to_nanos(mark).expect("a mark parses"))
+        .collect()
+    }
+
+    /// The conjuncts of `filter` a source runs: those that parse no value.
+    fn text_conjuncts(filter: Expr) -> Expr {
+        split_conjunction_owned(filter)
+            .into_iter()
+            .filter(|conjunct| !conjunct.to_string().contains("CAST("))
+            .reduce(and)
+            .expect("a source runs at least one conjunct")
+    }
+
+    /// Whatever a value's spelling, a filter selects it by the instant it names: also
+    /// around a new year, where basic and extended spellings sort apart, and with an
+    /// offset that moves its local date to a neighbouring day. The same holds for a
+    /// partition column of text.
+    #[test]
+    fn iso_filters_select_every_spelling_by_its_instant() {
+        let time_only = iso_converter(&DataType::LargeUtf8);
+        let format = data_type_to_timestamp_format(&DataType::LargeUtf8, None).expect("resolves");
+        let with_partition = TimestampFilterConvert::new(
+            "ts".to_string(),
+            format.clone(),
+            Some("ts".to_string()),
+            Some(format),
+        );
+        for mark in marks() {
+            let spellings = spellings_around(mark);
+            let mut values: Vec<Option<&str>> = spellings
+                .iter()
+                .map(|(text, _)| Some(text.as_str()))
+                .collect();
+            values.push(None);
+            let selected = |selects: &dyn Fn(i128) -> bool| -> Vec<Option<String>> {
+                spellings
+                    .iter()
+                    .filter(|(_, instant)| selects(*instant))
+                    .map(|(text, _)| Some(text.clone()))
+                    .collect()
+            };
+            let surviving =
+                |filter: &Expr| surviving_iso_rows(&DataType::LargeUtf8, &values, filter);
+            for (converter, partition) in [
+                (&time_only, PartitionMark::Unbounded),
+                (&with_partition, PartitionMark::At(mark)),
+            ] {
+                for (op, selects) in [
+                    (Operator::Gt, &(|t| t > mark) as &dyn Fn(i128) -> bool),
+                    (Operator::GtEq, &|t| t >= mark),
+                    (Operator::Lt, &|t| t < mark),
+                    (Operator::LtEq, &|t| t <= mark),
+                    (Operator::Eq, &|t| t == mark),
+                ] {
+                    assert_eq!(
+                        surviving(&converter.convert(mark, op)),
+                        selected(selects),
+                        "{op} {mark}"
+                    );
+                }
+                assert_eq!(
+                    surviving(&converter.convert_high_water_mark(mark, partition)),
+                    selected(&|t| t >= mark),
+                    "from the mark {mark}, {partition:?}"
+                );
+                assert_eq!(
+                    surviving(&converter.convert_window_start(mark, partition)),
+                    selected(&|t| t > mark),
+                    "from the window's start {mark}, {partition:?}"
+                );
+            }
+        }
+    }
+
+    /// A source that runs the text conjuncts returns every row from the mark on, and of
+    /// the older rows in the usual spelling only those of the last second or two.
+    #[test]
+    fn a_source_returns_every_iso_row_from_the_mark_and_few_before_it() {
+        let converter = iso_converter(&DataType::Utf8);
+        for mark in marks() {
+            let mut spellings = spellings_around(mark);
+            let minute = mark - mark.rem_euclid(60_000_000_000);
+            // Second 60 is the first of the next minute.
+            let before = chrono::DateTime::from_timestamp_nanos(saturating_i64(minute - 1));
+            spellings.push((
+                before.format("%Y-%m-%dT%H:%M:60.7Z").to_string(),
+                minute + 700_000_000,
+            ));
+            // The zones west of UTC whose name has no `/`, and two others, each with its
+            // hours in winter. The cast reads a zone name as well.
+            for (zone, hours) in [
+                ("CST6CDT", -6),
+                ("Cuba", -5),
+                ("EST", -5),
+                ("EST5EDT", -5),
+                ("HST", -10),
+                ("Jamaica", -5),
+                ("MST", -7),
+                ("MST7MDT", -7),
+                ("Navajo", -7),
+                ("PST8PDT", -8),
+                ("America/New_York", -5),
+                ("Etc/GMT+12", -12),
+            ] {
+                let local = mark + hours * 3_600_000_000_000;
+                let local = chrono::DateTime::from_timestamp_nanos(saturating_i64(local));
+                let text = format!("{}{zone}", local.format("%Y-%m-%dT%H:%M:%S%.9f"));
+                spellings.push((text, mark + 1));
+            }
+            let values: Vec<Option<&str>> = spellings
+                .iter()
+                .map(|(text, _)| Some(text.as_str()))
+                .collect();
+            for (filter, first) in [
+                (
+                    converter.convert_high_water_mark(mark, PartitionMark::Unbounded),
+                    mark,
+                ),
+                (
+                    converter.convert_window_start(mark, PartitionMark::Unbounded),
+                    mark + 1,
+                ),
+            ] {
+                let returned: std::collections::HashSet<String> =
+                    surviving_iso_rows(&DataType::Utf8, &values, &text_conjuncts(filter))
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                for (text, instant) in &spellings {
+                    let is_returned = returned.contains(text);
+                    assert!(is_returned || *instant < first, "{text} is lost at {mark}");
+                    let usual = text.as_bytes().get(4) == Some(&b'-')
+                        && text.as_bytes().get(13) == Some(&b':')
+                        && matches!(text.as_bytes()[10], b'T' | b' ')
+                        && (text.ends_with('Z') || text.len() == 19);
+                    assert!(
+                        !(usual && is_returned) || *instant >= mark - 2_000_000_000,
+                        "{text} is read again at {mark}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The timestamp cast reads no text as another instant than it reads out of the
+    /// text's extended spelling, so a filter may use what the cast reads first. Checked
+    /// on every spelling and on texts a few characters away from one.
+    #[test]
+    fn a_text_the_cast_reads_names_the_instant_of_its_extended_spelling() {
+        use rand::{RngExt, SeedableRng};
+
+        const CHARACTERS: &[u8] = b"0123456789-+:.TtZz /ES";
+        let mut random = rand::rngs::StdRng::seed_from_u64(18_401);
+        let mut texts: Vec<Option<String>> = vec![None, Some(String::new())];
+        for (text, _) in marks().into_iter().flat_map(spellings_around) {
+            let mut changed = text.clone().into_bytes();
+            for _ in 0..random.random_range(1..4) {
+                let character = CHARACTERS[random.random_range(0..CHARACTERS.len())];
+                let at = random.random_range(0..changed.len());
+                match random.random_range(0..3) {
+                    0 => changed[at] = character,
+                    1 => changed.insert(at, character),
+                    _ => drop(changed.remove(at)),
+                }
+            }
+            texts.push(Some(text));
+            texts.push(Some(String::from_utf8(changed).expect("ASCII")));
+        }
+        let values: Vec<Option<&str>> = texts.iter().map(Option::as_deref).collect();
+        for unit in [TimeUnit::Microsecond, TimeUnit::Nanosecond] {
+            let data_type = DataType::Timestamp(unit, None);
+            let extended = try_cast(iso8601_extended_spelling(ident("ts")), data_type.clone());
+            let read = try_cast(ident("ts"), data_type.clone());
+            let differs =
+                |left: Expr| binary_expr(left, Operator::IsDistinctFrom, extended.clone());
+            assert_eq!(
+                surviving_iso_rows(
+                    &DataType::Utf8,
+                    &values,
+                    &read.clone().is_not_null().and(differs(read.clone())),
+                ),
+                Vec::<Option<String>>::new(),
+                "{data_type}: read by the cast as another instant"
+            );
+            assert_eq!(
+                surviving_iso_rows(
+                    &DataType::Utf8,
+                    &values,
+                    &differs(iso8601_instant("ts", unit, try_cast))
+                ),
+                Vec::<Option<String>>::new(),
+                "{data_type}: the instant is that of the extended spelling, or NULL with it"
+            );
+        }
+    }
+
+    /// Text that is no timestamp never makes a retention delete select its row, however
+    /// it sorts.
+    #[test]
+    fn a_retention_delete_selects_no_text_it_cannot_parse() {
+        let delete = iso_converter(&DataType::Utf8).convert(TS_NANOS, Operator::Lt);
+        for text in [
+            "",
+            "0000-00-00",
+            "1735689600",
+            "2020",
+            "2021-05-02T",
+            "n/a",
+            "zzz",
+        ] {
+            let selected = try_surviving_iso_rows(&DataType::Utf8, &[Some(text)], &delete);
+            assert!(
+                selected.is_err() || selected.is_ok_and(|rows| rows.is_empty()),
+                "'{text}' is deleted"
+            );
+        }
     }
 }
