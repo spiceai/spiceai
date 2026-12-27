@@ -34,6 +34,7 @@ use util::single_line;
 use crate::{
     DESCRIPTION_METADATA_KEY, FieldMetadata, Read, RefreshableCatalogProvider,
     SOURCE_TYPE_METADATA_KEY, catalog_filter::TableSelector, metadata_enriched_table_provider,
+    skipped_table::SkippedTable,
 };
 
 const MYSQL_CONNECTOR_DOCS: &str = "https://spiceai.org/docs/components/data-connectors/mysql";
@@ -263,12 +264,14 @@ impl MySQLSchemaProvider {
                 Err(e) => {
                     tracing::warn!(
                         "{}",
-                        table_skipped_warning(
-                            &self.catalog_name,
-                            &self.schema_name,
-                            &table_name,
-                            &e.to_string()
-                        )
+                        SkippedTable {
+                            source: "MySQL",
+                            catalog: &self.catalog_name,
+                            schema: &self.schema_name,
+                            table: &table_name,
+                            docs_page: "mysql",
+                        }
+                        .warning(&e.to_string())
                     );
                 }
             }
@@ -351,14 +354,6 @@ impl MySQLSchemaProvider {
 
         Ok(comments_by_table)
     }
-}
-
-/// The one-line report for a table or view that was selected but could not be loaded.
-fn table_skipped_warning(catalog: &str, database: &str, table: &str, cause: &str) -> String {
-    let cause = single_line(cause);
-    format!(
-        "MySQL catalog '{catalog}' failed to load table '{database}.{table}', so it is absent from the catalog and queries against '{catalog}.{database}.{table}' will not resolve. It is retried on the next refresh. Cause: {cause}. Check that the MySQL user can read the table, that a view still refers to tables that exist, and that its column types are supported. To leave it out, add it to the catalog's `exclude` patterns. Docs: {MYSQL_CONNECTOR_DOCS}"
-    )
 }
 
 /// The one-line report for a database whose tables loaded without their comments and column types.
@@ -469,19 +464,6 @@ impl SchemaProvider for MySQLSchemaProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn table_skipped_warning_names_the_table_the_effect_and_the_fix() {
-        assert_eq!(
-            table_skipped_warning(
-                "my",
-                "sales",
-                "Order Lines",
-                "ERROR 1356 (HY000):\nView 'sales.v' references invalid table(s)"
-            ),
-            "MySQL catalog 'my' failed to load table 'sales.Order Lines', so it is absent from the catalog and queries against 'my.sales.Order Lines' will not resolve. It is retried on the next refresh. Cause: ERROR 1356 (HY000): View 'sales.v' references invalid table(s). Check that the MySQL user can read the table, that a view still refers to tables that exist, and that its column types are supported. To leave it out, add it to the catalog's `exclude` patterns. Docs: https://spiceai.org/docs/components/data-connectors/mysql"
-        );
-    }
 
     #[test]
     fn descriptions_warning_says_the_tables_still_answer() {
