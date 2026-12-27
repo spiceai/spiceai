@@ -20,15 +20,21 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{RecordBatch, StringArray};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use data_components::ducklake::provider::{DuckLakeCatalogProvider, Error as ProviderError};
 use datafusion::catalog::{CatalogProvider, CatalogProviderList};
+use datafusion::common::DFSchema;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
+use datafusion::logical_expr::{DdlStatement, EmptyRelation, LogicalPlan};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+use datafusion::sql::sqlparser::ast::{
+    ArrayElemTypeDef, ColumnDef, DataType as SqlType, TimezoneInfo,
+};
 use datafusion_ddl::{
     CatalogDdlHandler, CreateSchemaParams, CreateTableParams, DropSchemaParams, DropTableParams,
     ddl_output_schema,
@@ -50,6 +56,84 @@ fn ducklake_provider(provider: &dyn CatalogProvider) -> Option<&DuckLakeCatalogP
     provider
         .downcast_ref::<ComposedCatalogProvider>()
         .and_then(|composed| ducklake_provider(composed.external().as_ref()))
+}
+
+/// `plan`, with the time columns of a `CREATE TABLE` in a `DuckLake` catalog typed as the
+/// statement declares them. `DataFusion` reads `TIMESTAMP` and `TIME` as nanoseconds, which
+/// `DuckDB` does not, and drops `WITH TIME ZONE` when the session has no time zone.
+///
+/// # Errors
+/// Returns an error if the plan's schema cannot be built again.
+pub(super) fn with_declared_types(
+    plan: LogicalPlan,
+    columns: &[ColumnDef],
+    catalog_list: &dyn CatalogProviderList,
+) -> DFResult<LogicalPlan> {
+    let LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(mut create)) = plan else {
+        return Ok(plan);
+    };
+    let in_ducklake = create
+        .name
+        .catalog()
+        .and_then(|catalog| catalog_list.catalog(catalog))
+        .is_some_and(|catalog| ducklake_provider(catalog.as_ref()).is_some());
+    if in_ducklake
+        && let LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema,
+        }) = create.input.as_ref()
+    {
+        let fields: Vec<Field> = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let field = field.as_ref().clone();
+                match columns.iter().find(|c| {
+                    c.name.value == *field.name()
+                        || (c.name.quote_style.is_none()
+                            && c.name.value.eq_ignore_ascii_case(field.name()))
+                }) {
+                    Some(column) => {
+                        let declared = declared_type(field.data_type(), &column.data_type);
+                        field.with_data_type(declared)
+                    }
+                    None => field,
+                }
+            })
+            .collect();
+        create.input = Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::try_from(Schema::new(fields))?),
+        }));
+    }
+    Ok(LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(create)))
+}
+
+/// The Arrow type of a column declared as `declared`, which `DataFusion` planned as `planned`.
+fn declared_type(planned: &DataType, declared: &SqlType) -> DataType {
+    match (planned, declared) {
+        (DataType::Timestamp(unit, _), SqlType::Timestamp(precision, zone)) => DataType::Timestamp(
+            if precision.is_none() {
+                TimeUnit::Microsecond
+            } else {
+                *unit
+            },
+            matches!(zone, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz).then(|| "UTC".into()),
+        ),
+        (DataType::Time64(_), SqlType::Time(None, _)) => DataType::Time64(TimeUnit::Microsecond),
+        (
+            DataType::List(item),
+            SqlType::Array(
+                ArrayElemTypeDef::AngleBracket(declared)
+                | ArrayElemTypeDef::SquareBracket(declared, _)
+                | ArrayElemTypeDef::Parenthesis(declared),
+            ),
+        ) => {
+            let item_type = declared_type(item.data_type(), declared);
+            DataType::List(Arc::new(item.as_ref().clone().with_data_type(item_type)))
+        }
+        _ => planned.clone(),
+    }
 }
 
 #[derive(Debug)]

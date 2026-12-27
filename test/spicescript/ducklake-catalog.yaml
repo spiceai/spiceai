@@ -115,7 +115,7 @@ steps:
     expect: { rows: [["Schema 'rw.analytics' created"]] }
   - query: >
       CREATE TABLE rw.analytics.events (id BIGINT NOT NULL, "Kind" VARCHAR, amount DECIMAL(20, 6),
-      at TIMESTAMP, zoned TIMESTAMP WITH TIME ZONE, day DATE, ok BOOLEAN, small SMALLINT, big BIGINT UNSIGNED, d DOUBLE, tags VARCHAR[])
+      at TIMESTAMP, zoned TIMESTAMP WITH TIME ZONE, day DATE, ok BOOLEAN, small SMALLINT, big BIGINT UNSIGNED, d DOUBLE, tags VARCHAR[], clock TIME, ms TIMESTAMP(3), zones TIMESTAMPTZ[])
     expect: { rows: [["Table 'rw.analytics.events' created"]] }
   - source-query:
       lake: SELECT column_name, data_type, is_nullable FROM duckdb_columns() WHERE database_name = 'lake' AND schema_name = 'analytics' ORDER BY column_index
@@ -132,20 +132,23 @@ steps:
         - [big, UBIGINT, 'true']
         - [d, DOUBLE, 'true']
         - [tags, 'VARCHAR[]', 'true']
+        - [clock, TIME, 'true']
+        - [ms, TIMESTAMP_MS, 'true']
+        - [zones, 'TIMESTAMP WITH TIME ZONE[]', 'true']
   - query: SELECT count(*) AS n FROM rw.analytics.events
     expect: { rows: [['0']] }
   - spice-exec: >
-      INSERT INTO rw.analytics.events (id, "Kind", amount, at, day, ok, small, big, d) VALUES
-      (1, 'click', -12345678901234.567890, '2026-03-01T10:00:00.123456', '2024-02-29', true, -32768, 18446744073709551615, 0.5),
-      (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
-  - query: SELECT id, "Kind", amount, at, day, ok, small, big, d FROM rw.analytics.events
-    oracle-sql: SELECT id, "Kind", amount, at, day, ok, small, big, d FROM analytics.events
+      INSERT INTO rw.analytics.events (id, "Kind", amount, at, zoned, day, ok, small, big, d, clock) VALUES
+      (1, 'click', -12345678901234.567890, '2026-03-01T10:00:00.123456', '2026-03-01T10:00:00.123456+02:00', '2024-02-29', true, -32768, 18446744073709551615, 0.5, '10:11:12.123456'),
+      (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+  - query: SELECT id, "Kind", amount, at, day, ok, small, big, d, clock FROM rw.analytics.events
+    oracle-sql: SELECT id, "Kind", amount, at, day, ok, small, big, d, clock FROM analytics.events
   - source-query:
-      lake: SELECT id, "Kind", amount, big FROM analytics.events ORDER BY id
+      lake: SELECT id, "Kind", amount, big, epoch_us(zoned), epoch_us(at) FROM analytics.events ORDER BY id
     expect:
       rows:
-        - ['1', click, '-12345678901234.567890', '18446744073709551615']
-        - ['2', null, null, null]
+        - ['1', click, '-12345678901234.567890', '18446744073709551615', '1772352000123456', '1772359200123456']
+        - ['2', null, null, null, null, null]
 
   # Repeats, and names that differ only in case.
   - query: CREATE SCHEMA rw.analytics
@@ -168,6 +171,10 @@ steps:
     expect-error: UNIQUE is not supported in a DuckLake catalog
   - query: CREATE TABLE rw.analytics.bad (id INT DEFAULT 5)
     expect-error: DEFAULT is not supported in a DuckLake catalog
+  - query: CREATE TABLE rw.analytics.bad (at TIMESTAMP(9))
+    expect-error: "column 'at' has type Timestamp(ns), which Spice cannot create in a DuckLake table"
+  - query: CREATE TABLE rw.analytics.bad (at TIMESTAMP(9) WITH TIME ZONE)
+    expect-error: which Spice cannot create in a DuckLake table
   - query: CREATE OR REPLACE TABLE rw.analytics.events (id INT)
     expect-error: OR REPLACE is not supported in a DuckLake catalog
   - query: CREATE TABLE rw.analytics.bad (id INT) PARTITION BY (id)

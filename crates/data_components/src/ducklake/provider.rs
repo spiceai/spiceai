@@ -560,9 +560,9 @@ fn literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-/// The `DuckDB` type of a column that `CREATE TABLE` declares, or `None` for a type
-/// that has no equal in a `DuckLake` table. `TIMESTAMP` and `TIME`, which `DataFusion` reads as
-/// nanoseconds, are `DuckDB`'s types of those names, which hold microseconds.
+/// The `DuckDB` type that holds every value of a column that `CREATE TABLE` declares, or
+/// `None`. Nanoseconds have none: `DuckLake` stores them only without a time zone, and a filter
+/// on such a column reaches `DuckDB` in microseconds.
 fn column_type_sql(data_type: &DataType) -> Option<String> {
     let name = match data_type {
         DataType::Boolean => "BOOLEAN",
@@ -579,11 +579,14 @@ fn column_type_sql(data_type: &DataType) -> Option<String> {
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "VARCHAR",
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "BLOB",
         DataType::Date32 => "DATE",
-        DataType::Time64(_) => "TIME",
+        DataType::Time64(TimeUnit::Microsecond) => "TIME",
         DataType::Timestamp(TimeUnit::Second, None) => "TIMESTAMP_S",
         DataType::Timestamp(TimeUnit::Millisecond, None) => "TIMESTAMP_MS",
-        DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, None) => "TIMESTAMP",
-        DataType::Timestamp(_, Some(_)) => "TIMESTAMPTZ",
+        DataType::Timestamp(TimeUnit::Microsecond, None) => "TIMESTAMP",
+        DataType::Timestamp(
+            TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Microsecond,
+            Some(_),
+        ) => "TIMESTAMPTZ",
         DataType::Decimal128(precision, scale) if *scale >= 0 => {
             return Some(format!("DECIMAL({precision}, {scale})"));
         }
