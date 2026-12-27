@@ -108180,7 +108180,7 @@ mod tests {
                         Err(error) => Err(error),
                     }
                     .map_err(|failure| failure.to_string());
-                    let logged = warnings.take();
+                    let logged = warnings.take_of_a_delete_on(&[&name]);
                     let asks = provider.take_delete_shown_filter_asks();
 
                     // With no period a scan shows every row the table holds.
@@ -108497,7 +108497,9 @@ mod tests {
 
     /// What is logged at `WARN` on this thread while the guard made with it
     /// lives, a line for each warning. A test polls the statement it awaits
-    /// on its own thread, so it reads here what the statement itself logged.
+    /// on its own thread, so what the statement logs is here. So is what any
+    /// other task logs that the test's runtime polls on this thread between
+    /// the test's awaits: a table's post-write maintenance task is one.
     #[derive(Clone, Default)]
     struct WarningsLogged(Arc<parking_lot::Mutex<Vec<u8>>>);
 
@@ -108548,6 +108550,25 @@ mod tests {
                 .map(str::to_string)
                 .collect()
         }
+
+        /// Of the warnings logged since the last call, those of a `DELETE`
+        /// statement on one of `tables` whose filter of the period cannot be
+        /// evaluated: the lines that open with the text that warning has for
+        /// the table, whatever its cause
+        /// ([`uncounted_retention_filter_warning`](crate::provider::delete::uncounted_retention_filter_warning)).
+        /// A line of another source on the thread is not a statement's.
+        fn take_of_a_delete_on(&self, tables: &[&str]) -> Vec<String> {
+            let opens: Vec<String> = tables
+                .iter()
+                .map(|table| {
+                    crate::provider::delete::uncounted_retention_filter_warning(table, &"")
+                })
+                .collect();
+            self.take()
+                .into_iter()
+                .filter(|line| opens.iter().any(|open| line.starts_with(open)))
+                .collect()
+        }
     }
 
     /// A table does not go by the answer its filter of the period gave for
@@ -108578,7 +108599,7 @@ mod tests {
         let first = statement_delete_count(&provider, col("id").lt_eq(lit(3_i64))).await;
         assert_eq!(first, 2, "the first statement counts by the filter");
         assert_eq!(
-            warnings.take(),
+            warnings.take_of_a_delete_on(&[name]),
             Vec::<String>::new(),
             "the first statement logs no warning"
         );
@@ -108602,7 +108623,7 @@ mod tests {
             "the statement after the widening counts every row it removes"
         );
         assert_eq!(
-            warnings.take(),
+            warnings.take_of_a_delete_on(&[name]),
             vec![warning_of_a_time_of_day_that_cannot_be_read(name)],
             "the statement after the widening logs its warning once"
         );
@@ -108675,7 +108696,7 @@ mod tests {
                     "statement {statement}: the tables count ({narrow_count}, {wide_count}), not (2, 3)"
                 ));
             }
-            let logged = warnings.take();
+            let logged = warnings.take_of_a_delete_on(&[narrow_name, wide_name]);
             if logged != the_wide_table_alone {
                 wrong.push(format!(
                     "statement {statement}: the two statements log {logged:#?}, not the one warning of the Int64 table"
