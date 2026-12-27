@@ -5040,8 +5040,8 @@ mod table_read_tests {
             ("d > 4.75", &all),
             ("id > 3 OR d > 4.75", &all),
             (
-                "(id = 4 AND d > 4.75) OR id = 0",
-                &["part-0.parquet", "part-2.parquet"],
+                "(id < 4 AND d > 4.75) OR id = 0",
+                &["part-0.parquet", "part-1.parquet"],
             ),
         ] {
             let mut files = files_read(&delta, &format!("SELECT id FROM t WHERE {filter}")).await;
