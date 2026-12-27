@@ -320,9 +320,15 @@ impl FTPObjectStore {
             .await
             .map_err(|e| listing_error(dir_path, &e))?;
 
-        // Asked for a file, `NLST` answers with that file. A path without a `/` could also be
-        // the name of the directory's only entry, so its caller looks it up.
-        if dir_path.contains('/') && matches!(list.as_slice(), [only] if only == dir_path) {
+        // Asked for a file, `NLST` answers with that file's path or name. A directory whose only
+        // entry has its name can give the same answer, but that entry can be listed in turn.
+        let name = dir_path.rsplit('/').next().unwrap_or(dir_path);
+        let child = build_full_path(dir_path, name);
+        if let [only] = list.as_slice()
+            && !dir_path.is_empty()
+            && (only == dir_path || only == name)
+            && !matches!(conn.nlst(Some(&child)).await, Ok(entry) if !entry.is_empty())
+        {
             return Err(generic_error(
                 STORE_NAME,
                 format!("the server did not give the size of '/{dir_path}'"),
@@ -945,5 +951,138 @@ mod tests {
             commands,
             ["USER", "PASS", "TYPE", "PASV", "REST", "RETR", "ABOR"]
         );
+    }
+
+    /// A server that answers `NLST` from `names`, and refuses `SIZE` and any other path.
+    async fn list_one_level(
+        names: &'static [(&'static str, &'static str)],
+        prefix: Option<&str>,
+    ) -> object_store::Result<ListResult> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let control = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the control listener");
+        let port = control
+            .local_addr()
+            .expect("control listener address")
+            .port();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = control.accept().await {
+                tokio::spawn(async move {
+                    let (read, mut write) = socket.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    let mut data: Option<TcpListener> = None;
+                    let mut reply = "220 ready".to_string();
+                    loop {
+                        if write
+                            .write_all(format!("{reply}\r\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let Ok(Some(line)) = lines.next_line().await else {
+                            return;
+                        };
+                        let (verb, path) = line.split_once(' ').unwrap_or((&line, ""));
+                        reply = match verb {
+                            "USER" => "331 password required".to_string(),
+                            "PASS" => "230 logged in".to_string(),
+                            "TYPE" | "NOOP" => "200 ok".to_string(),
+                            "PASV" => {
+                                let listener = TcpListener::bind("127.0.0.1:0")
+                                    .await
+                                    .expect("bind the data listener");
+                                let port =
+                                    listener.local_addr().expect("data listener address").port();
+                                data = Some(listener);
+                                format!(
+                                    "227 Entering Passive Mode (127,0,0,1,{},{})",
+                                    port >> 8,
+                                    port & 0xff
+                                )
+                            }
+                            "NLST" => match names.iter().find(|(asked, _)| *asked == path) {
+                                Some((_, listing)) => {
+                                    write.write_all(b"150 sending\r\n").await.expect("send 150");
+                                    let (mut stream, _) = data
+                                        .take()
+                                        .expect("PASV before NLST")
+                                        .accept()
+                                        .await
+                                        .expect("accept the data connection");
+                                    stream
+                                        .write_all(format!("{listing}\r\n").as_bytes())
+                                        .await
+                                        .expect("send the names");
+                                    "226 done".to_string()
+                                }
+                                None => "550 no such file".to_string(),
+                            },
+                            _ => "550 unavailable".to_string(),
+                        };
+                    }
+                });
+            }
+        });
+        let store = FTPObjectStore::new(
+            "user".to_string(),
+            "pass".to_string(),
+            "127.0.0.1".to_string(),
+            port.to_string(),
+            Some(Duration::from_secs(5)),
+        );
+        let result = store
+            .list_with_delimiter(prefix.map(Path::from).as_ref())
+            .await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn one_level_listing_fails_for_a_file_without_a_size() {
+        // At the top level, and nested with full and with bare names.
+        for (names, prefix) in [
+            (&[("", "a.csv"), ("a.csv", "a.csv")][..], None),
+            (&[("d", "d/a.csv"), ("d/a.csv", "d/a.csv")][..], Some("d")),
+            (&[("d", "a.csv"), ("d/a.csv", "a.csv")][..], Some("d")),
+        ] {
+            let error = list_one_level(names, prefix)
+                .await
+                .expect_err("a file must not pass for a directory");
+            assert!(
+                error.to_string().contains("did not give the size of"),
+                "{names:?}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn one_level_listing_keeps_a_directory_whose_only_entry_has_its_name() {
+        // `same/same/same/x`, where the last `same` is a directory.
+        for (names, prefix, expected) in [
+            (
+                &[("", "same"), ("same", "same"), ("same/same", "x")][..],
+                None,
+                "same",
+            ),
+            (
+                &[
+                    ("same", "same"),
+                    ("same/same", "same"),
+                    ("same/same/same", "x"),
+                ][..],
+                Some("same"),
+                "same/same",
+            ),
+        ] {
+            let listing = list_one_level(names, prefix)
+                .await
+                .expect("a directory is listed");
+            assert_eq!(listing.common_prefixes, [Path::from(expected)]);
+            assert_eq!(listing.objects, []);
+        }
     }
 }
