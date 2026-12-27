@@ -2119,6 +2119,14 @@ impl<'a> AppendMutationWriter<'a> {
             self.table.mark_staging_may_have_files(&staging_snapshot_id);
         }
 
+        // The caller holds the write lock, so the table stays empty or not.
+        let policy = if super::sink::appends_a_refresh(self.task_context)
+            && matches!(self.table.holds_rows().await, Ok(true))
+        {
+            crate::provider::delta_encoding::WritePolicy::REFRESH_APPEND
+        } else {
+            crate::provider::delta_encoding::WritePolicy::DELTA
+        };
         let write_start = Instant::now();
         let (rows, writer_ops, stats_acc) = match self
             .table
@@ -2128,7 +2136,7 @@ impl<'a> AppendMutationWriter<'a> {
                 &staging_snapshot_id,
                 self.task_context.session_config().target_partitions(),
                 estimated_bytes,
-                crate::provider::delta_encoding::WritePolicy::DELTA,
+                policy,
             )
             .await
         {
