@@ -1064,7 +1064,16 @@ async fn a_glob_selects_the_files_duckdb_and_hf_file_system_select() {
     );
     mock.branch("o/globs", "main", C1);
     let connector = connector(&mock, None, &[]);
-    for (glob, expected) in GLOBS {
+    // A glob over folders reads what naming each folder would.
+    let folders: (&str, &[&str]) = (
+        "data/lang=*/",
+        &[
+            "data/lang=en/x.parquet",
+            "data/lang=fr/part=1/y.parquet",
+            "data/lang=fr/x.parquet",
+        ],
+    );
+    for (glob, expected) in GLOBS.into_iter().chain([folders]) {
         let dataset = DatasetSpec::new(
             format!("hf://datasets/o/globs/{glob}"),
             TableReference::bare("t"),

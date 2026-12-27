@@ -42,6 +42,7 @@ use crate::store::{HuggingFaceStore, path_in_repo};
 
 /// The files a location's glob selects, matched as `HfFileSystem` and `DuckDB` match it: `*`,
 /// `?` and `[...]` stay within one folder or file name, and `**` spans any number of folders.
+/// A glob that ends in `/` names folders, and selects every file below them.
 ///
 /// A [`ListingTableUrl`]'s own glob matches neither way: its `*` spans folders, and it leaves
 /// every path segment holding a `=` out of the path it matches.
@@ -67,9 +68,10 @@ impl Glob {
         location
             .glob()
             .map(|(folder, pattern)| {
+                let below = if location.is_folder() { "/**" } else { "" };
                 Ok(Self {
                     folder: folder.to_string(),
-                    pattern: glob::Pattern::new(pattern)?,
+                    pattern: glob::Pattern::new(&format!("{pattern}{below}"))?,
                 })
             })
             .transpose()

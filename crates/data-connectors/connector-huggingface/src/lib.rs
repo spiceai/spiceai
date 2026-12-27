@@ -573,7 +573,7 @@ fn schema_dataset(
 /// The error for a glob that selects no data file. A glob without `**` stays within the folders
 /// it names, so the message says how to reach the ones below.
 fn no_glob_match_message(location: &DatasetLocation, pattern: &str, commit: &str) -> String {
-    let hint = if pattern.contains("**") {
+    let hint = if location.is_folder() || pattern.contains("**") {
         String::new()
     } else {
         let subfolders = match location.path().rsplit_once('/') {
