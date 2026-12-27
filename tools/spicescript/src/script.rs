@@ -568,6 +568,11 @@ pub enum Action {
     WaitReady {
         timeout: Duration,
     },
+    /// Freeze `spiced` where it is, or, with a lock, at a moment it holds that
+    /// lock file (or holds none of them), until `resume-spiced`.
+    PauseSpiced(Option<PauseLock>),
+    /// Let a paused `spiced` run again.
+    ResumeSpiced,
     /// Change the running instance's spicepod file in place, without a
     /// restart (for a runtime started with `--pods-watcher-enabled`).
     EditSpicepod(VariantSpec),
@@ -791,6 +796,8 @@ impl Action {
                 | Self::Kill { .. }
                 | Self::Restart { .. }
                 | Self::WaitReady { .. }
+                | Self::PauseSpiced(_)
+                | Self::ResumeSpiced
                 | Self::KillExecutor(_)
                 | Self::StartExecutors
                 | Self::AddExecutor
@@ -1198,6 +1205,18 @@ impl std::fmt::Display for LineCount {
             Self::AtMost(n) => write!(f, "<= {n}"),
         }
     }
+}
+
+/// The lock files that choose the moment `pause-spiced` freezes at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseLock {
+    /// An absolute path; `*` in a component matches any run of characters.
+    pub path: String,
+    /// `while-locked`: freeze while a matching file is locked;
+    /// `while-unlocked`: while none is.
+    pub locked: bool,
+    /// How long to look for such a moment.
+    pub timeout: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2121,6 +2140,8 @@ const ACTIONS: &[&str] = &[
     "upgrade",
     "downgrade",
     "wait-ready",
+    "pause-spiced",
+    "resume-spiced",
     "edit-spicepod",
     "flight-put",
     "flight-exec",
@@ -2196,6 +2217,8 @@ const UPSTREAM_ONLY: &[&str] = &[
     "start-executors",
     "add-executor",
     "edit-spicepod",
+    "pause-spiced",
+    "resume-spiced",
 ];
 
 /// What a load's `faults:` may run: steps that start, stop or wait on
@@ -2395,6 +2418,14 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 .duration_in(&arg, "timeout")?
                 .unwrap_or(Duration::from_mins(2)),
         },
+        "pause-spiced" => Action::PauseSpiced(pause_lock(&arg)?),
+        "resume-spiced" => {
+            ensure!(
+                arg.as_object().is_some_and(Map::is_empty),
+                "`resume-spiced` takes no options: `resume-spiced: {{}}`"
+            );
+            Action::ResumeSpiced
+        }
         "start-source" => Action::StartSource(string_arg(&arg, name)?),
         "stop-source" => Action::StopSource(string_arg(&arg, name)?),
         "pause-source" => Action::PauseSource(string_arg(&arg, name)?),
@@ -3673,6 +3704,37 @@ fn string_arg(arg: &Value, action: &str) -> Result<String> {
     arg.as_str()
         .map(str::to_string)
         .ok_or_else(|| anyhow!("`{action}` takes a string"))
+}
+
+/// `pause-spiced`'s options: none, or `while-locked` or `while-unlocked` with
+/// a path, and the `timeout` to find such a moment within.
+fn pause_lock(arg: &Value) -> Result<Option<PauseLock>> {
+    const USAGE: &str = "`pause-spiced` takes `{}`, or one of `while-locked: <path>` and `while-unlocked: <path>` with an optional `timeout`";
+    let options = arg.as_object().context(USAGE)?;
+    if options.is_empty() {
+        return Ok(None);
+    }
+    ensure!(
+        options
+            .keys()
+            .all(|key| matches!(key.as_str(), "while-locked" | "while-unlocked" | "timeout")),
+        USAGE
+    );
+    let (path, locked) = match (options.get("while-locked"), options.get("while-unlocked")) {
+        (Some(path), None) => (path, true),
+        (None, Some(path)) => (path, false),
+        _ => bail!(USAGE),
+    };
+    let timeout = match options.get("timeout") {
+        None => Duration::from_mins(2),
+        Some(value) => humantime::parse_duration(value.as_str().context(USAGE)?)
+            .context("`pause-spiced` has an invalid `timeout`")?,
+    };
+    Ok(Some(PauseLock {
+        path: path.as_str().context(USAGE)?.to_string(),
+        locked,
+        timeout,
+    }))
 }
 
 fn parse_signal(v: Option<&Value>) -> Result<Option<KillSignal>> {
@@ -5131,6 +5193,43 @@ steps:
             ))
             .expect_err("an invalid wait-metric is refused");
             assert!(format!("{err:#}").contains(message), "{step}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn pause_spiced_takes_one_lock_condition() {
+        let lock = |yaml: &str| {
+            pause_lock(&yaml::from_str::<Value>(yaml).expect("valid YAML"))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(lock("{}"), Ok(None));
+        assert_eq!(
+            lock("{ while-locked: /s/t-*/head#0 }"),
+            Ok(Some(PauseLock {
+                path: "/s/t-*/head#0".into(),
+                locked: true,
+                timeout: Duration::from_mins(2),
+            }))
+        );
+        assert_eq!(
+            lock("{ while-unlocked: '/s/*#0', timeout: 5s }"),
+            Ok(Some(PauseLock {
+                path: "/s/*#0".into(),
+                locked: false,
+                timeout: Duration::from_secs(5),
+            }))
+        );
+        for refused in [
+            "{ timeout: 5s }",
+            "{ while-locked: /a, while-unlocked: /b }",
+            "{ while-lock: /a }",
+            "head",
+        ] {
+            let error = lock(refused).expect_err(refused);
+            assert!(
+                error.starts_with("`pause-spiced` takes `{}`, or one of"),
+                "{refused}: {error}"
+            );
         }
     }
 
