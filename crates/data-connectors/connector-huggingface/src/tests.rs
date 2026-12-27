@@ -619,15 +619,16 @@ async fn cdn_handler(State(mock): State<Mock>, request: Request<Body>) -> Respon
             .expect("a well-formed response");
     }
     let full = ranged(&bytes, range.as_deref(), &[]);
-    // A header is read as the first `MAX_HEADER_BYTES`, and a resumed read keeps the end.
-    let header_end = format!("-{}", super::MAX_HEADER_BYTES - 1);
-    if range.is_some_and(|range| range.ends_with(&header_end)) {
-        match state.faults.header_reads {
-            Some(HeaderFault::Refused) => {
+    // A header is read as the first `MAX_HEADER_BYTES`; a cut-off read resumes further on.
+    if let (Some(range), Some(fault)) = (&range, state.faults.header_reads) {
+        let whole = *range == format!("bytes=0-{}", super::MAX_HEADER_BYTES - 1);
+        let resumed = !range.starts_with("bytes=0-");
+        match fault {
+            HeaderFault::Refused if whole => {
                 return response(StatusCode::SERVICE_UNAVAILABLE, &[], "busy");
             }
-            Some(HeaderFault::CutOff) => return cut_off(full),
-            None => {}
+            HeaderFault::CutOff if whole || resumed => return cut_off(full),
+            _ => {}
         }
     }
     if state.faults.truncated > 0 {
