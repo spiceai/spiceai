@@ -646,7 +646,7 @@ impl AdbcCatalogProvider {
                         SkippedTable {
                             source: "ADBC",
                             catalog: &self.catalog_name,
-                            schema: &schema_name,
+                            schema: schema_name,
                             table: &table_name,
                             docs_page: "adbc",
                         }
