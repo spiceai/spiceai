@@ -82,6 +82,8 @@ steps:
           chown 1000:1000 "/srv/mail/cur/$1:2,"
         }
         put plain 'bob@example.com, eve@example.com' 'Tue, 1 Jul 2003 10:52:37 +0000'
+        # The seconds may be left out (RFC 5322 section 3.3).
+        put brief bob@example.com 'Tue, 1 Jul 2003 10:52 +0200'
         put undisclosed 'undisclosed-recipients:;' 'Wed, 2 Jul 2003 10:52:37 +0200'
         put team 'team: c@example.org, d@example.org;, bob@example.com' 'Thu, 3 Jul 2003 10:52:37 +0000'
         put undated bob@example.com ''
@@ -90,6 +92,7 @@ steps:
   - query: &all SELECT subject, array_to_string("to", ',') AS recipients, CAST(date AS VARCHAR) AS sent FROM mail ORDER BY subject
     expect: &rows
       rows:
+        - [brief, bob@example.com, '2003-07-01T08:52:00']
         - [misdated, bob@example.com, '2003-07-05T08:00:00']
         - [plain, 'bob@example.com,eve@example.com', '2003-07-01T10:52:37']
         - [team, 'c@example.org,d@example.org,bob@example.com', '2003-07-03T10:52:37']
@@ -104,7 +107,7 @@ steps:
   - query: SELECT subject FROM mail WHERE date < '2003-07-06' AND date > '2003-07-02' ORDER BY subject
     expect: { rows: [[misdated], [team], [undated], [undisclosed]] }
   - query: SELECT count(*) AS n FROM mail WHERE date < '2003-07-05'
-    expect: { rows: [['3']] }
+    expect: { rows: [['4']] }
 
   - query: SELECT subject FROM wrong_password
     expect-error: Failed to login. Verify the username and password
@@ -115,7 +118,7 @@ steps:
   - background: { id: waiting, query: SELECT count(*) AS n FROM mail, concurrency: 16 }
   - sleep: 2s
   - query: SELECT count(*) AS n FROM mail_loaded
-    expect: { rows: [['5']] }
+    expect: { rows: [['6']] }
   - unpause-source: mail
   - stop-background: { id: waiting }
 

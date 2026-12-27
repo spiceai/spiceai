@@ -180,12 +180,12 @@ fn sent_date_millis(header: Option<&[u8]>, received: Option<DateTime<FixedOffset
     header
         .and_then(|raw| {
             let raw = decode(raw);
-            let millis = parse_date_millis(&raw).ok()?;
-            // `dateparse` returns 0 for text that holds no date at all.
-            let is_date = millis != 0
-                || DateTime::parse_from_rfc2822(raw.trim())
-                    .is_ok_and(|date| date.timestamp_millis() == 0);
-            is_date.then_some(millis)
+            // `dateparse` reads forms RFC 5322 does not allow, but it takes a time zone for the
+            // seconds when a header leaves those out, and returns 0 for text that holds no date.
+            DateTime::parse_from_rfc2822(raw.trim())
+                .map(|date| date.timestamp_millis())
+                .ok()
+                .or_else(|| parse_date_millis(&raw).ok().filter(|millis| *millis != 0))
         })
         .or_else(|| received.map(|date| date.timestamp_millis()))
 }
@@ -477,10 +477,15 @@ mod tests {
         for (header, millis) in [
             ("Tue, 1 Jul 2003 10:52:37 +0000", 1_057_056_757_000),
             ("Thu, 1 Jan 1970 00:00:00 +0000", 0),
+            ("Tue, 1 Jul 2003 10:52 -0400", 1_057_071_120_000),
+            ("Tue, 1 Jul 2003 10:52 +0200", 1_057_049_520_000),
+            // The wrong day of the week.
+            ("Mon, 1 Jul 2003 10:52:37 +0000", 1_057_056_757_000),
         ] {
             assert_eq!(
                 sent_date_millis(Some(header.as_bytes()), received),
-                Some(millis)
+                Some(millis),
+                "{header}"
             );
         }
     }
