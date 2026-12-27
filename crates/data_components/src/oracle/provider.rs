@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use crate::catalog_filter::TableSelector;
+use crate::skipped_table::SkippedTable;
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::common::TableReference;
@@ -94,6 +95,7 @@ const SYSTEM_SCHEMAS: &[&str] = &[
 /// A catalog provider for Oracle that discovers schemas (owners) and tables
 /// by querying Oracle dictionary views.
 pub struct OracleCatalogProvider {
+    catalog_name: String,
     pool: Arc<OracleConnectionPool>,
     schemas: RwLock<HashMap<String, Arc<OracleSchemaProvider>>>,
     selector: TableSelector,
@@ -108,8 +110,13 @@ impl std::fmt::Debug for OracleCatalogProvider {
 
 impl OracleCatalogProvider {
     #[must_use]
-    pub fn new(pool: Arc<OracleConnectionPool>, selector: TableSelector) -> Self {
+    pub fn new(
+        catalog_name: String,
+        pool: Arc<OracleConnectionPool>,
+        selector: TableSelector,
+    ) -> Self {
         Self {
+            catalog_name,
             pool,
             schemas: RwLock::new(HashMap::new()),
             selector,
@@ -122,6 +129,7 @@ impl OracleCatalogProvider {
         let mut schemas = HashMap::new();
         for schema_name in schema_names {
             let schema_provider = OracleSchemaProvider::new(
+                self.catalog_name.clone(),
                 Arc::clone(&self.pool),
                 schema_name.clone(),
                 self.selector.clone(),
@@ -206,6 +214,7 @@ impl RefreshableCatalogProvider for OracleCatalogProvider {
 
 /// A schema provider for Oracle that discovers tables within a schema (owner).
 pub struct OracleSchemaProvider {
+    catalog_name: String,
     pool: Arc<OracleConnectionPool>,
     schema_name: String,
     tables: RwLock<HashMap<String, Arc<dyn TableProvider>>>,
@@ -223,11 +232,13 @@ impl std::fmt::Debug for OracleSchemaProvider {
 impl OracleSchemaProvider {
     #[must_use]
     pub fn new(
+        catalog_name: String,
         pool: Arc<OracleConnectionPool>,
         schema_name: String,
         selector: TableSelector,
     ) -> Self {
         Self {
+            catalog_name,
             pool,
             schema_name,
             tables: RwLock::new(HashMap::new()),
@@ -256,10 +267,15 @@ impl OracleSchemaProvider {
                 }
                 Err(e) => {
                     tracing::warn!(
-                        schema = %self.schema_name,
-                        table = %table_name,
-                        error = %e,
-                        "Failed to create table provider for Oracle table {schema_with_table}, skipping"
+                        "{}",
+                        SkippedTable {
+                            source: "Oracle",
+                            catalog: &self.catalog_name,
+                            schema: &self.schema_name,
+                            table: &table_name,
+                            docs_page: "oracle",
+                        }
+                        .warning(&e.to_string())
                     );
                 }
             }

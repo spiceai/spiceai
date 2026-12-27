@@ -17,10 +17,11 @@ limitations under the License.
 #![allow(clippy::missing_errors_doc)]
 
 use crate::client::Client;
-use crate::error::{HttpSnafu, JsonSnafu, Result, StreamSnafu, handle_unsuccessful_response};
+use crate::error::{
+    HttpSnafu, JsonSnafu, Result, StreamSnafu, handle_unsuccessful_response, refusal,
+};
 use crate::types::{
-    CachedContent, Candidate, Content, GenerationConfig, SafetySetting, Tool, ToolConfig,
-    UsageMetadata,
+    Candidate, Content, GenerationConfig, SafetySetting, Tool, ToolConfig, UsageMetadata,
 };
 use futures::Stream;
 use reqwest::header::HeaderMap;
@@ -50,7 +51,9 @@ pub struct GenerateContentRequest {
     pub system_instruction: Option<Content>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cached_content: Option<CachedContent>,
+    /// The resource name of the cached content,
+    /// `projects/{project}/locations/{location}/cachedContents/{id}`.
+    pub cached_content: Option<String>,
 }
 
 impl GenerateContentRequest {
@@ -98,7 +101,7 @@ impl GenerateContentRequest {
     }
 
     #[must_use]
-    pub fn with_cached_content(mut self, cached: CachedContent) -> Self {
+    pub fn with_cached_content(mut self, cached: String) -> Self {
         self.cached_content = Some(cached);
         self
     }
@@ -107,6 +110,8 @@ impl GenerateContentRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerateContentResponse {
+    /// Empty when the prompt was blocked; see `prompt_feedback`.
+    #[serde(default)]
     pub candidates: Vec<Candidate>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,6 +132,9 @@ pub struct GenerateContentResponse {
 pub struct PromptFeedback {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_reason: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_reason_message: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safety_ratings: Option<Vec<crate::types::SafetyRating>>,
@@ -155,10 +163,7 @@ impl Client {
             return Err(handle_unsuccessful_response(response).await);
         }
 
-        response
-            .json::<GenerateContentResponse>()
-            .await
-            .context(HttpSnafu)
+        parse_response(&response.text().await.context(HttpSnafu)?)
     }
 
     pub async fn stream_generate_content(
@@ -192,6 +197,18 @@ impl Client {
 
         Ok(Box::pin(parsed_stream))
     }
+}
+
+/// Reads one response, or the error sent in its place. Every field of a response is optional, so an
+/// error would otherwise read as a response without an answer.
+fn parse_response(body: &str) -> Result<GenerateContentResponse> {
+    let response: GenerateContentResponse = serde_json::from_str(body).context(JsonSnafu)?;
+    if response.candidates.is_empty()
+        && let Some(error) = refusal(500, body)
+    {
+        return Err(error);
+    }
+    Ok(response)
 }
 
 // The reader below is written here rather than taken from a crate. `eventsource-stream` and the
@@ -439,7 +456,7 @@ fn parse_sse_stream(
                         continue;
                     }
 
-                    let result = serde_json::from_str(&data).context(JsonSnafu);
+                    let result = parse_response(&data);
 
                     return Some((result, (stream, reader)));
                 }
