@@ -84,16 +84,16 @@ fn reads_a_folder_whose_name_holds_url_and_html_characters() {
 fn a_folder_and_a_notebook_have_no_content() {
     run(async {
         let graph =
-            FakeGraph::with_files(&[("/a.md", "alpha"), ("/dir/x.md", "beta"), ("/n.one", "")])
+            FakeGraph::with_files(&[("/a.md", "alpha"), ("/dir/x.md", "beta"), ("/notebook", "")])
                 .reply(
-                    &format!("/me/drive/items/{}/content", item_id("/n.one")),
+                    &format!("/me/drive/items/{}/content", item_id("/notebook")),
                     400,
                     &json!({"error": {"code": "invalidRequest", "message": "not a file"}}),
                 );
         let ctx = listing(graph, "sharepoint:me/root").await;
         assert_eq!(
             query(&ctx, "SELECT name, content IS NULL AS missing FROM docs ORDER BY name").await,
-            Ok("+-------+---------+\n| name  | missing |\n+-------+---------+\n| a.md  | false   |\n| dir   | true    |\n| n.one | true    |\n+-------+---------+".to_string())
+            Ok("+----------+---------+\n| name     | missing |\n+----------+---------+\n| a.md     | false   |\n| dir      | true    |\n| notebook | true    |\n+----------+---------+".to_string())
         );
     });
 }
@@ -110,6 +110,11 @@ fn a_dropped_download_is_an_error() {
         let error = query(&ctx, "SELECT content FROM docs")
             .await
             .expect_err("a dropped connection should fail the query");
-        assert!(error.contains("connection closed"), "{error}");
+        assert!(
+            error.contains(
+                "the request to Microsoft Graph failed: connection closed before message completed"
+            ),
+            "{error}"
+        );
     });
 }

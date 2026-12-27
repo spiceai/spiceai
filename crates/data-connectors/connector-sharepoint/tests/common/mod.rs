@@ -216,7 +216,7 @@ pub fn item(path: &str, content: Option<&str>) -> Value {
         "size": content.map_or(0, str::len),
         "webUrl": "https://example.sharepoint.com/item",
     });
-    if name.ends_with(".one") {
+    if name == "notebook" {
         // How Graph describes a OneNote notebook: neither a file nor a folder.
         item["package"] = json!({"type": "oneNote"});
     } else if content.is_none() {
@@ -227,7 +227,7 @@ pub fn item(path: &str, content: Option<&str>) -> Value {
 
 /// The id the fake drive gives the item at `path`.
 pub fn item_id(path: &str) -> String {
-    path.bytes().map(|b| format!("{b:02x}")).collect()
+    path.replace('/', "!")
 }
 
 /// Runs `sql` and formats its rows, or returns the error's text.

@@ -32,9 +32,9 @@ steps:
   - assert-status:
       dataset: files
       status: Error
-      message-contains: ConnectionRefused
+      message-contains: 'could not connect to Microsoft Graph: '
     eventually: 20s
   - query: SELECT name FROM listing
-    expect-error: ConnectionRefused
+    expect-error: 'could not connect to Microsoft Graph: '
   - query: SELECT 1 AS one
     expect: { rows: [[1]] }

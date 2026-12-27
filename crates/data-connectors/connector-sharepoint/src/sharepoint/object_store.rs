@@ -907,7 +907,12 @@ async fn resumable_put(
 
     let mut last_response: Option<reqwest::Response> = None;
     while let Some(chunk_result) = session.next().await {
-        let resp = chunk_result.map_err(|e| graph_err(&e))?;
+        let resp = chunk_result.map_err(|e| {
+            graph_err(&match e {
+                GraphFailure::ReqwestError(e) => GraphFailure::ReqwestError(e.without_url()),
+                other => other,
+            })
+        })?;
         if !resp.status().is_success() {
             return Err(object_store::Error::Generic {
                 store: STORE_TAG,
@@ -947,7 +952,7 @@ async fn parse_put_response(response: reqwest::Response) -> ObjectStoreResult<Pu
         .await
         .map_err(|e| object_store::Error::Generic {
             store: STORE_TAG,
-            source: Box::new(e),
+            source: Box::new(e.without_url()),
         })?;
     let meta = raw.into_meta()?;
     Ok(PutOutcome {

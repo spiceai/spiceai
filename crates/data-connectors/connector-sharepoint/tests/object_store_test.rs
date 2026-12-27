@@ -149,7 +149,7 @@ fn a_dropped_connection_is_an_error() {
                 .await
                 .expect_err("a dropped connection should fail the read")
                 .to_string();
-            assert!(error.contains("connection closed"), "{target}: {error}");
+            assert!(error.contains("the request to Microsoft Graph failed: connection closed before message completed"), "{target}: {error}");
         }
     });
 }

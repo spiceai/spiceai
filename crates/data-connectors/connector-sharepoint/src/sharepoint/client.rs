@@ -41,12 +41,12 @@ type PageResult = Result<Response<Result<serde_json::Value, ErrorMessage>>, Grap
 /// error with a `From` implementation that calls itself without end.
 pub(crate) async fn send(
     request: impl Future<Output = GraphResult<reqwest::RequestBuilder>>,
-) -> GraphResult<reqwest::Response> {
+) -> Result<reqwest::Response, Box<GraphFailure>> {
     request
         .await?
         .send()
         .await
-        .map_err(|e| GraphFailure::ReqwestError(e.without_url()))
+        .map_err(|e| Box::new(GraphFailure::ReqwestError(e.without_url())))
 }
 
 /// Represents all the ways a Sharepoint [Drive](https://learn.microsoft.com/en-us/graph/api/resources/drive?view=graph-rest-1.0) can be identified.
@@ -332,14 +332,13 @@ impl SharepointClient {
 
     /// Returns the underlying content of a drive item.
     pub(crate) async fn get_drive_item_content(&self, item: &DriveItem) -> Result<Bytes, Error> {
-        let graph_failure = |source: GraphFailure| Error::MicrosoftGraphFailure {
-            source: Box::new(source),
-        };
         let request = match self.drive_client() {
             DriveApi::Id(client) => client.item(&item.id).get_items_content(),
             DriveApi::Default(client) => client.item(&item.id).get_items_content(),
         };
-        let resp = send(request.build()).await.map_err(graph_failure)?;
+        let resp = send(request.build())
+            .await
+            .map_err(|source| Error::MicrosoftGraphFailure { source })?;
         // The SDK returns a refusal as a response, so its body would otherwise read as the file.
         let status = resp.status();
         if !status.is_success() {
@@ -357,7 +356,9 @@ impl SharepointClient {
         }
         resp.bytes()
             .await
-            .map_err(|e| graph_failure(GraphFailure::ReqwestError(e.without_url())))
+            .map_err(|e| Error::MicrosoftGraphFailure {
+                source: Box::new(GraphFailure::ReqwestError(e.without_url())),
+            })
     }
 
     /// Downloads the file content for each drive item. Assumes that each field in `items` is in the `drive`.
