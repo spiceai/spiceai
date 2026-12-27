@@ -3846,6 +3846,7 @@ dependencies = [
  "insta",
  "moka",
  "object_store",
+ "roaring",
  "snafu",
  "tantivy",
  "tantivy-fst",
