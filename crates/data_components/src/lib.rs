@@ -113,6 +113,7 @@ pub mod delete;
 pub mod http;
 pub mod index_maintenance;
 pub mod object;
+pub mod parquet_bounds;
 pub mod poly;
 pub mod update;
 
