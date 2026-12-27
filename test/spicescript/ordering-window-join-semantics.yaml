@@ -7,6 +7,7 @@ description: >
   are checked against PostgreSQL, or against the upstream DataFusion spec
   where PostgreSQL has no IGNORE NULLS. These are the wrong answers that
   DataFusion 55.3.0 fixes (apache/datafusion#25531, #25234, #25472, #26027).
+  Inner joins keep every condition and its NULL semantics.
 
 sources:
   pg: { kind: postgres }
@@ -91,3 +92,36 @@ steps:
         ON a.k = b.k AND a.v < b.w
       ORDER BY a.k LIMIT 4
     contains: [SortMergeJoinExec]
+
+  # An = above a join on IS NOT DISTINCT FROM does not match NULL with NULL
+  # (spiceai/spiceai#18114).
+  - query: >-
+      SELECT l.id, r.k FROM
+        (SELECT CAST(column1 AS INT) AS id, CAST(column2 AS INT) AS a, CAST(column3 AS INT) AS x FROM (VALUES (1, NULL, NULL), (2, 1, 1), (3, 1, NULL)) v) l
+        JOIN (SELECT CAST(column1 AS INT) AS k, CAST(column2 AS INT) AS b FROM (VALUES (NULL, NULL), (1, 1), (NULL, 1)) v) r
+        ON l.a IS NOT DISTINCT FROM r.b
+      WHERE l.x = r.k ORDER BY l.id LIMIT 9
+  - query: >-
+      SELECT id, k FROM (SELECT l.id, l.x, r.k FROM
+        (SELECT CAST(column1 AS INT) AS id, CAST(column2 AS INT) AS a, CAST(column3 AS INT) AS x FROM (VALUES (1, NULL, NULL), (2, 1, 1), (3, 1, NULL)) v) l
+        JOIN (SELECT CAST(column1 AS INT) AS k, CAST(column2 AS INT) AS b FROM (VALUES (NULL, NULL), (1, 1), (NULL, 1)) v) r
+        ON l.a IS NOT DISTINCT FROM r.b) t
+      WHERE x = k ORDER BY id LIMIT 9
+
+  # Inner joins of three tables keep an equality over two cross-joined tables, and
+  # still match NULL with NULL (spiceai/spiceai#18115).
+  - query: >-
+      SELECT k.k, b.id FROM
+        (SELECT CAST(column1 AS INT) AS t, CAST(column2 AS INT) AS x, CAST(column3 AS INT) AS y FROM (VALUES (1, 17, 18)) v) a
+        CROSS JOIN (SELECT CAST(column1 AS INT) AS k FROM (VALUES (0), (1)) v) k
+        JOIN (SELECT CAST(column1 AS INT) AS t, CAST(column2 AS INT) AS id FROM (VALUES (1, 16), (1, 17), (1, 18), (1, 19)) v) b
+        ON b.t = a.t AND b.id = CASE k.k WHEN 0 THEN a.x ELSE a.y END
+      ORDER BY k.k, b.id LIMIT 9
+  - query: >-
+      SELECT t1.a AS a1, t1.b AS b1, t2.a AS a2, t3.b AS b3 FROM
+        (SELECT CAST(column1 AS INT) AS a, CAST(column2 AS INT) AS b FROM (VALUES (NULL, 1), (5, 2)) v) t1
+        JOIN (SELECT CAST(column1 AS INT) AS a FROM (VALUES (NULL), (5)) v) t2
+        ON t1.a IS NOT DISTINCT FROM t2.a
+        JOIN (SELECT CAST(column1 AS INT) AS b FROM (VALUES (1), (2)) v) t3
+        ON t1.b = t3.b
+      ORDER BY t1.b LIMIT 9

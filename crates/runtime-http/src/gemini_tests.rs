@@ -27,8 +27,8 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use spicepod::component::model::Model;
 use spicepod::component::runtime::CorsConfig;
-use spicepod::component::worker::{LoadBalanceParams, RouterConfig, Worker};
 
 use super::messages_tests::{
     Seen, model, runtime_with, runtime_with_api_key, runtime_with_cors_and_api_key,
@@ -584,27 +584,24 @@ async fn a_model_without_a_native_responses_api_answers_it_through_its_chat() {
     assert_eq!(completed["response"]["status"], "completed");
 }
 
-/// A router worker serves chat completions without a model of its own, so `/v1/responses`
-/// answers it through them too, and lists it as served.
 #[tokio::test]
-async fn a_router_worker_answers_responses_through_its_chat() {
+async fn a_route_answers_responses_through_its_chat() {
     let seen = Seen::default();
     let endpoint = start_provider(&seen).await;
-    let worker = Worker {
-        name: "router".to_string(),
-        description: None,
-        params: std::collections::HashMap::new(),
-        load_balance: Some(LoadBalanceParams {
-            routing: vec![RouterConfig::RoundRobin {
-                from: "claude".to_string(),
-            }],
-        }),
-        cron: None,
-        sql: None,
-    };
+    let routed_model: Model =
+        serde_json::from_value(json!({"name":"router","route":{"targets":["claude"]}}))
+            .expect("route");
+    let scheduled_year = chrono::Datelike::year(&chrono::Utc::now()) + 2;
+    let job = serde_json::from_value(
+        json!({"name":"daily","model":"router","cron":format!("0 0 0 1 1 * {scheduled_year}"),"params":{"prompt":"Report"}}),
+    )
+    .expect("worker");
     let routes = runtime_with_workers(
-        vec![model("claude", "anthropic:claude-sonnet-5", &endpoint, &[])],
-        vec![worker],
+        vec![
+            model("claude", "anthropic:claude-sonnet-5", &endpoint, &[]),
+            routed_model,
+        ],
+        vec![job],
     )
     .await;
     taken(&seen);
@@ -628,8 +625,19 @@ async fn a_router_worker_answers_responses_through_its_chat() {
         "the router's chat reached its model"
     );
 
+    let (status, jobs) = get(&routes, "/v1/workers").await;
+    assert_eq!(status, StatusCode::OK, "{jobs}");
+    assert_eq!(jobs["data"][0]["name"], "daily");
+    assert_eq!(jobs["data"][0]["is_llm"], true);
     let (status, listed) = get(&routes, "/v1/models?metadata_fields=supports_responses_api").await;
     assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(
+        !listed["data"]
+            .as_array()
+            .expect("models")
+            .iter()
+            .any(|m| m["id"] == "daily")
+    );
     let entry = listed["data"]
         .as_array()
         .expect("data")

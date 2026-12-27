@@ -25,34 +25,20 @@ spicepod:
     - from: openai:gpt-4o-mini
       name: hosted
       params: { endpoint: '${sources.api.url}/hosted/v1', openai_api_key: test }
-  workers:
     - name: chat
-      load_balance:
-        routing:
-          - { from: local, order: 1 }
-          - { from: hosted, order: 2 }
+      route: { targets: [local, hosted] }
     - name: only-local
-      load_balance:
-        routing:
-          - { from: local, order: 1 }
+      route: { targets: [local] }
     - name: weighted
-      load_balance:
-        routing:
-          - { from: local, weight: 100 }
-          - { from: hosted, weight: 1 }
+      route:
+        strategy: weighted
+        targets: [{ model: local, weight: 100 }, { model: hosted, weight: 1 }]
     - name: round-robin
-      load_balance:
-        routing:
-          - { from: local }
-          - { from: hosted }
+      route: { strategy: round_robin, targets: [local, hosted] }
     - name: only-local-weighted
-      load_balance:
-        routing:
-          - { from: local, weight: 1 }
+      route: { strategy: weighted, targets: [local] }
     - name: only-local-round-robin
-      load_balance:
-        routing:
-          - { from: local }
+      route: { strategy: round_robin, targets: [local] }
 
 steps:
   - source-exec:
@@ -66,6 +52,11 @@ steps:
           path: /hosted/v1/chat/completions
           headers: { content-type: application/json }
           body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answered by hosted"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /hosted/v1/chat/completions
+          body-contains: '"stream":true'
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answered by hosted\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
   # `local` stays in error, so the runtime never reports ready. `hosted` loads in the background.
   - start: { ready: false }
   - http:
@@ -100,7 +91,7 @@ steps:
       headers: { content-type: application/json }
       body: '{"model": "only-local", "messages": [{"role": "user", "content": "hi"}]}'
     expect:
-      body-contains: "All models in model router 'only-local' failed"
+      body-contains: "No model in model router 'only-local' is loaded"
 
   - source-exec:
       api:
@@ -108,6 +99,11 @@ steps:
           path: /hosted/v1/chat/completions
           headers: { content-type: application/json }
           body: '{"id":"c3","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answered by hosted"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /hosted/v1/chat/completions
+          body-contains: '"stream":true'
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c3\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c3\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answered by hosted\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
   - &weighted
     http:
       method: POST
@@ -157,6 +153,11 @@ steps:
           path: /local/v1/chat/completions
           headers: { content-type: application/json }
           body: '{"id":"c4","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answered by local"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /local/v1/chat/completions
+          body-contains: '"stream":true'
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c4\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c4\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answered by local\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
   - http:
       method: POST
       path: /v1/chat/completions
