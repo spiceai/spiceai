@@ -275,12 +275,7 @@ async fn difference(ctx: &SessionContext, expected: &[Row]) -> Option<String> {
     if found == expected {
         return None;
     }
-    let ids = |rows: &[Row], other: &[Row]| {
-        rows.iter()
-            .filter(|row| !other.contains(row))
-            .collect::<Vec<_>>()
-            .len()
-    };
+    let ids = |rows: &[Row], other: &[Row]| rows.iter().filter(|row| !other.contains(row)).count();
     Some(format!(
         "{} rows instead of {}: {} that should not be there, {} missing",
         found.len(),
