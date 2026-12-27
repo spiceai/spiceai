@@ -732,6 +732,7 @@ async fn test_postgres_replace_needs_an_upsert_target() -> Result<(), anyhow::Er
 async fn test_postgres_queries_wait_for_a_slot_and_fail_when_the_server_is_down()
 -> Result<(), anyhow::Error> {
     const QUERIES: usize = 6;
+    const QUERIES_WHILE_DOWN: usize = 40;
     let _tracing = init_tracing(Some("integration=debug,info"));
 
     test_request_context()
@@ -750,10 +751,12 @@ async fn test_postgres_queries_wait_for_a_slot_and_fail_when_the_server_is_down(
             let mut dataset = write_through_dataset(usize::from(port), "slow", "slow");
             dataset.access = AccessMode::Read;
             if let Some(params) = dataset.params.as_mut() {
-                params.data.insert(
-                    "pg_user".to_string(),
-                    ParamValue::String("limited".to_string()),
-                );
+                // One address: with two, the error of the last one tried hides the server's answer.
+                for (key, value) in [("pg_user", "limited"), ("pg_host", "127.0.0.1")] {
+                    params
+                        .data
+                        .insert(key.to_string(), ParamValue::String(value.to_string()));
+                }
             }
             let rt = start_runtime(dataset).await?;
 
@@ -806,20 +809,78 @@ async fn test_postgres_queries_wait_for_a_slot_and_fail_when_the_server_is_down(
 
             container.stop().await?;
             let started = std::time::Instant::now();
-            let error = run_query(&rt, &sql(QUERIES))
-                .await
-                .expect_err("no server")
-                .to_string();
+            for n in 0..QUERIES_WHILE_DOWN {
+                let error = run_query(&rt, &sql(QUERIES + n))
+                    .await
+                    .expect_err("no server")
+                    .to_string();
+                assert!(
+                    error.contains("Ensure the PostgreSQL server is running and reachable.")
+                        && !error.contains("timed out"),
+                    "query {n}: {error}"
+                );
+            }
             let elapsed = started.elapsed();
+            eprintln!("{QUERIES_WHILE_DOWN} queries on the stopped server took {elapsed:?}");
+            // Under half of the two minutes these take when the pool retries on its own.
             assert!(
-                error.contains("Ensure the PostgreSQL server is running and reachable.")
-                    && !error.contains("timed out"),
-                "{error}"
+                elapsed < Duration::from_secs(50),
+                "{QUERIES_WHILE_DOWN} queries failed after {elapsed:?}"
             );
-            assert!(
-                elapsed < Duration::from_secs(15),
-                "failed after {elapsed:?}, and the pool's timeout is 30 s"
-            );
+
+            rt.shutdown().await;
+            container.cleanup().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn test_postgres_pool_opens_the_idle_connections_asked_for() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container().await?;
+            let port = container.host_port(5432)?;
+            let client = common::connect(port).await?;
+            client
+                .batch_execute(&format!(
+                    "CREATE TABLE items (id INT); \
+                     CREATE ROLE reader LOGIN PASSWORD '{}'; GRANT SELECT ON items TO reader",
+                    common::PG_PASSWORD
+                ))
+                .await?;
+
+            let mut dataset = write_through_dataset(usize::from(port), "items", "items");
+            dataset.access = AccessMode::Read;
+            if let Some(params) = dataset.params.as_mut() {
+                for (key, value) in [("pg_user", "reader"), ("pg_connection_pool_min_idle", "5")] {
+                    params
+                        .data
+                        .insert(key.to_string(), ParamValue::String(value.to_string()));
+                }
+            }
+            let rt = start_runtime(dataset).await?;
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let idle: i64 = client
+                        .query_one(
+                            "SELECT count(*) FROM pg_stat_activity \
+                             WHERE usename = 'reader' AND state = 'idle'",
+                            &[],
+                        )
+                        .await?
+                        .get(0);
+                    if idle >= 5 {
+                        return anyhow::Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("fewer than the 5 idle connections asked for"))??;
 
             rt.shutdown().await;
             container.cleanup().await;

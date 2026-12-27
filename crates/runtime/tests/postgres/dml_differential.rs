@@ -116,14 +116,9 @@ struct Step {
     /// change rows in the oracle table, so a statement that matched nothing on
     /// every side cannot pass for agreement.
     none: bool,
-    /// Whether Spice refuses the statement today, because its `PostgreSQL`
-    /// writer cannot render one of the expressions in it. A refusal is an
-    /// error, not a wrong answer: the error must be that one
-    /// ([`UNSUPPORTED_EXPRESSION`]), the table must be left as it was, and the
-    /// statement then runs on the table directly so the next step starts from
-    /// the oracle's rows. A step marked here that Spice starts to run fails
-    /// too, so the mark comes off and the step is compared in full.
-    refused: bool,
+    /// Text of the error with which Spice refuses the statement. The table must stay as it
+    /// was, and the statement then runs on it directly, so the next step starts equal.
+    refused: Option<&'static str>,
 }
 
 /// The error of the `datafusion-table-providers` SQL writer for an expression
@@ -131,12 +126,15 @@ struct Step {
 /// connection error cannot pass for a known refusal.
 const UNSUPPORTED_EXPRESSION: &str = "Expression not supported";
 
+/// The error for a time in a named zone that a statement cannot carry exactly.
+const ZONE_NOT_CARRIED: &str = "converts a timestamp to the time zone 'Asia/Seoul' in a way the statement cannot carry exactly";
+
 const fn changes(sql: &'static str) -> Step {
     Step {
         sql,
         in_postgres: None,
         none: false,
-        refused: false,
+        refused: None,
     }
 }
 
@@ -145,7 +143,7 @@ const fn no_change(sql: &'static str) -> Step {
         sql,
         in_postgres: None,
         none: true,
-        refused: false,
+        refused: None,
     }
 }
 
@@ -158,8 +156,12 @@ impl Step {
     }
 
     const fn refused(self) -> Self {
+        self.refused_with(UNSUPPORTED_EXPRESSION)
+    }
+
+    const fn refused_with(self, error: &'static str) -> Self {
         Self {
-            refused: true,
+            refused: Some(error),
             ..self
         }
     }
@@ -182,6 +184,16 @@ const HISTORY: &[Step] = &[
         "UPDATE {t} SET mark = 3 WHERE at_utc >= TIMESTAMPTZ '2024-02-29T21:30:00+09:00' \
          AND at_utc < TIMESTAMPTZ '2024-02-29T21:31:00+09:00'",
     ),
+    // `PostgreSQL` would read the format of `to_char` another way, and has its own time zones.
+    changes(
+        "UPDATE {t} SET mark = 4 WHERE to_char(at_utc AT TIME ZONE 'Asia/Seoul', '%H') = '21'",
+    )
+    .in_postgres(
+        "UPDATE {t} SET mark = 4 WHERE to_char(at_utc AT TIME ZONE 'Asia/Seoul', 'HH24') = '21'",
+    )
+    .refused_with(ZONE_NOT_CARRIED),
+    changes("UPDATE {t} SET ts = at_utc AT TIME ZONE 'Asia/Seoul' WHERE id = 13")
+        .refused_with(ZONE_NOT_CARRIED),
     // Predicates whose NULL semantics a translation can lose.
     no_change("DELETE FROM {t} WHERE grp NOT IN (1, NULL)"),
     no_change("UPDATE {t} SET qty = 0 WHERE NOT (grp = 1 OR grp IS NULL) AND grp IS NULL")
@@ -228,7 +240,15 @@ const HISTORY: &[Step] = &[
     changes("DELETE FROM {t} WHERE d < DATE '1900-01-01'"),
     changes("DELETE FROM {t} WHERE d > DATE '2100-01-01'"),
     // An instant whose hour is 16 in UTC and 1 in the zone the filter casts to.
-    changes("INSERT INTO {t} (id, at_utc) VALUES (22, TIMESTAMPTZ '2024-06-15T16:00:00Z')"),
+    changes(
+        "INSERT INTO {t} (id, at_utc) VALUES (22, TIMESTAMPTZ '2024-06-15T16:00:00Z'), \
+         (23, TIMESTAMPTZ '2024-06-15T17:00:00Z')",
+    ),
+    changes("DELETE FROM {t} WHERE to_char(at_utc AT TIME ZONE 'Asia/Seoul', '%H') = '02'")
+        .in_postgres(
+            "DELETE FROM {t} WHERE to_char(at_utc AT TIME ZONE 'Asia/Seoul', 'HH24') = '02'",
+        )
+        .refused_with(ZONE_NOT_CARRIED),
     changes(
         "DELETE FROM {t} WHERE extract(hour FROM \
          arrow_cast(at_utc, 'Timestamp(Nanosecond, Some(\"Asia/Seoul\"))')) = 1",
@@ -531,7 +551,7 @@ async fn dml_through_spice_matches_postgres() -> Result<(), anyhow::Error> {
                         .await
                         .map_err(|e| anyhow::anyhow!(e))?;
                     match spice_changed(&rt, &sql).await {
-                        Ok(_) if step.refused => failures.push(format!(
+                        Ok(_) if step.refused.is_some() => failures.push(format!(
                             "{} after {label}\n    Spice now runs this statement: remove its `.refused()` mark so it is compared",
                             subject.name
                         )),
@@ -553,16 +573,16 @@ async fn dml_through_spice_matches_postgres() -> Result<(), anyhow::Error> {
                                     subject.name
                                 ));
                             }
-                            if !step.refused {
-                                failures.push(format!(
+                            match step.refused {
+                                None => failures.push(format!(
                                     "{} after {label}\n    failed: {e}",
                                     subject.name
-                                ));
-                            } else if !e.contains(UNSUPPORTED_EXPRESSION) {
-                                failures.push(format!(
-                                    "{} after {label}\n    failed with an error that is not `{UNSUPPORTED_EXPRESSION}`: {e}",
+                                )),
+                                Some(error) if !e.contains(error) => failures.push(format!(
+                                    "{} after {label}\n    failed with an error that is not `{error}`: {e}",
                                     subject.name
-                                ));
+                                )),
+                                Some(_) => {}
                             }
                             refused.push(format!("{} step {}: {e}", subject.name, i + 1));
                             postgres_changed(&client, &in_postgres.replace("{t}", subject.table))

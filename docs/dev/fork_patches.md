@@ -787,11 +787,11 @@ the cast of intervals, the fallback provider and the public planner.
 | Federation: `ASOF JOIN`, a `MATERIALIZED` CTE and a table function over a relation run in DataFusion, a filter stays above an `ASOF JOIN`, and the subqueries of a refused plan federate on their own (federation PR #98; the first two also in table-providers PR #151) | The query fails: the unparser refuses these plans, or the remote engine cannot read the SQL | query failure | `crates/data_components/src/federation.rs::tests::scan_pushdown::what_the_source_cannot_run_stays_local_over_federated_scans` and `…::source_table_names::a_sql_table_refuses_what_only_datafusion_runs`. The filter also stays above an `ASOF JOIN` because the fork's rule lists the nodes a filter may pass, so the guard fails only when both checks are gone. In the forks, `sqlite_asof_join_runs_locally`, `sqlite_materialized_cte_runs_locally`, `sqlite_table_function_over_a_relation_runs_locally`, `sqlite_exists_over_the_right_side_of_an_asof_join`, `sqlite_refused_scalar_subquery_still_federates_its_scans`, `an_asof_join_runs_in_datafusion` and `a_materialized_cte_runs_in_datafusion` |
 | Federation: a subquery of a plan that the source cannot run reads only the columns it uses (federation PR #98) | The scan of the subquery reads every column of its table from the source | silent (performance) | `test/spicescript/duckdb-connector.yaml` |
 | Federation: `WHERE FALSE` stays a filter, and a plan with a relation of no rows is not federated (federation PR #98) | The unparser writes a relation of no rows as a `SELECT` with no `FROM`. The source refuses it, or returns one row, so the query gets a row that does not exist and a `NOT IN` over it can lose every row | silent (wrong data) | `crates/data_components/src/federation.rs::tests::source_table_names::where_false_returns_no_row` and `…::scan_pushdown::a_relation_of_no_rows_is_not_sent`; in the fork, `sqlite_where_false_returns_no_rows` and `a_plan_with_a_relation_of_no_rows_is_declined` |
-| Every pooled PostgreSQL connection runs in UTC, and so does every ADBC session on PostgreSQL (table-providers PRs #139 and #148) | On a server in another time zone, a filter on a `timestamptz` column moves by the zone's offset and `date_trunc` cuts at the server's midnight | silent (wrong data) | `crates/runtime/tests/postgres/dml_differential.rs::dml_through_spice_matches_postgres` for an hour in UTC in the filter of an `UPDATE`, on a database whose sessions default to another zone, and `crates/data-connectors/connector-adbc/src/lib.rs::function_support_tests::every_adbc_session_on_postgres_runs_in_utc` for the two statements every ADBC connection runs first, on a stub driver whose session is in UTC and commits each statement; an ADBC session that stays in another zone, or has autocommit off, is **GAP** — see [Open gaps](#open-gaps). In the fork, `a_postgres_pool_runs_every_session_in_utc` for ADBC |
-| A PostgreSQL checkout fails as soon as a connection attempt fails, and waits when the server is only out of connection slots (table-providers PRs #140 and #144) | With the server down, every query waits the whole pool timeout and then reports only the timeout; without the second half, a full server fails queries at once that used to queue | silent (slow failure / query failure) | `crates/runtime/tests/postgres/dml.rs::test_postgres_queries_wait_for_a_slot_and_fail_when_the_server_is_down` for queries that wait at the connection limit of a role and for the first query of a stopped server; that later queries fail as fast is **GAP** — see [Open gaps](#open-gaps). In the fork, `a_checkout_fails_fast_when_the_server_refuses_connections` and `checkouts_wait_for_a_pooled_connection_when_the_server_is_full` |
-| PostgreSQL scans and DML, also through ADBC: a time in a named zone, `AT TIME ZONE` and text with an offset are sent as the instant DataFusion reads, or stay local, and `AT TIME ZONE` stays local for every other engine (table-providers PRs #145, #147, #148 and #151) | PostgreSQL reads the zone or the text another way, so a scan returns other rows and an `UPDATE` or `DELETE` changes them; SQLite fails with `no such function: timezone` | silent (wrong data) | `crates/data_components/src/federation.rs::tests::a_zoned_time_is_sent_as_its_instant_or_stays_local` for a cast to a named zone and text with an offset in the filters of a scan and `…::source_table_names::a_sql_table_refuses_what_only_datafusion_runs` for `AT TIME ZONE` outside PostgreSQL; `crates/runtime/tests/postgres/dml_differential.rs::dml_through_spice_matches_postgres` for `AT TIME ZONE` with an offset in an `UPDATE` and a cast to a named zone in a `DELETE` on PostgreSQL; the refusal of an `UPDATE` or `DELETE` that cannot carry a zone exactly, and scans through ADBC, are **GAP** — see [Open gaps](#open-gaps). In the fork, `zoned_timestamps_match_datafusion`, `at_time_zone_is_sent_as_the_local_time`, `an_update_or_delete_in_a_named_zone_changes_the_rows_postgres_names` and `at_time_zone_runs_in_datafusion` |
+| Every pooled PostgreSQL connection runs in UTC, and so does every ADBC session on PostgreSQL (table-providers PRs #139 and #148) | On a server in another time zone, a filter on a `timestamptz` column moves by the zone's offset and `date_trunc` cuts at the server's midnight | silent (wrong data) | `crates/runtime/tests/postgres/dml_differential.rs::dml_through_spice_matches_postgres` for an hour in UTC in the filter of an `UPDATE`, on a database whose sessions default to another zone, and `crates/data-connectors/connector-adbc/src/lib.rs::function_support_tests::every_adbc_session_on_postgres_runs_in_utc` for the two statements every ADBC connection runs first, on a stub driver, and `…::an_adbc_session_that_would_not_stay_in_utc_is_replaced_or_committed` for a session that stays in another zone, in whose place the pool opens another, and for one with autocommit off, which commits its zone. In the fork, `a_postgres_pool_runs_every_session_in_utc` for ADBC |
+| A PostgreSQL checkout fails as soon as a connection attempt fails, and waits when the server is only out of connection slots (table-providers PRs #140 and #144) | With the server down, every query waits the whole pool timeout and then reports only the timeout; without the second half, a full server fails queries at once that used to queue | silent (slow failure / query failure) | `crates/runtime/tests/postgres/dml.rs::test_postgres_queries_wait_for_a_slot_and_fail_when_the_server_is_down` for queries that wait at the connection limit of a role and for forty queries in a row on a stopped server. In the fork, `a_checkout_fails_fast_when_the_server_refuses_connections` and `checkouts_wait_for_a_pooled_connection_when_the_server_is_full` |
+| PostgreSQL scans and DML, also through ADBC: a time in a named zone, `AT TIME ZONE` and text with an offset are sent as the instant DataFusion reads, or stay local, and `AT TIME ZONE` stays local for every other engine (table-providers PRs #145, #147, #148 and #151) | PostgreSQL reads the zone or the text another way, so a scan returns other rows and an `UPDATE` or `DELETE` changes them; SQLite fails with `no such function: timezone` | silent (wrong data) | `crates/data_components/src/federation.rs::tests::a_zoned_time_is_sent_as_its_instant_or_stays_local` for a cast to a named zone and text with an offset in the filters of a scan and `…::source_table_names::a_sql_table_refuses_what_only_datafusion_runs` for `AT TIME ZONE` outside PostgreSQL; `crates/runtime/tests/postgres/dml_differential.rs::dml_through_spice_matches_postgres` for `AT TIME ZONE` with an offset in an `UPDATE` and a cast to a named zone in a `DELETE` on PostgreSQL, and for the refusal of an `UPDATE` or `DELETE` whose filter, or an `UPDATE` whose new value, has a time in a named zone that the statement cannot carry exactly; `crates/data-connectors/connector-adbc/src/lib.rs::function_support_tests::an_adbc_scan_on_postgres_sends_a_zoned_time_as_its_instant_or_not_at_all` for scans through ADBC on a stub driver: with federation on, the instant for a constant in a named zone; with it off, the instant for a cast to one; and with both, a filter that stays local. In the fork, `zoned_timestamps_match_datafusion`, `at_time_zone_is_sent_as_the_local_time`, `an_update_or_delete_in_a_named_zone_changes_the_rows_postgres_names` and `at_time_zone_runs_in_datafusion` |
 | Postgres DML: the writer reports which filters a scan takes (table-providers PR #151) | An `UPDATE` or `DELETE` that repeats an expression fails with `column "__common_expr_1" does not exist` | query failure | **GAP** — a dataset does not reach it: `PolyTableProvider` asks the provider it reads through which filters a scan takes, not the writer; in the fork, `an_update_or_delete_in_a_named_zone_changes_the_rows_postgres_names` |
-| ADBC reads the schema of a `SELECT` with `LIMIT 0` at its end, before it tries the CTE wrapper (table-providers PR #146) | A join that returns two columns of one name fails on MySQL, and SQLite and DuckDB rename the second column | silent (query failure) | `crates/data-connectors/connector-adbc/src/lib.rs::function_support_tests::the_schema_of_a_query_is_read_with_the_query_at_the_top_level` for the text of every probe on a stub driver: of a join, of a `SELECT` that has a `LIMIT`, and after a refused first probe; both names in the schema that comes back are **GAP** — see [Open gaps](#open-gaps). In the fork, on a real driver, `a_join_of_two_columns_of_one_name_keeps_both_names_on_sqlite` |
+| ADBC reads the schema of a `SELECT` with `LIMIT 0` at its end, before it tries the CTE wrapper (table-providers PR #146) | A join that returns two columns of one name fails on MySQL, and SQLite and DuckDB rename the second column | silent (query failure) | `crates/data-connectors/connector-adbc/src/lib.rs::function_support_tests::the_schema_of_a_query_is_read_with_the_query_at_the_top_level` for the text of every probe on a stub driver: of a join, of a `SELECT` that has a `LIMIT`, and after a refused first probe, and for both names of the join in the schema that comes back, on a stub that refuses them in a CTE as MySQL does. In the fork, on a real driver, `a_join_of_two_columns_of_one_name_keeps_both_names_on_sqlite` |
 | `SqlTable::can_execute_plan` asks the unparser about a plan with `= ANY` or `<> ALL` over an array, and keeps the plan local when that is what it refuses (fork PR #151). `holds_refused_array` gives the same answer to the Flight, Flight SQL and Spark Connect executors, which do not use `SqlTable` | The refusal comes from the whole plan, so no check of one call sees it: the plan federates and the query fails with "= ANY or <> ALL over an array that is made with …" | silent (query failure) | `test/spicescript/duckdb-connector.yaml` (the `= ANY` steps over `array_has`, an ordered `array_agg` and `array_slice`); for the other executors, the `= ANY` tests in `crates/data_components/src/{flight,flightsql}.rs` and `spark_connect/federation.rs` |
 | Federation stays an analyzer rule, `FederationAnalyzerRule`, where upstream has moved to an optimizer rule (federation) | Federation runs too late to see a subquery as part of the statement around it. Spice installs the analyzer rule by name | build | compile-guarded by `crates/runtime-datafusion/src/analyzer_rule/correlated_filter_push_down.rs` |
 | A provider is asked about each plan (`can_execute_plan`), and the parts below a plan it refuses are still federated (federation PR #79) | Losing the method breaks the build. Losing the second half runs everything below a refused plan in Spice, so every row of its tables is read | build; silent (perf) for the parts below | compile-guarded by `crates/data_components/src/flight/federation.rs`; `crates/data_components/src/federation.rs::tests::scan_pushdown::a_sort_above_a_refused_projection_reaches_the_source` needs the scan below a refused projection federated |
@@ -836,11 +836,11 @@ the cast of intervals, the fallback provider and the public planner.
 | MySQL result columns keep the order the query returns them in (table-providers PR #632, a revert of upstream's reordering) | Some federated MySQL queries fail ([#10557](https://github.com/spiceai/spiceai/pull/10557)) | silent (query failure) | `crates/data_components/src/mysql/mod.rs::tests::mysql_columns_keep_the_order_of_the_statement` |
 | A MySQL column type with no Arrow form is an error, not a panic (table-providers PR #29, `12321c0`) | A table with a `GEOMETRY` or `VECTOR` column panics a worker instead of failing to load with a message | silent (panic) | `crates/data_components/src/mysql/mod.rs::tests::a_mysql_column_without_an_arrow_form_is_an_error` |
 | `pg_sslrootcert` can hold the certificate text (table-providers PR #634) | A dataset configured with the certificate itself fails to connect, because the text is read as a path | silent (connection failure) | **GAP** |
-| The PostgreSQL pool keeps a minimum of idle connections when asked (table-providers PR #451) | `pg_connection_pool_min_idle` is ignored | silent (perf) | **GAP** |
-| A PostgreSQL `name` column reads as text (table-providers PR #441) | A dataset over a system view, or a table with such a column, fails to load | silent (load failure) | **GAP** — a plain `name` column does not reach the patch, which maps the quoted type `"Name"` |
+| The PostgreSQL pool keeps a minimum of idle connections when asked (table-providers PR #451) | `pg_connection_pool_min_idle` is ignored | silent (perf) | `crates/runtime/tests/postgres/dml.rs::test_postgres_pool_opens_the_idle_connections_asked_for` counts the idle ones on the server once the dataset is ready |
+| A PostgreSQL `name` column reads as text (table-providers PR #441) | A dataset over a system view, or a table with such a column, fails to load | silent (load failure) | `crates/runtime/tests/postgres/mod.rs::test_postgres_reads_a_column_of_a_type_named_name` for the quoted type `"Name"`, which is what the patch maps; a plain `name` column does not reach it |
 | Redshift tables, external tables and datashares have schemas, and their `SUPER`, nested and array-of-struct columns are read (table-providers PRs #409 and #18, `a62a11a`, `2d0b4cc`) | A Redshift dataset or catalog table fails to load | silent (load failure) | **GAP** — needs a Redshift cluster |
 | PostgreSQL partitioned and foreign tables take their schema from the catalog (table-providers PR #587, `8cd9b11`) | A foreign table is described by reading one row: an empty one gets no columns, and a `NUMERIC` gets the wrong precision | silent (wrong schema, load failure) | `crates/runtime/tests/postgres/catalog.rs::test_materialized_view_and_foreign_table_discovered` for foreign tables; `…::test_partitioned_table_registers_parent_only` for an empty partitioned table with a `NUMERIC(10,2)` column |
-| A PostgreSQL error shows the server's own message (table-providers, `b14722c`) | The user sees `db error` and not why | silent (error text) | **GAP** — without it, the error of a query on a missing relation still names that relation |
+| A PostgreSQL error shows the server's own message (table-providers, `b14722c`) | The user sees `db error` and not why | silent (error text) | `crates/runtime/tests/postgres/mod.rs::test_postgres_schema_error_holds_the_message_of_the_server` for a role that may not read the catalog a table's schema comes from; the error of a query on a missing relation names that relation without the patch too |
 | The PostgreSQL pool finds out once whether the server is PostgreSQL or Redshift, from `pg_catalog.version()` (table-providers, `5d3afab` to `e408d07`) | A `version()` function in the source's own schema decides instead, and every table of the catalog fails to resolve | silent (load failure) | `crates/runtime/tests/postgres/catalog.rs::test_catalog_discovery_ignores_a_shadowed_version_function`; that the server is asked only once is **GAP** — see [Open gaps](#open-gaps) |
 | The schemas of named PostgreSQL tables are read in one query, `get_schemas_in`, and a provider is built from a known schema (table-providers, `0c4cbbd` to `59539bd`) | A catalog sends several queries for each of its tables at load and refresh | build; silent (perf) | compile-guarded by `crates/data_components/src/postgres/provider.rs`; `crates/runtime/tests/postgres/catalog.rs::test_bulk_schema_resolution_honors_unsupported_type_action`; that the schemas take one query is **GAP** — see [Open gaps](#open-gaps) |
 | A PostgreSQL `NUMERIC` value with more decimals than its column is rounded (table-providers, `5fd82a5`) | A pushed-down `AVG` or division over a `NUMERIC` column fails | silent (query failure) | `crates/runtime/tests/postgres/numeric_scale.rs::test_postgres_avg_rounds_to_declared_scale_instead_of_erroring` |
@@ -1305,7 +1305,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**89 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**82 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1344,12 +1344,7 @@ They are not equal in consequence; this is the order to close them in.
 
    The DuckDB spelling of `^` and of the regex operators (#357) needs no guard while Spice does not use its
    hook: a guard belongs with the change that does.
-6. `datafusion-table-providers` time zones on PostgreSQL (table-providers PRs #147, #148 and #151), two rows
-   in part: a scan through ADBC with a time in a named zone, an ADBC session that stays in another zone or
-   has autocommit off, and the refusal of an `UPDATE` or `DELETE` such as `to_char` of a time in a named zone.
-   The first two need more of `connector-adbc`'s stub driver, the last a step in
-   `crates/runtime/tests/postgres/dml_differential.rs` that expects its error.
-7. `iceberg-rust` pruning of pages, and of a filter that holds `NOT`, beside `NaN` (fork PR #65), one row
+6. `iceberg-rust` pruning of pages, and of a filter that holds `NOT`, beside `NaN` (fork PR #65), one row
    in part. No Spice scan reaches either: the table provider does not turn page pruning on, and
    `TableScan::with_filter` rewrites `NOT` before the reader sees it. The fork's tests cover both; a guard
    here needs a scan that uses them. With or without the patch,
@@ -1357,7 +1352,7 @@ They are not equal in consequence; this is the order to close them in.
 
 **Hangs, crashes and failures.** These take a query or the process down:
 
-8. `datafusion-ballista` object-store shuffle storage (fork PRs #9, #18, #42 and #43) — this one is
+7. `datafusion-ballista` object-store shuffle storage (fork PRs #9, #18, #42 and #43) — this one is
     expected to fail today, not only after a loss. The pinned revision does not carry fork PRs #40
     and #41, so with an S3 `shuffle_location`, a stage that reads another stage's shuffle data from
     that location is expected to fail its query. That comes from reading the code and was not run, and
@@ -1367,13 +1362,13 @@ They are not equal in consequence; this is the order to close them in.
 
     The pin also lacks fork PR #30, so a job is announced as completed before its final status is
     saved; Spice polls for that status for up to two seconds.
-9. `datafusion-ballista` shuffle-fetch connections (fork PRs #61–#63), one row in part: a longer wait for a
+8. `datafusion-ballista` shuffle-fetch connections (fork PRs #61–#63), one row in part: a longer wait for a
     keepalive answer, larger receive windows, and the bound on a block transfer that receives nothing.
     Without them a slow answer closes a connection, a large shuffle can stall, and such a transfer never
     ends. A guard needs a peer that answers a keepalive late, and one that stops part-way in a block transfer.
-10. `datafusion-ballista` shuffle-fetch clients pooled per peer (fork PR #57). Spice does not use the pool
+9. `datafusion-ballista` shuffle-fetch clients pooled per peer (fork PR #57). Spice does not use the pool
     today, so losing it changes nothing until Spice passes an execution engine that has one.
-11. `mistral.rs` GGUF graphs for `qwen4exp`, `deepseek41` and `glm5-next`, and
+10. `mistral.rs` GGUF graphs for `qwen4exp`, `deepseek41` and `glm5-next`, and
    single-node loads plus the ring head's request queue in a `distributed` build —
    two rows. Each fails loudly (a load error or a hang), never with wrong text. A guard needs a GGUF of
    each architecture small enough for CI; today's evidence is those models served
@@ -1401,35 +1396,29 @@ They are not equal in consequence; this is the order to close them in.
    (spiceai/llama.cpp#33) would be an abort with one graph slot if lost, covered by
    the fork's `test-meta-shared-views`; a guard here would need a model split by
    tensor across devices, and Spice's default of two graph slots does not reach it.
-12. `tiberius`'s bound on the memory reserved up front from a declared `IMAGE`,
+11. `tiberius`'s bound on the memory reserved up front from a declared `IMAGE`,
     `TEXT` or `NTEXT` value length, and every value's growth toward its declared
     length, one row in part. Losing either costs memory while the value is held. The
     fork's decode tests guard both; a guard here needs a memory measurement around the query.
 
-13. `clickhouse-rs` 1 MiB reservation and the trim of a loaded column, one row in part. Losing
+12. `clickhouse-rs` 1 MiB reservation and the trim of a loaded column, one row in part. Losing
    them lets a ClickHouse server declare a row count that aborts `spiced` on its allocation. A
    guard needs a memory measurement around the query. The refusals are guarded.
 
-14. `vortex` one-shot result channels on the single-runtime path and for segment reads, two rows —
+13. `vortex` one-shot result channels on the single-runtime path and for segment reads, two rows —
     a cancelled query can crash `spiced`, the hazard `crates/cayenne/tests/vortex_task_cancellation.rs`
     guards for tasks spawned on Tokio. That test reaches neither: Spice does not use the
     single runtime, so a guard for it needs the same test on that runtime, and one for segment
     reads needs reads cancelled after their first poll, under load.
-15. `spark-connect-rs` trusting the operating system's root certificates, one row. Losing it
+14. `spark-connect-rs` trusting the operating system's root certificates, one row. Losing it
     can fail a TLS connection whose certificate authority only the operating system trusts, as behind
     a proxy with a private one. That a Spark endpoint is dialled over TLS at all is guarded; a guard
     for the roots needs a TLS server whose authority is only in the operating system's store.
-16. `datafusion-federation` moving `UNNEST` columns to the remote table's name (PRs #21 and #28), one row:
+15. `datafusion-federation` moving `UNNEST` columns to the remote table's name (PRs #21 and #28), one row:
     a query over a dataset named differently from its source table names a relation the source does not
     have. A guard needs a federated `UNNEST` over such a dataset whose SQL differs without the patch; the
-    general rewrite of names already covers a plain `UNNEST` of a column.
-17. `datafusion-table-providers` connections, schemas and generated SQL, eight rows:
-    - queries after the first one on a stopped PostgreSQL server fail as fast (PR #140), one row in part: with
-      the pool's own retry on, each waits longer than the last. A guard needs several queries in a row.
-    - an ADBC query that returns two columns of one name keeps both in its schema (PR #146), one row in part.
-      A guard needs `connector-adbc`'s stub driver to return them.
-    - a PostgreSQL type named `"Name"` reads as text (PR #441): the dataset fails to load. A guard needs a
-      column of such a type.
+    general rewrite of names already covers an `UNNEST` of a column and of a function's result.
+16. `datafusion-table-providers` connections, schemas and generated SQL, five rows:
     - an `UPDATE` or `DELETE` that repeats an expression names a column the table has (PR #151). A dataset
       asks the provider it reads through instead of the writer, so the loss shows only on the writer itself.
     - `pg_sslrootcert` can hold the certificate text (PR #634): the connection fails. A guard needs a
@@ -1443,7 +1432,7 @@ They are not equal in consequence; this is the order to close them in.
 
 **Security.** Queries answer as before; what is lost is protection:
 
-18. `datafusion-ballista` metadata, such as an API key, on the calls of Ballista's own client to a
+17. `datafusion-ballista` metadata, such as an API key, on the calls of Ballista's own client to a
     scheduler (fork PR #3, upstream's now). Spice does not use that client, and its executors dial the
     scheduler without the interceptor, so there is no behaviour of ours to assert on. Losing the TLS
     settings fails the build, and their use by a shuffle fetch is guarded.
@@ -1451,17 +1440,17 @@ They are not equal in consequence; this is the order to close them in.
 **Blocked, not merely undone.** These have been looked at and cannot be closed by
 writing a test; each says what would unblock it:
 
-19. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
+18. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
    that counts registered splits; a guard here needs the same count through the
    scan the opener builds, which the opener does not expose.
-20. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
+19. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
    there is no behaviour of ours to assert on. The same holds for the volatility of a `datafusion`
    `CREATE FUNCTION` function: nothing here registers a function factory. And for three `datafusion-ballista`
    rows: jobs refused while the scheduler shuts down, which needs Spice to drain its scheduler; the
    in-memory shuffle output removed when a job succeeds, which needs an executor that serves the
    scheduler's calls instead of polling; and the status loop that stops on a closed channel, which
    `poll_loop` keeps open.
-21. The patches only the SQLite accelerator reached, removed in v2.5 (six rows):
+20. The patches only the SQLite accelerator reached, removed in v2.5 (six rows):
    `rusqlite` `bundled-decimal`, the `sea-query` SQLite decimal declared type, and
    `datafusion-table-providers`' `SQLite` row reader (PR #87), interval rewrite (PR #88),
    `Unnest` refusal (PR #105) and nested columns stored as JSON (PR #90). Nothing in this
@@ -1471,12 +1460,10 @@ writing a test; each says what would unblock it:
 **Diagnostics only.** The query is unaffected; what is lost is the ability to see
 how it ran:
 
-22. `datafusion-ballista` distributed `EXPLAIN ANALYZE` (fork PR #34, now
+21. `datafusion-ballista` distributed `EXPLAIN ANALYZE` (fork PR #34, now
    upstream's; `EXPLAIN FORMAT TREE` is not carried) — only the planner of Ballista's own client builds
    it, and Spice does not use that planner, so there is no behaviour of ours to assert on. Plain `EXPLAIN`
    is guarded through the cluster harness.
-23. `datafusion-table-providers` text that explains a query, one row. A PostgreSQL error shows the
-    server's own message instead of `db error`; a guard needs an error whose text differs without the patch.
 
 **Performance only.** A lost patch here costs throughput, not correctness. These are
 deliberately left to the benchmark suites (`testoperator`, the CH-benCH lab runs and
@@ -1484,7 +1471,7 @@ the scheduled TPC-H/TPC-DS jobs), which already trend these numbers over time an
 will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
-24. `vortex` OnPair `LIKE` on the codes, a sample's winner
+22. `vortex` OnPair `LIKE` on the codes, a sample's winner
     compressed once and a dictionary run's search on the CPU pool;
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
     `mistral.rs` `deepseek41` and `glm5-next` decode kernels (spiceai/mistral.rs#49), which
@@ -1520,7 +1507,7 @@ without becoming a flaky timing test:
     (the `status by path` query of `crates/cayenne/benches/json_key_logs_queries.rs`;
     spiceai/datafusion#325).
 
-25. Six rows not to leave to those suites: a test here could see the loss without timing anything,
+23. Five rows not to leave to those suites: a test here could see the loss without timing anything,
     in a plan, an estimate or a count:
     - `arrow-rs`, one row: the
       column-index and offset-index policies applied one at a time, without which a read can skip fewer
@@ -1531,14 +1518,13 @@ without becoming a flaky timing test:
       values that counts the zones read, and an FSST column with at least 32 rows per list element.
     - `datafusion-ballista`, one row in part: an executor that logs at DEBUG after five failed polls (fork
       PR #6) needs its log lines read.
-    - `datafusion-table-providers`, three rows: `pg_connection_pool_min_idle` (PR #451) needs the idle
-      connections counted in `pg_stat_activity`; asking a PostgreSQL server what it is only once, and reading
+    - `datafusion-table-providers`, two rows: asking a PostgreSQL server what it is only once, and reading
       the schemas of named tables in one query, need the statements counted in the server's log.
 
 **Unoptimised builds only.** No query answers anything differently; what is lost
 is stack headroom in a debug build (release builds were not measured):
 
-26. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
+24. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
     it keeps the unparser's opt-level-0 frame from growing with #233 and #234, which
     without it push the fork's `roundtrip_statement` past the 2 MiB default test
     thread (it needs 2,112 KiB without the refactor, 1,984 KiB with it). This repo's
