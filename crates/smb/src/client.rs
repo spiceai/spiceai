@@ -2182,6 +2182,76 @@ mod tests {
         );
     }
 
+    /// The commands the client sends for one read that is abandoned while its first
+    /// chunk is on the way, and for the next request on the same connection.
+    #[tokio::test]
+    async fn an_abandoned_read_closes_its_file_and_keeps_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("mock server addr").port();
+        let (reading, read_received) = tokio::sync::oneshot::channel();
+        let (abandoned, read_abandoned) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("mock server: accept");
+            let key = mock_login(&mut stream, false).await;
+            answer_tree_connect(&mut stream, &key, TEST_TREE_ID).await;
+            let mut gates = Some((reading, read_abandoned));
+            let mut commands = Vec::new();
+            while commands.len() < 5 {
+                let req = read_frame(&mut stream).await;
+                let hdr = Header::decode(&req).expect("mock server: request header");
+                commands.push(hdr.command);
+                if hdr.command == Command::Read as u16
+                    && let Some((reading, read_abandoned)) = gates.take()
+                {
+                    reading.send(()).expect("the test waits for this");
+                    read_abandoned.await.expect("the test sends this");
+                }
+                let mut body = vec![0u8; 88];
+                if hdr.command == Command::Read as u16 {
+                    // One chunk of four bytes, right after the 16 bytes of fixed fields.
+                    body[2..4].copy_from_slice(&80u16.to_le_bytes());
+                    body[4..8].copy_from_slice(&4u32.to_le_bytes());
+                }
+                let mut resp = build_response(&hdr, 0, TEST_SESSION_ID, &body);
+                sign_message(&mut resp, &key);
+                write_frame(&mut stream, &resp).await;
+            }
+            commands
+        });
+        let config = SmbConfig {
+            server: "127.0.0.1".to_string(),
+            port,
+            username: TEST_USERNAME.to_string(),
+            password: TEST_PASSWORD.to_string(),
+            domain: TEST_DOMAIN.to_string(),
+            workstation: "TESTWS".to_string(),
+            max_io_size: 4,
+            read_timeout: Some(Duration::from_secs(5)),
+        };
+        let pool = crate::SmbPool::connect(config, 1).await.expect("log in");
+        let share = crate::ShareSession::connect(pool, "data")
+            .await
+            .expect("tree connect");
+        {
+            let read = share.get_object_range("large.csv", 0, 1024);
+            tokio::pin!(read);
+            tokio::select! {
+                _ = &mut read => panic!("the server has not answered yet"),
+                result = read_received => result.expect("the server got the read"),
+            }
+        }
+        abandoned.send(()).expect("the server waits for this");
+        let next = share.get_object_range("small.csv", 0, 4).await;
+        assert_eq!(next.expect("the connection still works").len(), 4);
+
+        let [create, read, close] =
+            [Command::Create, Command::Read, Command::Close].map(|c| c as u16);
+        let mut commands = server.await.expect("mock server task");
+        // The abandoned read's CLOSE can go out before, between or after the next two.
+        commands[2..].sort_unstable();
+        assert_eq!(commands, [create, read, create, close, read]);
+    }
+
     #[test]
     fn a_refused_login_or_share_says_why() {
         assert_eq!(

@@ -125,12 +125,12 @@ steps:
       id: sums
       query: &large SELECT count(*) AS n, sum(id) AS ids, sum(amount) AS s, count(DISTINCT note) AS notes FROM large
       concurrency: 4
-      expect: &large_rows { rows: [['320000', '51200160000', '2720000', '320000']] }
+      expect: { n: '320000', ids: '51200160000', s: '2720000', notes: '320000' }
   - sleep: 10s
   - stop-background: { id: early }
   - stop-background: { id: sums }
   - query: *large
-    expect: *large_rows
+    expect: { rows: [['320000', '51200160000', '2720000', '320000']] }
 
   # The server closes every connection, as Windows does with idle ones.
   - source-exec:
