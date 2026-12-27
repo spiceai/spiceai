@@ -7649,8 +7649,8 @@ struct ObjectNativeDataPlacement {
     /// The location's store, routed for every dataset folder.
     store: cayenne::metadata::ObjectStoreConfig,
     /// The dataset was not stored, and `base_path` names a folder minted for it:
-    /// a proposal, since another instance may register the dataset first, and the
-    /// table then opens in that instance's folder.
+    /// a proposal, since the create puts the dataset in a folder of its own, or
+    /// opens it in the folder of the instance that registered it first.
     new: bool,
     /// The node disk cache `store` reads through, if any.
     disk_cache: Option<cayenne::disk_cache::DiskCacheBinding>,
