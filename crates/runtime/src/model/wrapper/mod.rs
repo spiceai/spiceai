@@ -116,8 +116,13 @@ impl ChatWrapper {
 
     fn prepare_req(
         &self,
-        req: CreateChatCompletionRequest,
+        mut req: CreateChatCompletionRequest,
     ) -> Result<CreateChatCompletionRequest, OpenAIError> {
+        // A caller that holds the model itself, such as the `ai` SQL function, may not name it.
+        // The metrics and the task history take the name from the request.
+        if req.model.is_empty() {
+            req.model.clone_from(&self.public_name);
+        }
         let prepared_req = self.with_system_prompt(req)?;
         Ok(Self::with_stream_usage(prepared_req))
     }

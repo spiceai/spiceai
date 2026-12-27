@@ -38,7 +38,6 @@ use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -61,8 +60,6 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub struct DuckLake {
     duckdb_factory: Option<AdbcTableFactory<adbc_driver_manager::ManagedDatabase>>,
     pool: Arc<DuckLakePool>,
-    catalog_name: String,
-    write_lock: Arc<Mutex<()>>,
 }
 
 impl Drop for DuckLake {
@@ -76,7 +73,7 @@ impl Drop for DuckLake {
 impl std::fmt::Debug for DuckLake {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DuckLake")
-            .field("catalog_name", &self.catalog_name)
+            .field("catalog_name", &self.pool.catalog_name())
             .finish_non_exhaustive()
     }
 }
@@ -137,7 +134,6 @@ fn create_ducklake_factory(
 ) -> AnyErrorResult<(
     AdbcTableFactory<adbc_driver_manager::ManagedDatabase>,
     Arc<DuckLakePool>,
-    String,
 )> {
     let s3_params = DuckLakeS3Params {
         region: params
@@ -208,7 +204,7 @@ fn create_ducklake_factory(
     )]
     let factory = AdbcTableFactory::new(pool.adbc_pool()?)
         .with_function_support(deny_spice_functions_for_duckdb_table_providers());
-    Ok((factory, pool, catalog_name.to_string()))
+    Ok((factory, pool))
 }
 
 impl DataConnectorFactory for DuckLakeFactory {
@@ -265,7 +261,7 @@ impl DataConnectorFactory for DuckLakeFactory {
                     &params_for_factory,
                 )
             });
-            let (duckdb_factory, pool, catalog_name) =
+            let (duckdb_factory, pool) =
                 data_components::adbc_helpers::await_adbc_initialization(init)
                     .await
                     .map_err(|source| DataConnectorError::UnableToConnectInternal {
@@ -277,8 +273,6 @@ impl DataConnectorFactory for DuckLakeFactory {
             Ok(Arc::new(DuckLake {
                 duckdb_factory: Some(duckdb_factory),
                 pool,
-                catalog_name,
-                write_lock: Arc::new(Mutex::new(())),
             }) as Arc<dyn DataConnector>)
         })
     }
@@ -300,9 +294,9 @@ impl DuckLake {
     fn resolve_table_reference(&self, dataset: &DatasetSpec) -> TableReference {
         let path = dataset.path();
         if path.contains('.') {
-            format!("{}.{path}", self.catalog_name).into()
+            format!("{}.{path}", self.pool.catalog_name()).into()
         } else {
-            format!("{}.main.{path}", self.catalog_name).into()
+            format!("{}.main.{path}", self.pool.catalog_name()).into()
         }
     }
 }
@@ -365,7 +359,7 @@ impl DataConnector for DuckLake {
             read_provider,
             Arc::clone(&self.pool),
             &table_ref,
-            Arc::clone(&self.write_lock),
+            self.pool.write_lock(),
         )))
     }
 }

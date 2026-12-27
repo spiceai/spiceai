@@ -1,0 +1,67 @@
+name: git-refused
+duration: 15s
+description: >
+  A Git server that refuses. A token the server rejects, or a 403, stops the
+  connector for that repository: the server gets the token once, and nothing
+  after that until Spice restarts. The dataset says that authentication failed.
+  With `disable_on_permanent_error: false` each load asks again, without
+  retries. A 503 is retried `git_max_retries` times, and no more.
+
+sources:
+  remote: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: git-refused
+  datasets:
+    - { from: 'git:${sources.remote.url}/rejected.git', name: rejected, params: { git_token: wrong } }
+    - { from: 'git:${sources.remote.url}/asks_again.git', name: asks_again, params: { git_token: wrong, disable_on_permanent_error: 'false' } }
+    - { from: 'git:${sources.remote.url}/forbidden.git', name: forbidden }
+    - { from: 'git:${sources.remote.url}/unavailable.git', name: unavailable, params: { git_max_retries: '2' } }
+
+steps:
+  - source-exec:
+      remote:
+        - '{ path: /rejected.git/info/refs, status: 401, headers: { WWW-Authenticate: ''Basic realm="git"'' } }'
+        - '{ path: /asks_again.git/info/refs, status: 401, headers: { WWW-Authenticate: ''Basic realm="git"'' } }'
+        - '{ path: /forbidden.git/info/refs, status: 403 }'
+        - '{ path: /unavailable.git/info/refs, status: 503 }'
+  - start: { ready: false }
+  # Each load is attempted again after it fails. The second attempt is refused by Spice, not by the server.
+  - assert-status:
+      dataset: rejected
+      status: Error
+      message-contains: Git connector has been disabled after a permanent error
+    eventually: 30s
+  - assert-status:
+      dataset: forbidden
+      status: Error
+      message-contains: Git connector has been disabled after a permanent error
+    eventually: 30s
+  - assert-log:
+      contains:
+        - 'Permanent error from Git remote; disabling connector\. Authentication failed for Git repository \S+/rejected\.git: the server rejected the credentials;'
+        - 'Permanent error from Git remote; disabling connector\. Failed to access Git repository: unexpected http status code: 403;'
+  # The server's challenge, then the token (`x-access-token:wrong`), once.
+  - source-query: { remote: header /rejected.git/info/refs authorization }
+    expect: { rows: [[null], ['Basic eC1hY2Nlc3MtdG9rZW46d3Jvbmc=']] }
+  - source-query: { remote: count /forbidden.git/info/refs }
+    expect: { rows: [['1']] }
+
+  # Not disabled: the next load asks the server again, and fails the same way at its first answer.
+  - assert-log:
+      count: { 'Failed to load the dataset asks_again \(git\)\. Authentication failed for Git repository \S+/asks_again\.git: the server rejected the credentials;': '>=2' }
+    eventually: 30s
+  - assert-status:
+      dataset: asks_again
+      status: Error
+      message-contains: 'the server rejected the credentials'
+
+  # Two retries of a 503, then the load fails.
+  - assert-log:
+      contains:
+        - 'Transient error fetching Git repository, retrying\. .*unexpected http status code: 503.*attempt=2 max_retries=2 delay_ms=1000'
+        - 'Failed to load the dataset unavailable \(git\)\. Failed to access Git repository: unexpected http status code: 503;'
+    eventually: 30s
+  - assert-log: { lacks: ['attempt=3', 'authentication replays', '/asks_again\.git attempt='] }
