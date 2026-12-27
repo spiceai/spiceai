@@ -119,7 +119,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
 | [datafusion](#datafusion) | `9d5103836af6463823503a66e878134f6608de1a` | `spiceai-56` |
 | [datafusion-ballista](#datafusion-ballista) | `c53301730e73817108c4520e137100795149b9cb` | `spiceai-56` |
-| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `f1e0272ca9dd032dc2f2d4b43430afa4d5691832` | `sgrebnov/spiceai-56` (TEMPORARY: the branch is to be renamed `spiceai-56`) |
+| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `f1e0272ca9dd032dc2f2d4b43430afa4d5691832` | `spiceai-56` |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `cc41b5b779ae7860152c70445419305592bbb892` | `spiceai-56` |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
