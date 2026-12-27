@@ -73,12 +73,12 @@ mod tests {
             let batch = rows_to_arrow(rows, &Some(schema), MysqlZeroDateBehavior::default())
                 .unwrap_or_else(|error| panic!("{names:?}: {error}"));
             assert_eq!(batch.num_rows(), 1, "{names:?}");
-            let values: Vec<i64> = batch
+            let values: Vec<Option<i64>> = batch
                 .columns()
                 .iter()
-                .map(|column| column.as_primitive::<Int64Type>().value(0))
+                .flat_map(|column| column.as_primitive::<Int64Type>().iter())
                 .collect();
-            assert_eq!(values, [1, 2], "{names:?} read as {planned:?}");
+            assert_eq!(values, [Some(1), Some(2)], "{names:?} read as {planned:?}");
         }
     }
 

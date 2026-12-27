@@ -6339,12 +6339,18 @@ mod tests {
                 .expect("a union")
                 .build()
                 .expect("a plan");
-            // No rule removes the relation before federation decides what to send.
+            // The relation reaches the federation rule, which leaves it outside what it sends.
+            // `exists` does not look into a federated node.
             let federated = federation_analyzer_rule()
                 .analyze(plan.clone(), ctx.state().config_options())
-                .expect("federate the plan")
-                .to_string();
-            assert!(federated.contains("EmptyRelation: rows=0"), "{federated}");
+                .expect("federate the plan");
+            let is_none = |node: &LogicalPlan| {
+                Ok(matches!(node, LogicalPlan::EmptyRelation(none) if !none.produce_one_row))
+            };
+            assert!(
+                federated.exists(is_none).expect("walk the plan"),
+                "{federated}"
+            );
             let plan = ctx.execute_logical_plan(plan).await.expect("a dataframe");
             let plan = plan.create_physical_plan().await.expect("a physical plan");
             assert_eq!(
