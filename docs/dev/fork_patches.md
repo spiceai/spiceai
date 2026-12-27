@@ -132,7 +132,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [rusqlite](#rusqlite-and-tokio-rusqlite) | `e39c9c46dea1f0983cd8d87dabb69b41c9efe1fd` | `master` |
 | [sea-query](#sea-query) | `ae75baef819513fb8d19af014972dcfa324e201a` | `spiceai` |
 | [snowflake-rs](#snowflake-rs) | `1e84c6c04dc43dfa6e321f226399ccc983060ad7` | `spiceai-60` |
-| [spark-connect-rs](#spark-connect-rs) | `ef77837458cc69cb2c9513a8451eb95eb1c843e6` | `spiceai-60` |
+| [spark-connect-rs](#spark-connect-rs) | `07b1ba564d735e1b9716e653559781dae2833767` | `spiceai-60` |
 | [text-embeddings-inference](#mistralrs-and-text-embeddings-inference) | `ac4e457936bc11c9b4fee453f2be33133d3146d8` | `spiceai` |
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
 | [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
@@ -1268,8 +1268,8 @@ lose one silently — it fails to build.
 
 Upstream [sjrusso8/spark-connect-rs](https://github.com/sjrusso8/spark-connect-rs),
 branch `spiceai-60`: the previous line (`spiceai-59-2`, an arrow 59 version bump and a fix to the
-fork's own tests) plus an arrow 60 version bump, which touches only the workspace manifest, so every
-row below is carried unchanged.
+fork's own tests) plus an arrow 60 version bump, which touches only the workspace manifest, and the
+build fix of the last row. Every other row below is carried unchanged.
 
 | Patch | What breaks if it is lost | Loss | Guard |
 |---|---|---|---|
@@ -1280,6 +1280,7 @@ row below is carried unchanged.
 | A TLS endpoint is dialled with a TLS configuration — `ClientTlsConfig::new().with_native_roots()` — and `use_ssl` is exposed to ask (fork PR #7) | `Endpoint::connect` attaches no TLS configuration of its own, so without this a `use_ssl=true` endpoint is either dialled in the clear, which the server rejects, or refused by `tonic` for having no TLS configuration. Every dataset on a Databricks endpoint fails to load either way. The counterpart to the `http`-scheme row above: that one decides the scheme, this one supplies the TLS | build (the `use_ssl` accessor) + silent (connection failure) | `crates/data_components/src/spark_connect.rs::a_tls_spark_endpoint_is_dialled_with_a_tls_handshake`, which dials a listener that speaks no TLS and requires the first bytes to be a TLS handshake record. It pins that TLS is configured at all, not *which* root store was chosen — the roots a client trusts are not observable from its `ClientHello` — so `with_native_roots` itself is a **GAP**. Only test code calls the accessor, in `::a_non_tls_connection_string_resolves_to_an_http_endpoint`, so losing it fails `cargo test` rather than `cargo check` |
 | `SparkSession::set_token`, so a session's bearer token can be replaced without rebuilding it (fork PR #8) | A rotated Databricks token cannot be applied to a live session, so every session has to be torn down and rebuilt when a token refreshes | build | compile-guarded by `crates/data_components/src/spark_connect.rs`, which calls `session.set_token(Some(token))` on refresh |
 | `user_agent` replaces the library's own string rather than extending it (fork PR #10), and is also read from the connection URL's query (fork PR #9); the `;user_agent=` option Spice sends is upstream's | A Spark Connect client identifies itself to the server by user agent, and Databricks meters and attributes traffic by it. Without #10 the client sends the value followed by the library's own `os/… spark_connect_rs/…`, so it no longer matches what Spice configured. This is live on every production Databricks connection: `DatabricksSparkConnect::new_with_rate_controller` formats `user_agent=` into the connection string, `SparkSessionFactory::from_connection` keeps it in `base_options` (only `token` and `session_id` are dropped), and `render_connection` puts it back for `SparkSessionBuilder::remote` | build (the parser's fourth value, #9) + silent (attribution) | `crates/data_components/src/spark_connect.rs::a_connection_string_user_agent_replaces_the_client_default`, which reads the value back off the `ChannelBuilder` and requires it to be exactly the configured one, with nothing appended, from the `;user_agent=` option and from the query of a URL that has no `;` options (with any, the query's is not used). Its control asserts that default is what appears when the option is absent, so the replacement assertion cannot be met by a builder carrying no user agent. Read through `Debug` because the value's only other appearance is the `client_type` field of an outgoing request, which needs a gRPC server to observe |
+| The build script sorts the proto files before it generates code from them (`core/build.rs`; spiceai/spark-connect-rs#21, from fork PR #17 of the previous line) | The generated code follows the order in which the build machine's filesystem lists a directory, so two machines build different bytes from one commit | build (not reproducible) | **GAP** — a guard needs two filesystems that list the directory in different orders |
 
 ## tiberius
 
@@ -1307,7 +1308,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**82 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**83 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1412,10 +1413,11 @@ They are not equal in consequence; this is the order to close them in.
     guards for tasks spawned on Tokio. That test reaches neither: Spice does not use the
     single runtime, so a guard for it needs the same test on that runtime, and one for segment
     reads needs reads cancelled after their first poll, under load.
-14. `spark-connect-rs` trusting the operating system's root certificates, one row. Losing it
+14. `spark-connect-rs`, two rows. Trusting the operating system's root certificates: losing it
     can fail a TLS connection whose certificate authority only the operating system trusts, as behind
     a proxy with a private one. That a Spark endpoint is dialled over TLS at all is guarded; a guard
-    for the roots needs a TLS server whose authority is only in the operating system's store.
+    for the roots needs a TLS server whose authority is only in the operating system's store. Sorting
+    the proto files before code generation: losing it changes no result, only the bytes of a build.
 15. `datafusion-federation` moving `UNNEST` columns to the remote table's name (PRs #21 and #28), one row:
     a query over a dataset named differently from its source table names a relation the source does not
     have. A guard needs a federated `UNNEST` over such a dataset whose SQL differs without the patch; the
