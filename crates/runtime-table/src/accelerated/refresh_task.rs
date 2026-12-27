@@ -1713,7 +1713,7 @@ impl RefreshTask {
                 .swap(true, Ordering::Relaxed)
         {
             tracing::info!(
-                "After a failed refresh, {} {} reads its source again from the day before the last loaded time on. Restart the runtime to read only newer rows.",
+                "After a failed refresh, {} {} reads its source again from the day before the last loaded time on. A restart tries the narrower filter again.",
                 self.component_type(),
                 self.dataset_name,
             );
