@@ -18,13 +18,13 @@ use async_trait::async_trait;
 use bigdecimal::BigDecimal;
 use snafu::{ResultExt, Snafu};
 
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::{
     catalog::Session,
     common::TableReference,
     datasource::{TableProvider, TableType},
     error::DataFusionError,
-    logical_expr::{Operator, TableProviderFilterPushDown},
+    logical_expr::TableProviderFilterPushDown,
     physical_plan::ExecutionPlan,
     prelude::Expr,
 };
@@ -33,11 +33,12 @@ use std::sync::Arc;
 
 use crate::oracle::{
     connection::OracleConnectionPool, convert::map_oracle_type_to_arrow_type,
-    execution_plan::OracleExecPlan,
+    execution_plan::OracleExecPlan, filter::classify_filter,
 };
 pub mod connection;
 mod convert;
 mod execution_plan;
+mod filter;
 pub mod provider;
 
 // Re-export the native Oracle connector for use in dependent crates (e.g., integration tests)
@@ -229,34 +230,10 @@ impl TableProvider for OracleTableProvider {
         &self,
         filters: &[&Expr],
     ) -> std::result::Result<Vec<TableProviderFilterPushDown>, DataFusionError> {
-        let mut results = Vec::with_capacity(filters.len());
-
-        for filter in filters {
-            match filter {
-                Expr::BinaryExpr(binary_expr) => match binary_expr.op {
-                    Operator::Eq
-                    | Operator::Lt
-                    | Operator::LtEq
-                    | Operator::Gt
-                    | Operator::GtEq => {
-                        // Oracle requires a specific format for datetime literals to correctly cast them to timestamps.
-                        // Currently, the expression unparser cannot handle timestamps, resulting in
-                        // an `ORA-01843: not a valid month` error.
-                        // https://github.com/spiceai/spiceai/issues/6325
-                        if is_datetime_related_expr(&binary_expr.left)
-                            || is_datetime_related_expr(&binary_expr.right)
-                        {
-                            results.push(TableProviderFilterPushDown::Unsupported);
-                        } else {
-                            results.push(TableProviderFilterPushDown::Exact);
-                        }
-                    }
-                    _ => results.push(TableProviderFilterPushDown::Unsupported),
-                },
-                _ => results.push(TableProviderFilterPushDown::Unsupported),
-            }
-        }
-        Ok(results)
+        Ok(filters
+            .iter()
+            .map(|filter| classify_filter(filter, &self.schema))
+            .collect())
     }
 
     async fn scan(
@@ -274,41 +251,5 @@ impl TableProvider for OracleTableProvider {
             filters,
             limit,
         )?))
-    }
-}
-
-fn is_datetime_related_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::Cast(cast) => {
-            matches!(
-                cast.field.data_type(),
-                DataType::Time32(_)
-                    | DataType::Time64(_)
-                    | DataType::Date32
-                    | DataType::Date64
-                    | DataType::Timestamp(_, _)
-            )
-        }
-        Expr::Literal(literal, _) => {
-            matches!(
-                literal.data_type(),
-                DataType::Time32(_)
-                    | DataType::Time64(_)
-                    | DataType::Date32
-                    | DataType::Date64
-                    | DataType::Timestamp(_, _)
-            )
-        }
-        Expr::ScalarVariable(field, _) => {
-            matches!(
-                field.data_type(),
-                DataType::Time32(_)
-                    | DataType::Time64(_)
-                    | DataType::Date32
-                    | DataType::Date64
-                    | DataType::Timestamp(_, _)
-            )
-        }
-        _ => false,
     }
 }
