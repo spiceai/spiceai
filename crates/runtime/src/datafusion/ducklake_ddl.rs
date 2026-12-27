@@ -26,8 +26,8 @@ use data_components::ducklake::provider::{
     DdlLock, DuckLakeCatalogProvider, Error as ProviderError,
 };
 use datafusion::catalog::{CatalogProvider, CatalogProviderList};
-use datafusion::common::DFSchema;
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{DFSchema, SchemaReference};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
 use datafusion::logical_expr::{DdlStatement, EmptyRelation, LogicalPlan};
@@ -40,7 +40,7 @@ use datafusion::sql::sqlparser::ast::{
 };
 use datafusion_ddl::{
     CatalogDdlHandler, CreateSchemaParams, CreateTableParams, DropSchemaParams, DropTableParams,
-    ddl_output_schema,
+    ddl_output_schema, parse_qualified_schema_name,
 };
 
 use super::SPICE_DEFAULT_CATALOG;
@@ -60,6 +60,28 @@ fn ducklake_provider(provider: &dyn CatalogProvider) -> Option<&DuckLakeCatalogP
     provider
         .downcast_ref::<ComposedCatalogProvider>()
         .and_then(|composed| ducklake_provider(composed.external().as_ref()))
+}
+
+/// Whether `plan` is a `CREATE` or `DROP` statement on a `DuckLake` catalog.
+pub(super) fn changes_ducklake(plan: &LogicalPlan, catalog_list: &dyn CatalogProviderList) -> bool {
+    let LogicalPlan::Ddl(ddl) = plan else {
+        return false;
+    };
+    let catalog = match ddl {
+        DdlStatement::CreateMemoryTable(create) => create.name.catalog().map(str::to_string),
+        DdlStatement::DropTable(drop) => drop.name.catalog().map(str::to_string),
+        DdlStatement::CreateCatalogSchema(create) => {
+            Some(parse_qualified_schema_name(&create.schema_name, SPICE_DEFAULT_CATALOG).0)
+        }
+        DdlStatement::DropCatalogSchema(drop) => match &drop.name {
+            SchemaReference::Full { catalog, .. } => Some(catalog.to_string()),
+            SchemaReference::Bare { .. } => None,
+        },
+        _ => return false,
+    };
+    catalog_list
+        .catalog(catalog.as_deref().unwrap_or(SPICE_DEFAULT_CATALOG))
+        .is_some_and(|catalog| ducklake_provider(catalog.as_ref()).is_some())
 }
 
 /// Schema metadata set by [`with_declared_columns`]. The handler creates no table without it,
@@ -256,9 +278,9 @@ impl CatalogDdlHandler for DuckLakeDdlHandler {
             return Err(statement.refused(&not_supported(clause)));
         }
         if !declared {
-            return Err(
-                statement.refused("it cannot be prepared. Run the CREATE TABLE statement itself")
-            );
+            return Err(statement.refused(
+                "it cannot be part of PREPARE or EXPLAIN. Run the CREATE TABLE statement itself",
+            ));
         }
         self.plan(statement, &catalog_list)
     }
@@ -503,13 +525,13 @@ impl ExecutionPlan for DuckLakeDdlExec {
                 let changed = running.run(provider, &lock).await.map_err(|error| {
                     let cause = error.to_string();
                     DataFusionError::Execution(running.message(cause.trim_end_matches('.')))
-                })?;
+                });
                 // A plan or result cached for a table of this name reads the table that was
-                // there. Also when another writer made the change.
+                // there. Also when another writer made the change and this statement failed.
                 if let Some(df) = datafusion.get().and_then(std::sync::Weak::upgrade) {
                     df.clear_cached_plans_and_results().await;
                 }
-                Ok::<_, DataFusionError>(changed)
+                changed
             })
             .await
             .map_err(|error| DataFusionError::Execution(statement.message(&error.to_string())))??;

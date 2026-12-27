@@ -236,6 +236,26 @@ steps:
   - query: SELECT * FROM rw.other.orders
     expect: { rows: [['7', seven]] }
 
+  # A transaction could not undo a dropped table, so it does not start.
+  - query: BEGIN; DROP TABLE rw.other.orders; SELECT 1/0; COMMIT;
+    expect-error: transactions do not support CREATE or DROP in a DuckLake catalog
+  - query: SELECT "x y", v FROM rw.other.orders
+    expect: { rows: [[seven, '7']] }
+
+  # Dropped at the source, a table is gone once Spice has been told to drop it.
+  - source-exec:
+      lake: CREATE TABLE other.fleeting AS SELECT 1 AS id
+  - query: CREATE TABLE IF NOT EXISTS rw.other.fleeting (id INT)
+    expect: { rows: [["Table 'rw.other.fleeting' already exists"]] }
+  - query: SELECT id FROM rw.other.fleeting
+    expect: { rows: [['1']] }
+  - source-exec:
+      lake: DROP TABLE other.fleeting
+  - query: DROP TABLE rw.other.fleeting
+    expect-error: table 'other.fleeting' does not exist
+  - query: SELECT id FROM rw.other.fleeting
+    expect-error: not found
+
   # Changes by either writer reach the other catalog on its refresh.
   - query: CREATE SCHEMA rw.other_two
     expect: { rows: [["Schema 'rw.other_two' created"]] }
