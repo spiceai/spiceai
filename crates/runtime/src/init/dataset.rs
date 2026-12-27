@@ -4909,7 +4909,7 @@ async fn next_kept_table(kept: &mut KeptTables) -> (TableReference, TableInstanc
 /// of writer, still has the table it had.
 fn dataset_reopen_warning(dataset_name: &TableReference, cause: &Error) -> String {
     format!(
-        "Failed to reopen dataset '{dataset_name}', so it stays as it was: its rows may be stale, and its refresh is paused until it reopens. Spice retries every {} seconds. Cause: {}. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        "Failed to reopen dataset '{dataset_name}', so its queries may return stale rows or fail, and its refresh is paused until it reopens. Spice retries every {} seconds. Cause: {}. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
         WRITER_ROLE_RELOAD_RETRY.as_secs(),
         cause.to_string().trim_end_matches('.'),
     )
@@ -9401,7 +9401,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             assert_eq!(
                 dataset_reopen_warning(&orders(), &cause),
                 format!(
-                    "Failed to reopen dataset 'orders', so it stays as it was: its rows may be stale, and its refresh is paused until it reopens. Spice retries every 15 seconds. Cause: {}. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+                    "Failed to reopen dataset 'orders', so its queries may return stale rows or fail, and its refresh is paused until it reopens. Spice retries every 15 seconds. Cause: {}. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
                     cause.to_string().trim_end_matches('.')
                 )
             );
