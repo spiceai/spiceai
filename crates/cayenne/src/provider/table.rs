@@ -108385,20 +108385,76 @@ mod tests {
         (provider, catalog, dir)
     }
 
-    /// Whether `warning` is the warning of a `DELETE` statement on `table`
-    /// whose filter of the period cannot read the time as a time of day.
-    fn warns_of_a_time_of_day_that_cannot_be_read(warning: &str, table: &str) -> bool {
-        warning.starts_with(&format!(
-            "Failed to evaluate the `retention_period` filter of table '{table}' (Cayenne), so the number of rows this DELETE reports includes rows that queries no longer return. Every row the DELETE matches is deleted."
-        )) && warning.contains("Time32")
+    /// The warning of a `DELETE` statement on `table`, whose time column is an
+    /// `Int64`, where the filter of its period reads the time as a time of
+    /// day: no cast reads an `Int64` as one, so the filter is not planned.
+    fn warning_of_a_time_of_day_that_cannot_be_read(table: &str) -> String {
+        format!(
+            "Failed to evaluate the `retention_period` filter of table '{table}' (Cayenne), so the number of rows this DELETE reports includes rows that queries no longer return. Every row the DELETE matches is deleted. This is a bug; report it at https://github.com/spiceai/spiceai/issues. Cause: This feature is not implemented: Unsupported CAST from Int64 to Time32(s)"
+        )
+    }
+
+    /// What is logged at `WARN` on this thread while the guard made with it
+    /// lives, a line for each warning. A test polls the statement it awaits
+    /// on its own thread, so it reads here what the statement itself logged.
+    #[derive(Clone, Default)]
+    struct WarningsLogged(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for WarningsLogged {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl WarningsLogged {
+        /// Keeps the warnings logged on this thread until the guard drops.
+        fn on_this_thread() -> (Self, (tracing::subscriber::DefaultGuard, tracing::Dispatch)) {
+            let logged = Self::default();
+            let writer = logged.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_level(false)
+                .with_target(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || writer.clone())
+                .finish();
+            // tracing-core's single-dispatcher callsite cache consults the
+            // registering thread's default subscriber; a second dispatcher
+            // makes interest depend on every registered subscriber, so this
+            // one sees the line.
+            let callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+            (
+                logged,
+                (
+                    tracing::subscriber::set_default(subscriber),
+                    callsite_dispatch,
+                ),
+            )
+        }
+
+        /// The warnings logged since the last call, a line each.
+        fn take(&self) -> Vec<String> {
+            let logged = std::mem::take(&mut *self.0.lock());
+            String::from_utf8(logged)
+                .expect("a log in UTF-8")
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
     }
 
     /// A table does not go by the answer its filter of the period gave for
     /// another stored schema. The first statement's filter answers, the
-    /// statement counts by it, and the table remembers the answer. Then the
-    /// time column is widened, and the same expression cannot be planned: the
-    /// next statement counts every row it removes and has the warning, as the
-    /// first statement of a table does.
+    /// statement counts by it and logs no warning, and the table remembers
+    /// the answer. Then the time column is widened, and the same expression
+    /// cannot be planned: the next statement counts every row it removes and
+    /// logs the warning, once, as the first statement of a table does.
     ///
     /// Each statement matches a row at 50 seconds, one at 200 and one with no
     /// time: 2 by the filter, and 3 with none.
@@ -108417,8 +108473,14 @@ mod tests {
             "stored rows"
         );
 
+        let (warnings, _logged) = WarningsLogged::on_this_thread();
         let first = statement_delete_count(&provider, col("id").lt_eq(lit(3_i64))).await;
         assert_eq!(first, 2, "the first statement counts by the filter");
+        assert_eq!(
+            warnings.take(),
+            Vec::<String>::new(),
+            "the first statement logs no warning"
+        );
         let schema = provider.table_schema();
         let written = provider
             .retention_keep_filter(&schema)
@@ -108431,18 +108493,17 @@ mod tests {
         );
 
         widen_live(&provider, "t", &DataType::Int64).await;
+        // What the widening logged is not the statement's.
+        warnings.take();
         let second = statement_delete_count(&provider, col("id").gt(lit(0_i64))).await;
         assert_eq!(
             second, 3,
             "the statement after the widening counts every row it removes"
         );
-        let warning = match provider.counted_retention_keep_filter() {
-            Ok(filter) => format!("no warning: the filter is {filter:?}"),
-            Err(warning) => warning,
-        };
-        assert!(
-            warns_of_a_time_of_day_that_cannot_be_read(&warning, name),
-            "{warning}"
+        assert_eq!(
+            warnings.take(),
+            vec![warning_of_a_time_of_day_that_cannot_be_read(name)],
+            "the statement after the widening logs its warning once"
         );
         assert_eq!(
             stored_ids(&catalog, name, &ctx).await,
@@ -108455,9 +108516,10 @@ mod tests {
     /// with one expression as the filter of their periods, each go by the
     /// answer of their own table when their `DELETE` statements run at one
     /// time. The filter answers for the `Int32` column, and each statement on
-    /// that table counts by it; it cannot be planned for the `Int64` column,
-    /// and each statement on that table counts every row it removes and has
-    /// the warning, whichever of the two statements starts first.
+    /// that table counts by it and logs no warning; it cannot be planned for
+    /// the `Int64` column, and each statement on that table counts every row
+    /// it removes and logs the warning, once, whichever of the two statements
+    /// starts first.
     ///
     /// Each statement matches a row at 50 seconds, one at 200 and one with no
     /// time: 2 by the filter, and 3 with none.
@@ -108486,6 +108548,8 @@ mod tests {
         )
         .await;
 
+        let (warnings, _logged) = WarningsLogged::on_this_thread();
+        let the_wide_table_alone = vec![warning_of_a_time_of_day_that_cannot_be_read(wide_name)];
         let mut wrong = Vec::new();
         for statement in 0..STATEMENTS {
             let three = || {
@@ -108510,21 +108574,15 @@ mod tests {
                     "statement {statement}: the tables count ({narrow_count}, {wide_count}), not (2, 3)"
                 ));
             }
+            let logged = warnings.take();
+            if logged != the_wide_table_alone {
+                wrong.push(format!(
+                    "statement {statement}: the two statements log {logged:#?}, not the one warning of the Int64 table"
+                ));
+            }
         }
         assert!(wrong.is_empty(), "{} failures: {wrong:#?}", wrong.len());
 
-        assert!(
-            matches!(narrow.counted_retention_keep_filter(), Ok(Some(_))),
-            "the filter answers for the Int32 column"
-        );
-        let warning = match wide.counted_retention_keep_filter() {
-            Ok(filter) => format!("no warning: the filter is {filter:?}"),
-            Err(warning) => warning,
-        };
-        assert!(
-            warns_of_a_time_of_day_that_cannot_be_read(&warning, wide_name),
-            "{warning}"
-        );
         for (name, catalog) in [(narrow_name, &narrow_catalog), (wide_name, &wide_catalog)] {
             assert_eq!(
                 stored_ids(catalog, name, &ctx).await,
