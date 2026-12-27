@@ -253,7 +253,7 @@
       "who": "upsert-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #9",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 3, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 8, actual: 9 }",
       "group": "cayenne"
     },
     {
@@ -261,7 +261,7 @@
       "who": "upsert-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #10",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 3, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 8, actual: 9 }",
       "group": "cayenne"
     },
     {
@@ -269,7 +269,7 @@
       "who": "upsert-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #11",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1003, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1008, actual: 1009 }",
       "group": "cayenne"
     },
     {
@@ -277,7 +277,7 @@
       "who": "upsert-partitioned",
       "key": "query: SELECT count(*) AS n, sum(id) AS s, count(DISTINCT region) AS r FROM ev",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"s\", row_number: 1, expected: \"\\\"1500536\\\"\", actual: \"\\\"1500540\\\"\" }",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"1008\\\"\", actual: \"\\\"1009\\\"\" }",
       "group": "cayenne"
     },
     {
@@ -285,7 +285,7 @@
       "who": "upsert-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #12",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1005, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1011, actual: 1012 }",
       "group": "cayenne"
     },
     {
@@ -341,7 +341,7 @@
       "who": "drop-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #9",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 3, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 8, actual: 9 }",
       "group": "cayenne"
     },
     {
@@ -349,7 +349,7 @@
       "who": "drop-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #10",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 3, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 8, actual: 9 }",
       "group": "cayenne"
     },
     {
@@ -357,7 +357,7 @@
       "who": "drop-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #11",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1003, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1008, actual: 1009 }",
       "group": "cayenne"
     },
     {
@@ -365,7 +365,7 @@
       "who": "drop-partitioned",
       "key": "query: SELECT count(*) AS n, sum(id) AS s, count(DISTINCT region) AS r FROM ev",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"s\", row_number: 1, expected: \"\\\"1500536\\\"\", actual: \"\\\"1500540\\\"\" }",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"1008\\\"\", actual: \"\\\"1009\\\"\" }",
       "group": "cayenne"
     },
     {
@@ -373,7 +373,7 @@
       "who": "drop-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #12",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1005, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1011, actual: 1012 }",
       "group": "cayenne"
     },
     {
@@ -429,7 +429,7 @@
       "who": "keep-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #9",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 3, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 8, actual: 9 }",
       "group": "cayenne"
     },
     {
@@ -437,7 +437,7 @@
       "who": "keep-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #10",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 3, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 8, actual: 9 }",
       "group": "cayenne"
     },
     {
@@ -445,7 +445,7 @@
       "who": "keep-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #11",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1003, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1008, actual: 1009 }",
       "group": "cayenne"
     },
     {
@@ -453,7 +453,7 @@
       "who": "keep-partitioned",
       "key": "query: SELECT count(*) AS n, sum(id) AS s, count(DISTINCT region) AS r FROM ev",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"s\", row_number: 1, expected: \"\\\"1500536\\\"\", actual: \"\\\"1500540\\\"\" }",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"1008\\\"\", actual: \"\\\"1009\\\"\" }",
       "group": "cayenne"
     },
     {
@@ -461,7 +461,7 @@
       "who": "keep-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #12",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1005, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1011, actual: 1012 }",
       "group": "cayenne"
     },
     {
