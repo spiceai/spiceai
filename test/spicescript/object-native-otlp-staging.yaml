@@ -1,5 +1,5 @@
 name: object-native-otlp-staging
-duration: 21s
+duration: 5s
 tags: []
 description: >
   Three instances share one state location in a RustFS bucket and one OTLP
@@ -16,8 +16,9 @@ description: >
   reached A ahead of it: A answers that batch as out of order, and it is
   sent again behind it. A second load starts on B and C once batch 2 is
   held, so a later batch forms on B even when every export of the first
-  load waits in it. C keeps the first exports it takes waiting for 15 s
-  (a test fault), so its queue gauges read them. All three take exports at
+  load waits in it. C keeps the first exports it takes waiting (a test
+  fault) until a fifth arrives, so its queue gauges read the four its load
+  sends at once. All three take exports at
   once, and each answers an export only once the batch carrying it is
   committed, so once every export is answered each instance reads exactly
   the records acknowledged: no record lost, none twice.
@@ -31,9 +32,10 @@ variants:
   # and holds the first send of batch 2.
   b: { env: { SPICE_TEST_OTLP_STAGING_FORM: files, SPICE_TEST_OTLP_STAGING_HOLD_SEND: '2:60000', SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
   # C's lanes pick each batch's form: rows for a small batch, which A
-  # commits. C keeps its first exports waiting, so its queue gauges read
-  # them.
-  c: { env: { SPICE_TEST_OTLP_STAGING_HOLD_QUEUE: '15000', SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+  # commits. C keeps its first exports waiting until 5 wait, so its queue
+  # gauges read them; the late load sends the fifth. The 300 s bound is
+  # past every wait before it.
+  c: { env: { SPICE_TEST_OTLP_STAGING_HOLD_QUEUE: '5:300000', SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
 
 spicepod:
   version: v1
@@ -105,11 +107,11 @@ steps:
     only: b
   # C holds the load's first exports: the 4 its clients send at once, of 50
   # records each, wait together, and they take more bytes in memory than
-  # they hold records. Read after B's checks, which must catch B's lanes
-  # while they are busy, and within C's hold, which starts with the load.
+  # they hold records. The hold lasts until the late load's first export, so
+  # B's checks, which must catch B's lanes while they are busy, come first.
   # A `wait-metric` reads one series per scrape, so each bound is a scrape
   # of its own; rows and bytes are compared within one.
-  - assert-log: { contains: "Holding the OpenTelemetry exports each staged dataset takes before its first batch for 15000ms, for a test" }
+  - assert-log: { contains: "Holding the OpenTelemetry exports each staged dataset takes before its first batch until 5 wait or for 300000ms, for a test" }
     only: c
   - wait-metric: { name: otlp_staging_queue_exports, labels: { dataset: otel_logs, signal: logs }, above: 3, timeout: 10s }
     only: c
@@ -123,6 +125,12 @@ steps:
     only: c
   - background: { id: late, otlp-logs: { exports: 4, records: 50 }, concurrency: 1 }
     only: [b, c]
+  # The late load's first export ends C's hold, so C's load commits within
+  # seconds, far before the hold's 300 s bound.
+  - query: SELECT count(*) > 0 AS committed FROM otel_logs WHERE body LIKE 'c/load/%'
+    expect: { rows: [['true']] }
+    eventually: 20s
+    only: c
   - stop-background: late
     only: [b, c]
   - stop-background: load

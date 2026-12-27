@@ -179,10 +179,11 @@ const HOLD_SEND_ENV: &str = "SPICE_TEST_OTLP_STAGING_HOLD_SEND";
 /// batch is staged in the form the lanes pick. Not a setting.
 const FORM_ENV: &str = "SPICE_TEST_OTLP_STAGING_FORM";
 
-/// For tests: `<millis>` keeps the exports waiting until the oldest has
-/// waited `<millis>` milliseconds, until a batch is staged, so the first
-/// exports a stager takes stay in its queue for a test to read. Not a
-/// setting.
+/// For tests: `<exports>:<millis>` keeps the exports waiting until
+/// `<exports>` of them wait or the oldest has waited `<millis>` milliseconds,
+/// until a lane takes a batch, so the first exports a stager takes stay in its
+/// queue for a test to read, and the test ends the hold by sending one more.
+/// Not a setting.
 const HOLD_QUEUE_ENV: &str = "SPICE_TEST_OTLP_STAGING_HOLD_QUEUE";
 
 /// Enough for a lane to stage its next batch while its earlier ones wait for
@@ -245,7 +246,7 @@ const _: () = assert!(
 /// it an export waits to be queued.
 const KEPT_EXPORTS: usize = 2048;
 
-fn parse_hold_send(value: &str) -> Option<(u64, Duration)> {
+fn parse_count_and_millis(value: &str) -> Option<(u64, Duration)> {
     let (number, millis) = value.split_once(':')?;
     Some((
         number.parse().ok()?,
@@ -273,7 +274,7 @@ static FORM: LazyLock<StageBatchAs> = LazyLock::new(|| {
 
 static HOLD_SEND: LazyLock<Option<(u64, Duration)>> = LazyLock::new(|| {
     let value = std::env::var(HOLD_SEND_ENV).ok()?;
-    let hold = parse_hold_send(&value);
+    let hold = parse_count_and_millis(&value);
     if hold.is_none() {
         tracing::warn!(
             "Ignoring `{HOLD_SEND_ENV}={value}`, so no send is held: it takes `<batch number>:<milliseconds>`, and is for tests only."
@@ -282,35 +283,55 @@ static HOLD_SEND: LazyLock<Option<(u64, Duration)>> = LazyLock::new(|| {
     hold
 });
 
-static HOLD_QUEUE: LazyLock<Option<Duration>> = LazyLock::new(|| {
+/// [`HOLD_QUEUE_ENV`]: the exports waiting that end the hold, and the
+/// longest the oldest is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QueueHold {
+    until_exports: usize,
+    longest: Duration,
+}
+
+fn parse_queue_hold(value: &str) -> Option<QueueHold> {
+    let (exports, longest) = parse_count_and_millis(value)?;
+    Some(QueueHold {
+        until_exports: usize::try_from(exports).ok().filter(|&n| n > 0)?,
+        longest,
+    })
+}
+
+static HOLD_QUEUE: LazyLock<Option<QueueHold>> = LazyLock::new(|| {
     let value = std::env::var(HOLD_QUEUE_ENV).ok()?;
-    let Ok(millis) = value.parse() else {
+    let Some(hold) = parse_queue_hold(&value) else {
         tracing::warn!(
-            "Ignoring `{HOLD_QUEUE_ENV}={value}`, so no export is held: it takes `<milliseconds>`, and is for tests only."
+            "Ignoring `{HOLD_QUEUE_ENV}={value}`, so no export is held: it takes `<exports>:<milliseconds>`, and is for tests only."
         );
         return None;
     };
     tracing::info!(
-        "Holding the OpenTelemetry exports each staged dataset takes before its first batch for {millis}ms, for a test ({HOLD_QUEUE_ENV})"
+        "Holding the OpenTelemetry exports each staged dataset takes before its first batch until {} wait or for {}ms, for a test ({HOLD_QUEUE_ENV})",
+        hold.until_exports,
+        hold.longest.as_millis()
     );
-    Some(Duration::from_millis(millis))
+    Some(hold)
 });
 
-/// [`HOLD_QUEUE_ENV`]: while `stager` has staged no batch, when the oldest
-/// export `waiting` may be taken, if it was still held at `looked`; `None`
-/// when it was not. A lane that looked while it was held gets the time even
-/// once it has passed, so it looks again at once.
+/// [`HOLD_QUEUE_ENV`]: while no lane of `stager` has taken a batch and fewer than
+/// the hold's exports are `waiting`, when the oldest may be taken, if it was
+/// still held at `looked`; `None` when it was not. A lane that looked while
+/// it was held gets the time even once it has passed, so it looks again at
+/// once. An export queued announces itself, so the one that ends the hold
+/// wakes the lanes.
 fn queue_held_until(
-    hold: Option<Duration>,
+    hold: Option<QueueHold>,
     stager: &Stager,
     waiting: &Waiting,
     looked: tokio::time::Instant,
 ) -> Option<tokio::time::Instant> {
     let hold = hold?;
-    if stager.stage_micros.load(Ordering::Relaxed) > 0 {
+    if stager.took_batch.load(Ordering::Relaxed) || waiting.exports.len() >= hold.until_exports {
         return None;
     }
-    let until = waiting.exports.front()?.arrived + hold;
+    let until = waiting.exports.front()?.arrived + hold.longest;
     (looked < until).then_some(until)
 }
 
@@ -451,6 +472,9 @@ struct Stager {
     /// A moving average of how long the dataset's recent batches took to
     /// stage, in microseconds; 0 before the first.
     stage_micros: AtomicU64,
+    /// Whether a lane has taken a batch, which ends [`HOLD_QUEUE_ENV`]'s hold
+    /// for good, even when that batch fails to stage.
+    took_batch: AtomicBool,
     /// Whether each lane holds a batch staging or sent and not yet answered,
     /// as the lane last saw itself: for the metrics alone.
     busy: [AtomicBool; MAX_LANES],
@@ -660,6 +684,7 @@ impl Stager {
             places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
             turns: Arc::new(Semaphore::new(IN_FLIGHT)),
             stage_micros: AtomicU64::new(0),
+            took_batch: AtomicBool::new(false),
             busy: std::array::from_fn(|_| AtomicBool::new(false)),
         }
     }
@@ -1014,6 +1039,7 @@ fn take_if(
     let exports: Vec<Export> = (0..count)
         .filter_map(|_| own.pop_front().or_else(|| waiting.pop_front()))
         .collect();
+    stager.took_batch.store(true, Ordering::Relaxed);
     // The waiting queue's lock is released before the turn could end.
     drop(waiting);
     Some((exports, turn))
@@ -2348,11 +2374,15 @@ mod tests {
 
     /// A lane that looked while the test hold kept the queue waits until the
     /// hold ends, and is given that time even once it has passed, so it
-    /// looks again; one that looked after, or once a batch is staged, is not.
+    /// looks again; one that looked after, once the hold's exports wait, or
+    /// once a lane took a batch, is not.
     #[tokio::test(start_paused = true)]
     async fn a_lane_that_looked_while_the_queue_was_held_wakes_when_the_hold_ends() {
         let stager = empty_stager();
-        let hold = Some(Duration::from_millis(100));
+        let hold = Some(QueueHold {
+            until_exports: 3,
+            longest: Duration::from_millis(100),
+        });
         let held_until = |looked| queue_held_until(hold, &stager, &stager.waiting.lock(), looked);
         assert_eq!(
             held_until(tokio::time::Instant::now()),
@@ -2383,8 +2413,55 @@ mod tests {
             "unset, nothing is held"
         );
 
-        stager.staged_in(Duration::from_millis(1));
-        assert_eq!(held_until(looked), None, "a batch was staged");
+        stager.took_batch.store(true, Ordering::Relaxed);
+        assert_eq!(held_until(looked), None, "a lane took a batch");
+    }
+
+    /// The test hold ends once its exports wait, however recently the oldest
+    /// arrived, and not before.
+    #[tokio::test(start_paused = true)]
+    async fn the_queue_hold_ends_once_its_exports_wait() {
+        let stager = empty_stager();
+        let hold = Some(QueueHold {
+            until_exports: 3,
+            longest: Duration::from_secs(600),
+        });
+        let held_until = || {
+            queue_held_until(
+                hold,
+                &stager,
+                &stager.waiting.lock(),
+                tokio::time::Instant::now(),
+            )
+        };
+        stager.queue(export(&stager, 1));
+        stager.queue(export(&stager, 1));
+        assert!(held_until().is_some(), "2 of 3 wait");
+        stager.queue(export(&stager, 1));
+        assert_eq!(held_until(), None, "3 of 3 wait");
+
+        // Once a lane takes them, the hold does not come back, even if that
+        // batch fails and its exports are sent again one at a time.
+        let mut own = VecDeque::new();
+        let (exports, turn) = take(&stager, 0, &mut own).expect("the first lane takes any");
+        assert_eq!(exports.len(), 3);
+        drop(turn);
+        stager.queue(export(&stager, 1));
+        assert_eq!(held_until(), None, "a lane took a batch");
+    }
+
+    #[test]
+    fn the_queue_hold_takes_exports_and_millis() {
+        assert_eq!(
+            parse_queue_hold("5:120000"),
+            Some(QueueHold {
+                until_exports: 5,
+                longest: Duration::from_mins(2),
+            })
+        );
+        assert_eq!(parse_queue_hold("15000"), None);
+        assert_eq!(parse_queue_hold("0:1000"), None, "a hold no export ends");
+        assert_eq!(parse_queue_hold("x:1"), None);
     }
 
     /// The deadline the tests give a batch, far below [`RESEND_DEADLINE`].
