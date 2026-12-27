@@ -107995,6 +107995,16 @@ mod tests {
     /// The filter compares the time with a text that is no time. Read as a
     /// timestamp by a function, it is written and fails with no row to ask;
     /// read by a cast, it fails as it is simplified, and is not written.
+    /// Either way the statement finds so before it deletes, and logs the
+    /// warning then.
+    ///
+    /// The third case is a table that remembers, wrongly, that the function's
+    /// filter answers. The statement goes by what the table remembers and
+    /// asks nothing. The part of the delete that asks the filter of the rows
+    /// it removes finds that it fails with no row to ask too, counts every
+    /// row, and the statement logs the same warning as it ends.
+    ///
+    /// Each statement logs the warning once, with the whole text.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delete_statement_counts_the_rows_it_removes_when_the_filter_of_its_period_cannot_be_evaluated()
      {
@@ -108006,9 +108016,10 @@ mod tests {
         use util::session_state::with_statement_delete;
 
         let rows = [(1, Some(10)), (2, Some(20)), (3, None), (4, Some(-10))];
+        let (warnings, _logged) = WarningsLogged::on_this_thread();
         let mut tables = 0;
         let mut wrong = Vec::new();
-        for read_by_a_cast in [false, true] {
+        for (read_by_a_cast, remembers) in [(false, false), (true, false), (false, true)] {
             for kept_in in [RowsKeptIn::Files, RowsKeptIn::Inline, RowsKeptIn::Memory] {
                 for (key, filters) in [
                     (FixedCutoffKey::None, vec![col("id").gt(lit(0_i64))]),
@@ -108018,7 +108029,7 @@ mod tests {
                     tables += 1;
                     let ctx = SessionContext::new();
                     let name = format!(
-                        "uncounted_{kept_in:?}_{key:?}_{}_{read_by_a_cast}",
+                        "uncounted_{kept_in:?}_{key:?}_{}_{read_by_a_cast}_{remembers}",
                         filters.len()
                     )
                     .to_lowercase();
@@ -108068,9 +108079,22 @@ mod tests {
                     let warned = warning.starts_with(&format!(
                         "Failed to evaluate the `retention_period` filter of table '{name}' (Cayenne), so the number of rows this DELETE reports includes rows that queries no longer return. Every row the DELETE matches is deleted."
                     )) && warning.contains("not-a-date");
+                    if remembers {
+                        let schema = provider.table_schema();
+                        let filter = provider
+                            .retention_keep_filter(&schema)
+                            .expect("the filter is written")
+                            .expect("a period");
+                        provider.shown_filter_answered.remember(
+                            crate::provider::delete::ShownFilterShape::of(&schema, "t", &filter)
+                                .expect("a shape"),
+                        );
+                    }
                     let counted_by = provider.shown_filter_of_a_delete();
 
                     provider.take_delete_shown_filter_asks();
+                    // What the calls above logged is not the statement's.
+                    warnings.take();
                     let statement = SessionContext::new_with_config(with_statement_delete(
                         SessionConfig::new(),
                     ));
@@ -108081,6 +108105,7 @@ mod tests {
                         Err(error) => Err(error),
                     }
                     .map_err(|failure| failure.to_string());
+                    let logged = warnings.take();
                     let asks = provider.take_delete_shown_filter_asks();
 
                     // With no period a scan shows every row the table holds.
@@ -108097,23 +108122,24 @@ mod tests {
                     if outcome != Ok(4)
                         || written == read_by_a_cast
                         || !warned
-                        || counted_by.is_some()
-                        || asks != ShownFilterAsks::default()
+                        || logged != [warning.clone()]
+                        || counted_by.is_some() != remembers
+                        || (!remembers && asks != ShownFilterAsks::default())
                         || !held_by_the_table.is_empty()
                         || !shown.is_empty()
                         || !stored.is_empty()
                     {
                         wrong.push(format!(
-                            "{name}: {outcome:?}; written {written}; warning `{warning}`; counted by \
-                             {counted_by:?}; {asks:?}; the table then holds \
-                             {held_by_the_table:?}, a scan shows {shown:?}, stored {stored:?}"
+                            "{name}: {outcome:?}; written {written}; warning `{warning}`; the statement \
+                             logged {logged:?}; counted by {counted_by:?}; {asks:?}; the table then \
+                             holds {held_by_the_table:?}, a scan shows {shown:?}, stored {stored:?}"
                         ));
                     }
                 }
             }
         }
-        assert_eq!(tables, 18);
-        assert!(wrong.is_empty(), "{} of 18 tables: {wrong:#?}", wrong.len());
+        assert_eq!(tables, 27);
+        assert!(wrong.is_empty(), "{} of 27 tables: {wrong:#?}", wrong.len());
     }
 
     /// Each part of a delete (the sink of the data files, the inline rows, the
