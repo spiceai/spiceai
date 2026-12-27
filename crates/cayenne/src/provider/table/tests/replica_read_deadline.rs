@@ -826,26 +826,24 @@ fn a_view_whose_first_query_went_away_still_serves_the_next() {
         });
 }
 
-/// A view captured without a head read, as one under way when the table lost
-/// its write lease is, proves nothing about its files. A replica's query
-/// confirms the head rather than reuse it, whatever its age, and answers.
+/// A capture without a head read, as one under way when the table lost its
+/// write lease is, can hold the rows and the files of different commits. It is
+/// refused, and a replica's query confirms the head and answers.
 #[tokio::test]
-async fn a_replica_query_never_reuses_a_view_captured_without_a_head_read() {
+async fn a_replica_refuses_a_capture_without_a_head_read() {
     let (_writer, replica, table) = writer_and_replica().await;
     table.set_replica_view_lag(Duration::from_hours(1));
-    table
+    let Err(refused) = table
         .scan_view_at_current_input(ScanViewReuse::WithinLag(Duration::ZERO))
         .await
-        .expect("capture a view without a head read");
-    assert_eq!(
-        cached_view(&table).raw.scan_guard.current_at_boot_ns(),
-        0,
-        "precondition: the cached view was never known current"
-    );
+    else {
+        panic!("a capture without a head read is kept");
+    };
+    assert!(refused.to_string().contains(TABLE), "{refused}");
     assert_eq!(
         plan_and_run(&replica)
             .await
-            .expect("a query after an unconfirmed capture"),
+            .expect("a query after a refused capture"),
         ROWS
     );
 }
