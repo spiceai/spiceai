@@ -309,6 +309,29 @@ impl FTPObjectStore {
         }
     }
 
+    /// The names `NLST` gives for a directory. Fails for a file.
+    async fn directory_names(
+        conn: &mut AsyncFtpStream,
+        dir_path: &str,
+    ) -> object_store::Result<Vec<String>> {
+        let path = (!dir_path.is_empty()).then_some(dir_path);
+        let list = conn
+            .nlst(path)
+            .await
+            .map_err(|e| listing_error(dir_path, &e))?;
+
+        // Asked for a file, `NLST` answers with that file. A path without a `/` could also be
+        // the name of the directory's only entry, so its caller looks it up.
+        if dir_path.contains('/') && matches!(list.as_slice(), [only] if only == dir_path) {
+            return Err(generic_error(
+                STORE_NAME,
+                format!("the server did not give the size of '/{dir_path}'"),
+            ));
+        }
+
+        Ok(list)
+    }
+
     /// List a single directory and return its entries.
     ///
     /// `NLST` answers with names only, with or without the directory in front of each. `SIZE`
@@ -319,21 +342,7 @@ impl FTPObjectStore {
         conn: &mut AsyncFtpStream,
         dir_path: &str,
     ) -> object_store::Result<Vec<DirEntry>> {
-        let path = (!dir_path.is_empty()).then_some(dir_path);
-        let list = conn
-            .nlst(path)
-            .await
-            .map_err(|e| listing_error(dir_path, &e))?;
-
-        // Asked for a file, `NLST` answers with that file. A path without a `/` could also be
-        // the name of the directory's only entry, so it is looked up below.
-        if dir_path.contains('/') && matches!(list.as_slice(), [only] if only == dir_path) {
-            return Err(generic_error(
-                STORE_NAME,
-                format!("the server did not give the size of '/{dir_path}'"),
-            ));
-        }
-
+        let list = Self::directory_names(conn, dir_path).await?;
         let mut entries = Vec::with_capacity(list.len());
 
         for item in list {
@@ -415,6 +424,9 @@ impl FTPObjectStore {
         let prefix_str = prefix.map_or(String::new(), Path::to_string);
 
         let entries = Self::list_directory(&mut conn, &prefix_str).await?;
+        for entry in entries.iter().filter(|entry| entry.is_dir) {
+            Self::directory_names(&mut conn, &build_full_path(&prefix_str, &entry.name)).await?;
+        }
         Ok(process_directory_entries_shallow(&prefix_str, entries))
     }
 }
