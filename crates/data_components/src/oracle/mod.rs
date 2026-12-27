@@ -18,27 +18,27 @@ use async_trait::async_trait;
 use bigdecimal::BigDecimal;
 use snafu::{ResultExt, Snafu};
 
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::{
     catalog::Session,
     common::TableReference,
     datasource::{TableProvider, TableType},
     error::DataFusionError,
-    logical_expr::{BinaryExpr, Operator, TableProviderFilterPushDown},
+    logical_expr::TableProviderFilterPushDown,
     physical_plan::ExecutionPlan,
     prelude::Expr,
-    sql::unparser::Unparser,
 };
 
 use std::sync::Arc;
 
 use crate::oracle::{
     connection::OracleConnectionPool, convert::map_oracle_type_to_arrow_type,
-    execution_plan::OracleExecPlan,
+    execution_plan::OracleExecPlan, filter::classify_filter,
 };
 pub mod connection;
 mod convert;
 mod execution_plan;
+mod filter;
 pub mod provider;
 
 // Re-export the native Oracle connector for use in dependent crates (e.g., integration tests)
@@ -232,7 +232,7 @@ impl TableProvider for OracleTableProvider {
     ) -> std::result::Result<Vec<TableProviderFilterPushDown>, DataFusionError> {
         Ok(filters
             .iter()
-            .map(|filter| classify_filter(filter))
+            .map(|filter| classify_filter(filter, &self.schema))
             .collect())
     }
 
@@ -251,92 +251,5 @@ impl TableProvider for OracleTableProvider {
             filters,
             limit,
         )?))
-    }
-}
-
-fn classify_filter(filter: &Expr) -> TableProviderFilterPushDown {
-    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = filter else {
-        return TableProviderFilterPushDown::Unsupported;
-    };
-    let compares = matches!(
-        op,
-        Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
-    );
-    // Oracle requires a specific format for datetime literals to correctly cast them to timestamps.
-    // Currently, the expression unparser cannot handle timestamps, resulting in
-    // an `ORA-01843: not a valid month` error.
-    // https://github.com/spiceai/spiceai/issues/6325
-    let has_datetime = is_datetime_related_expr(left) || is_datetime_related_expr(right);
-    // `scan` writes the filter with this dialect.
-    let has_sql = || {
-        Unparser::new(&OracleExecPlan::dialect())
-            .expr_to_sql(filter)
-            .is_ok()
-    };
-    if compares && !has_datetime && has_sql() {
-        TableProviderFilterPushDown::Exact
-    } else {
-        TableProviderFilterPushDown::Unsupported
-    }
-}
-
-fn is_datetime_related_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::Cast(cast) => {
-            matches!(
-                cast.field.data_type(),
-                DataType::Time32(_)
-                    | DataType::Time64(_)
-                    | DataType::Date32
-                    | DataType::Date64
-                    | DataType::Timestamp(_, _)
-            )
-        }
-        Expr::Literal(literal, _) => {
-            matches!(
-                literal.data_type(),
-                DataType::Time32(_)
-                    | DataType::Time64(_)
-                    | DataType::Date32
-                    | DataType::Date64
-                    | DataType::Timestamp(_, _)
-            )
-        }
-        Expr::ScalarVariable(field, _) => {
-            matches!(
-                field.data_type(),
-                DataType::Time32(_)
-                    | DataType::Time64(_)
-                    | DataType::Date32
-                    | DataType::Date64
-                    | DataType::Timestamp(_, _)
-            )
-        }
-        _ => false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Oracle has no `= ANY` over an array, so a filter with one inside is not promised.
-    #[test]
-    fn a_filter_without_oracle_sql_is_not_pushed() {
-        use crate::sql_expr::test_plans;
-        use datafusion::logical_expr::{lit, when};
-
-        assert_eq!(
-            classify_filter(&test_plans::plain()),
-            TableProviderFilterPushDown::Exact
-        );
-        let nested = when(test_plans::eq_any(), lit(1_i64))
-            .otherwise(lit(0_i64))
-            .expect("case")
-            .eq(lit(1_i64));
-        assert_eq!(
-            classify_filter(&nested),
-            TableProviderFilterPushDown::Unsupported
-        );
     }
 }

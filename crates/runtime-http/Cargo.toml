@@ -166,6 +166,7 @@ connector-sharepoint = { path = "../data-connectors/connector-sharepoint" }
 connector-smb = { path = "../data-connectors/connector-smb" }
 connector-snowflake = { path = "../data-connectors/connector-snowflake" }
 connector-spark = { path = "../data-connectors/connector-spark" }
+container-images = { path = "../container-images" }
 cpu-budget = { path = "../cpu-budget" }
 data-connector-api = { path = "../data-connector-api" }
 datafusion-substrait = { workspace = true }

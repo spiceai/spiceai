@@ -5398,6 +5398,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "container-images"
+version = "2.5.0-unstable"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "yaml",
+]
+
+[[package]]
 name = "convert_case"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -18378,6 +18388,7 @@ dependencies = [
  "connector-smb",
  "connector-snowflake",
  "connector-spark",
+ "container-images",
  "cpu-budget",
  "criterion 0.7.0",
  "csv",
@@ -19069,6 +19080,7 @@ dependencies = [
  "connector-smb",
  "connector-snowflake",
  "connector-spark",
+ "container-images",
  "cpu-budget",
  "csv",
  "data-accelerator-api",
@@ -21643,6 +21655,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "container-images",
  "flate2",
  "flight_client",
  "futures",
@@ -21661,6 +21674,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqllogictest",
  "sqlparser",
  "tempfile",
