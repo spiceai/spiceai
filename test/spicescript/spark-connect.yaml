@@ -1,6 +1,5 @@
 name: spark-connect
 duration: 47s
-tags: [long]
 description: >
   Tables of a real Apache Spark Connect server answer as PostgreSQL does over
   the same rows, for the operators and functions Spark reads differently from
