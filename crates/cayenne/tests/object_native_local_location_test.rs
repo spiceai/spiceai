@@ -249,11 +249,27 @@ async fn create_placed(
         .expect("register");
     // Placed: the table path the metastore records is the dataset folder's
     // `data` prefix in the location, the test the table makes for
-    // `data_in_object_native_location`.
+    // `data_in_object_native_location`. The folder holds the dataset's log.
     let recorded = catalog.get_table(name).await.expect("stored table").path;
+    let log = catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("object-native catalog")
+        .dataset_log(name)
+        .expect("the dataset's log");
+    assert!(
+        log.as_ref().starts_with(&format!("{datasets_prefix}/")),
+        "{name}: '{log}' is not in '{datasets_prefix}'"
+    );
     assert_eq!(
-        recorded, data_url,
-        "{name}: the recorded table path is the placement"
+        recorded,
+        format!("{root}/{log}/data"),
+        "{name}: the recorded table path is beside the dataset's log"
+    );
+    assert_eq!(
+        table.table_path_str(),
+        recorded,
+        "{name}: the table opened at the recorded path"
     );
     assert!(
         cayenne::metastore_layout::is_object_native_data_path(&recorded),
@@ -261,7 +277,7 @@ async fn create_placed(
     );
     Placed {
         name,
-        data_url,
+        data_url: recorded,
         table,
     }
 }
@@ -560,7 +576,7 @@ async fn a_compacted_and_key_deleted_local_dataset_reopens_without_a_rebuild() {
         );
         ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
             .expect("register");
-        placed.push((name, keyed, data_url, table));
+        placed.push((name, keyed, table.table_path_str().to_string(), table));
     }
     let current = |name: &'static str| {
         let catalog = Arc::clone(&catalog);
@@ -814,7 +830,7 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
         .expect("register indexed table");
 
     let table_id = table.table_id().to_string();
-    let table_url = url::Url::parse(&data_url).expect("table URL");
+    let table_url = url::Url::parse(table.table_path_str()).expect("table URL");
     let table_root = Path::from(table_url.path()).join(table_id.as_str());
     let index_key = FullTextColumn {
         name: "body",
