@@ -399,8 +399,12 @@ impl CayenneDeletionSink {
             .as_ref()
             .and_then(|_| TimeRetention::for_sink(self));
 
+        // The session the first table's files are scanned with. The filter is
+        // planned with it too: making a session registers every encoding, and
+        // a delete makes none for the plan alone.
+        let first_table_session = VortexSession::default();
         // Plan the filter once - all tables share the same schema.
-        let position_filter = self.position_filter()?;
+        let position_filter = self.position_filter(&first_table_session)?;
         // Planned at the first data file whose scan is not asked the pushed
         // conjuncts.
         let every_conjunct = EveryConjunct::default();
@@ -426,7 +430,11 @@ impl CayenneDeletionSink {
                 .get_store(object_store_url.as_ref())?;
 
             // Scan files in parallel with bounded concurrency using buffer_unordered
-            let vortex_session = VortexSession::default();
+            let vortex_session = if table_index == 0 {
+                first_table_session.clone()
+            } else {
+                VortexSession::default()
+            };
 
             // Each future owns its file path, session, store and filter.
             let mut scan_futures = Vec::new();
@@ -828,14 +836,18 @@ impl CayenneDeletionSink {
     /// filtering by the pushed conjuncts first selects the same rows, and lets the scan
     /// skip files and chunks by their statistics: a retention filter on an ISO 8601 text
     /// column pairs the instant comparison with a text bound Vortex can evaluate.
-    fn position_filter(&self) -> crate::provider::Result<PositionFilter> {
+    ///
+    /// `vortex_session` gives the Vortex type of each column the pushed conjuncts read.
+    fn position_filter(
+        &self,
+        vortex_session: &VortexSession,
+    ) -> crate::provider::Result<PositionFilter> {
         let table_name = &self.table_metadata.table_name;
         let df_schema = DFSchema::try_from(self.schema.as_ref().clone())?;
         let convertor = DefaultExpressionConvertor::default();
         let execution_props = ExecutionProps::new();
         let mut pushed = PushedConjuncts::default();
         let mut rest = Vec::new();
-        let vortex_session = VortexSession::default();
         for conjunct in self.coerced_conjuncts(&df_schema)? {
             let physical = create_physical_expr(
                 &conjunct,
@@ -852,7 +864,7 @@ impl CayenneDeletionSink {
             };
             match expression {
                 Some(expression) => {
-                    pushed.push(&conjunct, expression, self.schema.as_ref(), &vortex_session);
+                    pushed.push(&conjunct, expression, self.schema.as_ref(), vortex_session);
                 }
                 None => rest.push(conjunct),
             }

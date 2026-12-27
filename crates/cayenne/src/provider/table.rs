@@ -3924,6 +3924,11 @@ pub struct CayenneTableProvider {
     ///
     /// Used for period-based retention (e.g. `retention_period: 30d`).
     time_retention_filter_builder: Option<super::retention::TimeRetentionFilterBuilder>,
+    /// The filter of the retention period that last answered a `DELETE`
+    /// statement with no row to ask, by which the next statement knows that
+    /// its own answers ([`Self::counted_retention_keep_filter`]). Shared
+    /// across all clones for the same table, and with no other table.
+    shown_filter_answered: Arc<crate::provider::delete::AnsweredForNoRow>,
     /// The table's partition key, when its data is in the object-native location
     /// and it is partitioned: every file it writes holds one key, and scans skip
     /// the files whose key their filters exclude (see [`super::partition_key`]).
@@ -18528,6 +18533,7 @@ impl CayenneTableProvider {
             counted_unsketched_files: Arc::default(),
             retention_filters,
             time_retention_filter_builder,
+            shown_filter_answered: Arc::default(),
             partition_key,
             context,
             pk_deletion_strategy,
@@ -21611,6 +21617,7 @@ impl CayenneTableProvider {
             context: Arc::clone(&self.context),
             retention_filters: self.retention_filters.clone(),
             time_retention_filter_builder: self.time_retention_filter_builder.clone(),
+            shown_filter_answered: Arc::clone(&self.shown_filter_answered),
             partition_key: self.partition_key.clone(),
             pk_deletion_strategy: self.pk_deletion_strategy.clone(),
             pk_deletion_mode: self.pk_deletion_mode.clone(),
@@ -61738,32 +61745,64 @@ impl CayenneTableProvider {
     /// The filter of the retention period as a delete counts by it; `None`
     /// with no period.
     ///
+    /// The filter is written at every statement, for the time of the
+    /// statement. It is planned and asked of no row only when it is not of
+    /// the shape, for the stored schema, of the filter that last answered
+    /// ([`crate::provider::delete::AnsweredForNoRow`]): the answer does not
+    /// depend on the cutoff, and asking evaluates every function of the
+    /// filter.
+    ///
     /// # Errors
     ///
     /// The warning of a statement whose filter cannot be written or planned
     /// for the stored schema, or fails with no row to ask
     /// ([`crate::provider::delete::ShownFilter::answers_for_no_row`]): it
-    /// fails whatever the rows are, so no row has a count by it.
+    /// fails whatever the rows are, so no row has a count by it. A filter
+    /// that fails is not remembered, so each statement has the warning.
     fn counted_retention_keep_filter(
         &self,
     ) -> std::result::Result<Option<crate::provider::delete::StatementShownFilter>, String> {
         let warning = |cause: &dyn std::fmt::Display| {
             crate::provider::delete::uncounted_retention_filter_warning(self.table_name(), cause)
         };
+        let schema = self.table_schema();
         let filter = self
-            .retention_keep_filter(&self.table_schema())
+            .retention_keep_filter(&schema)
             .map_err(|cause| warning(&cause))?;
         let Some(filter) = filter else {
             return Ok(None);
         };
+        let shape = self
+            .time_retention_filter_builder
+            .as_ref()
+            .and_then(|builder| {
+                crate::provider::delete::ShownFilterShape::of(
+                    &schema,
+                    builder.column_name(),
+                    &filter,
+                )
+            });
         let shown = crate::provider::delete::StatementShownFilter::new(filter);
+        if shape
+            .as_ref()
+            .is_some_and(|shape| self.shown_filter_answered.holds(shape))
+        {
+            return Ok(Some(shown));
+        }
         if let Some(planned) = self
             .plan_shown_filter(Some(&shown))
             .map_err(|cause| warning(&cause))?
         {
             planned
-                .answers_for_no_row(&self.table_schema())
+                .answers_for_no_row(&schema)
                 .map_err(|cause| warning(&cause))?;
+        }
+        // The plan reads the stored schema itself: the answer is remembered
+        // for `schema` only while that is still the stored one.
+        if let Some(shape) = shape
+            && Arc::ptr_eq(&schema, &self.table_schema())
+        {
+            self.shown_filter_answered.remember(shape);
         }
         Ok(Some(shown))
     }
@@ -108156,6 +108195,311 @@ mod tests {
         }
         assert_eq!(parts, 12);
         assert!(wrong.is_empty(), "{} of 12 parts: {wrong:#?}", wrong.len());
+    }
+
+    /// Two `DELETE` statements at one time on one table each count the rows a
+    /// scan shows of those they remove: the first two statements of a table,
+    /// which may both ask its filter of no row, and later ones, which go by
+    /// the answer the table remembers. The period is counted back from the
+    /// clock, so each statement writes a filter with a cutoff of its own, and
+    /// after each pair the table remembers the answer for a filter written
+    /// later still.
+    ///
+    /// Each statement matches four rows. One has, in id order, two times a
+    /// day after now, no time and a time a day before now, and counts 3. The
+    /// other has two times a day before now, one a day after and none, and
+    /// counts 2. So it is wherever the table keeps its rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_delete_statements_at_one_time_on_one_table_each_count_the_rows_a_scan_shows() {
+        use arrow::array::{Int64Array, TimestampMicrosecondArray};
+        use datafusion_expr::{col, lit};
+
+        const PAIRS: i64 = 4;
+        const DAY_MICROS: i64 = 86_400_000_000;
+
+        let now_micros = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("a clock after 1970")
+                .as_micros(),
+        )
+        .expect("microseconds that fit");
+        let after = Some(now_micros + DAY_MICROS);
+        let before = Some(now_micros - DAY_MICROS);
+        let mut wrong = Vec::new();
+        for kept_in in [RowsKeptIn::Files, RowsKeptIn::Inline, RowsKeptIn::Memory] {
+            let ctx = SessionContext::new();
+            let name = format!("two_at_one_time_{kept_in:?}").to_lowercase();
+            let (mut provider, catalog, _dir) =
+                create_table_that_keeps_rows_in(&name, kept_in, FixedCutoffKey::None, &ctx).await;
+            // A period of one hour, counted back from the clock.
+            provider.time_retention_filter_builder = Some(
+                crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                    "t",
+                    3600,
+                    &provider.table_schema(),
+                    None,
+                )
+                .expect("retention builder"),
+            );
+            for pair in 0..PAIRS {
+                let first = 8 * pair;
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&provider.table_metadata.schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(first + 1..=first + 8)),
+                        Arc::new(
+                            TimestampMicrosecondArray::from(vec![
+                                after, after, None, before, before, before, after, None,
+                            ])
+                            .with_timezone("UTC"),
+                        ),
+                    ],
+                )
+                .expect("batch");
+                write_batch_kept_in(&provider, kept_in, batch).await;
+
+                let four_from = |from: i64| {
+                    col("id")
+                        .gt(lit(first + from))
+                        .and(col("id").lt_eq(lit(first + from + 4)))
+                };
+                let counts = tokio::join!(
+                    statement_delete_count(&provider, four_from(0)),
+                    statement_delete_count(&provider, four_from(4)),
+                );
+                if counts != (3, 2) {
+                    wrong.push(format!(
+                        "{name}, pair {pair}: the statements count {counts:?}, not (3, 2)"
+                    ));
+                }
+                let schema = provider.table_schema();
+                let written = provider
+                    .retention_keep_filter(&schema)
+                    .expect("the filter is written")
+                    .expect("a period");
+                let remembered =
+                    crate::provider::delete::ShownFilterShape::of(&schema, "t", &written)
+                        .is_some_and(|shape| provider.shown_filter_answered.holds(&shape));
+                if !remembered {
+                    wrong.push(format!(
+                        "{name}, pair {pair}: the table does not remember that `{written}` answers"
+                    ));
+                }
+            }
+            // Rows in memory are this provider's alone: no other reads them.
+            let stored = if kept_in == RowsKeptIn::Memory {
+                provider.time_retention_filter_builder = None;
+                scan_ids(&provider).await
+            } else {
+                stored_ids(&catalog, &name, &ctx).await
+            };
+            if !stored.is_empty() {
+                wrong.push(format!("{name}: the statements left {stored:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{} failures: {wrong:#?}", wrong.len());
+    }
+
+    /// A filter of a period that a table whose time column `t` is an `Int32`
+    /// answers by, and that cannot be planned for one whose `t` is an
+    /// `Int64`: an `Int32` is read as a time of day, and no cast reads an
+    /// `Int64` as one. It keeps a time of 100 seconds or more, and no time.
+    fn keeps_a_time_of_day_of_100_seconds_or_more() -> datafusion_expr::Expr {
+        use datafusion_expr::{cast, col, lit};
+
+        cast(
+            col("t"),
+            DataType::Time32(arrow::datatypes::TimeUnit::Second),
+        )
+        .gt_eq(lit(datafusion_common::ScalarValue::Time32Second(Some(100))))
+        .or(col("t").is_null())
+    }
+
+    /// A table of an id and a time `t` of the type `time`, a count of
+    /// seconds, with ids 1 to `3 * files` in `files` data files. The ids of
+    /// each file have, in order, 50 seconds, 200 seconds and no time. The
+    /// filter of its period is then
+    /// [`keeps_a_time_of_day_of_100_seconds_or_more`], which shows the last
+    /// two rows of each file where it answers.
+    async fn create_table_that_reads_its_time_as_a_time_of_day(
+        name: &str,
+        time: DataType,
+        files: i64,
+        ctx: &SessionContext,
+    ) -> (CayenneTableProvider, Arc<dyn MetadataCatalog>, TempDir) {
+        use arrow::array::{ArrayRef, Int32Array};
+
+        let (mut provider, catalog, dir) = create_table_with_a_fixed_cutoff_in(
+            name,
+            time.clone(),
+            Some(1_000_000_000),
+            3600 * 1_000_000_000,
+            ctx.runtime_env(),
+            rows_inline_or_in_files(false),
+            FixedCutoffKey::None,
+        )
+        .await;
+        let seconds: ArrayRef = Arc::new(Int32Array::from(vec![Some(50), Some(200), None]));
+        let times = arrow::compute::cast(&seconds, &time).expect("seconds of the time's type");
+        let files: Vec<(i64, ArrayRef)> = (0..files)
+            .map(|file| (3 * file + 1, Arc::clone(&times)))
+            .collect();
+        insert_time_files(&provider, &files).await;
+        provider.time_retention_filter_builder = provider
+            .time_retention_filter_builder
+            .clone()
+            .map(|builder| builder.answering(keeps_a_time_of_day_of_100_seconds_or_more()));
+        (provider, catalog, dir)
+    }
+
+    /// Whether `warning` is the warning of a `DELETE` statement on `table`
+    /// whose filter of the period cannot read the time as a time of day.
+    fn warns_of_a_time_of_day_that_cannot_be_read(warning: &str, table: &str) -> bool {
+        warning.starts_with(&format!(
+            "Failed to evaluate the `retention_period` filter of table '{table}' (Cayenne), so the number of rows this DELETE reports includes rows that queries no longer return. Every row the DELETE matches is deleted."
+        )) && warning.contains("Time32")
+    }
+
+    /// A table does not go by the answer its filter of the period gave for
+    /// another stored schema. The first statement's filter answers, the
+    /// statement counts by it, and the table remembers the answer. Then the
+    /// time column is widened, and the same expression cannot be planned: the
+    /// next statement counts every row it removes and has the warning, as the
+    /// first statement of a table does.
+    ///
+    /// Each statement matches a row at 50 seconds, one at 200 and one with no
+    /// time: 2 by the filter, and 3 with none.
+    #[tokio::test]
+    async fn a_delete_statement_asks_the_filter_of_its_period_again_after_the_time_column_is_widened()
+     {
+        use datafusion_expr::{col, lit};
+
+        let ctx = SessionContext::new();
+        let name = "asked_again_after_a_widening";
+        let (provider, catalog, _dir) =
+            create_table_that_reads_its_time_as_a_time_of_day(name, DataType::Int32, 2, &ctx).await;
+        assert_eq!(
+            stored_ids(&catalog, name, &ctx).await,
+            vec![1, 2, 3, 4, 5, 6],
+            "stored rows"
+        );
+
+        let first = statement_delete_count(&provider, col("id").lt_eq(lit(3_i64))).await;
+        assert_eq!(first, 2, "the first statement counts by the filter");
+        let schema = provider.table_schema();
+        let written = provider
+            .retention_keep_filter(&schema)
+            .expect("the filter is written")
+            .expect("a period");
+        assert!(
+            crate::provider::delete::ShownFilterShape::of(&schema, "t", &written)
+                .is_some_and(|shape| provider.shown_filter_answered.holds(&shape)),
+            "the table remembers that `{written}` answers"
+        );
+
+        widen_live(&provider, "t", &DataType::Int64).await;
+        let second = statement_delete_count(&provider, col("id").gt(lit(0_i64))).await;
+        assert_eq!(
+            second, 3,
+            "the statement after the widening counts every row it removes"
+        );
+        let warning = match provider.counted_retention_keep_filter() {
+            Ok(filter) => format!("no warning: the filter is {filter:?}"),
+            Err(warning) => warning,
+        };
+        assert!(
+            warns_of_a_time_of_day_that_cannot_be_read(&warning, name),
+            "{warning}"
+        );
+        assert_eq!(
+            stored_ids(&catalog, name, &ctx).await,
+            Vec::<i64>::new(),
+            "each statement removes every row it matches"
+        );
+    }
+
+    /// Two tables that differ in the stored type of the time column alone,
+    /// with one expression as the filter of their periods, each go by the
+    /// answer of their own table when their `DELETE` statements run at one
+    /// time. The filter answers for the `Int32` column, and each statement on
+    /// that table counts by it; it cannot be planned for the `Int64` column,
+    /// and each statement on that table counts every row it removes and has
+    /// the warning, whichever of the two statements starts first.
+    ///
+    /// Each statement matches a row at 50 seconds, one at 200 and one with no
+    /// time: 2 by the filter, and 3 with none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_statements_at_one_time_on_two_tables_each_go_by_the_answer_of_their_own_table()
+    {
+        use datafusion_expr::{col, lit};
+
+        const STATEMENTS: i64 = 4;
+
+        let ctx = SessionContext::new();
+        let (narrow_name, wide_name) = ("a_time_of_day_in_an_int32", "a_time_of_day_in_an_int64");
+        let (narrow, narrow_catalog, _narrow_dir) =
+            create_table_that_reads_its_time_as_a_time_of_day(
+                narrow_name,
+                DataType::Int32,
+                STATEMENTS,
+                &ctx,
+            )
+            .await;
+        let (wide, wide_catalog, _wide_dir) = create_table_that_reads_its_time_as_a_time_of_day(
+            wide_name,
+            DataType::Int64,
+            STATEMENTS,
+            &ctx,
+        )
+        .await;
+
+        let mut wrong = Vec::new();
+        for statement in 0..STATEMENTS {
+            let three = || {
+                col("id")
+                    .gt(lit(3 * statement))
+                    .and(col("id").lt_eq(lit(3 * statement + 3)))
+            };
+            let (narrow_count, wide_count) = if statement % 2 == 0 {
+                tokio::join!(
+                    statement_delete_count(&narrow, three()),
+                    statement_delete_count(&wide, three()),
+                )
+            } else {
+                let (wide_count, narrow_count) = tokio::join!(
+                    statement_delete_count(&wide, three()),
+                    statement_delete_count(&narrow, three()),
+                );
+                (narrow_count, wide_count)
+            };
+            if (narrow_count, wide_count) != (2, 3) {
+                wrong.push(format!(
+                    "statement {statement}: the tables count ({narrow_count}, {wide_count}), not (2, 3)"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{} failures: {wrong:#?}", wrong.len());
+
+        assert!(
+            matches!(narrow.counted_retention_keep_filter(), Ok(Some(_))),
+            "the filter answers for the Int32 column"
+        );
+        let warning = match wide.counted_retention_keep_filter() {
+            Ok(filter) => format!("no warning: the filter is {filter:?}"),
+            Err(warning) => warning,
+        };
+        assert!(
+            warns_of_a_time_of_day_that_cannot_be_read(&warning, wide_name),
+            "{warning}"
+        );
+        for (name, catalog) in [(narrow_name, &narrow_catalog), (wide_name, &wide_catalog)] {
+            assert_eq!(
+                stored_ids(catalog, name, &ctx).await,
+                Vec::<i64>::new(),
+                "{name}: each statement removes every row it matches"
+            );
+        }
     }
 
     /// The types the time column of a retention period can have, a time of

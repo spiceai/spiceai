@@ -52,9 +52,9 @@ pub(crate) use sink::ShownFilterAsks;
 #[cfg(test)]
 pub(crate) use sink::file_based::FooterLookups;
 pub(crate) use sink::{
-    CaptureLocks, DeleteScanSource, DeleteScanTable, DeletedRows, InlineRemoval,
-    PreparedDeletionPublish, ShownFilter, StatementShownFilter, file_based::FileBasedDeletionSink,
-    uncounted_retention_filter_warning,
+    AnsweredForNoRow, CaptureLocks, DeleteScanSource, DeleteScanTable, DeletedRows, InlineRemoval,
+    PreparedDeletionPublish, ShownFilter, ShownFilterShape, StatementShownFilter,
+    file_based::FileBasedDeletionSink, uncounted_retention_filter_warning,
 };
 
 // Crate-internal types used by table.rs

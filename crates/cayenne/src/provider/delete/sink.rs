@@ -318,6 +318,207 @@ impl StatementShownFilter {
     }
 }
 
+/// The shown filter of one table's `DELETE` statements that last answered
+/// with no row to ask ([`ShownFilter::answers_for_no_row`]): the stored schema
+/// it was written for, and its shape ([`ShownFilterShape`]).
+///
+/// A statement writes its filter for its own time, so the filters of two
+/// statements on one stored schema differ in the cutoff the time column is
+/// compared with and in nothing else. Planning a filter and asking it of no
+/// row finds one thing, whether it fails whatever the rows are, and the value
+/// of a cutoff is no part of that ([`without_cutoff_values`]). So a statement
+/// whose filter has the remembered shape, for the remembered schema, has its
+/// answer without planning and asking again. Asking is not free: it evaluates
+/// every function of the filter, and one that takes a pattern compiles it.
+///
+/// Only a filter that answered is remembered: one that fails is planned and
+/// asked at every statement, and each statement has its warning. A filter for
+/// another stored schema forgets the remembered one before it is asked. Each
+/// table has its own, shared by the clones of its provider. Two statements at
+/// one time may both plan and ask; neither waits for the other, and the lock
+/// is held for a comparison alone.
+///
+/// A part of a delete whose filter fails on rows still asks it of no row
+/// itself ([`ShownFilter::counts`]), whatever is remembered here.
+#[derive(Debug, Default)]
+pub(crate) struct AnsweredForNoRow {
+    answered: parking_lot::Mutex<Option<ShownFilterShape>>,
+}
+
+impl AnsweredForNoRow {
+    /// Whether a filter of `shape` answered with no row to ask. A shape for
+    /// another stored schema than the remembered one forgets it.
+    pub(crate) fn holds(&self, shape: &ShownFilterShape) -> bool {
+        let mut answered = self.answered.lock();
+        let Some(known) = answered.as_ref() else {
+            return false;
+        };
+        if !Arc::ptr_eq(&known.schema, &shape.schema) && known.schema != shape.schema {
+            *answered = None;
+            return false;
+        }
+        known.cutoffs == shape.cutoffs && known.filter == shape.filter
+    }
+
+    /// Remembers that a filter of `shape` answered with no row to ask.
+    pub(crate) fn remember(&self, shape: ShownFilterShape) {
+        *self.answered.lock() = Some(shape);
+    }
+}
+
+/// A shown filter as [`AnsweredForNoRow`] compares it with another: two
+/// filters of one shape, for one stored schema, give one answer when they are
+/// planned and asked of no row.
+#[derive(Debug)]
+pub(crate) struct ShownFilterShape {
+    /// The stored schema the filter was written for.
+    schema: SchemaRef,
+    /// The filter with the table's types, and each cutoff's value left out
+    /// ([`without_cutoff_values`]).
+    filter: Expr,
+    /// How many cutoffs were left out: a filter that itself compares the
+    /// time column with a NULL holds one fewer.
+    cutoffs: usize,
+}
+
+impl ShownFilterShape {
+    /// The shape of `filter`, written for the stored `schema`, whose time
+    /// column is `time_column`. `None` when the filter cannot be given the
+    /// types of `schema`: such a filter is planned and asked.
+    pub(crate) fn of(schema: &SchemaRef, time_column: &str, filter: &Expr) -> Option<Self> {
+        let types = DFSchema::try_from(Arc::clone(schema)).ok()?;
+        // As a delete coerces the filter before it plans it, so a cutoff here
+        // is a literal the planned comparison reads as it is written.
+        let coerced = filter
+            .clone()
+            .rewrite(&mut TypeCoercionRewriter::new(&types))
+            .ok()?
+            .data;
+        let (filter, cutoffs) = without_cutoff_values(coerced, &types, time_column)?;
+        Some(Self {
+            schema: Arc::clone(schema),
+            filter,
+            cutoffs,
+        })
+    }
+}
+
+/// `filter`, which has the types of `schema`, with the value of each cutoff
+/// left out, and how many there were. `None` when a NULL of a cutoff's type
+/// cannot be written.
+///
+/// A cutoff is a literal that a comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`)
+/// reads beside an operand that reads `time_column` and no other column,
+/// where the literal is not NULL, is a timestamp, a date, an integer, a float
+/// or a text, and has exactly the type of that operand. Each becomes the NULL
+/// of its type. Every other node stays as it is written: the pattern a
+/// function takes, a literal beside another column, a literal of another type
+/// than the operand it is compared with, a literal under a cast or a function.
+///
+/// Two filters that differ in their cutoffs alone, planned for one schema and
+/// asked of no row ([`ShownFilter::plan`], [`ShownFilter::answers_for_no_row`]),
+/// give one answer, because nothing there reads the value of a cutoff:
+/// - Planning reads the type of a literal, never its value. Type coercion
+///   puts a cast around a literal whose type is not the other operand's, and
+///   a cutoff has that type, so the planned comparison holds the literal as
+///   it is written.
+/// - With no row, the other operand is an array of no value. The comparison
+///   makes a one-value array of the literal, which fails for no value of
+///   these types, and compares no row with it.
+/// - [`counted_where_a_cast_fails`] rewrites casts by their types and reads
+///   no literal.
+///
+/// A literal that a cast, a function or another operator reads can fail by
+/// its value with no row to ask (`CAST('not-a-date' AS TIMESTAMP)`), so it
+/// stays in the shape with its value, and a filter that holds another value
+/// there has another shape.
+fn without_cutoff_values(
+    filter: Expr,
+    schema: &DFSchema,
+    time_column: &str,
+) -> Option<(Expr, usize)> {
+    use arrow_schema::DataType;
+    use datafusion_common::ScalarValue;
+    use datafusion_common::tree_node::Transformed;
+    use datafusion_expr::{BinaryExpr, ExprSchemable, Operator};
+
+    // The type of `literal` when it is a cutoff that `operand` is compared with.
+    let cutoff_type = |literal: &Expr, operand: &Expr| -> Option<DataType> {
+        let Expr::Literal(value, None) = literal else {
+            return None;
+        };
+        let data_type = value.data_type();
+        let fails_for_no_value = matches!(
+            data_type,
+            DataType::Timestamp(_, _)
+                | DataType::Date32
+                | DataType::Date64
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Float16
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+        );
+        let columns = operand.column_refs();
+        let is_cutoff = fails_for_no_value
+            && !value.is_null()
+            && !columns.is_empty()
+            && columns.iter().all(|column| column.name == time_column)
+            && operand.get_type(schema).is_ok_and(|read| read == data_type);
+        is_cutoff.then_some(data_type)
+    };
+    let null_of = |data_type: &DataType| {
+        ScalarValue::try_from(data_type).map(|null| Box::new(Expr::Literal(null, None)))
+    };
+    let mut cutoffs = 0_usize;
+    let shape = filter
+        .transform_down(|expr| {
+            let (left, op, right) = match expr {
+                Expr::BinaryExpr(BinaryExpr { left, op, right })
+                    if matches!(
+                        op,
+                        Operator::Eq
+                            | Operator::NotEq
+                            | Operator::Lt
+                            | Operator::LtEq
+                            | Operator::Gt
+                            | Operator::GtEq
+                    ) =>
+                {
+                    (left, op, right)
+                }
+                other => return Ok(Transformed::no(other)),
+            };
+            let (left, right, found) =
+                if let Some(data_type) = cutoff_type(right.as_ref(), left.as_ref()) {
+                    (left, null_of(&data_type)?, true)
+                } else if let Some(data_type) = cutoff_type(left.as_ref(), right.as_ref()) {
+                    (null_of(&data_type)?, right, true)
+                } else {
+                    (left, right, false)
+                };
+            let compared = Expr::BinaryExpr(BinaryExpr { left, op, right });
+            Ok(if found {
+                cutoffs += 1;
+                Transformed::yes(compared)
+            } else {
+                Transformed::no(compared)
+            })
+        })
+        .ok()?
+        .data;
+    Some((shape, cutoffs))
+}
+
 /// A delete's shown filter ([`CayenneDeletionSink::with_shown_filter`]),
 /// planned to be asked of the rows a scan of the delete returns.
 pub(super) struct ShownRows {
@@ -2958,9 +3159,9 @@ mod tests {
     use datafusion_physical_expr::PhysicalExpr;
 
     use super::{
-        ShownFilter, ShownFilterAsks, ShownKeys, ShownRows, StatementShownFilter,
-        TypeCoercionRewriter, counted_where_a_cast_fails, reads_text_as_text, rows_asked_in_halves,
-        try_cast_is_null_where_it_fails,
+        AnsweredForNoRow, ShownFilter, ShownFilterAsks, ShownFilterShape, ShownKeys, ShownRows,
+        StatementShownFilter, TypeCoercionRewriter, counted_where_a_cast_fails, reads_text_as_text,
+        rows_asked_in_halves, try_cast_is_null_where_it_fails,
     };
 
     /// 2020-01-01T00:00:00Z.
@@ -4556,5 +4757,599 @@ mod tests {
                 "{kind}: `{keep}`"
             );
         }
+    }
+
+    /// Whether `second` has the shape [`AnsweredForNoRow`] remembers of
+    /// `first`, both written for `schema`, whose time column is `time`. A
+    /// filter with no shape is like no other.
+    fn of_one_shape(schema: &Arc<Schema>, time: &str, first: &Expr, second: &Expr) -> bool {
+        let answered = AnsweredForNoRow::default();
+        match (
+            ShownFilterShape::of(schema, time, first),
+            ShownFilterShape::of(schema, time, second),
+        ) {
+            (Some(first), Some(second)) => {
+                answered.remember(first);
+                answered.holds(&second)
+            }
+            _ => false,
+        }
+    }
+
+    /// What planning `filter` for `schema` and asking it of no row gives, as
+    /// a table does both for a statement: the failure as text.
+    fn answer_for_no_row(schema: &Arc<Schema>, filter: &Expr) -> Result<(), String> {
+        use datafusion_common::tree_node::TreeNode;
+
+        let types = DFSchema::try_from(Arc::clone(schema)).expect("schema");
+        let plan = |filter: &Expr| -> datafusion_common::Result<Option<Arc<dyn PhysicalExpr>>> {
+            let coerced = filter
+                .clone()
+                .rewrite(&mut TypeCoercionRewriter::new(&types))?
+                .data;
+            super::create_physical_expr(
+                &coerced,
+                &types,
+                &super::ExecutionProps::new(),
+                &datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext::default(),
+            )
+            .map(Some)
+        };
+        ShownFilter::plan(&StatementShownFilter::new(filter.clone()), &types, plan)
+            .map_err(|error| error.to_string())?
+            .expect("a planned filter")
+            .answers_for_no_row(schema)
+            .map_err(|error| error.to_string())
+    }
+
+    /// The shape of a shown filter leaves out the value of a literal only
+    /// where a comparison reads it beside the time column, with the type of
+    /// what it is compared with. The time column is `Time`; `time` and
+    /// `other` are two more timestamps and `text` a text.
+    #[test]
+    fn the_shape_of_a_shown_filter_leaves_out_the_cutoffs_of_the_time_column_alone() {
+        let utc = || DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("Time", utc(), true),
+            Field::new("time", utc(), true),
+            Field::new("other", utc(), true),
+            Field::new("text", DataType::Utf8, true),
+        ]));
+        let column = |name: &str| Expr::Column(datafusion_common::Column::from_name(name));
+        let at = |micros: i64| {
+            lit(ScalarValue::TimestampMicrosecond(
+                Some(micros),
+                Some("UTC".into()),
+            ))
+        };
+        let no_time = || lit(ScalarValue::TimestampMicrosecond(None, Some("UTC".into())));
+        let read = |text: Expr| cast(text, utc());
+        let coalesce = datafusion::functions::core::expr_fn::coalesce;
+
+        // (two filters, whether they are of one shape, why)
+        let cases: Vec<(Expr, Expr, bool, &str)> = vec![
+            (
+                column("Time").gt_eq(at(1)),
+                column("Time").gt_eq(at(2)),
+                true,
+                "a cutoff of the time column",
+            ),
+            (
+                at(1).lt_eq(column("Time")),
+                at(2).lt_eq(column("Time")),
+                true,
+                "a cutoff written first",
+            ),
+            (
+                column("Time").gt_eq(at(1)),
+                column("Time").gt(at(1)),
+                false,
+                "another comparison",
+            ),
+            (
+                column("Time").gt_eq(at(1)),
+                at(1).lt_eq(column("Time")),
+                false,
+                "the operands in the other order",
+            ),
+            (
+                column("time").gt_eq(at(1)),
+                column("time").gt_eq(at(2)),
+                false,
+                "a column whose name differs from the time column's in case",
+            ),
+            (
+                column("other").gt_eq(at(1)),
+                column("other").gt_eq(at(2)),
+                false,
+                "another column",
+            ),
+            (
+                coalesce(vec![column("Time"), column("other")]).gt_eq(at(1)),
+                coalesce(vec![column("Time"), column("other")]).gt_eq(at(2)),
+                false,
+                "a literal beside an operand that reads another column too",
+            ),
+            (
+                column("Time").gt_eq(lit("2020-01-01T00:00:00Z")),
+                column("Time").gt_eq(lit("2021-01-01T00:00:00Z")),
+                false,
+                "a text the comparison reads as a timestamp",
+            ),
+            (
+                column("Time").gt_eq(read(lit("2020-01-01T00:00:00Z"))),
+                column("Time").gt_eq(read(lit("not-a-date"))),
+                false,
+                "a literal under a cast",
+            ),
+            (
+                read(column("text")).gt_eq(at(1)),
+                read(column("text")).gt_eq(at(2)),
+                false,
+                "a literal beside a cast of another column",
+            ),
+            (
+                read(column("Time")).gt_eq(at(1)),
+                read(column("Time")).gt_eq(at(2)),
+                true,
+                "a cutoff beside a cast of the time column",
+            ),
+            (
+                column("Time").gt_eq(at(1)),
+                column("Time").gt_eq(no_time()),
+                false,
+                "a cutoff and a NULL",
+            ),
+            (
+                column("Time").gt_eq(no_time()),
+                column("Time").gt_eq(no_time()),
+                true,
+                "the same filter",
+            ),
+            (
+                column("Time").eq(at(1)).or(column("other").eq(at(7))),
+                column("Time").eq(at(2)).or(column("other").eq(at(7))),
+                true,
+                "a cutoff beside a comparison of another column that does not change",
+            ),
+            (
+                column("Time").eq(at(1)).or(column("other").eq(at(7))),
+                column("Time").eq(at(1)).or(column("other").eq(at(8))),
+                false,
+                "a literal of another column that changes",
+            ),
+            (
+                column("Time").gt(at(1)).and(column("Time").lt(at(9))),
+                column("Time").gt(at(2)).and(column("Time").lt(at(8))),
+                true,
+                "two cutoffs",
+            ),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter(|(first, second, one, _)| of_one_shape(&schema, "Time", first, second) != *one)
+            .map(|(first, second, one, why)| {
+                format!("{why}: `{first}` and `{second}` must be of one shape: {one}")
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{} cases: {wrong:#?}", wrong.len());
+
+        // The shape is the filter's for the stored schema it was written for.
+        // An equal schema is that schema; one with another type of the time
+        // column is not, and forgets what is remembered.
+        let filter = column("Time").gt_eq(at(1));
+        let shape =
+            |schema: &Arc<Schema>| ShownFilterShape::of(schema, "Time", &filter).expect("a shape");
+        let equal = Arc::new(schema.as_ref().clone());
+        let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        fields[1] = Field::new(
+            "Time",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        );
+        let another = Arc::new(Schema::new(fields));
+        let answered = AnsweredForNoRow::default();
+        assert!(
+            !answered.holds(&shape(&schema)),
+            "nothing is remembered yet"
+        );
+        answered.remember(shape(&schema));
+        assert!(answered.holds(&shape(&schema)));
+        assert!(answered.holds(&shape(&equal)), "an equal schema");
+        assert!(!answered.holds(&shape(&another)), "another schema");
+        assert!(
+            !answered.holds(&shape(&schema)),
+            "a filter for another schema forgets the remembered one"
+        );
+    }
+
+    /// The filters a table with a period writes at two times are of one shape
+    /// and differ, for each kind of time column, and each answers with no row
+    /// to ask: a statement whose table remembers the first has its answer.
+    #[test]
+    fn the_filters_a_table_writes_at_two_times_are_of_one_shape() {
+        let seconds = Some(1_000_000_000_u128);
+        let kinds: Vec<(DataType, Option<u128>)> = vec![
+            (
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                None,
+            ),
+            (DataType::Timestamp(TimeUnit::Nanosecond, None), None),
+            (DataType::Timestamp(TimeUnit::Second, None), None),
+            (
+                DataType::Timestamp(TimeUnit::Millisecond, Some("+02:00".into())),
+                None,
+            ),
+            (DataType::Int64, seconds),
+            (DataType::Int64, Some(1_000_000)),
+            (DataType::Int32, seconds),
+            (DataType::UInt64, seconds),
+            (DataType::Float64, seconds),
+            (DataType::Utf8, None),
+            (DataType::LargeUtf8, None),
+            (DataType::Utf8View, None),
+            (DataType::Date32, None),
+            (DataType::Date64, None),
+        ];
+        // 2020-01-01T01:00:00Z, then 1 nanosecond, 90 minutes, 3 days and 11
+        // years and some later: the cutoff an hour before each is in another
+        // nanosecond, hour, day and year.
+        let first = CUTOFF_NANOS + 3_600_000_000_000;
+        let later = [
+            1,
+            5_400_000_000_000,
+            3 * 86_400_000_000_000,
+            11 * 365 * 86_400_000_000_000 + 12_345_678_901,
+        ];
+        let mut wrong = Vec::new();
+        for (time, scale) in kinds {
+            let kind = format!("{time} (scale {scale:?})");
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("time", time.clone(), true),
+            ]));
+            let written_at = |now_nanos: i64| {
+                let keep = crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                    "time", 3600, &schema, scale,
+                )
+                .expect("retention builder")
+                .at(now_nanos)
+                .keep_filter(&schema)
+                .expect("keep filter");
+                util::expr::simplify_expr(keep, &schema).expect("simplify")
+            };
+            let at_first = written_at(first);
+            if let Err(failure) = answer_for_no_row(&schema, &at_first) {
+                wrong.push(format!("{kind}: `{at_first}` fails with no row: {failure}"));
+            }
+            for after in later {
+                let at_later = written_at(first + after);
+                // A second or a day holds the first of them still.
+                let same_cutoff = at_later == at_first;
+                if same_cutoff && after > 86_400_000_000_000 {
+                    wrong.push(format!(
+                        "{kind}: the filter {after} ns later is `{at_first}` still"
+                    ));
+                }
+                if !of_one_shape(&schema, "time", &at_first, &at_later) {
+                    wrong.push(format!(
+                        "{kind}: `{at_first}` and, {after} ns later, `{at_later}` are not of one shape"
+                    ));
+                }
+                if let Err(failure) = answer_for_no_row(&schema, &at_later) {
+                    wrong.push(format!("{kind}: `{at_later}` fails with no row: {failure}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} failures: {wrong:#?}", wrong.len());
+    }
+
+    /// The values each cutoff takes in the variants of one filter.
+    const CUTOFF_VALUES: usize = 8;
+
+    /// The comparisons of the time column `time`, of the type `time_type`,
+    /// with a cutoff. Each gives the comparison for one of
+    /// [`CUTOFF_VALUES`] values of its cutoff, no two of them equal: zero, a
+    /// negative, the ends of the type's range, a fraction of a coarser unit,
+    /// and for text the ISO 8601 spellings a filter is written with and
+    /// texts that are no time.
+    fn comparisons_with_a_cutoff(time_type: &DataType) -> Vec<Box<dyn Fn(usize) -> Expr>> {
+        const INSTANTS: [i64; CUTOFF_VALUES] = [
+            0,
+            -1,
+            1,
+            i64::MIN,
+            i64::MAX,
+            CUTOFF_NANOS,
+            CUTOFF_NANOS + 1,
+            -CUTOFF_NANOS,
+        ];
+        const SPELLINGS: [&str; CUTOFF_VALUES] = [
+            "2020-01-01",
+            "2020-01-01T00:00:00Z",
+            "2020-01-01 00:00:00",
+            "2020-01-01T00:00:00.000000001Z",
+            "2020-01-01T02:00:00+02:00",
+            "0001-01-01",
+            "9999-12-31T23:59:59Z",
+            "",
+        ];
+        const NUMBERS: [i64; CUTOFF_VALUES] = [
+            0,
+            -1,
+            1,
+            i64::MIN,
+            i64::MAX,
+            1_577_836_800,
+            1_577_836_801,
+            -1_577_836_800,
+        ];
+        const FRACTIONS: [f64; CUTOFF_VALUES] = [
+            0.0,
+            -1.0,
+            0.5,
+            1.5,
+            -0.25,
+            1.0e300,
+            -1.0e300,
+            1_577_836_800.75,
+        ];
+        fn nanos() -> DataType {
+            DataType::Timestamp(TimeUnit::Nanosecond, None)
+        }
+        fn at(instant: i64) -> Expr {
+            lit(ScalarValue::TimestampNanosecond(Some(instant), None))
+        }
+
+        let mut comparisons: Vec<Box<dyn Fn(usize) -> Expr>> = vec![
+            Box::new(|value: usize| cast(col("time"), nanos()).gt_eq(at(INSTANTS[value]))),
+            Box::new(|value: usize| at(INSTANTS[value]).lt(cast(col("time"), nanos()))),
+        ];
+        match time_type {
+            DataType::Utf8 => {
+                comparisons.push(Box::new(|value: usize| {
+                    col("time").gt_eq(lit(SPELLINGS[value]))
+                }));
+                comparisons.push(Box::new(|value: usize| {
+                    lit(SPELLINGS[value]).gt(col("time"))
+                }));
+            }
+            DataType::Int64 => {
+                comparisons.push(Box::new(|value: usize| {
+                    col("time").gt_eq(lit(NUMBERS[value]))
+                }));
+                comparisons.push(Box::new(|value: usize| {
+                    cast(col("time"), DataType::Float64).lt(lit(FRACTIONS[value]))
+                }));
+            }
+            _ => {
+                comparisons.push(Box::new(|value: usize| {
+                    col("time").gt_eq(at(INSTANTS[value]))
+                }));
+                comparisons.push(Box::new(|value: usize| {
+                    cast(
+                        col("time"),
+                        DataType::Timestamp(TimeUnit::Microsecond, None),
+                    )
+                    .lt_eq(lit(ScalarValue::TimestampMicrosecond(
+                        Some(INSTANTS[value]),
+                        None,
+                    )))
+                }));
+            }
+        }
+        comparisons
+    }
+
+    /// Two filters of one shape give one answer when they are planned and
+    /// asked of no row: both answer, or both fail with the same failure. So
+    /// the answer a table remembers for a shape is the answer of each filter
+    /// of that shape. And two filters that differ in their cutoffs alone are
+    /// of one shape, so the remembered answer serves the next statement.
+    ///
+    /// The pairs are made by construction from seeded filters, on a text, a
+    /// timestamp and a number time column. A seeded filter is one comparison
+    /// of the time column with a cutoff, or two joined by `AND` or `OR`
+    /// ([`comparisons_with_a_cutoff`]).
+    ///
+    /// Family 1: the variants of a seeded filter differ in the values of its
+    /// cutoffs alone. Every two of them are of one shape and answer alike.
+    /// The family holds, for each kind of time column, every two of the
+    /// `CUTOFF_VALUES` variants of each of the `FILTERS` seeded filters.
+    ///
+    /// Family 2: a comparison that reads a literal that is no cutoff, alone
+    /// and beside a seeded filter, first or last, with `AND` or `OR`. The
+    /// literal is under a cast, the argument of a function, of another type
+    /// than what it is compared with, a pattern, or beside another column.
+    /// Its two variants differ in that literal alone: a text that reads as a
+    /// time against a text that does not. Two variants of one shape answer
+    /// alike. Where the literal is read as a time and its comparison is
+    /// asked first (alone, or first of the two), the text that does not read
+    /// fails and the other answers, so the family holds at least that many
+    /// pairs with two answers, which the shape must tell apart.
+    #[test]
+    fn filters_of_one_shape_answer_alike_with_no_row_to_ask() {
+        use datafusion::functions::datetime::expr_fn::to_timestamp;
+
+        const SEED: u64 = 0x15542;
+        /// The kinds of time column: a text, a timestamp, a number.
+        const KINDS: usize = 3;
+        /// Seeded filters per kind of time column.
+        const FILTERS: usize = 60;
+        /// Seeded filters per kind that family 2 puts its comparison beside.
+        const BESIDE: usize = 10;
+        /// Texts that read as a time, and texts that do not.
+        const READ: [&str; 3] = [
+            "2020-01-01T00:00:00Z",
+            "2031-05-01T12:00:00Z",
+            "1969-12-31T23:59:59Z",
+        ];
+        const NOT_READ: [&str; 2] = ["not-a-date", ""];
+        struct Random(u64);
+        impl Random {
+            fn below(&mut self, bound: usize) -> usize {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut mixed = self.0;
+                mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                usize::try_from((mixed ^ (mixed >> 31)) >> 33).expect("31 bits") % bound
+            }
+        }
+        fn nanos() -> DataType {
+            DataType::Timestamp(TimeUnit::Nanosecond, None)
+        }
+
+        // A literal that is read as a time: under a cast, as the argument of
+        // a function, and of another type than what it is compared with.
+        let read_as_a_time: Vec<Box<dyn Fn(&str) -> Expr>> = vec![
+            Box::new(|text: &str| cast(lit(text), nanos()).lt_eq(cast(col("time"), nanos()))),
+            Box::new(|text: &str| to_timestamp(vec![lit(text)]).lt_eq(cast(col("time"), nanos()))),
+            Box::new(|text: &str| cast(col("time"), nanos()).gt_eq(lit(text))),
+        ];
+        // A literal that is read as it is written: a pattern, and a text
+        // beside another column.
+        let read_as_written: Vec<Box<dyn Fn(&str) -> Expr>> = vec![
+            Box::new(|text: &str| cast(col("time"), DataType::Utf8).like(lit(text))),
+            Box::new(|text: &str| cast(col("other"), DataType::Utf8).gt_eq(lit(text))),
+        ];
+        let mut random = Random(SEED);
+
+        let mut family_1 = 0_usize;
+        let mut family_2 = 0_usize;
+        let mut with_two_answers = 0_usize;
+        let mut wrong = Vec::new();
+        for time_type in [DataType::Utf8, nanos(), DataType::Int64] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("time", time_type.clone(), true),
+                Field::new("other", time_type.clone(), true),
+            ]));
+            let comparisons = comparisons_with_a_cutoff(&time_type);
+            // A seeded filter: its two comparisons, how far the second
+            // one's cutoff is from the first one's among the values, and
+            // how they are joined.
+            let seeded: Vec<(usize, usize, usize, usize)> = (0..FILTERS)
+                .map(|_| {
+                    (
+                        random.below(comparisons.len()),
+                        random.below(comparisons.len()),
+                        random.below(CUTOFF_VALUES),
+                        random.below(3),
+                    )
+                })
+                .collect();
+            let variant_of = |&(first, second, apart, joined): &(usize, usize, usize, usize),
+                              variant: usize| {
+                let one = comparisons[first](variant);
+                let other = comparisons[second]((variant + apart) % CUTOFF_VALUES);
+                match joined {
+                    0 => one,
+                    1 => one.and(other),
+                    _ => one.or(other),
+                }
+            };
+
+            for parts in &seeded {
+                let variants: Vec<Expr> = (0..CUTOFF_VALUES)
+                    .map(|variant| variant_of(parts, variant))
+                    .collect();
+                let answers: Vec<Result<(), String>> = variants
+                    .iter()
+                    .map(|variant| answer_for_no_row(&schema, variant))
+                    .collect();
+                for first in 0..CUTOFF_VALUES {
+                    for second in first + 1..CUTOFF_VALUES {
+                        family_1 += 1;
+                        let (one, other) = (&variants[first], &variants[second]);
+                        if !of_one_shape(&schema, "time", one, other) {
+                            wrong.push(format!(
+                                "{time_type}, family 1: `{one}` and `{other}` differ in their cutoffs alone and are not of one shape"
+                            ));
+                        }
+                        if answers[first] != answers[second] {
+                            wrong.push(format!(
+                                "{time_type}, family 1: `{one}` gives {:?} and `{other}`, which differs in its cutoffs alone, gives {:?}",
+                                answers[first], answers[second]
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let beside: Vec<Expr> = seeded
+                .iter()
+                .take(BESIDE)
+                .map(|parts| variant_of(parts, 0))
+                .collect();
+            for compared in read_as_a_time.iter().chain(&read_as_written) {
+                // Place 0 is the comparison alone. Then, for each seeded
+                // filter in turn: the comparison first with `AND`, first
+                // with `OR`, last with `AND`, last with `OR`.
+                for place in 0..=4 * BESIDE {
+                    let placed = |text: &str| {
+                        let compared = compared(text);
+                        if place == 0 {
+                            return compared;
+                        }
+                        let seeded = beside[(place - 1) / 4].clone();
+                        match (place - 1) % 4 {
+                            0 => compared.and(seeded),
+                            1 => compared.or(seeded),
+                            2 => seeded.and(compared),
+                            _ => seeded.or(compared),
+                        }
+                    };
+                    for read in READ {
+                        for not_read in NOT_READ {
+                            family_2 += 1;
+                            let (one, other) = (placed(read), placed(not_read));
+                            let one_answer = answer_for_no_row(&schema, &one);
+                            let other_answer = answer_for_no_row(&schema, &other);
+                            if one_answer == other_answer {
+                                continue;
+                            }
+                            with_two_answers += 1;
+                            if of_one_shape(&schema, "time", &one, &other) {
+                                wrong.push(format!(
+                                    "{time_type}, family 2: `{one}` gives {one_answer:?} and `{other}`, of its shape, gives {other_answer:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Printed for a run with `--nocapture`.
+        println!(
+            "seed {SEED:#x}: family 1 has {family_1} pairs; family 2 has {family_2} pairs, {with_two_answers} with two answers"
+        );
+        assert!(
+            wrong.is_empty(),
+            "seed {SEED:#x}: {} of {} pairs: {:#?}",
+            wrong.len(),
+            family_1 + family_2,
+            &wrong[..wrong.len().min(8)]
+        );
+        // Every two of the variants of each seeded filter, for each kind.
+        let every_two = CUTOFF_VALUES * (CUTOFF_VALUES - 1) / 2;
+        assert_eq!(
+            family_1,
+            KINDS * FILTERS * every_two,
+            "seed {SEED:#x}: the pairs of family 1"
+        );
+        assert!(
+            family_1 >= 1_000,
+            "seed {SEED:#x}: family 1 has {family_1} pairs"
+        );
+        // A literal read as a time, asked first: alone, and first of two
+        // with `AND` and with `OR` beside each seeded filter; each text that
+        // reads against each that does not.
+        let told_apart =
+            KINDS * read_as_a_time.len() * (1 + 2 * BESIDE) * READ.len() * NOT_READ.len();
+        assert!(
+            with_two_answers >= told_apart,
+            "seed {SEED:#x}: family 2 has {family_2} pairs, {with_two_answers} with two answers; its construction gives at least {told_apart}"
+        );
     }
 }
