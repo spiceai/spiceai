@@ -694,7 +694,7 @@ async fn a_replica_serves_one_row_per_key_after_a_transaction_replaces_an_inline
         let token = table.transaction_write_token().await;
         txn.register(
             table.table_id().to_string(),
-            token,
+            token.clone(),
             table.clone_for_write_operations(),
         );
         let batch = arrow::array::RecordBatch::try_new(
@@ -1165,6 +1165,11 @@ async fn replica_adopts_committed_schema() {
                 .register_table(TABLE, Arc::clone(&replica) as Arc<dyn TableProvider>)
                 .expect("register replica");
             assert_eq!(b.count_and_sum().await, (1, 7));
+            // Followed before the change: the replica holds these rows at the old width.
+            a.run("INSERT INTO orders VALUES (0, 0)")
+                .await
+                .expect("second row");
+            assert_eq!(b.count_and_sum().await, (2, 7));
 
             let evolved = Arc::new(Schema::new(vec![
                 Field::new("id", DataType::Int64, false),
@@ -1212,7 +1217,7 @@ async fn replica_adopts_committed_schema() {
                 .expect("drain writer statistics");
             assert_eq!(
                 a.count_and_sum().await,
-                (2, 3_000_000_008),
+                (3, 3_000_000_008),
                 "live={live}, inline={inline}"
             );
 
@@ -1238,7 +1243,7 @@ async fn replica_adopts_committed_schema() {
                         .copied()
                 })
                 .collect();
-            assert_eq!(ids, vec![1, 2], "live={live}, inline={inline}");
+            assert_eq!(ids, vec![0, 1, 2], "live={live}, inline={inline}");
             assert_eq!(
                 replica
                     .schema()
@@ -1286,13 +1291,17 @@ async fn replica_adopts_committed_schema() {
                 .collect();
             assert_eq!(
                 rows,
-                vec![(1, 7, None), (2, 3_000_000_001, Some("wide".to_string()))],
+                vec![
+                    (0, 0, None),
+                    (1, 7, None),
+                    (2, 3_000_000_001, Some("wide".to_string()))
+                ],
                 "live={live}, inline={inline}"
             );
 
             assert_eq!(
                 b.count_and_sum().await,
-                (2, 3_000_000_008),
+                (3, 3_000_000_008),
                 "live={live}, inline={inline}"
             );
             let filtered = b

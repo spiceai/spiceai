@@ -373,6 +373,7 @@ mod tests {
             max_output_tokens: None,
             node_rank: None,
             placement: None,
+            route: None,
         }
     }
 

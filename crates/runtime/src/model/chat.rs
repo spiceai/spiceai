@@ -165,7 +165,32 @@ pub async fn try_to_chat_model(
         .await?;
         sent_to_rank_zero(&rt, &component.name, model)?
     };
+    let defaults = request_defaults(component)?;
+    with_tools_and_defaults(component, params, rt, model, defaults).await
+}
 
+/// The chat model of the route `component`: `router` with the route's system prompt, tools and
+/// request defaults, so a client gets the same ones whichever target serves its request.
+pub(crate) async fn try_to_route_chat_model(
+    component: &Model,
+    params: &HashMap<String, SecretString>,
+    rt: Arc<Runtime>,
+    router: Arc<dyn Chat>,
+) -> Result<LoadedChatModel, LlmError> {
+    let model = with_system_prompt(router, component)?;
+    let defaults = get_openai_request_overrides(component, ModelSource::OpenAi.short_name());
+    with_tools_and_defaults(component, params, rt, model, defaults).await
+}
+
+/// `model` with the runtime tools that `component`'s `tools` param enables, and with
+/// `defaults`, the request defaults its params set.
+async fn with_tools_and_defaults(
+    component: &Model,
+    params: &HashMap<String, SecretString>,
+    rt: Arc<Runtime>,
+    model: Arc<dyn Chat>,
+    defaults: Vec<(String, Value)>,
+) -> Result<LoadedChatModel, LlmError> {
     // Handle tool usage
     let spice_tool_opt: Option<SpiceToolsOptions> = extract_secret!(params, "tools")
         .or(extract_secret!(params, "spice_tools"))
@@ -201,7 +226,6 @@ pub async fn try_to_chat_model(
         Some(_) | None => (Arc::clone(&model), ToolOffer::RequestOnly, Vec::new()),
     };
 
-    let defaults = request_defaults(component)?;
     if zero_data_retention && sets_store(&defaults) {
         return Err(LlmError::FailedToLoadModel {
             source: format!(
@@ -463,6 +487,11 @@ pub async fn construct_model(
         }
     }?;
 
+    with_system_prompt(model, component)
+}
+
+/// `model` under the name the Spicepod gives it, with the system prompt its params set.
+fn with_system_prompt(model: Arc<dyn Chat>, component: &Model) -> Result<Arc<dyn Chat>, LlmError> {
     let system_prompt = match component.params.get("system_prompt") {
         Some(Value::String(s)) => Some(s.as_str()),
         Some(v) => {

@@ -1,0 +1,125 @@
+name: mssql-types
+duration: 42s
+description: >
+  The limits of Microsoft SQL Server's types, non-ASCII text in a legacy, a
+  UTF-8 and a Unicode column, and a table of 1,024 columns (SQL Server's
+  maximum) are served as SQL Server holds them, federated and accelerated
+  into Cayenne. Columns of a type Spice cannot read are left out with a
+  warning that names them, and the rest of the table is served. (Values and
+  filters that fail today: known-failing/mssql/.)
+
+sources:
+  mssql:
+    kind: docker
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    ports: [1433]
+    env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: '1StrongPwd!!' }
+    ready: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q 'SELECT 1'
+
+variants:
+  federated: {}
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mssql-types
+  datasets:
+    - from: mssql:t
+      name: t
+      params: &params
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: sa
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+    - { from: 'mssql:wide', name: wide, params: *params }
+    - { from: 'mssql:odd', name: odd, params: *params }
+
+steps:
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -I <<'SQL'
+        CREATE DATABASE [${sources.mssql.namespace}];
+        GO
+        USE [${sources.mssql.namespace}];
+        CREATE TABLE t (
+          id INT NOT NULL PRIMARY KEY,
+          u8 VARCHAR(50) COLLATE Latin1_General_100_CI_AS_SC_UTF8, l1 VARCHAR(50), n NVARCHAR(50),
+          g UNIQUEIDENTIFIER, x XML, sm SMALLMONEY, dt DATETIME, sdt SMALLDATETIME,
+          t7 TIME(7), d2 DATETIME2(7), dto DATETIMEOFFSET(7), d DATE,
+          f FLOAT, r REAL, dc DECIMAL(38, 10), b BIT, ti TINYINT);
+        INSERT INTO t VALUES
+          (1, N'caf' + NCHAR(233) + NCHAR(26085), 'caf' + CHAR(233), N'caf' + NCHAR(233) + NCHAR(26085),
+           '6F9619FF-8B86-D011-B42D-00C04FC964FF', '<a>1</a>', 214748.3647, '9999-12-31 23:59:59', '2079-06-06',
+           '23:59:59.9999999', '2262-04-11 23:47:16.8547758', '1969-12-31 23:59:59.9999999 -05:30', '9999-12-31',
+           1.7976931348623157E308, 1.5, 9999999999999999999999999999.9999999999, 1, 255),
+          (2, 'plain', 'plain', 'plain', '00000000-0000-0000-0000-000000000001', '<b/>',
+           -214748.3648, '1753-01-01', '1900-01-01',
+           '00:00:00', '1677-09-21 00:12:43.1452242', '2024-01-01 00:00:00 +14:00', '0001-01-01',
+           -1.5, -1.5, -0.0000000001, 0, 0),
+          (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+        CREATE TABLE odd (id INT, h HIERARCHYID, v SQL_VARIANT, gm GEOMETRY, comp AS id * 2, sn SYSNAME);
+        INSERT INTO odd VALUES (1, '/1/', 5, geometry::Point(1, 2, 0), 'name');
+        DECLARE @c NVARCHAR(MAX), @v NVARCHAR(MAX);
+        SELECT @c = STRING_AGG(CAST(CONCAT('c', value, ' INT') AS NVARCHAR(MAX)), ',') WITHIN GROUP (ORDER BY value),
+               @v = STRING_AGG(CAST(value AS NVARCHAR(MAX)), ',') WITHIN GROUP (ORDER BY value) FROM GENERATE_SERIES(1, 1024);
+        EXEC('CREATE TABLE wide (' + @c + ')');
+        EXEC('INSERT INTO wide VALUES (' + @v + ')');
+        GO
+        SQL
+  - start: {}
+
+  - query: SELECT id, u8, l1, n FROM t ORDER BY id
+    expect: { rows: [['1', 'café日', 'café', 'café日'], ['2', plain, plain, plain], ['3', null, null, null]] }
+  - query: SELECT id, g, x, CAST(sm AS VARCHAR) AS sm FROM t ORDER BY id
+    expect:
+      rows:
+        - ['1', '6f9619ff-8b86-d011-b42d-00c04fc964ff', '<a>1</a>', '214748.3647']
+        - ['2', '00000000-0000-0000-0000-000000000001', '<b/>', '-214748.3648']
+        - ['3', null, null, null]
+  - query: SELECT id, CAST(dt AS VARCHAR) AS dt, CAST(sdt AS VARCHAR) AS sdt, CAST(d AS VARCHAR) AS d, CAST(t7 AS VARCHAR) AS t7 FROM t ORDER BY id
+    expect:
+      rows:
+        - ['1', '9999-12-31T23:59:59', '2079-06-06T00:00:00', '9999-12-31', '23:59:59.999999900']
+        - ['2', '1753-01-01T00:00:00', '1900-01-01T00:00:00', '0001-01-01', '00:00:00']
+        - ['3', null, null, null, null]
+  # The first and last DATETIME2(7) a nanosecond timestamp holds, and offsets that change the day.
+  - query: SELECT id, CAST(d2 AS VARCHAR) AS d2, CAST(dto AS VARCHAR) AS dto FROM t ORDER BY id
+    expect:
+      rows:
+        - ['1', '2262-04-11T23:47:16.854775800', '1970-01-01T05:29:59.999999900Z']
+        - ['2', '1677-09-21T00:12:43.145224200', '2023-12-31T10:00:00Z']
+        - ['3', null, null]
+  - query: SELECT id, f = 1.7976931348623157e308 AS max_f, r, CAST(dc AS VARCHAR) AS dc, b, ti FROM t ORDER BY id
+    expect:
+      rows:
+        - ['1', 'true', '1.5', '9999999999999999999999999999.9999999999', 'true', '255']
+        - ['2', 'false', '-1.5', '-0.0000000001', 'false', '0']
+        - ['3', null, null, null, null, null]
+
+  - query: SELECT id FROM t WHERE u8 = 'café日'
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM t WHERE g = '6f9619ff-8b86-d011-b42d-00c04fc964ff'
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM t WHERE sm = 214748.3647
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM t WHERE d >= DATE '9999-12-31'
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM t WHERE b = true
+    expect: { rows: [['1']] }
+
+  - query: SELECT c1, c512, c1024 FROM wide
+    expect: { rows: [['1', '512', '1024']] }
+  - query: SELECT count(*) AS n FROM information_schema.columns WHERE table_name = 'wide'
+    expect: { rows: [['1024']] }
+
+  - query: SELECT * FROM odd
+    expect: { rows: [['1', '2', name]] }
+  - assert-log:
+      contains:
+        - "Column 'h' of table 'odd' has unsupported data type 'hierarchyid' and will be ignored"
+        - "Column 'v' of table 'odd' has unsupported data type 'sql_variant' and will be ignored"
+        - "Column 'gm' of table 'odd' has unsupported data type 'geometry' and will be ignored"
