@@ -299,7 +299,7 @@ clap = { version = "4.5.60", features = ["derive", "env"] }
 crash-handler = "0.8"
 crc-fast = "1.10.0"
 ctor = "1.0.13"
-clickhouse-rs = { git = "https://github.com/spiceai/clickhouse-rs.git", rev = "6dfdedeb5131170b3294583a7b385a33b718800d", features = [
+clickhouse-rs = { git = "https://github.com/spiceai/clickhouse-rs.git", rev = "195e70185ea89ba59d78f7a3384ec991338d61c2", features = [
     "tokio_io",
     "tls",
 ] } # branch: async-await

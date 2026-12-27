@@ -4149,7 +4149,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 [[package]]
 name = "clickhouse-rs"
 version = "1.1.0-alpha.1"
-source = "git+https://github.com/spiceai/clickhouse-rs.git?rev=6dfdedeb5131170b3294583a7b385a33b718800d#6dfdedeb5131170b3294583a7b385a33b718800d"
+source = "git+https://github.com/spiceai/clickhouse-rs.git?rev=195e70185ea89ba59d78f7a3384ec991338d61c2#195e70185ea89ba59d78f7a3384ec991338d61c2"
 dependencies = [
  "byteorder",
  "cfg-if",
@@ -4179,7 +4179,7 @@ dependencies = [
 [[package]]
 name = "clickhouse-rs-cityhash-sys"
 version = "0.1.2"
-source = "git+https://github.com/spiceai/clickhouse-rs.git?rev=6dfdedeb5131170b3294583a7b385a33b718800d#6dfdedeb5131170b3294583a7b385a33b718800d"
+source = "git+https://github.com/spiceai/clickhouse-rs.git?rev=195e70185ea89ba59d78f7a3384ec991338d61c2#195e70185ea89ba59d78f7a3384ec991338d61c2"
 dependencies = [
  "cc",
 ]

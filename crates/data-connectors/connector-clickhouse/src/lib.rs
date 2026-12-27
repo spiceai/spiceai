@@ -550,6 +550,94 @@ mod tests {
         drop(pool);
         server.join().expect("the server thread finishes");
     }
+
+    /// A query after one whose result cannot be read gets a connection of its own. The
+    /// first connection's went back to the pool half-read, and the next query panicked.
+    #[tokio::test]
+    async fn a_result_that_cannot_be_read_does_not_break_the_next_query() {
+        use datafusion_table_providers::sql::db_connection_pool::DbConnectionPool;
+        use futures::TryStreamExt;
+        use std::io::{Read, Write};
+
+        /// A `Data` packet of one block with a one-byte column named `c`.
+        fn data_packet(type_name: &str, values: &[u8]) -> Vec<u8> {
+            let mut packet = vec![1, 0, 1, 0, 2, 0xff, 0xff, 0xff, 0xff, 0, 1];
+            packet.extend(uvarint(values.len() as u64));
+            packet.extend([1, b'c']);
+            packet.extend(uvarint(type_name.len() as u64));
+            packet.extend(type_name.as_bytes());
+            packet.extend(values);
+            packet
+        }
+
+        // The server sends a block without rows first, then the rows.
+        let mut readable = data_packet("UInt8", &[]);
+        readable.extend(data_packet("UInt8", &[42]));
+        readable.push(5); // End of stream.
+        // The first query's answer cannot be read, on whichever connection it arrives.
+        let answers = Arc::new(std::sync::Mutex::new(vec![
+            readable,
+            data_packet("Unreadable", &[]),
+        ]));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local listener");
+        let port = listener.local_addr().expect("listener address").port();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let mut socket = socket.expect("accept the client");
+                let answers = Arc::clone(&answers);
+                std::thread::spawn(move || {
+                    let mut request = [0_u8; 4096];
+                    while socket.read(&mut request).is_ok_and(|read| read > 0) {
+                        let reply = match request[0] {
+                            // Hello: a one-letter name, a version and a revision.
+                            0 => vec![0, 1, b'm', 1, 1, 1],
+                            1 => answers
+                                .lock()
+                                .expect("lock the answers")
+                                .pop()
+                                .expect("one answer per query"),
+                            // Ping.
+                            4 => vec![4],
+                            // A cancelled query ends the connection.
+                            _ => return,
+                        };
+                        socket.write_all(&reply).expect("answer the client");
+                    }
+                });
+            }
+        });
+
+        let options = Options::from_str(&format!(
+            "tcp://default@127.0.0.1:{port}/default?compression=none"
+        ))
+        .expect("connection options");
+        let pool =
+            crate::pool::ClickhouseConnectionPool::new(options, "default".into(), String::new());
+        let connection = pool.connect().await.expect("connect");
+        let connection = connection.as_async().expect("an async connection");
+
+        let error = connection
+            .query_arrow("SELECT c", &[], None)
+            .await
+            .map(|_| ())
+            .expect_err("the first result has a type the driver cannot read");
+        assert!(error.to_string().contains("Unreadable"), "{error}");
+
+        let batches: Vec<_> = connection
+            .query_arrow("SELECT c", &[], None)
+            .await
+            .expect("the second query gets a readable result")
+            .try_collect()
+            .await
+            .expect("the second result is read to its end");
+        assert_eq!(
+            batches
+                .iter()
+                .map(arrow::array::RecordBatch::num_rows)
+                .sum::<usize>(),
+            1
+        );
+    }
 }
 
 // Self-register into `data-connector-api`'s linkme `DATA_CONNECTOR_REGISTRATIONS` slice. Any binary/tool that
