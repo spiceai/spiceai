@@ -77,6 +77,10 @@ impl CatalogConnector for MySQLCatalog {
         self
     }
 
+    fn writes_unsupported(&self, catalog: &Catalog) -> Option<String> {
+        Some(super::connector_only_reads(catalog))
+    }
+
     fn parameters(&self) -> Option<&Parameters> {
         Some(&self.params.parameters)
     }

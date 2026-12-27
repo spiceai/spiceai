@@ -101,6 +101,10 @@ impl CatalogConnector for DuckLakeCatalog {
         self
     }
 
+    fn writes_unsupported(&self, _catalog: &Catalog) -> Option<String> {
+        None
+    }
+
     fn parameters(&self) -> Option<&Parameters> {
         Some(&self.params.parameters)
     }

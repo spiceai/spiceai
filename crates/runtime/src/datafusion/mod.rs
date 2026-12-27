@@ -2597,9 +2597,6 @@ impl DataFusion {
     }
 
     pub fn mark_catalog_writable(&self, catalog_name: &str) -> Result<()> {
-        tracing::warn!(
-            "Access mode 'read_write' is enabled for catalog {catalog_name}. This feature is currently in preview."
-        );
         self.writable_catalogs
             .write()
             .map_err(|_| Error::UnableToLockWritableCatalogs {})?
@@ -2694,9 +2691,6 @@ impl DataFusion {
     }
 
     pub fn mark_dataset_writable(&self, dataset_name: &TableReference) -> Result<()> {
-        tracing::warn!(
-            "Access mode 'read_write' is enabled for dataset {dataset_name}. This feature is currently in preview."
-        );
         self.data_writers
             .write()
             .map_err(|_| Error::UnableToLockDataWriters {})?
@@ -7217,10 +7211,6 @@ impl DataFusion {
         }
         if let Some(writers) = &mut writers {
             if takes_writes {
-                tracing::warn!(
-                    "Access mode 'read_write' is enabled for dataset {}. This feature is currently in preview.",
-                    dataset.name,
-                );
                 writers.insert(dataset.name.clone());
             } else {
                 withdraw_write_access(writers, &dataset.name);
@@ -7615,9 +7605,19 @@ impl DataFusion {
         &self,
         dataset_name: &str,
     ) -> Result<Arc<dyn TableProvider>> {
+        self.get_accelerated_table_provider_of(&TableReference::from(dataset_name))
+            .await
+    }
+
+    /// [`Self::get_accelerated_table_provider`] for a table a plan names, which
+    /// keeps the catalog and schema the plan resolved it in.
+    pub async fn get_accelerated_table_provider_of(
+        &self,
+        dataset_name: &TableReference,
+    ) -> Result<Arc<dyn TableProvider>> {
         let mut table = self
             .ctx
-            .table_provider(dataset_name)
+            .table_provider(dataset_name.clone())
             .await
             .map_err(find_datafusion_root)
             .context(UnableToGetTableSnafu)?;

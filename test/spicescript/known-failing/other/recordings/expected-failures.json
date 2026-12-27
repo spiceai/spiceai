@@ -265,6 +265,64 @@
       "group": "other"
     }
   ],
+  "postgres-insert-column-defaults": [
+    {
+      "run": "postgres-insert-column-defaults",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO defaults (id) VALUES (1)",
+      "kind": "error",
+      "signature": "Spice rejected the statement: 400 Bad Request: Failed to execute query: Error during planning: Failed to insert into dataset 'defaults' (postgres): the INSERT gives no value for column 'name', and the source sets a default for it that Spice does not apply. Give 'name' a value in the INSERT. See: htt",
+      "group": "other"
+    },
+    {
+      "run": "postgres-insert-column-defaults",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO defaults (id, name) VALUES (2, NULL)",
+      "kind": "error",
+      "signature": "Spice rejected the statement: 400 Bad Request: Failed to execute query: Error during planning: Failed to insert into dataset 'defaults' (postgres): the INSERT gives no value for column 'n', and the source sets a default for it that Spice does not apply. Give 'n' a value in the INSERT. See: https://s",
+      "group": "other"
+    },
+    {
+      "run": "postgres-insert-column-defaults",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO required (id) VALUES (1)",
+      "kind": "error",
+      "signature": "Spice rejected the statement: 400 Bad Request: Failed to execute query: Error during planning: Failed to insert into dataset 'required' (postgres): the INSERT gives no value for column 'n', and the source sets a default for it that Spice does not apply. Give 'n' a value in the INSERT. See: https://s",
+      "group": "other"
+    },
+    {
+      "run": "postgres-insert-column-defaults",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO serials (v) VALUES ('second')",
+      "kind": "error",
+      "signature": "Spice rejected the statement: 400 Bad Request: Failed to execute query: Error during planning: Failed to insert into dataset 'serials' (postgres): the INSERT gives no value for column 'id', and the source sets a default for it that Spice does not apply. Give 'id' a value in the INSERT. See: https://",
+      "group": "other"
+    },
+    {
+      "run": "postgres-insert-column-defaults",
+      "who": "default",
+      "key": "source-query: {\"src\":\"SELECT id, name, n FROM defaults ORDER BY id\"} #2",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"10\"), Some(\"dflt\"), Some(\"7\")], [Some(\"11\"), None, Some(\"7\")]], expected [[Some(\"1\"), Some(\"dflt\"), Some(\"7\")], [Some(\"2\"), None, Some(\"7\")], [Some(\"10\"), Some(\"dflt\"), Some(\"7\")], [Some(\"11\"), None, Some(\"7\")]]",
+      "group": "other"
+    },
+    {
+      "run": "postgres-insert-column-defaults",
+      "who": "default",
+      "key": "source-query: {\"src\":\"SELECT id, n FROM required ORDER BY id\"}",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"10\"), Some(\"7\")]], expected [[Some(\"1\"), Some(\"7\")], [Some(\"10\"), Some(\"7\")]]",
+      "group": "other"
+    },
+    {
+      "run": "postgres-insert-column-defaults",
+      "who": "default",
+      "key": "source-query: {\"src\":\"SELECT id, v FROM serials ORDER BY id\"}",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"1\"), Some(\"first\")]], expected [[Some(\"1\"), Some(\"first\")], [Some(\"2\"), Some(\"second\")]]",
+      "group": "other"
+    }
+  ],
   "reload-edit-while-source-down": [
     {
       "run": "reload-edit-while-source-down[change=mode]",
