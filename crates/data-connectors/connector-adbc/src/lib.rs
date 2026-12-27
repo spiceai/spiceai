@@ -2272,6 +2272,7 @@ mod function_support_tests {
         FederatedPlanNode, FederatedPlanner, FederatedTableProviderAdaptor,
         FederationAnalyzerForLogicalPlan,
     };
+    use datafusion_table_providers::sql::db_connection_pool::DbConnectionPool;
     use datafusion_table_providers::sql::db_connection_pool::adbcpool::ADBCPool;
 
     use super::{AdbcTableFactoryWithPolicy, dialect_for_driver};
@@ -2298,6 +2299,7 @@ mod function_support_tests {
     /// batches while recording executed SQL. Everything else reports
     /// `NotImplemented`.
     struct StubDatabase {
+        describes_queries: bool,
         schemas: Arc<HashMap<TableReference, Schema>>,
         statement_attempts: Arc<AtomicUsize>,
         batches: Option<Arc<Vec<RecordBatch>>>,
@@ -2307,6 +2309,7 @@ mod function_support_tests {
     impl Default for StubDatabase {
         fn default() -> Self {
             Self {
+                describes_queries: true,
                 schemas: Arc::new([(TableReference::bare("t"), table_schema())].into()),
                 statement_attempts: Arc::default(),
                 batches: None,
@@ -2320,6 +2323,7 @@ mod function_support_tests {
             let submitted_sql = Arc::new(Mutex::new(Vec::new()));
             (
                 Self {
+                    describes_queries: true,
                     schemas: Arc::new([(TableReference::bare("t"), table_schema())].into()),
                     statement_attempts: Arc::default(),
                     batches: Some(Arc::new(batches)),
@@ -2331,6 +2335,7 @@ mod function_support_tests {
     }
 
     struct StubConnection {
+        describes_queries: bool,
         schemas: Arc<HashMap<TableReference, Schema>>,
         statement_attempts: Arc<AtomicUsize>,
         batches: Option<Arc<Vec<RecordBatch>>>,
@@ -2340,6 +2345,7 @@ mod function_support_tests {
     // same statement, which the ADBC table factory requires of every driver.
     #[derive(Clone)]
     struct StubStatement {
+        describes_queries: bool,
         statement_attempts: Arc<AtomicUsize>,
         schema: Schema,
         batches: Option<Arc<Vec<RecordBatch>>>,
@@ -2371,6 +2377,7 @@ mod function_support_tests {
 
         fn new_connection(&self) -> AdbcResult<StubConnection> {
             Ok(StubConnection {
+                describes_queries: self.describes_queries,
                 schemas: Arc::clone(&self.schemas),
                 statement_attempts: Arc::clone(&self.statement_attempts),
                 batches: self.batches.clone(),
@@ -2410,6 +2417,7 @@ mod function_support_tests {
 
         fn new_statement(&mut self) -> AdbcResult<StubStatement> {
             Ok(StubStatement {
+                describes_queries: self.describes_queries,
                 statement_attempts: Arc::clone(&self.statement_attempts),
                 schema: table_schema(),
                 batches: self.batches.clone(),
@@ -2575,6 +2583,9 @@ mod function_support_tests {
         }
 
         fn execute_schema(&mut self) -> AdbcResult<Schema> {
+            if !self.describes_queries {
+                return Err(not_implemented("execute_schema"));
+            }
             let indices = projected_column_indices(&self.sql, &self.schema);
             self.schema.project(&indices).map_err(|error| {
                 AdbcError::with_message_and_status(error.to_string(), Status::Internal)
@@ -2610,6 +2621,36 @@ mod function_support_tests {
         fn cancel(&mut self) -> AdbcResult<()> {
             Err(not_implemented("cancel"))
         }
+    }
+
+    /// A driver that cannot describe a query is asked for no rows of it instead. A join
+    /// that returns two columns of one name, and `WITH RECURSIVE`, stay at the top level
+    /// of that query: `MySQL` refuses the one inside a CTE and `BigQuery` the other.
+    #[tokio::test]
+    async fn the_schema_of_a_query_is_read_with_the_query_at_the_top_level() {
+        let mut mismatches = vec![];
+        for sql in [
+            "SELECT a.id, b.id FROM t AS a JOIN t AS b ON a.id = b.id",
+            "WITH RECURSIVE n AS (SELECT 1 AS id UNION ALL SELECT id + 1 FROM n WHERE id < 3) \
+             SELECT n.id, t.val FROM n JOIN t ON n.id = t.id",
+        ] {
+            let (mut database, submitted_sql) = StubDatabase::with_batches(vec![ilike_fixture()]);
+            database.describes_queries = false;
+            let pool = ADBCPool::new(database, None).expect("build the stub ADBC pool");
+            let connection = pool.connect().await.expect("a connection");
+            let connection = connection.as_sync().expect("a sync connection");
+            let rows = connection
+                .query_arrow(sql, &[], None)
+                .expect("the driver answers the statement");
+            datafusion::physical_plan::common::collect(rows)
+                .await
+                .expect("read the rows");
+            let submitted_sql = submitted_sql.lock().expect("stub SQL recorder lock");
+            if *submitted_sql != [format!("{sql}\nLIMIT 0"), sql.to_string()] {
+                mismatches.push(submitted_sql.clone());
+            }
+        }
+        assert_eq!(mismatches, Vec::<Vec<String>>::new());
     }
 
     fn projected_column_indices(sql: &str, schema: &Schema) -> Vec<usize> {

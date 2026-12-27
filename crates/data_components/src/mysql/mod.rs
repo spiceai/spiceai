@@ -38,8 +38,8 @@ impl Read for MySQLTableFactory {
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::arrow::util::pretty::pretty_format_batches;
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
     use datafusion_table_providers::sql::arrow_sql_gen::mysql::{
         MysqlZeroDateBehavior, rows_to_arrow,
     };
@@ -61,7 +61,7 @@ mod tests {
         let long = ColumnType::MYSQL_TYPE_LONGLONG;
         let field = |name: &str| Field::new(name, DataType::Int64, true);
         for (names, planned) in [
-            (["id", "id"], ["id", "id"]),
+            (["id", "id"], ["id", "id:1"]),
             (["b", "a"], ["a", "b"]),
             (["count(*)", "a"], ["count(Int64(1))", "a"]),
         ] {
@@ -72,20 +72,13 @@ mod tests {
             let schema = Arc::new(Schema::new(planned.map(field).to_vec()));
             let batch = rows_to_arrow(rows, &Some(schema), MysqlZeroDateBehavior::default())
                 .unwrap_or_else(|error| panic!("{names:?}: {error}"));
-            let shown = pretty_format_batches(&[batch])
-                .expect("a table")
-                .to_string();
-            let values: Vec<&str> = shown
-                .lines()
-                .nth(3)
-                .expect("a row")
-                .split_whitespace()
+            assert_eq!(batch.num_rows(), 1, "{names:?}");
+            let values: Vec<Option<i64>> = batch
+                .columns()
+                .iter()
+                .flat_map(|column| column.as_primitive::<Int64Type>().iter())
                 .collect();
-            assert_eq!(
-                values,
-                ["|", "1", "|", "2", "|"],
-                "{names:?} read as {planned:?}"
-            );
+            assert_eq!(values, [Some(1), Some(2)], "{names:?} read as {planned:?}");
         }
     }
 
