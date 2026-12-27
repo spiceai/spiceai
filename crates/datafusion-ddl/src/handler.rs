@@ -46,7 +46,7 @@ pub struct CreateTableParams {
     pub table_name: String,
     pub arrow_schema: Arc<Schema>,
     pub primary_key: Vec<String>,
-    /// Columns the statement gives a `DEFAULT`, in name order.
+    /// Columns the statement gives a `DEFAULT`.
     pub column_defaults: Vec<String>,
     /// Whether the statement declares a `UNIQUE` constraint.
     pub has_unique_constraint: bool,

@@ -1,0 +1,257 @@
+name: ducklake-catalog
+duration: 90s
+tags: [long]
+description: >
+  A DuckLake catalog lists exactly the tables and views its include and exclude
+  patterns select, in every schema they name, and answers each one as DuckDB
+  reading the same lake does. A second catalog on the lake, with access
+  read_write_create, creates and drops schemas and tables with SQL: DuckDB sees
+  each one with the types, names and NOT NULL declared and the rows inserted,
+  and a statement that a DuckLake table cannot follow, or that names something
+  the patterns leave out, is refused and changes nothing. Tables and schemas
+  created, renamed and dropped by either writer reach the first catalog on its
+  own refresh, without a restart.
+
+sources:
+  lake: { kind: ducklake }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: ducklake-catalog
+  catalogs:
+    - from: ducklake
+      name: dl
+      include: ['main.*', 'other*.*', 'Mixed S.*']
+      exclude: ['main.secret', '*.tmp_*']
+      params: ${sources.lake.params}
+    - from: ducklake
+      name: rw
+      access: read_write_create
+      exclude: ['main.secret']
+      params: ${sources.lake.params}
+
+defaults:
+  expect: { oracle: lake }
+  query-timeout: 30s
+
+steps:
+  - source-exec:
+      lake: |
+        CREATE TABLE orders AS SELECT i::INTEGER AS id, (1 + i % 50)::INTEGER AS item_id, (i % 7)::INTEGER AS qty, CASE WHEN i % 5 = 0 THEN NULL ELSE 'n' || i END AS note FROM range(1, 501) r(i);
+        CREATE TABLE items AS SELECT i::INTEGER AS id, 'item ' || i AS name, (i * 2.5)::DECIMAL(10, 2) AS price FROM range(1, 51) r(i);
+        CREATE TABLE "Order Lines" ("OrderId" INTEGER, "select" INTEGER, "Unit Price" DECIMAL(8, 2));
+        INSERT INTO "Order Lines" VALUES (1, 10, 1.25), (2, NULL, 99.99), (3, 30, NULL);
+        CREATE TABLE "we.ird ""n'1" (id INTEGER, "a""b.c" INTEGER);
+        INSERT INTO "we.ird ""n'1" VALUES (1, 11), (2, NULL);
+        CREATE TABLE empty_t (id INTEGER, v VARCHAR);
+        CREATE TABLE secret (id INTEGER);
+        INSERT INTO secret VALUES (1);
+        CREATE TABLE tmp_load (id INTEGER);
+        CREATE VIEW item_totals AS SELECT item_id, count(*) AS orders, sum(qty)::BIGINT AS qty FROM main.orders GROUP BY item_id;
+        CREATE SCHEMA other;
+        CREATE TABLE other.orders (id INTEGER, v VARCHAR);
+        INSERT INTO other.orders VALUES (1, 'one'), (2, NULL);
+        CREATE SCHEMA "Mixed S";
+        CREATE TABLE "Mixed S"."T" (x INTEGER);
+        INSERT INTO "Mixed S"."T" VALUES (5);
+        CREATE SCHEMA ignored;
+        CREATE TABLE ignored.x (id INTEGER);
+  - start: {}
+
+  # What the patterns select, and its rows.
+  - query: >
+      SELECT table_schema, table_name FROM information_schema.tables
+      WHERE table_catalog = 'dl' AND table_schema <> 'information_schema' ORDER BY 1, 2
+    expect:
+      rows:
+        - [Mixed S, T]
+        - [main, Order Lines]
+        - [main, empty_t]
+        - [main, item_totals]
+        - [main, items]
+        - [main, orders]
+        - [main, "we.ird \"n'1"]
+        - [other, orders]
+  - query: SELECT * FROM dl.main.orders
+    oracle-sql: SELECT * FROM orders
+  - query: SELECT * FROM dl.main."Order Lines"
+    oracle-sql: SELECT * FROM "Order Lines"
+  - query: SELECT "OrderId", "select" FROM dl.main."Order Lines" WHERE "Unit Price" > 1 AND "select" IS NOT NULL
+    expect: { rows: [['1', '10']] }
+  - query: SELECT id, "a""b.c" FROM dl.main."we.ird ""n'1"
+    expect: { rows: [['1', '11'], ['2', null]] }
+  - query: SELECT count(*) AS n, sum(id) AS total FROM dl.main.empty_t
+    expect: { rows: [['0', null]] }
+  - query: SELECT * FROM dl.main.item_totals
+    oracle-sql: SELECT * FROM item_totals
+  - query: SELECT * FROM dl.other.orders
+    expect: { rows: [['1', one], ['2', null]] }
+  - query: SELECT * FROM dl."Mixed S"."T"
+    expect: { rows: [['5']] }
+  - query: >
+      SELECT i.name, count(*) AS n, sum(o.qty) AS qty FROM dl.main.orders o
+      JOIN dl.main.items i ON o.item_id = i.id WHERE o.note IS NOT NULL GROUP BY i.name
+    oracle-sql: >
+      SELECT i.name, count(*) AS n, sum(o.qty) AS qty FROM orders o
+      JOIN items i ON o.item_id = i.id WHERE o.note IS NOT NULL GROUP BY i.name
+  - query: SELECT * FROM dl.main.secret
+    expect-error: not found
+  - query: SELECT * FROM dl.main.tmp_load
+    expect-error: not found
+  - query: SELECT * FROM dl.ignored.x
+    expect-error: not found
+
+  # A catalog without the access takes no statement.
+  - query: CREATE TABLE dl.main.nope (id INT)
+    expect-error: is not allowed on catalog 'dl'
+  - query: DROP TABLE dl.main.orders
+    expect-error: is not allowed on catalog 'dl'
+  - query: DROP SCHEMA dl.other
+    expect-error: is not allowed on catalog 'dl'
+
+  # Created and written through Spice, read by both.
+  - query: CREATE SCHEMA rw.analytics
+    expect: { rows: [["Schema 'rw.analytics' created"]] }
+  - query: >
+      CREATE TABLE rw.analytics.events (id BIGINT NOT NULL, "Kind" VARCHAR, amount DECIMAL(20, 6),
+      at TIMESTAMP, zoned TIMESTAMP WITH TIME ZONE, day DATE, ok BOOLEAN, small SMALLINT, big BIGINT UNSIGNED, d DOUBLE, tags VARCHAR[])
+    expect: { rows: [["Table 'rw.analytics.events' created"]] }
+  - source-query:
+      lake: SELECT column_name, data_type, is_nullable FROM duckdb_columns() WHERE database_name = 'lake' AND schema_name = 'analytics' ORDER BY column_index
+    expect:
+      rows:
+        - [id, BIGINT, 'false']
+        - [Kind, VARCHAR, 'true']
+        - [amount, 'DECIMAL(20,6)', 'true']
+        - [at, TIMESTAMP, 'true']
+        - [zoned, TIMESTAMP WITH TIME ZONE, 'true']
+        - [day, DATE, 'true']
+        - [ok, BOOLEAN, 'true']
+        - [small, SMALLINT, 'true']
+        - [big, UBIGINT, 'true']
+        - [d, DOUBLE, 'true']
+        - [tags, 'VARCHAR[]', 'true']
+  - query: SELECT count(*) AS n FROM rw.analytics.events
+    expect: { rows: [['0']] }
+  - spice-exec: >
+      INSERT INTO rw.analytics.events (id, "Kind", amount, at, day, ok, small, big, d) VALUES
+      (1, 'click', -12345678901234.567890, '2026-03-01T10:00:00.123456', '2024-02-29', true, -32768, 18446744073709551615, 0.5),
+      (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+  - query: SELECT id, "Kind", amount, at, day, ok, small, big, d FROM rw.analytics.events
+    oracle-sql: SELECT id, "Kind", amount, at, day, ok, small, big, d FROM analytics.events
+  - source-query:
+      lake: SELECT id, "Kind", amount, big FROM analytics.events ORDER BY id
+    expect:
+      rows:
+        - ['1', click, '-12345678901234.567890', '18446744073709551615']
+        - ['2', null, null, null]
+
+  # Repeats, and names that differ only in case.
+  - query: CREATE SCHEMA rw.analytics
+    expect-error: "Failed to create schema 'rw.analytics' (ducklake): schema 'analytics' already exists"
+  - query: CREATE SCHEMA IF NOT EXISTS rw.analytics
+    expect: { rows: [["Schema 'rw.analytics' already exists"]] }
+  - query: CREATE TABLE rw.analytics.events (id INT)
+    expect-error: "Failed to create table 'rw.analytics.events' (ducklake): Table 'events' already exists in schema 'analytics'"
+  - query: CREATE TABLE rw.analytics."EVENTS" (id INT)
+    expect-error: already exists
+  - query: CREATE TABLE IF NOT EXISTS rw.analytics.events (other INT)
+    expect: { rows: [["Table 'rw.analytics.events' already exists"]] }
+  - query: SELECT count(*) AS n, max(id) AS hi FROM rw.analytics.events
+    expect: { rows: [['2', '2']] }
+
+  # What a DuckLake table cannot have is refused, not left out.
+  - query: CREATE TABLE rw.analytics.bad (id INT PRIMARY KEY)
+    expect-error: PRIMARY KEY is not supported in a DuckLake catalog
+  - query: CREATE TABLE rw.analytics.bad (id INT UNIQUE)
+    expect-error: UNIQUE is not supported in a DuckLake catalog
+  - query: CREATE TABLE rw.analytics.bad (id INT DEFAULT 5)
+    expect-error: DEFAULT is not supported in a DuckLake catalog
+  - query: CREATE OR REPLACE TABLE rw.analytics.events (id INT)
+    expect-error: OR REPLACE is not supported in a DuckLake catalog
+  - query: CREATE TABLE rw.analytics.bad (id INT) PARTITION BY (id)
+    expect-error: PARTITION BY is not supported in a DuckLake catalog
+  - query: CREATE TABLE rw.analytics.bad AS SELECT 1 AS id
+    expect-error: CREATE TABLE ... AS SELECT is not supported in this catalog
+  - query: CREATE TABLE rw.absent.bad (id INT)
+    expect-error: schema 'absent' does not exist
+  - query: CREATE TABLE rw.main.secret (id INT)
+    expect-error: leave out 'main.secret'
+  - query: DROP TABLE rw.main.secret
+    expect-error: table 'main.secret' does not exist
+  - query: DROP TABLE rw.main.item_totals
+    expect-error: is of type View
+  - query: DROP SCHEMA rw.analytics
+    expect-error: schema 'analytics' still holds 1 tables or views
+  - query: DROP SCHEMA rw.analytics CASCADE
+    expect-error: CASCADE is not supported in a DuckLake catalog
+  - source-query:
+      lake: SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'lake' AND (table_schema = 'analytics' OR table_name IN ('secret', 'item_totals')) ORDER BY 1, 2
+    expect:
+      rows: [[analytics, events], [main, item_totals], [main, secret]]
+
+  # A dropped table is gone at once, and one created again under its name is not
+  # read with the plan of the old one.
+  - query: SELECT * FROM rw.other.orders
+    expect: { rows: [['1', one], ['2', null]] }
+  - query: DROP TABLE rw.other.orders
+    expect: { rows: [["Table 'rw.other.orders' dropped"]] }
+  - query: SELECT * FROM rw.other.orders
+    expect-error: not found
+  - query: DROP TABLE rw.other.orders
+    expect-error: table 'other.orders' does not exist
+  - query: DROP TABLE IF EXISTS rw.other.orders
+    expect: { rows: [["Table 'rw.other.orders' does not exist"]] }
+  - query: CREATE TABLE rw.other.orders (v INT, "x y" VARCHAR)
+    expect: { rows: [["Table 'rw.other.orders' created"]] }
+  - spice-exec: INSERT INTO rw.other.orders VALUES (7, 'seven')
+  - query: SELECT * FROM rw.other.orders
+    expect: { rows: [['7', seven]] }
+
+  # Changes by either writer reach the other catalog on its refresh.
+  - query: CREATE SCHEMA rw.other_two
+    expect: { rows: [["Schema 'rw.other_two' created"]] }
+  - query: CREATE TABLE rw.other_two.n (x INT)
+    expect: { rows: [["Table 'rw.other_two.n' created"]] }
+  - spice-exec: INSERT INTO rw.other_two.n VALUES (42)
+  - source-exec:
+      lake: |
+        CREATE TABLE later AS SELECT 1 AS id, 'new' AS v;
+        DROP VIEW item_totals;
+        DROP TABLE items;
+        ALTER TABLE empty_t RENAME TO renamed;
+        DROP TABLE "Mixed S"."T";
+        DROP SCHEMA "Mixed S";
+  - query: >
+      SELECT table_schema, table_name FROM information_schema.tables
+      WHERE table_catalog = 'dl' AND table_schema <> 'information_schema' ORDER BY 1, 2
+    expect:
+      rows:
+        - [main, Order Lines]
+        - [main, later]
+        - [main, orders]
+        - [main, renamed]
+        - [main, "we.ird \"n'1"]
+        - [other, orders]
+        - [other_two, n]
+    eventually: 150s
+  - query: SELECT x FROM dl.other_two.n
+    expect: { rows: [['42']] }
+  - query: SELECT v, id FROM dl.main.later
+    expect: { rows: [[new, '1']] }
+  - query: SELECT v, "x y" FROM dl.other.orders
+    expect: { rows: [['7', seven]] }
+
+  # Emptied, the schema can go.
+  - query: DROP TABLE rw.analytics.events
+    expect: { rows: [["Table 'rw.analytics.events' dropped"]] }
+  - query: DROP SCHEMA rw.analytics
+    expect: { rows: [["Schema 'rw.analytics' dropped"]] }
+  - query: DROP SCHEMA rw.analytics
+    expect-error: schema 'analytics' does not exist
+  - query: DROP SCHEMA IF EXISTS rw.analytics
+    expect: { rows: [["Schema 'rw.analytics' does not exist"]] }
+  - source-query:
+      lake: SELECT count(*) FROM information_schema.schemata WHERE catalog_name = 'lake' AND schema_name = 'analytics'
+    expect: { rows: [['0']] }

@@ -293,9 +293,11 @@ impl AnalyzerRule for DdlAnalyzerRule {
                     .constraints
                     .iter()
                     .any(|constraint| matches!(constraint, Constraint::Unique(_)));
-                let mut column_defaults: Vec<String> =
-                    create.column_defaults.keys().cloned().collect();
-                column_defaults.sort_unstable();
+                let column_defaults = create
+                    .column_defaults
+                    .iter()
+                    .map(|(column, _)| column.clone())
+                    .collect();
 
                 // Pop the extension store (stored by the SQL pre-processor).
                 let extension_key = create.name.to_string();
