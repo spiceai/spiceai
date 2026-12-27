@@ -1,5 +1,5 @@
 name: otlp-ingest-wal
-duration: 7s
+duration: 14s
 tags: []
 description: >
   An OTLP dataset whose data is in a local directory
@@ -11,7 +11,9 @@ description: >
   within 10 s, once the log is replayed, and then reads every record of
   every acknowledged export, none twice, and no record that was not sent.
   A DELETE removes the records of exports acknowledged before it, committed
-  or not. The instance is killed again right after an idle load, with
+  or not. The dataset is redefined while it takes exports (its retention
+  is set): the exports acknowledged around the change are all read, each
+  once. The instance is killed again right after an idle load, with
   acknowledged exports the dataset may not have committed: the same holds,
   and the deleted records stay deleted.
 
@@ -37,6 +39,9 @@ spicepod:
         mode: file
         refresh_mode: append
 
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
 steps:
   - start: {}
 
@@ -60,6 +65,26 @@ steps:
   # How far the commits are behind the acknowledgements is published for the
   # dataset, and is 0 once no export waits.
   - wait-metric: { name: dataset_acceleration_commit_lag_ms, labels: { dataset: otel_logs }, below: 1, timeout: 30s }
+
+  # The dataset is redefined while it takes exports: the exports acknowledged
+  # before the change are committed first, and none is lost or read twice.
+  - background: { id: redefined, otlp-logs: { exports: 4000, records: 20 }, concurrency: 8 }
+  - sleep: 1s
+  - edit-spicepod:
+      datasets:
+        otel_logs: { acceleration: { retention_check_enabled: true, retention_period: 365d, retention_check_interval: 1h } }
+  - assert-log:
+      count: { "Dataset otel_logs registered \\(otlp:logs\\)": 2 }
+    eventually: 30s
+  # While the dataset is taken down and registered again, for a few
+  # milliseconds, an export is refused as retryable.
+  - stop-background: { id: redefined, allow: ["dataset 'otel_logs' is not loaded yet, so this export was not stored; retry the export"] }
+  - query: >
+      SELECT count(*) = ${captured.redefined_acked_records} AS acknowledged_read,
+        count(*) = count(DISTINCT body) AS each_once FROM otel_logs
+      WHERE split_part(body, '/', 2) = 'redefined'
+        AND CAST(split_part(body, '/', 3) AS BIGINT) IN (${captured.redefined_acked_exports})
+    expect: { rows: [['true', 'true']] }
 
   # Killed while it takes exports, 8 at a time.
   - background: { id: load, otlp-logs: { exports: 4000, records: 20 }, concurrency: 8 }
