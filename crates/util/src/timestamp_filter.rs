@@ -52,8 +52,6 @@ enum Iso8601Comparison {
     Lexical,
     /// Expand compact dates before comparing them in DataFusion.
     Normalize,
-    /// A lower bound for a source scan, rechecked locally with Normalize.
-    SourceLowerBound,
 }
 
 /// Builds a filter expression for a single column and timestamp value.
@@ -76,23 +74,8 @@ fn convert_timestamp_expr(
         ),
         TimestampFormat::Iso8601 => {
             let iso_string = nanos_to_iso8601_string(timestamp_in_nanos);
-            match iso8601 {
-                Iso8601Comparison::Lexical => {
-                    return binary_expr(ident(time_column), op, lit(iso_string));
-                }
-                Iso8601Comparison::SourceLowerBound
-                    if matches!(op, Operator::Gt | Operator::GtEq) =>
-                {
-                    // Extended dates start with YYYY-MM-DD. Compact dates of
-                    // the same year sort after any such prefix ('0' > '-').
-                    // Include the entire boundary day so that even a compact
-                    // time on an extended date reaches the local comparison.
-                    let day = iso_string
-                        .split_once('T')
-                        .map_or(iso_string.as_str(), |(day, _)| day);
-                    return binary_expr(ident(time_column), Operator::GtEq, lit(day));
-                }
-                Iso8601Comparison::Normalize | Iso8601Comparison::SourceLowerBound => {}
+            if matches!(iso8601, Iso8601Comparison::Lexical) {
+                return binary_expr(ident(time_column), op, lit(iso_string));
             }
             // Compare the column in its extended spelling, so ISO 8601 basic
             // (compact) values such as `20251220` order the same way as
@@ -321,21 +304,14 @@ impl TimestampFilterConvert {
         self
     }
 
-    /// For a refresh lower bound, build a source-safe superset if either
-    /// column requires local normalization. Recheck the original predicate
-    /// on the returned rows before writing them.
+    /// Compare text in the source's native ordering. The caller rechecks
+    /// the cutoff on the returned rows after expanding compact dates.
     #[must_use]
-    pub fn source_lower_bound(&self) -> Option<Self> {
-        if matches!(self.iso8601, Iso8601Comparison::Normalize)
+    pub fn lexical_source_filter(&self) -> Option<Self> {
+        (matches!(self.iso8601, Iso8601Comparison::Normalize)
             && (matches!(self.time_format, TimestampFormat::Iso8601)
-                || matches!(self.time_partition_format, Some(TimestampFormat::Iso8601)))
-        {
-            let mut source = self.clone();
-            source.iso8601 = Iso8601Comparison::SourceLowerBound;
-            Some(source)
-        } else {
-            None
-        }
+                || matches!(self.time_partition_format, Some(TimestampFormat::Iso8601))))
+        .then(|| self.clone().with_iso8601_rewrite(false))
     }
 
     /// Record whether each column's Arrow type is day-granular, as reported by

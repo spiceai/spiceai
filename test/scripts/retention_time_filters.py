@@ -172,7 +172,7 @@ def postgres(folder, pg_bin):
             "-l",
             folder / "pg.log",
             "-o",
-            f"-k {folder} -h 127.0.0.1 -p {port} -c max_connections=320",
+            f"-k {folder} -h 127.0.0.1 -p {port} -c max_connections=320 -c log_statement=all",
             "start",
         ],
         check=True,
@@ -228,6 +228,36 @@ def run(binary, folder, engine, layout, pg_port):
     for name, (kind, policy) in cases.items():
         source(folder, name, kind)
         tables.append(dataset(folder, name, engine, kind, policy, layout, pg_port))
+    with serve(binary, folder, tables) as port:
+        for name, (kind, policy) in cases.items():
+            if kind == "incoming":
+                expected = [1]
+            elif kind == "odd":
+                expected = {"window": [3, 4, 5, 6], "period": [1, 3, 4, 5, 6]}.get(
+                    policy, list(range(1, 8))
+                )
+            else:
+                expected = [1, 2, 3] if policy == "append" else [2, 3]
+            check_rows(port, name, expected)
+        for step in (1, 2):
+            for name, (kind, policy) in cases.items():
+                if (
+                    policy != "append"
+                    or kind == "odd"
+                    or (kind == "incoming" and step == 2)
+                ):
+                    continue
+                source(folder, name, kind, step)
+                call(port, f"datasets/{name}/acceleration/refresh", b"{}")
+                expected = (
+                    [1, 4, 5, 6, 7] if kind == "incoming" else list(range(1, 4 + step))
+                )
+                check_rows(port, name, expected)
+    print(engine, layout, len(cases), "passed", flush=True)
+
+
+@contextlib.contextmanager
+def serve(binary, folder, tables):
     pod = {
         "version": "v1",
         "kind": "Spicepod",
@@ -265,32 +295,7 @@ def run(binary, folder, engine, layout, pg_port):
                 lines = log.read_text().splitlines()
                 errors = [line for line in lines if "ERROR" in line]
                 raise AssertionError((errors or lines[-5:])[:3])
-            for name, (kind, policy) in cases.items():
-                if kind == "incoming":
-                    expected = [1]
-                elif kind == "odd":
-                    expected = {"window": [3, 4, 5, 6], "period": [1, 3, 4, 5, 6]}.get(
-                        policy, list(range(1, 8))
-                    )
-                else:
-                    expected = [1, 2, 3] if policy == "append" else [2, 3]
-                check_rows(port, name, expected)
-            for step in (1, 2):
-                for name, (kind, policy) in cases.items():
-                    if (
-                        policy != "append"
-                        or kind == "odd"
-                        or (kind == "incoming" and step == 2)
-                    ):
-                        continue
-                    source(folder, name, kind, step)
-                    call(port, f"datasets/{name}/acceleration/refresh", b"{}")
-                    expected = (
-                        [1, 4, 5, 6, 7]
-                        if kind == "incoming"
-                        else list(range(1, 4 + step))
-                    )
-                    check_rows(port, name, expected)
+            yield port
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -301,7 +306,179 @@ def run(binary, folder, engine, layout, pg_port):
                     raise
     errors = [line for line in log.read_text().splitlines() if "ERROR" in line]
     assert not errors, errors[:2]
-    print(engine, layout, len(cases), "passed", flush=True)
+
+
+def check_append_text(binary, folder, engine):
+    mark = "2025-12-20T12:00:00.100Z"
+    texts = [
+        mark,
+        "2025-12-20T10:00:00-05:00",
+        "2025-12-20T12:01:00+05:30",
+        "2025-12-20T12:00:00.09Z",
+        "2025-12-20T12:00:00.1Z",
+        "2025-12-20T12:00:00.100Z",
+        "2025-12-20T12:00:00.123456Z",
+        "2025-12-20T12:00:01",
+        "2025-12-20T12:00:01Z",
+        "2025-12-20T12:00:00Z",
+        "2025-12-20T12:00:00.099999Z",
+    ]
+    # Keep the same first row in the source. An append compares whole rows.
+    midnight = ["2025-12-20T23:59:59.9Z", "2025-12-21T00:00:00Z"]
+    mixed = ["2025-12-20T103000Z", "2025-12-20T11:00:00Z"]
+
+    def write(name, values):
+        table = pa.table({"id": list(range(1, len(values) + 1)), "et": values})
+        pq.write_table(table, folder / "new.parquet")
+        (folder / "new.parquet").replace(folder / f"{name}.parquet")
+
+    folder.mkdir()
+    tables = []
+    for name, values in [
+        ("offsets", texts[:1]),
+        ("midnight", midnight[:1]),
+        ("overlap", mixed),
+    ]:
+        write(name, values)
+        table = dataset(folder, name, engine, "iso", "append", "plain", None)
+        if name == "overlap":
+            table["acceleration"]["refresh_append_overlap"] = "1h"
+        tables.append(table)
+    with serve(binary, folder, tables) as port:
+        for name, values in [("offsets", texts), ("midnight", midnight)]:
+            check_rows(port, name, [1])
+            write(name, values)
+            call(port, f"datasets/{name}/acceleration/refresh", b"{}")
+            # These are the IDs returned by 2.4.5. The bound compares
+            # ISO spellings, so the later instant at -05:00 is absent.
+            expected = [1, 3, 5, 6, 7, 8, 9, 10] if name == "offsets" else [1, 2]
+            check_rows(port, name, expected)
+        for i in range(1, 4):
+            mixed.append(f"2025-12-20T11:0{i}:00Z")
+            write("overlap", mixed)
+            call(port, "datasets/overlap/acceleration/refresh", b"{}")
+            check_rows(port, "overlap", list(range(1, len(mixed) + 1)))
+    print(
+        engine,
+        "text offsets, fractions, midnight and three overlap appends passed",
+        flush=True,
+    )
+
+
+def check_source_filters(binary, folder, pg_bin):
+    # Match the WHERE clause actually submitted to PostgreSQL, before
+    # DataFusion's residual and append deduplication discard any rows.
+    with postgres(folder, pg_bin) as db:
+
+        def psql(sql):
+            return sp.check_output(
+                [
+                    pg_bin / "psql",
+                    "-XAtq",
+                    "-h",
+                    "127.0.0.1",
+                    "-U",
+                    "tester",
+                    "-p",
+                    str(db),
+                    "-d",
+                    "postgres",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-c",
+                    sql,
+                ],
+                text=True,
+            ).strip()
+
+        psql("""CREATE TABLE history(id bigint PRIMARY KEY, et text);
+                INSERT INTO history SELECT i, to_char(timestamp '2025-12-20 01:00:00' +
+                    i * interval '0.5 seconds', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+                    FROM generate_series(1,100000) i;
+                CREATE TABLE dated(id int, et timestamp);
+                INSERT INTO dated VALUES (1, now()), (2, now() - interval '2 years');
+                CREATE TABLE textual(id int, et text);
+                INSERT INTO textual SELECT id, to_char(et, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') FROM dated;""")
+        tables = []
+        for name in ("history", "dated", "textual"):
+            options = {"enabled": True, "refresh_check_interval": "24h"}
+            if name == "history":
+                options.update(engine="duckdb", refresh_mode="append")
+            else:
+                options.update(
+                    engine="cayenne",
+                    mode="file",
+                    refresh_mode="full",
+                    on_zero_results="use_source",
+                    retention_period="7d",
+                    retention_check_enabled=True,
+                    retention_check_interval="24h",
+                )
+            tables.append(
+                {
+                    "from": f"postgres:public.{name}",
+                    "name": f"local_{name}",
+                    "params": {
+                        "pg_host": "127.0.0.1",
+                        "pg_port": str(db),
+                        "pg_user": "tester",
+                        "pg_pass": "local",
+                        "pg_db": "postgres",
+                        "pg_sslmode": "disable",
+                    },
+                    "time_column": "et",
+                    "time_format": "timestamp" if name == "dated" else "iso8601",
+                    "acceleration": options,
+                }
+            )
+        log = folder / "pg.log"
+        with serve(binary, folder, tables) as port:
+
+            def count():
+                return json.loads(
+                    call(port, "sql", b"SELECT count(*) AS n FROM local_history")
+                )[0]["n"]
+
+            assert count() == 100000
+            psql("""INSERT INTO history VALUES (100001,'2025-12-20T20:00:00.000Z');
+                    INSERT INTO dated VALUES (3,now());
+                    INSERT INTO textual VALUES (3,to_char(now(),'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'));""")
+            pos = log.stat().st_size
+            call(port, "datasets/local_history/acceleration/refresh", b"{}")
+            deadline = time.monotonic() + 20
+            while count() != 100001:
+                assert time.monotonic() < deadline, "append did not finish"
+                time.sleep(0.1)
+            for name in ("dated", "textual"):
+                rows = json.loads(
+                    call(
+                        port,
+                        "sql",
+                        f"SELECT id FROM local_{name} WHERE id >= 2".encode(),
+                    )
+                )
+                assert rows == [{"id": 3}], (name, rows)
+            statements = log.read_bytes()[pos:].decode().splitlines()
+            for name in ("dated", "textual", "history"):
+                query = next(
+                    line
+                    for line in reversed(statements)
+                    if f'FROM "public"."{name}"' in line and "SELECT " in line
+                )
+                where = query.partition(" WHERE ")[2]
+                assert '"et"' in where and "regexp_replace" not in where.lower(), query
+                if name == "history":
+                    # The millisecond watermark sorts just above its
+                    # nanosecond spelling. It and the new row should pass.
+                    assert psql("SELECT count(*) FROM history WHERE " + where) == "2", (
+                        query
+                    )
+                else:
+                    assert '"et" <' in where, query
+    print(
+        "PostgreSQL returned two rows for append, both fallback cutoffs pushed",
+        flush=True,
+    )
 
 
 def main():
@@ -325,6 +502,10 @@ def main():
             layouts.append("partition")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            if engine in ("duckdb", "cayenne"):
+                check_append_text(args.spiced.resolve(), root / "text", engine)
+            if engine == "duckdb" and args.pg_bin:
+                check_source_filters(args.spiced.resolve(), root, args.pg_bin)
             with postgres(
                 root, args.pg_bin if engine == "postgres" else None
             ) as pg_port:

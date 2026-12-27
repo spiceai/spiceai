@@ -44,14 +44,28 @@ pub type FallbackAsyncTableProvider = Arc<
         + Sync,
 >;
 
+/// Keep predicates for one fallback, both derived from the same cutoff.
+#[derive(Default)]
+pub struct FallbackFilters {
+    /// Native comparisons offered to the source.
+    pub source: Vec<Expr>,
+    /// Predicates rechecked locally, including compact-date normalization.
+    pub residual: Vec<Expr>,
+}
+
 /// Builds the retention keep filters only when a zero-results fallback runs.
-pub type FallbackKeepFilters = Arc<dyn Fn() -> Result<Vec<Expr>> + Send + Sync>;
+pub type FallbackKeepFilters = Arc<dyn Fn() -> Result<FallbackFilters> + Send + Sync>;
 
 /// Already-planned keep filters. Tests use this; production builds the inverse
 /// lazily so an accelerator hit does not coerce or simplify a predicate.
 #[must_use]
 pub fn static_keep_filters(filters: Vec<Expr>) -> FallbackKeepFilters {
-    Arc::new(move || Ok(filters.clone()))
+    Arc::new(move || {
+        Ok(FallbackFilters {
+            source: filters.clone(),
+            residual: filters.clone(),
+        })
+    })
 }
 
 /// `FallbackOnZeroResultsScanExec` takes an input `ExecutionPlan` and a fallback `TableProvider`.
@@ -303,14 +317,10 @@ impl ExecutionPlan for FallbackOnZeroResultsScanExec {
 async fn scan_fallback_plan(
     federated_provider: &dyn TableProvider,
     scan_params: TableScanParams,
-    keep_filters: &[Expr],
+    keep_filters: &FallbackFilters,
     output_schema: SchemaRef,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    // A keep predicate can use DataFusion's compact-date rewrite. The
-    // source may accept the function but interpret its replacements
-    // differently, so evaluate retention in the local residual only.
-    let pushed = pushdown_filters(federated_provider, &scan_params.filters)?;
-    let mut fallback_scan_params = if keep_filters.is_empty() {
+    let mut fallback_scan_params = if keep_filters.residual.is_empty() {
         let mut scan_params = scan_params;
         if scan_params.projection.is_some() {
             scan_params.projection = Some(federated_projection(
@@ -321,15 +331,28 @@ async fn scan_fallback_plan(
         }
         scan_params
     } else {
-        scan_params
-            .without_projection()
-            .with_additional_filters(keep_filters)
+        let mut params = scan_params.without_projection();
+        // A source may decline the cutoff or return rows that do not
+        // pass its local compact-date recheck.
+        params.limit = None;
+        params
     };
-    let residual = fallback_scan_params.filters.clone();
-    fallback_scan_params.filters = pushed;
+    let query_filters = fallback_scan_params.filters.clone();
+    fallback_scan_params
+        .filters
+        .extend_from_slice(&keep_filters.source);
+    fallback_scan_params.filters =
+        pushdown_filters(federated_provider, &fallback_scan_params.filters)?;
     let plan = fallback_scan_params
-        .scan_and_optimize(federated_provider, &residual)
+        .scan_and_optimize(federated_provider, &query_filters)
         .await?;
+    // Add the local keep predicate after physical optimization so a SQL
+    // provider cannot translate the regex replacements into its dialect.
+    let plan = super::wrap_with_filter(
+        plan,
+        fallback_scan_params.state.as_ref(),
+        &keep_filters.residual,
+    )?;
     Ok(Arc::new(SchemaCastScanExec::new(plan, output_schema)) as Arc<dyn ExecutionPlan>)
 }
 
@@ -1026,7 +1049,10 @@ mod tests {
                     let calls = Arc::clone(&calls);
                     Arc::new(move || {
                         calls.fetch_add(1, Ordering::SeqCst);
-                        Ok(vec![keep.clone()])
+                        Ok(FallbackFilters {
+                            source: vec![keep.clone()],
+                            residual: vec![keep.clone()],
+                        })
                     }) as FallbackKeepFilters
                 };
                 let ctx = SessionContext::new();

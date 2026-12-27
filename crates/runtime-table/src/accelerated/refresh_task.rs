@@ -3656,8 +3656,9 @@ pub async fn read_first_refresh_batch(
 }
 
 /// The source may translate filters to SQL with different regex syntax.
-/// Push only a text lower bound there, and check the exact same cutoff
-/// locally. Non-text time columns need no second filter.
+/// Push the same native text comparison used for stored-row deduplication.
+/// Recheck the returned rows locally because compact dates in the same
+/// year sort after an extended cutoff even when they are older.
 fn refresh_filters(
     converter: Option<&TimestampFilterConvert>,
     high_water: Option<u128>,
@@ -3681,7 +3682,7 @@ fn refresh_filters(
         }
     };
     let exact = predicate(converter);
-    match converter.source_lower_bound() {
+    match converter.lexical_source_filter() {
         Some(source) => (vec![predicate(&source)], Some(exact)),
         None => (vec![exact], None),
     }
@@ -3721,8 +3722,8 @@ mod window_filter_tests {
 
         let refresh = Refresh::new(RefreshMode::Append).time_column("et".to_string());
         let time = TimestampFilterConvert::new("et".into(), TimestampFormat::Iso8601, None, None);
-        // 2024-01-01 at noon. A basic time on this day can sort before
-        // the extended time even if it names a later hour.
+        // Use the precise watermark so a midday append need not fetch
+        // all of this morning's rows from the source.
         let (pushed, local) =
             super::refresh_filters(Some(&time), Some(1_704_110_400_000_000_000), &refresh);
         let [bound] = pushed.as_slice() else {
@@ -3733,17 +3734,17 @@ mod window_filter_tests {
                 .expr_to_sql(bound)
                 .expect("Postgres bound")
                 .to_string(),
-            r#"("et" >= '2024-01-01')"#,
+            r#"("et" > '2024-01-01T12:00:00.000000000')"#,
         );
         assert_eq!(
             Unparser::new(&MySqlDialect {})
                 .expr_to_sql(bound)
                 .expect("MySQL bound")
                 .to_string(),
-            "(`et` >= '2024-01-01')",
+            "(`et` > '2024-01-01T12:00:00.000000000')",
         );
         let residual = local
-            .expect("the day's rows need the exact time cutoff")
+            .expect("compact dates need the local cutoff")
             .to_string();
         assert!(residual.contains("regexp_replace"), "{residual}");
         assert_eq!(
