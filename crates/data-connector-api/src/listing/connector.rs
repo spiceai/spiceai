@@ -3297,7 +3297,8 @@ fn to_listing_table_url(
     dataconnector: &str,
 ) -> DataConnectorResult<SensitiveListingTableUrl> {
     let mut new_url = original_url.clone();
-    new_url.set_path(&format!("/{path}"));
+    // `set_path` keeps a `%` as it is, and parsing the URL then decodes `50%25.csv` to `50%.csv`.
+    new_url.set_path(&format!("/{}", path.as_ref().replace('%', "%25")));
 
     let sensitive_url = ListingTableUrl::parse(&new_url).boxed().context(
         crate::UnableToGetSchemaInternalSnafu {
@@ -6793,6 +6794,27 @@ mod tests {
             size,
             e_tag: None,
             version: None,
+        }
+    }
+
+    #[test]
+    fn a_listed_file_keeps_its_name_in_its_url() {
+        let dataset = DatasetSpec::new("s3://bucket/", TableReference::bare("test"));
+        let original = Url::parse("s3://bucket/data/#key=secret").expect("url");
+        for name in [
+            "data/plain.csv",
+            "data/50%25.csv",
+            "data/50%2525.csv",
+            "data/100%.csv",
+            "data/a%2Fb.csv",
+            "data/a#b?c.csv",
+            "data/with space.csv",
+            "data/déjà.csv",
+        ] {
+            let location = Path::parse(name).expect("object path");
+            let url = to_listing_table_url(&original, &location, &dataset, "TestConnector")
+                .expect("listing URL");
+            assert_eq!(url.expose_sensitive_url().prefix(), &location, "{name}");
         }
     }
 
