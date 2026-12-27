@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,17 +34,16 @@ use object_store::{
 };
 use suppaftp::tokio::AsyncFtpStream;
 use suppaftp::types::FileType;
+use suppaftp::{FtpError, Status};
 use tokio::io::AsyncReadExt;
 use tokio::sync::OnceCell;
 
 use super::common::{
-    DirEntry, build_byte_range, build_object_meta, generic_error, process_directory_entries,
-    process_directory_entries_shallow, resolve_range, should_skip_entry,
+    DirEntry, build_byte_range, build_full_path, build_object_meta, generic_error,
+    process_directory_entries, process_directory_entries_shallow, resolve_range, should_skip_entry,
 };
 
 const STORE_NAME: &str = "FTP";
-/// Maximum number of concurrent directory listings for parallel traversal.
-const MAX_CONCURRENT_LISTINGS: usize = 4;
 /// Default connection pool size.
 const DEFAULT_POOL_SIZE: u32 = 4;
 /// Wall-clock bound for one connection attempt — name resolution, TCP connect, greeting
@@ -71,7 +71,10 @@ async fn with_connect_deadline<T>(
     }
 }
 
-/// Open a session to `host:port` and log in, under a single deadline.
+/// Open a session to `host:port`, log in and select binary transfers, under a single deadline.
+///
+/// A session starts in ASCII (RFC 959), where servers such as `ProFTPD` and `pyftpdlib` refuse
+/// `SIZE`: the size of a file depends on the transfer type (RFC 3659, section 4).
 ///
 /// The deadline covers the whole sequence rather than each stage, so a peer that
 /// accepts TCP and then stalls cannot spend the budget once on the greeting and again
@@ -102,6 +105,11 @@ async fn connect_and_login(
 
         client
             .login(user, password)
+            .await
+            .map_err(|e| generic_error(STORE_NAME, e))?;
+
+        client
+            .transfer_type(FileType::Binary)
             .await
             .map_err(|e| generic_error(STORE_NAME, e))?;
 
@@ -302,114 +310,98 @@ impl FTPObjectStore {
     }
 
     /// List a single directory and return its entries.
+    ///
+    /// `NLST` answers with names only, with or without the directory in front of each. `SIZE`
+    /// tells files from the rest: a server refuses it with 550 for anything that is not a
+    /// regular file. An entry that is neither a file with a size nor a directory that can be
+    /// entered is left out with a warning.
     async fn list_directory(
         conn: &mut AsyncFtpStream,
         dir_path: &str,
     ) -> object_store::Result<Vec<DirEntry>> {
-        let path = if dir_path.is_empty() {
-            None
-        } else {
-            Some(dir_path)
-        };
-
+        let path = (!dir_path.is_empty()).then_some(dir_path);
         let list = conn
             .nlst(path)
             .await
-            .map_err(|e| object_store::Error::NotFound {
-                path: dir_path.to_string(),
-                source: e.into(),
-            })?;
+            .map_err(|e| listing_error(dir_path, &e))?;
 
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(list.len());
 
         for item in list {
             let name = item.rsplit('/').next().unwrap_or(&item);
-            if should_skip_entry(name) {
+            if name.is_empty() || should_skip_entry(name) {
                 continue;
             }
+            let full_path = build_full_path(dir_path, name);
 
-            // Check if it's a directory by listing it
-            let children =
-                conn.nlst(Some(&item))
-                    .await
-                    .map_err(|e| object_store::Error::NotFound {
-                        path: item.clone(),
-                        source: e.into(),
-                    })?;
-
-            if children.is_empty() {
-                continue;
-            }
-
-            if children[0] == item {
-                // It's a file
-                let size = conn
-                    .size(&item)
-                    .await
-                    .map_err(|e| object_store::Error::NotFound {
-                        path: item.clone(),
-                        source: e.into(),
-                    })?;
-                let last_modified =
-                    conn.mdtm(&item)
+            let size = match conn.size(&full_path).await {
+                Ok(size) => size,
+                Err(e) if is_unavailable(&e) => {
+                    if Self::is_directory(conn, &full_path)
                         .await
-                        .map_err(|e| object_store::Error::NotFound {
-                            path: item.clone(),
-                            source: e.into(),
-                        })?;
+                        .map_err(|e| listing_error(&full_path, &e))?
+                    {
+                        entries.push(DirEntry::directory(name.to_string()));
+                    } else {
+                        tracing::warn!("Failed to list directory {full_path}: {e}");
+                    }
+                    continue;
+                }
+                Err(e) => return Err(listing_error(&full_path, &e)),
+            };
+            let last_modified = conn
+                .mdtm(&full_path)
+                .await
+                .map_err(|e| listing_error(&full_path, &e))?;
 
-                entries.push(DirEntry::file(
-                    name.to_string(),
-                    u64::try_from(size).unwrap_or(0),
-                    last_modified.and_utc(),
-                ));
-            } else {
-                // It's a directory
-                entries.push(DirEntry::directory(name.to_string()));
-            }
+            entries.push(DirEntry::file(
+                name.to_string(),
+                u64::try_from(size).unwrap_or(0),
+                last_modified.and_utc(),
+            ));
         }
 
         Ok(entries)
     }
 
+    /// Whether `path` can be entered as a directory. Returns to the directory it started in,
+    /// which every other path is relative to.
+    async fn is_directory(conn: &mut AsyncFtpStream, path: &str) -> Result<bool, FtpError> {
+        let start = conn.pwd().await?;
+        match conn.cwd(path).await {
+            Ok(()) => {
+                conn.cwd(&start).await?;
+                Ok(true)
+            }
+            Err(e) if is_unavailable(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// List all files recursively using sequential directory traversal.
     ///
-    /// Note: FTP is a stateful protocol where commands like NLST, SIZE, and MDTM modify
-    /// connection state. We must use fresh connections for each directory to avoid race
-    /// conditions. The batching here is for queue management, not parallelism.
+    /// Every directory is listed on the same connection, one at a time. A failure can leave
+    /// that connection between replies, so the next directory then gets a new one.
     async fn list_all_files(
         &self,
         location: Option<Path>,
     ) -> object_store::Result<Vec<ObjectMeta>> {
         let path = location.map(|v| v.to_string());
-        let mut queue = vec![path.unwrap_or_default()];
+        let mut queue = VecDeque::from([path.unwrap_or_default()]);
         let mut results = Vec::new();
 
-        while !queue.is_empty() {
-            // Drain up to MAX_CONCURRENT_LISTINGS from the queue for processing.
-            // Note: directories are processed sequentially (not in parallel) because FTP
-            // is a stateful protocol and each operation requires its own fresh connection.
-            let batch: Vec<_> = queue
-                .drain(..queue.len().min(MAX_CONCURRENT_LISTINGS))
-                .collect();
+        let mut client = self.inner.config.get_fresh_client().await?;
 
-            let mut batch_results = Vec::with_capacity(batch.len());
-            for dir_path in &batch {
-                let mut client = self.inner.config.get_fresh_client().await?;
-                let result = Self::list_directory(&mut client, dir_path).await;
-                batch_results.push(result);
-            }
-
-            for (dir_path, result) in batch.into_iter().zip(batch_results) {
-                match result {
-                    Ok(entries) => {
-                        let (files, dirs) = process_directory_entries(&dir_path, entries);
-                        results.extend(files);
-                        queue.extend(dirs);
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to list directory {dir_path}: {e}");
-                    }
+        while let Some(dir_path) = queue.pop_front() {
+            match Self::list_directory(&mut client, &dir_path).await {
+                Ok(entries) => {
+                    let (files, dirs) = process_directory_entries(&dir_path, entries);
+                    results.extend(files);
+                    queue.extend(dirs);
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to list directory {dir_path}: {e}");
+                    client = self.inner.config.get_fresh_client().await?;
                 }
             }
         }
@@ -428,6 +420,16 @@ impl FTPObjectStore {
         let entries = Self::list_directory(&mut conn, &prefix_str).await?;
         Ok(process_directory_entries_shallow(&prefix_str, entries))
     }
+}
+
+/// Whether the server refused a command with 550: no such file, no access, or not that kind of
+/// file.
+fn is_unavailable(error: &FtpError) -> bool {
+    matches!(error, FtpError::UnexpectedResponse(response) if response.status == Status::FileUnavailable)
+}
+
+fn listing_error(path: &str, error: &FtpError) -> object_store::Error {
+    generic_error(STORE_NAME, format!("listing '/{path}' failed: {error}"))
 }
 
 /// Read `read_size` bytes starting at `start` from `location` on a single-use connection.
@@ -449,11 +451,6 @@ async fn read_ftp_data(
     read_to_eof: bool,
     reply_timeout: Duration,
 ) -> object_store::Result<Vec<u8>> {
-    client
-        .transfer_type(FileType::Binary)
-        .await
-        .map_err(|e| generic_error(STORE_NAME, e))?;
-
     client
         .resume_transfer(start)
         .await
