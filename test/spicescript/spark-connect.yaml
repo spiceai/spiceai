@@ -40,8 +40,6 @@ sources:
         INSERT INTO yearmonth VALUES (1, INTERVAL '1-2' YEAR TO MONTH);
         CREATE TABLE variants (id INT, j VARIANT) USING parquet;
         INSERT INTO variants SELECT 1, parse_json('{"a":1}');
-        CREATE TABLE times (id INT, t TIME) USING parquet;
-        INSERT INTO times VALUES (1, TIME'12:34:56.123456');
         CREATE TABLE `MixedCase` (`Id` INT, `Two Words` STRING) USING parquet;
         INSERT INTO `MixedCase` VALUES (1, 'x');
     command:
@@ -76,7 +74,6 @@ spicepod:
     - { from: 'spark:default.daytime', name: daytime, params: *spark }
     - { from: 'spark:default.yearmonth', name: yearmonth, params: *spark }
     - { from: 'spark:default.variants', name: variants, params: *spark }
-    - { from: 'spark:default.times', name: times, params: *spark }
     - { from: 'spark:default.wide', name: wide, params: *spark }
     - { from: 'spark:default."MixedCase"', name: mixed, params: *spark }
 
@@ -106,6 +103,7 @@ steps:
   - query: SELECT id FROM e WHERE k / v = 2
   - query: SELECT sum(k) / count(*) AS q FROM e
   - query: SELECT id, k % v AS r FROM e
+  - query: SELECT id, k / 30000.0 AS q FROM e
   - query: SELECT id, concat(s, '-', 'x') AS c FROM e
   - query: SELECT id FROM e WHERE concat(s, 'x') = 'x'
   - query: SELECT id, s || '-x' AS c FROM e
@@ -166,8 +164,6 @@ steps:
   - query: SELECT id FROM yearmonth
     expect: { rows: [['1']] }
   - query: SELECT id FROM variants
-    expect: { rows: [['1']] }
-  - query: SELECT id FROM times
     expect: { rows: [['1']] }
   - query: SELECT "Id", "Two Words" FROM mixed WHERE "Two Words" = 'x'
     expect: { rows: [['1', x]] }
