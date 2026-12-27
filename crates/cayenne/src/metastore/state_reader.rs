@@ -36,6 +36,29 @@ use cayenne_metastore_actions::{DatasetState, ObjRef, TableState, proto, state::
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::{collections::HashMap, sync::Arc};
 
+/// The inline entries one state holds for a table: the payload digest of each,
+/// by id. An append leaves the held ones as they are; a rewrite keeps an entry's
+/// id and changes its digest.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct InlineEntryDigests(HashMap<String, Vec<u8>>);
+
+impl InlineEntryDigests {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn contains(&self, inlined_id: &str) -> bool {
+        self.0.contains_key(inlined_id)
+    }
+
+    /// Whether both states hold the entry with the same payload.
+    pub(crate) fn both_hold(&self, other: &Self, inlined_id: &str) -> bool {
+        self.0
+            .get(inlined_id)
+            .is_some_and(|digest| other.0.get(inlined_id) == Some(digest))
+    }
+}
+
 /// Metadata reads over one replayed [`DatasetState`].
 /// Data files remain in the locations recorded by the writer.
 #[derive(Clone)]
@@ -595,6 +618,32 @@ impl DatasetStateReader {
             .rows(table_id)
             .inlined_data
             .iter()
+            .map(|(id, r)| inlined_entry(table_id, id, r))
+            .collect();
+        rows.sort_by_key(|r| r.sequence_number);
+        rows
+    }
+    pub(crate) fn inline_entry_digests(&self, table_id: &str) -> InlineEntryDigests {
+        InlineEntryDigests(
+            self.rows(table_id)
+                .inlined_data
+                .iter()
+                .map(|(id, r)| (id.clone(), r.payload.digest.clone()))
+                .collect(),
+        )
+    }
+    /// The table's inline entries that `held` does not have with the same
+    /// payload, in sequence order. Copies the payloads of those only.
+    pub(crate) fn inlined_data_not_in(
+        &self,
+        table_id: &str,
+        held: &InlineEntryDigests,
+    ) -> Vec<InlinedData> {
+        let mut rows: Vec<_> = self
+            .rows(table_id)
+            .inlined_data
+            .iter()
+            .filter(|(id, r)| held.0.get(*id) != Some(&r.payload.digest))
             .map(|(id, r)| inlined_entry(table_id, id, r))
             .collect();
         rows.sort_by_key(|r| r.sequence_number);
