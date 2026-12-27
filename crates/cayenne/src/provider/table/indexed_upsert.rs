@@ -36,7 +36,7 @@ use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion_table_providers::util::on_conflict::OnConflict;
 use futures::StreamExt;
 use hash_index::PrehashedBuildHasher;
-use object_store::ObjectStore;
+use object_store::{ObjectMeta, ObjectStore};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Weak};
@@ -46,7 +46,6 @@ use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::Buffer;
 use vortex::dtype::Nullability;
 use vortex::expr::{get_item, pack, root};
-use vortex::file::OpenOptionsSessionExt;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex_session::VortexSession;
 
@@ -345,7 +344,7 @@ fn expanded_view_bytes(column: &dyn Array) -> usize {
 }
 
 struct LiveFile {
-    path: String,
+    object_meta: ObjectMeta,
     deletion_floor: Option<i64>,
     positions: Option<Arc<PositionDeletionVector>>,
 }
@@ -570,12 +569,7 @@ impl IndexedUpsertValidation {
             let file = self.files.get(&name).ok_or_else(|| {
                 internal_datafusion_err!("Indexed key verification selected an uncaptured file")
             })?;
-            let vxf = session
-                .open_options()
-                .open_object_store(
-                    &self.store,
-                    object_store::path::Path::from(file.path.as_str()),
-                )
+            let vxf = vortex_datafusion::open_object_meta(session, &self.store, &file.object_meta)
                 .await
                 .map_err(external)?;
             let projection = projection.clone().bind(vxf.dtype()).map_err(external)?;
@@ -1171,7 +1165,7 @@ impl CayenneTableProvider {
                 files.insert(
                     name.to_string(),
                     LiveFile {
-                        path: path.to_string(),
+                        object_meta: self.read_back_meta(&file.object_meta),
                         deletion_floor,
                         positions: captured.positions.get(path).map(Arc::clone),
                     },

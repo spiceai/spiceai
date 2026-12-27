@@ -21,6 +21,8 @@ mod fixture;
 use crate::common::table_builder_on_store;
 use cayenne::CayenneTransaction;
 use fixture::{Fixture, TestResult, commit, context, read, rows, seed, stream};
+use futures::TryStreamExt;
+use object_store::ObjectStoreExt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -165,6 +167,41 @@ async fn indexed_upsert_declines_absent_and_verifies_hashed_index() -> TestResul
         table.force_full_compaction().await?;
         assert_model(&table, &BTreeMap::from([(1, 99), (2, 22), (3, 30)])).await?;
     }
+    Ok(())
+}
+
+async fn data_file(fixture: &Fixture, name: &str) -> TestResult<object_store::path::Path> {
+    let files: Vec<_> = fixture.store.list(None).try_collect().await?;
+    let mut files = files.into_iter().map(|meta| meta.location).filter(|path| {
+        path.as_ref().contains(&format!("/{name}-")) && path.as_ref().ends_with(".vortex")
+    });
+    let file = files.next().ok_or("no data file")?;
+    assert!(files.next().is_none(), "{name}: more than one data file");
+    Ok(file)
+}
+
+#[tokio::test]
+async fn indexed_upsert_refuses_a_changed_data_file() -> TestResult {
+    let fixture = Fixture::new().await?;
+    let table = fixture.open("changed", true, true, Some(1)).await?;
+    seed(&table, rows(&[(1, 10), (2, 20)])).await?;
+    let other = fixture.open("other", true, true, Some(1)).await?;
+    seed(&other, rows(&[(3, 10), (4, 20)])).await?;
+
+    let replacement = fixture
+        .store
+        .get(&data_file(&fixture, "other").await?)
+        .await?
+        .bytes()
+        .await?;
+    let file = data_file(&fixture, "changed").await?;
+    fixture.store.put(&file, replacement.into()).await?;
+
+    let error = commit(&table, rows(&[(1, 99)]))
+        .await
+        .expect_err("key 1 is stored, but the changed file does not hold it")
+        .to_string();
+    assert!(error.contains("changed after Spice wrote it"), "{error}");
     Ok(())
 }
 

@@ -11,13 +11,13 @@ cc "$@" 2>"$log"
 status=$?
 
 if [[ $status -ne 0 ]] && grep -q '^ld: Assertion failed:' "$log"; then
-  # Each abort leaves a copy of every input, several GiB for a large binary.
-  snapshot=$(sed -n 's/^ld snapshot written at \(.*\)$/\1/p' "$log")
-  [[ "$snapshot" == /tmp/*.ld-snapshot ]] && rm -rf "$snapshot"
   sysroot=$("${RUSTC:-rustc}" --print sysroot)
   for lld in "$sysroot"/lib/rustlib/*-apple-darwin/bin/gcc-ld/ld64.lld; do
     if [[ -x "$lld" ]]; then
-      grep '^ld: Assertion failed:' "$log" >&2
+      cat "$log" >&2
+      # Each abort leaves a copy of every input, several GiB for a large binary.
+      snapshot=$(sed -n 's/^ld snapshot written at \(.*\)$/\1/p' "$log")
+      [[ "$snapshot" =~ ^/tmp/[^/]+\.ld-snapshot$ ]] && rm -rf "$snapshot"
       echo "macos-linker: ld aborted, linking with $lld" >&2
       cc "$@" "-fuse-ld=$lld"
       exit $?
