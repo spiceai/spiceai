@@ -21,7 +21,7 @@ use crate::engine::Engine;
 use crate::format::{BLOCK, checksum};
 use crate::sim::{Rng, SimDisk};
 use crate::storage::{SegmentFile, Storage};
-use crate::{Error, Log, Options};
+use crate::{Error, Log, Options, Unreadable};
 
 type Records = Vec<(u64, Vec<u8>)>;
 
@@ -101,8 +101,8 @@ fn a_full_log_takes_no_record_until_a_release_frees_a_segment() {
     assert_eq!(engine.expect("reopen").next_seq(), 4);
 }
 
-#[test]
-fn an_acknowledged_record_that_cannot_be_read_is_reported() {
+/// Three records, each a write of its own, with a byte of the second one changed on the device.
+fn second_of_three_unreadable() -> (SimDisk, Vec<Vec<u8>>) {
     let disk = SimDisk::default();
     let mut engine = open(&disk, options(8, 2), 1).0.expect("open");
     let sent: Vec<Vec<u8>> = (1..=3).map(|seq| payload(seq, 100)).collect();
@@ -110,22 +110,329 @@ fn an_acknowledged_record_that_cannot_be_read_is_reported() {
         assert_eq!(engine.append(&[record.as_slice()]).expect("append"), 1);
     }
     drop(engine);
+    disk.flip(0, 2 * BLOCK + 40);
+    (disk, sent)
+}
+
+fn first_segment() -> std::path::PathBuf {
+    std::path::PathBuf::from("sim/000000.seg")
+}
+
+#[test]
+fn an_acknowledged_record_that_cannot_be_read_is_reported_and_the_rest_is_read() {
+    let (disk, sent) = second_of_three_unreadable();
+    let before = disk.durable(0);
+    let (engine, records) = open(&disk, options(8, 2), 1);
+    assert_eq!(records, vec![(1, sent[0].clone()), (3, sent[2].clone())]);
+    let mut engine = engine.expect("the log opens to be read");
+    assert_eq!(
+        engine.unreadable(),
+        Some(&Unreadable {
+            path: first_segment(),
+            seq: 2,
+            records: 1,
+        })
+    );
+    assert_eq!(engine.skipped(), 0);
+    match engine.append(&[b"more".as_slice()]) {
+        Err(Error::Unreadable { path, seq: 2 }) => assert_eq!(path, first_segment()),
+        other => panic!("expected the append to be refused, got {other:?}"),
+    }
+    assert_eq!(
+        disk.durable(0),
+        before,
+        "the segment's file is left as it is"
+    );
+
+    // The same is found at each open until the file is put right or taken away.
+    let (engine, records) = open(&disk, options(8, 2), 1);
+    assert_eq!(records, vec![(1, sent[0].clone()), (3, sent[2].clone())]);
+    assert_eq!(
+        engine
+            .expect("open")
+            .unreadable()
+            .map(|found| found.records),
+        Some(1)
+    );
+    assert_eq!(disk.durable(0), before);
+}
+
+#[test]
+fn a_record_that_cannot_be_read_and_was_released_is_not_reported() {
+    let (disk, sent) = second_of_three_unreadable();
+    let (engine, records) = open(&disk, options(8, 2), 3);
+    assert_eq!(records, vec![(3, sent[2].clone())]);
+    let mut engine = engine.expect("open");
+    assert_eq!(engine.unreadable(), None);
+    assert_eq!(engine.skipped(), 0);
+    assert_eq!(engine.append(&[b"four".as_slice()]).expect("append"), 1);
+    drop(engine);
+    assert_eq!(
+        open(&disk, options(8, 2), 3).1,
+        vec![(3, sent[2].clone()), (4, b"four".to_vec())]
+    );
+}
+
+#[test]
+fn a_log_whose_unreadable_file_is_put_right_reads_every_record() {
+    let (disk, sent) = second_of_three_unreadable();
+    drop(
+        open(&disk, options(8, 2), 1)
+            .0
+            .expect("the log opens to be read"),
+    );
+    assert!(
+        disk.durable(1).iter().any(|byte| *byte != 0),
+        "precondition: a copy of the readable records was kept"
+    );
 
     disk.flip(0, 2 * BLOCK + 40);
     let (engine, records) = open(&disk, options(8, 2), 1);
-    assert_eq!(records, vec![(1, sent[0].clone())]);
-    match engine {
-        Err(Error::Unreadable {
-            path,
-            seq: 2,
-            acknowledged_through: 2,
-        }) => assert_eq!(path, std::path::PathBuf::from("sim/000000.seg")),
-        other => panic!("expected record 2 to be reported, got {:?}", other.err()),
-    }
+    let all: Records = (1..).zip(sent.iter().cloned()).collect();
+    assert_eq!(records, all);
+    let mut engine = engine.expect("open");
+    assert_eq!(engine.unreadable(), None);
+    assert_eq!(engine.skipped(), 0);
+    assert!(
+        disk.durable(1).iter().all(|byte| *byte == 0),
+        "the kept copy is wiped for reuse"
+    );
+    assert_eq!(engine.append(&[b"four".as_slice()]).expect("append"), 1);
+    drop(engine);
+    let (_, records) = open(&disk, options(8, 2), 1);
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[3], (4, b"four".to_vec()));
+}
+
+#[test]
+fn a_log_whose_unreadable_file_is_taken_away_goes_on_without_its_unreadable_records() {
+    let (disk, sent) = second_of_three_unreadable();
+    drop(
+        open(&disk, options(8, 2), 1)
+            .0
+            .expect("the log opens to be read"),
+    );
+    let taken = disk.remove(0).expect("the segment's file");
+
+    let (engine, records) = open(&disk, options(8, 2), 1);
+    assert_eq!(records, vec![(1, sent[0].clone()), (3, sent[2].clone())]);
+    let mut engine = engine.expect("open");
+    assert_eq!(engine.unreadable(), None);
+    assert_eq!(engine.skipped(), 1);
+    assert_eq!(engine.next_seq(), 4, "no record is numbered as a lost one");
+    assert_eq!(engine.append(&[b"four".as_slice()]).expect("append"), 1);
+    drop(engine);
+
+    let (engine, records) = open(&disk, options(8, 2), 1);
     assert_eq!(
-        disk.durable(0)[3 * BLOCK + 32..3 * BLOCK + 132],
-        sent[2][..],
-        "the records after it are left in place"
+        records,
+        vec![
+            (1, sent[0].clone()),
+            (3, sent[2].clone()),
+            (4, b"four".to_vec())
+        ]
+    );
+    assert_eq!(engine.expect("reopen").skipped(), 1);
+    let (engine, records) = open(&disk, options(8, 2), 3);
+    assert_eq!(records, vec![(3, sent[2].clone()), (4, b"four".to_vec())]);
+    assert_eq!(
+        engine.expect("reopen past the lost record").skipped(),
+        0,
+        "a lost record before the ones asked for is not counted"
+    );
+
+    // Put back after the log went on without it, the file is refused: one of the two would
+    // have to be dropped.
+    disk.put(0, taken);
+    match open(&disk, options(8, 2), 1).0 {
+        Err(Error::Inconsistent { reason, .. }) => {
+            assert_eq!(reason, "repeats a segment number");
+        }
+        other => panic!("expected the file to be refused, got {:?}", other.err()),
+    }
+}
+
+#[test]
+fn a_file_put_back_with_other_records_unreadable_is_read_as_it_is_now() {
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, options(8, 2), 1).0.expect("open");
+    let sent: Vec<Vec<u8>> = (1..=4).map(|seq| payload(seq, 100)).collect();
+    for record in &sent {
+        assert_eq!(engine.append(&[record.as_slice()]).expect("append"), 1);
+    }
+    drop(engine);
+    disk.flip(0, 2 * BLOCK + 40);
+    let (engine, records) = open(&disk, options(8, 2), 1);
+    assert_eq!(
+        records.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+        [1, 3, 4]
+    );
+    assert_eq!(
+        engine
+            .expect("the log opens to be read")
+            .unreadable()
+            .map(|found| found.seq),
+        Some(2)
+    );
+    let first_copy = disk.durable(1);
+
+    // The second record is put right, and the third cannot be read.
+    disk.flip(0, 2 * BLOCK + 40);
+    disk.flip(0, 3 * BLOCK + 40);
+    let (engine, records) = open(&disk, options(8, 2), 1);
+    let now_read = vec![
+        (1, sent[0].clone()),
+        (2, sent[1].clone()),
+        (4, sent[3].clone()),
+    ];
+    assert_eq!(records, now_read);
+    assert_eq!(
+        engine.expect("the log opens to be read").unreadable(),
+        Some(&Unreadable {
+            path: first_segment(),
+            seq: 3,
+            records: 1,
+        })
+    );
+    assert!(
+        disk.durable(1).iter().all(|byte| *byte == 0),
+        "the copy of the file as it was is dropped"
+    );
+    assert_ne!(disk.durable(2), first_copy);
+
+    // Opened again, the file reads the same: the copy stays as it is.
+    let copy = disk.durable(2);
+    drop(
+        open(&disk, options(8, 2), 1)
+            .0
+            .expect("the log opens to be read"),
+    );
+    assert_eq!(disk.durable(2), copy);
+    assert_eq!(disk.slots().expect("slots"), vec![0, 1, 2]);
+
+    disk.remove(0).expect("the segment's file");
+    let (engine, records) = open(&disk, options(8, 2), 1);
+    assert_eq!(records, now_read);
+    let engine = engine.expect("open");
+    assert_eq!((engine.skipped(), engine.next_seq()), (1, 5));
+}
+
+#[test]
+fn records_after_an_unreadable_one_in_the_same_write_are_read() {
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, options(8, 2), 1).0.expect("open");
+    let sent: Vec<Vec<u8>> = (1..=4).map(|seq| payload(seq, 100)).collect();
+    let group: Vec<&[u8]> = sent.iter().map(Vec::as_slice).collect();
+    assert_eq!(engine.append(&group).expect("one group of four"), 4);
+    idle(&mut engine);
+    drop(engine);
+    // Records 2 and 3 of the group: each frame is 136 bytes, after a 32-byte header.
+    disk.flip(0, BLOCK + 136 + 40);
+    disk.flip(0, BLOCK + 2 * 136 + 40);
+
+    let (engine, records) = open(&disk, options(8, 2), 1);
+    assert_eq!(records, vec![(1, sent[0].clone()), (4, sent[3].clone())]);
+    assert_eq!(
+        engine.expect("the log opens to be read").unreadable(),
+        Some(&Unreadable {
+            path: first_segment(),
+            seq: 2,
+            records: 2,
+        })
+    );
+
+    disk.remove(0).expect("the segment's file");
+    let (engine, records) = open(&disk, options(8, 2), 1);
+    assert_eq!(records, vec![(1, sent[0].clone()), (4, sent[3].clone())]);
+    let mut engine = engine.expect("open");
+    assert_eq!((engine.skipped(), engine.next_seq()), (2, 5));
+    assert_eq!(engine.append(&[b"five".as_slice()]).expect("append"), 1);
+    drop(engine);
+    let (engine, records) = open(&disk, options(8, 2), 4);
+    assert_eq!(records, vec![(4, sent[3].clone()), (5, b"five".to_vec())]);
+    assert_eq!(engine.expect("reopen").skipped(), 0);
+}
+
+#[test]
+fn an_unreadable_record_in_an_earlier_segment_leaves_the_later_ones_read() {
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, options(2, 4), 1).0.expect("open");
+    let sent: Vec<Vec<u8>> = (1..=3).map(|seq| payload(seq, 3000)).collect();
+    for record in &sent {
+        assert_eq!(
+            engine.append(&[record.as_slice()]).expect("a segment each"),
+            1
+        );
+    }
+    drop(engine);
+    disk.flip(1, BLOCK + 40);
+
+    let (engine, records) = open(&disk, options(2, 4), 1);
+    assert_eq!(records, vec![(1, sent[0].clone()), (3, sent[2].clone())]);
+    assert_eq!(
+        engine.expect("the log opens to be read").unreadable(),
+        Some(&Unreadable {
+            path: std::path::PathBuf::from("sim/000001.seg"),
+            seq: 2,
+            records: 1,
+        })
+    );
+
+    disk.remove(1).expect("the second segment's file");
+    let (engine, records) = open(&disk, options(2, 4), 1);
+    assert_eq!(records, vec![(1, sent[0].clone()), (3, sent[2].clone())]);
+    let mut engine = engine.expect("open");
+    assert_eq!((engine.skipped(), engine.next_seq()), (1, 4));
+    assert_eq!(engine.append(&[b"four".as_slice()]).expect("append"), 1);
+    drop(engine);
+    assert_eq!(open(&disk, options(2, 4), 1).1.len(), 3);
+}
+
+#[test]
+fn a_segment_file_that_is_gone_without_a_kept_copy_is_reported() {
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, options(2, 4), 1).0.expect("open");
+    for seq in 1..=3 {
+        let record = payload(seq, 3000);
+        assert_eq!(
+            engine.append(&[record.as_slice()]).expect("a segment each"),
+            1
+        );
+    }
+    drop(engine);
+    disk.remove(1).expect("the second segment's file");
+
+    match open(&disk, options(2, 4), 1).0 {
+        Err(Error::MissingRecords {
+            path,
+            from_seq: 2,
+            oldest: 3,
+        }) => assert_eq!(path, std::path::PathBuf::from("sim/000002.seg")),
+        other => panic!("expected record 2 to be missing, got {:?}", other.err()),
+    }
+}
+
+#[test]
+fn a_power_loss_while_the_copy_is_kept_changes_nothing() {
+    let (disk, sent) = second_of_three_unreadable();
+    let before = disk.durable(0);
+    // The copy is the open's only write: it fails, and so does the open.
+    disk.fail_after(0);
+    assert!(matches!(
+        open(&disk, options(8, 2), 1).0,
+        Err(Error::Io {
+            action: "create",
+            ..
+        })
+    ));
+    disk.power_loss(&mut Rng(7));
+    assert_eq!(disk.durable(0), before);
+
+    let (engine, records) = open(&disk, options(8, 2), 1);
+    assert_eq!(records, vec![(1, sent[0].clone()), (3, sent[2].clone())]);
+    assert_eq!(
+        engine.expect("open").unreadable().map(|found| found.seq),
+        Some(2)
     );
 }
 
@@ -240,15 +547,50 @@ fn a_damaged_record_of_the_last_group_is_reported_once_the_log_has_been_idle() {
 
     disk.flip(0, BLOCK + 40);
     let (engine, records) = open(&disk, options(8, 2), 1);
-    assert_eq!(records, vec![]);
-    match engine {
-        Err(Error::Unreadable {
+    assert_eq!(records, vec![(2, sent[1].clone()), (3, sent[2].clone())]);
+    assert_eq!(
+        engine.expect("the log opens to be read").unreadable(),
+        Some(&Unreadable {
+            path: first_segment(),
             seq: 1,
-            acknowledged_through: 3,
-            ..
-        }) => {}
-        other => panic!("expected record 1 to be reported, got {:?}", other.err()),
-    }
+            records: 1,
+        })
+    );
+}
+
+#[test]
+fn a_damaged_last_record_of_the_last_group_is_reported_once_the_log_has_been_idle() {
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, options(8, 2), 1).0.expect("open");
+    let sent: Vec<Vec<u8>> = (1..=3).map(|seq| payload(seq, 100)).collect();
+    let group: Vec<&[u8]> = sent.iter().map(Vec::as_slice).collect();
+    assert_eq!(engine.append(&group).expect("one group of three"), 3);
+    idle(&mut engine);
+    drop(engine);
+
+    disk.flip(0, BLOCK + 2 * 136 + 40);
+    let (engine, records) = open(&disk, options(8, 2), 1);
+    assert_eq!(records, vec![(1, sent[0].clone()), (2, sent[1].clone())]);
+    assert_eq!(
+        engine.expect("the log opens to be read").unreadable(),
+        Some(&Unreadable {
+            path: first_segment(),
+            seq: 3,
+            records: 1,
+        })
+    );
+
+    disk.remove(0).expect("the segment's file");
+    let (engine, records) = open(&disk, options(8, 2), 1);
+    assert_eq!(records, vec![(1, sent[0].clone()), (2, sent[1].clone())]);
+    let mut engine = engine.expect("open");
+    assert_eq!((engine.skipped(), engine.next_seq()), (1, 4));
+    assert_eq!(engine.append(&[b"four".as_slice()]).expect("append"), 1);
+    drop(engine);
+    let (engine, records) = open(&disk, options(8, 2), 1);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[2], (4, b"four".to_vec()));
+    assert_eq!(engine.expect("reopen").skipped(), 1);
 }
 
 #[test]
@@ -418,6 +760,13 @@ fn lose_power_at_random(seed: u64, skip_syncs: bool) -> Result<(), String> {
         let Some((next, records)) = reopened else {
             return fail("the log did not reopen".to_string());
         };
+        if next.unreadable().is_some() || next.skipped() != 0 {
+            return fail(format!(
+                "reopened with {:?} unreadable and {} records skipped",
+                next.unreadable(),
+                next.skipped()
+            ));
+        }
         let replayed: Vec<u64> = records.iter().map(|(seq, _)| *seq).collect();
         let through = released + records.len() as u64;
         if replayed != (released + 1..=through).collect::<Vec<_>>() {
@@ -473,6 +822,33 @@ fn the_power_loss_test_fails_on_a_device_that_does_not_sync() {
         failures > 0,
         "a log that is never synced must lose an acknowledged record"
     );
+}
+
+#[test]
+fn a_directory_holds_one_open_log_at_a_time() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let options = Options::new(16 * BLOCK, 4);
+    let first = Log::open(dir.path(), options, 1, &mut |_, _| {}).expect("open");
+    match Log::open(dir.path(), options, 1, &mut |_, _| {}) {
+        Err(Error::InUse { path }) => assert_eq!(path, dir.path()),
+        other => panic!("expected the directory to be in use, got {:?}", other.err()),
+    }
+    assert_eq!(
+        first
+            .append(b"one".to_vec())
+            .wait_blocking()
+            .expect("the first log still takes records"),
+        1
+    );
+    drop(first);
+
+    let mut replayed = Vec::new();
+    let again = Log::open(dir.path(), options, 1, &mut |seq, payload| {
+        replayed.push((seq, payload.to_vec()));
+    })
+    .expect("open once the first log is closed");
+    assert_eq!(replayed, vec![(1, b"one".to_vec())]);
+    assert_eq!(again.first_new_record(), 2);
 }
 
 #[test]

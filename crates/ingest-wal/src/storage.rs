@@ -30,6 +30,8 @@ pub(crate) trait Storage: Send + 'static {
     /// Creates a file of `len` zero bytes whose blocks are written, so that a later write changes
     /// no file metadata, and makes the file and its directory entry durable.
     fn create(&self, slot: u32, len: usize) -> io::Result<Self::File>;
+    /// Creates a file that holds `bytes`: the whole file is durable, or the file is absent.
+    fn create_with(&self, slot: u32, bytes: &[u8]) -> io::Result<()>;
 }
 
 pub(crate) trait SegmentFile: Send + 'static {
@@ -95,6 +97,26 @@ impl Storage for Directory {
     }
 
     fn create(&self, slot: u32, len: usize) -> io::Result<File> {
+        let zeros = vec![0u8; len.min(1 << 20)];
+        self.create_from(
+            slot,
+            (0..len)
+                .step_by(zeros.len().max(1))
+                .map(|at| &zeros[..zeros.len().min(len - at)]),
+        )
+    }
+
+    fn create_with(&self, slot: u32, bytes: &[u8]) -> io::Result<()> {
+        self.create_from(slot, std::iter::once(bytes)).map(|_| ())
+    }
+}
+
+impl Directory {
+    fn create_from<'a>(
+        &self,
+        slot: u32,
+        chunks: impl Iterator<Item = &'a [u8]>,
+    ) -> io::Result<File> {
         let (path, in_progress) = (self.path(slot), self.in_progress(slot));
         if path.try_exists()? {
             return Err(io::ErrorKind::AlreadyExists.into());
@@ -105,12 +127,8 @@ impl Storage for Directory {
             .create(true)
             .truncate(true)
             .open(&in_progress)?;
-        let zeros = vec![0u8; len.min(1 << 20)];
-        let mut written = 0;
-        while written < len {
-            let chunk = zeros.len().min(len - written);
-            file.write_all(&zeros[..chunk])?;
-            written += chunk;
+        for chunk in chunks {
+            file.write_all(chunk)?;
         }
         file.sync_all()?;
         std::fs::rename(&in_progress, &path)?;

@@ -117,6 +117,22 @@ impl SimDisk {
         }
     }
 
+    /// The file is taken out of the directory.
+    pub(crate) fn remove(&self, slot: u32) -> Option<Vec<u8>> {
+        self.state().files.remove(&slot).map(|file| file.durable)
+    }
+
+    /// A file with `bytes` is put into the directory.
+    pub(crate) fn put(&self, slot: u32, bytes: Vec<u8>) {
+        self.state().files.insert(
+            slot,
+            FileState {
+                durable: bytes,
+                pending: Vec::new(),
+            },
+        );
+    }
+
     pub(crate) fn durable(&self, slot: u32) -> Vec<u8> {
         let state = self.state();
         state
@@ -158,6 +174,19 @@ impl Storage for SimDisk {
             },
         );
         Ok(SimFile(self.clone(), slot))
+    }
+
+    fn create_with(&self, slot: u32, bytes: &[u8]) -> io::Result<()> {
+        let mut state = self.state();
+        state.step()?;
+        state.files.insert(
+            slot,
+            FileState {
+                durable: bytes.to_vec(),
+                pending: Vec::new(),
+            },
+        );
+        Ok(())
     }
 }
 

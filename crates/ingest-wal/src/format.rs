@@ -26,11 +26,24 @@ const VERSION: u32 = 1;
 
 pub(crate) type LogId = [u8; 16];
 
+/// What a segment file holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// The records of a segment, as the log wrote them.
+    Written,
+    /// The readable records of a written segment in which an acknowledged record cannot be read,
+    /// kept beside it for when its file is taken away.
+    Kept,
+    /// A kept copy that took its segment's place: the log goes past the records it lacks.
+    Adopted,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SegmentHeader {
     pub log_id: LogId,
     pub segment_no: u64,
     pub first_seq: u64,
+    pub kind: Kind,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,6 +59,12 @@ impl SegmentHeader {
         block.fill(0);
         block[..8].copy_from_slice(MAGIC);
         block[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        let kind: u32 = match self.kind {
+            Kind::Written => 0,
+            Kind::Kept => 1,
+            Kind::Adopted => 2,
+        };
+        block[12..16].copy_from_slice(&kind.to_le_bytes());
         block[16..32].copy_from_slice(&self.log_id);
         block[32..40].copy_from_slice(&self.segment_no.to_le_bytes());
         block[40..48].copy_from_slice(&self.first_seq.to_le_bytes());
@@ -68,10 +87,17 @@ impl SegmentHeader {
         if u32_at(block, 8) != VERSION {
             return HeaderBlock::Unsupported;
         }
+        let kind = match u32_at(block, 12) {
+            0 => Kind::Written,
+            1 => Kind::Kept,
+            2 => Kind::Adopted,
+            _ => return HeaderBlock::Unsupported,
+        };
         HeaderBlock::Valid(Self {
             log_id,
             segment_no: u64_at(block, 32),
             first_seq: u64_at(block, 40),
+            kind,
         })
     }
 }
@@ -125,6 +151,16 @@ pub(crate) fn decode_frame<'a>(segment: &'a [u8], at: usize, log_id: &LogId) -> 
         payload,
         end: (start + len).next_multiple_of(8),
     })
+}
+
+/// The number and the end of the frame at `at`, as its header states them, whether or not the
+/// frame can be read.
+pub(crate) fn stated(segment: &[u8], at: usize) -> Option<(u64, usize)> {
+    let start = at.checked_add(FRAME_HEADER)?;
+    let head = segment.get(at..start)?;
+    let len = usize::try_from(u32_at(head, 16)).ok()?;
+    let end = start.checked_add(len)?.checked_next_multiple_of(8)?;
+    (u32_at(head, 20) <= 1 && end <= segment.len()).then(|| (u64_at(head, 0), end))
 }
 
 pub(crate) fn wide(value: usize) -> u64 {

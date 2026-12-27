@@ -54,19 +54,18 @@ pub enum Error {
         source: Arc<std::io::Error>,
     },
 
-    /// Record `seq` was acknowledged, as a later record states, and cannot be read.
+    /// Record `seq` was acknowledged, as a later record states, and cannot be read: the log
+    /// takes no record ([`Log::unreadable`]).
     #[snafu(display("record {seq} of '{}' failed its checksum", path.display()))]
-    Unreadable {
-        path: PathBuf,
-        seq: u64,
-        acknowledged_through: u64,
-    },
+    Unreadable { path: PathBuf, seq: u64 },
 
     #[snafu(display("'{}' {reason}", path.display()))]
     Inconsistent { path: PathBuf, reason: &'static str },
 
+    /// No file of the log holds the records from `from_seq` to the one before `oldest`, the
+    /// first record of the file at `path`.
     #[snafu(display(
-        "the log starts at record {oldest} in '{}', after record {from_seq}",
+        "'{}' starts at record {oldest}, and no file of the log holds the records from {from_seq} to it",
         path.display()
     ))]
     MissingRecords {
@@ -81,8 +80,24 @@ pub enum Error {
     #[snafu(display("{reason}"))]
     InvalidOptions { reason: &'static str },
 
+    /// Another open log holds the directory, in this process or another.
+    #[snafu(display("'{}' is open as a log already, here or in another process", path.display()))]
+    InUse { path: PathBuf },
+
     #[snafu(display("the log is closed"))]
     Closed,
+}
+
+/// An acknowledged record that cannot be read, in a segment file as the log wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreadable {
+    /// The segment file.
+    pub path: PathBuf,
+    /// The first record of the file that cannot be read, among those the open was asked for.
+    pub seq: u64,
+    /// How many acknowledged records of the file cannot be read, among those the open was
+    /// asked for.
+    pub records: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -146,6 +161,35 @@ pub struct Log {
     commands: Option<mpsc::Sender<Command>>,
     writer: Option<JoinHandle<()>>,
     max_record: usize,
+    first_new: u64,
+    unreadable: Option<Unreadable>,
+    skipped: u64,
+    /// Locked while the log is open: one log writes the directory at a time.
+    _lock: std::fs::File,
+}
+
+/// The file in a log's directory that the open log holds a lock on.
+const LOCK_FILE: &str = "LOCK";
+
+fn lock(dir: &Path) -> Result<std::fs::File> {
+    let path = dir.join(LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .context(IoSnafu {
+            action: "open",
+            path: &path,
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => InUseSnafu { path: dir }.fail(),
+        Err(std::fs::TryLockError::Error(source)) => Err(source).context(IoSnafu {
+            action: "lock",
+            path,
+        }),
+    }
 }
 
 /// The pending acknowledgement of one appended record.
@@ -173,13 +217,20 @@ impl Ack {
 
 impl Log {
     /// Opens the log in `dir`, creating it when absent, and passes every record numbered
-    /// `from_seq` or later to `on_record`, in order. Blocks on file I/O.
+    /// `from_seq` or later that can be read to `on_record`, in order. Blocks on file I/O.
+    ///
+    /// When an acknowledged record cannot be read, the log opens to be read only
+    /// ([`Log::unreadable`]): `on_record` receives the records before it and after it, an
+    /// append fails with [`Error::Unreadable`], and no file of the log is changed, so that the
+    /// file can be put right. A copy of the file's readable records is kept beside it. Once the
+    /// file is taken out of `dir`, an open goes on from that copy, without the records it lacks
+    /// ([`Log::skipped`]).
     ///
     /// # Errors
     ///
-    /// A file cannot be read or written, the files do not form one log, the log no longer holds
-    /// record `from_seq`, or an acknowledged record cannot be read ([`Error::Unreadable`], after
-    /// `on_record` has received the records before it).
+    /// A file cannot be read or written, another open log holds the directory, the files do
+    /// not form one log, or the log no longer holds a record from `from_seq` on that it once
+    /// held.
     pub fn open(
         dir: &Path,
         options: Options,
@@ -188,7 +239,21 @@ impl Log {
     ) -> Result<Self> {
         let io = |action| IoSnafu { action, path: dir };
         std::fs::create_dir_all(dir).context(io("create"))?;
+        let lock = lock(dir)?;
         let engine = Engine::open(Directory(dir.to_path_buf()), options, from_seq, on_record)?;
+        let first_new = engine.next_seq();
+        let skipped = engine.skipped();
+        if let Some(unreadable) = engine.unreadable().cloned() {
+            return Ok(Self {
+                commands: None,
+                writer: None,
+                max_record: options.max_record_bytes(),
+                first_new,
+                unreadable: Some(unreadable),
+                skipped,
+                _lock: lock,
+            });
+        }
         let (commands, receiver) = mpsc::channel();
         let writer = std::thread::Builder::new()
             .name("ingest-wal".to_string())
@@ -198,7 +263,37 @@ impl Log {
             commands: Some(commands),
             writer: Some(writer),
             max_record: options.max_record_bytes(),
+            first_new,
+            unreadable: None,
+            skipped,
+            _lock: lock,
         })
+    }
+
+    /// The acknowledged record that cannot be read, while the log takes no record for it.
+    #[must_use]
+    pub fn unreadable(&self) -> Option<&Unreadable> {
+        self.unreadable.as_ref()
+    }
+
+    /// How many acknowledged records numbered `from_seq` or later the open went past: records of
+    /// a file that was taken out of the directory after one of them could not be read.
+    #[must_use]
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    /// The number of the first record appended after the open: one past the last record it
+    /// replayed, or `from_seq` when it replayed none.
+    #[must_use]
+    pub fn first_new_record(&self) -> u64 {
+        self.first_new
+    }
+
+    /// The largest payload [`Log::append`] takes.
+    #[must_use]
+    pub fn max_record_bytes(&self) -> usize {
+        self.max_record
     }
 
     /// Queues `payload` as the next record. Records are numbered in the order of these calls, and
@@ -210,6 +305,13 @@ impl Log {
             return Ack(RecordTooLargeSnafu {
                 bytes: payload.len(),
                 max: self.max_record,
+            }
+            .fail());
+        }
+        if let Some(unreadable) = &self.unreadable {
+            return Ack(UnreadableSnafu {
+                path: unreadable.path.clone(),
+                seq: unreadable.seq,
             }
             .fail());
         }

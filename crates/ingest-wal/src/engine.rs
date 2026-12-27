@@ -20,18 +20,28 @@ use std::io;
 use snafu::{ResultExt, ensure};
 
 use crate::format::{
-    BLOCK, HeaderBlock, LogId, SegmentHeader, decode_frame, encode_frame, frame_len, wide,
+    BLOCK, FRAME_HEADER, Frame, HeaderBlock, Kind, LogId, SegmentHeader, decode_frame,
+    encode_frame, frame_len, stated, wide,
 };
 use crate::storage::{SegmentFile, Storage};
 use crate::{
     ClosedSnafu, InconsistentSnafu, InvalidOptionsSnafu, IoSnafu, MissingRecordsSnafu, Options,
-    RecordTooLargeSnafu, Result, UnreadableSnafu,
+    RecordTooLargeSnafu, Result, Unreadable, UnreadableSnafu,
 };
 
 struct Segment {
     slot: u32,
     no: u64,
     first_seq: u64,
+}
+
+/// A segment file found at an open, as its header states it.
+#[derive(Clone, Copy)]
+struct Found {
+    slot: u32,
+    first_seq: u64,
+    /// The file is a kept copy that took its segment's place: it lacks records of the segment.
+    adopted: bool,
 }
 
 pub(crate) struct Engine<S: Storage> {
@@ -49,6 +59,8 @@ pub(crate) struct Engine<S: Storage> {
     unwitnessed: bool,
     failed: bool,
     buf: Vec<u8>,
+    unreadable: Option<Unreadable>,
+    skipped: u64,
 }
 
 fn at<S: Storage, T>(
@@ -74,14 +86,49 @@ fn overwrite<S: Storage>(storage: &S, slot: u32, offset: usize, bytes: &[u8]) ->
     at(storage, "sync", slot, file.sync())
 }
 
-/// The highest "every record through here was acknowledged" claim that a record after `expected`
-/// makes about `expected` itself. Groups start on block boundaries, so one frame of each is found.
-fn claims(image: &[u8], from: usize, expected: u64, log_id: &LogId) -> u64 {
-    (from..image.len())
-        .step_by(BLOCK)
-        .filter_map(|at| decode_frame(image, at, log_id))
-        .filter(|frame| frame.seq > expected && frame.durable >= expected)
-        .map(|frame| frame.durable)
+/// The frames of a segment that are found without the frame before them: the one at `pos`, and
+/// the first of each group after it, which starts on a block boundary.
+fn frames_from<'a>(
+    image: &'a [u8],
+    pos: usize,
+    log_id: &'a LogId,
+) -> impl Iterator<Item = (usize, Frame<'a>)> {
+    std::iter::once(pos)
+        .chain((pos.next_multiple_of(BLOCK)..image.len()).step_by(BLOCK))
+        .filter_map(move |at| decode_frame(image, at, log_id).map(|frame| (at, frame)))
+}
+
+/// The first frame that can be read after the unreadable frame of record `expected` at `pos`,
+/// found by the lengths that the frames between the two state: its number, where it is, and
+/// where the headers that led to it are. A group is one write, so a record of it that cannot be
+/// read need not take the records after it along.
+fn after_unreadable(
+    image: &[u8],
+    pos: usize,
+    expected: u64,
+    log_id: &LogId,
+) -> Option<(u64, usize, Vec<(usize, usize)>)> {
+    let (mut at, mut seq) = (pos, expected);
+    let mut headers = Vec::new();
+    loop {
+        let (stated_seq, end) = stated(image, at)?;
+        if stated_seq != seq {
+            return None;
+        }
+        headers.push((at, at + FRAME_HEADER));
+        (at, seq) = (end, seq + 1);
+        if let Some(frame) = decode_frame(image, at, log_id) {
+            return (frame.seq == seq).then_some((seq, at, headers));
+        }
+    }
+}
+
+/// The highest "every record through here was acknowledged" claim that a frame after `expected`
+/// makes about `expected` itself.
+fn claims<'a>(frames: impl Iterator<Item = (usize, Frame<'a>)>, expected: u64) -> u64 {
+    frames
+        .filter(|(_, frame)| frame.seq > expected && frame.durable >= expected)
+        .map(|(_, frame)| frame.durable)
         .max()
         .unwrap_or(0)
 }
@@ -101,7 +148,50 @@ fn only_released(image: &[u8], expected: u64, log_id: &LogId) -> bool {
     blank || (frames.peek().is_some() && frames.all(|frame| frame.seq < expected))
 }
 
+/// The copy kept beside the segment in `image`: the frames of it that were read, at `read`, where
+/// they are in the segment. `read` also has the header of each frame that was not read and whose
+/// stated length led to one that was. After the last of them, at `pos`, a witness states that
+/// every record before `next` was acknowledged, so that a log that goes on from the copy numbers
+/// no record as one the segment held.
+fn kept_copy(
+    header: &SegmentHeader,
+    image: &[u8],
+    read: &[(usize, usize)],
+    pos: usize,
+    next: u64,
+) -> Vec<u8> {
+    let mut copy = vec![0u8; image.len()];
+    let mut block = [0u8; BLOCK];
+    header.encode(&mut block);
+    copy[..BLOCK].copy_from_slice(&block);
+    for (from, to) in read {
+        copy[*from..*to].copy_from_slice(&image[*from..*to]);
+    }
+    let mut witness = Vec::with_capacity(FRAME_HEADER);
+    encode_frame(
+        &mut witness,
+        &header.log_id,
+        next,
+        next.saturating_sub(1),
+        true,
+        0,
+        &[],
+    );
+    if let Some(place) = copy.get_mut(pos..pos + witness.len()) {
+        place.copy_from_slice(&witness);
+    }
+    copy
+}
+
 impl<S: Storage> Engine<S> {
+    /// Opens the log and passes every record numbered `from_seq` or later that can be read to
+    /// `on_record`, in order.
+    ///
+    /// When an acknowledged record cannot be read, the log takes no record and changes no file
+    /// of its own ([`Engine::unreadable`]): the open still passes on the records after it, and
+    /// keeps a copy of the readable records of the segment beside it. Once that segment's file
+    /// is gone, an open goes on from the copy, past the records it lacks ([`Engine::skipped`]);
+    /// once the file reads whole again, the copy is dropped.
     pub(crate) fn open(
         storage: S,
         options: Options,
@@ -117,9 +207,12 @@ impl<S: Storage> Engine<S> {
         );
         let size = options.segment_bytes;
         let mut image = vec![0u8; size];
-        let mut valid: BTreeMap<u64, (u32, u64)> = BTreeMap::new();
-        let mut discard = Vec::new();
+        let mut valid: BTreeMap<u64, Found> = BTreeMap::new();
+        let mut kept: BTreeMap<u64, Found> = BTreeMap::new();
+        let mut unheaded = Vec::new();
         let mut free = Vec::new();
+        // Copies that a later copy of the same segment replaced.
+        let mut replaced = Vec::new();
         let mut log_id: Option<LogId> = None;
         let mut next_slot = 0u32;
         let slots = storage.slots().context(IoSnafu {
@@ -140,7 +233,7 @@ impl<S: Storage> Engine<S> {
             at(&storage, "read", slot, file.read_at(0, &mut image[..BLOCK]))?;
             match SegmentHeader::decode(&image[..BLOCK]) {
                 HeaderBlock::Blank => free.push(slot),
-                HeaderBlock::Invalid => discard.push(slot),
+                HeaderBlock::Invalid => unheaded.push(slot),
                 HeaderBlock::Unsupported => {
                     return inconsistent("was written by a newer version of the log").fail();
                 }
@@ -149,29 +242,67 @@ impl<S: Storage> Engine<S> {
                         *log_id.get_or_insert(header.log_id) == header.log_id,
                         inconsistent("belongs to another log")
                     );
-                    ensure!(
-                        valid
-                            .insert(header.segment_no, (slot, header.first_seq))
-                            .is_none(),
-                        inconsistent("repeats a segment number")
-                    );
+                    let found = Found {
+                        slot,
+                        first_seq: header.first_seq,
+                        adopted: header.kind == Kind::Adopted,
+                    };
+                    if header.kind == Kind::Kept {
+                        // A copy is replaced by writing the new one first, in a higher slot.
+                        if let Some(earlier) = kept.insert(header.segment_no, found) {
+                            replaced.push(earlier.slot);
+                        }
+                    } else {
+                        ensure!(
+                            valid.insert(header.segment_no, found).is_none(),
+                            inconsistent("repeats a segment number")
+                        );
+                    }
                 }
             }
         }
         let log_id = log_id.unwrap_or_else(|| *uuid::Uuid::new_v4().as_bytes());
 
+        // A kept copy takes the place of a segment whose file is gone. Its header says so from
+        // then on: were the file put back later, the two would be refused, not one dropped.
+        let gone: Vec<u64> = kept
+            .keys()
+            .filter(|no| !valid.contains_key(no))
+            .copied()
+            .collect();
+        for no in gone {
+            if let Some(copy) = kept.remove(&no) {
+                let header = SegmentHeader {
+                    log_id,
+                    segment_no: no,
+                    first_seq: copy.first_seq,
+                    kind: Kind::Adopted,
+                };
+                let mut block = [0u8; BLOCK];
+                header.encode(&mut block);
+                overwrite(&storage, copy.slot, 0, &block)?;
+                valid.insert(
+                    no,
+                    Found {
+                        adopted: true,
+                        ..copy
+                    },
+                );
+            }
+        }
+
         let start = valid
             .iter()
             .rev()
-            .find(|(_, (_, first_seq))| *first_seq <= from_seq)
+            .find(|(_, found)| found.first_seq <= from_seq)
             .map(|(no, _)| *no);
         if start.is_none()
-            && let Some((_, (slot, oldest))) = valid.first_key_value()
+            && let Some((_, oldest)) = valid.first_key_value()
         {
             return MissingRecordsSnafu {
-                path: storage.path(*slot),
+                path: storage.path(oldest.slot),
                 from_seq,
-                oldest: *oldest,
+                oldest: oldest.first_seq,
             }
             .fail();
         }
@@ -179,84 +310,226 @@ impl<S: Storage> Engine<S> {
         let mut chain: Vec<Segment> = Vec::new();
         let mut expected = from_seq;
         let mut pos = BLOCK;
-        if let Some(no) = start
-            && let Some(&(slot, first_seq)) = valid.get(&no)
+        // Where the walk first found no record, and the highest record a frame after that
+        // states acknowledged.
+        let mut first_stop: Option<u64> = None;
+        let mut acknowledged = 0;
+        let mut unreadable: Option<(u64, Unreadable)> = None;
+        let mut skipped = 0u64;
+        if let Some(start) = start
+            && let Some(&found) = valid.get(&start)
         {
-            read_all(&storage, slot, &mut image)?;
+            let mut current = (start, found);
+            let mut read: Vec<(usize, usize)> = Vec::new();
+            let mut other = Vec::new();
+            read_all(&storage, found.slot, &mut image)?;
             chain.push(Segment {
-                slot,
-                no,
-                first_seq,
+                slot: found.slot,
+                no: start,
+                first_seq: found.first_seq,
             });
-            expected = first_seq;
+            expected = found.first_seq;
             loop {
                 let boundary = pos.next_multiple_of(BLOCK);
                 let frame = [pos, boundary]
                     .into_iter()
-                    .filter_map(|at| decode_frame(&image, at, &log_id))
-                    .find(|frame| frame.seq == expected);
-                if let Some(frame) = frame {
+                    .filter_map(|at| decode_frame(&image, at, &log_id).map(|frame| (at, frame)))
+                    .find(|(_, frame)| frame.seq == expected);
+                if let Some((at, frame)) = frame {
                     if !frame.witness {
                         if frame.seq >= from_seq {
                             on_record(frame.seq, frame.payload);
                         }
                         expected += 1;
                     }
+                    read.push((at, frame.end));
                     pos = frame.end;
                     continue;
                 }
-                let no = chain.last().map_or(no, |segment| segment.no) + 1;
-                match valid.get(&no) {
-                    Some(&(slot, first_seq)) if first_seq == expected => {
-                        read_all(&storage, slot, &mut image)?;
-                        chain.push(Segment {
-                            slot,
-                            no,
-                            first_seq,
-                        });
-                        pos = BLOCK;
+                let (no, segment) = current;
+                let mut next = valid.get(&(no + 1)).copied();
+                if !next.is_some_and(|next| next.first_seq == expected) {
+                    if first_stop.is_none() {
+                        first_stop = Some(expected);
+                        acknowledged = claims(frames_from(&image, pos, &log_id), expected);
+                        for later in valid.range(no + 1..).map(|(_, later)| later) {
+                            other.resize(size, 0);
+                            read_all(&storage, later.slot, &mut other)?;
+                            let stated = claims(frames_from(&other, BLOCK, &log_id), expected);
+                            acknowledged = acknowledged.max(stated);
+                        }
                     }
-                    _ => break,
+                    if acknowledged < expected {
+                        // The log ends here.
+                        next = None;
+                    } else {
+                        // An acknowledged record is not where the log wrote it. The walk goes
+                        // on at the next record that can be read.
+                        let in_group = after_unreadable(&image, pos, expected, &log_id);
+                        let later = frames_from(&image, pos, &log_id)
+                            .map(|(at, frame)| (frame.seq, at))
+                            .chain(in_group.as_ref().map(|(seq, at, _)| (*seq, *at)))
+                            .filter(|(seq, _)| *seq > expected)
+                            .min();
+                        let resume = later.map(|(_, at)| at);
+                        if let Some((_, at, headers)) = in_group
+                            && resume == Some(at)
+                        {
+                            // The copy kept of the segment states the same lengths.
+                            read.extend(headers);
+                        }
+                        let found_next = match (later, next) {
+                            (Some((seq, _)), _) => seq,
+                            (None, Some(next)) => {
+                                ensure!(
+                                    next.first_seq > expected,
+                                    InconsistentSnafu {
+                                        path: storage.path(next.slot),
+                                        reason: "starts before the end of the segment before it",
+                                    }
+                                );
+                                next.first_seq
+                            }
+                            (None, None) => match valid.range(no + 2..).next() {
+                                // The file of a segment between the two is gone, and no copy
+                                // of it was kept.
+                                Some((_, after)) if unreadable.is_none() => {
+                                    return MissingRecordsSnafu {
+                                        path: storage.path(after.slot),
+                                        from_seq: expected,
+                                        oldest: after.first_seq,
+                                    }
+                                    .fail();
+                                }
+                                Some(_) => expected,
+                                None => acknowledged + 1,
+                            },
+                        };
+                        let missing = found_next.saturating_sub(expected.max(from_seq));
+                        if missing > 0 && segment.adopted {
+                            skipped += missing;
+                        } else if missing > 0 {
+                            let (broken, report) = unreadable.get_or_insert_with(|| {
+                                (
+                                    no,
+                                    Unreadable {
+                                        path: storage.path(segment.slot),
+                                        seq: expected.max(from_seq),
+                                        records: 0,
+                                    },
+                                )
+                            });
+                            if *broken == no {
+                                report.records += missing;
+                            }
+                        }
+                        expected = found_next;
+                        if let Some(at) = resume {
+                            pos = at;
+                            continue;
+                        }
+                    }
                 }
+                // The segment has been read through.
+                let broken_here = unreadable.as_ref().is_some_and(|(broken, _)| *broken == no);
+                if broken_here {
+                    // The copy holds what the file holds now: a file put back with other
+                    // records unreadable is reported, and gone on from, as it was last read.
+                    let header = SegmentHeader {
+                        log_id,
+                        segment_no: no,
+                        first_seq: segment.first_seq,
+                        kind: Kind::Kept,
+                    };
+                    let copy = kept_copy(&header, &image, &read, pos, expected);
+                    let current = match kept.get(&no) {
+                        Some(earlier) => {
+                            other.resize(size, 0);
+                            read_all(&storage, earlier.slot, &mut other)?;
+                            other == copy
+                        }
+                        None => false,
+                    };
+                    if !current {
+                        let created = storage.create_with(next_slot, &copy);
+                        at(&storage, "create", next_slot, created)?;
+                        let new = Found {
+                            slot: next_slot,
+                            ..segment
+                        };
+                        if let Some(earlier) = kept.insert(no, new) {
+                            replaced.push(earlier.slot);
+                        }
+                        next_slot += 1;
+                    }
+                }
+                let Some(next) = next else {
+                    break;
+                };
+                read_all(&storage, next.slot, &mut image)?;
+                chain.push(Segment {
+                    slot: next.slot,
+                    no: no + 1,
+                    first_seq: next.first_seq,
+                });
+                current = (no + 1, next);
+                read.clear();
+                pos = BLOCK;
             }
         }
         let tail_pos = pos.next_multiple_of(BLOCK).min(size);
         let tail = chain.last().map(|segment| (segment.slot, segment.no));
+        let dirty_tail = tail.is_some() && image[tail_pos..].iter().any(|byte| *byte != 0);
 
-        let mut acknowledged = 0;
-        let mut dirty_tail = false;
-        if tail.is_some() {
-            acknowledged = claims(&image, tail_pos, expected, &log_id);
-            dirty_tail = image[tail_pos..].iter().any(|byte| *byte != 0);
-        }
-        let mut released = Vec::new();
-        for (no, (slot, _)) in &valid {
-            match (start, tail) {
-                (Some(start), _) if *no < start => released.push(*slot),
-                (_, Some((_, tail_no))) if *no > tail_no => discard.push(*slot),
-                _ => {}
-            }
-        }
-        for slot in &discard {
+        let settled = first_stop.unwrap_or(expected);
+        for slot in &unheaded {
             read_all(&storage, *slot, &mut image)?;
-            let headed = !matches!(SegmentHeader::decode(&image[..BLOCK]), HeaderBlock::Invalid);
             ensure!(
-                headed || only_released(&image, expected, &log_id),
+                only_released(&image, settled, &log_id),
                 InconsistentSnafu {
                     path: storage.path(*slot),
                     reason: "has an unreadable header, and may hold records that are not released",
                 }
             );
-            acknowledged = acknowledged.max(claims(&image, BLOCK, expected, &log_id));
         }
-        ensure!(
-            acknowledged < expected,
-            UnreadableSnafu {
-                path: tail.map_or_else(|| storage.root(), |(slot, _)| storage.path(slot)),
-                seq: expected,
-                acknowledged_through: acknowledged,
+        if let Some((_, unreadable)) = unreadable {
+            // Nothing of the log is changed: the segment's file may be put right.
+            image.fill(0);
+            for slot in replaced {
+                overwrite(&storage, slot, 0, &image)?;
             }
-        );
+            return Ok(Self {
+                storage,
+                options,
+                log_id,
+                active: VecDeque::new(),
+                free: Vec::new(),
+                next_slot,
+                last_no: 0,
+                file: None,
+                offset: 0,
+                next_seq: expected,
+                durable: expected.saturating_sub(1),
+                unwitnessed: false,
+                failed: true,
+                buf: Vec::new(),
+                unreadable: Some(unreadable),
+                skipped,
+            });
+        }
+
+        // A kept copy is dropped once its segment reads whole or is no longer part of the log.
+        let mut discard = unheaded;
+        discard.extend(kept.values().map(|copy| copy.slot));
+        discard.append(&mut replaced);
+        let mut released = Vec::new();
+        for (no, found) in &valid {
+            match (start, tail) {
+                (Some(start), _) if *no < start => released.push(found.slot),
+                (_, Some((_, tail_no))) if *no > tail_no => discard.push(found.slot),
+                _ => {}
+            }
+        }
 
         // Nothing past the end of the log may read as a record later: a frame left here would be
         // taken for the next record once the records before it are written again.
@@ -286,6 +559,8 @@ impl<S: Storage> Engine<S> {
             unwitnessed: false,
             failed: false,
             buf: Vec::new(),
+            unreadable: None,
+            skipped,
         };
         if expected < from_seq {
             // The log restarts at `from_seq`. No file may keep a header from before the records
@@ -308,6 +583,17 @@ impl<S: Storage> Engine<S> {
         Ok(engine)
     }
 
+    /// The acknowledged record that cannot be read, while the log takes no record for it.
+    pub(crate) fn unreadable(&self) -> Option<&Unreadable> {
+        self.unreadable.as_ref()
+    }
+
+    /// How many acknowledged records numbered `from_seq` or later the open went past: records of
+    /// a segment whose file is gone, which the copy kept of it lacks.
+    pub(crate) fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
     pub(crate) fn next_seq(&self) -> u64 {
         self.next_seq
     }
@@ -315,6 +601,13 @@ impl<S: Storage> Engine<S> {
     /// Writes a prefix of `payloads` as one group and returns how many it took, once they are on
     /// the device. `Ok(0)` means that every segment holds records that are not released.
     pub(crate) fn append(&mut self, payloads: &[&[u8]]) -> Result<usize> {
+        if let Some(unreadable) = &self.unreadable {
+            return UnreadableSnafu {
+                path: unreadable.path.clone(),
+                seq: unreadable.seq,
+            }
+            .fail();
+        }
         ensure!(!self.failed, ClosedSnafu);
         let Some(first) = payloads.first() else {
             return Ok(0);
@@ -455,6 +748,7 @@ impl<S: Storage> Engine<S> {
             log_id: self.log_id,
             segment_no: self.last_no + 1,
             first_seq: self.next_seq,
+            kind: Kind::Written,
         };
         let mut block = [0u8; BLOCK];
         header.encode(&mut block);
