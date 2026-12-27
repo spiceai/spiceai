@@ -179,6 +179,12 @@ const HOLD_SEND_ENV: &str = "SPICE_TEST_OTLP_STAGING_HOLD_SEND";
 /// batch is staged in the form the lanes pick. Not a setting.
 const FORM_ENV: &str = "SPICE_TEST_OTLP_STAGING_FORM";
 
+/// For tests: `<millis>` keeps the exports waiting until the oldest has
+/// waited `<millis>` milliseconds, until a batch is staged, so the first
+/// exports a stager takes stay in its queue for a test to read. Not a
+/// setting.
+const HOLD_QUEUE_ENV: &str = "SPICE_TEST_OTLP_STAGING_HOLD_QUEUE";
+
 /// Enough for a lane to stage its next batch while its earlier ones wait for
 /// a writer whose commits are grouped: one in the group being recorded, one
 /// queued for the next group, and one more that arrives at the writer before
@@ -276,6 +282,31 @@ static HOLD_SEND: LazyLock<Option<(u64, Duration)>> = LazyLock::new(|| {
     hold
 });
 
+static HOLD_QUEUE: LazyLock<Option<Duration>> = LazyLock::new(|| {
+    let value = std::env::var(HOLD_QUEUE_ENV).ok()?;
+    let Ok(millis) = value.parse() else {
+        tracing::warn!(
+            "Ignoring `{HOLD_QUEUE_ENV}={value}`, so no export is held: it takes `<milliseconds>`, and is for tests only."
+        );
+        return None;
+    };
+    tracing::info!(
+        "Holding the OpenTelemetry exports each staged dataset takes before its first batch for {millis}ms, for a test ({HOLD_QUEUE_ENV})"
+    );
+    Some(Duration::from_millis(millis))
+});
+
+/// [`HOLD_QUEUE_ENV`]: while `stager` has staged no batch, when the oldest
+/// export `waiting` may be taken; `None` once it may.
+fn queue_held_until(stager: &Stager, waiting: &Waiting) -> Option<tokio::time::Instant> {
+    let hold = (*HOLD_QUEUE)?;
+    if stager.stage_micros.load(Ordering::Relaxed) > 0 {
+        return None;
+    }
+    let until = waiting.exports.front()?.arrived + hold;
+    (tokio::time::Instant::now() < until).then_some(until)
+}
+
 /// Stagers by the table they stage for and signal.
 type Stagers = HashMap<(ResolvedTableReference, OtlpSignal), Arc<Stager>>;
 
@@ -351,6 +382,7 @@ static GAUGES: LazyLock<Vec<ObservableGauge<u64>>> = LazyLock::new(|| {
 pub(crate) fn check_settings() {
     LazyLock::force(&HOLD_SEND);
     LazyLock::force(&FORM);
+    LazyLock::force(&HOLD_QUEUE);
 }
 
 /// Whether this instance stores `table`'s exports through staged batches:
@@ -845,6 +877,10 @@ async fn run_lane(
                 continue;
             }
             late_at = state.late_wake(carried);
+            if HOLD_QUEUE.is_some() {
+                let held = queue_held_until(&state.stager, &state.stager.waiting.lock());
+                late_at = late_at.into_iter().chain(held).min();
+            }
         }
         tokio::select! {
             biased;
@@ -941,6 +977,9 @@ fn take_if(
     // Their exporters may send them again, and storing these copies too would
     // store their rows twice.
     waiting.drop_abandoned();
+    if queue_held_until(stager, &waiting).is_some() {
+        return None;
+    }
     let overdue = late_after.is_some_and(|after| {
         waiting
             .exports
@@ -2255,23 +2294,30 @@ mod tests {
         let stager = empty_stager();
         assert_eq!(stager.observe(), Observed::default());
 
-        stager.queue(export(&stager, 3));
-        stager.queue(export(&stager, 5));
+        // Bytes unlike rows, so a gauge reading the other is seen, and far
+        // below a batch's bytes, so the first lane takes both at once.
+        let sized = |rows, bytes| Export {
+            bytes,
+            ..export(&stager, rows)
+        };
+        stager.queue(sized(3, 300));
+        stager.queue(sized(5, 500));
         assert_eq!(
             stager.observe(),
             Observed {
                 queue_exports: 2,
                 queue_rows: 8,
-                queue_bytes: 8,
+                queue_bytes: 800,
                 ..Observed::default()
             }
         );
 
         let mut own = VecDeque::new();
-        let (_exports, turn) = take(&stager, 0, &mut own).expect("the first lane takes any");
+        let (exports, turn) = take(&stager, 0, &mut own).expect("the first lane takes any");
+        assert_eq!(taken(&exports), vec![3, 5]);
         stager.busy[0].store(true, Ordering::Relaxed);
         stager.busy[2].store(true, Ordering::Relaxed);
-        stager.queue(export(&stager, 7));
+        stager.queue(sized(7, 700));
         assert_eq!(
             stager.observe(),
             Observed {
@@ -2279,7 +2325,7 @@ mod tests {
                 batches_in_flight: 1,
                 queue_exports: 1,
                 queue_rows: 7,
-                queue_bytes: 7,
+                queue_bytes: 700,
             }
         );
 
