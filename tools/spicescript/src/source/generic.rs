@@ -79,6 +79,7 @@ impl Generic {
                 name: format!("spicescript-{run_id}-{name}"),
                 image: image.clone(),
                 env,
+                entrypoint: spec.entrypoint.clone(),
                 command,
                 ports: if shares_host {
                     Vec::new()

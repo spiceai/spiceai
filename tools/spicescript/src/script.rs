@@ -183,6 +183,10 @@ pub struct SourceSpec {
     /// port container port N is published on.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Runs in place of the image's entrypoint, for an image whose own refuses to
+    /// start under Docker's init process, which every container here has.
+    #[serde(default)]
+    pub entrypoint: Option<Vec<String>>,
     #[serde(default)]
     pub command: Option<Vec<String>>,
     /// A shell command inside the container that succeeds once it is ready.

@@ -11,10 +11,8 @@ sources:
     kind: docker
     image: docker.io/crazymax/samba:4.23.15
     ports: [4450]
-    # The image serves its own share on port 445. This smbd has its own state and port.
+    entrypoint: [sh, -c]
     command:
-      - sh
-      - -c
       - |
         mkdir -p /srv/state /srv/data
         cat > /srv/smb.conf <<'EOF'

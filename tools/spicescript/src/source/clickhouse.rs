@@ -47,6 +47,7 @@ impl ClickHouse {
                 ("CLICKHOUSE_PASSWORD".into(), PASSWORD.into()),
                 ("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT".into(), "1".into()),
             ],
+            entrypoint: None,
             command: None,
             ports: vec![9000, 8123],
             healthcheck: Some(healthcheck(&format!(
