@@ -1,5 +1,5 @@
 name: mssql-catalog
-duration: 120s
+duration: 92s
 tags: [long]
 description: >
   A Microsoft SQL Server catalog registers exactly the tables and views its

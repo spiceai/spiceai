@@ -1,5 +1,5 @@
 name: mssql-catalog-outage
-duration: 200s
+duration: 212s
 tags: [long]
 description: >
   A Microsoft SQL Server catalog whose server is down when Spice starts loads
