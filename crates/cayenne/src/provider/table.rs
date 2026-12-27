@@ -48050,7 +48050,7 @@ impl CayenneTableProvider {
             });
         }
 
-        if self.serves_from_writer() && !self.serves_rows_in_memory() {
+        if self.serves_from_writer() {
             self.follow_committed_revision().await?;
             return Ok(());
         }
@@ -48074,13 +48074,6 @@ impl CayenneTableProvider {
     /// A writer that waits for its lease renewal may write on.
     fn only_follows(&self) -> bool {
         self.table_writes.ended() && self.data_in_object_native_location()
-    }
-
-    /// Whether this table may write again and serves rows it holds in memory. The
-    /// committed state has a copy of those it sealed, so it keeps to its own
-    /// state, as while it writes.
-    fn serves_rows_in_memory(&self) -> bool {
-        !self.only_follows() && !self.mem_tier.is_empty()
     }
 
     /// Whether this table follows the head without holding the state its scans
@@ -48265,10 +48258,6 @@ impl CayenneTableProvider {
             self.follow_head_within_deadline(previous).await?
         };
         let revision = followed.revision;
-        if self.serves_rows_in_memory() {
-            self.note_replica_current(read);
-            return Ok(HeadConfirmation::Current);
-        }
         let holds_state = match (&*self.loaded_state.lock(), &view) {
             (Some(state), Some(view)) => Weak::ptr_eq(state, &Arc::downgrade(&view.reader)),
             _ => loaded == revision,
@@ -53301,14 +53290,8 @@ impl CayenneTableProvider {
         // version + structural epoch and is simply invisible to this capture. When
         // maintained aggregates are configured, `capture_mem_tier_aggregate_scan_state`
         // gates optimizer substitution on an even, unchanged seqlock generation.
-        //
-        // A table that only follows serves the committed state, which holds every
-        // row it sealed. The rows it never sealed were never acknowledged.
-        let (mem_tier_shards, maintained_aggregate_epoch) = if self.only_follows() {
-            (Vec::new(), None)
-        } else {
-            self.capture_mem_tier_aggregate_scan_state()
-        };
+        let (mem_tier_shards, maintained_aggregate_epoch) =
+            self.capture_mem_tier_aggregate_scan_state();
 
         // Capture the (deletion view, protected snapshot map, inlined data) triple
         // atomically under `scan_state_lock.read()`. This serializes with non-staged
@@ -54087,11 +54070,6 @@ impl CayenneTableProvider {
         current_input_only: bool,
         requested_at: Instant,
     ) -> Option<Arc<ScanView>> {
-        // A view captured before the table stopped writing can hold rows it only
-        // buffered. Adopting the committed state invalidates every such view.
-        if self.lacks_catalog_view() {
-            return None;
-        }
         // Bracket the candidate with both versions. Ordinary writes invalidate
         // UntilInvalidated; a structural event rejects either reuse mode when it
         // straddles selection. No drain, no mutex.
@@ -118872,7 +118850,6 @@ mod tests {
     mod ndv_publish;
     mod object_native_append_during_compaction;
     mod object_native_follow_during_capture;
-    mod object_native_former_writer_mem_tier;
     mod object_native_index_run_reload;
     mod object_native_listing_statistics;
     mod object_native_replica_inline;
