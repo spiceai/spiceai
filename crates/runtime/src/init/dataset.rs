@@ -2537,7 +2537,7 @@ impl Runtime {
                 // A change of writer reopens the same committed state of an
                 // acceleration shared through one location, which the table it
                 // replaces has stopped writing: the replacement is built while
-                // that table keeps serving queries, so none fails meanwhile.
+                // that table keeps serving queries.
                 if !recreate
                     && self.df.table_exists(&ds.name)
                     && (cause == ReloadCause::WriterChanged
@@ -2573,8 +2573,9 @@ impl Runtime {
                         }
                         // The registered table serves the same committed state,
                         // so it stays while the replacement cannot be built
-                        // yet: unregistering it would fail every query until it
-                        // can. `reload_on_writer_changes` tries again.
+                        // yet. Its queries can fail while the store does, but
+                        // unregistering it would fail every one until a reopen
+                        // succeeds. `reload_on_writer_changes` tries again.
                         Err(err)
                             if cause == ReloadCause::WriterChanged
                                 && !is_permanent_dataset_failure(&err)
