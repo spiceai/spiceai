@@ -16,7 +16,6 @@ limitations under the License.
 
 use imap::{Client, ImapConnection, Session};
 use native_tls::TlsConnector;
-use parking_lot::Mutex;
 use secrecy::{ExposeSecret, SecretString};
 use snafu::prelude::*;
 use std::{
@@ -152,15 +151,30 @@ impl ImapSession {
         self
     }
 
-    /// Connect and log in, blocking the calling thread. `socket` can end the connection from
-    /// another thread at any point.
-    pub(crate) fn connect(
+    /// Open a connection to the server, and the guard that ends it: a thread blocked on the
+    /// connection is released when the guard is dropped.
+    pub(crate) async fn connect(&self) -> Result<(TcpStream, CloseOnDrop), super::Error> {
+        async {
+            let tcp = tokio::net::TcpStream::connect((self.host.as_ref(), self.port))
+                .await?
+                .into_std()?;
+            tcp.set_nonblocking(false)?;
+            let guard = CloseOnDrop(tcp.try_clone()?);
+            Ok((tcp, guard))
+        }
+        .await
+        .map_err(|source: io::Error| super::Error::FailedToConnect {
+            source: source.into(),
+        })
+    }
+
+    /// Log in over `tcp` and open the mailbox, blocking the calling thread.
+    pub(crate) fn login(
         &self,
-        socket: &SocketHandle,
+        tcp: TcpStream,
     ) -> Result<Session<Box<dyn ImapConnection>>, super::Error> {
-        let client = TlsConnector::new()
-            .map_err(imap::Error::from)
-            .and_then(|tls| self.open(socket, &tls))
+        let client = self
+            .open(tcp, TlsConnector::new)
             .context(FailedToConnectSnafu)?;
 
         let mut session = match &self.auth_mode {
@@ -178,17 +192,13 @@ impl ImapSession {
         Ok(session)
     }
 
-    /// Connect and read the server's greeting. This does what `imap::ClientBuilder` does, which
-    /// gives no access to the socket before the greeting has arrived.
+    /// Set up TLS as the mode says and read the server's greeting, as `imap::ClientBuilder` does
+    /// for a connection it opens itself.
     fn open(
         &self,
-        socket: &SocketHandle,
-        tls: &TlsConnector,
+        tcp: TcpStream,
+        tls: impl FnOnce() -> native_tls::Result<TlsConnector>,
     ) -> imap::Result<Client<Box<dyn ImapConnection>>> {
-        socket.check()?;
-        let tcp = TcpStream::connect((self.host.as_ref(), self.port))?;
-        socket.hold(&tcp)?;
-
         let upgrade = match self.ssl_mode {
             ImapSSLMode::Tls => false,
             ImapSSLMode::Auto => self.port != 993,
@@ -200,7 +210,7 @@ impl ImapSession {
             }
         };
         if !upgrade {
-            let stream = tls.connect(&self.host, tcp)?;
+            let stream = tls()?.connect(&self.host, tcp)?;
             let mut client = Client::new(Box::new(stream) as Box<dyn ImapConnection>);
             client.read_greeting()?;
             return Ok(client);
@@ -211,7 +221,7 @@ impl ImapSession {
         let stream: Box<dyn ImapConnection> = if client.capabilities()?.has_str("STARTTLS") {
             let mut tcp = client.into_inner()?;
             start_tls(&mut tcp)?;
-            Box::new(tls.connect(&self.host, tcp)?)
+            Box::new(tls()?.connect(&self.host, tcp)?)
         } else if matches!(self.ssl_mode, ImapSSLMode::StartTls) {
             return Err(imap::Error::StartTlsNotAvailable);
         } else {
@@ -243,51 +253,13 @@ fn start_tls(tcp: &mut TcpStream) -> imap::Result<()> {
     }
 }
 
-/// The socket of a connection that another thread is blocked on.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct SocketHandle(Arc<Mutex<Socket>>);
-
-#[derive(Debug, Default)]
-enum Socket {
-    #[default]
-    NotOpen,
-    Open(TcpStream),
-    Closed,
-}
-
-impl SocketHandle {
-    /// Closes the socket when dropped, which ends every read and write on it, and any later
-    /// attempt to open it.
-    pub(crate) fn close_on_drop(&self) -> CloseOnDrop {
-        CloseOnDrop(self.clone())
-    }
-
-    fn check(&self) -> io::Result<()> {
-        match *self.0.lock() {
-            Socket::Closed => Err(io::ErrorKind::ConnectionAborted.into()),
-            Socket::NotOpen | Socket::Open(_) => Ok(()),
-        }
-    }
-
-    fn hold(&self, stream: &TcpStream) -> io::Result<()> {
-        let stream = stream.try_clone()?;
-        let mut socket = self.0.lock();
-        if matches!(*socket, Socket::Closed) {
-            return Err(io::ErrorKind::ConnectionAborted.into());
-        }
-        *socket = Socket::Open(stream);
-        Ok(())
-    }
-}
-
-pub(crate) struct CloseOnDrop(SocketHandle);
+/// Ends a connection when dropped, and with it every read and write on it.
+pub(crate) struct CloseOnDrop(TcpStream);
 
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
-        if let Socket::Open(stream) = std::mem::replace(&mut *self.0.0.lock(), Socket::Closed) {
-            // Fails only when the connection has already ended.
-            let _ = stream.shutdown(Shutdown::Both);
-        }
+        // Fails only when the connection has already ended.
+        let _ = self.0.shutdown(Shutdown::Both);
     }
 }
 
@@ -381,7 +353,8 @@ mod tests {
             tls.add_root_certificate(root);
         }
         let tls = tls.build().expect("a connector");
-        let mut client = session(port, mode).open(&SocketHandle::default(), &tls)?;
+        let tcp = TcpStream::connect(("localhost", port))?;
+        let mut client = session(port, mode).open(tcp, || Ok(tls))?;
         client.capabilities().map(|_| ())
     }
 
@@ -410,21 +383,19 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn dropping_the_guard_ends_a_connection_the_server_does_not_answer() {
+    #[tokio::test]
+    async fn dropping_the_guard_ends_a_connection_the_server_does_not_answer() {
         for mode in [
             ImapSSLMode::Disabled,
             ImapSSLMode::StartTls,
             ImapSSLMode::Tls,
         ] {
             let (listener, port) = listen();
-            let socket = SocketHandle::default();
-            let guard = socket.close_on_drop();
-            let (done, result) = mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = done.send(session(port, mode).connect(&socket).is_err());
-            });
+            let session = session(port, mode);
+            let (tcp, guard) = session.connect().await.expect("a connection");
             let (mut peer, _) = listener.accept().expect("a connection");
+            let (done, result) = mpsc::channel();
+            std::thread::spawn(move || done.send(session.login(tcp).is_err()));
             assert_eq!(
                 result.recv_timeout(Duration::from_millis(300)),
                 Err(mpsc::RecvTimeoutError::Timeout),
@@ -439,22 +410,5 @@ mod tests {
             // The server sees the connection end.
             peer.read_to_end(&mut Vec::new()).expect("the end");
         }
-    }
-
-    #[test]
-    fn a_connection_whose_guard_is_gone_is_never_opened() {
-        let (listener, port) = listen();
-        listener.set_nonblocking(true).expect("nonblocking");
-        let socket = SocketHandle::default();
-        drop(socket.close_on_drop());
-        session(port, ImapSSLMode::Disabled)
-            .connect(&socket)
-            .map(drop)
-            .expect_err("the query is gone");
-        assert!(
-            listener
-                .accept()
-                .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
-        );
     }
 }

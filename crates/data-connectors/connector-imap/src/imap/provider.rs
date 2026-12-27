@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::sync::Arc;
+use std::{net::TcpStream, sync::Arc};
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use async_trait::async_trait;
@@ -34,7 +34,7 @@ use data_components::arrow::write::MemTable;
 
 use super::{
     EmailMessage, Error, FailedToLogoutSnafu, FetchMessagesSnafu, GetMailboxStatusSnafu,
-    ImapTableProvider, SearchMessagesSnafu, search, session::ImapSession, session::SocketHandle,
+    ImapTableProvider, SearchMessagesSnafu, search, session::ImapSession,
 };
 
 /// Longest identifier set to send in a single fetch.
@@ -195,7 +195,10 @@ fn without_comments(raw: &str) -> String {
 ///
 /// A header that is missing or cannot be read gives way to `received`, the message's
 /// `INTERNALDATE`, as RFC 5256 §2.2 defines a sent date.
-fn sent_date_millis(header: Option<&[u8]>, received: Option<DateTime<FixedOffset>>) -> Option<i64> {
+fn sent_date_millis(
+    header: Option<&[u8]>,
+    received: impl FnOnce() -> Option<DateTime<FixedOffset>>,
+) -> Option<i64> {
     header
         .and_then(|raw| {
             let raw = without_comments(&decode(raw));
@@ -206,7 +209,7 @@ fn sent_date_millis(header: Option<&[u8]>, received: Option<DateTime<FixedOffset
                 .ok()
                 .or_else(|| parse_date_millis(&raw).ok().filter(|millis| *millis != 0))
         })
-        .or_else(|| received.map(|date| date.timestamp_millis()))
+        .or_else(|| received().map(|date| date.timestamp_millis()))
 }
 
 /// The addresses of an envelope field.
@@ -237,15 +240,15 @@ fn addresses(list: &[Address<'_>]) -> Vec<Option<String>> {
         .collect()
 }
 
-/// Fetch the messages a scan needs, blocking the calling thread until the server has answered.
+/// Fetch the messages a scan needs over `tcp`, blocking the calling thread until the server has answered.
 fn fetch_messages(
     connection: &ImapSession,
-    socket: &SocketHandle,
+    tcp: TcpStream,
     criteria: Option<String>,
     limit: Option<usize>,
     fetch_content: bool,
 ) -> Result<Vec<EmailMessage>, Error> {
-    let mut session = connection.connect(socket)?;
+    let mut session = connection.login(tcp)?;
 
     // Let the server pick the candidate messages where the filters allow it,
     // so refresh cost tracks new mail rather than mailbox size (#11548).
@@ -294,11 +297,10 @@ fn fetch_messages(
                 segment: "envelope".to_string(),
             })?;
             let subject = envelope.subject.as_ref().map(|v| decode(v));
-            let date = sent_date_millis(envelope.date.as_deref(), message.internal_date()).ok_or(
-                Error::EnvelopeNotFound {
+            let date = sent_date_millis(envelope.date.as_deref(), || message.internal_date())
+                .ok_or(Error::EnvelopeNotFound {
                     segment: "date".to_string(),
-                },
-            )?;
+                })?;
             let message_id = envelope.message_id.as_ref().map(|v| decode(v));
             let in_reply_to = envelope.in_reply_to.as_ref().map(|v| decode(v));
             let message_froms = envelope.from.as_deref().map(addresses);
@@ -417,11 +419,10 @@ impl TableProvider for ImapTableProvider {
 
         // The IMAP client blocks on its socket. On a query thread, a server that stops
         // answering would stop every other query too. A blocking task outlives a cancelled
-        // query, so the query closes the socket to end it.
-        let socket = SocketHandle::default();
-        let _close = socket.close_on_drop();
+        // query, so dropping `_close` ends the connection the task waits on.
+        let (tcp, _close) = self.session.connect().await?;
         let messages = tokio::task::spawn_blocking(move || {
-            fetch_messages(&session, &socket, criteria, limit, fetch_content)
+            fetch_messages(&session, tcp, criteria, limit, fetch_content)
         })
         .await
         .map_err(|source| DataFusionError::External(Box::new(source)))??;
@@ -491,11 +492,11 @@ mod tests {
             Some("1 Jul"),
         ] {
             assert_eq!(
-                sent_date_millis(header.map(str::as_bytes), received),
+                sent_date_millis(header.map(str::as_bytes), || received),
                 Some(1_057_384_800_000),
                 "{header:?}"
             );
-            assert_eq!(sent_date_millis(header.map(str::as_bytes), None), None);
+            assert_eq!(sent_date_millis(header.map(str::as_bytes), || None), None);
         }
         for (header, millis) in [
             ("Tue, 1 Jul 2003 10:52:37 +0000", 1_057_056_757_000),
@@ -510,7 +511,7 @@ mod tests {
             ("Mon, 1 Jul 2003 10:52:37 +0000", 1_057_056_757_000),
         ] {
             assert_eq!(
-                sent_date_millis(Some(header.as_bytes()), received),
+                sent_date_millis(Some(header.as_bytes()), || received),
                 Some(millis),
                 "{header}"
             );

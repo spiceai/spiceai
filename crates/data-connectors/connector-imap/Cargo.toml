@@ -20,7 +20,6 @@ imap-proto.workspace = true
 mailparse.workspace = true
 linkme.workspace = true
 native-tls.workspace = true
-parking_lot.workspace = true
 paste.workspace = true
 regex.workspace = true
 runtime-component = { path = "../../runtime-component" }

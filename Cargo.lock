@@ -4888,7 +4888,6 @@ dependencies = [
  "linkme",
  "mailparse",
  "native-tls",
- "parking_lot",
  "paste",
  "rcgen",
  "regex",
