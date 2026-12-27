@@ -16,214 +16,196 @@ limitations under the License.
 
 //! The ADBC database Spice's connection pools open.
 //!
-//! It passes every call to the driver, and checks what `DuckDB` returns.
-//! `DuckDB` exports `HUGEINT` and `UHUGEINT` to Arrow as `Decimal128(38, 0)`
-//! without checking that a value fits: one of 39 digits prints with a digit
-//! missing, and a `UHUGEINT` of 2^127 or more arrives as a negative number. A
-//! query that returns such a value fails here instead
+//! It passes every call to the driver, except that a query `DuckDB` answers
+//! with a `HUGEINT` or `UHUGEINT` has `DuckDB` cast it to `DECIMAL(38, 0)`.
+//! `DuckDB` exports both to Arrow as that type without checking that a value
+//! fits: one of 39 digits prints with a digit missing, and a `UHUGEINT` of
+//! 2^127 or more arrives as a negative number. The cast changes no value that
+//! fits, and fails the query on one that does not
 //! (<https://github.com/spiceai/spiceai/issues/15869>).
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
-use adbc_core::error::Result;
+use adbc_core::error::{Error, Result, Status};
 use adbc_core::options::{
     InfoCode, ObjectDepth, OptionConnection, OptionDatabase, OptionStatement, OptionValue,
 };
 use adbc_core::{CancelHandle, Connection, Database, Optionable, PartitionedResult, Statement};
 use adbc_driver_manager::{ManagedConnection, ManagedDatabase, ManagedStatement};
-use arrow::array::{Array, AsArray, RecordBatch, RecordBatchReader};
-use arrow::datatypes::{DataType, Decimal128Type, Field, Schema, SchemaRef};
+use arrow::array::{AsArray, RecordBatch, RecordBatchReader};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use datafusion_table_providers::sql::db_connection_pool::dbconnection::adbcconn::CancellableStatement;
 use parking_lot::Mutex;
-use snafu::prelude::*;
 
 use crate::adbc_helpers::DUCKDB_DRIVER;
 
 type Reader = Box<dyn RecordBatchReader + Send + 'static>;
 
-const MAX_38_DIGITS: i128 = 10_i128.pow(38) - 1;
-
-#[derive(Debug, Snafu)]
-#[snafu(display(
-    "Column '{column}' holds an integer of more than 38 digits, the most Spice can read as a number. Read the column as text, with `CAST({} AS VARCHAR)`, or store it in DuckDB as VARCHAR. For details, visit: https://spiceai.org/docs/components/data-connectors/duckdb",
-    quoted(column)
-))]
-struct IntegerTooWide {
-    column: String,
-}
-
-fn quoted(column: &str) -> String {
-    format!("\"{}\"", column.replace('"', "\"\""))
-}
-
-/// Which `DuckDB` type a `Decimal128(38, 0)` was exported from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Exported {
-    /// `HUGEINT` or `DECIMAL(38, 0)`, which hold negative numbers.
-    Signed,
-    /// `UHUGEINT`, where a negative number is a value of 2^127 or more.
-    Unsigned,
-    /// Not known, so a negative number may be either.
-    Unknown,
-}
-
-impl Exported {
-    fn holds(self, value: i128) -> bool {
-        match self {
-            Self::Signed => (-MAX_38_DIGITS..=MAX_38_DIGITS).contains(&value),
-            Self::Unsigned | Self::Unknown => (0..=MAX_38_DIGITS).contains(&value),
-        }
-    }
-}
+/// Names the columns of the query inside [`Checked::sql`]. `DuckDB`'s error
+/// repeats the name of the column it could not cast.
+const COLUMN: &str = "__spice_column_";
 
 fn is_wide_integer(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Decimal128(38, 0))
 }
 
-/// Calls `visit` on every field that has no child fields, depth first: the
-/// order in which [`first_misfit`] reaches the arrays.
-fn visit_leaves<'a>(field: &'a Field, visit: &mut impl FnMut(&'a Field)) {
-    match field.data_type() {
+/// Whether `data_type` is what `DuckDB` exports a wide integer as, or holds one.
+fn holds_wide_integer(data_type: &DataType) -> bool {
+    match data_type {
         DataType::List(child)
         | DataType::LargeList(child)
         | DataType::ListView(child)
         | DataType::LargeListView(child)
         | DataType::FixedSizeList(child, _)
-        | DataType::Map(child, _) => visit_leaves(child, visit),
-        DataType::Struct(children) => {
-            for child in children {
-                visit_leaves(child, visit);
-            }
-        }
-        DataType::Union(children, _) => {
-            for (_, child) in children.iter() {
-                visit_leaves(child, visit);
-            }
-        }
-        _ => visit(field),
-    }
-}
-
-fn leaves(field: &Field) -> Vec<&Field> {
-    let mut leaves = Vec::new();
-    visit_leaves(field, &mut |leaf| leaves.push(leaf));
-    leaves
-}
-
-fn has_wide_integer(schema: &Schema) -> bool {
-    schema.fields().iter().any(|field| {
-        leaves(field)
+        | DataType::Map(child, _) => holds_wide_integer(child.data_type()),
+        DataType::Struct(children) => children
             .iter()
-            .any(|leaf| is_wide_integer(leaf.data_type()))
-    })
-}
-
-/// The wide integers of each column, in the order of [`visit_leaves`].
-/// `lossless` is the schema the same query has under
-/// `arrow_lossless_conversion`, which names the `DuckDB` type.
-fn exported_types(schema: &Schema, lossless: Option<&Schema>) -> Vec<Vec<Exported>> {
-    schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(index, field)| {
-            let leaves_here = leaves(field);
-            let named = lossless
-                .and_then(|schema| schema.fields().get(index))
-                .map(|field| leaves(field))
-                .filter(|named| named.len() == leaves_here.len());
-            leaves_here
-                .iter()
-                .enumerate()
-                .filter(|(_, leaf)| is_wide_integer(leaf.data_type()))
-                .map(|(leaf, _)| {
-                    named
-                        .as_ref()
-                        .map_or(Exported::Unknown, |named| exported_from(named[leaf]))
-                })
-                .collect()
-        })
-        .collect()
-}
-
-fn exported_from(lossless: &Field) -> Exported {
-    if is_wide_integer(lossless.data_type()) {
-        return Exported::Signed;
-    }
-    let type_name = lossless
-        .metadata()
-        .get("ARROW:extension:metadata")
-        .and_then(|metadata| serde_json::from_str::<serde_json::Value>(metadata).ok())
-        .and_then(|metadata| Some(metadata.get("type_name")?.as_str()?.to_ascii_lowercase()));
-    match type_name.as_deref() {
-        Some("hugeint") => Exported::Signed,
-        Some("uhugeint") => Exported::Unsigned,
-        _ => Exported::Unknown,
-    }
-}
-
-/// Whether a wide integer in `array` does not fit. `exported` yields the type
-/// of each one, in the order of [`visit_leaves`].
-fn has_misfit(array: &dyn Array, exported: &mut impl Iterator<Item = Exported>) -> bool {
-    if is_wide_integer(array.data_type()) {
-        let exported = exported.next().unwrap_or(Exported::Unknown);
-        let array = array.as_primitive::<Decimal128Type>();
-        // Whatever is stored under a NULL only costs the second look.
-        let fits = array
-            .values()
+            .any(|child| holds_wide_integer(child.data_type())),
+        DataType::Union(children, _) => children
             .iter()
-            .fold(true, |fits, value| fits & exported.holds(*value));
-        return !fits && array.iter().flatten().any(|value| !exported.holds(value));
+            .any(|(_, child)| holds_wide_integer(child.data_type())),
+        data_type => is_wide_integer(data_type),
     }
-    if !array.data_type().is_nested() {
-        return false;
-    }
-    array
-        .to_data()
-        .child_data()
-        .iter()
-        .fold(false, |misfit, child| {
-            // Every child is visited, so that `exported` stays in step.
-            has_misfit(&arrow::array::make_array(child.clone()), exported) | misfit
-        })
 }
 
-/// Fails on the first batch that holds an integer `DuckDB` exported wrongly.
+/// A `DuckDB` type with each `HUGEINT` and `UHUGEINT` in it made `DECIMAL(38, 0)`.
+fn narrowed(data_type: &str) -> String {
+    let mut narrowed = String::with_capacity(data_type.len());
+    // For each open parenthesis, whether it lists named fields.
+    let mut named_fields: Vec<bool> = Vec::new();
+    let mut word_before = "";
+    let mut at_name = false;
+    let mut rest = data_type;
+    while let Some(first) = rest.chars().next() {
+        let length = match first {
+            // A quote inside is doubled, so it reads as two quoted parts.
+            '"' | '\'' => rest[1..].find(first).map_or(rest.len(), |end| end + 2),
+            c if c.is_alphanumeric() || c == '_' => rest
+                .find(|c: char| !c.is_alphanumeric() && c != '_')
+                .unwrap_or(rest.len()),
+            c => c.len_utf8(),
+        };
+        let (token, after) = rest.split_at(length);
+        rest = after;
+        match token {
+            "(" => {
+                at_name = matches!(word_before, "STRUCT" | "UNION");
+                named_fields.push(at_name);
+            }
+            ")" => {
+                named_fields.pop();
+            }
+            "," => at_name = named_fields.last() == Some(&true),
+            " " => at_name = at_name && matches!(word_before, "" | ","),
+            "HUGEINT" | "UHUGEINT" if !at_name => {
+                narrowed.push_str("DECIMAL(38, 0)");
+                word_before = token;
+                continue;
+            }
+            _ => {}
+        }
+        narrowed.push_str(token);
+        if token != " " {
+            word_before = token;
+        }
+    }
+    narrowed
+}
+
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// A query whose wide integers `DuckDB` checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Checked {
+    sql: String,
+    columns: Vec<String>,
+    /// The columns that hold wide integers inside another type.
+    nested: Vec<String>,
+}
+
+impl Checked {
+    /// `types` are the `DuckDB` types of the columns, needed only where a
+    /// column holds wide integers inside another type.
+    fn new(sql: &str, schema: &Schema, types: &[String]) -> Result<Self> {
+        let mut nested = Vec::new();
+        let mut selected = String::new();
+        for (index, field) in schema.fields().iter().enumerate() {
+            let separator = if index == 0 { "" } else { ", " };
+            let name = quoted(field.name());
+            let column = if is_wide_integer(field.data_type()) {
+                format!("CAST({COLUMN}{index} AS DECIMAL(38, 0))")
+            } else if holds_wide_integer(field.data_type()) {
+                nested.push(field.name().clone());
+                let data_type = types.get(index).ok_or_else(changed)?;
+                format!("CAST({COLUMN}{index} AS {})", narrowed(data_type))
+            } else {
+                format!("{COLUMN}{index}")
+            };
+            let _ = write!(selected, "{separator}{column} AS {name}");
+        }
+        let names: Vec<_> = (0..schema.fields().len())
+            .map(|index| format!("{COLUMN}{index}"))
+            .collect();
+        Ok(Self {
+            sql: format!(
+                "SELECT {selected} FROM ({sql}\n) AS __spice_query({})",
+                names.join(", ")
+            ),
+            columns: schema.fields().iter().map(|f| f.name().clone()).collect(),
+            nested,
+        })
+    }
+
+    /// Says which column a failed cast is about, and what to do. `None` when
+    /// `message` is about something else, such as a cast in the query itself.
+    fn explain(&self, message: &str) -> Option<String> {
+        if !message.contains("Could not cast value") || !message.contains("DECIMAL(38,0)") {
+            return None;
+        }
+        let column = match message.split_once(&format!("from source column {COLUMN}")) {
+            Some((_, after)) => {
+                let digits = after.chars().take_while(char::is_ascii_digit).count();
+                self.columns.get(after[..digits].parse::<usize>().ok()?)?
+            }
+            None if message.contains("from source column") => return None,
+            None => self.nested.first()?,
+        };
+        Some(format!(
+            "Column '{column}' holds an integer of more than 38 digits, the most Spice can read as a number. Read the column as text, with `CAST({} AS VARCHAR)`, or store it in DuckDB as VARCHAR. For details, visit: https://spiceai.org/docs/components/data-connectors/duckdb",
+            quoted(column)
+        ))
+    }
+}
+
+fn changed() -> Error {
+    Error::with_message_and_status(
+        "The types of the query's columns changed in DuckDB while the query was starting. Run the query again",
+        Status::InvalidState,
+    )
+}
+
 struct CheckedReader {
     inner: Reader,
-    exported: Vec<Vec<Exported>>,
-}
-
-impl CheckedReader {
-    fn check(&self, batch: &RecordBatch) -> std::result::Result<(), IntegerTooWide> {
-        for ((column, field), exported) in batch
-            .columns()
-            .iter()
-            .zip(batch.schema_ref().fields())
-            .zip(&self.exported)
-        {
-            ensure!(
-                exported.is_empty() || !has_misfit(column, &mut exported.iter().copied()),
-                IntegerTooWideSnafu {
-                    column: field.name()
-                }
-            );
-        }
-        Ok(())
-    }
+    checked: Checked,
 }
 
 impl Iterator for CheckedReader {
     type Item = std::result::Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        Some(self.inner.next()?.and_then(|batch| {
-            self.check(&batch)
-                .map_err(|error| ArrowError::ExternalError(Box::new(error)))?;
-            Ok(batch)
-        }))
+        Some(
+            self.inner
+                .next()?
+                .map_err(|error| match self.checked.explain(&error.to_string()) {
+                    Some(message) => ArrowError::ExternalError(message.into()),
+                    None => error,
+                }),
+        )
     }
 }
 
@@ -258,14 +240,14 @@ impl AdbcDatabase {
     }
 }
 
-/// A statement's text, and the wide integers its result has.
-type Described = Option<(String, Vec<Vec<Exported>>)>;
+/// A query, and what to run in its place if it returns wide integers.
+type Described = Option<(String, Option<Checked>)>;
 
 pub struct AdbcConnection {
     inner: ManagedConnection,
     is_duckdb: bool,
-    /// The statement whose schema was asked for last. A read asks for it with
-    /// one statement and runs the query with another.
+    /// The query whose schema was asked for last. A read asks for it with one
+    /// statement and runs the query with another.
     described: Arc<Mutex<Described>>,
 }
 
@@ -278,38 +260,30 @@ pub struct AdbcStatement {
 }
 
 impl AdbcStatement {
-    fn exported_types(&mut self, schema: &Schema) -> Result<Vec<Vec<Exported>>> {
-        if !has_wide_integer(schema) {
-            return Ok(Vec::new());
+    fn checked(&mut self, schema: &Schema) -> Result<Option<Checked>> {
+        let mut types = schema.fields().iter().map(|field| field.data_type());
+        if !types.clone().any(holds_wide_integer) {
+            return Ok(None);
         }
-        let lossless = lossless_schema(&mut self.connection, &self.sql)?;
-        Ok(exported_types(schema, lossless.as_ref()))
+        let duckdb_types = if types.any(|t| holds_wide_integer(t) && !is_wide_integer(t)) {
+            self.duckdb_types()?
+        } else {
+            Vec::new()
+        };
+        Checked::new(&self.sql, schema, &duckdb_types).map(Some)
     }
-}
 
-/// The schema of `sql` with every `DuckDB` type named, or `None` when `DuckDB`
-/// cannot describe it.
-///
-/// # Errors
-/// When the connection's setting could not be read, changed, or put back.
-fn lossless_schema(connection: &mut ManagedConnection, sql: &str) -> Result<Option<Schema>> {
-    let mut run = |sql: &str| -> Result<ManagedStatement> {
-        let mut statement = connection.new_statement()?;
-        statement.set_sql_query(sql)?;
-        Ok(statement)
-    };
-    let already_lossless = run("SELECT 1 WHERE current_setting('arrow_lossless_conversion')")?
-        .execute()?
-        .try_fold(0, |rows, batch| batch.map(|batch| rows + batch.num_rows()))?
-        > 0;
-    let mut describe = run(sql)?;
-    if already_lossless {
-        return Ok(describe.execute_schema().ok());
+    fn duckdb_types(&mut self) -> Result<Vec<String>> {
+        let mut statement = self.connection.new_statement()?;
+        statement.set_sql_query(format!("SELECT column_type FROM (DESCRIBE {}\n)", self.sql))?;
+        let mut types = Vec::new();
+        for batch in statement.execute()? {
+            let batch = batch?;
+            let column = batch.column(0).as_string_opt::<i32>().ok_or_else(changed)?;
+            types.extend(column.iter().flatten().map(ToString::to_string));
+        }
+        Ok(types)
     }
-    run("SET SESSION arrow_lossless_conversion = true")?.execute_update()?;
-    let schema = describe.execute_schema().ok();
-    run("SET SESSION arrow_lossless_conversion = false")?.execute_update()?;
-    Ok(schema)
 }
 
 macro_rules! forward_options {
@@ -461,28 +435,35 @@ impl Statement for AdbcStatement {
             .described
             .lock()
             .take()
-            .filter(|(sql, _)| *sql == self.sql)
-            .map(|(_, exported)| exported);
-        // Before the query runs: another statement on the connection would end
-        // the result it is still sending.
-        let exported = match described {
-            Some(exported) => exported,
+            .filter(|(sql, _)| *sql == self.sql);
+        let checked = match described {
+            Some((_, checked)) => checked,
+            // A statement that has no schema is left for `execute` to refuse.
             None => match self.inner.execute_schema() {
-                Ok(schema) => self.exported_types(&schema)?,
-                Err(_) => Vec::new(),
+                Ok(schema) => self.checked(&schema)?,
+                Err(_) => None,
             },
         };
-        let inner = self.inner.execute()?;
-        let schema = inner.schema();
-        if !has_wide_integer(&schema) {
-            return Ok(inner);
-        }
-        let exported = if exported.len() == schema.fields().len() {
-            exported
-        } else {
-            exported_types(&schema, None)
+        let Some(checked) = checked else {
+            let reader = self.inner.execute()?;
+            let schema = reader.schema();
+            if schema
+                .fields()
+                .iter()
+                .any(|f| holds_wide_integer(f.data_type()))
+            {
+                return Err(changed());
+            }
+            return Ok(reader);
         };
-        Ok(Box::new(CheckedReader { inner, exported }))
+        self.inner.set_sql_query(&checked.sql)?;
+        let inner = self.inner.execute().map_err(|mut error| {
+            if let Some(message) = checked.explain(&error.message) {
+                error.message = message;
+            }
+            error
+        })?;
+        Ok(Box::new(CheckedReader { inner, checked }))
     }
 
     fn execute_update(&mut self) -> Result<Option<i64>> {
@@ -492,8 +473,8 @@ impl Statement for AdbcStatement {
     fn execute_schema(&mut self) -> Result<Schema> {
         let schema = self.inner.execute_schema()?;
         if self.is_duckdb {
-            let exported = self.exported_types(&schema)?;
-            *self.described.lock() = Some((self.sql.clone(), exported));
+            let checked = self.checked(&schema)?;
+            *self.described.lock() = Some((self.sql.clone(), checked));
         }
         Ok(schema)
     }
@@ -535,194 +516,234 @@ impl CancellableStatement for AdbcStatement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{ArrayRef, Decimal128Array, ListArray, MapArray, StructArray, UnionArray};
-    use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-    use arrow::datatypes::{Fields, UnionFields, UnionMode};
-    use std::collections::HashMap;
 
-    const WIDE: DataType = DataType::Decimal128(38, 0);
-    /// What `DuckDB` exports the `UHUGEINT` 2^128 - 1 as.
-    const LARGEST_UHUGEINT: i128 = -1;
+    const MAX: &str = "99999999999999999999999999999999999999";
+    const OVER_MAX: &str = "100000000000000000000000000000000000000";
+    const MAX_HUGEINT: &str = "170141183460469231731687303715884105727";
+    const MAX_UHUGEINT: &str = "340282366920938463463374607431768211455";
 
-    fn wide(values: impl IntoIterator<Item = Option<i128>>) -> ArrayRef {
-        Arc::new(
-            values
-                .into_iter()
-                .collect::<Decimal128Array>()
-                .with_data_type(WIDE),
-        )
-    }
-
-    fn lossless(name: &str, type_name: &str) -> Field {
-        Field::new(name, DataType::FixedSizeBinary(16), true).with_metadata(HashMap::from([
-            ("ARROW:extension:name".into(), "arrow.opaque".into()),
+    #[test]
+    fn a_type_is_narrowed_and_its_names_are_kept() {
+        for (data_type, expected) in [
+            ("HUGEINT[]", "DECIMAL(38, 0)[]"),
+            ("UHUGEINT[2]", "DECIMAL(38, 0)[2]"),
             (
-                "ARROW:extension:metadata".into(),
-                format!(r#"{{"type_name":"{type_name}","vendor_name":"DuckDB"}}"#),
+                "MAP(UHUGEINT, STRUCT(h HUGEINT))",
+                "MAP(DECIMAL(38, 0), STRUCT(h DECIMAL(38, 0)))",
             ),
-        ]))
-    }
-
-    fn misfit(array: &ArrayRef, exported: &[Exported]) -> bool {
-        has_misfit(array, &mut exported.iter().copied())
-    }
-
-    #[test]
-    fn an_integer_fits_up_to_38_digits() {
-        let cases = [
-            (MAX_38_DIGITS, [true, true, true]),
-            (MAX_38_DIGITS + 1, [false, false, false]),
-            (0, [true, true, true]),
-            (-1, [true, false, false]),
-            (-MAX_38_DIGITS, [true, false, false]),
-            (-MAX_38_DIGITS - 1, [false, false, false]),
-            (i128::MAX, [false, false, false]),
-            (i128::MIN, [false, false, false]),
-        ];
-        for (value, fits) in cases {
-            for (exported, fits) in [Exported::Signed, Exported::Unsigned, Exported::Unknown]
-                .into_iter()
-                .zip(fits)
-            {
-                let array = wide([Some(1), None, Some(value)]);
-                assert_eq!(misfit(&array, &[exported]), !fits, "{exported:?} {value}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_value_stored_under_a_null_is_ignored() {
-        let array: ArrayRef = Arc::new(
-            Decimal128Array::new(
-                ScalarBuffer::from(vec![1, i128::MAX]),
-                Some(NullBuffer::from(vec![true, false])),
-            )
-            .with_data_type(WIDE),
-        );
-        assert!(!misfit(&array, &[Exported::Signed]));
-        assert!(!misfit(&wide([]), &[Exported::Unsigned]));
-    }
-
-    /// `STRUCT(s HUGEINT, u UHUGEINT)`, one row.
-    fn pair(signed: i128, unsigned: i128) -> StructArray {
-        StructArray::new(
-            Fields::from(vec![
-                Field::new("s", WIDE, true),
-                Field::new("u", WIDE, true),
-            ]),
-            vec![wide([Some(signed)]), wide([Some(unsigned)])],
-            None,
-        )
-    }
-
-    #[test]
-    fn nested_integers_are_each_checked_as_their_own_type() {
-        let types = [Exported::Signed, Exported::Unsigned];
-        for (signed, unsigned, expected) in [
-            (-1, 1, false),
-            (-1, LARGEST_UHUGEINT, true),
-            (i128::MAX, 1, true),
-            (i128::MAX, LARGEST_UHUGEINT, true),
+            (
+                r#"STRUCT(HUGEINT UHUGEINT, "a "" HUGEINT, b" DECIMAL(38,0), UHUGEINT INTEGER)"#,
+                r#"STRUCT(HUGEINT DECIMAL(38, 0), "a "" HUGEINT, b" DECIMAL(38,0), UHUGEINT INTEGER)"#,
+            ),
+            (
+                "STRUCT(e ENUM('x', 'HUGEINT', 'it''s, UHUGEINT'), l HUGEINT[][], é HUGEINT)",
+                "STRUCT(e ENUM('x', 'HUGEINT', 'it''s, UHUGEINT'), l DECIMAL(38, 0)[][], é DECIMAL(38, 0))",
+            ),
+            (
+                "UNION(HUGEINT HUGEINT, STRUCT STRUCT(a DECIMAL(10,2), UHUGEINT UHUGEINT))",
+                "UNION(HUGEINT DECIMAL(38, 0), STRUCT STRUCT(a DECIMAL(10,2), UHUGEINT DECIMAL(38, 0)))",
+            ),
         ] {
-            let pair = pair(signed, unsigned);
-            let entry = Arc::new(Field::new("e", pair.data_type().clone(), true));
-            let offsets = OffsetBuffer::from_lengths([1]);
-            let list = ListArray::new(entry, offsets.clone(), Arc::new(pair.clone()), None);
-            let key_and_value = StructArray::new(
-                Fields::from(vec![
-                    Field::new("s", WIDE, false),
-                    Field::new("u", WIDE, true),
-                ]),
-                pair.columns().to_vec(),
-                None,
-            );
-            let entries = Field::new("entries", key_and_value.data_type().clone(), false);
-            let map = MapArray::new(Arc::new(entries), offsets, key_and_value, None, false);
-            let union = UnionArray::try_new(
-                UnionFields::from_fields(vec![
-                    Field::new("s", WIDE, true),
-                    Field::new("u", WIDE, true),
-                ]),
-                ScalarBuffer::from(vec![0_i8]),
-                None,
-                pair.columns().to_vec(),
-            )
-            .expect("build the union");
-            assert!(matches!(
-                union.data_type(),
-                DataType::Union(_, UnionMode::Sparse)
-            ));
-            let nested: [ArrayRef; 4] = [
-                Arc::new(pair),
-                Arc::new(list),
-                Arc::new(map),
-                Arc::new(union),
-            ];
-            for array in nested {
-                assert_eq!(
-                    misfit(&array, &types),
-                    expected,
-                    "{signed} {unsigned} in {}",
-                    array.data_type()
-                );
+            assert_eq!(narrowed(data_type), expected);
+        }
+    }
+
+    /// The installed `DuckDB`, which `make nextest` provides.
+    fn duckdb() -> AdbcConnection {
+        let database = crate::adbc_helpers::load_adbc_database(
+            DUCKDB_DRIVER,
+            crate::adbc_helpers::driver_entrypoint(DUCKDB_DRIVER),
+            crate::adbc_helpers::managed_duckdb_options(":memory:", false),
+        )
+        .expect("open the installed DuckDB");
+        AdbcDatabase::new(database, DUCKDB_DRIVER)
+            .new_connection()
+            .expect("connect")
+    }
+
+    fn statement(connection: &mut AdbcConnection, sql: &str) -> AdbcStatement {
+        let mut statement = connection.new_statement().expect("create a statement");
+        statement.set_sql_query(sql).expect("set the SQL");
+        statement
+    }
+
+    /// The rows of `sql` as text, with the names and types of its columns.
+    fn read(connection: &mut AdbcConnection, sql: &str) -> std::result::Result<String, String> {
+        let reader = statement(connection, sql)
+            .execute()
+            .map_err(|error| error.to_string())?;
+        let mut text = reader
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| format!("{} {}", field.name(), field.data_type()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for batch in reader {
+            let batch = batch.map_err(|error| error.to_string())?;
+            for row in 0..batch.num_rows() {
+                for column in batch.columns() {
+                    let value = arrow::util::display::array_value_to_string(column, row)
+                        .expect("format the value");
+                    let _ = write!(text, " | {value}");
+                }
             }
+        }
+        Ok(text)
+    }
+
+    #[test]
+    fn duckdb_returns_an_integer_of_up_to_38_digits_or_fails() {
+        let mut connection = duckdb();
+        let failed = |column: &str| {
+            Err(format!(
+                "Column '{column}' holds an integer of more than 38 digits, the most Spice can read as a number. Read the column as text, with `CAST(\"{column}\" AS VARCHAR)`"
+            ))
+        };
+        let wide = |values: &str| Ok(format!("v Decimal128(38, 0) | {values}"));
+        for (sql, expected) in [
+            (format!("SELECT {MAX}::HUGEINT AS v"), wide(MAX)),
+            (
+                format!("SELECT (-{MAX})::HUGEINT AS v"),
+                wide(&format!("-{MAX}")),
+            ),
+            (format!("SELECT {MAX}::UHUGEINT AS v"), wide(MAX)),
+            ("SELECT sum((-1)::BIGINT) AS v".into(), wide("-1")),
+            (
+                format!("SELECT (-{MAX})::DECIMAL(38, 0) AS v"),
+                wide(&format!("-{MAX}")),
+            ),
+            ("SELECT NULL::UHUGEINT AS v".into(), wide("")),
+            (
+                format!("SELECT {OVER_MAX}::HUGEINT AS v WHERE false"),
+                Ok("v Decimal128(38, 0)".into()),
+            ),
+            (
+                "SELECT 1 AS id, 2::HUGEINT AS id -- a comment".into(),
+                Ok("id Int32, id Decimal128(38, 0) | 1 | 2".into()),
+            ),
+            (format!("SELECT {OVER_MAX}::HUGEINT AS v"), failed("v")),
+            (format!("SELECT (-{OVER_MAX})::HUGEINT AS v"), failed("v")),
+            (format!("SELECT {MAX_HUGEINT}::HUGEINT AS v"), failed("v")),
+            (format!("SELECT {OVER_MAX}::UHUGEINT AS v"), failed("v")),
+            (
+                format!("SELECT 1::HUGEINT AS a, {MAX_UHUGEINT}::UHUGEINT AS \"B b\""),
+                failed("B b"),
+            ),
+            (
+                format!("SELECT [{MAX_UHUGEINT}::UHUGEINT] AS l"),
+                failed("l"),
+            ),
+            (
+                format!("SELECT {{'hugeint': 1::HUGEINT, 'u': {MAX_UHUGEINT}::UHUGEINT}} AS s"),
+                failed("s"),
+            ),
+            (
+                format!("SELECT map([1], [{OVER_MAX}::HUGEINT]) AS m"),
+                failed("m"),
+            ),
+            // A cast of the query's own keeps DuckDB's message.
+            (
+                format!(
+                    "SELECT 1::HUGEINT AS v, x::DECIMAL(38, 0) AS y FROM (SELECT {OVER_MAX}::HUGEINT AS x)"
+                ),
+                Err("Could not cast value".into()),
+            ),
+        ] {
+            // A read asks for the schema with one statement and runs another.
+            for describe_first in [true, false] {
+                if describe_first {
+                    statement(&mut connection, &sql)
+                        .execute_schema()
+                        .expect("describe the query");
+                }
+                match (read(&mut connection, &sql), &expected) {
+                    (Ok(rows), Ok(expected)) => assert_eq!(&rows, expected, "{sql}"),
+                    (Err(error), Err(expected)) => {
+                        assert!(error.contains(expected.as_str()), "{sql}: {error}");
+                    }
+                    (result, _) => panic!("{sql}: {result:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            read(
+                &mut connection,
+                "SELECT {'hugeint': (-1)::HUGEINT, 'l': [1::UHUGEINT], 'e': 'a'::ENUM('a', 'HUGEINT')} AS s"
+            )
+            .expect("read a struct")
+            .rsplit_once(" | ")
+            .map(|(_, row)| row.to_string()),
+            Some("{hugeint: -1, l: [1], e: a}".into())
+        );
+    }
+
+    fn create_view(connection: &mut AdbcConnection, data_type: &str, value: &str) {
+        let sql = format!("CREATE OR REPLACE VIEW c AS SELECT {value}::{data_type} AS h");
+        statement(connection, &sql)
+            .execute_update()
+            .expect("create the view");
+    }
+
+    #[test]
+    fn a_type_that_changes_after_the_query_was_described_is_no_wrong_value() {
+        let mut connection = duckdb();
+        for (first, then) in [("HUGEINT", "UHUGEINT"), ("BIGINT", "UHUGEINT")] {
+            let query = "SELECT h FROM c";
+            create_view(&mut connection, first, "1");
+            statement(&mut connection, query)
+                .execute_schema()
+                .expect("describe the query");
+            create_view(&mut connection, then, MAX_UHUGEINT);
+            let error = read(&mut connection, query).expect_err("refuse the value");
+            assert!(
+                error.contains("more than 38 digits") || error.contains("Run the query again"),
+                "{first} to {then}: {error}"
+            );
         }
     }
 
     #[test]
-    fn the_lossless_schema_names_each_type() {
-        let exported = Schema::new(vec![
-            Field::new("id", DataType::Int32, true),
-            Field::new("d", WIDE, true),
-            Field::new(
-                "n",
-                DataType::Struct(Fields::from(vec![
-                    Field::new("b", DataType::Boolean, true),
-                    Field::new("u", WIDE, true),
-                    Field::new("h", WIDE, true),
-                ])),
-                true,
-            ),
-        ]);
-        let named = Schema::new(vec![
-            Field::new("id", DataType::Int32, true),
-            Field::new("d", WIDE, true),
-            Field::new(
-                "n",
-                DataType::Struct(Fields::from(vec![
-                    Field::new("b", DataType::Int8, true),
-                    lossless("u", "uhugeint"),
-                    lossless("h", "hugeint"),
-                ])),
-                true,
-            ),
-        ]);
-        assert_eq!(
-            exported_types(&exported, Some(&named)),
-            [
-                vec![],
-                vec![Exported::Signed],
-                vec![Exported::Unsigned, Exported::Signed]
-            ]
-        );
-        assert_eq!(
-            exported_types(&exported, None),
-            [
-                vec![],
-                vec![Exported::Unknown],
-                vec![Exported::Unknown, Exported::Unknown]
-            ]
-        );
+    fn describing_a_query_does_not_run_it() {
+        let mut connection = duckdb();
+        statement(&mut connection, "CREATE SEQUENCE s")
+            .execute_update()
+            .expect("create the sequence");
+        let next = "SELECT nextval('s')::HUGEINT AS v";
+        statement(&mut connection, next)
+            .execute_schema()
+            .expect("describe the query");
+        for value in 1..=2 {
+            assert_eq!(
+                read(&mut connection, next),
+                Ok(format!("v Decimal128(38, 0) | {value}"))
+            );
+        }
     }
 
+    /// Spice relies on `DuckDB` for the order of a sorted query it sends whole.
     #[test]
-    fn the_message_names_the_column_and_the_fix() {
-        assert_eq!(
-            IntegerTooWide {
-                column: "To\"tal".into()
+    fn a_sorted_query_stays_sorted() {
+        let mut connection = duckdb();
+        let reader = statement(
+            &mut connection,
+            "SELECT (hash(i) % 1000003)::HUGEINT AS h FROM range(500000) r(i) ORDER BY h DESC",
+        )
+        .execute()
+        .expect("run the query");
+        let mut before = i128::MAX;
+        let mut rows = 0;
+        for batch in reader {
+            let batch = batch.expect("read a batch");
+            let column = batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Decimal128Type>();
+            for value in column.values() {
+                assert!(*value <= before, "{value} came after {before}");
+                before = *value;
             }
-            .to_string(),
-            "Column 'To\"tal' holds an integer of more than 38 digits, the most Spice can read as a number. Read the column as text, with `CAST(\"To\"\"tal\" AS VARCHAR)`, or store it in DuckDB as VARCHAR. For details, visit: https://spiceai.org/docs/components/data-connectors/duckdb"
-        );
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 500_000);
     }
 }
