@@ -19845,9 +19845,13 @@ impl CayenneTableProvider {
         // file's last upload step (see `write_budget`). Whatever the sink does
         // not release early is released below once the write is done, or
         // dropped with the plan if the write fails.
-        let encode_lease = encode_permits
-            .take()
-            .map(vortex_datafusion::EncodeLease::new);
+        let encode_lease = encode_permits.take().map(|permits| {
+            let encoding = super::uncommitted_files::Encoding {
+                files: Arc::clone(&self.uncommitted_files),
+                write_key: snapshot_id.to_string(),
+            };
+            vortex_datafusion::EncodeLease::new((permits, encoding))
+        });
         // The JSON key columns each file stores after the written columns, chosen
         // from the write's first rows before its first file opens. They are
         // encoded with their own scheme set whatever the level (see

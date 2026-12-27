@@ -109,7 +109,7 @@ limitations under the License.
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
@@ -605,9 +605,54 @@ enum Outcome {
     StageAgainAsFiles(String),
 }
 
+/// When a batch passed each step before its answer.
+struct Steps {
+    /// Its lane took its exports.
+    cut: Instant,
+    /// Its rows were encoded, with the last upload step of its files to come;
+    /// `None` when it uploaded nothing.
+    encoded: Option<Instant>,
+    /// Its staging ended.
+    staged: Instant,
+    /// Its lane handed it to its send.
+    sent: Instant,
+    /// The dataset's other batches staging or sent and not yet answered when
+    /// it was cut: at most [`IN_FLIGHT`] - 1, when it took the last [`Turn`].
+    unanswered: usize,
+}
+
+impl Steps {
+    /// Records the phases of a batch of `dataset` whose outcome its lane
+    /// learned at `answered`: each starts where the one before it ends, so
+    /// together they are `staged_batch`, its whole time.
+    fn record(&self, dataset: &DatasetName, answered: Instant) {
+        let dataset = dataset.to_string();
+        let record = |phase, from, to: Instant| {
+            staged_ingest::record_phase(&dataset, phase, to.saturating_duration_since(from), None);
+        };
+        record(
+            "staged_batch_encode",
+            self.cut,
+            self.encoded.unwrap_or(self.staged),
+        );
+        if let Some(encoded) = self.encoded {
+            record("staged_batch_upload", encoded, self.staged);
+        }
+        record("staged_batch_send", self.staged, self.sent);
+        record("staged_batch_answer", self.sent, answered);
+        staged_ingest::record_phase(
+            &dataset,
+            "staged_batch",
+            answered.saturating_duration_since(self.cut),
+            Some(self.unanswered),
+        );
+    }
+}
+
 /// A batch a lane staged and sent, waiting for its outcome.
 struct InFlight {
     number: u64,
+    steps: Steps,
     exports: Vec<Export>,
     /// Sends the batch until its outcome is definite or the deadline passes.
     sending: JoinHandle<Outcome>,
@@ -622,10 +667,15 @@ struct Staging {
     /// When its staging started: the slice's last batch staged once it is
     /// sent.
     started: tokio::time::Instant,
+    /// [`Steps::unanswered`].
+    unanswered: usize,
     exports: Vec<Export>,
-    task: JoinHandle<Result<data_accelerator_api::StagedBatch, String>>,
+    task: JoinHandle<Result<Staged, String>>,
     turn: Turn,
 }
+
+/// A batch as staged, and when its staging ended.
+type Staged = (data_accelerator_api::StagedBatch, Instant);
 
 /// One lane's state: see the module documentation.
 struct Lane {
@@ -854,9 +904,7 @@ async fn front_outcome(in_flight: &mut VecDeque<InFlight>) -> Outcome {
 }
 
 /// The staged batch, once `staging` ends; never, while none is staging.
-async fn staged_batch(
-    staging: &mut Option<Staging>,
-) -> Result<data_accelerator_api::StagedBatch, String> {
+async fn staged_batch(staging: &mut Option<Staging>) -> Result<Staged, String> {
     match staging.as_mut() {
         Some(batch) => (&mut batch.task)
             .await
@@ -1020,12 +1068,13 @@ impl Lane {
             if result.is_ok() {
                 stager.staged_in(started.elapsed());
             }
-            result
+            result.map(|batch| (batch, Instant::now()))
         });
         self.staging = Some(Staging {
             generation: self.generation,
             number,
             started: now,
+            unanswered: IN_FLIGHT.saturating_sub(1 + self.stager.turns.available_permits()),
             exports,
             task,
             turn,
@@ -1034,11 +1083,12 @@ impl Lane {
 
     /// The batch being staged has been: send it, unless its slice was given
     /// up meanwhile.
-    fn sent_staged(&mut self, staged: Result<data_accelerator_api::StagedBatch, String>) {
+    fn sent_staged(&mut self, staged: Result<Staged, String>) {
         let Some(Staging {
             generation,
             number,
             started,
+            unanswered,
             exports,
             turn,
             ..
@@ -1054,7 +1104,7 @@ impl Lane {
             }
             return;
         }
-        let staged = match staged {
+        let (staged, staged_at) = match staged {
             Ok(staged) => staged,
             Err(cause) => {
                 // Nothing of it was sent, and no later batch is staged: the
@@ -1067,6 +1117,7 @@ impl Lane {
         self.last_staged = Some(started);
         let slice = self.slice();
         let form = staged.form;
+        let encoded_at = staged.encoded_at;
         let staged = staged.bytes;
         tracing::debug!(
             "Staged batch {number} of staged slice '{slice}' of dataset '{}' {}",
@@ -1090,6 +1141,13 @@ impl Lane {
         let dataset = self.dataset.clone();
         let signal = self.signal;
         let committed = self.committed.subscribe();
+        let steps = Steps {
+            cut: started.into_std(),
+            encoded: encoded_at,
+            staged: staged_at,
+            sent: Instant::now(),
+            unanswered,
+        };
         let sending = tokio::spawn(async move {
             if let Some((_, hold)) = held {
                 tracing::warn!(
@@ -1123,6 +1181,7 @@ impl Lane {
         });
         self.in_flight.push_back(InFlight {
             number,
+            steps,
             exports,
             sending,
             _turn: turn,
@@ -1137,11 +1196,15 @@ impl Lane {
     /// wait, first, to be staged again as data files in a new slice.
     fn answer_front(&mut self, outcome: Outcome) {
         let Some(InFlight {
-            number, exports, ..
+            number,
+            steps,
+            exports,
+            ..
         }) = self.in_flight.pop_front()
         else {
             return;
         };
+        steps.record(&self.dataset, Instant::now());
         let cause = match outcome {
             Outcome::Committed => {
                 self.committed.send_replace(number);
@@ -1912,6 +1975,18 @@ mod tests {
         }
     }
 
+    /// The steps of a batch cut, staged and sent at once.
+    fn steps_now() -> Steps {
+        let now = Instant::now();
+        Steps {
+            cut: now,
+            encoded: None,
+            staged: now,
+            sent: now,
+            unanswered: 0,
+        }
+    }
+
     /// A batch of `lane` sent and never answered.
     fn unanswered(lane: &mut Lane, stager: &Arc<Stager>) {
         unanswered_with(lane, stager, vec![export(stager, 1)]);
@@ -1927,6 +2002,7 @@ mod tests {
         lane.next += 1;
         lane.in_flight.push_back(InFlight {
             number,
+            steps: steps_now(),
             exports,
             sending: tokio::spawn(std::future::pending()),
             _turn: turn,
@@ -1986,6 +2062,108 @@ mod tests {
             "no batch is taken with DEPTH unanswered"
         );
         assert_eq!(took(&mut lane, None), None);
+    }
+
+    /// The phases of a batch follow one another from its cut to its answer, so
+    /// they add up to its whole time, which is recorded under how many of the
+    /// dataset's other batches were unanswered at its cut. A batch that carries
+    /// its rows uploads nothing and has no upload phase.
+    ///
+    /// The phases bind to the first meter provider of the process, so the test
+    /// needs one of its own, as nextest gives it.
+    #[tokio::test]
+    async fn the_phases_of_a_batch_add_up_to_its_whole_time() {
+        const STEP: Duration = Duration::from_millis(5);
+        let registry = prometheus::Registry::new();
+        opentelemetry::global::set_meter_provider(
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+                .with_reader(
+                    crate::prometheus_reader(registry.clone()).expect("a prometheus reader"),
+                )
+                .build(),
+        );
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        lane.dataset = DatasetName::new(&TableReference::bare("batch_phases"));
+        stager.queue(export(&stager, 1));
+        let _other = take(&stager, 0, &mut VecDeque::new()).expect("another batch of the dataset");
+
+        for form in [StagedBatchForm::Files, StagedBatchForm::Rows] {
+            stager.queue(export(&stager, 1));
+            let (exports, turn) = lane.take_batch(None).expect("a batch");
+            lane.start_staging(exports, turn);
+            lane.staging.as_mut().expect("a batch is staging").task = tokio::spawn(async move {
+                tokio::time::sleep(STEP).await;
+                let encoded_at = (form == StagedBatchForm::Files).then(Instant::now);
+                tokio::time::sleep(2 * STEP).await;
+                let batch = data_accelerator_api::StagedBatch {
+                    bytes: Vec::new(),
+                    form,
+                    encoded_at,
+                };
+                Ok((batch, Instant::now()))
+            });
+            let batch = staged_batch(&mut lane.staging).await;
+            tokio::time::sleep(3 * STEP).await;
+            lane.sent_staged(batch);
+            tokio::time::sleep(4 * STEP).await;
+            lane.answer_front(Outcome::Committed);
+        }
+
+        // Phase, how many other batches were unanswered, count, sum in ms.
+        let recorded: Vec<(String, String, u64, f64)> = registry
+            .gather()
+            .iter()
+            .filter(|family| family.name().starts_with("cayenne_write_phase_duration_ms"))
+            .flat_map(prometheus::proto::MetricFamily::get_metric)
+            .filter_map(|series| {
+                let label = |name| {
+                    let found = series.get_label().iter().find(|label| label.name() == name);
+                    found.map_or_default(|label| label.value().to_string())
+                };
+                let histogram = series.get_histogram();
+                (label("table") == "batch_phases").then(|| {
+                    (
+                        label("phase"),
+                        label("unanswered"),
+                        histogram.get_sample_count(),
+                        histogram.get_sample_sum(),
+                    )
+                })
+            })
+            .collect();
+        let of = |name: &str, unanswered: &str| {
+            let mut found = recorded
+                .iter()
+                .filter(|(phase, others, ..)| phase == name && others == unanswered);
+            let (_, _, count, sum) = found.next().expect("the phase is recorded");
+            assert!(found.next().is_none(), "phase {name} is one series");
+            (*count, *sum)
+        };
+        let step = STEP.as_secs_f64() * 1000.0;
+        // The batch of files encodes for one step and uploads for two; the
+        // batch of rows encodes for three.
+        for (name, count, least) in [
+            ("staged_batch_encode", 2, 4.0 * step),
+            ("staged_batch_upload", 1, 2.0 * step),
+            ("staged_batch_send", 2, 6.0 * step),
+            ("staged_batch_answer", 2, 8.0 * step),
+        ] {
+            let (recorded, sum) = of(name, "");
+            assert_eq!(recorded, count, "{name}");
+            assert!(sum >= least, "{name} took {sum} ms, at least {least}");
+        }
+        let (batches, whole) = of("staged_batch", "1");
+        assert_eq!(batches, 2);
+        let phases: f64 = recorded
+            .iter()
+            .filter(|(phase, ..)| phase != "staged_batch")
+            .map(|(.., sum)| sum)
+            .sum();
+        assert!(
+            (phases - whole).abs() < 1e-3,
+            "the phases take {phases} ms, the batches {whole} ms"
+        );
     }
 
     /// The lanes' form for a test: `files`, nothing else.
@@ -2081,6 +2259,7 @@ mod tests {
         lane.next += 1;
         lane.in_flight.push_back(InFlight {
             number,
+            steps: steps_now(),
             exports,
             sending: tokio::spawn(std::future::pending()),
             _turn: turn,

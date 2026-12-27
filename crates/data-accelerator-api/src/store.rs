@@ -137,6 +137,9 @@ pub struct StagedBatch {
     pub bytes: Vec<u8>,
     /// The form it was staged in.
     pub form: StagedBatchForm,
+    /// When its rows were encoded, before the last upload step of its files;
+    /// `None` when it uploaded nothing, or its engine does not tell.
+    pub encoded_at: Option<std::time::Instant>,
 }
 
 /// The engine operations the runtime needs on one accelerated table.

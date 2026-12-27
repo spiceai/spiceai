@@ -52,7 +52,7 @@ limitations under the License.
 //! dataset's primary key drops them.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
@@ -353,6 +353,25 @@ fn queue_permits(bytes: usize) -> u32 {
 /// the time its sender waits for an answer ([`ANSWER_TIMEOUT`]).
 const PUBLISHER_QUEUE_WAIT: Duration = Duration::from_secs(30);
 
+/// Records that a batch of `dataset` took `took` in `phase` of its way from its
+/// stager to its commit; `unanswered`, for a phase of its stager, is how many
+/// of the dataset's other batches there had no answer when it began.
+pub(crate) fn record_phase(
+    dataset: &str,
+    phase: &'static str,
+    took: Duration,
+    unanswered: Option<usize>,
+) {
+    let mut dimensions = vec![
+        telemetry::KeyValue::new("table", dataset.to_string()),
+        telemetry::KeyValue::new("phase", phase),
+    ];
+    dimensions.extend(
+        unanswered.map(|batches| telemetry::KeyValue::new("unanswered", batches.to_string())),
+    );
+    telemetry::cayenne::track_write_phase_duration(took, &dimensions);
+}
+
 /// Answer [`RPC`]: commit the change the request carries on this instance (a
 /// staged batch, or an inline append's rows), when it publishes the dataset.
 /// Only the internal port serves it, and only under the insecure opt-in. A
@@ -364,6 +383,7 @@ pub(crate) async fn handle_commit(
     queue: &tokio::sync::Semaphore,
     request: PublishRequest,
 ) -> std::result::Result<PublishReply, Status> {
+    let arrived = Instant::now();
     if request.format != FORMAT && request.format != SIGNAL_FORMAT {
         return Err(Status::invalid_argument(format!(
             "{RPC} request format {} is not supported by this instance, which reads formats {FORMAT} and {SIGNAL_FORMAT}; finish upgrading every instance",
@@ -414,6 +434,7 @@ pub(crate) async fn handle_commit(
             };
             match staging_store(&df, &dataset, signal).await {
                 Ok(store) => {
+                    record_phase(&dataset, "staged_batch_admission", arrived.elapsed(), None);
                     let outcome = store
                         .publish_staged_batch(&batch)
                         .await
@@ -923,6 +944,7 @@ async fn commit_here(
     batch: &[u8],
     signal: Option<OtlpSignal>,
 ) -> Result<Sent> {
+    let arrived = Instant::now();
     let Ok(permit) = Arc::clone(&df.staged_commit_admission)
         .acquire_owned()
         .await
@@ -945,8 +967,10 @@ async fn commit_here(
         let batch = batch.to_vec();
         let caching = df.caching();
         let table = TableReference::parse_str(dataset);
+        let dataset = dataset.to_string();
         async move {
             let _permit = permit;
+            record_phase(&dataset, "staged_batch_admission", arrived.elapsed(), None);
             let outcome = store.publish_staged_batch(&batch).await;
             if matches!(
                 outcome,

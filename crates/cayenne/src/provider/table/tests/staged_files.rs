@@ -4390,10 +4390,15 @@ async fn a_staged_write_holds_no_encode_permit_while_its_file_uploads() {
     let second = tokio::time::timeout(Duration::from_secs(10), fixture.stage(&[4, 5, 6]))
         .await
         .expect("the second write waited for the encode permit the first held while uploading");
+    let released = std::time::Instant::now();
     store.release();
     let first = tokio::time::timeout(Duration::from_secs(10), first)
         .await
         .expect("the first write finishes once its PUT is released");
+    assert!(
+        first.encoded_at.is_some_and(|encoded| encoded < released),
+        "the first batch was encoded before its file's PUT ended"
+    );
 
     fixture.commit(first).await;
     fixture.commit(second).await;

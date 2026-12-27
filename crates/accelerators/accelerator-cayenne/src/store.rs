@@ -139,6 +139,7 @@ impl AcceleratedStore for CayenneStore {
             StagedBatchForm::Files
         };
         Ok(StagedBatch {
+            encoded_at: batch.encoded_at,
             bytes: batch.encode(),
             form,
         })

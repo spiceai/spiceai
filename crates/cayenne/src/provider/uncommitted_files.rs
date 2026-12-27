@@ -55,6 +55,7 @@ limitations under the License.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use arrow::array::RecordBatch;
 use datafusion::scalar::ScalarValue;
@@ -150,6 +151,8 @@ struct FinalKeyWrite {
     /// snapshot.
     lineage: Option<SnapshotLineageStamp>,
     files: BTreeMap<String, HeldFile>,
+    /// When the write had encoded all its rows ([`Encoding`]).
+    encoded_at: Option<Instant>,
     /// The commit naming the files was accepted: discarding the write must
     /// not delete them.
     committed: bool,
@@ -246,7 +249,29 @@ impl Drop for FinalKeyWriteGuard {
     }
 }
 
+/// Held while the write at final keys `write_key` encodes: its drop is when
+/// the write had encoded all its rows ([`UncommittedFiles::encoded_at`]).
+pub(crate) struct Encoding {
+    pub(crate) files: Arc<UncommittedFiles>,
+    pub(crate) write_key: String,
+}
+
+impl Drop for Encoding {
+    fn drop(&mut self) {
+        if let Some(write) = self.files.final_key_writes.lock().get_mut(&self.write_key) {
+            write.encoded_at = Some(Instant::now());
+        }
+    }
+}
+
 impl UncommittedFiles {
+    /// When the write at final keys `write_key` had encoded all its rows, with
+    /// its last file's last upload step still to come. `None` for a write that
+    /// took no encode permits.
+    pub(crate) fn encoded_at(&self, write_key: &str) -> Option<Instant> {
+        self.final_key_writes.lock().get(write_key)?.encoded_at
+    }
+
     /// Records `name` (`size` bytes, with what its writer learned about it) as
     /// written into `snapshot_id`, or into the write at final keys whose key
     /// `snapshot_id` is.
@@ -412,6 +437,7 @@ impl UncommittedFiles {
                 directory: directory.to_string(),
                 lineage,
                 files: BTreeMap::new(),
+                encoded_at: None,
                 committed: false,
             },
         );

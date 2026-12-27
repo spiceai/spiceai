@@ -526,6 +526,10 @@ pub struct StagedBatch {
     /// The batch's rows, when it carries them in place of files: it then
     /// declares no file.
     pub inline: Option<StagedRows>,
+    /// When the batch's rows were encoded, before the last upload step of its
+    /// files. `None` for a batch that uploaded nothing, and one read back from
+    /// its bytes.
+    pub encoded_at: Option<Instant>,
     /// The stager's hold on the files, until the batch is handed off.
     hold: Option<StagedHold>,
 }
@@ -991,6 +995,8 @@ struct QueuedBatch {
     sizes: Option<ArrivalSizes>,
     /// [`StagedBatch::written_not_before_ms`].
     written_not_before_ms: Option<i64>,
+    /// When it was ready for a round, its files' sizes read.
+    arrived: Instant,
     /// For a batch that carries its rows: the rows as checked when it
     /// arrived, outside the write lock, or why they were refused
     /// ([`CayenneTableProvider::check_staged_rows`]).
@@ -1498,6 +1504,7 @@ impl StagedBatch {
             partition_spec,
             written_not_before_ms,
             inline,
+            encoded_at: _,
             hold,
         } = self;
         drop(hold);
@@ -1625,6 +1632,7 @@ impl StagedBatch {
                 ipc_len: rows.ipc_len,
                 schema: rows.schema,
             }),
+            encoded_at: None,
             hold: None,
         })
     }
@@ -1835,6 +1843,7 @@ impl CayenneTableProvider {
         }
         Ok(Ok(StagedBatch {
             hold: None,
+            encoded_at: None,
             id: id.clone(),
             write_key: Self::new_staging_snapshot_id(),
             files: Vec::new(),
@@ -2012,6 +2021,7 @@ impl CayenneTableProvider {
             self.discard_staged_files(&write_key).await;
             return Ok(StagedBatch {
                 hold: None,
+                encoded_at: None,
                 id,
                 write_key,
                 files: Vec::new(),
@@ -2046,6 +2056,7 @@ impl CayenneTableProvider {
             .collect();
         let ndv_sketches = stats.to_ndv_sketches().serialize().map(bytes::Bytes::from);
         let written_not_before_ms = self.stamp_staged_files(known, &files).await;
+        let encoded_at = self.uncommitted_files().encoded_at(&write_key);
         // The batch's hold ends the write from here.
         write.disarm();
         Ok(StagedBatch {
@@ -2053,6 +2064,7 @@ impl CayenneTableProvider {
                 files: Some(self.uncommitted_files_shared()),
                 write_key: write_key.clone(),
             }),
+            encoded_at,
             id,
             write_key,
             files,
@@ -2129,6 +2141,7 @@ impl CayenneTableProvider {
             partition_spec,
             written_not_before_ms,
             inline,
+            encoded_at: _,
             hold,
         } = batch;
         // Until the batch is checked, a stager's hold ends whenever this
@@ -2168,6 +2181,7 @@ impl CayenneTableProvider {
         } else {
             None
         };
+        let arrived = Instant::now();
         // Decoded and checked before the batch queues, outside the write
         // lock, so the round that commits it does not wait on the decode. A
         // refusal is answered in its round, once the batch is known not to
@@ -2189,6 +2203,7 @@ impl CayenneTableProvider {
             staged_here,
             sizes,
             written_not_before_ms,
+            arrived,
             inline,
             admitted: Some(admitted),
             reply,
@@ -2294,6 +2309,9 @@ impl CayenneTableProvider {
     async fn commit_admitted_round(&self, mut round: Vec<QueuedBatch>) {
         let round_started = Instant::now();
         let batches = round.len();
+        for queued in &round {
+            record_cayenne_write_phase(self.table_name(), "staged_batch_queue", queued.arrived);
+        }
         round.sort_by(|a, b| (a.id.slice.as_str(), a.number).cmp(&(b.id.slice.as_str(), b.number)));
         let mut answers: Vec<(Reply, Result<StagedCommit>)> = Vec::with_capacity(round.len());
         let mut accepted: Vec<(Reply, AcceptedBatch)> = Vec::new();
