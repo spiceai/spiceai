@@ -773,7 +773,7 @@ async fn test_postgres_queries_wait_for_a_slot_and_fail_when_the_server_is_down(
                 "{open} connections are open, so some of {QUERIES} queries need no new one"
             );
             let refused = tokio_postgres::Config::new()
-                .host("localhost")
+                .host("127.0.0.1")
                 .port(port)
                 .user("limited")
                 .password(common::PG_PASSWORD)
