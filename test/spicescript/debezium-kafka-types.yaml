@@ -1,11 +1,12 @@
 name: debezium-kafka-types
-duration: 90s
+duration: 34s
 description: >
   Columns whose type a Debezium dataset infers from the change events' schema
   hold what PostgreSQL holds: `time(3)` beside `time`, `numeric` of more than
   38 digits, and arrays of dates, times, timestamps, numbers and bytes. Each
   type has a table of its own, read from the snapshot, after inserts, updates
-  and deletes, and after spiced restarts. These datasets declare no columns. One more
+  and deletes, and after spiced restarts. A `time[]` holds milliseconds, all
+  that Debezium sends of one. These datasets declare no columns. One more
   declares `time` columns: Debezium sends `time(3)` as milliseconds and `time`
   as microseconds, and both load as the time of day PostgreSQL holds. Its
   `numeric(20, 4)` source loads the same values into a `numeric(30, 6)` column.
@@ -147,7 +148,9 @@ steps:
     eventually: 60s
   - query: SELECT * FROM dates
     eventually: 60s
+  # Debezium drops the microseconds of `time[]` elements: it sends 45296789000 for 12:34:56.789012.
   - query: SELECT * FROM times
+    oracle-sql: &times SELECT id, CASE WHEN v IS NOT NULL THEN ARRAY(SELECT date_trunc('milliseconds', e::interval)::time FROM unnest(v) WITH ORDINALITY AS u(e, n) ORDER BY n) END AS v FROM times
     eventually: 60s
   - query: SELECT * FROM stamps
     eventually: 60s
@@ -158,7 +161,8 @@ steps:
   - query: SELECT * FROM declared
     eventually: 60s
   # The stored values answer a filter as PostgreSQL's do.
-  - query: SELECT id FROM tm WHERE ms > TIME '12:00:00'
+  # The cast is for known-failing/datafusion/time-unit-comparison.yaml.
+  - query: SELECT id FROM tm WHERE CAST(ms AS time) > TIME '12:00:00'
   - query: SELECT id FROM wide WHERE n50 < 0
 
   - source-exec:
@@ -195,6 +199,7 @@ steps:
   - query: SELECT * FROM dates
     eventually: 60s
   - query: SELECT * FROM times
+    oracle-sql: *times
     eventually: 60s
   - query: SELECT * FROM stamps
     eventually: 60s
@@ -213,6 +218,7 @@ steps:
   - query: SELECT * FROM dates
     eventually: 60s
   - query: SELECT * FROM times
+    oracle-sql: *times
     eventually: 60s
   - query: SELECT * FROM stamps
     eventually: 60s
