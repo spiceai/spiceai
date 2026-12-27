@@ -25,7 +25,9 @@ use datafusion_physical_expr::conjunction;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr::split_conjunction;
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::utils::reassign_expr_columns;
+use datafusion_physical_expr::utils::split_disjunction;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_adapter::replace_columns_with_literals;
 use datafusion_physical_plan::expressions as df_expr;
@@ -1133,6 +1135,9 @@ fn collect_vortex_pushdown_conjunct(
             }
         };
         for conjunct in split_conjunction(&current).into_iter().cloned() {
+            if let Some(bound) = implied_single_column_bound(&conjunct) {
+                collect_vortex_pushdown_conjunct(expr_convertor, bound, schema, true, conjuncts)?;
+            }
             collect_vortex_pushdown_conjunct(expr_convertor, conjunct, schema, true, conjuncts)?;
         }
         return Ok(());
@@ -1158,6 +1163,59 @@ fn collect_vortex_pushdown_conjunct(
     }
 
     Ok(())
+}
+
+/// The bound a disjunction implies on one column, when every alternative of it restricts
+/// that column: each alternative's conditions on the column alone, joined by `OR`.
+///
+/// A top-K over several sort keys filters with `a > x OR (a = x AND b < y) OR ...`. The scan
+/// evaluates that on the rows of every key column. `a > x OR a = x` follows from it, reads one
+/// column, and lets the scan skip the zones whose statistics rule it out before it reads the
+/// others.
+///
+/// `None` when an alternative does not restrict the column, and when the disjunction is the
+/// bound already.
+fn implied_single_column_bound(expr: &PhysicalExprRef) -> Option<PhysicalExprRef> {
+    let alternatives = split_disjunction(expr);
+    if alternatives.len() < 2 {
+        return None;
+    }
+    let column = split_conjunction(alternatives[0])
+        .into_iter()
+        .find_map(only_column_of)?;
+    let mut bound: Vec<PhysicalExprRef> = Vec::new();
+    let mut narrows = false;
+    for alternative in alternatives {
+        let conditions = split_conjunction(alternative);
+        let on_column: Vec<PhysicalExprRef> = conditions
+            .iter()
+            .filter(|condition| only_column_of(condition).as_ref() == Some(&column))
+            .map(|condition| Arc::clone(condition))
+            .collect();
+        if on_column.is_empty() {
+            return None;
+        }
+        narrows |= on_column.len() < conditions.len();
+        let part = conjunction(on_column);
+        if !bound.iter().any(|kept| kept.as_ref() == part.as_ref()) {
+            bound.push(part);
+        }
+    }
+    if !narrows {
+        return None;
+    }
+    bound.into_iter().reduce(|left, right| {
+        Arc::new(df_expr::BinaryExpr::new(left, Operator::Or, right)) as PhysicalExprRef
+    })
+}
+
+/// The column `expr` reads, when it reads exactly one.
+fn only_column_of(expr: &PhysicalExprRef) -> Option<df_expr::Column> {
+    let mut columns = collect_columns(expr).into_iter();
+    match (columns.next(), columns.next()) {
+        (Some(column), None) => Some(column),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -3050,6 +3108,96 @@ mod tests {
             "the InList membership conjunct is declined"
         );
         assert!(conjuncts.skipped_dynamic[0].is::<df_expr::InListExpr>());
+    }
+
+    /// A dynamic filter over `d`, `t` and `s` whose current value is `current`.
+    fn dynamic_filter_of(current: &datafusion_expr::Expr, schema: &Schema) -> PhysicalExprRef {
+        let columns = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                Arc::new(df_expr::Column::new(field.name(), index)) as PhysicalExprRef
+            })
+            .collect();
+        let dynamic_filter = Arc::new(df_expr::DynamicFilterPhysicalExpr::new(
+            columns,
+            Arc::new(df_expr::Literal::new(ScalarValue::Boolean(Some(true)))),
+        ));
+        dynamic_filter
+            .update(logical2physical(current, schema))
+            .expect("dynamic filter update should succeed");
+        dynamic_filter as PhysicalExprRef
+    }
+
+    fn pushed_as_text(filter: &PhysicalExprRef, schema: &Schema) -> Vec<String> {
+        let convertor = DefaultExpressionConvertor::default();
+        let conjuncts = split_vortex_pushdown_conjuncts(&convertor, filter, schema)
+            .expect("split should succeed");
+        assert_eq!(
+            conjuncts.unpushed,
+            [] as [Arc<dyn datafusion_physical_expr::PhysicalExpr>; 0]
+        );
+        assert_eq!(
+            conjuncts.skipped_dynamic,
+            [] as [Arc<dyn datafusion_physical_expr::PhysicalExpr>; 0]
+        );
+        assert!(conjuncts.pushed_from_dynamic.iter().all(|dynamic| *dynamic));
+        assert_eq!(conjuncts.pushed_from_dynamic.len(), conjuncts.pushed.len());
+        conjuncts.pushed.iter().map(ToString::to_string).collect()
+    }
+
+    /// The filter of a top-K over several sort keys enters the scan behind the bound it
+    /// implies on its first key, which the scan can skip zones by. A top-K over one key,
+    /// whose filter is that bound, enters alone, and so does a disjunction with an
+    /// alternative that leaves the first key free.
+    #[test]
+    fn a_top_k_filter_over_several_keys_is_pushed_behind_its_first_keys_bound() {
+        let schema = Schema::new(vec![
+            Field::new("d", DataType::Int64, true),
+            Field::new("t", DataType::Utf8, true),
+            Field::new("s", DataType::Utf8, true),
+        ]);
+        let first_key = col("d").is_null().or(col("d").gt(lit(5_i64)));
+        let tied = col("d").eq(lit(5_i64));
+
+        let three_keys = first_key
+            .clone()
+            .or(tied.clone().and(col("t").lt(lit("m"))))
+            .or(tied
+                .clone()
+                .and(col("t").eq(lit("m")))
+                .and(col("s").lt(lit("k"))));
+        assert_eq!(
+            pushed_as_text(&dynamic_filter_of(&three_keys, &schema), &schema),
+            [
+                "d@0 IS NULL OR d@0 > 5 OR d@0 = 5",
+                "d@0 IS NULL OR d@0 > 5 OR d@0 = 5 AND t@1 < m OR d@0 = 5 AND t@1 = m AND s@2 < k",
+            ]
+        );
+
+        // A second key that sorts nulls first compares under an `OR` of its own.
+        let nulls_first = first_key.clone().or(tied
+            .clone()
+            .and(col("t").is_null().or(col("t").lt(lit("m")))));
+        assert_eq!(
+            pushed_as_text(&dynamic_filter_of(&nulls_first, &schema), &schema),
+            [
+                "d@0 IS NULL OR d@0 > 5 OR d@0 = 5",
+                "d@0 IS NULL OR d@0 > 5 OR d@0 = 5 AND (t@1 IS NULL OR t@1 < m)",
+            ]
+        );
+
+        assert_eq!(
+            pushed_as_text(&dynamic_filter_of(&first_key, &schema), &schema),
+            ["d@0 IS NULL OR d@0 > 5"]
+        );
+
+        let leaves_the_key_free = first_key.or(col("t").lt(lit("m")));
+        assert_eq!(
+            pushed_as_text(&dynamic_filter_of(&leaves_the_key_free, &schema), &schema),
+            ["d@0 IS NULL OR d@0 > 5 OR t@1 < m"]
+        );
     }
 
     /// A dynamic filter over the columns of `bounds`, each `(name, index, lo,
