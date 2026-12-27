@@ -7608,8 +7608,8 @@ mod tests {
         assert_eq!(ordered_sqlite_answer(&sqlite, &sent), expected, "{sent}");
     }
 
-    /// spiceai/datafusion#357. A NULL list was written as an empty list, which a source does not
-    /// treat as NULL, and a NULL struct or map was refused. In an `UNNEST` a NULL list is `[]`: both have no rows.
+    /// spiceai/datafusion#357. A NULL list, struct or map is written as `NULL`. In an `UNNEST` a
+    /// NULL list is written as `[]`: both have no rows.
     #[test]
     fn a_null_list_is_written_as_null() {
         use datafusion::logical_expr::expr::Unnest;
