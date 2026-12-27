@@ -22,7 +22,9 @@ use std::sync::Arc;
 
 use arrow::array::{RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
-use data_components::ducklake::provider::{DuckLakeCatalogProvider, Error as ProviderError};
+use data_components::ducklake::provider::{
+    DdlLock, DuckLakeCatalogProvider, Error as ProviderError,
+};
 use datafusion::catalog::{CatalogProvider, CatalogProviderList};
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -379,7 +381,11 @@ impl Statement {
     }
 
     /// Runs the statement and returns whether it changed the lake.
-    async fn run(&self, provider: &DuckLakeCatalogProvider) -> Result<bool, ProviderError> {
+    async fn run(
+        &self,
+        provider: &DuckLakeCatalogProvider,
+        lock: &DdlLock,
+    ) -> Result<bool, ProviderError> {
         match self {
             Self::CreateTable(p) => {
                 provider
@@ -388,20 +394,25 @@ impl Statement {
                         &p.table_name,
                         &p.arrow_schema,
                         p.if_not_exists,
+                        lock,
                     )
                     .await
             }
             Self::DropTable(p) => {
                 provider
-                    .drop_table(&p.schema_name, &p.table_name, p.if_exists)
+                    .drop_table(&p.schema_name, &p.table_name, p.if_exists, lock)
                     .await
             }
             Self::CreateSchema(p) => {
                 provider
-                    .create_schema(&p.schema_name, p.if_not_exists)
+                    .create_schema(&p.schema_name, p.if_not_exists, lock)
                     .await
             }
-            Self::DropSchema(p) => provider.drop_schema(&p.schema_name, p.if_exists).await,
+            Self::DropSchema(p) => {
+                provider
+                    .drop_schema(&p.schema_name, p.if_exists, lock)
+                    .await
+            }
         }
     }
 }
@@ -469,14 +480,20 @@ impl ExecutionPlan for DuckLakeDdlExec {
         let datafusion = Arc::clone(&self.datafusion);
         let schema = self.schema();
         let stream = futures::stream::once(async move {
-            // Once `DuckDB` has the statement it runs to the end, so what follows it must as
-            // well when the query is cancelled.
+            let not_ducklake = |statement: &Statement| {
+                statement.refused("the catalog is no longer a DuckLake catalog")
+            };
+            let lock = ducklake_provider(catalog.as_ref())
+                .ok_or_else(|| not_ducklake(&statement))?
+                .lock_for_ddl()
+                .await;
+            // Once the statement has started it runs to the end, also when the query is
+            // cancelled: `DuckDB` does not stop, and what follows must match what it did.
             let running = statement.clone();
             let changed = tokio::spawn(async move {
-                let provider = ducklake_provider(catalog.as_ref()).ok_or_else(|| {
-                    running.refused("the catalog is no longer a DuckLake catalog")
-                })?;
-                let changed = running.run(provider).await.map_err(|error| {
+                let provider =
+                    ducklake_provider(catalog.as_ref()).ok_or_else(|| not_ducklake(&running))?;
+                let changed = running.run(provider, &lock).await.map_err(|error| {
                     let cause = error.to_string();
                     DataFusionError::Execution(running.message(cause.trim_end_matches('.')))
                 })?;
