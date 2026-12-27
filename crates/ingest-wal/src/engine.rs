@@ -98,6 +98,9 @@ fn frames_from<'a>(
         .filter_map(move |at| decode_frame(image, at, log_id).map(|frame| (at, frame)))
 }
 
+/// The byte ranges of frames in a segment's image.
+type Spans = Vec<(usize, usize)>;
+
 /// The first frame that can be read after the unreadable frame of record `expected` at `pos`,
 /// found by the lengths that the frames between the two state: its number, where it is, and
 /// where the headers that led to it are. A group is one write, so a record of it that cannot be
@@ -107,7 +110,7 @@ fn after_unreadable(
     pos: usize,
     expected: u64,
     log_id: &LogId,
-) -> Option<(u64, usize, Vec<(usize, usize)>)> {
+) -> Option<(u64, usize, Spans)> {
     let (mut at, mut seq) = (pos, expected);
     let mut headers = Vec::new();
     loop {
@@ -348,7 +351,7 @@ impl<S: Storage> Engine<S> {
                 }
                 let (no, segment) = current;
                 let mut next = valid.get(&(no + 1)).copied();
-                if !next.is_some_and(|next| next.first_seq == expected) {
+                if next.is_none_or(|next| next.first_seq != expected) {
                     if first_stop.is_none() {
                         first_stop = Some(expected);
                         acknowledged = claims(frames_from(&image, pos, &log_id), expected);
