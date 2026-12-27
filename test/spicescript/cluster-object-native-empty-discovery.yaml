@@ -1,0 +1,82 @@
+name: cluster-object-native-empty-discovery
+duration: 30s
+description: >
+  On a cluster of two executors sharing one partitioned Cayenne copy in the
+  object-native metastore, the source is emptied while the copy (refreshed
+  hourly) still holds its rows, so the scheduler's discovery lists no
+  partition; the copy is still read whole. The source then has rows again and
+  discovery lists the partitions. When every executor is then killed, a query
+  fails with a retryable error instead of reading the empty listing as the
+  whole table and answering 0 rows.
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs }
+
+variants:
+  # Shared by the executors only in an object store (#16205).
+  object-native: object-native-s3
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-object-native-empty-discovery
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+    scheduler:
+      partition_assignment_interval: 5s
+  datasets:
+    - from: postgres:public.acct
+      name: acct
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_check_interval: 1h
+        primary_key: id
+        partition_by: [region]
+
+defaults:
+  cluster: { executors: 2 }
+
+steps:
+  - source-exec: { src: "CREATE TABLE acct (id int PRIMARY KEY, region text NOT NULL); INSERT INTO acct SELECT i, 'r' || (i % 4) FROM generate_series(1, 100) i" }
+  - start: { ready: false }
+  - wait-metric: { name: scheduler_partitions_count, labels: { status: assigned }, above: 3, timeout: 90s }
+  - query: SELECT count(*) AS n FROM acct
+    expect: { rows: [['100']] }
+    eventually: 60s
+
+  # The source empties; the acceleration (refreshed hourly) keeps its 100 rows.
+  # Two discoveries later the scheduler lists no partition.
+  - source-exec: { src: "DELETE FROM acct" }
+  - mark-metrics: emptied
+  - wait-metric: { name: scheduler_partition_discovery_duration_ms_count, increases: true, since: emptied, timeout: 60s }
+  - mark-metrics: emptied2
+  - wait-metric: { name: scheduler_partition_discovery_duration_ms_count, increases: true, since: emptied2, timeout: 60s }
+  - query: SELECT count(*) AS n FROM acct
+    expect: { rows: [['100']] }
+
+  # The source has rows again; two discoveries later the partitions are listed.
+  - source-exec: { src: "INSERT INTO acct SELECT i, 'r' || (i % 4) FROM generate_series(1, 100) i" }
+  - mark-metrics: refilled
+  - wait-metric: { name: scheduler_partition_discovery_duration_ms_count, increases: true, since: refilled, timeout: 60s }
+  - mark-metrics: refilled2
+  - wait-metric: { name: scheduler_partition_discovery_duration_ms_count, increases: true, since: refilled2, timeout: 60s }
+  - query: SELECT count(*) AS n FROM acct
+    expect: { rows: [['100']] }
+    eventually: 30s
+
+  # Every executor dies without a shutdown message.
+  - kill-executor: 0
+  - kill-executor: 1
+  - http: { path: /v1/ready, query: { min_ready_executors: '1' } }
+    expect: { status: 503 }
+    eventually: 60s
+  - query: SELECT count(*) AS n FROM acct
+    expect-error: 'no ready executor'
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: SELECT count(*) AS n FROM acct }
+    expect: { status: 503, body-contains: 'retry the query' }

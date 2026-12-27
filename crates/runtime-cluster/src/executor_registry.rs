@@ -2066,13 +2066,15 @@ fn get_partitions_from_store(
                     ),
                     Vec::new(),
                 )],
-                complete: Some(HashSet::new()),
+                complete: None,
             });
         }
         tracing::debug!("No partitions required for table {table}");
+        // An empty discovery says nothing about the rows the executors hold, so
+        // it is not a complete set later partitions may be skipped against.
         return Ok(Routed {
             providers: Vec::new(),
-            complete: gate.map(|_| HashSet::new()),
+            complete: None,
         });
     }
 
@@ -4049,6 +4051,54 @@ mod tests {
             .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect("no partition to read");
         assert!(partitions.is_empty());
+    }
+
+    /// After discovery lists no partition and then lists partitions again, a
+    /// query fails until an executor serves them, rather than reading the empty
+    /// listing as the whole table.
+    #[tokio::test]
+    async fn partitions_listed_after_an_empty_discovery_are_not_skipped() {
+        for shared in [false, true] {
+            let registry = make_registry().await;
+            ready_executor(&registry, "executor-1", "").await;
+            let table = seed_assigned(&registry, &[]).await;
+            registry.set_loaded_partitions(
+                &table,
+                HashMap::from([("executor-1".to_string(), loaded("", &[]))]),
+            );
+            registry
+                .resolve_accelerated_partitions(&table, &id_schema(), true, shared)
+                .expect("the empty listing resolves");
+
+            let store = registry.accelerations_partition_store();
+            store
+                .apply_discovery(
+                    &table,
+                    &["bucket(2, id)".to_string()],
+                    &[bucket(0), bucket(1)],
+                    &[],
+                )
+                .await
+                .expect("discover partitions");
+            for partition in [bucket(0), bucket(1)] {
+                store
+                    .assign_partition(&table, &partition, "executor-1")
+                    .await
+                    .expect("assign partition");
+            }
+            registry.set_loaded_partitions(&table, HashMap::new());
+
+            let error = registry
+                .resolve_accelerated_partitions(&table, &id_schema(), true, shared)
+                .expect_err("no executor serves the listed partitions");
+            assert!(
+                error
+                    .to_string()
+                    .contains("no ready executor serves 2 of its 2 partitions"),
+                "shared={shared}: unexpected error: {error}"
+            );
+            assert!(runtime_datafusion::error::is_partitions_unavailable(&error));
+        }
     }
 
     /// Partitions an earlier process of the executor reported loaded do not

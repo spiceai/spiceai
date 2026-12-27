@@ -50,8 +50,11 @@ steps:
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(bal) AS total FROM acct
     expect: { rows: [['1000', '1000', '1000000']] }
     eventually: 90s
-  # No partitions: one executor reads the whole table, so the plan has no union
-  # of per-partition scans.
+  # No partitions: with both executors ready, one reads the whole table, so the
+  # plan has no union of per-partition scans.
+  - http: { path: /v1/ready, query: { min_ready_executors: '2' } }
+    expect: { status: 200 }
+    eventually: 60s
   - explain: SELECT count(*) AS n FROM acct
     contains: [FlightSqlExec]
     omits: [UnionExec]
