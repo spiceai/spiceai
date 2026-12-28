@@ -170,6 +170,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
@@ -3999,6 +4000,9 @@ pub struct CayenneTableProvider {
     /// ([`Self::confirm_head`]); `u64::MAX` until it has. Shared across all
     /// clones for the same table.
     loaded_revision: Arc<AtomicU64>,
+    /// The committed state this table last reloaded its caches from, if known. A
+    /// revision does not name one: a buffered change moves it, its commit does not.
+    loaded_state: Arc<ParkingMutex<Option<Weak<DatasetStateReader>>>>,
     /// Lag baseline for a replica opened without a pinned catalog view.
     initial_catalog_revision: u64,
     replica_catalog_view: Arc<ArcSwapOption<ReplicaCatalogView>>,
@@ -12215,11 +12219,17 @@ impl CayenneTableProvider {
     }
 
     /// Apply a prepared append snapshot while the caller holds this table's
-    /// `listing_fence` write guard.
+    /// `listing_fence` write guard. The snapshot is a clone of the current one, so
+    /// the position deletes of the current one's files are keyed at the clones, as
+    /// [`crate::CayenneCatalog::set_current_snapshots_in_txn`] pointed their rows.
     pub(crate) fn publish_append_snapshot_under_held_fence(
         &self,
         prepared: PreparedAppendSnapshotPublish,
     ) {
+        self.retire_position_deletes(
+            &HashSet::new(),
+            Some((&self.get_current_snapshot_id(), &prepared.snapshot_id)),
+        );
         self.update_current_snapshot_id(&prepared.snapshot_id);
         self.listing_table.store(prepared.listing_table);
         self.current_dir_generation.fetch_add(1, Ordering::Relaxed);
@@ -14635,10 +14645,41 @@ impl CayenneTableProvider {
             .collect::<Result<Vec<_>>>()?;
         let search_config = config.search_config();
         let target_rows = search_config.run_target_rows.get();
+        // Files whose run was uploaded as they were staged, and the rest, in file order.
+        let mut early = Vec::new();
+        let mut rest = Vec::new();
+        for (key, observed) in inputs {
+            match observed.content() {
+                crate::full_text_index::ObservedContent::Run {
+                    key: run_key,
+                    upload,
+                    ..
+                } => {
+                    // The run names the file by the key it was written at.
+                    if *run_key != key {
+                        return Err(Error::Internal {
+                            table: table.to_owned(),
+                            message: format!(
+                                "Full-text run of '{run_key}' was built for another key than '{key}'"
+                            ),
+                        });
+                    }
+                    early.push(upload.clone());
+                }
+                crate::full_text_index::ObservedContent::Rows { .. } => rest.push((key, observed)),
+            }
+        }
+        // An early run's upload can be awaited again, so a retried publication reuses it.
+        let mut records = futures::future::try_join_all(early)
+            .await
+            .map_err(|message| Error::Internal {
+                table: table.to_owned(),
+                message,
+            })?;
         // Consecutive files, about `target_rows` rows per group; a file is never split.
         let mut groups: Vec<Vec<(String, Arc<crate::full_text_index::ObservedFile>)>> = Vec::new();
         let mut group_rows = 0_usize;
-        for input in inputs {
+        for input in rest {
             if groups.is_empty() || group_rows >= target_rows {
                 groups.push(Vec::new());
                 group_rows = 0;
@@ -14657,7 +14698,6 @@ impl CayenneTableProvider {
         let encode_and_upload =
             |group: Vec<(String, Arc<crate::full_text_index::ObservedFile>)>| {
                 let pool = Arc::clone(&self.context.runtime_env().memory_pool);
-                let worker_config = Arc::clone(config);
                 let store = Arc::clone(&store);
                 let prefix = url.prefix().clone();
                 let table_id = self.table_id().to_owned();
@@ -14666,7 +14706,7 @@ impl CayenneTableProvider {
                     let (send, receive) = tokio::sync::oneshot::channel();
                     rayon::spawn(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            crate::full_text_index::encode_observed(&worker_config, &group, &pool)
+                            crate::full_text_index::encode_observed(&group, &pool)
                         }))
                         .unwrap_or_else(|_| {
                             Err("Full-text index encoding task panicked".to_owned())
@@ -14707,11 +14747,39 @@ impl CayenneTableProvider {
         let parallelism = cpu_budget::cpu_budget()
             .cayenne_write_concurrency_ceiling()
             .min(search_config.run_max_parallel.get());
-        futures::stream::iter(groups)
+        let grouped: Vec<_> = futures::stream::iter(groups)
             .map(encode_and_upload)
             .buffered(parallelism)
             .try_collect()
-            .await
+            .await?;
+        records.extend(grouped);
+        Ok(records)
+    }
+
+    /// Where a write into `snapshot_id` uploads a large file's run as the file is staged:
+    /// only when the files it writes there keep their names as their final keys (a flat
+    /// table), so the run is the one the publication would build. `None` otherwise.
+    fn early_full_text_runs(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<crate::full_text_index::EarlyRuns>> {
+        if !Self::is_flat(&self.table_metadata.path, snapshot_id) {
+            return Ok(None);
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Ok(None);
+        };
+        let url = ListingTableUrl::parse(Self::snapshot_dir_url(
+            self.data_root(),
+            self.table_id(),
+            snapshot_id,
+        ))?;
+        Ok(Some(crate::full_text_index::EarlyRuns {
+            store: self.context.runtime_env().object_store(&url)?,
+            prefix: url.prefix().clone(),
+            table_id: self.table_id().to_owned(),
+            runtime,
+        }))
     }
 
     pub(super) fn require_object_store(&self) -> Result<&crate::metadata::ObjectStoreConfig> {
@@ -18543,6 +18611,11 @@ impl CayenneTableProvider {
                     .as_ref()
                     .map_or(u64::MAX, |(view, _)| view.followed.revision),
             )),
+            loaded_state: Arc::new(ParkingMutex::new(
+                replica_view
+                    .as_ref()
+                    .map(|(view, _)| Arc::downgrade(&view.reader)),
+            )),
             initial_catalog_revision,
             replica_served_read: Arc::new(ParkingMutex::new(
                 replica_view.as_ref().map(|(_, read)| *read),
@@ -19586,6 +19659,16 @@ impl CayenneTableProvider {
                     observer.file_written(file_path, size, footer, partition, digest, e_tag);
                 }
             }
+
+            fn file_staged(
+                &self,
+                file_path: &object_store::path::Path,
+                footer: &vortex::file::Footer,
+            ) {
+                for observer in &self.0 {
+                    observer.file_staged(file_path, footer);
+                }
+            }
         }
 
         let super::delta_encoding::WritePolicy {
@@ -19986,6 +20069,7 @@ impl CayenneTableProvider {
                 snapshot_id.to_owned(),
                 Arc::clone(&self.uncommitted_files),
                 &self.context.runtime_env().memory_pool,
+                self.early_full_text_runs(snapshot_id)?,
             ));
         }
         let observer = match observers.len() {
@@ -21530,6 +21614,7 @@ impl CayenneTableProvider {
             table_writes: self.table_writes.clone(),
             last_query_ns: Arc::clone(&self.last_query_ns),
             loaded_revision: Arc::clone(&self.loaded_revision),
+            loaded_state: Arc::clone(&self.loaded_state),
             initial_catalog_revision: self.initial_catalog_revision,
             replica_catalog_view: Arc::clone(&self.replica_catalog_view),
             replica_index_load: Arc::clone(&self.replica_index_load),
@@ -48169,8 +48254,8 @@ impl CayenneTableProvider {
     /// Bring this table up to the commits the instance that writes it has
     /// made. A same-location replica reads the dataset head. A copy uses the
     /// revision its follower published. In both cases, reload the table's
-    /// caches when the catalog's revision differs from the one it last loaded:
-    /// after the head moved,
+    /// caches when the catalog's revision or committed state differs from the
+    /// one it last loaded: after the head moved,
     /// after a reload of its own that failed, and after another table on the
     /// same log followed the writer or the log was handed over. Called while
     /// building a scan view, under its build admission, so concurrent queries
@@ -48236,6 +48321,12 @@ impl CayenneTableProvider {
             revision
         });
         let read = ReplicaHeadRead::now();
+        // A change of this table's own that has not published is applied to its
+        // caches when it does, so a state that may hold it is not loaded before:
+        // the first query after the publish finds the state changed. None starts
+        // under the write lock, and one that publishes during the follow counts.
+        let own_unpublished =
+            self.any_scope_has_unpublished_changes() || self.has_inflight_staging_appends();
         let (followed, view) = if self.follows_late_arrival() {
             let native = self
                 .catalog
@@ -48263,7 +48354,17 @@ impl CayenneTableProvider {
             self.follow_head_within_deadline(previous).await?
         };
         let revision = followed.revision;
-        if loaded == revision && !reload_incomplete && !self.lacks_catalog_view() {
+        // The commit of a buffered change keeps the revision, so the state is
+        // compared too. A follow while this table may write returns no state.
+        let holds_state = loaded == revision
+            && (own_unpublished
+                || view.as_ref().is_none_or(|view| {
+                    self.loaded_state
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|state| Weak::ptr_eq(state, &Arc::downgrade(&view.reader)))
+                }));
+        if holds_state && !reload_incomplete && !self.lacks_catalog_view() {
             self.note_replica_current(read);
             return Ok(HeadConfirmation::Current);
         }
@@ -48282,7 +48383,12 @@ impl CayenneTableProvider {
             let runs = load.runs.lock().take();
             self.adopt_followed(Some(&load.target), load.target.followed, runs)
                 .await?;
-            if load.target.followed.revision == revision {
+            if load.target.followed.revision == revision
+                && (own_unpublished
+                    || view
+                        .as_ref()
+                        .is_none_or(|view| Arc::ptr_eq(&load.target.reader, &view.reader)))
+            {
                 self.note_replica_current(read);
                 return Ok(HeadConfirmation::Current);
             }
@@ -48295,7 +48401,10 @@ impl CayenneTableProvider {
 
         // A cancelled or failed catalog reload may have partially updated the
         // caches. Repair them before allowing any scan to use an older view.
+        // A load outlives the write lock. A table that may write again could
+        // write before it ends, so a changed state alone starts none there.
         if !reload_incomplete
+            && (self.only_follows() || self.loaded_revision.load(Ordering::Acquire) != revision)
             && let Some(view) = &view
             && let Some(index) = &self.lookup_index
             && index.follows_persisted_runs()
@@ -48438,6 +48547,7 @@ impl CayenneTableProvider {
             );
         }
         self.loaded_revision.store(revision, Ordering::Release);
+        *self.loaded_state.lock() = view.map(|view| Arc::downgrade(&view.reader));
         self.replica_catalog_reload_incomplete
             .store(false, Ordering::Release);
         Ok(())
