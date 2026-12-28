@@ -52,6 +52,15 @@ fn settings(trigger: usize) -> VortexConfig {
 /// Tables named `names`, the first without a primary key and the others keyed on
 /// `id`, on one metastore.
 async fn tables(names: &[&str], trigger: usize) -> (Vec<CayenneTableProvider>, TempDir) {
+    tables_with(names, trigger, settings(trigger)).await
+}
+
+/// [`tables`], with `keyed` as the settings of those that have a primary key.
+async fn tables_with(
+    names: &[&str],
+    trigger: usize,
+    keyed: VortexConfig,
+) -> (Vec<CayenneTableProvider>, TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
     std::fs::create_dir_all(dir.path().join("metadata")).expect("metadata dir");
     let catalog = catalog(dir.path());
@@ -76,7 +85,11 @@ async fn tables(names: &[&str], trigger: usize) -> (Vec<CayenneTableProvider>, T
             primary_key,
             base_path: dir.path().join("data").to_string_lossy().into_owned(),
             partition_column: None,
-            vortex_config: settings(trigger),
+            vortex_config: if index == 0 {
+                settings(trigger)
+            } else {
+                keyed.clone()
+            },
         };
         let ctx = SessionContext::new();
         tables.push(
@@ -242,6 +255,122 @@ async fn a_rolled_back_transaction_leaves_nothing() {
     insert_batch(&table, rows(&[2])).await;
     assert_eq!(scan_sorted_ids(&table).await, [1, 2]);
     assert_eq!(ids_after_a_stop(dir.path(), "rolled_back").await, [1, 2]);
+}
+
+/// The metastore refuses a COMMIT whose files are staged and whose staging WAL is
+/// written, while a checkpoint of each table waits for the commit's locks: the
+/// rollback ends and leaves no row and no file, the checkpoints then run, and the
+/// next transaction commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_commit_leaves_nothing_and_lets_waiting_checkpoints_run() {
+    const NAMES: [&str; 2] = ["refused", "refused_keyed"];
+    const LIMIT: Duration = Duration::from_secs(60);
+    // One shard waits for the checkpoint lock only, more also for the write lock.
+    for shards in [1, 2] {
+        let keyed = VortexConfig {
+            cdc_durability: crate::metadata::CdcDurability::Memory,
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            cdc_mem_tier_min_flush_bytes: 0,
+            cdc_mem_tier_max_bytes: 0,
+            cdc_mem_tier_shards: shards,
+            ..settings(1_000)
+        };
+        let (tables, dir) = tables_with(&NAMES, 1_000, keyed).await;
+        let [keyless, keyed] = [&tables[0], &tables[1]];
+        keyed.install_slot_advancer(Arc::new(NoopSlotAdvancer));
+        for table in &tables {
+            insert_batch(table, rows(&[1])).await;
+        }
+        let ctx = SessionContext::new();
+        keyed
+            .write_cdc_append_stream(stream(&[2]), &ctx.task_ctx())
+            .await
+            .expect("a change in the mem tier");
+        assert!(
+            !keyed.mem_tier.is_empty(),
+            "fixture: there is a row to move"
+        );
+
+        let metastore = rusqlite::Connection::open(database(dir.path())).expect("open");
+        metastore
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse BEFORE INSERT ON cayenne_snapshot_file \
+                 WHEN NEW.table_id = '{}' BEGIN SELECT RAISE(ABORT, 'refused here'); END",
+                keyless.table_id()
+            ))
+            .expect("refuse the files of the table without a primary key");
+        let txn = staged(&[keyless, keyed], &[10]).await;
+        // The commit takes this fence after its locks and its staging WAL.
+        let fence = keyless.lock_listing_fence_write_owned().await;
+        let commit = tokio::spawn(async move { txn.commit().await });
+        let staging = keyless.snapshot_dir_path_for(STAGING_DIR_NAME);
+        tokio::time::timeout(LIMIT, async {
+            while !std::fs::read_dir(&staging)
+                .expect("read the staging directory")
+                .flatten()
+                .any(|write| write.path().join(STAGING_WAL_FILENAME).exists())
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the commit writes its staging WAL");
+        let checkpoints: Vec<_> = tables
+            .iter()
+            .map(|table| {
+                let table = table.clone_for_write_operations();
+                tokio::spawn(async move { table.checkpoint_mem_tier().await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !commit.is_finished() && checkpoints.iter().all(|task| !task.is_finished()),
+            "fixture: the checkpoints wait for the commit"
+        );
+        drop(fence);
+
+        let refused = tokio::time::timeout(LIMIT, commit)
+            .await
+            .expect("the rollback ends")
+            .expect("join the commit")
+            .expect_err("the metastore refuses the commit");
+        assert!(refused.to_string().contains("refused here"), "{refused}");
+        let mut moved = Vec::new();
+        for checkpoint in checkpoints {
+            moved.push(
+                tokio::time::timeout(LIMIT, checkpoint)
+                    .await
+                    .expect("the checkpoint runs")
+                    .expect("join the checkpoint")
+                    .expect("checkpoint"),
+            );
+        }
+        assert_eq!(moved, [0, 1], "rows the checkpoints moved to files");
+        assert_eq!(staged_files(keyless), 0);
+        for (table, expected) in tables.iter().zip([vec![1], vec![1, 2]]) {
+            assert_eq!(scan_sorted_ids(table).await, expected);
+            assert_eq!(
+                ids_after_a_stop(dir.path(), table.table_name()).await,
+                expected
+            );
+        }
+
+        metastore
+            .execute_batch("DROP TRIGGER refuse")
+            .expect("accept the files again");
+        let txn = staged(&[keyless, keyed], &[10]).await;
+        tokio::time::timeout(LIMIT, txn.commit())
+            .await
+            .expect("the next commit ends")
+            .expect("the next commit lands");
+        for (table, expected) in tables.iter().zip([vec![1, 10], vec![1, 2, 10]]) {
+            assert_eq!(scan_sorted_ids(table).await, expected);
+            assert_eq!(
+                ids_after_a_stop(dir.path(), table.table_name()).await,
+                expected
+            );
+        }
+    }
 }
 
 /// A compaction while a transaction's rows are staged keeps its staged files, and
