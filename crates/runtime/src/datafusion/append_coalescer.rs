@@ -121,24 +121,18 @@ const SMALL_GROUP_MAX_ROWS: usize = 32_768;
 /// larger groups, or a wait for a larger backlog, make some appends wait for much
 /// longer than others.
 ///
-/// Only rows of [`KEYED_GROUP_MAX_PARTITIONS`] fill it. Any other group of a
-/// dataset with a key writes a small group's rows, and so does one of a dataset
+/// Only rows of one partition fill it. Each partition of a group stored as data
+/// files is a file of its own, so a group of more, as a backfill's rows make, or a
+/// few late ones among the rest, would leave small files for queries to open and
+/// compaction to merge: it writes a small group's rows. So does one of a dataset
 /// that is not partitioned: its accelerator splits a write to data files by key
 /// among its encoders, which leaves several small files where the flush of a
 /// small group leaves one.
 const KEYED_GROUP_MAX_ROWS: usize = 65_536;
 
-/// The most partitions whose rows a group past [`SMALL_GROUP_MAX_ROWS`] holds,
-/// for a dataset with a key: rows arriving now span two as one hour ends and the
-/// next begins. Each partition of a group stored as data files is a file of its
-/// own, so rows spread over more of them, as a backfill's are, would leave many
-/// small files for queries to open and compaction to merge.
-const KEYED_GROUP_MAX_PARTITIONS: usize = 2;
-
-/// The most bytes an encoded partition is kept in to be counted. Partitions are
-/// compared with the queue locked, so an append in one with a longer key, which
-/// only a long string column makes, counts as in more than
-/// [`KEYED_GROUP_MAX_PARTITIONS`].
+/// The most bytes an encoded partition is kept in. Partitions are compared with
+/// the queue locked, so an append in one with a longer key, which only a long
+/// string column makes, counts as in more than one.
 const PARTITION_MAX_BYTES: usize = 64;
 
 /// The most bytes one small group, or one group of a dataset with a key, writes,
@@ -326,10 +320,9 @@ pub(crate) enum RowKeys {
 #[derive(Debug)]
 pub(crate) struct MeasuredAppend {
     pub(crate) keys: RowKeys,
-    /// The encoded partitions its rows are in, for a dataset with a key: `None`
-    /// when they are more than [`KEYED_GROUP_MAX_PARTITIONS`] or were not
-    /// counted, and none for a dataset that is not partitioned.
-    pub(crate) partitions: Option<Vec<Box<[u8]>>>,
+    /// The encoded partition all its rows are in, for a partitioned dataset with a
+    /// key ([`only_partition`]).
+    pub(crate) partition: Option<Box<[u8]>>,
     pub(crate) bytes: usize,
 }
 
@@ -910,23 +903,23 @@ impl AppendQueue {
     /// the group to fill, or `None` to claim now: when the last write asked for
     /// no wait ([`Self::written`]), when the appends it waited for are queued
     /// and measured, when the queued appends already fill a group that is not
-    /// large ([`GroupPartitions::max_rows`], [`SMALL_GROUP_MAX_BYTES`]), or when
+    /// large ([`GroupPartition::max_rows`], [`SMALL_GROUP_MAX_BYTES`]), or when
     /// the wait is over. A holder that gets a deadline waits for it or for
     /// [`Self::changed`], whichever is first, and asks again.
     pub(crate) fn fill_deadline(&self) -> Option<tokio::time::Instant> {
         let (measured, full) = {
             let pending = self.pending.lock();
             let (mut measured, mut rows, mut bytes) = (0_usize, 0_usize, 0_usize);
-            let mut partitions = GroupPartitions::default();
+            let mut partition = GroupPartition::default();
             for append in &pending.appends {
                 if let Some(append_measured) = &append.measured {
                     measured += 1;
                     rows = rows.saturating_add(append.rows);
                     bytes = bytes.saturating_add(append_measured.bytes);
-                    partitions.add(append_measured);
+                    partition.add(append.rows, append_measured);
                 }
             }
-            let full = rows >= partitions.max_rows() || bytes >= SMALL_GROUP_MAX_BYTES;
+            let full = rows >= partition.max_rows() || bytes >= SMALL_GROUP_MAX_BYTES;
             (measured, full)
         };
         let mut fill = self.fill.lock();
@@ -1031,14 +1024,13 @@ impl AppendQueue {
     /// The group takes appends from the head while they go to the head's
     /// provider with the head's schema, share no key value with an append already
     /// taken, and fit the group's bounds. With a key those are
-    /// [`KEYED_GROUP_MAX_ROWS`], or a small group's rows when the dataset is not
-    /// partitioned or the group is in more than [`KEYED_GROUP_MAX_PARTITIONS`],
-    /// and a small group's bytes. Without one
-    /// they are a large group's when the appends it could take are a backlog the
-    /// size of a data file ([`LARGE_GROUP_MIN_ROWS`]), and a small group's
-    /// otherwise. It always takes the head, and it may stop before `queued`, which
-    /// then waits for a later group. It stops before an append still being
-    /// measured, so appends are written in the order they were queued.
+    /// [`KEYED_GROUP_MAX_ROWS`] in one partition, or a small group's rows
+    /// otherwise, and a small group's bytes. Without one they are a large
+    /// group's when the appends it could take are a backlog the size of a data
+    /// file ([`LARGE_GROUP_MIN_ROWS`]), and a small group's otherwise. It always
+    /// takes the head, and it may stop before `queued`, which then waits for a
+    /// later group. It stops before an append still being measured, so appends
+    /// are written in the order they were queued.
     ///
     /// Keys are compared on the CPU pool with the queue unlocked, because that
     /// takes milliseconds and appends keep queueing meanwhile. Only the holder of
@@ -1100,15 +1092,15 @@ impl AppendQueue {
         let (mut rows, mut bytes) = (0_usize, 0_usize);
         let mut ids = Vec::new();
         let mut keys = Vec::new();
-        let mut partitions = GroupPartitions::default();
+        let mut partition = GroupPartition::default();
         for (next, measured) in joinable() {
             rows = rows.saturating_add(next.rows);
             bytes = bytes.saturating_add(measured.bytes);
-            partitions.add(measured);
+            partition.add(next.rows, measured);
             let max_rows = if large {
                 LARGE_GROUP_MAX_ROWS
             } else {
-                partitions.max_rows()
+                partition.max_rows()
             };
             if !ids.is_empty() && (rows > max_rows || bytes > max_bytes) {
                 break;
@@ -1229,36 +1221,34 @@ type MemberKeys = Arc<HashSet<Box<[u8]>>>;
 /// order.
 pub(crate) struct GroupPlan(Vec<u64>);
 
-/// The partitions of the appends added so far, or `None` once those are more
-/// than [`KEYED_GROUP_MAX_PARTITIONS`] or were not counted for one of them, as
-/// they are not for a dataset with no key.
-struct GroupPartitions<'a>(Option<HashSet<&'a [u8]>>);
-
-impl Default for GroupPartitions<'_> {
-    fn default() -> Self {
-        Self(Some(HashSet::new()))
-    }
+/// The partition every row of the appends added so far is in.
+#[derive(Default)]
+enum GroupPartition<'a> {
+    #[default]
+    Empty,
+    One(&'a [u8]),
+    /// The rows are in several, or in one that was not counted, as none is for a
+    /// dataset that has no key or is not partitioned.
+    Other,
 }
 
-impl<'a> GroupPartitions<'a> {
-    fn add(&mut self, append: &'a MeasuredAppend) {
-        self.0 = self
-            .0
-            .take()
-            .zip(append.partitions.as_ref())
-            .map(|(mut held, more)| {
-                held.extend(more.iter().map(|partition| &**partition));
-                held
-            })
-            .filter(|held| held.len() <= KEYED_GROUP_MAX_PARTITIONS);
+impl<'a> GroupPartition<'a> {
+    fn add(&mut self, rows: usize, append: &'a MeasuredAppend) {
+        if rows == 0 {
+            return;
+        }
+        *self = match (&*self, append.partition.as_deref()) {
+            (Self::Empty, Some(partition)) => Self::One(partition),
+            (Self::One(held), Some(partition)) if *held == partition => Self::One(partition),
+            _ => Self::Other,
+        };
     }
 
     /// The most rows a group of the appends added writes, unless it is large.
     fn max_rows(&self) -> usize {
-        if self.0.as_ref().is_some_and(|held| !held.is_empty()) {
-            KEYED_GROUP_MAX_ROWS
-        } else {
-            SMALL_GROUP_MAX_ROWS
+        match self {
+            Self::One(_) => KEYED_GROUP_MAX_ROWS,
+            Self::Empty | Self::Other => SMALL_GROUP_MAX_ROWS,
         }
     }
 }
@@ -1315,7 +1305,7 @@ pub(crate) fn measure_append(
 ) -> MeasuredAppend {
     let alone = || MeasuredAppend {
         keys: RowKeys::Alone,
-        partitions: None,
+        partition: None,
         bytes: usize::MAX,
     };
     let rows: usize = data.iter().map(RecordBatch::num_rows).sum();
@@ -1335,7 +1325,7 @@ pub(crate) fn measure_append(
     let mut measured = member_keys(grouping, &written, MEMBER_MAX_BYTES.saturating_sub(bytes))
         .unwrap_or(MeasuredAppend {
             keys: RowKeys::Alone,
-            partitions: None,
+            partition: None,
             bytes: 0,
         });
     measured.bytes = measured.bytes.saturating_add(bytes);
@@ -1363,7 +1353,7 @@ fn member_keys(
 ) -> Option<MeasuredAppend> {
     let unkeyed = MeasuredAppend {
         keys: RowKeys::Unkeyed,
-        partitions: None,
+        partition: None,
         bytes: 0,
     };
     let Some(schema) = data.first().map(RecordBatch::schema) else {
@@ -1372,7 +1362,7 @@ fn member_keys(
         } else {
             MeasuredAppend {
                 keys: RowKeys::Keyed(Arc::default()),
-                partitions: Some(Vec::new()),
+                partition: None,
                 bytes: 0,
             }
         });
@@ -1446,21 +1436,18 @@ fn member_keys(
     }
     Some(MeasuredAppend {
         keys: RowKeys::Keyed(Arc::new(keys)),
-        partitions: few_partitions(&partition_values),
+        partition: only_partition(&partition_values),
         bytes: budget.saturating_sub(left),
     })
 }
 
-/// The distinct rows of `batches`, each batch's partition key columns, encoded,
-/// or `None` when they are more than [`KEYED_GROUP_MAX_PARTITIONS`], one is
-/// longer than [`PARTITION_MAX_BYTES`], or they hold a dictionary, which
-/// encoding would copy once per row. Counting stops at the first such row, so an
-/// append of many partitions costs one chunk.
-fn few_partitions(batches: &[Vec<ArrayRef>]) -> Option<Vec<Box<[u8]>>> {
-    let mut found: Vec<Box<[u8]>> = Vec::new();
-    let Some(first) = batches.first().filter(|columns| !columns.is_empty()) else {
-        return Some(found);
-    };
+/// The encoded partition every row of `batches`, each batch's partition key columns,
+/// is in. `None` when they are in more than one, there are no rows or no columns, it
+/// is longer than [`PARTITION_MAX_BYTES`], or a column is a dictionary, which
+/// encoding would copy once per row. Encoding stops at the first row in another, so
+/// an append of many partitions costs one chunk.
+fn only_partition(batches: &[Vec<ArrayRef>]) -> Option<Box<[u8]>> {
+    let first = batches.first().filter(|columns| !columns.is_empty())?;
     if first
         .iter()
         .any(|column| matches!(column.data_type(), DataType::Dictionary(_, _)))
@@ -1474,6 +1461,7 @@ fn few_partitions(batches: &[Vec<ArrayRef>]) -> Option<Vec<Box<[u8]>>> {
             .collect(),
     )
     .ok()?;
+    let mut only: Option<Box<[u8]>> = None;
     for columns in batches {
         let len = columns.first().map_or(0, |column| column.len());
         for start in (0..len).step_by(KEY_CHUNK_ROWS) {
@@ -1482,19 +1470,17 @@ fn few_partitions(batches: &[Vec<ArrayRef>]) -> Option<Vec<Box<[u8]>>> {
                 .map(|column| column.slice(start, KEY_CHUNK_ROWS.min(len - start)))
                 .collect();
             for row in &converter.convert_columns(&chunk).ok()? {
-                if found.iter().any(|partition| **partition == *row.as_ref()) {
-                    continue;
+                match &only {
+                    Some(partition) if **partition == *row.as_ref() => {}
+                    None if row.as_ref().len() <= PARTITION_MAX_BYTES => {
+                        only = Some(row.as_ref().into());
+                    }
+                    _ => return None,
                 }
-                if found.len() == KEYED_GROUP_MAX_PARTITIONS
-                    || row.as_ref().len() > PARTITION_MAX_BYTES
-                {
-                    return None;
-                }
-                found.push(row.as_ref().into());
             }
         }
     }
-    Some(found)
+    only
 }
 
 /// The bytes a column brings to a group, as the accelerator writes them: its
@@ -2537,7 +2523,7 @@ mod tests {
                 &append,
                 MeasuredAppend {
                     keys,
-                    partitions: keyed.then(|| vec![Box::from([0])]),
+                    partition: keyed.then(|| Box::from([0])),
                     bytes,
                 },
             );
@@ -2703,8 +2689,7 @@ mod tests {
         queued
     }
 
-    /// A keyed group passes a small group's rows only with rows of one partition or
-    /// two.
+    /// A keyed group passes a small group's rows only with rows of one partition.
     #[tokio::test]
     async fn a_keyed_group_of_many_partitions_takes_a_small_groups_rows() {
         for (partition_by, expected, why) in [
@@ -2712,13 +2697,18 @@ mod tests {
             ("id / 1000000", vec![8, 1], "one partition"),
             (
                 "id / 40960",
-                vec![8, 1],
-                "two partitions, five appends in the first",
+                vec![5, 4],
+                "the sixth append is the first in a second partition",
             ),
             (
                 "id / 24576",
-                vec![6, 3],
-                "the seventh append is the first in a third partition",
+                vec![4, 4, 1],
+                "no four appends in a row are in one partition",
+            ),
+            (
+                "(id + 1) / 32768",
+                vec![4, 4, 1],
+                "one row of the first four appends is in a second partition",
             ),
             ("id / 8192", vec![4, 4, 1], "a partition for each append"),
             (
@@ -2743,9 +2733,41 @@ mod tests {
         }
     }
 
+    /// An append without rows is in no partition, so a group holds the rows of
+    /// one partition with it as without it.
+    #[tokio::test]
+    async fn an_append_without_rows_leaves_a_keyed_group_in_one_partition() {
+        for (first, next) in [(0, 8), (4, 4)] {
+            let queue = Arc::new(AppendQueue::default());
+            let table = provider();
+            let mut queued = enqueue_partitioned(&queue, &table, "id / 1000000", 0, first).await;
+            let data = vec![batch(&[])];
+            let empty = queue.reserve(
+                TableReference::bare("t"),
+                Arc::clone(&table),
+                schema(),
+                Arc::new(data.clone()),
+                Arc::new(tokio::sync::RwLock::new(())).read_owned().await,
+            );
+            queue.fill(
+                &empty,
+                measure_append(&grouping(&["id"], &["id"]), &schema(), &data),
+            );
+            queued.push(empty);
+            queued.extend(enqueue_partitioned(&queue, &table, "id / 1000000", first, next).await);
+            let last = queued.last().expect("the last append");
+            let group = claim(&queue, last).await.expect("a group");
+            assert_eq!(
+                (group.members.len(), group.rows),
+                (9, 65_536),
+                "the empty append is after {first} others"
+            );
+        }
+    }
+
     /// The wait for callers ends when the queued appends fill the group they
-    /// make: a small group's rows, or a keyed group's when they are in few
-    /// partitions.
+    /// make: a small group's rows, or a keyed group's when they are in one
+    /// partition.
     #[tokio::test(start_paused = true)]
     async fn a_keyed_group_is_waited_for_until_it_is_full() {
         for (partition_by, full, why) in [
@@ -3136,7 +3158,7 @@ mod tests {
             &append,
             MeasuredAppend {
                 keys: RowKeys::Unkeyed,
-                partitions: None,
+                partition: None,
                 bytes: rows * 16,
             },
         );
@@ -3230,7 +3252,7 @@ mod tests {
             &last,
             MeasuredAppend {
                 keys: RowKeys::Unkeyed,
-                partitions: None,
+                partition: None,
                 bytes: 16,
             },
         );

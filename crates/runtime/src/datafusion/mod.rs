@@ -9056,7 +9056,7 @@ async fn measure_append_with(
         Ok(Ok(measured)) => measured,
         Ok(Err(_)) | Err(_) => append_coalescer::MeasuredAppend {
             keys: append_coalescer::RowKeys::Alone,
-            partitions: None,
+            partition: None,
             bytes: usize::MAX,
         },
     }
