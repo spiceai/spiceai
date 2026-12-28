@@ -15,10 +15,21 @@ description: >
   is set): the exports acknowledged around the change are all read, each
   once. The instance is killed again right after an idle load, with
   acknowledged exports the dataset may not have committed: the same holds,
-  and the deleted records stay deleted.
+  and the deleted records stay deleted. The answers are read over Flight
+  and HTTP, which must agree. One variant keeps every answer in the results
+  cache for ten minutes, so an answer that an acknowledged export or a
+  DELETE did not drop would be read again; another runs a retention pass
+  every second, each of which commits the exports the log holds first.
 
 variants:
   log: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+  cached:
+    env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' }
+    spicepod: { runtime: { caching: { sql_results: { enabled: true, item_ttl: 10m } } } }
+  retention:
+    env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' }
+    datasets:
+      otel_logs: { acceleration: { retention_check_enabled: true, retention_period: 300d, retention_check_interval: 1s } }
 
 spicepod:
   version: v1
@@ -50,6 +61,7 @@ steps:
   - stop-background: first
   - &first_read
     query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    protocols: [flight, http]
     expect: { rows: [['4000', '4000']] }
   - query: >
       SELECT count(DISTINCT split_part(body, '/', 3)) AS exports, min(n) AS fewest, max(n) AS most
@@ -66,6 +78,25 @@ steps:
   # dataset, and is 0 once no export waits.
   - wait-metric: { name: dataset_acceleration_commit_lag_ms, labels: { dataset: otel_logs }, below: 1, timeout: 30s }
 
+  # An answer the results cache holds does not outlive an acknowledged
+  # export: the same statement reads the export's records at once. The
+  # cached variant shows the cache answered the statement asked again.
+  - &fresh
+    query: SELECT count(*) AS fresh FROM otel_logs WHERE split_part(body, '/', 2) = 'fresh'
+    protocols: [flight, http]
+    expect: { rows: [['0']] }
+  - background: { id: fresh, otlp-logs: { exports: 10, records: 20 }, concurrency: 2 }
+  - stop-background: fresh
+  - <<: *fresh
+    expect: { rows: [['200']] }
+  - mark-metrics: before-cached
+    only: cached
+  - <<: *fresh
+    expect: { rows: [['200']] }
+    only: cached
+  - wait-metric: { name: results_cache_hits, increases: true, since: before-cached, timeout: 30s }
+    only: cached
+
   # The dataset is redefined while it takes exports: the exports acknowledged
   # before the change are committed first, and none is lost or read twice.
   - background: { id: redefined, otlp-logs: { exports: 4000, records: 20 }, concurrency: 8 }
@@ -73,6 +104,11 @@ steps:
   - edit-spicepod:
       datasets:
         otel_logs: { acceleration: { retention_check_enabled: true, retention_period: 365d, retention_check_interval: 1h } }
+    except: retention
+  - edit-spicepod:
+      datasets:
+        otel_logs: { acceleration: { retention_period: 365d } }
+    only: retention
   - assert-log:
       count: { "Dataset otel_logs registered \\(otlp:logs\\)": 2 }
     eventually: 30s
@@ -99,6 +135,7 @@ steps:
       SELECT count(*) = ${captured.load_acked_records} AS acknowledged_read FROM otel_logs
       WHERE split_part(body, '/', 2) = 'load'
         AND CAST(split_part(body, '/', 3) AS BIGINT) IN (${captured.load_acked_exports})
+    protocols: [flight, http]
     expect: { rows: [['true']] }
   - &each_once
     query: >
@@ -106,6 +143,7 @@ steps:
         count(*) FILTER (WHERE split_part(body, '/', 2) = 'first') AS first,
         count(*) FILTER (WHERE split_part(body, '/', 2) = 'load') <= 80000 AS none_invented
       FROM otel_logs
+    protocols: [flight, http]
     expect: { rows: [['true', '4000', 'true']] }
   - assert-log: { contains: "Replaying \\d+ acknowledged OpenTelemetry log exports of dataset 'otel_logs' from its ingest log" }
 
@@ -113,9 +151,14 @@ steps:
   # the dataset had committed them, and a replay does not bring them back.
   - background: { id: gone, otlp-logs: { exports: 40, records: 20 }, concurrency: 8 }
   - stop-background: gone
-  - spice-exec: DELETE FROM otel_logs WHERE split_part(body, '/', 2) = 'gone'
+  # The statement is answered before the DELETE too, so the results cache
+  # holds its answer when the DELETE runs.
   - &none_gone
     query: SELECT count(*) AS gone FROM otel_logs WHERE split_part(body, '/', 2) = 'gone'
+    protocols: [flight, http]
+    expect: { rows: [['800']] }
+  - spice-exec: DELETE FROM otel_logs WHERE split_part(body, '/', 2) = 'gone'
+  - <<: *none_gone
     expect: { rows: [['0']] }
 
   # Killed right after a short load, with nothing else arriving: what the
@@ -127,11 +170,13 @@ steps:
   - query: >
       SELECT count(*) AS last FROM otel_logs WHERE split_part(body, '/', 2) = 'last'
     expect: { rows: [['800']] }
-  - *none_gone
+  - <<: *none_gone
+    expect: { rows: [['0']] }
   - *load_acknowledged
   - *each_once
   # A clean stop commits the log, and a start after it replays nothing.
   - restart: {}
-  - *none_gone
+  - <<: *none_gone
+    expect: { rows: [['0']] }
   - *load_acknowledged
   - *each_once
