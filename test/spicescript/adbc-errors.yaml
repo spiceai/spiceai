@@ -24,6 +24,9 @@ spicepod:
     - from: adbc:healthy
       name: invalid_uri
       params: { $merge: '${sources.src.adbc_params}', adbc_uri: '${instance.dir}/no-such-directory/db.sqlite' }
+    - from: adbc:healthy
+      name: idle_above_size
+      params: { $merge: '${sources.src.adbc_params}', connection_pool_size: '2', connection_pool_min_idle: '3' }
 steps:
   - source-exec:
       src: CREATE TABLE healthy (id INTEGER); INSERT INTO healthy VALUES (1), (2);
@@ -36,3 +39,5 @@ steps:
   - assert-status: { dataset: missing_driver, status: Error, message-contains: 'Missing required parameter: adbc_driver' }
   - assert-status: { dataset: invalid_driver, status: Error, message-contains: "Failed to load ADBC driver 'nonexistent_driver_xyz'" }
   - assert-status: { dataset: invalid_uri, status: Error, message-contains: "IO: failed to open '***':" }
+  - assert-status: { dataset: idle_above_size, status: Error, message-contains: "Invalid value for parameter 'connection_pool_min_idle': 3 is more than the 2 connections `connection_pool_size` allows" }
+  - assert-log: { lacks: [panicked] }
