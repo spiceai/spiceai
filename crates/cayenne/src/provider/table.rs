@@ -14073,7 +14073,13 @@ impl CayenneTableProvider {
             });
         }
         if self.reclaims_retired_files() {
+            // The holder may be no sweep, such as a deletion-vector unlink, and
+            // the follow-up that called this has finished, so come back after
+            // the grace.
             let Some(deleting) = self.claim_file_deletions() else {
+                #[cfg(test)]
+                RETIRED_SWEEP_CLAIM_REFUSALS.fetch_add(1, Ordering::Relaxed);
+                self.follow_up_retired_snapshot_dirs(Self::SNAPSHOT_CLEANUP_GRACE);
                 return;
             };
             let table = self.clone_for_write();
@@ -35149,10 +35155,11 @@ impl CayenneTableProvider {
     }
 
     /// Claim file deletion for a snapshot-directory sweep, held until its
-    /// deletion finishes. `None` while file deletions are held: the sweep skips its
-    /// pass, and releasing the hold runs it again. Also `None` once
-    /// [`Self::quiesce`] closed the instance: it waits for a claim taken before the
-    /// close, and one taken after sees it.
+    /// deletion finishes. `None` while file deletions are held or another pass
+    /// deletes: the sweep skips its pass and comes back later, as releasing a
+    /// [`FileDeletionHold`] runs it again but releasing another pass's claim
+    /// does not. Also `None` once [`Self::quiesce`] closed the instance: it
+    /// waits for a claim taken before the close, and one taken after sees it.
     fn claim_file_deletions(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
         let claim = Arc::clone(&self.file_deletion_fence)
             .try_write_owned()
@@ -70739,6 +70746,16 @@ fn small_file_decline_key(
     )
         .hash(&mut hasher);
     hasher.finish() | 1
+}
+
+/// How many retired-file sweeps of this process found the deletion claim held.
+#[cfg(test)]
+static RETIRED_SWEEP_CLAIM_REFUSALS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn retired_sweep_claim_refusals() -> u64 {
+    RETIRED_SWEEP_CLAIM_REFUSALS.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
