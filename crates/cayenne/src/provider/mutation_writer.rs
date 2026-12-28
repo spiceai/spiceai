@@ -368,6 +368,16 @@ pub(super) struct AppendMutationWriter<'a> {
     into_empty_table: bool,
 }
 
+/// Whether the current write runs inside a held change
+/// ([`crate::catalog::with_one_change_commits`]) whose owner commits its
+/// catalog change: what makes its rows visible, and its accounting, wait for
+/// that commit.
+fn held_change_owner_commits() -> bool {
+    crate::catalog::held_changes().is_some()
+        && crate::catalog::same_record_scope_id().is_some()
+        && crate::catalog::commit_left_to_scope_owner()
+}
+
 /// The in-memory publish of a written snapshot, left for after the held
 /// change that holds its catalog change commits.
 struct WrittenSnapshotPublish {
@@ -1650,20 +1660,20 @@ impl<'a> AppendMutationWriter<'a> {
         };
         if let Some(publish) = after_commit {
             return Ok(self
-                .finish_written_snapshot_after_commit(publish, write, reserved_live_rows_delta)
+                .finish_after_held_commit(Some(publish), write, reserved_live_rows_delta)
                 .await);
         }
         self.finish_published_write(write, reserved_live_rows_delta)
             .await
     }
 
-    /// [`Self::finish_published_write`] for a written snapshot whose catalog
-    /// change the enclosing held change's owner commits: the publish and the
-    /// live-row accounting run once it commits, and are abandoned with the
-    /// scope if it never does.
-    async fn finish_written_snapshot_after_commit(
+    /// [`Self::finish_published_write`] for a write whose catalog change the
+    /// enclosing held change's owner commits: the publish of its written
+    /// snapshot, if it wrote one, and its live-row accounting run once that
+    /// change commits, and are abandoned with the scope if it never does.
+    async fn finish_after_held_commit(
         &self,
-        publish: WrittenSnapshotPublish,
+        publish: Option<WrittenSnapshotPublish>,
         write: PublishedWrite,
         reserved_live_rows_delta: super::maintenance::OutstandingLiveRowsDelta,
     ) -> u64 {
@@ -1672,7 +1682,7 @@ impl<'a> AppendMutationWriter<'a> {
             stats,
             validated_keys,
             superseded,
-            append_sequence: _,
+            append_sequence,
             wrote_new_snapshot,
         } = write;
         let table = self.table.clone_for_write_operations();
@@ -1682,27 +1692,32 @@ impl<'a> AppendMutationWriter<'a> {
         if retention_requested {
             table.clear_cached_pk_keyset();
         } else {
-            let record_seq = table.sequence_high_water().await;
+            let record_seq = match append_sequence {
+                Some(sequence) => sequence,
+                None => table.sequence_high_water().await,
+            };
             table.record_file_pk_keys(&validated_keys, record_seq);
         }
         let live_rows_delta = i64::try_from(rows)
             .unwrap_or(i64::MAX)
             .saturating_sub(i64::try_from(superseded).unwrap_or(i64::MAX));
-        let WrittenSnapshotPublish {
-            update,
-            snapshot: (snapshot_id, sequence),
-        } = publish;
         self.table
             .publish_when_committed(async move {
-                let published_live_rows_delta = {
-                    let _visibility = table.visibility_for_publish().await;
-                    let _fence = table.listing_fence_for_publish().await;
-                    let cas_start = Instant::now();
-                    table
-                        .commit_on_conflict_publish(update, Some((&snapshot_id, sequence)))
-                        .await;
-                    record_cayenne_write_phase(table.table_name(), "publish_cas", cas_start);
-                    reserved_live_rows_delta.published(table.statistics_epoch())
+                let published_live_rows_delta = match publish {
+                    Some(WrittenSnapshotPublish {
+                        update,
+                        snapshot: (snapshot_id, sequence),
+                    }) => {
+                        let _visibility = table.visibility_for_publish().await;
+                        let _fence = table.listing_fence_for_publish().await;
+                        let cas_start = Instant::now();
+                        table
+                            .commit_on_conflict_publish(update, Some((&snapshot_id, sequence)))
+                            .await;
+                        record_cayenne_write_phase(table.table_name(), "publish_cas", cas_start);
+                        reserved_live_rows_delta.published(table.statistics_epoch())
+                    }
+                    None => reserved_live_rows_delta.published(table.statistics_epoch()),
                 };
                 table.schedule_post_write_maintenance(
                     Some(stats),
@@ -1750,18 +1765,23 @@ impl<'a> AppendMutationWriter<'a> {
         // Publish any deletion-cache update under the consistency lock. This path writes no protected snapshot
         self.table.commit_on_conflict_publish(update, None).await;
 
-        self.finish_published_write(
-            PublishedWrite {
-                rows,
-                stats: stats_acc,
-                validated_keys,
-                superseded,
-                append_sequence,
-                wrote_new_snapshot: false,
-            },
-            reserved_live_rows_delta,
-        )
-        .await
+        let write = PublishedWrite {
+            rows,
+            stats: stats_acc,
+            validated_keys,
+            superseded,
+            append_sequence,
+            wrote_new_snapshot: false,
+        };
+        // Inside a held change the staged files become visible once it
+        // commits, so their accounting waits for that commit too.
+        if held_change_owner_commits() {
+            return Ok(self
+                .finish_after_held_commit(None, write, reserved_live_rows_delta)
+                .await);
+        }
+        self.finish_published_write(write, reserved_live_rows_delta)
+            .await
     }
 
     /// Account for a write whose rows are already visible: the live-row delta,
@@ -1895,9 +1915,7 @@ impl<'a> AppendMutationWriter<'a> {
         rows: u64,
         on_conflict_deletions: super::on_conflict::OnConflictDeletions,
     ) -> Result<Option<WrittenSnapshotPublish>> {
-        let left_to_owner = crate::catalog::held_changes().is_some()
-            && crate::catalog::same_record_scope_id().is_some()
-            && crate::catalog::commit_left_to_scope_owner();
+        let left_to_owner = held_change_owner_commits();
         // Conflict deletions are visible from when they are applied below, so
         // a held change, whose rows stay hidden until it commits, cannot carry
         // them: its replacements are written with conflict resolution off
