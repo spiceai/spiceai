@@ -1,0 +1,216 @@
+name: databricks-embeddings
+description: >
+  A dataset larger than one embedding request loads through a `databricks:`
+  model. The serving endpoint refuses more than 150 texts in a request, as
+  Databricks does, so 1,000 rows take seven requests, and each row holds the
+  vector of its own text although the endpoint answers in reverse order. A
+  refresh whose first requests are refused with HTTP 429 waits and succeeds at
+  its first attempt. A refusal that does not clear reaches the query after one
+  request, with the endpoint's own message. The model speaks only HTTPS, so
+  `spiced` trusts the test CA through `SSL_CERT_FILE`, which it reads on Linux.
+
+sources:
+  lake: { kind: files }
+  # A Databricks workspace. The vector of a text is [its length, the code of its
+  # first character]. It refuses as many requests as /tmp/refuse has lines with
+  # HTTP 429, and every request while /tmp/deny exists with HTTP 403.
+  workspace:
+    kind: docker
+    image: docker.io/library/python:3.12-slim
+    ports: [8443]
+    ready: python -c "import socket; socket.create_connection(('127.0.0.1', 8443), 1)"
+    env:
+      # The certificate for `localhost` in test/tls, and its key, which grants nothing.
+      CERTIFICATE: |
+        -----BEGIN CERTIFICATE-----
+        MIIE9zCCAt+gAwIBAgIEWHzFATANBgkqhkiG9w0BAQsFADCBjTEZMBcGA1UEAwwQ
+        U3BpY2UgQUkgVGVzdCBDQTERMA8GA1UECgwIU3BpY2UgQUkxFDASBgNVBAsMC0Vu
+        Z2luZWVyaW5nMQswCQYDVQQIDAJXQTELMAkGA1UEBhMCVVMxEDAOBgNVBAcMB1Nl
+        YXR0bGUxGzAZBgkqhkiG9w0BCQEWDGhleUBzcGljZS5haTAeFw0yNDA3MjYwNTQ0
+        MzhaFw0zNDA3MjQwNTQ0MzhaMFkxGjAYBgNVBAMMEXNwaWNlZC1sb2NhbC10ZXN0
+        MREwDwYDVQQKDAhTcGljZSBBSTELMAkGA1UEBhMCVVMxGzAZBgkqhkiG9w0BCQEW
+        DGhleUBzcGljZS5haTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAL4p
+        rxlcxWG9Nemo6lGYE9lkrst7TrL/Iw7H4fx9bviW1yV2IsGDC/Ul4eS1zJaS5HLT
+        B27dyU4U0XfEjKd7E6Gi4f4kQqeetPQ9ELnConmqY0OXddfxYTx/OjxcxtZ5tmfJ
+        B0PhT2s+qhlCU69x4fe9phF48Ehn7JL5CSSwps5SCpCKUGyY7qkN6mVPe8//E9yY
+        DtqTKszW+Qvhd6xJvp140sDEyms6TMNIkzR2dztxoKmWKgfb13SKNTTR4rEtnQt7
+        awoAMDjgolKILrxMo5jPiO0Ioc6XLO3HDWI8+0Y4sEN/kMo47WLBcqXc23S5UBy6
+        L87aK8x0rWwCGTHkKg8CAwEAAaOBkTCBjjAOBgNVHQ8BAf8EBAMCBaAwIAYDVR0l
+        AQH/BBYwFAYIKwYBBQUHAwIGCCsGAQUFBwMBMB0GA1UdDgQWBBQ5VG+rEiGctol2
+        te8wnlDfzmHrnTAfBgNVHSMEGDAWgBQal+yiblf6dwMflLlpxOnUte56ATAaBgNV
+        HREEEzARgglsb2NhbGhvc3SHBH8AAAEwDQYJKoZIhvcNAQELBQADggIBAD2325BG
+        k7TVFGoacPXTodb7B0bxOF1aq4lmFtBPRvfcfhvj/qm9cEyECfGCsWlSBEYNJNSB
+        K77sz3t0lwyRu9cq+sXIVMr5Z2FwNTNIsKvmeaUxXQMDW7uTx29P8QKaqjs1fO+n
+        RXT1u2V49mSewGjIMX4rFAkb87XQK1+d0SUA4+Bz097ThqIrMD9v5fwlozyUtflU
+        Pm4lukZg8pVJ0oCUYGjoxqbMeT8a/g0NBLUvy7IYKPuEHn0uznoRQa4nhk6YhRcK
+        WKE0ZYDhE1D8Ju65CYrVtX0uoCwugB/6YRYtg8dvk0y7zH41Rmy5jFmZ3/xiJ0VS
+        vQltvbZXmashEpYjGTn5kWBEc64tQZA8iquQgk9Ul/vnOEmIiW54uzW5JrA7TNgP
+        r20NyujpcOUX8/Tbkj841SzWTWvSb2a61fv64xIpqqFmfQQOIACS6zYn9kKI7+vg
+        znEA+nU4QhsP7P9hbdmJvNYEZdlo+31WBVLUS41e4iksAIs4lvTv5YLs/BJDgQkm
+        k7W/aTtV5PE0sHnbLhLpyT9Ckmm4HUYa2q/bjTdH9HLLqy+tCOBK5MGnjVOcDTRY
+        GYOjdkRdkeYuFC/cm0F+zw9IrdWfBJg5aNA/k9XwLemWrJm6L3wOLuVv9zEBdrSu
+        /nZW+w98BQsRPd3pNcPi2Yq83Or4HkJJVmww
+        -----END CERTIFICATE-----
+        -----BEGIN PRIVATE KEY-----
+        MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC+Ka8ZXMVhvTXp
+        qOpRmBPZZK7Le06y/yMOx+H8fW74ltcldiLBgwv1JeHktcyWkuRy0wdu3clOFNF3
+        xIynexOhouH+JEKnnrT0PRC5wqJ5qmNDl3XX8WE8fzo8XMbWebZnyQdD4U9rPqoZ
+        QlOvceH3vaYRePBIZ+yS+QkksKbOUgqQilBsmO6pDeplT3vP/xPcmA7akyrM1vkL
+        4XesSb6deNLAxMprOkzDSJM0dnc7caCplioH29d0ijU00eKxLZ0Le2sKADA44KJS
+        iC68TKOYz4jtCKHOlyztxw1iPPtGOLBDf5DKOO1iwXKl3Nt0uVAcui/O2ivMdK1s
+        Ahkx5CoPAgMBAAECggEBAIw+V7l/tr4fefxKLA1i9/iTDWpaFS9jhKpo9ZxtsYK6
+        VA93sag/inkQqCkxfqHp0XtxcQDtpoHkTptipEz8Mv05ECyK93GBVXju9D/bcFIE
+        PFLkB+/rP8gLGJrd3XLdro2aL7Z7G0Q/odkhFnDEr18zSZ+HLsZnhozaB0k80rhD
+        eTNYP/HlWDvaZ0N5/y/cCJAxsbIDFL9M6cPKNFNc1zv6h1bKBOfXC6NW4suMj1LW
+        SumvPgXLnqPEetkxSQm+mnXzm0Yk7D96OvQSz2+kmpRG2d4UQaJORxzivxLDTvuB
+        DTjvsk4glv2jTODFvhEydnJyNp5W+BKzq/WGRHZ8K7ECgYEA6c8nV3IuhS4aMYAB
+        K4fkH5+YAZ1Ljl/+9zlcMC3B70tByU/daV4O7bCPe0yUHstNiWFB2sGkO98Mqmjx
+        AAbelqNBFsU10saE85kY5rn0tre0h+KN6PTqLXF7hZYNM4ph5f9dx5oqswAoaikO
+        bcPFlj0UoHSo7/U3+8UJwLOlCCkCgYEA0DYOtoFW5LcHIjVbb147t21MZbcTcjsD
+        6QJoQNwkOxd/jltzZAdkHy2ooCXLSkMkqLSuSib8MZC9HSXuKwQ5uJeOzEe2kdE3
+        reg1yhdJNHVCZjoyGMYZnOeRTXljawHi34Fp922InEPP/jz9YjKsXJnnLdbVdSQY
+        5AxYeTjaR3cCgYBBjfJi40HF14pCjLhHQz+j2jRdZ4PStHmhSXTekUXJ2Rjl372d
+        mGCpJhLkqDDzfV8NALbdJePtYXmEog3ISyTHqZhLURnpMf3+6tL/he3l+RXl75CI
+        W3r5KNNQPiUPaWJPgU0C9Oe57nZmZYKFJhnVKOUKpArl1KRQtAsq+3NvGQKBgQDD
+        jqJPBDgK5WVL2fWhKk7IP14MAuG+3nMTvPESSjG1VqK1oGtGvjJpnkbM8/J2M44Q
+        7nLsrqUcIKee4utJd9SG7cJvV8PAPVMgggNTZn+ZR7EvtuUqo5WW62Br9eFMth7S
+        cgiHHle6/W4zijEqtBFzgBHD2g3u0hKWzomigaVyjQKBgEi+2JK+KF6zP9QB60Bn
+        tcZZ0X49vUwPsAJ5SpFqfIdWzyQuySPTQyaseh4p6nqJHSEv9OUra1xM6g9CkzKB
+        ElhI0g8Gxgx1uP6rgeeMYJLWlG1O+IBOwTrGwVsNg04XAfOivoDt2PlKKbOJ5xpZ
+        gD/xcDwG8Hc1aZwkR128s0JG
+        -----END PRIVATE KEY-----
+    command:
+      - python
+      - -c
+      - |
+        import json, os, ssl, threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        lock = threading.Lock()
+
+        def refuse():
+            with lock:
+                if not os.path.exists("/tmp/refuse"):
+                    return False
+                lines = open("/tmp/refuse").readlines()
+                open("/tmp/refuse", "w").writelines(lines[1:])
+                return bool(lines)
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def reply(self, status, body):
+                body = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                texts = request["input"]
+                texts = [texts] if isinstance(texts, str) else texts
+                if self.path != "/serving-endpoints/gte/invocations":
+                    status = 404
+                elif os.path.exists("/tmp/deny"):
+                    status = 403
+                elif refuse():
+                    status = 429
+                else:
+                    status = 200 if len(texts) <= 150 else 400
+                with lock:
+                    open("/tmp/requests", "a").write(f"{status} {len(texts)}\n")
+                if status == 200:
+                    data = [{"object": "embedding", "index": i, "embedding": [float(len(t)), float(ord(t[0]))]} for i, t in enumerate(texts)]
+                    return self.reply(200, {"object": "list", "model": "gte", "data": data[::-1], "usage": {"prompt_tokens": 1, "total_tokens": 1}})
+                self.reply(status, {
+                    400: {"error_code": "BAD_REQUEST", "message": "Input embeddings size is too large, exceeding 150 limit for gte"},
+                    403: {"error_code": "PERMISSION_DENIED", "message": "The principal may not query the endpoint gte"},
+                    404: {"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "No such endpoint"},
+                    429: {"error_code": "REQUEST_LIMIT_EXCEEDED", "message": "REQUEST_LIMIT_EXCEEDED: Exceeded workspace rate limit for gte"},
+                }[status])
+
+        open("/tmp/cert.pem", "w").write(os.environ["CERTIFICATE"])
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain("/tmp/cert.pem")
+        server = ThreadingHTTPServer(("0.0.0.0", 8443), Handler)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.serve_forever()
+
+variants:
+  test-ca:
+    env: { SSL_CERT_FILE: '${script.dir}/../tls/spiced_root_cert.pem' }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: databricks-embeddings
+  embeddings:
+    - from: databricks:gte
+      name: gte
+      params:
+        databricks_endpoint: localhost:${sources.workspace.port.8443}
+        databricks_token: test
+  datasets:
+    - from: 'file://${sources.lake.path}/docs/'
+      name: docs
+      params: { file_format: parquet }
+      acceleration: { enabled: true, engine: cayenne }
+      columns:
+        - name: Body
+          embeddings: [{ from: gte, row_id: [Id] }]
+
+steps:
+  - generate:
+      lake:
+        table: docs
+        rows: 1000
+        seed: 7
+        primary-key: Id
+        columns:
+          - { name: Id, sequence: 1 }
+          - { name: Body, text: [5, 40] }
+  - start: { ready: false }
+  - query: >
+      SELECT count(*) AS n, count("Body_embedding") AS embedded,
+             count(*) FILTER (WHERE array_element("Body_embedding", 1) = character_length("Body")
+                                AND array_element("Body_embedding", 2) = ascii("Body")) AS own_vector
+      FROM docs
+    eventually: 60s
+    expect: { rows: [['1000', '1000', '1000']] }
+  # The dataset's rows, apart from the single texts of the load checks.
+  - source-query: { workspace: grep -vc ' 1$' /tmp/requests }
+    expect: { rows: [['7']] }
+
+  # Other texts, which no cache holds. The endpoint refuses its next three requests.
+  - generate:
+      lake:
+        table: docs
+        rows: 1000
+        seed: 8
+        mode: replace
+        primary-key: Id
+        columns:
+          - { name: Id, sequence: 5001 }
+          - { name: Body, text: [5, 40] }
+  - source-exec: { workspace: 'printf "x\nx\nx\n" > /tmp/refuse' }
+  - refresh: docs
+  - query: >
+      SELECT min("Id") AS first, count(*) FILTER (WHERE array_element("Body_embedding", 1) = character_length("Body")
+                                AND array_element("Body_embedding", 2) = ascii("Body")) AS own_vector
+      FROM docs
+    expect: { rows: [['5001', '1000']] }
+  - source-query: { workspace: grep -c '^429' /tmp/requests }
+    expect: { rows: [['3']] }
+
+  - source-exec: { workspace: 'touch /tmp/deny' }
+  - query: SELECT embed("Body", 'gte') AS v FROM docs WHERE "Id" = 5001
+    expect-error: The principal may not query the endpoint gte
+  - source-query: { workspace: grep -c '^403' /tmp/requests }
+    expect: { rows: [['1']] }
+
+  - assert-log: { lacks: ['Failed to load data for dataset docs', 'exceeding 150 limit'] }

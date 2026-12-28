@@ -51,7 +51,7 @@ pub(crate) const TEXT_EMBED_3_SMALL: &str = "text-embedding-3-small";
 
 pub const DEFAULT_EMBEDDING_MODEL: &str = TEXT_EMBED_3_SMALL;
 
-fn default_retry_strategy() -> FibonacciBackoff {
+pub(crate) fn default_retry_strategy() -> FibonacciBackoff {
     FibonacciBackoffBuilder::new().max_retries(Some(10)).build()
 }
 
@@ -174,93 +174,20 @@ impl<C: Config + Sync + Send + Debug + Clone> Embed for OpenaiEmbed<C> {
     }
 
     async fn embed(&self, input: EmbeddingInput) -> EmbedResult<Arc<Vec<Vec<f32>>>> {
-        // Batch requests to match OpenAI API limits: max_tokens_per_request and max array size.
-        let embed_batches: Vec<EmbeddingInput> = chunk_embedding_input(&input);
-        tracing::trace!(
-            "OpenAI embedding input split into {} batches",
-            embed_batches.len()
-        );
-
-        let request_batches_result: EmbedResult<Vec<CreateEmbeddingRequest>> = embed_batches
-            .into_iter()
-            .map(|batch| {
-                CreateEmbeddingRequestArgs::default()
-                    .model(self.inner.model.clone())
-                    .input(batch)
-                    .build()
-                    .boxed()
-                    .map_err(|source| EmbedError::FailedToPrepareInput { source })
-            })
-            .collect();
-
-        let client_ref = Arc::new(self.inner.client.clone());
-
-        let embed_futures: Vec<_> = request_batches_result?
-            .into_iter()
-            .map(|req| {
-                let retry_strategy = self.retry_strategy.clone();
-                let client = Arc::clone(&client_ref);
-                let rate_controller = Arc::clone(&self.rate_controller);
-                async move {
-                    retry(retry_strategy, async || {
-                        if let Some(cached) = self.get_cached_embed((&req).into()).await
-                            && let CachedEmbeddingResult::Vector(vectors) = cached.as_ref() {
-                                return Ok(std::sync::Arc::clone(vectors));
-                            }
-
-                        let permit = rate_controller.acquire().await.context(FailedToAcquireRateControllerPermitSnafu)?;
-                        let start = Instant::now();
-
-                        let data = client.embeddings().create_float(req.clone()).await
-                            .map(|resp| {
-                                let end = Instant::now();
-                                drop(permit);
-                                tracing::trace!("OpenAI embedding request completed in {:?}", end - start);
-                                resp.data
-                            })
-                            .map_err(|err| {
-                                if is_retriable_error(&err) {
-                                    tracing::debug!(
-                                        "OpenAI embedding model encountered a retriable server error: {err}. Backing off and retrying..."
-                                    );
-
-                                    if is_throttling_error(&err) {
-                                        return RetryError::transient(EmbedError::RateLimited { source: err.into() });
-                                    }
-
-                                    return RetryError::transient(EmbedError::FailedToCreateEmbedding { source: err.into() });
-                                }
-                                tracing::debug!(
-                                    "OpenAI embedding model encountered a non-retriable server error: {err}"
-                                );
-                                RetryError::permanent(EmbedError::FailedToCreateEmbedding { source: err.into() })
-                            })?;
-
-                        let embeddings = std::sync::Arc::new(vectors_in_input_order(data).map_err(RetryError::permanent)?);
-                        self.put_cached_embed((&req).into(), CachedEmbeddingResult::Vector(std::sync::Arc::clone(&embeddings))).await;
-
-                        Ok(embeddings)
-                    })
-                    .await
-                }
-            })
-            .collect();
-
-        let batches = try_join_all(embed_futures).await?;
-        // A single batch is handed back as-is so the shared handle survives.
-        // `try_from` gives the element back by value on the one-element case
-        // and returns the vector otherwise, so no `expect` is needed.
-        let batches = match <[_; 1]>::try_from(batches) {
-            Ok([single]) => return Ok(single),
-            Err(batches) => batches,
-        };
-        // Each batch that is not shared with the cache is moved out of its
-        // `Arc` rather than copied vector by vector.
-        let combined: Vec<Vec<f32>> = batches
-            .into_iter()
-            .flat_map(std::sync::Arc::unwrap_or_clone)
-            .collect();
-        Ok(std::sync::Arc::new(combined))
+        let client = Arc::new(self.inner.client.clone());
+        embed_in_batches(
+            self,
+            &input,
+            &self.inner.model,
+            MAX_BATCH_SIZE,
+            &self.retry_strategy,
+            &self.rate_controller,
+            |req| {
+                let client = Arc::clone(&client);
+                async move { Ok(client.embeddings().create_float(req).await?.data) }
+            },
+        )
+        .await
     }
 
     fn size(&self) -> i32 {
@@ -284,6 +211,95 @@ impl<C: Config + Sync + Send + Debug + Clone> Embed for OpenaiEmbed<C> {
             )),
         }
     }
+}
+
+/// Embeds `input` with `send`, in requests of at most `max_batch_size` inputs and
+/// [`MAX_BATCH_STR_BYTES`] of text. A request whose refusal can clear by itself is sent again.
+/// `embed` holds the cache each request's vectors are kept in.
+pub(crate) async fn embed_in_batches<E, S, F>(
+    embed: &E,
+    input: &EmbeddingInput,
+    model: &str,
+    max_batch_size: usize,
+    retry_strategy: &FibonacciBackoff,
+    rate_controller: &Arc<RateController>,
+    send: S,
+) -> EmbedResult<Arc<Vec<Vec<f32>>>>
+where
+    E: Embed + ?Sized,
+    S: Fn(CreateEmbeddingRequest) -> F + Send + Sync,
+    F: Future<Output = Result<Vec<Embedding>, OpenAIError>> + Send,
+{
+    let embed_batches = chunk_embedding_input(input, max_batch_size);
+    tracing::trace!("Embedding input split into {} batches", embed_batches.len());
+
+    let requests: Vec<CreateEmbeddingRequest> = embed_batches
+        .into_iter()
+        .map(|batch| {
+            CreateEmbeddingRequestArgs::default()
+                .model(model)
+                .input(batch)
+                .build()
+                .boxed()
+                .map_err(|source| EmbedError::FailedToPrepareInput { source })
+        })
+        .collect::<EmbedResult<_>>()?;
+
+    let send = &send;
+    let embed_futures = requests.into_iter().map(|req| async move {
+        retry(retry_strategy.clone(), async || {
+            if let Some(cached) = embed.get_cached_embed((&req).into()).await
+                && let CachedEmbeddingResult::Vector(vectors) = cached.as_ref()
+            {
+                return Ok(Arc::clone(vectors));
+            }
+
+            let permit = rate_controller
+                .acquire()
+                .await
+                .context(FailedToAcquireRateControllerPermitSnafu)?;
+            let start = Instant::now();
+            let data = send(req.clone()).await.map_err(|err| {
+                if !is_retriable_error(&err) {
+                    tracing::debug!("Embedding request failed with a permanent error: {err}");
+                    return RetryError::permanent(EmbedError::FailedToCreateEmbedding {
+                        source: err.into(),
+                    });
+                }
+                tracing::debug!("Embedding request failed, and is sent again after a wait: {err}");
+                RetryError::transient(if is_throttling_error(&err) {
+                    EmbedError::RateLimited { source: err.into() }
+                } else {
+                    EmbedError::FailedToCreateEmbedding { source: err.into() }
+                })
+            })?;
+            drop(permit);
+            tracing::trace!("Embedding request completed in {:?}", start.elapsed());
+
+            let embeddings = Arc::new(vectors_in_input_order(data).map_err(RetryError::permanent)?);
+            embed
+                .put_cached_embed(
+                    (&req).into(),
+                    CachedEmbeddingResult::Vector(Arc::clone(&embeddings)),
+                )
+                .await;
+            Ok(embeddings)
+        })
+        .await
+    });
+
+    let batches = try_join_all(embed_futures).await?;
+    // A single batch is handed back as-is so the shared handle survives.
+    // `try_from` gives the element back by value on the one-element case
+    // and returns the vector otherwise, so no `expect` is needed.
+    let batches = match <[_; 1]>::try_from(batches) {
+        Ok([single]) => return Ok(single),
+        Err(batches) => batches,
+    };
+    // Each batch that is not shared with the cache is moved out of its
+    // `Arc` rather than copied vector by vector.
+    let combined: Vec<Vec<f32>> = batches.into_iter().flat_map(Arc::unwrap_or_clone).collect();
+    Ok(Arc::new(combined))
 }
 
 /// The vectors of one response, in the order of the texts they embed.
@@ -405,7 +421,7 @@ const MAX_BATCH_SIZE: usize = 256; // set from https://github.com/spiceai/spicea
 /// Chunks embedding input to batches to be `OpenAI` API compliant: `<https://platform.openai.com/docs/api-reference/embeddings/create>`
 ///  - "any array must be 2048 dimensions or less"
 ///  - "maximum of 300,000 tokens summed across all inputs in a single request"
-fn chunk_embedding_input(input: &EmbeddingInput) -> Vec<EmbeddingInput> {
+fn chunk_embedding_input(input: &EmbeddingInput, max_batch_size: usize) -> Vec<EmbeddingInput> {
     match input {
         EmbeddingInput::StringArray(items) => {
             let mut batches = Vec::new();
@@ -415,7 +431,7 @@ fn chunk_embedding_input(input: &EmbeddingInput) -> Vec<EmbeddingInput> {
             for str in items {
                 let str_bytes = str.len(); // `len` returns the length in bytes
                 if (!curr_batch.is_empty())
-                    && (curr_batch.len() >= MAX_BATCH_SIZE
+                    && (curr_batch.len() >= max_batch_size
                         || curr_str_bytes + str_bytes > MAX_BATCH_STR_BYTES)
                 {
                     batches.push(EmbeddingInput::StringArray(curr_batch));
@@ -433,7 +449,7 @@ fn chunk_embedding_input(input: &EmbeddingInput) -> Vec<EmbeddingInput> {
             batches
         }
         EmbeddingInput::ArrayOfIntegerArray(arr) => arr
-            .chunks(MAX_BATCH_SIZE)
+            .chunks(max_batch_size)
             .map(|chunk| EmbeddingInput::ArrayOfIntegerArray(chunk.to_vec()))
             .collect(),
         _ => vec![input.clone()],
@@ -630,7 +646,7 @@ mod tests {
     #[test]
     fn test_chunk_embedding_input_single_batch() {
         let input = EmbeddingInput::StringArray(vec!["short".to_string(); 10]);
-        let batches = chunk_embedding_input(&input);
+        let batches = chunk_embedding_input(&input, MAX_BATCH_SIZE);
 
         assert_eq!(batches.len(), 1);
         if let EmbeddingInput::StringArray(strings) = &batches[0] {
@@ -643,7 +659,7 @@ mod tests {
     #[test]
     fn test_chunk_embedding_input_breaks_max_batch_size() {
         let input = EmbeddingInput::StringArray(vec!["test".to_string(); 2048]);
-        let batches = chunk_embedding_input(&input);
+        let batches = chunk_embedding_input(&input, MAX_BATCH_SIZE);
 
         // Should break into multiple batches due to MAX_BATCH_SIZE (256)
         assert_eq!(batches.len(), 8);
@@ -667,7 +683,7 @@ mod tests {
         // 256 chunks each 1900 characters = 486,400 bytes
         // MAX_BATCH_STR_BYTES is 512 KiB, so this should fit in one batch
         let input = EmbeddingInput::StringArray(vec!["a".repeat(1900); 256]);
-        let batches = chunk_embedding_input(&input);
+        let batches = chunk_embedding_input(&input, MAX_BATCH_SIZE);
 
         assert_eq!(batches.len(), 1);
         if let EmbeddingInput::StringArray(strings) = &batches[0] {
@@ -682,7 +698,7 @@ mod tests {
         // 256 chunks each 5859 ASCII characters = 1,499,904 bytes
         // MAX_BATCH_STR_BYTES is 512 KiB, so this should break into multiple batches
         let input = EmbeddingInput::StringArray(vec!["a".repeat(5859); 256]);
-        let batches = chunk_embedding_input(&input);
+        let batches = chunk_embedding_input(&input, MAX_BATCH_SIZE);
 
         // Should break into 3 batches due to exceeding MAX_BATCH_STR_BYTES
         assert_eq!(batches.len(), 3);
@@ -706,7 +722,7 @@ mod tests {
         // 256 chunks each 1500 characters using multi-byte UTF-8 character (中)
         // 中 is 3 bytes * 1500 * 256 = 1,152,000 bytes (over MAX_BATCH_STR_BYTES, should split)
         let input = EmbeddingInput::StringArray(vec!["中".repeat(1500); 256]);
-        let batches = chunk_embedding_input(&input);
+        let batches = chunk_embedding_input(&input, MAX_BATCH_SIZE);
 
         // Should break into 3 batches due to exceeding MAX_BATCH_STR_BYTES
         assert_eq!(batches.len(), 3);
@@ -729,7 +745,7 @@ mod tests {
     fn test_chunk_embedding_input_integer_array() {
         let large_array = vec![vec![1, 2, 3]; 3000];
         let input = EmbeddingInput::ArrayOfIntegerArray(large_array);
-        let batches = chunk_embedding_input(&input);
+        let batches = chunk_embedding_input(&input, MAX_BATCH_SIZE);
 
         // Should break into chunks of MAX_BATCH_SIZE (256)
         assert!(batches.len() > 1);
@@ -751,7 +767,7 @@ mod tests {
     #[test]
     fn test_chunk_embedding_input_single_string() {
         let input = EmbeddingInput::String("test".to_string());
-        let batches = chunk_embedding_input(&input);
+        let batches = chunk_embedding_input(&input, MAX_BATCH_SIZE);
 
         // Single string should remain as-is
         assert_eq!(batches.len(), 1);
