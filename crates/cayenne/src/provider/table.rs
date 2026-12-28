@@ -16121,13 +16121,17 @@ impl CayenneTableProvider {
         let store = Arc::clone(&self.require_object_store()?.store);
         let table_root = ObjectStorePath::from(self.snapshot_root_key_prefix()?);
         let headers = self.context.full_text_index().run_headers();
+        let text_search = self
+            .full_text_write()
+            .map(|write| write.search_config().text_search)
+            .unwrap_or_default();
         let mut covered = Vec::with_capacity(runs.len());
         for (index_key, run_name, size_bytes) in runs {
             let run = cayenne_text_search::query::RunObject {
                 path: cayenne_text_search::object_path(&table_root, &index_key, &run_name),
                 size_bytes,
             };
-            match headers.read(store.as_ref(), &run).await {
+            match headers.read(store.as_ref(), &run, &text_search).await {
                 Ok(header) => {
                     if let Some(covers) = cayenne_metastore_actions::state::RunCoverage::new(
                         header.files().iter().map(|file| file.name.to_string()),
@@ -35056,6 +35060,10 @@ impl CayenneTableProvider {
             .collect();
         let store = Arc::clone(&self.require_object_store()?.store);
         let headers = self.context.full_text_index().run_headers();
+        let text_search = self
+            .full_text_write()
+            .map(|write| write.search_config().text_search)
+            .unwrap_or_default();
         let mut found: Vec<(
             &str,
             &str,
@@ -35088,7 +35096,7 @@ impl CayenneTableProvider {
                 size_bytes: meta.size,
             };
             // A header that cannot be read now is tried again by the next sweep.
-            let Ok(header) = headers.read(store.as_ref(), &run).await else {
+            let Ok(header) = headers.read(store.as_ref(), &run, &text_search).await else {
                 continue;
             };
             let Some(covers) = cayenne_metastore_actions::state::RunCoverage::new(
@@ -45280,7 +45288,7 @@ impl CayenneTableProvider {
             .stage_observed_full_text_runs(config, snapshot_id, snapshot_id, &files)
             .await
         {
-            Ok(runs) => Ok(runs.into_iter().map(|run| run.record).collect()),
+            Ok(runs) => Ok(runs.into_iter().map(|run| run.run).collect()),
             Err(error) => {
                 self.cleanup_failed_compaction_snapshot(snapshot_id).await;
                 Err(error)
