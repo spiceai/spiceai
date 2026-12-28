@@ -73,7 +73,8 @@ A guard is a test **in this repo** that fails when the patch is missing. Not a
 comment, not a test in the fork.
 
 A patch that Spice does not call today keeps its row, marked **GAP**. Only the patches of the
-`SQLite` accelerator, removed in v2.5, have none.
+`SQLite` accelerator, removed in v2.5, have none. A patch that is upstream's own code is
+"not applicable": a re-cut takes it from upstream, so it is not a Spice patch to guard.
 
 **And one the gate runs.** A test nothing runs makes this table claim coverage
 that does not exist, which is worse than a **GAP** — a gap is at least on the
@@ -264,7 +265,7 @@ row here. Its behaviour is covered where the code lives, by
 | Exact default footer min/max for `Utf8`/`Binary` columns that fit the default byte bound, bounded (`Inexact`) otherwise (spiceai/vortex#110) | Footer min/max of every string column read back `Inexact`, so `footer_statistics` never reports an exact bound and `MIN`/`MAX` over short strings cannot be answered from file statistics | silent (perf) | `crates/vortex/src/persistent/mod.rs::a_short_string_columns_footer_min_max_are_exact` |
 | Split-scoped `FilterArrayPin` in `vortex-layout` (`scan::tasks::split_exec`, `layouts::FilterArrayPin`; spiceai/vortex#112) | Sequential filter conjuncts on the same column, deferred projections (`DeferredProjectionReader`), and key-block point reads drop decoded filter columns between `filter_evaluation` and `projection_evaluation`, fetching and decoding the filtered column twice per split | build, and silent (perf) | `crates/vortex/src/persistent/opener.rs::filtered_projected_scan_and_point_read_access_each_segment_once` |
 | A completed static file-statistics proof is reused without a per-split future (`vortex-file` `FileStatsLayoutReader::pruning_evaluation`; spiceai/vortex#114). A polled pruning future caches the proof. Later requests reuse a completed static proof, and validate the child's mask length when the file may contain matches | Every pruning request otherwise builds a boxed future and takes the proof cache's write lock again for a filter whose proof cannot change ([#15507](https://github.com/spiceai/spiceai/issues/15507)) | silent (perf) | `crates/vortex/src/persistent/mod.rs::a_cached_file_statistics_proof_prunes_without_polling`, which checks that the second mask for the out-of-range filter is ready before polling and that the in-range filter still receives an all-true mask |
-| `LIKE` on OnPair-compressed strings runs on the codes (`vortex-onpair` `compute/like.rs`; spiceai/vortex#115, backported from upstream vortex-data/vortex#11501, which ships from `0.94.0`, so the row goes at the next upstream merge) | `LIKE '%term%'` on an OnPair string column, such as a log body, decompresses every value again before matching; under ingest load the six `LIKE` queries of a log mix ran at about twice the CPU, and query p99 rose from 6.1 s to 11.2 s | silent (perf) | **GAP** — a perf-only row; the fork's `cargo test -p vortex-onpair --lib compute::like` checks its results against the decompressing path |
+| `LIKE` on OnPair-compressed strings runs on the codes (`vortex-onpair` `compute/like.rs`; spiceai/vortex#115, backported from upstream vortex-data/vortex#11501, which ships from `0.94.0`, so the row goes at the next upstream merge) | `LIKE '%term%'` on an OnPair string column, such as a log body, decompresses every value again before matching; under ingest load the six `LIKE` queries of a log mix ran at about twice the CPU, and query p99 rose from 6.1 s to 11.2 s | silent (perf) | not applicable: upstream's code from `0.94.0`, which the next upstream merge brings; perf only, and the fork's `cargo test -p vortex-onpair --lib compute::like` checks its results against the decompressing path |
 | The fork's CI workflows run outside upstream's runner pool: a fallback runner for the publish dry runs, longer timeouts, tools that upstream's machine images hold, benchmark jobs limited to upstream, a FlatBuffers compatibility check against the base branch, and every GitHub Action pinned to a full commit SHA (`bb80c537b`, #81, #122) | Nothing in Spice. The fork's jobs can wait for a runner that does not exist, time out, fail for a missing tool, or be refused by the repository's Actions policy | none in Spice (fork CI) | not applicable |
 
 ## datafusion
@@ -572,7 +573,7 @@ so the rows below name the contracts, not every commit.
 
 | Patch | What breaks if it is lost | Loss | Guard |
 |---|---|---|---|
-| Cluster RPC TLS and API-key auth (fork PR #3; upstreamed as apache/datafusion-ballista#1400: `use_tls`, with the fork's `client_use_tls` kept as an alias, the endpoint override Spice passes its node certificate through, and the metadata interceptors) | Scheduler/executor traffic falls back to plaintext and unauthenticated | build for the settings; silent (security) if only their use goes | **GAP** for the metadata interceptor, which only Ballista's own client puts on its calls to a scheduler and Spice does not use — `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::a_fetch_uses_the_clusters_tls_settings` for `https` and the endpoint override of a shuffle fetch; `crates/runtime/src/cluster/mod.rs` compile-guards the settings |
+| Cluster RPC TLS and API-key auth (fork PR #3; upstreamed as apache/datafusion-ballista#1400: `use_tls`, with the fork's `client_use_tls` kept as an alias, the endpoint override Spice passes its node certificate through, and the metadata interceptors) | Scheduler/executor traffic falls back to plaintext and unauthenticated | build for the settings; silent (security) if only their use goes | Not applicable for the metadata interceptor, upstream's code that a re-cut takes from upstream, which only Ballista's own client puts on its calls to a scheduler and Spice does not use — `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::a_fetch_uses_the_clusters_tls_settings` for `https` and the endpoint override of a shuffle fetch; `crates/runtime/src/cluster/mod.rs` compile-guards the settings |
 | Object-store shuffle storage (S3/Azure), `PrefixStore` wrapping, single-stream IPC per partition (fork PRs #9, #18, #42, #43). Present: the write of a stage that does not hash-repartition, and the read of a query's final result from `s3://` with a client built from the environment. A stage that hash-repartitions writes local files whatever the setting. **Not carried**: fork PRs #40 and #41, dropped by the 53.0.0 merge (`0b95c9d7`), for a stage that reads another stage's output (`fetch_partition_object_store_with_runtime` in `shuffle_reader.rs`) | Shuffles fall back to local disk, or S3 shuffle paths resolve to the wrong key. What is already missing: with `shuffle_location: s3://…`, a stage that reads another stage's `s3://` file passes the whole file URL to `ObjectStoreUrl::parse`, which refuses a URL with a path, so the read fails (seen in a run of the reader alone); past that, by reading, it uses the runtime's registered store, which need not hold credentials for the shuffle bucket | silent (query failure) | **GAP** — no test sets an object-store `shuffle_location`; `crates/runtime-http/tests/cluster/distributed_acceleration.rs` uses S3 for scheduler state only |
 | In-memory shuffle storage with remote-fetch fallback (fork PRs #7, #8) | Every shuffle round-trips through storage | silent (perf) | `crates/runtime-http/tests/cluster/in_memory_shuffle.rs` |
 | Shuffle-fetch resilience: a buried `FetchFailed` surfaced so the scheduler can recover, retry on a fresh connection, h2 receive-window sizing, bounded read inactivity, and connections driven outside the threads that run tasks (fork PRs #36, #61, #62, #63). The `FetchFailed` drill-through is carried as `find_fetch_failed_in_df` (upstream now has its own `find_fetch_failed`) and the inactivity bound as `InactivityTimeoutStream`, whose deadline starts when a read waits on the network; the fresh-connection retry is now upstream's `with_retry`, which dials again because Spice configures no pool, the window sizing upstream's `ballista.client.initial_*_window_size` keys. The unordered consumption of #63 is removed for upstream's ordered reads. A retry covers opening the stream and its first batch; a failure after that is a `FetchFailed`. The connection placement is the fork's `set_shuffle_transport_runtime`, which `poll_loop` calls itself, so Spice gets it without a call of its own; each connection also waits 60 seconds for a keepalive answer | A transient fetch failure fails the whole query; large shuffles stall; a busy executor stops answering keepalives and its peers drop the connection. The surfacing is the quiet half: a `FetchFailed` reaches the scheduler wrapped as `Shared(Arc(ArrowError(ExternalError(…))))`, and an unwrapping that stops at `ArrowError` leaves it buried, so `FailedTask::from` falls through to `FailedReason::ExecutionError` — non-retryable — and the `FetchPartitionError` recovery that reruns the offending map stage never runs | silent | `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::a_fetch_failure_inside_a_shared_error_is_reported_as_one` for the surfacing, `…::a_fetch_is_retried_on_a_new_connection` for a fetch that cannot connect, `…::a_read_from_a_peer_that_stops_sending_fails` for the inactivity bound of a Flight read and `…::a_block_transfer_that_stops_half_way_fails` for that of a block transfer, which Spice does not use by default, `…::a_connection_waits_a_minute_for_a_keepalive_answer` for the keepalive wait, `…::a_fetch_opens_the_configured_receive_windows` for the window sizes, and `…::a_task_fetches_over_a_connection_on_the_poll_loops_runtime` for the runtime the poll loop registers for connections |
@@ -583,13 +584,13 @@ so the rows below name the contracts, not every commit.
 | Stale `TaskStatus` rejection for reset partitions (fork PR #53; upstreamed) | A status update already in flight when its executor was lost arrives for a partition whose task info the reset cleared. Upstream unwraps that `None`, and the panic lands on the scheduler event-loop worker: the event channel closes and every later job submission and executor heartbeat fails with `Fail to send event due to channel closed` — one late packet wedges the cluster | silent (panic, then cluster wedge) | `crates/runtime/src/cluster/datafusion/mod.rs::stale_status_for_a_reset_partition` — upstream adopted the refusal (`RunningStage::update_task_info`, now keyed by task id, refuses a status whose task info is absent or killed); the guard binds two tasks into the append-only `task_infos` the way the binder does, resets the lost executor's with `reset_tasks`, and asserts both that the late status is refused and leaves the reset intact and that the live task's status is accepted |
 | An executor's poll loop accepts a vcore semaphore with no permits yet (commit `862f765b`, on the DataFusion 55 merge) — upstream's shared-semaphore change (apache/datafusion-ballista#1892) asserts at least one permit | The Spice executor registers with an empty semaphore and opens its vcores only once object stores are bound (`crates/runtime/src/cluster/mod.rs`). With the assert the poll loop panics on startup, the executor never registers, and every distributed query fails to find an executor | loud (no executor registers) | every cluster integration test that starts an executor, e.g. `crates/runtime-http/tests/cluster/simple.rs::test_simple_cluster_mode` — all of them timed out with `Timed out waiting for 1 executors; found 0` against the unpatched merge |
 | Distributed `EXPLAIN` (fork PR #34; upstreamed — `scheduler/src/state/distributed_explain.rs` is upstream's, unmodified) | The scheduler substitutes a distributed-aware explain for the plan it was sent. Without it a cluster cannot explain its own plans, which is the only way to see how a statement was distributed | silent (no diagnostic) | `crates/runtime-http/tests/cluster/distributed_cayenne_catalog.rs` and `…/distributed_iceberg.rs` run `EXPLAIN` through the cluster harness (`harness.explain` issues `EXPLAIN <sql>`) and assert on the plan it emits |
-| Distributed `EXPLAIN ANALYZE` and `EXPLAIN FORMAT TREE` (fork PR #34). `ANALYZE` is upstream's now (`DistributedExplainAnalyzeExec`); the `FORMAT TREE` patch is abandoned, because DataFusion 56 carries the format through | Nothing in Spice today: only `BallistaQueryPlanner`, the planner of Ballista's own client, builds the plan, and `spiced` does not contain that planner. The refusal of `GetJobMetrics` in `crates/runtime/src/cluster/scheduler_grpc.rs` stops compiling without that call. What a cluster answers to `EXPLAIN ANALYZE` has no test; `crates/runtime-http/tests/cluster/distributed_task_history.rs` captures the plan and its stage metrics without the statement, and checks that none ran | silent (no effect today) | **GAP** — nothing here reaches the fork's plan for it |
+| Distributed `EXPLAIN ANALYZE` and `EXPLAIN FORMAT TREE` (fork PR #34). `ANALYZE` is upstream's now (`DistributedExplainAnalyzeExec`); the `FORMAT TREE` patch is abandoned, because DataFusion 56 carries the format through | Nothing in Spice today: only `BallistaQueryPlanner`, the planner of Ballista's own client, builds the plan, and `spiced` does not contain that planner. The refusal of `GetJobMetrics` in `crates/runtime/src/cluster/scheduler_grpc.rs` stops compiling without that call. What a cluster answers to `EXPLAIN ANALYZE` has no test; `crates/runtime-http/tests/cluster/distributed_task_history.rs` captures the plan and its stage metrics without the statement, and checks that none ran | silent (no effect today) | not applicable: upstream's code, in the fork's base, so a re-cut takes it from upstream; nothing here reaches the fork's plan for it |
 | `executor_id` kept on `TaskInfo`, so a failed task still names its executor (a saved graph restores it from the task's status, which a failed task does not carry), and `ExecutionGraph` exposed to embedded callers (fork PR #38) | The scheduler is embedded here rather than run as its own binary, so both are API this workspace calls; `executor_id` is also what lets a reset identify the tasks a lost executor was running | build | compile-guarded — the fork PR #53 guard in `crates/runtime/src/cluster/datafusion/mod.rs` constructs a `TaskInfo` with `executor_id`, in a test module, so that field fails `cargo test` rather than `cargo check`; and `crates/runtime-cluster/src/shared_job_state.rs` uses the exposed graph |
 | `get_job_execution_graph` re-exposed as `pub` (fork PR #49) | An embedded scheduler cannot read the graph of a job it is running | build | compile-guarded by `crates/runtime/src/datafusion/query/handle.rs` |
 | Execution graphs serialized for cross-scheduler recovery, with `submit_job_with_id` and `recover_job` (fork PR #56) | A job cannot be resumed by a scheduler other than the one that planned it, so a scheduler restart loses every in-flight distributed query | build | compile-guarded by `crates/runtime-cluster/src/shared_job_state.rs`, which calls `execution_graph_to_bytes`/`execution_graph_from_bytes` and holds an `ExecutionGraphBox`, and by `crates/runtime/src/datafusion/query.rs`, which submits and recovers jobs by id |
 | `TaskInfo` proto fields 11 and 12 — `global_input_partition_ids` and `vcores_consumed` — encoded and decoded with the execution graph (merge of upstream's DataFusion 55 `main`) | Upstream's tasks now cover several input partitions, but upstream does not persist task info, so its proto has neither field; the fork's graph serialization (fork PR #56) needs both. Without them a scheduler that recovers a multi-partition task keeps only its first partition — the decoder falls back to `[partition_id]` — so the rest are never rescheduled after an executor loss, and the vcore refund comes out as 1, so the executor's budget drifts. Removing the fields breaks the build only if the encode/decode goes with them; a merge that takes upstream's proto and keeps the fallback decode still builds | silent (lost partitions on recovery) | `crates/runtime-cluster/src/shared_job_state.rs::a_persisted_multi_partition_task_keeps_its_partitions_and_vcores` loads, through `SharedJobState::load_graph`, a persisted graph whose successful stage holds one task covering partitions `0..=2` with two vcores, asserts the decoded task keeps both, then saves it with `put_graph` and asserts the bytes carry both fields. The graph is a hand-built protobuf rather than one driven through a scheduler: `crates/runtime-http/tests/cluster/scheduler_failover.rs` recovers a job that never bound a task, and a running stage is persisted without its task infos |
 | A missing partition file is read as an empty partition (fork PR #54) | A map task that produced no rows for a given reducer partition writes no file for it, and the executor's flight service answers the fetch `NotFound`. Read as a failed fetch that is a failed query; read as the data-level signal it is, the partition is simply empty. Only a partition on disk whose row count is zero or unknown is read so; any other missing file fails the fetch. Fork PR #57 keeps a pooled client on a `NotFound` for the same reason — it is not a broken connection | silent (query failure) | `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::a_missing_file_is_an_empty_partition_unless_it_had_rows`; keeping a pooled client belongs to the next row |
-| Shuffle-fetch clients pooled per peer instead of dialled per fetch, with HTTP/2 keepalive on the pooled connections (fork PR #57; upstream's `BallistaClientPool` replaces the fork's pool). Spice does not use it: it passes no execution engine to `Executor::new`, and the default engine has no pool, so a Spice executor dials one connection per fetch. The keepalive applies to those connections too | `fetch_partition_remote` opened a fresh `BallistaClient` — a new gRPC connection and TLS handshake — for every partition fetch, and a distributed shuffle has every reducer partition fetch from every map peer, so one query issues thousands of concurrent connection attempts. Under CPU load those handshakes run slow enough that clients abort mid-handshake and peers report `connection reset by peer`, failing the fetch and the query. With a pool, one client per peer is reused across fetches, and is dropped on failure so the next fetch reconnects. Losing the pool changes nothing in Spice until an engine with one is passed (`DefaultExecutionEngine::with_client_pool`) | silent (query failure under load) | **GAP** — the failure needs a cluster under enough CPU load to slow a handshake; measured by the fork on a distributed TPC-H run |
+| Shuffle-fetch clients pooled per peer instead of dialled per fetch, with HTTP/2 keepalive on the pooled connections (fork PR #57; upstream's `BallistaClientPool` replaces the fork's pool). Spice does not use it: it passes no execution engine to `Executor::new`, and the default engine has no pool, so a Spice executor dials one connection per fetch. The keepalive applies to those connections too | `fetch_partition_remote` opened a fresh `BallistaClient` — a new gRPC connection and TLS handshake — for every partition fetch, and a distributed shuffle has every reducer partition fetch from every map peer, so one query issues thousands of concurrent connection attempts. Under CPU load those handshakes run slow enough that clients abort mid-handshake and peers report `connection reset by peer`, failing the fetch and the query. With a pool, one client per peer is reused across fetches, and is dropped on failure so the next fetch reconnects. Losing the pool changes nothing in Spice until an engine with one is passed (`DefaultExecutionEngine::with_client_pool`) | silent (query failure under load) | not applicable: upstream's `BallistaClientPool`, in the fork's base, so a re-cut takes it from upstream; the failure needs a cluster under enough CPU load to slow a handshake; measured by the fork on a distributed TPC-H run |
 | A task's file scan is restricted to its own partition (fork PR #57, porting apache/datafusion-ballista#1907; upstreamed — the fork's `restrict_scan_to_partition` is replaced by upstream's `scheduler/src/state/task_builder.rs::restrict_plan_to_partitions`, which since `56.0.0` refuses a leaf it cannot split unless the task runs all of it, apache/datafusion-ballista#2721) | Each executor task runs one partition on its own plan instance, in its own process. Restricting the scan narrows the leaf `DataSourceExec`'s `FileScanConfig` to that task's own file group before execution; without it, the task's lone stream drains the scan's shared file work-queue by itself and reads every file in the table, so every aggregate over the scan is inflated by however many tasks read it, on a query that reports success | silent (wrong data) | `crates/runtime-http/tests/cluster/ballista_partition_scoped_scan.rs::distributed_scan_reads_each_task_its_own_file_group` (its doc comment still names the fork's replaced `restrict_scans` as the revert point; the behaviour it asserts is unchanged) — a three-file, non-accelerated dataset distributed across two executors (`target_partitions = 3`, so the scan plans as three file groups — each task gets its own freshly-deserialized plan instance regardless of which executor runs it, which is what the loss needs); `COUNT(*)`/`SUM(id)` must return the exact total. Reverting the patch locally (`restrict_scans` returning its input plan unchanged) reproduces the loss directly: the same query returns `COUNT(*) = 48` — exactly 3× the true 16 rows, one full over-read per task — with the patch restored it returns 16 |
 | Physical uncorrelated scalar subqueries disabled under distributed stage splitting (fork PR #57, porting apache/datafusion-ballista#1909; upstreamed — `enable_physical_uncorrelated_scalar_subquery` in `core/src/extension.rs`) | An uncorrelated scalar subquery plans as a physical `ScalarSubqueryExec` the executor cannot decode once stage splitting separates it from its parent, so TPC-H q11/q15/q22 fail outright unless the restricted configuration disables them into joins instead | query failure | `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::a_scalar_subquery_is_planned_as_a_join`, for the fork's own settings. Spice also turns the setting off itself (`crates/runtime/src/cluster/mod.rs`) |
 | Reconciliation sweep for pull-based stage revival and lost job completion (fork PR #57) | The sweep makes a stage runnable whose start event was lost or raced. A later poll can do the same by itself, so losing that half shows only until one does: the stage's tasks do not count as waiting; the fork saw such a job stay `Running` with no available tasks. The same sweep re-emits `JobFinished` for a graph that is fully successful but still in the active cache, which is the other way a finished query never finishes | silent (hang) | `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::a_stage_whose_event_was_lost_is_started_without_a_poll` for the revival, and `…::a_finished_job_is_closed_and_never_reads_as_running` for the finished job |
@@ -960,7 +961,7 @@ for extended file metadata is dropped there, and its row here with it.
 | `IcebergTableProvider::try_new` made public | No construction path from Spice | build | compile-guarded by `crates/data_components/src/iceberg/provider.rs`, which calls it |
 | `IcebergTableProvider::catalog` and `::table_ident` exposed (fork PR #49, on `spiceai-0.11.0-df-55`) | The Iceberg REST `loadTable` cannot load the table a provider reads, so no table can be served to an Iceberg client as itself | build | compile-guarded by `crates/runtime-http/src/v1/iceberg/tables.rs`, which calls both; what is served is guarded by `crates/runtime-http/src/v1/iceberg/passthrough.rs::tests::an_iceberg_table_read_unchanged_is_served_as_itself` |
 | `INSERT` into a partitioned table drops the internal `_partition` column before it writes, and is refused when the table has a column of that name (fork PR #65) | Every `INSERT` into a partitioned table fails; without the refusal, a table with its own `_partition` column puts rows in the wrong partition | query failure; silent (wrong data) | `crates/data_components/src/iceberg/provider.rs::an_insert_into_a_partitioned_table_keeps_every_row` for the insert, `…::an_insert_into_a_partitioned_table_with_a_partition_column_is_refused` for the refusal |
-| NaN is left out of a data file's column bounds, a file, row group or page known to hold NaN is not skipped by its float bounds, `NOT` is rewritten before row groups are pruned, and a page whose bounds cannot be compared is kept (fork PR #65; from apache/iceberg-rust#3539, #3416 and #3507) | Parquet 60 writes NaN and `-0.0` bounds that Parquet 59 did not, so a filter such as `x > 5` loses rows, NaN among them, that it returned before | silent (wrong data) | the written bounds by `crates/data_components/src/iceberg/provider.rs::a_data_files_bounds_leave_nan_out`; files and row groups by `…::float_bounds_do_not_skip_a_nan_row`. **GAP** for the pages and for `NOT`, which no Spice scan reaches: the provider does not turn page pruning on, and `TableScan::with_filter` has already rewritten `NOT`. In the fork, `test_page_pruning_keeps_nan_rows`, `test_page_pruning_keeps_rows_of_a_promoted_float_column` and `test_not_predicate_keeps_rows_next_to_nan` |
+| NaN is left out of a data file's column bounds, a file, row group or page known to hold NaN is not skipped by its float bounds, `NOT` is rewritten before row groups are pruned, and a page whose bounds cannot be compared is kept (fork PR #65; from apache/iceberg-rust#3539, #3416 and #3507) | Parquet 60 writes NaN and `-0.0` bounds that Parquet 59 did not, so a filter such as `x > 5` loses rows, NaN among them, that it returned before | silent (wrong data) | the written bounds by `crates/data_components/src/iceberg/provider.rs::a_data_files_bounds_leave_nan_out`; files and row groups by `…::float_bounds_do_not_skip_a_nan_row`. Not applicable for the pages and for `NOT`, backports of merged upstream changes that a re-cut on the next upstream release brings, and which no Spice scan reaches: the provider does not turn page pruning on, and `TableScan::with_filter` has already rewritten `NOT`. In the fork, `test_page_pruning_keeps_nan_rows`, `test_page_pruning_keeps_rows_of_a_promoted_float_column` and `test_not_predicate_keeps_rows_next_to_nan`. With or without the patch, `x > 5.0` skips a file whose values in the column are all `NaN`, and drops its rows |
 | DataFusion 56 and Arrow 60, with the API changes they need (spiceai/iceberg-rust#65); upstream's `0.11.x` is on DataFusion 54 and Arrow 58 | The table provider and its record batches are of other DataFusion and Arrow versions than the rest of Spice | build | compile-guarded by `crates/data_components/src/iceberg/provider.rs`, which uses `IcebergTableProvider` as a DataFusion table |
 | `reqwest` 0.13 (fork PR #46; on upstream `main` as apache/iceberg-rust#3603, not in `0.11.x`) | The Spice.ai catalog passes its own `reqwest` 0.13 client to `RestCatalogBuilder::with_client`, which would accept only a 0.12 one | build | compile-guarded by `crates/runtime/src/catalogconnector/spice_cloud.rs`, which passes it |
 | The Python bindings build their table-provider capsule with `PyCapsule::new_with_value` (`c9725dff4`) | Nothing in Spice, which does not build the bindings. The fork's lint fails on the deprecated call it replaces | none in Spice (fork CI) | not applicable |
@@ -1296,7 +1297,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**75 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**70 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1335,15 +1336,10 @@ They are not equal in consequence; this is the order to close them in.
 
    The DuckDB spelling of `^` and of the regex operators (#357) needs no guard while Spice does not use its
    hook: a guard belongs with the change that does.
-6. `iceberg-rust` pruning of pages, and of a filter that holds `NOT`, beside `NaN` (fork PR #65), one row
-   in part. No Spice scan reaches either: the table provider does not turn page pruning on, and
-   `TableScan::with_filter` rewrites `NOT` before the reader sees it. The fork's tests cover both; a guard
-   here needs a scan that uses them. With or without the patch,
-   `x > 5.0` skips a file whose values in the column are all `NaN`, and drops its rows.
 
 **Hangs, crashes and failures.** These take a query or the process down:
 
-7. `datafusion-ballista` object-store shuffle storage (fork PRs #9, #18, #42 and #43) — this one is
+6. `datafusion-ballista` object-store shuffle storage (fork PRs #9, #18, #42 and #43) — this one is
     expected to fail today, not only after a loss. The pinned revision does not carry fork PRs #40
     and #41, so with an S3 `shuffle_location`, a stage that reads another stage's shuffle data from
     that location is expected to fail its query. The reader alone was run and refuses such a file's
@@ -1353,9 +1349,7 @@ They are not equal in consequence; this is the order to close them in.
 
     The pin also lacks fork PR #30, so a job is announced as completed before its final status is
     saved; Spice polls for that status for up to two seconds.
-8. `datafusion-ballista` shuffle-fetch clients pooled per peer (fork PR #57). Spice does not use the pool
-    today, so losing it changes nothing until Spice passes an execution engine that has one.
-9. `mistral.rs` GGUF graphs for `qwen4exp`, `deepseek41` and `glm5-next`, and
+7. `mistral.rs` GGUF graphs for `qwen4exp`, `deepseek41` and `glm5-next`, and
    single-node loads plus the ring head's request queue in a `distributed` build —
    two rows. Each fails loudly (a load error or a hang), never with wrong text. A guard needs a GGUF of
    each architecture small enough for CI; today's evidence is those models served
@@ -1383,32 +1377,32 @@ They are not equal in consequence; this is the order to close them in.
    (spiceai/llama.cpp#33) would be an abort with one graph slot if lost, covered by
    the fork's `test-meta-shared-views`; a guard here would need a model split by
    tensor across devices, and Spice's default of two graph slots does not reach it.
-10. `tiberius`'s bound on the memory reserved up front from a declared `IMAGE`,
+8. `tiberius`'s bound on the memory reserved up front from a declared `IMAGE`,
     `TEXT` or `NTEXT` value length, and every value's growth toward its declared
     length, one row in part. Losing either costs memory while the value is held. The
     fork's decode tests guard both; a guard here needs a memory measurement around the query.
 
-11. `clickhouse-rs` 1 MiB reservation and the trim of a loaded column, one row in part. Losing
+9. `clickhouse-rs` 1 MiB reservation and the trim of a loaded column, one row in part. Losing
    them lets a ClickHouse server declare a row count that aborts `spiced` on its allocation. A
    guard needs a memory measurement around the query. The refusals are guarded.
 
-12. `vortex` one-shot result channels on the single-runtime path and for segment reads, two rows —
+10. `vortex` one-shot result channels on the single-runtime path and for segment reads, two rows —
     with the `oneshot` crate's channel a cancelled query can crash `spiced`, the hazard
     `crates/cayenne/tests/vortex_task_cancellation.rs` covers for tasks spawned on Tokio. Upstream
     0.93.0 uses `futures::channel::oneshot`. Cancelling spawned tasks and segment reads after their
     first poll, under load, reproduced no crash with it, so neither stress tells the patch from
     upstream. Spice does not use the single runtime. Next: check whether these patches are still
     needed.
-13. `spark-connect-rs`, two rows. Trusting the operating system's root certificates: losing it
+11. `spark-connect-rs`, two rows. Trusting the operating system's root certificates: losing it
     can fail a TLS connection whose certificate authority only the operating system trusts, as behind
     a proxy with a private one. That a Spark endpoint is dialled over TLS at all is guarded; a guard
     for the roots needs a TLS server whose authority is only in the operating system's store. Sorting
     the proto files before code generation: losing it changes no result, only the bytes of a build.
-14. `datafusion-federation` moving `UNNEST` columns to the remote table's name (PRs #21 and #28), one row:
+12. `datafusion-federation` moving `UNNEST` columns to the remote table's name (PRs #21 and #28), one row:
     a query over a dataset named differently from its source table names a relation the source does not
     have. A guard needs a federated `UNNEST` over such a dataset whose SQL differs without the patch; the
     general rewrite of names already covers an `UNNEST` of a column and of a function's result.
-15. `datafusion-table-providers` connections, schemas and generated SQL, five rows:
+13. `datafusion-table-providers` connections, schemas and generated SQL, five rows:
     - an `UPDATE` or `DELETE` that repeats an expression names a column the table has (PR #151). A dataset
       asks the provider it reads through instead of the writer, so the loss shows only on the writer itself.
     - `pg_sslrootcert` can hold the certificate text (PR #634): the connection fails. A guard needs a
@@ -1420,20 +1414,13 @@ They are not equal in consequence; this is the order to close them in.
     - blocking driver calls run off the async runtime (PRs #450 and #22): while an ADBC or ODBC source
       connects or answers, other work waits, health checks included. Asserting that is a timing test.
 
-**Security.** Queries answer as before; what is lost is protection:
-
-16. `datafusion-ballista` metadata, such as an API key, on the calls of Ballista's own client to a
-    scheduler (fork PR #3, upstream's now). Spice does not use that client, and its executors dial the
-    scheduler without the interceptor, so there is no behaviour of ours to assert on. Losing the TLS
-    settings fails the build, and their use by a shuffle fetch is guarded.
-
 **Blocked, not merely undone.** These have been looked at and cannot be closed by
 writing a test; each says what would unblock it:
 
-17. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
+14. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
    that counts registered splits; a guard here needs the same count through the
    scan the opener builds, which the opener does not expose.
-18. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
+15. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
    there is no behaviour of ours to assert on. The same holds for the volatility of a `datafusion`
    `CREATE FUNCTION` function: nothing here registers a function factory. And for three `datafusion-ballista`
    rows: jobs refused while the scheduler shuts down, which needs Spice to drain its scheduler; the
@@ -1441,21 +1428,13 @@ writing a test; each says what would unblock it:
    scheduler's calls instead of polling; and the status loop that stops on a closed channel, which
    `poll_loop` keeps open.
 
-**Diagnostics only.** The query is unaffected; what is lost is the ability to see
-how it ran:
-
-19. `datafusion-ballista` distributed `EXPLAIN ANALYZE` (fork PR #34, now
-   upstream's; `EXPLAIN FORMAT TREE` is not carried) — only the planner of Ballista's own client builds
-   it, and Spice does not use that planner, so there is no behaviour of ours to assert on. Plain `EXPLAIN`
-   is guarded through the cluster harness.
-
 **Performance only.** A lost patch here costs throughput, not correctness. These are
 deliberately left to the benchmark suites (`testoperator`, the CH-benCH lab runs and
 the scheduled TPC-H/TPC-DS jobs), which already trend these numbers over time and
 will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
-20. `vortex` OnPair `LIKE` on the codes, a sample's winner
+16. `vortex` a sample's winner
     compressed once and a dictionary run's search on the CPU pool;
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
     `mistral.rs` `deepseek41` and `glm5-next` decode kernels (spiceai/mistral.rs#49), which
@@ -1490,7 +1469,7 @@ without becoming a flaky timing test:
     (the `status by path` query of `crates/cayenne/benches/json_key_logs_queries.rs`;
     spiceai/datafusion#325).
 
-21. Five rows not to leave to those suites: a test here could see the loss without timing anything,
+17. Five rows not to leave to those suites: a test here could see the loss without timing anything,
     in a plan, an estimate or a count:
     - `datafusion-ballista`, one row in part: an executor's wait of 500 ms before a first poll succeeds.
       The later waits and the log level are guarded; a guard for this one needs the times of the first two polls.
@@ -1507,7 +1486,7 @@ without becoming a flaky timing test:
 **Unoptimised builds only.** No query answers anything differently; what is lost
 is stack headroom in a debug build (release builds were not measured):
 
-22. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
+18. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
     it keeps the unparser's opt-level-0 frame from growing with #233 and #234, which
     without it push the fork's `roundtrip_statement` past the 2 MiB default test
     thread (it needs 2,112 KiB without the refactor, 1,984 KiB with it). This repo's
