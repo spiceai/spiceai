@@ -90,7 +90,7 @@ Example create:
 }
 ```
 
-`op` values: `c` create, `u` update, `d` delete, `r` snapshot read, `t` truncate. Internal `m` messages are skipped.
+`op` values: `c` create, `u` update, `d` delete, `r` snapshot read, `t` truncate. Message events (`m`) change no row: they are skipped, and a request that carries only them returns `200` with `applied: 0`.
 
 ### Column types and JSON values
 
@@ -152,12 +152,15 @@ Use Debezium Server (or Embedded) with an HTTP sink pointed at Spice. Example `a
 ```properties
 debezium.sink.type=http
 debezium.sink.http.url=http://spiced:8090/v1/datasets/orders/cdc
-debezium.sink.http.headers.Content-Type=application/json
+debezium.format.value=json
+debezium.format.value.schemas.enable=false
 
 # Source — any Debezium connector
 debezium.source.connector.class=io.debezium.connector.oracle.OracleConnector
 debezium.source.database.hostname=oracle
 # ... connector-specific settings ...
+# Schema change events carry no row change, and Spice refuses them.
+debezium.source.include.schema.changes=false
 ```
 
 For Avro, set the serializer to Avro and either configure Schema Registry on the Spice dataset or convert to JSON in the sink.

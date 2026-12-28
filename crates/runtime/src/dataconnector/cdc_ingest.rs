@@ -146,6 +146,9 @@ impl CdcIngestHandle {
         };
 
         let rows = batch.record.num_rows();
+        if rows == 0 {
+            return Ok(0);
+        }
         let (result_tx, result_rx) = oneshot::channel();
         // Single end-to-end budget shared by both waits (channel backpressure +
         // apply ack), so the request is bounded by `timeout` overall rather than

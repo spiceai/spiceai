@@ -152,14 +152,13 @@ fn filter_row_events(events: Vec<ChangeEvent>) -> Vec<ChangeEvent> {
         .collect()
 }
 
-/// Convert parsed Debezium change events into a single [`ChangeBatch`].
+/// Convert parsed Debezium change events into a single [`ChangeBatch`], which has
+/// no rows when no event changes a row, as when the only one is a message (`m`).
 pub fn change_events_to_batch(
     table_schema: &SchemaRef,
     primary_keys: &[String],
     events: &[ChangeEvent],
 ) -> Result<ChangeBatch> {
-    ensure!(!events.is_empty(), EmptyBodySnafu);
-
     let refs: Vec<&ChangeEvent> = events.iter().collect();
     let source_commit_ts_ms = events
         .iter()
@@ -234,6 +233,37 @@ mod tests {
         ]"#;
         let events = parse_json_change_events(body).expect("parse");
         assert_eq!(events.len(), 2);
+    }
+
+    /// Debezium posts a message event (`m`) in a request of its own. It changes no row, and is not
+    /// the empty body that `EmptyBody` refuses.
+    #[test]
+    fn a_body_of_message_events_alone_has_no_rows() {
+        let message = r#"{"op":"m","ts_ms":2,"source":{},"message":{"transactional":false,"prefix":"p","content":"YQ=="}}"#;
+        for body in [
+            message.to_string(),
+            format!("[{message},{message}]"),
+            format!("{message}\n{message}"),
+        ] {
+            let batch =
+                json_body_to_change_batch(&table_schema(), &["id".to_string()], body.as_bytes())
+                    .expect("a message event decodes");
+            assert_eq!(batch.record.num_rows(), 0, "{body}");
+            assert_eq!(batch.source_commit_ts_ms(), None, "{body}");
+        }
+        for body in ["", " \n", "[]"] {
+            assert!(
+                matches!(
+                    json_body_to_change_batch(
+                        &table_schema(),
+                        &["id".to_string()],
+                        body.as_bytes()
+                    ),
+                    Err(Error::EmptyBody)
+                ),
+                "{body:?}"
+            );
+        }
     }
 
     /// Regression test for #17751, on the request the issue reports: an update
