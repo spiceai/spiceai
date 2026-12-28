@@ -4349,6 +4349,7 @@ mod tests {
                 "exact_float_literal_decimal_cast",
                 "checked_integer_overflow",
                 "spice_ddl_rewrite",
+                "spice_ddl_rewrite",
             ],
             "Analyzer rule list or ordering has changed"
         );
