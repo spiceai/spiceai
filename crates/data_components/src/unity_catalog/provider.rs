@@ -693,7 +693,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::empty::EmptyTable;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Builds a provider whose schema has the listing's columns and records the
@@ -1021,5 +1021,121 @@ mod tests {
         assert!(registered(&provider, "finance", "ledger").await.is_some());
         assert!(registered(&provider, "hr", "staff").await.is_some());
         assert_eq!(changes.load(Ordering::SeqCst), 1);
+    }
+
+    /// Serves one page of a listing: the request for `page_token`, or the first page.
+    async fn serve_page(
+        server: &MockServer,
+        endpoint: &str,
+        page_token: Option<&str>,
+        body: serde_json::Value,
+    ) {
+        let request =
+            Mock::given(method("GET")).and(path(format!("/api/2.1/unity-catalog/{endpoint}")));
+        let request = match page_token {
+            Some(token) => request.and(query_param("page_token", token)),
+            None => request.and(query_param_is_missing("page_token")),
+        };
+        request
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    /// A page can be empty and still have a successor, and a token is opaque:
+    /// <https://github.com/unitycatalog/unitycatalog/blob/main/api/all.yaml>.
+    #[tokio::test]
+    async fn every_page_of_a_listing_is_read() {
+        let server = MockServer::start().await;
+        let schema = |name: &str| serde_json::json!({ "name": name, "catalog_name": "cat" });
+        let table = |name: &str| table_json("sales", name, &["id"], &format!("s3://b/{name}"));
+        serve_page(
+            &server,
+            "schemas",
+            None,
+            serde_json::json!({ "schemas": [schema("empty")], "next_page_token": "a&b=c/ü" }),
+        )
+        .await;
+        serve_page(
+            &server,
+            "schemas",
+            Some("a&b=c/ü"),
+            serde_json::json!({ "schemas": [schema("sales")], "next_page_token": "" }),
+        )
+        .await;
+        serve_page(
+            &server,
+            "tables",
+            None,
+            serde_json::json!({ "tables": [table("first")], "next_page_token": "2" }),
+        )
+        .await;
+        serve_page(
+            &server,
+            "tables",
+            Some("2"),
+            serde_json::json!({ "next_page_token": "3" }),
+        )
+        .await;
+        serve_page(
+            &server,
+            "tables",
+            Some("3"),
+            serde_json::json!({ "tables": [table("denied"), table("last")] }),
+        )
+        .await;
+        for (name, privilege) in [("last", "SELECT"), ("denied", "MODIFY")] {
+            let endpoint = format!("effective-permissions/table/cat.sales.{name}");
+            serve_page(
+                &server,
+                &endpoint,
+                None,
+                serde_json::json!({ "next_page_token": "p" }),
+            )
+            .await;
+            serve_page(
+                &server,
+                &endpoint,
+                Some("p"),
+                serde_json::json!({ "privilege_assignments": [
+                    { "principal": "spice", "privileges": [{ "privilege": privilege }] }
+                ] }),
+            )
+            .await;
+        }
+
+        let provider = new_provider(&server, &Arc::new(AtomicUsize::new(0))).await;
+        let mut schemas = provider.schema_names();
+        schemas.sort();
+        assert_eq!(schemas, ["empty", "sales"]);
+        let mut tables = provider
+            .schema("sales")
+            .expect("sales is listed on the second page")
+            .table_names();
+        tables.sort();
+        assert_eq!(tables, ["first", "last"]);
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_repeats_its_page_token_fails() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/2.1/unity-catalog/schemas"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "schemas": [], "next_page_token": "x" })),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = UnityCatalog::new(Endpoint(server.uri()), None, None).expect("client");
+        let err = client
+            .list_schemas("cat")
+            .await
+            .expect_err("the listing never ends");
+        assert_eq!(
+            err.to_string(),
+            "Failed to list schemas in Unity Catalog: the server returned the same page token twice, so the listing cannot be completed. Check the Unity Catalog server, and try again."
+        );
     }
 }

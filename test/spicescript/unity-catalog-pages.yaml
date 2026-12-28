@@ -1,0 +1,137 @@
+name: unity-catalog-pages
+duration: 10s
+description: >
+  A Unity Catalog with more schemas or tables than its server returns at once
+  registers all of them. The server pages as the open-source Unity Catalog
+  server does: entries in name order, at most 100 a page, and a
+  `next_page_token` while a page is full, so a schema of exactly 100 tables ends
+  with an empty page. A table whose first page of effective permissions is empty
+  and names a next page, which the Databricks API permits, is registered when a
+  later page grants SELECT, and skipped when none does.
+
+sources:
+  uc:
+    kind: docker
+    image: docker.io/library/python:3.14-slim
+    ports: [8000]
+    command:
+      - python
+      - -c
+      - |
+        import json
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, unquote, urlparse
+
+        # https://github.com/unitycatalog/unitycatalog/blob/main/server/src/main/java/io/unitycatalog/server/persist/utils/PagedListingHelper.java
+        PAGE = 100
+        SCHEMAS = [f"s{i:03}" for i in range(101)]
+        TABLES = {
+            "s000": [f"t{i:03}" for i in range(250)],
+            "s001": [f"t{i:03}" for i in range(100)],
+            "s002": ["denied", "granted"],
+            "s100": ["last"],
+        }
+        API = "/api/2.1/unity-catalog/"
+        # Every table is the same empty Delta table.
+        KEY = "t/_delta_log/00000000000000000000.json"
+        SCHEMA = {"type": "struct", "fields": [{"name": "id", "type": "long", "nullable": True, "metadata": {}}]}
+        LOG = "\n".join(map(json.dumps, [
+            {"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}},
+            {"metaData": {"id": "5fba94ed-9794-4965-ba6e-6ee3c0d22af9", "format": {"provider": "parquet", "options": {}},
+                          "schemaString": json.dumps(SCHEMA), "partitionColumns": [], "configuration": {}}},
+        ])).encode()
+
+        def page(names, token):
+            names = [name for name in sorted(names) if name > token][:PAGE]
+            return names, {"next_page_token": names[-1]} if len(names) == PAGE else {}
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def answer(self, status, body, headers={}):
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+
+            def do_HEAD(self):
+                self.do_GET()
+
+            def do_GET(self):
+                url = urlparse(self.path)
+                query = {name: values[0] for name, values in parse_qs(url.query, keep_blank_values=True).items()}
+                path, token = unquote(url.path), query.get("page_token", "")
+                if path == API + "schemas":
+                    names, following = page(SCHEMAS, token)
+                    body = {"schemas": [{"name": name, "catalog_name": "cat"} for name in names], **following}
+                elif path == API + "tables":
+                    schema = query["schema_name"]
+                    names, following = page(TABLES.get(schema, []), token)
+                    body = {"tables": [{
+                        "name": name, "catalog_name": "cat", "schema_name": schema, "table_type": "EXTERNAL",
+                        "data_source_format": "DELTA", "storage_location": "s3://lake/t", "table_id": f"{schema}.{name}",
+                        "columns": [{"name": "id", "type_text": "bigint", "type_name": "LONG", "position": 0, "nullable": True}],
+                    } for name in names], **following}
+                elif path.startswith(API + "effective-permissions/table/cat.s002."):
+                    privilege = "SELECT" if path.endswith(".granted") else "MODIFY"
+                    body = {"next_page_token": "a+b/c="}
+                    if token == "a+b/c=":
+                        body = {"privilege_assignments": [{"principal": "spice", "privileges": [{"privilege": privilege}]}]}
+                elif path.rstrip("/") == "/lake" and "list-type" in query:
+                    listed = KEY.startswith(query.get("prefix", "")) and KEY > query.get("start-after", "")
+                    entry = (f"<Contents><Key>{KEY}</Key><LastModified>2026-12-01T00:00:00.000Z</LastModified>"
+                             f'<ETag>"1"</ETag><Size>{len(LOG)}</Size></Contents>') if listed else ""
+                    return self.answer(200, (
+                        f'<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated>{entry}</ListBucketResult>'
+                    ).encode(), {"Content-Type": "application/xml"})
+                elif path == "/lake/" + KEY:
+                    return self.answer(200, LOG, {"ETag": '"1"', "Last-Modified": "Tue, 01 Dec 2026 00:00:00 GMT"})
+                else:
+                    # The open-source server has no effective-permissions endpoint.
+                    return self.answer(404, b"<Error><Code>NoSuchKey</Code></Error>")
+                self.answer(200, json.dumps(body).encode(), {"Content-Type": "application/json"})
+
+        ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+    ready: python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/2.1/unity-catalog/schemas')"
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: unity-catalog-pages
+  catalogs:
+    - from: unity_catalog:http://127.0.0.1:${sources.uc.port.8000}/api/2.1/unity-catalog/catalogs/cat
+      name: uc
+      params: { unity_catalog_token: not-a-token }
+      dataset_params:
+        unity_catalog_aws_region: us-east-1
+        unity_catalog_aws_access_key_id: not-a-key
+        unity_catalog_aws_secret_access_key: not-a-secret
+        unity_catalog_aws_endpoint: http://127.0.0.1:${sources.uc.port.8000}
+        unity_catalog_aws_allow_http: 'true'
+
+steps:
+  - start: {}
+  - query: >
+      SELECT table_schema, count(*) AS n, min(table_name) AS first, max(table_name) AS last
+      FROM information_schema.tables
+      WHERE table_catalog = 'uc' AND table_schema <> 'information_schema'
+      GROUP BY table_schema
+    expect:
+      rows:
+        - [s000, '250', t000, t249]
+        - [s001, '100', t000, t099]
+        - [s002, '1', granted, granted]
+        - [s100, '1', last, last]
+  # The last table of the third page, and the only table of the last schema.
+  - query: SELECT count(id) AS n FROM uc.s000.t249
+    expect: { rows: [['0']] }
+  - query: SELECT count(id) AS n FROM uc.s100.last
+    expect: { rows: [['0']] }
+  - query: SELECT count(id) AS n FROM uc.s002.denied
+    expect-error: "table 'uc.s002.denied' not found"

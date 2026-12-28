@@ -77,6 +77,11 @@ pub enum Error {
     ))]
     SchemaDoesntExist { schema: String, catalog_id: String },
 
+    #[snafu(display(
+        "Failed to {operation} in Unity Catalog: the server returned the same page token twice, so the listing cannot be completed. Check the Unity Catalog server, and try again."
+    ))]
+    RepeatedPageToken { operation: String },
+
     #[snafu(display("Failed to get token. {source}"))]
     UnableToGetToken { source: token_provider::Error },
 
@@ -288,29 +293,13 @@ impl UnityCatalog {
         let encoded_catalog =
             percent_encoding::utf8_percent_encode(catalog_id, percent_encoding::NON_ALPHANUMERIC);
         let path = format!("/api/2.1/unity-catalog/schemas?catalog_name={encoded_catalog}");
-        async {
-            let response = self.send_get_with_retry("list schemas", &path).await?;
-
-            tracing::debug!("list_schemas: Response status: {}", response.status());
-
-            if response.status().is_success() {
-                let api_response: UCSchemaEnvelope = Self::read_json(response).await?;
-                Ok(Some(api_response.schemas))
-            } else if response.status().as_u16() == 404 {
-                Ok(None)
-            } else {
-                UnexpectedStatusCodeSnafu {
-                    status: response.status(),
-                }
-                .fail()
-            }
-        }
-        .instrument(tracing::info_span!(
-            target: "task_history",
-            "uc_list_schemas",
-            input = catalog_id,
-        ))
-        .await
+        self.get_all_pages("list schemas", &path)
+            .instrument(tracing::info_span!(
+                target: "task_history",
+                "uc_list_schemas",
+                input = catalog_id,
+            ))
+            .await
     }
 
     pub async fn list_tables(
@@ -325,29 +314,13 @@ impl UnityCatalog {
         let path = format!(
             "/api/2.1/unity-catalog/tables?catalog_name={encoded_catalog}&schema_name={encoded_schema}"
         );
-        async {
-            let response = self.send_get_with_retry("list tables", &path).await?;
-
-            tracing::debug!("list_tables: Response status: {}", response.status());
-
-            if response.status().is_success() {
-                let api_response: UCTableEnvelope = Self::read_json(response).await?;
-                Ok(Some(api_response.tables))
-            } else if response.status().as_u16() == 404 {
-                Ok(None)
-            } else {
-                UnexpectedStatusCodeSnafu {
-                    status: response.status(),
-                }
-                .fail()
-            }
-        }
-        .instrument(tracing::info_span!(
-            target: "task_history",
-            "uc_list_tables",
-            input = %format!("{catalog_id}.{schema_name}"),
-        ))
-        .await
+        self.get_all_pages("list tables", &path)
+            .instrument(tracing::info_span!(
+                target: "task_history",
+                "uc_list_tables",
+                input = %format!("{catalog_id}.{schema_name}"),
+            ))
+            .await
     }
 
     /// Fetches the effective permissions for a table from the UC API.
@@ -361,21 +334,14 @@ impl UnityCatalog {
         let encoded = Self::encode_uc_name(full_name);
         let path = format!("/api/2.1/unity-catalog/effective-permissions/table/{encoded}");
         async {
-            let response = self
-                .send_get_with_retry("get effective permissions", &path)
+            let privilege_assignments = self
+                .get_all_pages("get effective permissions", &path)
                 .await?;
-
-            if response.status().is_success() {
-                let envelope: UCPermissionsEnvelope = Self::read_json(response).await?;
-                Ok(Some(envelope))
-            } else if response.status().as_u16() == 404 {
-                Ok(None)
-            } else {
-                UnexpectedStatusCodeSnafu {
-                    status: response.status(),
-                }
-                .fail()
-            }
+            Ok(
+                privilege_assignments.map(|privilege_assignments| UCPermissionsEnvelope {
+                    privilege_assignments,
+                }),
+            )
         }
         .instrument(tracing::info_span!(
             target: "task_history",
@@ -459,6 +425,54 @@ impl UnityCatalog {
         }
 
         builder
+    }
+
+    /// Reads every page of a listing, or returns `Ok(None)` when it is not found (404).
+    ///
+    /// A page can be short or empty and still have a successor: only an absent
+    /// `next_page_token` ends the listing. An open-source Unity Catalog server returns at
+    /// most 100 entries a page, whatever the request asks for.
+    async fn get_all_pages<T: serde::de::DeserializeOwned>(
+        &self,
+        operation: &str,
+        path: &str,
+    ) -> Result<Option<Vec<T>>> {
+        let separator = if path.contains('?') { '&' } else { '?' };
+        let mut items = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let response = match &page_token {
+                None => self.send_get_with_retry(operation, path).await?,
+                Some(token) => {
+                    let token = percent_encoding::utf8_percent_encode(
+                        token,
+                        percent_encoding::NON_ALPHANUMERIC,
+                    );
+                    let page_path = format!("{path}{separator}page_token={token}");
+                    self.send_get_with_retry(operation, &page_path).await?
+                }
+            };
+
+            let status = response.status();
+            tracing::debug!("{operation}: Response status: {status}");
+            if status.as_u16() == 404 {
+                return Ok(None);
+            }
+            ensure!(status.is_success(), UnexpectedStatusCodeSnafu { status });
+
+            let page: ListingPage<T> = Self::read_json(response).await?;
+            items.extend(page.items);
+
+            let Some(next_page_token) = page.next_page_token.filter(|token| !token.is_empty())
+            else {
+                return Ok(Some(items));
+            };
+            ensure!(
+                page_token.as_ref() != Some(&next_page_token),
+                RepeatedPageTokenSnafu { operation }
+            );
+            page_token = Some(next_page_token);
+        }
     }
 
     async fn send_get_with_retry(&self, operation: &str, path: &str) -> Result<reqwest::Response> {
@@ -597,10 +611,17 @@ impl UnityCatalog {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct UCTableEnvelope {
-    #[serde(default)]
-    pub tables: Vec<UCTable>,
+/// One page of a Unity Catalog listing.
+#[derive(Deserialize)]
+struct ListingPage<T> {
+    #[serde(
+        default = "Vec::new",
+        alias = "schemas",
+        alias = "tables",
+        alias = "privilege_assignments"
+    )]
+    items: Vec<T>,
+    next_page_token: Option<String>,
 }
 
 /// URL schemes a catalog table's storage location may use when Spice reads the table directly
@@ -794,12 +815,6 @@ pub struct UCColumn {
 #[derive(Debug, Clone, Deserialize)]
 pub struct UCCatalog {
     pub name: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct UCSchemaEnvelope {
-    #[serde(default)]
-    pub schemas: Vec<UCSchema>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
