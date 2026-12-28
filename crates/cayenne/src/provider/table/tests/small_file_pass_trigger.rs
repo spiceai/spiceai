@@ -1235,3 +1235,50 @@ async fn a_file_written_back_that_leaves_the_mid_tier_is_offered() {
     assert_eq!(offered(1 << 20), 2);
     assert_eq!(offered(4 << 20), 3);
 }
+
+/// A pass that a delete of a file it picked aborts is retried with no further
+/// write: a delete asks for no pass, so otherwise the files wait for the next
+/// write (#18475).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_a_delete_aborted_is_retried_without_another_write() {
+    use datafusion_expr::{col, lit};
+    let table = Keyless::seeded("delete_aborted_pass_retried").await;
+    let provider = &table.provider;
+    let seeded = live_files(provider).await;
+    let racer = provider.clone_for_write();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            // One row of each seeded file, so of whichever files the pass picked.
+            delete_where(&racer, (col("id") % lit(ROWS_PER_WRITE)).eq(lit(0_i64))).await;
+        })
+    }));
+
+    assert!(!pass(provider).await, "the delete aborts the pass");
+    assert!(
+        provider.test_pre_rewrite_commit_hook.lock().is_none(),
+        "the delete ran inside the pass"
+    );
+    assert_eq!(
+        live_files(provider).await,
+        seeded,
+        "the aborted pass merged nothing"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let live = live_files(provider).await;
+        if live.iter().all(|file| !seeded.contains(file)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no pass followed the aborted one: {live:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let expected: Vec<i64> = every_id()
+        .into_iter()
+        .filter(|id| id % ROWS_PER_WRITE != 0)
+        .collect();
+    assert_eq!(sorted_ids(provider).await, expected);
+    assert_eq!(sorted_ids(&table.reopen().await).await, expected);
+}

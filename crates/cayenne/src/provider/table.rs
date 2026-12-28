@@ -5118,7 +5118,9 @@ pub struct CayenneTableProvider {
     /// once it releases the compaction lock: only such a pass asks for the next
     /// one at once, so a merge that cannot shrink its tier does not repeat back
     /// to back. Set too by a pass that found nothing to merge but ended the wait
-    /// of a file it was not offered ([`Self::returned_files`]).
+    /// of a file it was not offered ([`Self::returned_files`]), and by a pass a
+    /// concurrent change aborted
+    /// ([`Self::retry_small_file_pass_after_concurrent_change`]).
     small_file_pass_follows: Arc<AtomicBool>,
     /// Files whose position deletes changed during the last subset encode. The next
     /// pick tries the other files once, so repeated deletes cannot block their merge.
@@ -31929,6 +31931,14 @@ impl CayenneTableProvider {
         true
     }
 
+    /// Ask for the next small-file pass once this one releases the compaction
+    /// lock: a change that landed during its encode aborted it, and a delete
+    /// asks for no pass, so without this the picked files wait for the next
+    /// write (#18475). Each retry follows a change that aborted a pass.
+    fn retry_small_file_pass_after_concurrent_change(&self) {
+        self.small_file_pass_follows.store(true, Ordering::Release);
+    }
+
     /// The small-file pass of [`Self::compact_current_snapshot_small_files`], run
     /// holding the compaction lock: its outcome pauses the pass or ends a pause
     /// before the lock is released, so a later pass's outcome cannot be
@@ -32167,7 +32177,7 @@ impl CayenneTableProvider {
                 }
                 Ok(false) => {
                     // Subset aborted (a concurrent delete of a file it picked, or a
-                    // replacement, say); the next trigger picks again.
+                    // replacement, say); the pass that follows picks again.
                     maintenance_metrics::track_compaction(
                         table_name,
                         CompactionKind::SubsetCurrent,
@@ -34153,6 +34163,7 @@ impl CayenneTableProvider {
         };
         if self.get_current_snapshot_id() != source_snapshot_id {
             lost("a replacement of the snapshot landed during the encode");
+            self.retry_small_file_pass_after_concurrent_change();
             drop(writers);
             self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                 .await;
@@ -34194,6 +34205,7 @@ impl CayenneTableProvider {
                 .map(|(name, _)| name.to_owned())
                 .collect();
             lost("a delete of a file it picked landed during the encode");
+            self.retry_small_file_pass_after_concurrent_change();
             drop(writers);
             self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                 .await;
@@ -34231,6 +34243,7 @@ impl CayenneTableProvider {
                 None,
             ) else {
                 lost("the catalog holds a delete of a file it picked that it did not read");
+                self.retry_small_file_pass_after_concurrent_change();
                 // The reload releases the writers; the outputs are deleted after,
                 // so writers do not wait on the store's deletes.
                 let reloaded = self
@@ -34331,6 +34344,7 @@ impl CayenneTableProvider {
                         "Aborting subset small-file rewrite committed in place: a concurrent \
                          change took one of its inputs"
                     );
+                    self.retry_small_file_pass_after_concurrent_change();
                     self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                         .await;
                     return Ok(false);
