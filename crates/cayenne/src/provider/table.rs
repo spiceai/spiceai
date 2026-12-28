@@ -31,6 +31,7 @@ limitations under the License.
 //! - the **seq-prefix bake** planner and the in-process compaction runner;
 //! - maintained-aggregate state (`maintained_aggregates`) and the per-table memory account.
 
+mod merge_committed;
 mod native_fts_demo;
 mod replaced_files;
 pub use native_fts_demo::TextQueryHold;

@@ -17,6 +17,8 @@ limitations under the License.
 //! A swap of committed files for files another instance merged them into
 //! ([`CayenneTableProvider::commit_replaced_files`]).
 
+mod merge_committed;
+
 use super::*;
 use crate::provider::ReplacedFiles;
 
