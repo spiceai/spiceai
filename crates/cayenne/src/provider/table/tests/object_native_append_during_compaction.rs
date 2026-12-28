@@ -4628,7 +4628,7 @@ async fn a_held_update_refused_once_publishes_no_snapshot_before_its_commit() {
 /// A held UPDATE whose rows go to a snapshot of their own, cancelled after its
 /// legs ran and before its held change is handed over, leaves no snapshot of
 /// its legs served: the table serves the protected snapshots and rows it had
-/// before the UPDATE without a reload, and after a reopen from the store.
+/// before the UPDATE without a reload, and the next UPDATE applies once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_update_cancelled_before_its_hand_over_publishes_no_snapshot() {
     use crate::provider::update_exec::BEFORE_HELD_COMMIT;
@@ -4697,11 +4697,6 @@ async fn a_held_update_cancelled_before_its_hand_over_publishes_no_snapshot() {
         seeded,
         "the cancelled UPDATE changed no row"
     );
-    assert_eq!(
-        sorted_rows(&placed.reopen().await).await,
-        seeded,
-        "nothing of it is in the store"
-    );
     let counts = increment_first_ten(&placed)
         .await
         .expect("the next UPDATE runs without a reload");
@@ -4722,6 +4717,11 @@ async fn a_held_update_cancelled_before_its_hand_over_publishes_no_snapshot() {
         sorted_rows(&placed.provider).await,
         expected,
         "the next UPDATE applied once"
+    );
+    assert_eq!(
+        sorted_rows(&placed.reopen().await).await,
+        expected,
+        "and only it is in the store"
     );
 }
 
