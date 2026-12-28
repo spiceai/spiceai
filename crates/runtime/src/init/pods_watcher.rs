@@ -409,7 +409,7 @@ impl Runtime {
         }
 
         *self.app.write().await = Some(Arc::clone(&new_app));
-        drop(change);
+        change.installed();
         self.search_primary_keys.update(Arc::clone(&self.app)).await;
 
         // After the swap: `auto` and `all` resolve against the installed app's `tools:`.

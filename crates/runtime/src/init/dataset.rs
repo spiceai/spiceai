@@ -2543,11 +2543,8 @@ impl Runtime {
                 let load = self.dataset_loads.begin(&ds.name, stored_signal(ds));
                 // While the claim holds, no change has taken the dataset, whatever the
                 // installed app says of it. A later one supersedes the load.
-                if claim.is_revoked() {
+                if self.dataset_loads.is_changing(&ds.name) || claim.is_revoked() {
                     return LoadedAgain::Taken;
-                }
-                if self.dataset_loads.is_changing(&ds.name) {
-                    return LoadedAgain::PutOff;
                 }
                 // The claim would have the retries recreate the acceleration.
                 let bootstrap = if recreate {
@@ -10167,6 +10164,91 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                     .await
             );
             assert!(runtime.dataset_loads.standing(&orders()).is_none());
+            runtime.status.mark_shutdown();
+        }
+
+        /// A full reload can fail once an edit has begun and before it takes the dataset.
+        /// If the edit then cannot load it, nothing else is left to.
+        #[tokio::test]
+        async fn a_full_reload_that_fails_as_an_edit_begins_leaves_the_edit_to_load() {
+            let edit = Arc::new(Reopening::default());
+            register_connector_factory(
+                "begun",
+                Arc::new(ReopeningConnectorFactory {
+                    reopening: Arc::clone(&edit),
+                }),
+            )
+            .await;
+            edit.unreachable.store(true, Ordering::SeqCst);
+            let (runtime, reopening) = serving_orders_and(&["customers"]).await;
+            let customers = TableReference::bare("customers");
+            expect_rows_in(&runtime, "customers").await;
+            unregister_orders(&runtime).await;
+            let other = runtime.df.capture_table_instance(&customers).await;
+            let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                Arc::downgrade(&runtime),
+                requests,
+            ));
+            let source = reopening.source.lock().await;
+            let reads = reopening.reads.load(Ordering::SeqCst);
+            changes
+                .send(WriterRoleChange::Dataset(orders()))
+                .expect("the reload loop runs");
+            let loading =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    reopening.reads.load(Ordering::SeqCst) > reads
+                })
+                .await;
+            assert!(loading, "premise: orders must be loading again");
+
+            let applying = runtime.dataset_loads.begin_change();
+            runtime.dataset_loads.supersede(&orders()).await;
+            reopening.unreadable.store(true, Ordering::SeqCst);
+            let setups = reopening.setups.load(Ordering::SeqCst);
+            drop(source);
+            let failed =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    reopening.setups.load(Ordering::SeqCst) > setups
+                })
+                .await;
+            assert!(failed, "premise: the full reload must fail");
+            reopening.unreadable.store(false, Ordering::SeqCst);
+            // Reopens after orders was put off.
+            changes
+                .send(WriterRoleChange::Dataset(customers))
+                .expect("the reload loop runs");
+            let put_off =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    !runtime.df.table_instance_is_current(&other).await
+                })
+                .await;
+            assert!(put_off, "premise: orders must be put off");
+            assert!(!runtime.df.table_exists(&orders()));
+            *runtime.app.write().await = Some(Arc::new(
+                app::AppBuilder::new("writer_change_reload")
+                    .with_dataset(spicepod_dataset("begun:any", "orders"))
+                    .build(),
+            ));
+            applying.installed();
+
+            for _ in 0..3 {
+                pass_a_retry().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(!runtime.df.table_exists(&orders()));
+            edit.unreachable.store(false, Ordering::SeqCst);
+            let loaded =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    if ids(&runtime).await == Ok(vec![1, 2, 3]) {
+                        return true;
+                    }
+                    pass_a_retry().await;
+                    false
+                })
+                .await;
+            assert!(loaded, "{:?}", status_of_orders(&runtime));
+            assert!(edit.reads.load(Ordering::SeqCst) > 0);
             runtime.status.mark_shutdown();
         }
 

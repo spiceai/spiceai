@@ -72,14 +72,27 @@ pub(crate) struct DatasetLoads {
     /// The app with the definition that stands for each dataset whose installed one was
     /// refused ([`DatasetLoads::stands`]).
     standing: parking_lot::Mutex<HashMap<ResolvedTableReference, Arc<App>>>,
+    /// Datasets whose definition the Spicepod change being applied replaces, once its
+    /// app is installed ([`DatasetLoads::replaced`]).
+    replaced: parking_lot::Mutex<HashSet<ResolvedTableReference>>,
 }
 
 /// A Spicepod change being applied, from [`DatasetLoads::begin_change`] until its
 /// app is installed or it is given up.
 pub(crate) struct DatasetChange(Arc<DatasetLoads>);
 
+impl DatasetChange {
+    /// The app of this change is installed.
+    pub(crate) fn installed(self) {
+        for name in self.0.replaced.lock().drain() {
+            self.0.standing.lock().remove(&name);
+        }
+    }
+}
+
 impl Drop for DatasetChange {
     fn drop(&mut self) {
+        self.0.replaced.lock().clear();
         self.0.changing.lock().clear();
     }
 }
@@ -93,6 +106,7 @@ impl Default for DatasetLoads {
             rejected: parking_lot::Mutex::new(HashSet::new()),
             changing: parking_lot::Mutex::new(HashSet::new()),
             standing: parking_lot::Mutex::new(HashMap::new()),
+            replaced: parking_lot::Mutex::new(HashSet::new()),
         }
     }
 }
@@ -255,7 +269,7 @@ impl DatasetLoads {
     }
 
     /// Starts applying a Spicepod change. The caller holds the runtime's apply
-    /// lock, and drops this once the change's app is installed.
+    /// lock, and calls [`DatasetChange::installed`] once the change's app is.
     pub(crate) fn begin_change(self: &Arc<Self>) -> DatasetChange {
         DatasetChange(Arc::clone(self))
     }
@@ -269,11 +283,12 @@ impl DatasetLoads {
             .or_insert_with(|| Arc::clone(app));
     }
 
-    /// Records that a Spicepod change replaces the definition of `name` or removes it.
+    /// Records that the Spicepod change being applied replaces the definition of `name`
+    /// or removes it. One given up before its app is installed replaces nothing.
     pub(crate) fn replaced(&self, name: &TableReference) {
-        self.standing
+        self.replaced
             .lock()
-            .remove(&resolve_table_reference(name.clone()));
+            .insert(resolve_table_reference(name.clone()));
     }
 
     /// The app with the definition that stands for `name`, if the installed one was
@@ -366,6 +381,36 @@ impl Drop for DatasetLoad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A definition stands until a change that replaces it is installed, and a refusal
+    /// after another keeps the first.
+    #[test]
+    fn a_definition_stands_until_a_change_that_replaces_it_is_installed() {
+        let loads = Arc::new(DatasetLoads::default());
+        let name = TableReference::bare("orders");
+        let [first, second] =
+            ["first", "second"].map(|app| Arc::new(app::AppBuilder::new(app).build()));
+        let standing = || loads.standing(&name).map(|app| app.name.clone());
+
+        let change = loads.begin_change();
+        loads.stands(&name, &first);
+        change.installed();
+        let change = loads.begin_change();
+        loads.stands(&name, &second);
+        change.installed();
+        assert_eq!(standing().as_deref(), Some("first"));
+
+        let given_up = loads.begin_change();
+        loads.replaced(&name);
+        drop(given_up);
+        loads.begin_change().installed();
+        assert_eq!(standing().as_deref(), Some("first"));
+
+        let change = loads.begin_change();
+        loads.replaced(&name);
+        change.installed();
+        assert_eq!(standing(), None);
+    }
     use std::{future::Future, time::Duration};
 
     fn name(table: &str) -> TableReference {
