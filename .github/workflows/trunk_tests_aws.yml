@@ -90,7 +90,8 @@ jobs:
           name: trunk-tests-testoperator
           path: target/release/testoperator
           if-no-files-found: error
-          retention-days: 1
+          # As long as the binaries of E2E Test CI, which a rerun of a failed job also downloads.
+          retention-days: 3
 
   spicescript:
     needs: testoperator
