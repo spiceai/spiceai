@@ -1,0 +1,112 @@
+# Regression test for #18466. A Spicepod edit removes a dataset while that
+# dataset is reopening after its writer lease was renewed late, and the
+# reopening then fails. The dataset must stay removed.
+#
+# The store's proxy delays every response by 300 ms, so the reopening, which
+# makes many requests, is still running when the store is frozen. The freeze
+# holds it there while the edit is applied, and cutting the connections then
+# makes it fail.
+name: spicepod-edit-during-reopen
+duration: 90s
+description: >
+  An object-native PostgreSQL CDC dataset is removed from a watched Spicepod
+  while it reopens after a state-location outage, and the reopening fails
+  because the location goes away again. Once the location is back, the dataset
+  stays removed: queries on it fail because the table does not exist.
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs, latency: 300ms }
+
+variants:
+  a: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: spicepod-edit-during-reopen
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+    - from: postgres:public.events
+      name: other
+      params: ${sources.src.params}
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE events (id bigint PRIMARY KEY, v text NOT NULL);
+        INSERT INTO events SELECT i, 'v' || i FROM generate_series(1, 100) AS i;
+  - start: {}
+  - query: SELECT id, v FROM events
+    expect: { oracle: src }
+    eventually: 90s
+
+  # The location is out until the writer lease lapses, and a change arrives
+  # that cannot be stored, so the dataset reopens once the lease is renewed.
+  - source-exec: { lake: proxy-disable }
+  - assert-log: { contains: ["Dataset 'events' \\(cayenne\\) could not renew its writer lease before it could lapse"] }
+    eventually: 60s
+  - source-exec: { src: "INSERT INTO events VALUES (101, 'v101')" }
+  - assert-log: { contains: ['Error writing change for events'] }
+    eventually: 30s
+  - assert-log: { lacks: ['Accelerated Dataset events updating'] }
+  - source-exec: { lake: proxy-enable }
+  - assert-log: { contains: ['Accelerated Dataset events updating'] }
+    eventually: 60s
+
+  # The reopening waits on the frozen store while the edit is applied. The
+  # `task_history` change is there for its log line, which says the edit was
+  # read.
+  - pause-source: lake
+  - edit-spicepod:
+      spicepod:
+        runtime: { task_history: { captured_output: truncated } }
+        datasets:
+          - from: postgres:public.events
+            name: other
+            params: ${sources.src.params}
+  - assert-log: { contains: ['`runtime\.task_history` changed'] }
+    eventually: 8s
+  # The dataset was still reopening when the store froze.
+  - assert-log: { count: { 'Dataset events registered': 1 } }
+    consistently: 2s
+
+  # The reopening fails, and the edit removes the dataset.
+  - source-exec: { lake: proxy-disable }
+  - unpause-source: lake
+  - assert-log: { contains: ['Unloaded dataset events'] }
+    eventually: 60s
+  - query: SELECT count(*) AS n FROM events
+    expect-error: "table 'spice.public.events' not found"
+    eventually: 10s
+  - source-exec: { lake: proxy-enable }
+
+  # The dataset stays removed, while the one the edit kept answers. A load that
+  # retried through the outage above registers within seconds of its end.
+  - query: SELECT count(*) AS n FROM events
+    expect-error: "table 'spice.public.events' not found"
+    consistently: 30s
+  - query: SELECT count(*) AS n FROM other
+    expect: { rows: [[101]] }
