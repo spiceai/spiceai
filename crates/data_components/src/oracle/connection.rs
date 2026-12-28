@@ -127,7 +127,7 @@ impl CustomizeConnection<Arc<Connection>, bb8_oracle::Error> for SetTimezoneCust
             // A join failure (task panic/cancel) maps to the pool's dedicated
             // `Panic` variant.
             .map_err(bb8_oracle::Error::Panic)??;
-            last_error.clear();
+            let _ = last_error;
             Ok(())
         })
     }
