@@ -741,6 +741,25 @@ Findings and limits:
   may happen later and are guaranteed only within T. The orphan sweep has no age floor here. Deletes go one
   key per request; batching and forgetting per batch are not modeled.
 
+## Compactions handed out by the publisher
+
+`compaction-handout` checks a proposal the engine does not implement: the
+publisher hands files to two workers, claims them in its own memory, and commits
+the swaps they send back under the `ReplaceFiles` guards. `bound` is the number
+of disturbances on one path, chosen from an append, a position delete, a full
+rewrite, a claim's expiry, a worker's crash, a takeover and second sends.
+
+| Run | Removes | Fails |
+|---|---|---|
+| `compaction-handout-no-claims` | The claims | Nothing: the guards alone keep the rows |
+| `compaction-handout-work` | Nothing; adds that no swap loses its inputs to another without a fault | Nothing |
+| `compaction-handout-work-no-claims` | The claims, with that property | That property: two workers merge the same files and one merge is wasted |
+| `compaction-handout-no-input-guard` | The commit's check that every input is live | A row is visible twice, or comes back |
+| `compaction-handout-no-applied-deletes-guard` | The commit's check of the deletion vectors the output applied | A deleted row comes back |
+| `compaction-handout-sweep-ignores-hold` | The orphan sweep's respect for a received swap's output | A live file's object is gone |
+| `compaction-handout-delete-on-no-answer` | A worker keeping its output while the outcome is unknown | A live file's object is gone |
+| `compaction-handout-resend-refused` | Answering a swap that already landed as committed | A live file's object is gone |
+
 ## Checkpoint packs
 
 The `checkpoint-packs*` runs check how a checkpoint keeps the pages of older

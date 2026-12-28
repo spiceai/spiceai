@@ -8,6 +8,7 @@ mod action_compatibility;
 mod checkpoint_packs;
 mod commit_joining;
 mod commits;
+mod compaction_handout;
 mod concurrent;
 mod core;
 mod data_files;
@@ -103,7 +104,7 @@ impl Kind {
 }
 
 /// Runs that remove a safeguard or an assumption and still hold.
-const RULE_NOT_REQUIRED: [&str; 19] = [
+const RULE_NOT_REQUIRED: [&str; 20] = [
     // The watermark and the holds alone keep inline rows correct; readers
     // take the committed state for catalog state they do not cover.
     "group-commit-buffered-reads-4-exhaust",
@@ -132,14 +133,18 @@ const RULE_NOT_REQUIRED: [&str; 19] = [
     // guard alone refuses it: the output-name guard is the generic `AddFiles`
     // one, not a rule of the in-place commit.
     "replace-in-place-no-output-name-guard",
+    // The commit's guards keep the rows; the claims only save work
+    // (`compaction-handout-work-no-claims`).
+    "compaction-handout-no-claims",
 ];
 
 /// Runs that check a property stronger than the design guarantees, and fail it.
-const STRONGER_PROPERTIES: [&str; 4] = [
+const STRONGER_PROPERTIES: [&str; 5] = [
     "replicas-readers-adoption-all-present",
     "replicated-copy-adoption-all-present",
     "replicated-copy-every-final-head",
     "retention-deadline-all-present",
+    "compaction-handout-work-no-claims",
 ];
 
 /// Runs that model the current code and reproduce a known defect in it.
@@ -3170,6 +3175,63 @@ fn concurrent_maintenance_runs() -> Vec<Run> {
             1,
             "I9 position delete exact target",
         ),
+        ("compaction-handout", "compaction-handout", "base", 4, ""),
+        (
+            "compaction-handout-no-claims",
+            "compaction-handout",
+            "no-claims",
+            4,
+            "",
+        ),
+        (
+            "compaction-handout-work",
+            "compaction-handout",
+            "work",
+            4,
+            "",
+        ),
+        (
+            "compaction-handout-work-no-claims",
+            "compaction-handout",
+            "work-no-claims",
+            4,
+            "no swap loses its inputs to another without a fault",
+        ),
+        (
+            "compaction-handout-no-input-guard",
+            "compaction-handout",
+            "no-input-guard",
+            4,
+            "the visible rows equal the serial history's",
+        ),
+        (
+            "compaction-handout-no-applied-deletes-guard",
+            "compaction-handout",
+            "no-applied-deletes-guard",
+            4,
+            "the visible rows equal the serial history's",
+        ),
+        (
+            "compaction-handout-sweep-ignores-hold",
+            "compaction-handout",
+            "sweep-ignores-hold",
+            4,
+            "every live file's object exists",
+        ),
+        (
+            "compaction-handout-delete-on-no-answer",
+            "compaction-handout",
+            "delete-on-no-answer",
+            4,
+            "every live file's object exists",
+        ),
+        (
+            "compaction-handout-resend-refused",
+            "compaction-handout",
+            "resend-refused",
+            4,
+            "every live file's object exists",
+        ),
         ("replace-in-place", "replace-in-place", "base", 1, ""),
         (
             "replace-in-place-overwrite",
@@ -4492,6 +4554,7 @@ where
         || run.family == "read-delivery"
         || run.family == "remote-maintenance"
         || run.family == "position-deletes"
+        || run.family == "compaction-handout"
         || run.family == "replace-in-place"
         || run.family == "replace-in-place-keyed"
         || run.family == "mem-tier"
@@ -4924,6 +4987,7 @@ where
                 || run.family == "read-delivery"
                 || run.family == "remote-maintenance"
                 || run.family == "position-deletes"
+                || run.family == "compaction-handout"
                 || run.family == "replace-in-place"
                 || run.family == "replace-in-place-keyed"
                 || run.family == "cold-promotion"
@@ -5028,6 +5092,9 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
             None,
         ),
         "position-deletes" => v.visit(position_deletes::Protocol::new(r.mode), r, None),
+        "compaction-handout" => {
+            v.visit(compaction_handout::Protocol::new(r.mode, r.bound), r, None)
+        }
         "replace-in-place" => v.visit(replace_in_place::Protocol::new(r.mode), r, None),
         "replace-in-place-keyed" => v.visit(replace_in_place_keyed::Protocol::new(r.mode), r, None),
         "lifecycle-composed" => v.visit(
@@ -5428,10 +5495,11 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 19] = [
+    const TEXT_ONLY: [&str; 20] = [
         "action-compatibility",
         "checkpoint-packs",
         "commit-joining",
+        "compaction-handout",
         "group-commit",
         "publisher",
         "publisher-conflicts",
@@ -5546,7 +5614,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 46, "{:?}", render.families);
+        assert_eq!(render.families.len(), 47, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",
