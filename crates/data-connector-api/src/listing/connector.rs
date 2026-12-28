@@ -1691,6 +1691,9 @@ pub trait ListingTableConnector: DataConnector {
                 .with_escape(escape)
                 .with_schema_infer_max_rec(schema_infer_max_rec)
                 .with_delimiter(delimiter)
+                // A quoted value may hold a line break, and a byte range that
+                // starts inside one reads the rest of the value as a record.
+                .with_newlines_in_values(true)
                 .with_file_compression_type(file_compression_type),
         ))
     }
