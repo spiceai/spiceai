@@ -51,21 +51,17 @@ steps:
     eventually: 60s
 
   # The source empties; the acceleration (refreshed hourly) keeps its 100 rows.
-  # Two discoveries later the scheduler lists no partition.
-  - source-exec: { src: "DELETE FROM acct" }
+  # Discovery removes all four partitions.
   - mark-metrics: emptied
-  - wait-metric: { name: scheduler_partition_discovery_duration_ms_count, increases: true, since: emptied, timeout: 60s }
-  - mark-metrics: emptied2
-  - wait-metric: { name: scheduler_partition_discovery_duration_ms_count, increases: true, since: emptied2, timeout: 60s }
+  - source-exec: { src: "DELETE FROM acct" }
+  - wait-metric: { name: scheduler_partition_state_operations, labels: { status: removed }, increased-by: 4, since: emptied, timeout: 60s }
   - query: SELECT count(*) AS n FROM acct
     expect: { rows: [['100']] }
 
-  # The source has rows again; two discoveries later the partitions are listed.
-  - source-exec: { src: "INSERT INTO acct SELECT i, 'r' || (i % 4) FROM generate_series(1, 100) i" }
+  # The source has rows again; discovery lists the four partitions again.
   - mark-metrics: refilled
-  - wait-metric: { name: scheduler_partition_discovery_duration_ms_count, increases: true, since: refilled, timeout: 60s }
-  - mark-metrics: refilled2
-  - wait-metric: { name: scheduler_partition_discovery_duration_ms_count, increases: true, since: refilled2, timeout: 60s }
+  - source-exec: { src: "INSERT INTO acct SELECT i, 'r' || (i % 4) FROM generate_series(1, 100) i" }
+  - wait-metric: { name: scheduler_partition_state_operations, labels: { status: added }, increased-by: 4, since: refilled, timeout: 60s }
   # No query here: a query over the listed partitions would record them as the
   # table's complete set and hide what the empty listing left behind.
 
