@@ -67,7 +67,7 @@ use super::on_conflict::{
     PkKeysetInvalidatingDeletionSink, PreparedInsertStream, PreparedOnConflictDeletionPublish,
     PreparedOnConflictDurablePayload, PreparedProtectedSnapshotUpdate, PreparedShardedInsertStream,
     ProtectedSnapshotScan, RowCountExactnessTaintingDeletionSink, RowKeyDeletionDelta,
-    ShardedApplyBatches, ShardedApplyResult, StagedInlineTombstones, TombstoneActivation,
+    ShardedApplyBatches, ShardedApplyResult, TombstoneActivation,
     pk_deletion_snapshot_for_strategy,
 };
 use super::pk_deletion_mode::{AutoDeletionMode, AutoKeyTableKind, PkDeletionMode, TableStorage};
@@ -191,6 +191,7 @@ use super::deletion_strategy::{
     PositionDeletionVector, RowConverterDeletionSnapshot,
 };
 use super::memory_account::CayenneMemoryAccount;
+use super::on_conflict::StagedInlineTombstones;
 use super::staging_wal::PreparedStagedAppend;
 use super::utils::{bytes_key, i64_key};
 use super::vortex_format::{
