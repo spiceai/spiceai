@@ -409,6 +409,7 @@ where
                 Poll::Ready(Some(Ok(item)))
             }
             Poll::Ready(Some(Err(e))) => {
+                tracing::error!(target: "task_history", parent: &self.span, "Failed to run chat model: {e}");
                 self.record_metrics(true);
                 Poll::Ready(Some(Err(e)))
             }
