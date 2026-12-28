@@ -9671,10 +9671,12 @@ mod tests {
         let opened = tempfile::tempdir().expect("metastore directory");
         std::fs::create_dir(opened.path().join("object_native")).expect("object-native marker");
         let opened = opened.path().to_str().expect("UTF-8 path");
+        let state_dir = tempfile::tempdir().expect("state directory");
+        let state = format!("file://{}/", state_dir.path().to_str().expect("UTF-8 path"));
         for (location, metadata_dir) in [
-            (Some("file:///var/spice/state/"), None),
+            (Some(state.as_str()), None),
             (None, None),
-            (Some("file:///var/spice/state/"), Some(opened)),
+            (Some(state.as_str()), Some(opened)),
             (None, Some(opened)),
         ] {
             let source = partitioned_source_in("enabled", location, metadata_dir);
