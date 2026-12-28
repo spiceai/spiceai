@@ -2376,10 +2376,10 @@ impl Runtime {
                 }
             };
             let asked_again = retried.is_none();
-            let mut taken = false;
+            let mut unloaded = None;
             if let Some(earlier) = retried.or_else(|| kept.remove(&name)) {
                 if this.still_serves(&name, earlier.served.as_ref()).await {
-                    taken = earlier.taken;
+                    unloaded = earlier.unloaded;
                 } else if !asked_again {
                     // A Spicepod change replaced or removed the table meanwhile.
                     continue;
@@ -2396,7 +2396,7 @@ impl Runtime {
             // Read last: a Spicepod change marks the dataset before it touches
             // the table, and installs its app before it clears the mark.
             if this.dataset_loads.is_changing(&name) || !this.is_installed(&app).await {
-                let again = Kept::after(SPICEPOD_CHANGE_RETRY, served, taken);
+                let again = Kept::after(SPICEPOD_CHANGE_RETRY, served, unloaded);
                 kept.insert(name, again);
                 continue;
             }
@@ -2405,20 +2405,22 @@ impl Runtime {
             };
             // A load that is retrying registers the dataset itself.
             if served.is_none() && this.dataset_loads.is_active(&name) {
-                let again = Kept::after(WRITER_ROLE_RELOAD_RETRY, None, taken);
+                let again = Kept::after(WRITER_ROLE_RELOAD_RETRY, None, unloaded);
                 kept.insert(name, again);
                 continue;
             }
-            // A Spicepod change took the dataset from its full reload and could not load
-            // it, so it is loaded as an added one is.
-            if taken && served.is_none() {
-                let bootstrap = this.df.awaiting_accelerator_reinitialization(&name);
+            // Its full reload ended with nothing registered and nothing loading it, so it
+            // is loaded as an added one is.
+            if served.is_none()
+                && let Some(unloaded) = unloaded
+            {
+                let bootstrap = unloaded.bootstrap(&this.df, &name);
                 if this
                     .load_again_if_unchanged(&dataset, None, LoadAgain::Over(bootstrap))
                     .await
-                    != LoadedAgain::Done
+                    .is_put_off()
                 {
-                    let again = Kept::after(WRITER_ROLE_RELOAD_RETRY, None, taken);
+                    let again = Kept::after(WRITER_ROLE_RELOAD_RETRY, None, Some(unloaded));
                     kept.insert(name, again);
                 }
                 continue;
@@ -2429,7 +2431,7 @@ impl Runtime {
             // A dataset the reload could not reopen is loaded again as an added
             // one is, retrying, rather than wait for another change of writer
             // that may never come.
-            if let Some(load_again) = Arc::clone(&this)
+            let loaded = match Arc::clone(&this)
                 .update_dataset_with_reload(
                     Arc::clone(&dataset),
                     BootstrapStatus::None.into(),
@@ -2438,24 +2440,34 @@ impl Runtime {
                 )
                 .await
             {
-                let loaded = this
-                    .load_again_if_unchanged(&dataset, served.as_ref(), load_again)
-                    .await;
-                if loaded != LoadedAgain::Done {
-                    let served = if this.still_serves(&name, served.as_ref()).await {
-                        served
-                    } else {
-                        None
-                    };
-                    let taken = loaded == LoadedAgain::Taken;
-                    let again = Kept::after(WRITER_ROLE_RELOAD_RETRY, served, taken);
-                    kept.insert(name.clone(), again);
+                Some(load_again) => {
+                    this.load_again_if_unchanged(&dataset, served.as_ref(), load_again)
+                        .await
                 }
-            } else if let Some(served) = served
-                && this.df.table_instance_is_current(&served).await
-            {
-                let again = Kept::after(WRITER_ROLE_RELOAD_RETRY, Some(served), false);
-                kept.insert(name.clone(), again);
+                None if this.still_serves(&name, served.as_ref()).await
+                    || !this.df.table_exists(&name) =>
+                {
+                    LoadedAgain::PutOff
+                }
+                None => LoadedAgain::Done,
+            };
+            let unloaded = match loaded {
+                LoadedAgain::Done => None,
+                LoadedAgain::PutOff => Some(None),
+                LoadedAgain::Unloaded(unloaded) => Some(Some(unloaded)),
+            };
+            if let Some(unloaded) = unloaded {
+                let served = if this.still_serves(&name, served.as_ref()).await {
+                    served
+                } else {
+                    None
+                };
+                let delay = match &unloaded {
+                    // Loaded once the change under way is applied or refused.
+                    Some(unloaded) if !unloaded.claim.is_revoked() => SPICEPOD_CHANGE_RETRY,
+                    _ => WRITER_ROLE_RELOAD_RETRY,
+                };
+                kept.insert(name.clone(), Kept::after(delay, served, unloaded));
             }
             // Requests for this dataset that arrived during its reload were
             // made by the table it replaced (a table still serving the wrong
@@ -2533,7 +2545,7 @@ impl Runtime {
                     .await;
                 let Some(bootstrap) = failed else {
                     return if claim.is_revoked() {
-                        LoadedAgain::Taken
+                        LoadedAgain::Unloaded(Unloaded::new(claim, recreate))
                     } else if served.is_some() && self.still_serves(&ds.name, served).await {
                         LoadedAgain::PutOff
                     } else {
@@ -2541,10 +2553,10 @@ impl Runtime {
                     };
                 };
                 let load = self.dataset_loads.begin(&ds.name, stored_signal(ds));
-                // While the claim holds, no change has taken the dataset, whatever the
-                // installed app says of it. A later one supersedes the load.
+                // While the claim holds, no change has taken the dataset. A later one
+                // supersedes the load.
                 if self.dataset_loads.is_changing(&ds.name) || claim.is_revoked() {
-                    return LoadedAgain::Taken;
+                    return LoadedAgain::Unloaded(Unloaded::new(claim, recreate));
                 }
                 // The claim would have the retries recreate the acceleration.
                 let bootstrap = if recreate {
@@ -3835,6 +3847,8 @@ impl Runtime {
                 self.dataset_loads.stands(&ds.name, current_app);
             } else {
                 self.dataset_loads.replaced(&ds.name);
+                // An accelerated definition already has, by taking its generation.
+                self.df.revoke_reload_claim(&ds.name);
             }
             let bootstrap_status = match init_results.get(&ds.name) {
                 Some(Ok(status)) => status.clone(),
@@ -5227,16 +5241,16 @@ struct Kept {
     at: tokio::time::Instant,
     /// The table left registered because it could not be replaced, if one was.
     served: Option<TableInstance>,
-    /// A Spicepod change took the dataset from its full reload ([`LoadedAgain::Taken`]).
-    taken: bool,
+    /// Set if its full reload ended with nothing registered.
+    unloaded: Option<Unloaded>,
 }
 
 impl Kept {
-    fn after(delay: Duration, served: Option<TableInstance>, taken: bool) -> Self {
+    fn after(delay: Duration, served: Option<TableInstance>, unloaded: Option<Unloaded>) -> Self {
         Self {
             at: tokio::time::Instant::now() + delay,
             served,
-            taken,
+            unloaded,
         }
     }
 }
@@ -5295,14 +5309,50 @@ enum HotReload {
 }
 
 /// Whether a dataset that could not be reopened was loaded again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LoadedAgain {
     /// It was, or no longer has to be.
     Done,
-    /// A Spicepod change took it, and loads it or removed it unless that fails too.
-    Taken,
+    /// Its full reload ended with nothing registered, during a Spicepod change that may
+    /// load it, remove it or be refused.
+    Unloaded(Unloaded),
     /// Something else is changing it, or its table could not be unregistered yet.
     PutOff,
+}
+
+impl LoadedAgain {
+    fn is_put_off(&self) -> bool {
+        matches!(self, Self::PutOff)
+    }
+}
+
+/// What a full reload that registered nothing leaves to load the dataset with.
+struct Unloaded {
+    claim: AcceleratorBootstrap,
+    recreate: bool,
+}
+
+impl Unloaded {
+    fn new(claim: AcceleratorBootstrap, recreate: bool) -> Self {
+        claim.release_generation();
+        Self { claim, recreate }
+    }
+
+    /// A Spicepod change that took the dataset may have replaced its stored
+    /// acceleration, so it is initialized again. Otherwise it is not, which for
+    /// `mode: file_create` would delete the stored rows.
+    fn bootstrap(
+        &self,
+        df: &crate::datafusion::DataFusion,
+        name: &TableReference,
+    ) -> AcceleratorBootstrap {
+        if self.claim.is_revoked() {
+            df.awaiting_accelerator_reinitialization(name)
+        } else if self.recreate {
+            self.claim.clone()
+        } else {
+            BootstrapStatus::None.into()
+        }
+    }
 }
 
 /// How to load a dataset that a reload could not update.
@@ -10078,40 +10128,53 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 }),
             )
             .await;
-            edit.unreachable.store(true, Ordering::SeqCst);
-            let edited = Edited {
-                at: EditedAt::Source,
-                registered: false,
-                unreadable: false,
-            };
-            let (runtime, reopening) = serving_for(edited).await;
-            let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
-            tokio::spawn(crate::Runtime::reload_on_writer_changes(
-                Arc::downgrade(&runtime),
-                requests,
-            ));
-            let app = app_with_orders("unreachable:any", None);
-            apply_while_orders_reopens(&runtime, &reopening, &changes, app, edited).await;
-            for _ in 0..3 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                pass_a_retry().await;
-            }
-            assert!(!runtime.df.table_exists(&orders()));
-            assert_eq!(edit.reads.load(Ordering::SeqCst), 0);
-
-            edit.unreachable.store(false, Ordering::SeqCst);
-            let loaded =
-                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
-                    if ids(&runtime).await == Ok(vec![1, 2, 3]) {
-                        return true;
-                    }
+            for accelerated in [true, false] {
+                edit.unreachable.store(true, Ordering::SeqCst);
+                let edited = Edited {
+                    at: EditedAt::Source,
+                    registered: false,
+                    unreadable: false,
+                };
+                let (runtime, reopening) = serving_for(edited).await;
+                let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
+                tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                    Arc::downgrade(&runtime),
+                    requests,
+                ));
+                let mut app = App::clone(&app_with_orders("unreachable:any", None));
+                if !accelerated {
+                    app.datasets[0].acceleration = None;
+                }
+                let app = Arc::new(app);
+                let reads = edit.reads.load(Ordering::SeqCst);
+                apply_while_orders_reopens(&runtime, &reopening, &changes, app, edited).await;
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     pass_a_retry().await;
-                    false
-                })
-                .await;
-            assert!(loaded, "{:?}", status_of_orders(&runtime));
-            assert!(edit.reads.load(Ordering::SeqCst) > 0);
-            runtime.status.mark_shutdown();
+                }
+                assert!(
+                    !runtime.df.table_exists(&orders()),
+                    "accelerated: {accelerated}"
+                );
+                assert_eq!(edit.reads.load(Ordering::SeqCst), reads);
+
+                let accelerator = count_initializations(&runtime).await;
+                edit.unreachable.store(false, Ordering::SeqCst);
+                let loaded =
+                    test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                        if ids(&runtime).await == Ok(vec![1, 2, 3]) {
+                            return true;
+                        }
+                        pass_a_retry().await;
+                        false
+                    })
+                    .await;
+                assert!(loaded, "{:?}", status_of_orders(&runtime));
+                assert!(edit.reads.load(Ordering::SeqCst) > reads);
+                // The edit may have replaced what was stored.
+                assert_eq!(accelerator.init_calls(), usize::from(accelerated));
+                runtime.status.mark_shutdown();
+            }
         }
 
         /// The last definition that was not refused is the one a table was loaded with.
@@ -10167,24 +10230,37 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             runtime.status.mark_shutdown();
         }
 
-        /// A full reload can fail once an edit has begun and before it takes the dataset.
-        /// If the edit then cannot load it, nothing else is left to.
-        #[tokio::test]
-        async fn a_full_reload_that_fails_as_an_edit_begins_leaves_the_edit_to_load() {
-            let edit = Arc::new(Reopening::default());
-            register_connector_factory(
-                "begun",
-                Arc::new(ReopeningConnectorFactory {
-                    reopening: Arc::clone(&edit),
-                }),
-            )
-            .await;
-            edit.unreachable.store(true, Ordering::SeqCst);
+        /// Counts the initializations of accelerations from here on.
+        async fn count_initializations(runtime: &crate::Runtime) -> Arc<FlakyInitAccelerator> {
+            let registry = runtime.accelerator_engine_registry();
+            let engine = registry
+                .get_accelerator_engine(Engine::Cayenne)
+                .await
+                .expect("the Cayenne engine is registered");
+            let accelerator = Arc::new(FlakyInitAccelerator::new(engine));
+            registry
+                .register_accelerator_engine(
+                    Engine::Cayenne,
+                    Arc::clone(&accelerator) as Arc<dyn data_accelerator_api::DataAccelerator>,
+                )
+                .await;
+            accelerator
+        }
+
+        /// A runtime in which the full reload of `orders` failed once a Spicepod change
+        /// to it had begun, and before that change took it.
+        async fn unloaded_as_an_edit_begins() -> (
+            Arc<crate::Runtime>,
+            tokio::sync::mpsc::UnboundedSender<WriterRoleChange>,
+            crate::init::dataset_loads::DatasetChange,
+            Arc<FlakyInitAccelerator>,
+        ) {
             let (runtime, reopening) = serving_orders_and(&["customers"]).await;
             let customers = TableReference::bare("customers");
             expect_rows_in(&runtime, "customers").await;
             unregister_orders(&runtime).await;
             let other = runtime.df.capture_table_instance(&customers).await;
+            let accelerator = count_initializations(&runtime).await;
             let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
             tokio::spawn(crate::Runtime::reload_on_writer_changes(
                 Arc::downgrade(&runtime),
@@ -10225,6 +10301,23 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 .await;
             assert!(put_off, "premise: orders must be put off");
             assert!(!runtime.df.table_exists(&orders()));
+            (runtime, changes, applying, accelerator)
+        }
+
+        /// A full reload can fail once an edit has begun and before it takes the dataset.
+        /// If the edit then cannot load it, nothing else is left to.
+        #[tokio::test]
+        async fn a_full_reload_that_fails_as_an_edit_begins_leaves_the_edit_to_load() {
+            let edit = Arc::new(Reopening::default());
+            register_connector_factory(
+                "begun",
+                Arc::new(ReopeningConnectorFactory {
+                    reopening: Arc::clone(&edit),
+                }),
+            )
+            .await;
+            edit.unreachable.store(true, Ordering::SeqCst);
+            let (runtime, _changes, applying, _accelerator) = unloaded_as_an_edit_begins().await;
             *runtime.app.write().await = Some(Arc::new(
                 app::AppBuilder::new("writer_change_reload")
                     .with_dataset(spicepod_dataset("begun:any", "orders"))
@@ -10249,6 +10342,63 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 .await;
             assert!(loaded, "{:?}", status_of_orders(&runtime));
             assert!(edit.reads.load(Ordering::SeqCst) > 0);
+            runtime.status.mark_shutdown();
+        }
+
+        /// The definition stands if that edit is then refused. Its stored rows do too:
+        /// initializing a `mode: file_create` acceleration deletes them.
+        #[tokio::test]
+        async fn a_full_reload_that_fails_as_a_refused_edit_begins_keeps_the_stored_rows() {
+            let (runtime, _changes, applying, accelerator) = unloaded_as_an_edit_begins().await;
+            drop(applying);
+            let loaded =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    if ids(&runtime).await == Ok(vec![1, 2, 3]) {
+                        return true;
+                    }
+                    pass_a_retry().await;
+                    false
+                })
+                .await;
+            assert!(loaded, "{:?}", status_of_orders(&runtime));
+            assert_eq!(accelerator.init_calls(), 0);
+            runtime.status.mark_shutdown();
+        }
+
+        /// With no table registered, nothing else asks for the dataset to be reopened.
+        #[tokio::test]
+        async fn an_unregistered_dataset_whose_connector_cannot_be_built_is_tried_again() {
+            let (runtime, reopening) = serving_orders().await;
+            unregister_orders(&runtime).await;
+            let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                Arc::downgrade(&runtime),
+                requests,
+            ));
+            reopening.unreachable.store(true, Ordering::SeqCst);
+            changes
+                .send(WriterRoleChange::Dataset(orders()))
+                .expect("the reload loop runs");
+            let failed =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    matches!(
+                        status_of_orders(&runtime),
+                        Some(status::ComponentStatus::Error(_))
+                    )
+                })
+                .await;
+            assert!(failed, "premise: {:?}", status_of_orders(&runtime));
+            reopening.unreachable.store(false, Ordering::SeqCst);
+            let loaded =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    if ids(&runtime).await == Ok(vec![1, 2, 3]) {
+                        return true;
+                    }
+                    pass_a_retry().await;
+                    false
+                })
+                .await;
+            assert!(loaded, "{:?}", status_of_orders(&runtime));
             runtime.status.mark_shutdown();
         }
 

@@ -1218,6 +1218,14 @@ impl AcceleratorBootstrap {
             .is_some_and(|owner| owner.state.lock().revoked)
     }
 
+    /// Lets others replace the dataset meanwhile. The owner is still told of it by
+    /// [`Self::is_revoked`].
+    pub(crate) fn release_generation(&self) {
+        if let Some(owner) = &self.owner {
+            owner.state.lock().generation.take();
+        }
+    }
+
     /// [`Self::is_revoked`], for a claim of [`DataFusion::claim_for_reload`]: what
     /// revoked it reports the dataset's status and load errors.
     pub(crate) fn is_revoked_claim(&self) -> bool {
@@ -4605,6 +4613,19 @@ impl DataFusion {
             .and_then(|owner| owner.upgrade())
         {
             owner.revoke();
+        }
+    }
+
+    /// Ends a claim of [`Self::claim_for_reload`], if one is held.
+    pub(crate) fn revoke_reload_claim(&self, name: &TableReference) {
+        if let Some(claim) = self
+            .bootstrap_owners
+            .lock()
+            .get(&resolve_table_reference(name.clone()))
+            .and_then(Weak::upgrade)
+            .filter(|owner| owner.claim)
+        {
+            claim.revoke();
         }
     }
 

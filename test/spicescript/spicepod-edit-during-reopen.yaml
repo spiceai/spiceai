@@ -89,9 +89,9 @@ steps:
             params: ${sources.src.params}
   - assert-log: { contains: ['`runtime\.task_history` changed'] }
     eventually: 8s
-  - sleep: 2s
   # The dataset was still reopening when the store froze.
   - assert-log: { count: { 'Dataset events registered': 1 } }
+    consistently: 2s
 
   # The reopening fails, and the edit removes the dataset.
   - source-exec: { lake: proxy-disable }

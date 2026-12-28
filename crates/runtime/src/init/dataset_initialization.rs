@@ -1036,7 +1036,7 @@ pub(super) mod tests {
             self.remaining_init_failures.store(1, Ordering::SeqCst);
         }
 
-        fn init_calls(&self) -> usize {
+        pub(in crate::init) fn init_calls(&self) -> usize {
             self.init_calls.load(Ordering::SeqCst)
         }
     }
