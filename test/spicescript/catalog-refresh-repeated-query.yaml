@@ -2,10 +2,9 @@ name: catalog-refresh-repeated-query
 duration: 75s
 tags: [long]
 description: >
-  A column added to a table at the source reaches a PostgreSQL and a MySQL
-  catalog on their refresh, and a query then returns it, whether or not the same
-  text was asked before the refresh. Known failing: the repeated query runs its
-  cached plan, so `SELECT *` leaves the new column out without an error.
+  A column added to a table, or a table dropped, at the source reaches a
+  PostgreSQL and a MySQL catalog on their refresh. A query then answers for the
+  table as it is now, whether or not the same text was asked before the refresh.
 
 sources:
   pg: { kind: postgres }
@@ -27,9 +26,9 @@ spicepod:
 
 steps:
   - source-exec:
-      pg: CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, NULL)
+      pg: CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, NULL); CREATE TABLE gone (id INT); INSERT INTO gone VALUES (5)
   - source-exec:
-      my: CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, NULL)
+      my: CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, NULL); CREATE TABLE gone (id INT); INSERT INTO gone VALUES (5)
   - start: {}
   - query: SELECT * FROM pg.public.t
     oracle-sql: SELECT * FROM t
@@ -37,16 +36,18 @@ steps:
   - query: SELECT * FROM my."${sources.my.namespace}".t
     oracle-sql: SELECT * FROM t
     expect: { oracle: my }
+  - query: SELECT * FROM pg.public.gone
+    expect: { rows: [[5]] }
+  - query: SELECT * FROM my."${sources.my.namespace}".gone
+    expect: { rows: [[5]] }
 
   - source-exec:
-      pg: ALTER TABLE t ADD COLUMN added INT DEFAULT 7
+      pg: ALTER TABLE t ADD COLUMN added INT DEFAULT 7; DROP TABLE gone
   - source-exec:
-      my: ALTER TABLE t ADD COLUMN added INT DEFAULT 7
-  # A catalog refreshes every 60s, and CI caps `eventually` at 30s for known-failing scripts.
-  - sleep: 60s
+      my: ALTER TABLE t ADD COLUMN added INT DEFAULT 7; DROP TABLE gone
   - query: >
       SELECT table_catalog, column_name FROM information_schema.columns
-      WHERE table_catalog IN ('pg', 'my') AND table_name = 't' ORDER BY 1, ordinal_position
+      WHERE table_catalog IN ('pg', 'my') AND table_name IN ('t', 'gone') ORDER BY 1, ordinal_position
     expect: { rows: [[my, id], [my, v], [my, added], [pg, id], [pg, v], [pg, added]] }
     eventually: 150s
 
@@ -58,9 +59,18 @@ steps:
     oracle-sql: SELECT * FROM t
     expect: { oracle: my }
 
+  # The refresh discards cached plans just after it installs the new tables.
   - query: SELECT * FROM pg.public.t
     oracle-sql: SELECT * FROM t
     expect: { oracle: pg }
+    eventually: 10s
   - query: SELECT * FROM my."${sources.my.namespace}".t
     oracle-sql: SELECT * FROM t
     expect: { oracle: my }
+    eventually: 10s
+  - query: SELECT * FROM pg.public.gone
+    expect-error: not found
+    eventually: 10s
+  - query: SELECT * FROM my."${sources.my.namespace}".gone
+    expect-error: not found
+    eventually: 10s

@@ -775,6 +775,186 @@ async fn an_append_that_commits_during_a_reload_stays_counted(#[case] lease: Lea
     assert_eq!(reopened.count("count(id + 0)").await, 300, "after a reopen");
 }
 
+/// Runs the small-file pass over the files of the current snapshot, which it
+/// merges in place.
+async fn merge_in_place(table: &Table) {
+    let provider = &table.provider;
+    let source = provider.get_current_snapshot_id();
+    let sizes = provider
+        .list_snapshot_files_with_sizes(&source)
+        .await
+        .expect("list the current snapshot");
+    let bytes: u64 = sizes.iter().map(|(_, size)| *size).sum();
+    let target = provider.context.target_file_size_bytes();
+    provider
+        .context
+        .set_compaction_picker(2, i64::try_from(bytes * 4).expect("fits"));
+    let merged = provider.compact_current_snapshot_small_files().await;
+    provider
+        .context
+        .set_compaction_picker(1_000, i64::try_from(target).expect("fits"));
+    assert!(merged.expect("the pass runs"), "precondition: it commits");
+    assert_eq!(
+        provider.get_current_snapshot_id(),
+        source,
+        "precondition: it commits in place"
+    );
+}
+
+/// The files the current snapshot serves, by name.
+async fn current_files(table: &Table) -> Vec<String> {
+    let provider = &table.provider;
+    let mut files: Vec<String> = provider
+        .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
+        .await
+        .expect("list the current snapshot")
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    files.sort_unstable();
+    files
+}
+
+/// Requires that the catalog of `table` holds each of `files` as retired.
+async fn assert_retired(table: &Table, files: &[String]) {
+    let (retired, _) = table
+        .catalog
+        .retired_files_to_release(table.provider.table_id())
+        .await
+        .expect("read the retired files")
+        .expect("a committed state");
+    for file in files {
+        assert!(
+            retired.iter().any(|key| key.ends_with(file.as_str())),
+            "{file} is retired: {retired:?}"
+        );
+    }
+}
+
+/// A compaction in place commits without the write lock, so a query's reload
+/// that read the state before it can end between its commit and its publish, or
+/// after both. Each row is served once then, also after the merged files are
+/// deleted.
+#[rstest::rstest]
+#[case::lease_renewed(Lease::Renewed)]
+#[case::lease_ends_during_the_reload(Lease::EndsDuringTheReload)]
+#[case::lease_ended_before_the_reload(Lease::EndedBeforeTheReload)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_in_place_that_commits_during_a_reload_stays_published(
+    #[case] lease: Lease,
+    #[values(false, true)] ends_before_the_publish: bool,
+) {
+    let table = Arc::new(Table::create_with(true, false, true).await);
+    table.insert(&[(1, 100), (101, 200), (201, 300)]).await;
+    let provider = &table.provider;
+    provider.set_replica_view_lag(Duration::from_secs(60));
+    let (started, query) = tokio::sync::oneshot::channel();
+    let before_commit = Arc::clone(&table);
+    *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let writes = &before_commit.provider.table_writes;
+            if lease == Lease::EndedBeforeTheReload {
+                writes.set(false);
+            } else {
+                writes.hold_until_boot_ns(0);
+            }
+            let query = tokio::spawn({
+                let table = Arc::clone(&before_commit);
+                async move { table.start_paused_count().await }
+            });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = started.send(query);
+        })
+    }));
+    let (ended, first) = tokio::sync::oneshot::channel();
+    let table_writes = provider.table_writes.clone();
+    let end_lease = move || match lease {
+        Lease::Renewed => table_writes.hold_until_boot_ns(u64::MAX),
+        Lease::EndsDuringTheReload => table_writes.set(false),
+        Lease::EndedBeforeTheReload => {}
+    };
+    *provider.test_in_place_committed_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let query = query.await.expect("the hook before the commit ran");
+            let first =
+                tokio::spawn(async move { query.await.expect("start the query").finish().await });
+            if ends_before_the_publish {
+                end_lease();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(!first.is_finished(), "the reload waits for the publish");
+                let _ = ended.send((first, None));
+            } else {
+                let _ = ended.send((first, Some(end_lease)));
+            }
+        })
+    }));
+    merge_in_place(&table).await;
+    let (first, end_lease) = first.await.expect("the hook after the commit ran");
+    if let Some(end_lease) = end_lease {
+        end_lease();
+    }
+    assert_eq!(first.await.expect("the query beside the merge"), 300);
+    assert_eq!(table.count("count(id + 0)").await, 300, "the next query");
+    assert_eq!(table.count("count(DISTINCT id)").await, 300);
+    provider.set_replica_view_lag(Duration::ZERO);
+    let reopened = table.take_over().await;
+    reopened.provider.reclaim_retired_snapshots_now().await;
+    assert_eq!(table.count("count(id + 0)").await, 300, "without the lag");
+    assert_eq!(current_files(&table).await, current_files(&reopened).await);
+    assert_eq!(current_files(&table).await.len(), 1);
+    assert_eq!(reopened.count("count(id + 0)").await, 300, "after a reopen");
+}
+
+/// Another instance merges the files of the current snapshot in place, which
+/// changes the files and not the snapshot's id. A table that follows it reads
+/// the files the merge wrote, with the deletes the merge applied gone, and
+/// knows the merged files as retired.
+#[rstest::rstest]
+#[case::keyed(true)]
+#[case::keyless(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_reads_the_files_a_merge_in_place_wrote(#[case] keyed: bool) {
+    let table = Table::create_with(keyed, false, true).await;
+    let writer = table.take_over().await;
+    table.provider.table_writes.set(false);
+    // The writer inserts: a keyed table's passes count only its own writes.
+    writer.insert(&[(1, 100), (101, 200), (201, 300)]).await;
+    let expected = if keyed {
+        300
+    } else {
+        let delete = writer
+            .provider
+            .delete_from(
+                &writer.ctx.state(),
+                vec![col("id").eq(datafusion::prelude::lit(150_i64))],
+            )
+            .await
+            .expect("plan the delete");
+        datafusion::physical_plan::collect(delete, writer.ctx.task_ctx())
+            .await
+            .expect("delete a row");
+        299
+    };
+    assert_eq!(table.count("count(id + 0)").await, expected, "before");
+    let before = current_files(&table).await;
+    assert_eq!(before.len(), 3, "precondition: one file for each insert");
+    merge_in_place(&writer).await;
+    assert_eq!(table.count("count(id + 0)").await, expected, "after");
+    let after = current_files(&table).await;
+    assert_eq!(after, current_files(&writer).await);
+    assert!(after.iter().all(|file| !before.contains(file)));
+    assert_retired(&table, &before).await;
+    writer.provider.reclaim_retired_snapshots_now().await;
+    assert_eq!(
+        table
+            .try_count("count(id + 0)")
+            .await
+            .map_err(|error| error.to_string()),
+        Ok(expected),
+        "after the merged files are deleted"
+    );
+}
+
 /// Starts a reload while the writer lease is late, cancels it after it has read
 /// the list of deletes, and renews the lease.
 async fn cancel_a_reload(table: &Table) {
@@ -984,7 +1164,10 @@ async fn a_rewrite_published_after_a_takeover_serves_each_row_once() {
             *provider.test_post_catalog_commit_hook.lock() = Some(hook);
             provider.force_full_compaction().await
         } else {
-            *provider.test_pre_publish_hook.lock() = Some(hook);
+            *provider.test_in_place_committed_hook.lock() = Some(hook);
+            let credits = provider
+                .new_files_since_last_compaction
+                .load(Ordering::Acquire);
             let source = provider.get_current_snapshot_id();
             let generation = provider.current_dir_generation.load(Ordering::Relaxed);
             let files = provider
@@ -998,7 +1181,9 @@ async fn a_rewrite_published_after_a_takeover_serves_each_row_once() {
                 total_bytes: files[..2].iter().map(|(_, size)| *size).sum(),
             };
             provider
-                .rewrite_current_snapshot_small_file_subset(&two_files, &files, &source, generation)
+                .rewrite_current_snapshot_small_file_subset(
+                    &two_files, &files, &source, generation, credits,
+                )
                 .await
         };
         assert!(rewritten.expect("rewrite"), "precondition: it commits");
