@@ -2322,7 +2322,9 @@ impl Runtime {
         // replaces, the watch that asks for the reload among them, so a reload
         // that leaves that table registered is tried again from here.
         let mut kept = KeptTables::new();
-        let loads = tokio_util::task::TaskTracker::new();
+        // The loads this asked for, by the dataset each loads.
+        let mut loads: HashMap<ResolvedTableReference, tokio::task::JoinHandle<()>> =
+            HashMap::new();
         loop {
             let (change, retried) = if let Some(change) = queued.pop_front() {
                 (change, None)
@@ -2331,8 +2333,7 @@ impl Runtime {
                     change = changes.recv() => match change {
                         Some(change) => (change, None),
                         None => {
-                            loads.close();
-                            loads.wait().await;
+                            join_all(loads.into_values()).await;
                             return;
                         }
                     },
@@ -2393,6 +2394,20 @@ impl Runtime {
             else {
                 continue;
             };
+            // A `localpod` dataset cannot load while the dataset it reads is
+            // unregistered, and that failure is not retried.
+            loads.retain(|_, load| !load.is_finished());
+            if !loads.is_empty()
+                && reads_any_of(
+                    &dataset,
+                    &Arc::clone(&this).get_valid_datasets(&app, LogErrors(false)),
+                    |name| loads.contains_key(name),
+                )
+            {
+                let at = tokio::time::Instant::now() + SPICEPOD_CHANGE_RETRY;
+                kept.insert(name, (at, served));
+                continue;
+            }
             // A dataset the reload could not reopen is loaded again as an added
             // one is, retrying, rather than wait for another change of writer
             // that may never come.
@@ -2406,7 +2421,10 @@ impl Runtime {
                 .await
             {
                 // Not awaited here: a Spicepod change can take long to apply.
-                loads.spawn(this.load_again_if_unchanged(dataset, served, load_again));
+                loads.insert(
+                    resolve_table_reference(name.clone()),
+                    tokio::spawn(this.load_again_if_unchanged(dataset, served, load_again)),
+                );
             } else if let Some(served) = served
                 && this.df.table_instance_is_current(&served).await
             {
@@ -4978,6 +4996,32 @@ fn localpod_parent(ds: &Dataset) -> Option<ResolvedTableReference> {
         .then(|| resolve_table_reference(TableReference::parse_str(ds.path())))
 }
 
+/// Whether `matches` holds for `ds` or for a dataset in `all` that it reads through
+/// `localpod`, directly or not.
+fn reads_any_of(
+    ds: &Dataset,
+    all: &[Arc<Dataset>],
+    matches: impl Fn(&ResolvedTableReference) -> bool,
+) -> bool {
+    let mut name = resolve_table_reference(ds.name.clone());
+    let mut parent = localpod_parent(ds);
+    // Bounded, so a `localpod` cycle ends.
+    for _ in 0..=all.len() {
+        if matches(&name) {
+            return true;
+        }
+        let Some(next) = parent else {
+            return false;
+        };
+        parent = all
+            .iter()
+            .find(|ds| resolve_table_reference(ds.name.clone()) == next)
+            .and_then(|ds| localpod_parent(ds));
+        name = next;
+    }
+    false
+}
+
 /// Whether `name` is a `localpod` dataset queued in `localpod_by_parent`. A queued dataset
 /// registers nothing until its chain runs, so a `localpod` dataset reading through it must queue
 /// behind it too.
@@ -5066,7 +5110,8 @@ fn with_localpod_dependents(
 /// `None` for a request put off for a Spicepod change while none was registered.
 type KeptTables = HashMap<TableReference, (tokio::time::Instant, Option<TableInstance>)>;
 
-/// How soon a reload put off for a Spicepod change being applied is tried again.
+/// How soon a reload put off for a Spicepod change being applied, or for another
+/// load, is tried again.
 const SPICEPOD_CHANGE_RETRY: Duration = Duration::from_secs(1);
 
 /// The table in `kept` whose time comes first, taken out of it once that time
@@ -9218,6 +9263,13 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
         /// A runtime that has loaded `orders` and `others`, all accelerated.
         async fn serving_orders_and(others: &[&str]) -> (Arc<crate::Runtime>, Arc<Reopening>) {
+            let mut datasets = vec![("reopening:any", "orders")];
+            datasets.extend(others.iter().map(|name| ("reopening:any", *name)));
+            serving(&datasets).await
+        }
+
+        /// A runtime that has loaded these accelerated datasets, `orders` among them.
+        async fn serving(datasets: &[(&str, &str)]) -> (Arc<crate::Runtime>, Arc<Reopening>) {
             let reopening = Arc::new(Reopening::default());
             register_connector_factory(
                 "reopening",
@@ -9227,8 +9279,8 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             )
             .await;
             let mut app = app::AppBuilder::new("writer_change_reload");
-            for name in std::iter::once(&"orders").chain(others) {
-                let mut dataset = spicepod_dataset("reopening:any", name);
+            for (from, name) in datasets {
+                let mut dataset = spicepod_dataset(from, name);
                 dataset.acceleration = Some(spicepod::acceleration::Acceleration {
                     enabled: true,
                     ..spicepod::acceleration::Acceleration::default()
@@ -9248,10 +9300,17 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         }
 
         async fn ids(runtime: &crate::Runtime) -> std::result::Result<Vec<i64>, String> {
+            ids_in(runtime, "orders").await
+        }
+
+        async fn ids_in(
+            runtime: &crate::Runtime,
+            table: &str,
+        ) -> std::result::Result<Vec<i64>, String> {
             let batches = runtime
                 .df
                 .ctx
-                .sql("SELECT id FROM orders ORDER BY id")
+                .sql(&format!("SELECT id FROM {table} ORDER BY id"))
                 .await
                 .map_err(|error| error.to_string())?
                 .collect()
@@ -9271,12 +9330,20 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
         /// Waits for `orders` to serve its three rows.
         async fn expect_orders(runtime: &crate::Runtime) {
+            expect_rows_in(runtime, "orders").await;
+        }
+
+        async fn expect_rows_in(runtime: &crate::Runtime, table: &str) {
             let served =
                 test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
-                    ids(runtime).await == Ok(vec![1, 2, 3])
+                    ids_in(runtime, table).await == Ok(vec![1, 2, 3])
                 })
                 .await;
-            assert!(served, "orders must load: {:?}", ids(runtime).await);
+            assert!(
+                served,
+                "{table} must load: {:?}",
+                ids_in(runtime, table).await
+            );
         }
 
         fn status_of_orders(runtime: &crate::Runtime) -> Option<status::ComponentStatus> {
@@ -9560,13 +9627,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         async fn a_dataset_that_cannot_reopen_yet_does_not_hold_up_another() {
             let (runtime, _reopening) = serving_orders_and(&["customers"]).await;
             let customers = TableReference::bare("customers");
-            let loaded =
-                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
-                    !runtime.dataset_loads.is_active(&customers)
-                        && runtime.df.table_exists(&customers)
-                })
-                .await;
-            assert!(loaded, "premise: customers must load");
+            expect_rows_in(&runtime, "customers").await;
             let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
             tokio::spawn(crate::Runtime::reload_on_writer_changes(
                 Arc::downgrade(&runtime),
@@ -9592,6 +9653,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 })
                 .await;
             assert!(reopened, "customers must reopen while orders cannot");
+            expect_rows_in(&runtime, "customers").await;
             assert!(runtime.df.table_instance_is_current(&served).await);
             assert_eq!(ids(&runtime).await, Ok(vec![1, 2, 3]));
 
@@ -9607,6 +9669,70 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 .await;
             assert!(reopened, "orders must reopen by itself once it can");
             expect_orders(&runtime).await;
+            runtime.status.mark_shutdown();
+        }
+
+        /// A `localpod` dataset reads the table its parent has registered, so it
+        /// must not load again while its parent, asked first, still does.
+        #[tokio::test]
+        async fn a_localpod_dataset_loads_again_after_its_parent() {
+            let (runtime, reopening) =
+                serving(&[("reopening:any", "orders"), ("localpod:orders", "copy")]).await;
+            let copy = TableReference::bare("copy");
+            expect_rows_in(&runtime, "copy").await;
+            let settled =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    !runtime.dataset_loads.is_active(&orders())
+                        && !runtime.dataset_loads.is_active(&copy)
+                })
+                .await;
+            assert!(settled, "premise: both loads must end");
+            let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                Arc::downgrade(&runtime),
+                requests,
+            ));
+            // With no table to replace, both have to load again.
+            let app = runtime.read_app().await.expect("an app is installed");
+            for name in [&copy, &orders()] {
+                let dataset = runtime
+                    .declared_dataset(&app, name)
+                    .expect("the dataset is declared");
+                assert!(
+                    Arc::clone(&runtime)
+                        .remove_dataset(
+                            name.clone(),
+                            dataset.acceleration.as_ref(),
+                            CacheInvalidation::Reload,
+                        )
+                        .await
+                );
+            }
+
+            let source = reopening.source.lock().await;
+            let reads = reopening.reads.load(Ordering::SeqCst);
+            changes
+                .send(WriterRoleChange::Dataset(orders()))
+                .expect("the reload loop runs");
+            let loading =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    reopening.reads.load(Ordering::SeqCst) > reads
+                })
+                .await;
+            assert!(loading, "premise: orders must be loading again");
+            changes
+                .send(WriterRoleChange::Dataset(copy.clone()))
+                .expect("the reload loop runs");
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                pass_a_retry().await;
+            }
+            assert!(!runtime.df.table_exists(&orders()));
+            assert!(!runtime.df.table_exists(&copy));
+            drop(source);
+
+            expect_orders(&runtime).await;
+            expect_rows_in(&runtime, "copy").await;
             runtime.status.mark_shutdown();
         }
 
