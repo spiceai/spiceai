@@ -25,6 +25,7 @@ use std::{
 };
 
 use crate::accelerated::refresh_completion::{RefreshCompletionOutcome, RefreshCompletionWaiter};
+use crate::accelerated::write::dual_write::cayenne_refuses_work_until_reload;
 use crate::cluster::partition::combine_partition_exprs;
 use crate::config::ClusterRole;
 use crate::dataaccelerator::BootstrapStatus;
@@ -2683,7 +2684,8 @@ impl Runtime {
                                 && !is_permanent_dataset_failure(&err)
                                 && self.df.table_exists(&ds.name) =>
                         {
-                            let message = dataset_reopen_warning(&ds.name, &err);
+                            let queries = self.queries_until_reopen(&ds.name).await;
+                            let message = dataset_reopen_warning(&ds.name, queries, &err);
                             tracing::warn!("{message}");
                             self.status.update_dataset(
                                 &ds.name,
@@ -3050,6 +3052,28 @@ impl Runtime {
             spice_table::LayerWalk::Read,
         )
         .is_some_and(|accelerated| accelerated.refresher().initial_load_completed())
+    }
+
+    /// What queries of `dataset` get from its registered table, which could not
+    /// be replaced yet.
+    async fn queries_until_reopen(&self, dataset: &TableReference) -> QueriesUntilReopen {
+        let Ok(table) = self
+            .df
+            .get_accelerated_table_provider(&dataset.to_string())
+            .await
+        else {
+            return QueriesUntilReopen::MayBeStale;
+        };
+        let Some(accelerated) = spice_table::find_layer::<
+            runtime_table::accelerated::AcceleratedTable,
+        >(table.as_ref(), spice_table::LayerWalk::Read) else {
+            return QueriesUntilReopen::MayBeStale;
+        };
+        if cayenne_refuses_work_until_reload(&accelerated.get_accelerator()).await {
+            QueriesUntilReopen::Refused
+        } else {
+            QueriesUntilReopen::MayBeStale
+        }
     }
 
     /// Resolve a deferral schema for `ds` without contacting the
@@ -5018,11 +5042,32 @@ async fn next_kept_table(kept: &mut KeptTables) -> (TableReference, TableInstanc
     std::future::pending().await
 }
 
+/// What queries of a dataset get while it cannot be reopened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueriesUntilReopen {
+    /// The rows its table last loaded, or an error while that table cannot
+    /// confirm them at the state location.
+    MayBeStale,
+    /// An error: a write could not learn whether it committed, so the table
+    /// refuses work until it is replaced.
+    Refused,
+}
+
 /// Why a dataset whose shared acceleration has to be opened again, for a change
-/// of writer, still has the table it had.
-fn dataset_reopen_warning(dataset_name: &TableReference, cause: &Error) -> String {
+/// of writer, still has the table it had, and what its `queries` get meanwhile.
+fn dataset_reopen_warning(
+    dataset_name: &TableReference,
+    queries: QueriesUntilReopen,
+    cause: &Error,
+) -> String {
+    let impact = match queries {
+        QueriesUntilReopen::MayBeStale => {
+            "its queries may return stale rows, or fail while the state location does not respond"
+        }
+        QueriesUntilReopen::Refused => "its queries fail until it reopens",
+    };
     format!(
-        "Failed to reopen dataset '{dataset_name}', so its queries may return stale rows or fail, and its refresh is paused until it reopens. Spice retries every {} seconds. Cause: {}. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        "Failed to reopen dataset '{dataset_name}', so {impact}. Its refresh is paused until it reopens. Spice retries every {} seconds. Cause: {}. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
         WRITER_ROLE_RELOAD_RETRY.as_secs(),
         cause.to_string().trim_end_matches('.'),
     )
@@ -9269,6 +9314,18 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 "premise: the replacement must fail to build: {:?}",
                 status_of_orders(&runtime)
             );
+            let warned = |text: &'static str| {
+                status_of_orders(&runtime).is_some_and(|status| {
+                    status
+                        .error_message()
+                        .is_some_and(|message| message.contains(text))
+                })
+            };
+            assert!(
+                warned("so its queries may return stale rows"),
+                "{:?}",
+                status_of_orders(&runtime)
+            );
 
             assert_eq!(
                 ids(&runtime).await,
@@ -9293,6 +9350,24 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 .await;
             assert!(tried_again, "the reload must be tried again by itself");
             assert_eq!(ids(&runtime).await, Ok(vec![1, 2, 3]));
+
+            let table = table_under(&runtime, "orders").await;
+            spice_table::find_concrete::<cayenne::CayenneTableProvider>(
+                table.as_ref(),
+                spice_table::LayerWalk::Write,
+            )
+            .expect("orders is accelerated by Cayenne")
+            .mark_publication_outcome_unknown();
+            let refusal_warned =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    if warned("so its queries fail until it reopens") {
+                        return true;
+                    }
+                    pass_a_retry().await;
+                    false
+                })
+                .await;
+            assert!(refusal_warned, "{:?}", status_of_orders(&runtime));
 
             reopening.unreadable.store(false, Ordering::SeqCst);
             let reopened =
@@ -9873,20 +9948,31 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         }
 
         #[test]
-        fn the_reopen_warning_says_what_the_dataset_still_does() {
+        fn the_reopen_warning_says_what_queries_get() {
             let cause = Error::UnableToCreateAcceleratedTable {
                 dataset: orders(),
                 source: Box::new(crate::datafusion::Error::AccelerationRegistration {
                     source: "the log is reading its state back; retry shortly.".into(),
                 }),
             };
-            assert_eq!(
-                dataset_reopen_warning(&orders(), &cause),
-                format!(
-                    "Failed to reopen dataset 'orders', so its queries may return stale rows or fail, and its refresh is paused until it reopens. Spice retries every 15 seconds. Cause: {}. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
-                    cause.to_string().trim_end_matches('.')
-                )
-            );
+            for (queries, impact) in [
+                (
+                    QueriesUntilReopen::MayBeStale,
+                    "its queries may return stale rows, or fail while the state location does not respond",
+                ),
+                (
+                    QueriesUntilReopen::Refused,
+                    "its queries fail until it reopens",
+                ),
+            ] {
+                assert_eq!(
+                    dataset_reopen_warning(&orders(), queries, &cause),
+                    format!(
+                        "Failed to reopen dataset 'orders', so {impact}. Its refresh is paused until it reopens. Spice retries every 15 seconds. Cause: {}. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+                        cause.to_string().trim_end_matches('.')
+                    )
+                );
+            }
         }
     }
 }
