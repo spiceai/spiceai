@@ -1471,10 +1471,13 @@ async fn a_recovery_publish_in_progress_holds_the_release_of_files_it_read() {
             })
         })
     });
-    provider
-        .publish_recovered_protected_snapshots()
-        .await
-        .expect("publish the recovered protected snapshots");
+    {
+        let _writer = provider.write_lock().lock().await;
+        provider
+            .publish_recovered_protected_snapshots()
+            .await
+            .expect("publish the recovered protected snapshots");
+    }
     let (paths, before, during) = seen
         .lock()
         .take()
@@ -1533,10 +1536,13 @@ async fn a_recovery_publish_overtaken_by_a_merge_keeps_every_row_readable() {
             })
         })
     });
-    provider
-        .publish_recovered_protected_snapshots()
-        .await
-        .expect("publish the recovered protected snapshots");
+    {
+        let _writer = provider.write_lock().lock().await;
+        provider
+            .publish_recovered_protected_snapshots()
+            .await
+            .expect("publish the recovered protected snapshots");
+    }
     let retired = retired
         .lock()
         .take()
@@ -1849,15 +1855,16 @@ async fn a_deferred_forget_is_retried(name: &'static str, deferral: Deferral) {
             .replaced_snapshots(&table_id)
             .await
             .expect("read the replaced snapshots");
+        let follow_up_waits = provider.replaced_snapshot_follow_up.lock().is_some();
         if replaced.as_ref().is_some_and(Vec::is_empty)
-            && provider.replaced_snapshot_follow_up.lock().is_none()
+            && !follow_up_waits
             && provider.claim_file_deletions().is_some()
         {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "precondition: within 30s the replaced snapshots are forgotten, no follow-up for them waits, and no pass holds the deletion claim: {replaced:?}"
+            "precondition: within 30s the replaced snapshots are forgotten, no follow-up for them waits, and no pass holds the deletion claim: replaced {replaced:?}, follow-up waits {follow_up_waits}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1897,6 +1904,95 @@ async fn a_deferred_forget_is_retried(name: &'static str, deferral: Deferral) {
         assert!(
             Instant::now() < deadline,
             "the deferred forget was never retried: {} file(s) still retired 30s after the deferral ended: {left:?}",
+            left.len()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// A retired-file sweep that comes due while another holder has the deletion
+/// claim runs once the claim is free: with no further write and no sweep asked
+/// for, the retired files are deleted and leave the retirement record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_due_while_the_deletion_claim_is_held_runs_once_it_is_free() {
+    let (provider, _, _) = create_in("sweep_claim_held", Keys::Keyed).await;
+    let root = write_and_warm(&provider).await;
+    merge_and_observe(&provider, &root).await;
+    let table_id = provider.table_metadata.table_id.clone();
+    let (catalog, id) = (&provider.catalog, &table_id);
+    let retired = move || async move {
+        catalog
+            .retired_files(id)
+            .await
+            .expect("read the retirement record")
+            .expect("the catalog keeps a retirement record")
+    };
+    assert!(
+        !retired().await.is_empty(),
+        "precondition: the merge retired files"
+    );
+
+    // The first pass starts the files' timers and is not due, and arms the
+    // follow-up for when they come due.
+    provider.sweep_retired_files_now().await;
+    assert!(
+        provider.retired_snapshot_follow_up.is_running(),
+        "precondition: the first pass armed a follow-up sweep"
+    );
+    // The replaced snapshots are forgotten while the files are not due, so the
+    // follow-up sweep is the only pass left.
+    provider.elapse_replaced_snapshot_retention();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let replaced = provider
+            .catalog
+            .replaced_snapshots(&table_id)
+            .await
+            .expect("read the replaced snapshots");
+        if replaced.as_ref().is_some_and(Vec::is_empty)
+            && provider.replaced_snapshot_follow_up.lock().is_none()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "precondition: within 30s the replaced snapshots are forgotten and no follow-up for them waits: {replaced:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let held = loop {
+        if let Some(held) = provider.claim_file_deletions() {
+            break held;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "precondition: within 30s no pass holds the deletion claim"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let refused = crate::provider::table::retired_sweep_claim_refusals();
+    provider.elapse_data_file_retention();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while crate::provider::table::retired_sweep_claim_refusals() == refused {
+        assert!(
+            Instant::now() < deadline,
+            "precondition: within 30s the retired-file sweep came due and found the claim held"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(held);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let left = retired().await;
+        if left.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the sweep that came due while the deletion claim was held never ran: {} file(s) still retired 30s after the claim was freed: {left:?}",
             left.len()
         );
         tokio::time::sleep(Duration::from_millis(250)).await;

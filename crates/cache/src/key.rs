@@ -25,7 +25,8 @@ use async_openai::types::embeddings::CreateEmbeddingRequest;
 use async_openai::types::embeddings::EmbeddingInput;
 use datafusion::common::ParamValues;
 use datafusion::common::ScalarValue;
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::logical_expr::{Expr as PlanExpr, LogicalPlan};
 use datafusion::sql::sqlparser::ast::Expr;
 
 // To avoid a circular dependency, we define a placeholder for a SearchKey
@@ -124,7 +125,10 @@ impl<'a> CacheKey<'a> {
     /// identical regardless of whether a namespace prefix was mixed in.
     fn hash_payload<T: Hasher>(&self, hasher: &mut T) {
         match self {
-            Self::LogicalPlan(logical_plan) => logical_plan.hash(hasher),
+            Self::LogicalPlan(logical_plan) => {
+                logical_plan.hash(hasher);
+                hash_literal_types(logical_plan, hasher);
+            }
             Self::SerializedPlan(digest, _) => {
                 b"spice:serialized-plan:v1".hash(hasher);
                 digest.hash(hasher);
@@ -219,6 +223,24 @@ impl<'a> CacheKey<'a> {
 fn hash_parameter<T: Hasher>(value: &ScalarValue, hasher: &mut T) {
     value.data_type().hash(hasher);
     value.hash(hasher);
+}
+
+/// Hash the type of every literal in `plan`, subqueries included. A plan's `Hash`
+/// covers only the value of a literal (see [`hash_parameter`]), so a bound
+/// timestamp would otherwise share its key with the same instant in another
+/// time zone.
+fn hash_literal_types<T: Hasher>(plan: &LogicalPlan, hasher: &mut T) {
+    // The callbacks never fail, so neither does the walk.
+    let _ = plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expr| {
+            expr.apply(|expr| {
+                if let PlanExpr::Literal(value, _) = expr {
+                    value.data_type().hash(hasher);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    });
 }
 
 #[derive(Hash, Eq, PartialEq, Clone, Copy)]
@@ -625,5 +647,63 @@ mod tests {
         };
         assert_eq!(key(&wide), key(&wide));
         assert_ne!(key(&wide), key(&narrow));
+    }
+
+    /// Two plans that differ only in the type of a literal have different keys,
+    /// wherever the literal is: `ScalarValue`'s `Hash` leaves the type out. The
+    /// same plan built twice has the same key.
+    #[test]
+    fn a_plan_key_covers_the_types_of_its_literals() {
+        use ScalarValue::{
+            Binary, Date32, Decimal128, Float64, Int32, Int64, LargeUtf8, TimestampMicrosecond,
+            TimestampNanosecond, Utf8,
+        };
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::logical_expr::{LogicalPlanBuilder, col, in_subquery, lit, table_scan};
+
+        let schema = Schema::new(vec![Field::new("c", DataType::Int64, true)]);
+        let filtered = |filter: PlanExpr| -> LogicalPlan {
+            table_scan(Some("t"), &schema, None)
+                .and_then(|scan| scan.filter(filter))
+                .and_then(LogicalPlanBuilder::build)
+                .expect("a filtered scan")
+        };
+        let keys = |value: &ScalarValue| {
+            let plan = filtered(lit(value.clone()).is_null());
+            let nested = filtered(in_subquery(col("c"), Arc::new(plan.clone())));
+            [plan, nested].map(|plan| {
+                CacheKey::LogicalPlan(&plan)
+                    .as_raw_key(std::collections::hash_map::DefaultHasher::new())
+                    .as_u64()
+            })
+        };
+
+        let at = |zone: Option<&str>| {
+            TimestampMicrosecond(Some(1_772_964_000_000_000), zone.map(Into::into))
+        };
+        let text = || Some("1".to_string());
+        let pairs = [
+            (at(Some("UTC")), at(Some("America/Los_Angeles"))),
+            (at(Some("UTC")), at(None)),
+            (Date32(Some(1)), TimestampNanosecond(Some(1), None)),
+            (Decimal128(Some(1), 10, 1), Decimal128(Some(1), 10, 2)),
+            (Decimal128(Some(10), 10, 1), Decimal128(Some(100), 10, 2)),
+            (Float64(Some(1.0)), Int64(Some(4_607_182_418_800_017_408))),
+            (Int32(Some(1)), Int64(Some(1))),
+            (Int64(Some(1)), Utf8(text())),
+            (Utf8(text()), LargeUtf8(text())),
+            (Utf8(text()), Binary(Some(b"1".to_vec()))),
+            (Float64(None), Int64(None)),
+            (Utf8(None), ScalarValue::Null),
+        ];
+        let shared: Vec<_> = pairs
+            .iter()
+            .filter(|(left, right)| {
+                assert_eq!(keys(left), keys(left), "{left:?}");
+                let (left, right) = (keys(left), keys(right));
+                left[0] == right[0] || left[1] == right[1]
+            })
+            .collect();
+        assert!(shared.is_empty(), "these share a key: {shared:#?}");
     }
 }

@@ -252,6 +252,14 @@ consumes_value(a);
 
 Rust can make some compiler optimisations that result in more stack operations with implicit copies than register operations would use for borrows that result in a copy. Related reading: [When Zero Cost Abstractions Aren't Zero Cost](https://blog.polybdenum.com/2021/08/09/when-zero-cost-abstractions-aren-t-zero-cost.html).
 
+### Performance habits
+
+[`AGENTS.md`](../../AGENTS.md) (*Locking, performance, memory*) carries the rules specific to Spice. These general habits apply with them:
+
+- Lock the smallest field, and drop guards early.
+- Write unavoidable hot loops so they auto-vectorize.
+- Minimize allocation: reuse buffers, take `&str`/`&[T]`, iterate instead of building intermediate collections, use `Cow`, `with_capacity`, `SmallVec`. Pass `&Arc<T>` when not taking ownership; no `Arc::clone` in hot loops.
+
 ### Notes
 
 **Code linting**: [Clippy](https://doc.rust-lang.org/stable/clippy/index.html) is used for code linting to enhance idiomatic Rust usage. All warnings are treated as errors, with several non-standard lints enabled. Disabling lints using `#[expect(...)]` is acceptable when the lint is not applicable in certain contexts.

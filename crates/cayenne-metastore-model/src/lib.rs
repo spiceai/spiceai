@@ -12,6 +12,7 @@ mod concurrent;
 mod core;
 mod data_files;
 mod dataset_create;
+mod dataset_drop;
 mod dataset_lifecycle;
 mod definitions;
 mod explorer;
@@ -33,6 +34,7 @@ mod replace_in_place;
 mod replace_in_place_keyed;
 mod replicas;
 mod retention;
+mod rewrite_statistics;
 mod schema;
 mod seq_order;
 mod snapshot_deltas;
@@ -101,7 +103,7 @@ impl Kind {
 }
 
 /// Runs that remove a safeguard or an assumption and still hold.
-const RULE_NOT_REQUIRED: [&str; 17] = [
+const RULE_NOT_REQUIRED: [&str; 19] = [
     // The watermark and the holds alone keep inline rows correct; readers
     // take the committed state for catalog state they do not cover.
     "group-commit-buffered-reads-4-exhaust",
@@ -116,6 +118,8 @@ const RULE_NOT_REQUIRED: [&str; 17] = [
     "read-transaction-minimal-no-overlay-read-keys",
     "read-transaction-widened-no-overlay-read-keys",
     "mem-tier-late-stamp",
+    "mem-tier-no-one-call",
+    "mem-tier-no-insert-records",
     "data-files-retire-prepared-lean-3-retire-ignores-reservation",
     "standby-early-safety",
     "intent-roll-forward-partitioned-without-done-2-exhaust",
@@ -297,7 +301,7 @@ pub fn runs() -> Vec<Run> {
             mode: "mem-tier-seal-delete-only-no-one-call",
             bound: 3,
             seed: None,
-            failure: "recovered reads match the source",
+            failure: "",
         },
         Run {
             name: "mem-tier-no-insert-records",
@@ -305,7 +309,7 @@ pub fn runs() -> Vec<Run> {
             mode: "mem-tier-seal-delete-only-no-insert-records",
             bound: 3,
             seed: None,
-            failure: "recovered reads match the source",
+            failure: "",
         },
         Run {
             name: "mem-tier-no-capture-reservation",
@@ -429,6 +433,38 @@ pub fn runs() -> Vec<Run> {
             bound: 0,
             seed: None,
             failure: "an instance fails only for a different definition",
+        },
+        Run {
+            name: "dataset-drop",
+            family: "dataset-drop",
+            mode: "dataset-drop",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "dataset-drop-takes-a-table-again",
+            family: "dataset-drop",
+            mode: "dataset-drop-takes-a-table-again",
+            bound: 0,
+            seed: None,
+            failure: "no deletion removes the dataset",
+        },
+        Run {
+            name: "dataset-drop-unregisters-any-folder",
+            family: "dataset-drop",
+            mode: "dataset-drop-unregisters-any-folder",
+            bound: 0,
+            seed: None,
+            failure: "the registry names the log that holds the dataset",
+        },
+        Run {
+            name: "dataset-drop-misses-the-new-dataset",
+            family: "dataset-drop",
+            mode: "dataset-drop-misses-the-new-dataset",
+            bound: 0,
+            seed: None,
+            failure: "a drop reports no dataset only when there is none",
         },
         Run {
             name: "registry-create",
@@ -2476,6 +2512,54 @@ pub fn runs() -> Vec<Run> {
             bound: 4,
             seed: None,
             failure: "",
+        },
+        Run {
+            name: "rewrite-statistics-one-record-3-exhaust",
+            family: "rewrite-statistics",
+            mode: "one-record",
+            bound: 3,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "rewrite-statistics-after-commit-3-exhaust",
+            family: "rewrite-statistics",
+            mode: "after-commit",
+            bound: 3,
+            seed: None,
+            failure: "a compaction that read every write it kept leaves no replaced row's value",
+        },
+        Run {
+            name: "rewrite-statistics-ignores-late-writes-3-exhaust",
+            family: "rewrite-statistics",
+            mode: "ignores-late-writes",
+            bound: 3,
+            seed: None,
+            failure: "statistics hold every live row's value or leave its file unsketched",
+        },
+        Run {
+            name: "rewrite-statistics-keeps-captured-deltas-3-exhaust",
+            family: "rewrite-statistics",
+            mode: "keeps-captured-deltas",
+            bound: 3,
+            seed: None,
+            failure: "an exact count with every file sketched is the live row count",
+        },
+        Run {
+            name: "rewrite-statistics-exact-after-cancel-3-exhaust",
+            family: "rewrite-statistics",
+            mode: "exact-after-cancel",
+            bound: 3,
+            seed: None,
+            failure: "an exact count with every file sketched is the live row count",
+        },
+        Run {
+            name: "rewrite-statistics-published-only-3-exhaust",
+            family: "rewrite-statistics",
+            mode: "published-only",
+            bound: 3,
+            seed: None,
+            failure: "statistics hold every live row's value or leave its file unsketched",
         },
         Run {
             name: "unknown-outcome-wait-2-exhaust",
@@ -4707,6 +4791,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             && match run.name {
                 "dataset-lifecycle"
                 | "dataset-create"
+                | "dataset-drop"
                 | "registry-create"
                 | "definitions"
                 | "schema"
@@ -4953,6 +5038,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "dataset-lifecycle" => v.visit(dataset_lifecycle::Protocol::new(r.mode, r.bound), r, None),
         "source-positions" => v.visit(source_positions::Protocol::new(r.mode, r.bound), r, None),
         "dataset-create" => v.visit(dataset_create::Protocol::new(r.mode), r, None),
+        "dataset-drop" => v.visit(dataset_drop::Protocol::new(r.mode), r, None),
         "registry-create" => v.visit(registry_create::Protocol::new(r.mode), r, None),
         "definitions" => v.visit(definitions::Protocol::new(r.mode), r, None),
         "standby" if r.mode.contains("reads") => {
@@ -4993,6 +5079,9 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "unknown-outcome" => v.visit(unknown_outcome::Protocol::new(r.mode, r.bound), r, None),
         "commit-joining" => v.visit(commit_joining::Protocol::new(r.mode, r.bound), r, None),
         "group-commit" => v.visit(group_commit::Protocol::new(r.mode, r.bound), r, None),
+        "rewrite-statistics" => {
+            v.visit(rewrite_statistics::Protocol::new(r.mode, r.bound), r, None)
+        }
         "publisher" => v.visit(publisher::Protocol::new(r.mode, r.bound), r, None),
         "staged-files" => v.visit(staged_files::Protocol::new(r.mode, r.bound), r, None),
         "staged-stamps" => v.visit(staged_stamps::Protocol::new(r.mode, r.bound), r, None),
@@ -5339,7 +5428,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 18] = [
+    const TEXT_ONLY: [&str; 19] = [
         "action-compatibility",
         "checkpoint-packs",
         "commit-joining",
@@ -5355,6 +5444,7 @@ mod explorer_tests {
         "read-delivery",
         "replace-in-place",
         "replace-in-place-keyed",
+        "rewrite-statistics",
         "schema",
         "state-rules",
         "unknown-outcome",
@@ -5456,7 +5546,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 44, "{:?}", render.families);
+        assert_eq!(render.families.len(), 46, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

@@ -445,7 +445,7 @@ impl FixtureDataStore {
         Ok(ObjectNativeLocation::new(store, &bucket, &root).with_uploads(uploads))
     }
 
-    /// The `base_path` for `CreateTableOptions` of a new table `table_name`: the
+    /// A `base_path` for `CreateTableOptions` of a new table `table_name`: the
     /// local data directory, or in an object store a new dataset folder in the
     /// location, `<datasets>/<folder>/data`, as the runtime places a new dataset.
     pub fn base_path(&self, table_name: &str) -> String {
@@ -829,7 +829,19 @@ pub async fn reclaim_delayed_deletes(fixture: &TestFixture, table: &CayenneTable
 /// object-native metastore requires.
 pub const LOCATION_CATALOG: &str = "state/cayenne/v1/catalog";
 
-/// The data path of a new dataset `name` in `catalog`'s object-native location.
+/// The object key of `table`'s data path, whose URL starts with `root`. The
+/// catalog picks the folder a new dataset is created in, not its caller.
+#[must_use]
+pub fn data_prefix_in(root: &str, table: &CayenneTableProvider) -> String {
+    let path = table.table_path_str();
+    path.strip_prefix(root)
+        .and_then(|key| key.strip_prefix('/'))
+        .unwrap_or_else(|| panic!("table path '{path}' is not under '{root}'"))
+        .to_string()
+}
+
+/// A data path to create a new dataset `name` with in `catalog`'s object-native
+/// location.
 #[must_use]
 pub fn location_data_url(catalog: &ObjectNativeCatalog, name: &str) -> String {
     format!(

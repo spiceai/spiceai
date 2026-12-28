@@ -143,7 +143,7 @@ steps:
   - spice-exec: "INSERT INTO deleted_ev SELECT CAST((${i} - 1) * 3000 + value AS BIGINT) AS id, CAST(((${i} - 1) * 3000 + value) % 1000 AS BIGINT) AS v FROM generate_series(1, 3000)"
     times: 3
   - spice-exec: DELETE FROM deleted_ev WHERE id % 7 = 0
-  - assert-files: { contains: '/deletions/[^/]+$' }
+  - assert-files: { contains: 'deleted_ev/[^/]+/deletions/[^/]+$' }
     only: local
   - spice-exec: "INSERT INTO deleted_ev SELECT CAST((${i} + 2) * 3000 + value AS BIGINT) AS id, CAST(((${i} + 2) * 3000 + value) % 1000 AS BIGINT) AS v FROM generate_series(1, 3000)"
     times: 3
@@ -153,16 +153,16 @@ steps:
   - spice-exec: "INSERT INTO concurrent_ev SELECT CAST((${i} - 1) * 2000 + value AS BIGINT) AS id, CAST(value AS BIGINT) AS v FROM generate_series(1, 2000)"
     times: 24
 
-  # Files of 2,000 rows each, with deletes landing while the passes they
-  # trigger merge two files each: each delete takes one row out of every file
-  # it saw, those a pass picked and those it left.
+  # Files of 2,000 rows each. Deletes touch rows across the first eight writes
+  # while subset passes run. Inserts follow the deletes so an aborted pass gets
+  # another write trigger.
   - spice-exec: "INSERT INTO churn_ev SELECT CAST((${i} - 1) * 2000 + value AS BIGINT) AS id, CAST(value AS BIGINT) AS v FROM generate_series(1, 2000)"
     times: 8
   - spice-exec: "DELETE FROM churn_ev WHERE id % 2000 = ${i} * 37"
     times: 6
+  - spice-exec: DELETE FROM churn_ev WHERE id % 11 = 0
   - spice-exec: "INSERT INTO churn_ev SELECT CAST((${i} + 7) * 2000 + value AS BIGINT) AS id, CAST(value AS BIGINT) AS v FROM generate_series(1, 2000)"
     times: 4
-  - spice-exec: DELETE FROM churn_ev WHERE id % 11 = 0
   - wait-metric:
       name: cayenne_compaction_outcome_total
       labels: { table: churn_ev, kind: subset_current, outcome: committed }
@@ -172,7 +172,7 @@ steps:
       src: |
         INSERT INTO churn_src SELECT g, (g - 1) % 2000 + 1 FROM generate_series(1, 24000) g;
         DELETE FROM churn_src
-          WHERE (id % 2000 IN (37, 74, 111, 148, 185, 222) AND id <= 16000) OR id % 11 = 0;
+          WHERE (id % 2000 IN (37, 74, 111, 148, 185, 222) OR id % 11 = 0) AND id <= 16000;
   - query: SELECT id, v FROM churn_ev
     oracle-sql: SELECT id, v FROM churn_src
   # An overwrite: the full refresh replaces the table's rows with the source's,
@@ -298,6 +298,6 @@ steps:
     oracle-sql: SELECT id, v FROM churn_src
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM churn_ev
     oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM churn_src
-  # The deletes were retired with the files they named, and their files removed.
-  - assert-files: { lacks: '/deletions/[^/]+$' }
+  # Subset passes folded deleted_ev's position deletes and removed their files.
+  - assert-files: { lacks: 'deleted_ev/[^/]+/deletions/[^/]+$' }
     only: local

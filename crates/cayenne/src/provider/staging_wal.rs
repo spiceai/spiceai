@@ -1881,12 +1881,14 @@ impl CayenneTableProvider {
         // An append that supersedes stored keys, or lands on a table already
         // holding tombstones, publishes on-conflict state: tombstones and
         // re-insert records keyed by primary key, plus the target's sequence.
-        // With a primary key, that state separates the two copies of a key only
-        // across snapshots, so the target is an overlay. A table without one
-        // hides a deleted row by its position in a file (`is_position_based`),
-        // which the clone keeps.
-        let publishes_on_conflict = may_have_on_conflict_deletions || self.has_pending_deletions();
-        let overlay = publishes_on_conflict && !self.is_position_based();
+        // That state separates the two copies of a key only across snapshots, so
+        // the target is an overlay. A table without a primary key hides a deleted
+        // row by its position in a file (`is_position_based`), and its deletes
+        // follow the files into the clone. The clone becomes the current snapshot,
+        // so it records no sequence: one left behind once a later append replaces
+        // it would name a snapshot that is gone.
+        let overlay = !self.is_position_based()
+            && (may_have_on_conflict_deletions || self.has_pending_deletions());
         if !overlay
             && let Err(error) = self
                 .clone_snapshot_files(&current_snapshot_id, &target_snapshot_id)
@@ -1930,7 +1932,7 @@ impl CayenneTableProvider {
             on_conflict_deletions,
             validated_keys,
         } = post_validation.lock().take().unwrap_or_default();
-        let prepared_on_conflict = if publishes_on_conflict {
+        let prepared_on_conflict = if overlay {
             match self
                 .prepare_on_conflict_deletions_for_staged_snapshot(
                     on_conflict_deletions,
@@ -1942,7 +1944,7 @@ impl CayenneTableProvider {
                 Ok(mut prepared) => {
                     // Deferring the catalog commit also suppresses the in-memory
                     // protected-snapshot promotion, which an overlay needs.
-                    prepared.publish_as_protected_snapshot = overlay;
+                    prepared.publish_as_protected_snapshot = true;
                     Some(prepared)
                 }
                 Err(error) => {

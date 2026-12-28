@@ -1,0 +1,79 @@
+name: cluster-executor-reload-before-rediscovery
+duration: 94s
+description: >
+  On a scheduler with two executors, a Cayenne dataset partitioned by a
+  non-key column and refreshed in full gets every row of one partition value
+  moved to a new value at the source. Each executor refreshes its partitions
+  every second, and the scheduler discovers the source's partitions again only
+  every 30 seconds. Right after a discovery, the rows move: within a second
+  each executor reloads the partitions it was assigned, so the moved rows,
+  now under a value no executor was assigned, are in no executor's copy, while
+  the scheduler still routes queries by the partitions it discovered before
+  the move. Every answer of a query looping meanwhile should hold all 100
+  rows, each id once, or fail with a retryable error; the answers until the
+  next discovery hold only 50 ids. After that discovery the moved partition is
+  assigned and loaded, and the query answers 100 rows again (#17949).
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-executor-reload-before-rediscovery
+  runtime:
+    scheduler:
+      # Discover the source's partitions again every 30 seconds, much less
+      # often than the executors refresh, so a move stays undiscovered after
+      # the executors reload.
+      partition_assignment_interval: 30s
+  datasets:
+    - from: postgres:public.acct
+      name: acct
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_check_interval: 1s
+        primary_key: id
+        partition_by: [region]
+
+defaults:
+  cluster: { executors: 2 }
+
+steps:
+  - source-exec: { src: "CREATE TABLE acct (id int PRIMARY KEY, region text NOT NULL); INSERT INTO acct SELECT i, CASE WHEN i % 2 = 0 THEN 'r0' ELSE 'odd' END FROM generate_series(1, 100) i" }
+  - start: { ready: false }
+  # The scheduler assigns partitions first one interval (30 s) after it
+  # starts, so executors that connect late are included. Wait for both
+  # partitions to be assigned before asking for every row: CI caps each
+  # `eventually` at 30 s for known-failing scripts, and a `wait-metric`
+  # timeout is not capped.
+  - wait-metric: { name: scheduler_partitions_count, labels: { status: assigned }, above: 1, timeout: 90s }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM acct
+    expect: { rows: [['100', '100']] }
+    eventually: 120s
+  - explain: SELECT count(*) AS n FROM acct
+    contains: [FlightSqlExec]
+  - background:
+      id: counter
+      every: 20ms
+      query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM acct
+      expect: { n: '100', ids: '100' }
+  # Move the rows right after a discovery, so the next one is about 30
+  # seconds away, and give the executors ten of their 1 s refreshes, so a
+  # slow runner still reloads well before the next discovery.
+  - mark-metrics: before-discovery
+  - wait-metric: { name: scheduler_partition_discovery_duration_ms_count, increases: true, since: before-discovery, timeout: 60s }
+  - source-exec: { src: "UPDATE acct SET region = 'r1' WHERE region = 'r0'" }
+  - sleep: 10s
+  - stop-background:
+      id: counter
+      allow: ['no ready executor serves \d+ of its \d+ partitions; retry the query']
+      known: ['invariant broken: (n|ids) = ']
+  # The next discovery assigns the moved partition, and every row is back.
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM acct
+    expect: { rows: [['100', '100']] }
+    eventually: 60s

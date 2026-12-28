@@ -35,6 +35,7 @@ pub mod function;
 pub mod management;
 pub mod model;
 pub mod rerankers;
+pub mod route;
 pub mod runtime;
 pub mod secret;
 pub mod snapshot;
