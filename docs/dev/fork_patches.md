@@ -1308,7 +1308,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**81 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**79 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
