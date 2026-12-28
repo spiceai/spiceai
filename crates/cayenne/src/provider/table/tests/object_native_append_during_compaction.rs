@@ -4422,6 +4422,7 @@ async fn a_held_update_refused_three_times_reports_a_write_conflict() {
         seeded,
         "precondition: the seed"
     );
+    let protected_before = protected_snapshot_ids(&placed.provider);
     let fourth_attempt = Arc::new(AtomicBool::new(false));
     BEFORE_HELD_COMMIT.lock().insert(
         placed.name.to_string(),
@@ -4451,6 +4452,11 @@ async fn a_held_update_refused_three_times_reports_a_write_conflict() {
         .provider
         .ensure_publication_outcome_known()
         .expect("the refused attempts committed nothing, so the table serves without a reload");
+    assert_eq!(
+        protected_snapshot_ids(&placed.provider),
+        protected_before,
+        "no refused attempt left a snapshot served"
+    );
     assert_eq!(
         sorted_rows(&placed.provider).await,
         seeded,
@@ -4546,6 +4552,154 @@ async fn a_reader_beside_a_held_update_sees_the_table_before_it_until_it_commits
         sorted_rows(&placed.provider).await,
         after,
         "the table after it"
+    );
+}
+
+/// The protected snapshots a scan of `table` is served, by id.
+fn protected_snapshot_ids(table: &CayenneTableProvider) -> Vec<String> {
+    let mut ids: Vec<String> = table.protected_snapshots.load().keys().cloned().collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Work for an attempt of a held UPDATE of `placed` that records the protected
+/// snapshots a scan is served once the attempt's legs are done.
+fn note_protected(
+    placed: &Placed,
+    seen: &Arc<parking_lot::Mutex<Vec<Vec<String>>>>,
+) -> futures::future::BoxFuture<'static, ()> {
+    let table = placed.provider.clone_for_write();
+    let seen = Arc::clone(seen);
+    Box::pin(async move { seen.lock().push(protected_snapshot_ids(&table)) })
+}
+
+/// A held UPDATE whose rows go to a snapshot of their own publishes none of it
+/// before its held change commits: once its legs are done, a scan is served the
+/// protected snapshots it was served before the UPDATE, on the attempt a
+/// compaction refuses and on the attempt that applies, and the refused
+/// attempt's snapshot is never served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_update_refused_once_publishes_no_snapshot_before_its_commit() {
+    use crate::provider::update_exec::BEFORE_HELD_COMMIT;
+    let placed = Placed::seeded("held_update_unpublished_snapshot").await;
+    let before = protected_snapshot_ids(&placed.provider);
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let noted_then_rewrite = {
+        let note = note_protected(&placed, &seen);
+        let rewrite = rewrite_two_files_beside(&placed);
+        Box::pin(async move {
+            note.await;
+            rewrite.await;
+        }) as futures::future::BoxFuture<'static, ()>
+    };
+    BEFORE_HELD_COMMIT.lock().insert(
+        placed.name.to_string(),
+        vec![noted_then_rewrite, note_protected(&placed, &seen)],
+    );
+    let update = increment_first_ten(&placed).await;
+    let left = BEFORE_HELD_COMMIT.lock().remove(placed.name);
+    update.expect("the UPDATE applies on its second attempt");
+    assert!(
+        left.is_some_and(|left| left.is_empty()),
+        "the first attempt was refused and a second one ran"
+    );
+    assert_eq!(
+        *seen.lock(),
+        vec![before.clone(), before.clone()],
+        "each attempt's legs are done and no snapshot of theirs is served"
+    );
+    let after = protected_snapshot_ids(&placed.provider);
+    let added: Vec<&String> = after.iter().filter(|id| !before.contains(id)).collect();
+    assert!(
+        added.len() <= 1,
+        "only the applied attempt's snapshot is served after it: {added:?}"
+    );
+    let mut expected: Vec<(i64, i64)> = (0..10).map(|id| (id, id * 10 + 1)).collect();
+    expected.extend(rows_in(10..SEEDED_WRITES * ROWS_PER_WRITE));
+    expected.sort_unstable();
+    assert_eq!(
+        sorted_rows(&placed.provider).await,
+        expected,
+        "the UPDATE applied once"
+    );
+}
+
+/// A held UPDATE whose rows go to a snapshot of their own, cancelled after its
+/// legs ran and before its held change is handed over, leaves no snapshot of
+/// its legs served: the table serves the protected snapshots and rows it had
+/// before the UPDATE without a reload, and after a reopen from the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_update_cancelled_before_its_hand_over_publishes_no_snapshot() {
+    use crate::provider::update_exec::BEFORE_HELD_COMMIT;
+    let placed = Placed::seeded("held_update_cancel_unpublished").await;
+    let seeded = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    let before = protected_snapshot_ids(&placed.provider);
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+    let stall = {
+        let note = note_protected(&placed, &seen);
+        Box::pin(async move {
+            note.await;
+            let _ = reached_tx.send(());
+            futures::future::pending::<()>().await;
+        }) as futures::future::BoxFuture<'static, ()>
+    };
+    BEFORE_HELD_COMMIT
+        .lock()
+        .insert(placed.name.to_string(), vec![stall]);
+    let update = tokio::spawn({
+        let table = placed.provider.clone_for_write();
+        async move {
+            let ctx = SessionContext::new();
+            let plan = table
+                .update(
+                    &ctx.state(),
+                    vec![(
+                        "v".to_string(),
+                        datafusion::prelude::col("v") + datafusion::prelude::lit(1_i64),
+                    )],
+                    vec![datafusion::prelude::col("id").lt(datafusion::prelude::lit(10_i64))],
+                )
+                .await?;
+            collect(plan, ctx.task_ctx()).await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), reached_rx)
+        .await
+        .expect("the UPDATE's legs run")
+        .expect("the stall signals before it waits");
+    update.abort();
+    assert!(
+        update
+            .await
+            .expect_err("the UPDATE was cancelled")
+            .is_cancelled(),
+        "the UPDATE ended by its cancellation"
+    );
+    BEFORE_HELD_COMMIT.lock().remove(placed.name);
+    assert_eq!(
+        *seen.lock(),
+        vec![before.clone()],
+        "the legs were done and no snapshot of theirs was served"
+    );
+    assert_eq!(
+        protected_snapshot_ids(&placed.provider),
+        before,
+        "the cancelled UPDATE left no snapshot served"
+    );
+    placed
+        .provider
+        .ensure_publication_outcome_known()
+        .expect("the cancelled UPDATE handed nothing over, so the table serves without a reload");
+    assert_eq!(
+        sorted_rows(&placed.provider).await,
+        seeded,
+        "the cancelled UPDATE changed no row"
+    );
+    assert_eq!(
+        sorted_rows(&placed.reopen().await).await,
+        seeded,
+        "nothing of it is in the store"
     );
 }
 

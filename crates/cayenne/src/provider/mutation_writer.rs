@@ -370,6 +370,14 @@ pub(super) struct AppendMutationWriter<'a> {
 
 /// What a write whose rows are already visible hands to
 /// [`AppendMutationWriter::finish_published_write`].
+/// The in-memory publish of a written snapshot, left for after the commit of
+/// the same-record scope that holds its catalog change.
+struct WrittenSnapshotPublish {
+    update: super::on_conflict::OnConflictUpdate,
+    /// The protected snapshot and its sequence; `None` for a write of no rows.
+    snapshot: Option<(String, i64)>,
+}
+
 struct PublishedWrite {
     /// Rows the write stored.
     rows: u64,
@@ -1620,7 +1628,7 @@ impl<'a> AppendMutationWriter<'a> {
 
         let _held = held;
         let new_snapshot_start = Instant::now();
-        let (rows, stats_acc, validated_keys, superseded) = self
+        let (rows, stats_acc, validated_keys, superseded, after_commit) = self
             .write_new_snapshot_after_validation(prepared_stream, &post_validation, estimated_bytes)
             .await?;
         tracing::debug!(
@@ -1632,18 +1640,80 @@ impl<'a> AppendMutationWriter<'a> {
         );
         // This arm draws its own sequence while writing its snapshot (and none when
         // it writes no rows), so the primary-key OCC stamp falls back to the high water.
-        self.finish_published_write(
-            PublishedWrite {
-                rows,
-                stats: stats_acc,
-                validated_keys,
-                superseded,
-                append_sequence: None,
-                wrote_new_snapshot: true,
-            },
-            reserved_live_rows_delta,
-        )
-        .await
+        let write = PublishedWrite {
+            rows,
+            stats: stats_acc,
+            validated_keys,
+            superseded,
+            append_sequence: None,
+            wrote_new_snapshot: true,
+        };
+        if let Some(publish) = after_commit {
+            return Ok(self
+                .finish_written_snapshot_after_commit(publish, write, reserved_live_rows_delta)
+                .await);
+        }
+        self.finish_published_write(write, reserved_live_rows_delta)
+            .await
+    }
+
+    /// [`Self::finish_published_write`] for a written snapshot whose catalog
+    /// change the enclosing same-record scope's owner commits: the publish and
+    /// the live-row accounting run once that record commits, and are abandoned
+    /// with the scope if it never does.
+    async fn finish_written_snapshot_after_commit(
+        &self,
+        publish: WrittenSnapshotPublish,
+        write: PublishedWrite,
+        reserved_live_rows_delta: super::maintenance::OutstandingLiveRowsDelta,
+    ) -> u64 {
+        let PublishedWrite {
+            rows,
+            stats,
+            validated_keys,
+            superseded,
+            append_sequence: _,
+            wrote_new_snapshot,
+        } = write;
+        let table = self.table.clone_for_write_operations();
+        let retention_requested = table.has_retention_delete_filters();
+        // A later write of the scope reads this one from the writer view, so
+        // its keys are in the keyset now; an abandoned publish clears it.
+        if retention_requested {
+            table.clear_cached_pk_keyset();
+        } else {
+            let record_seq = table.sequence_high_water().await;
+            table.record_file_pk_keys(&validated_keys, record_seq);
+        }
+        let live_rows_delta = i64::try_from(rows)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(i64::try_from(superseded).unwrap_or(i64::MAX));
+        let WrittenSnapshotPublish { update, snapshot } = publish;
+        self.table
+            .publish_when_committed(async move {
+                let published_live_rows_delta = {
+                    let _visibility = table.visibility_for_publish().await;
+                    let _fence = table.listing_fence_for_publish().await;
+                    table
+                        .commit_on_conflict_publish(
+                            update,
+                            snapshot
+                                .as_ref()
+                                .map(|(id, sequence)| (id.as_str(), *sequence)),
+                        )
+                        .await;
+                    reserved_live_rows_delta.published(table.statistics_epoch())
+                };
+                table.schedule_post_write_maintenance(
+                    Some(stats),
+                    wrote_new_snapshot,
+                    retention_requested,
+                    live_rows_delta,
+                    published_live_rows_delta,
+                );
+            })
+            .await;
+        rows
     }
 
     /// Publish a staged plain append and account for it: draw its sequence,
@@ -1756,7 +1826,13 @@ impl<'a> AppendMutationWriter<'a> {
         prepared_stream: SendableRecordBatchStream,
         post_validation: &Arc<ParkingMutex<Option<PostValidationState>>>,
         estimated_bytes: Option<u64>,
-    ) -> Result<(u64, Arc<ColumnStatsAccumulator>, PkDigestSet, usize)> {
+    ) -> Result<(
+        u64,
+        Arc<ColumnStatsAccumulator>,
+        PkDigestSet,
+        usize,
+        Option<WrittenSnapshotPublish>,
+    )> {
         let new_snapshot_id = uuid::Uuid::now_v7().to_string();
         let target_size_bytes = self.context.target_file_size_bytes();
         let write_start = Instant::now();
@@ -1801,20 +1877,25 @@ impl<'a> AppendMutationWriter<'a> {
         let superseded = on_conflict_deletions.total_superseded();
         #[cfg(test)]
         self.table.run_test_pre_staged_publish_hook().await;
-        self.publish_written_snapshot(&new_snapshot_id, rows, on_conflict_deletions)
+        let after_commit = self
+            .publish_written_snapshot(&new_snapshot_id, rows, on_conflict_deletions)
             .await?;
-        Ok((rows, stats_acc, validated_keys, superseded))
+        Ok((rows, stats_acc, validated_keys, superseded, after_commit))
     }
 
     /// Resolve `on_conflict_deletions` and publish `new_snapshot_id`, holding
     /// `rows` written rows, as a protected snapshot, atomically with the
-    /// deletions. A write of no rows publishes only the deletions.
+    /// deletions. A write of no rows publishes only the deletions. Inside a
+    /// same-record scope whose owner commits the write's catalog change, the
+    /// publish is returned instead, for after that commit.
     async fn publish_written_snapshot(
         &self,
         new_snapshot_id: &str,
         rows: u64,
         on_conflict_deletions: super::on_conflict::OnConflictDeletions,
-    ) -> Result<()> {
+    ) -> Result<Option<WrittenSnapshotPublish>> {
+        let left_to_owner = crate::catalog::same_record_scope_id().is_some()
+            && crate::catalog::commit_left_to_scope_owner();
         // A refused index upload must precede any durable conflict deletion.
         let files = self.table.uncommitted_files().files(new_snapshot_id);
         let staged = async {
@@ -1867,8 +1948,14 @@ impl<'a> AppendMutationWriter<'a> {
         // is the steady state of a scheduled append refresh whose source has
         // no new rows.
         if rows == 0 {
+            if left_to_owner {
+                return Ok(Some(WrittenSnapshotPublish {
+                    update,
+                    snapshot: None,
+                }));
+            }
             self.table.commit_on_conflict_publish(update, None).await;
-            return Ok(());
+            return Ok(None);
         }
 
         // `publish` is the metastore finalization total; the sub-phases attribute
@@ -1891,6 +1978,12 @@ impl<'a> AppendMutationWriter<'a> {
             )
             .await?;
         record_cayenne_write_phase(self.table.table_name(), "publish_seq", seq_start);
+        if left_to_owner {
+            return Ok(Some(WrittenSnapshotPublish {
+                update,
+                snapshot: Some((new_snapshot_id.to_string(), new_sequence)),
+            }));
+        }
         // Atomically publish the deletion-cache update and the protected snapshot
         // so concurrent scans never observe the new protected snapshot with a stale deletion view (the duplicate-PK window).
         let cas_start = Instant::now();
@@ -1902,7 +1995,7 @@ impl<'a> AppendMutationWriter<'a> {
         // Fold the metastore publish-wall latency into the adaptive tuner's
         // publish-bound signal (the single-writer finalization on the CDC-apply path).
         self.context.record_publish_latency(publish_start.elapsed());
-        Ok(())
+        Ok(None)
     }
 
     async fn try_inline_or_restream(

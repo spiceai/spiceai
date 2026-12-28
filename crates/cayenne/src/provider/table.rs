@@ -30072,7 +30072,8 @@ impl CayenneTableProvider {
 
     /// Atomically publish on-conflict inlined/deletion updates and, when
     /// `protected_snapshot_id` is set, the protected-snapshot entry for a newly
-    /// written snapshot — all under a single `scan_state_lock.write()` guard.
+    /// written snapshot — all under a single `scan_state_lock.write()` guard,
+    /// or the owner's when it runs under [`Self::run_under_publish_fences`].
     ///
     /// Only the synchronous in-memory commits run under the guard; all durable
     /// I/O (deletion vectors, sequence records) is performed by the caller
@@ -30088,7 +30089,7 @@ impl CayenneTableProvider {
             return;
         }
         let Some((snapshot_id, threshold)) = protected_snapshot else {
-            let _view_guard = self.scan_state_lock.write().await;
+            let _view_guard = self.scan_state_for_publish().await;
             self.mark_maintained_aggregates_stale_on_checkpoint();
             self.publish_on_conflict_update(update);
             // Bump under the write guard so a concurrent scan cannot hit the
@@ -30104,7 +30105,7 @@ impl CayenneTableProvider {
         let mut update = Some(update);
         loop {
             let prepared = self.prepare_protected_snapshot_update(snapshot_id, threshold);
-            let _view_guard = self.scan_state_lock.write().await;
+            let _view_guard = self.scan_state_for_publish().await;
             if self.try_commit_prepared_protected_snapshot(prepared) {
                 let update = update.take().unwrap_or_else(OnConflictUpdate::none);
                 self.mark_maintained_aggregates_stale_on_checkpoint();
