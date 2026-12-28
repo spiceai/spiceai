@@ -55,6 +55,7 @@ fn main() -> Result<(), String> {
                 "cold-promotion",
                 "compaction-handout-reached",
                 "compaction-handout-keyed-reached",
+                "compaction-handout-protected-reached",
                 "read-progress",
                 "read-same-key",
                 "source-positions",

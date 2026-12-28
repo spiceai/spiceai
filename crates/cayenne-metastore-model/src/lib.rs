@@ -9,6 +9,7 @@ mod checkpoint_packs;
 mod commit_joining;
 mod commits;
 mod compaction_handout;
+mod compaction_handout_protected;
 mod concurrent;
 mod core;
 mod data_files;
@@ -3266,6 +3267,69 @@ fn concurrent_maintenance_runs() -> Vec<Run> {
             5,
             "the visible rows equal the serial history's",
         ),
+        (
+            "compaction-handout-protected",
+            "compaction-handout-protected",
+            "base",
+            4,
+            "",
+        ),
+        (
+            "compaction-handout-protected-reached",
+            "compaction-handout-protected",
+            "reached",
+            3,
+            "",
+        ),
+        (
+            "compaction-handout-protected-no-input-guard",
+            "compaction-handout-protected",
+            "no-input-guard",
+            3,
+            "the visible rows equal the serial history's",
+        ),
+        (
+            "compaction-handout-protected-checks-committed",
+            "compaction-handout-protected",
+            "checks-committed",
+            3,
+            "the visible rows equal the serial history's",
+        ),
+        (
+            "compaction-handout-protected-cutoff-ignores-memory",
+            "compaction-handout-protected",
+            "cutoff-ignores-memory",
+            3,
+            "the visible rows equal the serial history's",
+        ),
+        (
+            "compaction-handout-protected-cutoff-at-landing",
+            "compaction-handout-protected",
+            "cutoff-at-landing",
+            3,
+            "the visible rows equal the serial history's",
+        ),
+        (
+            "compaction-handout-protected-hands-out-above-cutoff",
+            "compaction-handout-protected",
+            "hands-out-above-cutoff",
+            3,
+            "the visible rows equal the serial history's",
+        ),
+        (
+            "compaction-handout-protected-reads-older-head",
+            "compaction-handout-protected",
+            "reads-older-head",
+            3,
+            "the visible rows equal the serial history's",
+        ),
+        (
+            "compaction-handout-protected-prunes-unchecked",
+            "compaction-handout-protected",
+            "prunes-unchecked",
+            3,
+            "the visible rows equal the serial history's",
+        ),
         ("replace-in-place", "replace-in-place", "base", 1, ""),
         (
             "replace-in-place-overwrite",
@@ -4589,6 +4653,7 @@ where
         || run.family == "remote-maintenance"
         || run.family == "position-deletes"
         || run.family == "compaction-handout"
+        || run.family == "compaction-handout-protected"
         || run.family == "replace-in-place"
         || run.family == "replace-in-place-keyed"
         || run.family == "mem-tier"
@@ -4705,6 +4770,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
     let standby_required = matches!(
         run.family,
         "compaction-handout"
+            | "compaction-handout-protected"
             | "standby"
             | "object-names"
             | "reads"
@@ -5027,6 +5093,7 @@ where
                 || run.family == "remote-maintenance"
                 || run.family == "position-deletes"
                 || run.family == "compaction-handout"
+                || run.family == "compaction-handout-protected"
                 || run.family == "replace-in-place"
                 || run.family == "replace-in-place-keyed"
                 || run.family == "cold-promotion"
@@ -5134,6 +5201,11 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "compaction-handout" => {
             v.visit(compaction_handout::Protocol::new(r.mode, r.bound), r, None)
         }
+        "compaction-handout-protected" => v.visit(
+            compaction_handout_protected::Protocol::new(r.mode, r.bound),
+            r,
+            None,
+        ),
         "replace-in-place" => v.visit(replace_in_place::Protocol::new(r.mode), r, None),
         "replace-in-place-keyed" => v.visit(replace_in_place_keyed::Protocol::new(r.mode), r, None),
         "lifecycle-composed" => v.visit(
@@ -5534,11 +5606,12 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 20] = [
+    const TEXT_ONLY: [&str; 21] = [
         "action-compatibility",
         "checkpoint-packs",
         "commit-joining",
         "compaction-handout",
+        "compaction-handout-protected",
         "group-commit",
         "publisher",
         "publisher-conflicts",
@@ -5653,7 +5726,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 47, "{:?}", render.families);
+        assert_eq!(render.families.len(), 48, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",
