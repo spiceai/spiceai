@@ -7603,7 +7603,8 @@ enum WriteShapeDecision {
     /// columns — the structural case.
     SerialSortColumns = 0,
     /// The write must produce one sequence of files for another reason (position
-    /// deletes, a curve-clustered promotion).
+    /// deletes, a curve-clustered promotion), or its policy allows one encoder
+    /// (`WritePolicy::max_shards`).
     SerialRequired = 1,
     /// The byte estimate produced fewer shards than the concurrency cap.
     SizeBounded = 2,
@@ -19792,15 +19793,13 @@ impl CayenneTableProvider {
         // cancelled while they encode keeps them until they stop. No-op
         // (ungated) when no budget is installed (unit tests, embedders). See
         // `write_budget`.
-        let shard_count = self
-            .snapshot_shard_count(
-                target_partitions,
-                target_size_bytes,
-                estimated_bytes,
-                fan_out,
-            )
-            .min(max_shards.unwrap_or(usize::MAX))
-            .max(1);
+        let sized_shards = self.snapshot_shard_count(
+            target_partitions,
+            target_size_bytes,
+            estimated_bytes,
+            fan_out,
+        );
+        let shard_count = sized_shards.min(max_shards.unwrap_or(usize::MAX)).max(1);
         // `snapshot_write_concurrency` already clamps the fan-out to
         // `target_partitions`, so there is no second clamp here — one place owns
         // the rule. Permitting for that count is what keeps a
@@ -19949,6 +19948,18 @@ impl CayenneTableProvider {
                 });
                 config
             });
+        // Sizing the write, above and for its shard config, records the fan-out
+        // the table asks for. A policy that allows fewer encoders decides instead.
+        if shard_count < sized_shards {
+            self.record_write_shape(
+                shard_count,
+                if shard_count == 1 {
+                    WriteShapeDecision::SerialRequired
+                } else {
+                    WriteShapeDecision::ConcurrencyBounded
+                },
+            );
+        }
         // The permits the partitioned write's encoder budget did not take pay
         // for encoding, not for waiting on the object store: the sink releases
         // them once every encode shard has encoded its last file, before that
