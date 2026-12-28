@@ -1,5 +1,5 @@
 name: cluster-object-native-unpartitioned
-duration: 94s
+duration: 98s
 description: >
   On a cluster of two executors whose CDC Cayenne dataset has no partitions
   (no `partition_by`, and no `primary_key` the runner would partition by) and
