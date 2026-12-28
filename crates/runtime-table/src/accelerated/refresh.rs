@@ -53,7 +53,7 @@ use spicepod::metric::Metrics;
 use tokio::runtime::Handle;
 use tokio::select;
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore, watch};
 use tokio::time::{Instant, Sleep, sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -971,7 +971,7 @@ pub struct Refresher {
     snapshot_task: Option<tokio::task::JoinHandle<()>>,
     initial_snapshot: Option<InitialSnapshot>,
 
-    initial_load_completed: Arc<AtomicBool>,
+    initial_load_completed: Arc<watch::Sender<bool>>,
     disable_federation: bool,
     semaphore: Option<Arc<Semaphore>>,
     /// Records each completed refresh so callers can wait for one. `None` when
@@ -1063,7 +1063,7 @@ impl Refresher {
             checkpointer: None,
             refresh_on_startup: RefreshOnStartup::default(),
             synchronize_with: None,
-            initial_load_completed: Arc::new(AtomicBool::new(false)),
+            initial_load_completed: Arc::new(watch::Sender::new(false)),
             disable_federation: false,
             semaphore: None,
             refresh_completion: None,
@@ -1224,12 +1224,22 @@ impl Refresher {
 
     pub fn set_initial_load_completed(&self, initial_load_completed: bool) {
         self.initial_load_completed
-            .store(initial_load_completed, Ordering::Relaxed);
+            .send_replace(initial_load_completed);
     }
 
     #[must_use]
     pub fn initial_load_completed(&self) -> bool {
-        self.initial_load_completed.load(Ordering::Relaxed)
+        *self.initial_load_completed.borrow()
+    }
+
+    /// Returns once the initial load has completed.
+    pub(super) async fn wait_for_initial_load(&self) {
+        // The sender lives as long as `self`, so the wait cannot fail.
+        let _ = self
+            .initial_load_completed
+            .subscribe()
+            .wait_for(|completed| *completed)
+            .await;
     }
 
     #[must_use]
@@ -2257,14 +2267,14 @@ fn refresh_result_changed_accelerator(result: &super::Result<RefreshOutcome>) ->
 /// reload, `PartitionsLoaded`).
 async fn after_refresh_task_completed(
     refresh_succeeded: bool,
-    initial_load_completed: &AtomicBool,
+    initial_load_completed: &watch::Sender<bool>,
     invalidate: impl std::future::Future<Output = ()>,
     record_done: impl std::future::Future<Output = ()>,
     retry_scheduled: bool,
 ) {
     invalidate.await;
     if refresh_succeeded {
-        initial_load_completed.store(true, Ordering::Relaxed);
+        initial_load_completed.send_replace(true);
         record_done.await;
     } else if !retry_scheduled {
         record_done.await;
@@ -2789,7 +2799,7 @@ mod tests {
     /// same completion.
     #[tokio::test]
     async fn after_refresh_task_completed_invalidates_before_ready_flag() {
-        let initial_load_completed = AtomicBool::new(false);
+        let initial_load_completed = watch::Sender::new(false);
         let invalidated = AtomicBool::new(false);
         let recorded = AtomicBool::new(false);
 
@@ -2798,14 +2808,14 @@ mod tests {
             &initial_load_completed,
             async {
                 assert!(
-                    !initial_load_completed.load(Ordering::Relaxed),
+                    !*initial_load_completed.borrow(),
                     "the ready flag must stay down while invalidation is running"
                 );
                 invalidated.store(true, Ordering::Relaxed);
             },
             async {
                 assert!(
-                    initial_load_completed.load(Ordering::Relaxed),
+                    *initial_load_completed.borrow(),
                     "the ready flag must be stored before the completion is recorded"
                 );
                 assert!(
@@ -2820,7 +2830,7 @@ mod tests {
 
         assert!(invalidated.load(Ordering::Relaxed), "invalidation must run");
         assert!(
-            initial_load_completed.load(Ordering::Relaxed),
+            *initial_load_completed.borrow(),
             "successful refresh must publish the ready flag"
         );
         assert!(
@@ -2834,13 +2844,13 @@ mod tests {
     /// flag cannot be evicted by this completion.
     #[tokio::test]
     async fn after_refresh_task_completed_warmup_store_survives_invalidation() {
-        let initial_load_completed = Arc::new(AtomicBool::new(false));
+        let initial_load_completed = Arc::new(watch::Sender::new(false));
         let invalidated = Arc::new(AtomicBool::new(false));
 
         let flag = Arc::clone(&initial_load_completed);
         let inv = Arc::clone(&invalidated);
         let warmup = tokio::spawn(async move {
-            while !flag.load(Ordering::Relaxed) {
+            while !*flag.borrow() {
                 tokio::task::yield_now().await;
             }
             inv.load(Ordering::Relaxed)
@@ -2866,7 +2876,7 @@ mod tests {
 
     #[tokio::test]
     async fn after_refresh_task_completed_failed_refresh_invalidates_without_ready_flag() {
-        let initial_load_completed = AtomicBool::new(false);
+        let initial_load_completed = watch::Sender::new(false);
         let invalidated = AtomicBool::new(false);
         let recorded = AtomicBool::new(false);
 
@@ -2888,7 +2898,7 @@ mod tests {
             "a failed refresh that rewrote the accelerator must still invalidate"
         );
         assert!(
-            !initial_load_completed.load(Ordering::Relaxed),
+            !*initial_load_completed.borrow(),
             "a failed refresh must not publish the ready flag"
         );
         assert!(
@@ -2899,7 +2909,7 @@ mod tests {
 
     #[tokio::test]
     async fn after_refresh_task_completed_oneshot_failure_records_without_ready_flag() {
-        let initial_load_completed = AtomicBool::new(false);
+        let initial_load_completed = watch::Sender::new(false);
         let invalidated = AtomicBool::new(false);
         let recorded = AtomicBool::new(false);
 
@@ -2921,7 +2931,7 @@ mod tests {
             "a failed one-shot refresh must still invalidate"
         );
         assert!(
-            !initial_load_completed.load(Ordering::Relaxed),
+            !*initial_load_completed.borrow(),
             "a failed refresh must not publish the ready flag"
         );
         assert!(

@@ -874,3 +874,167 @@ async fn a_refused_close_after_a_suspension_fails_the_drain_at_shutdown() {
         );
     }
 }
+
+/// Where the writer records its completed initial load: a write of it waits for a
+/// permit from `answers`, and `began` counts the ones that started.
+struct SlowInitialLoad {
+    record: InitialLoad,
+    began: tokio::sync::watch::Sender<usize>,
+    answers: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl runtime_checkpoint_api::BlobCheckpointStore for SlowInitialLoad {
+    async fn get(
+        &self,
+    ) -> Result<
+        Option<runtime_checkpoint_api::BlobCheckpoint>,
+        runtime_checkpoint_api::CheckpointError,
+    > {
+        self.record.get().await
+    }
+
+    async fn upsert(&self, data: &str) -> Result<(), runtime_checkpoint_api::CheckpointError> {
+        self.began.send_modify(|began| *began += 1);
+        self.answers.acquire().await.expect("open").forget();
+        self.record.upsert(data).await
+    }
+
+    async fn delete(&self) -> Result<(), runtime_checkpoint_api::CheckpointError> {
+        self.record.delete().await
+    }
+}
+
+/// A table this instance writes for others while `writes` holds, with a store
+/// that answers `answers` writes of the initial-load record.
+async fn writer_table(
+    answers: usize,
+    writes: tokio::sync::watch::Receiver<bool>,
+) -> (AcceleratedTable, Arc<SlowInitialLoad>) {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let empty = || {
+        Arc::new(
+            data_components::arrow::write::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                .expect("table"),
+        )
+    };
+    let initial_load = Arc::new(SlowInitialLoad {
+        record: InitialLoad(parking_lot::Mutex::new(None)),
+        began: tokio::sync::watch::Sender::new(0),
+        answers: tokio::sync::Semaphore::new(answers),
+    });
+    let mut builder = Builder::new(
+        runtime_status::RuntimeStatus::new(),
+        TableReference::bare("initial_load_record"),
+        Arc::new(FederatedTable::new_unchecked(empty())),
+        "arrow".into(),
+        empty(),
+        refresh::Refresh::new(super::RefreshMode::Disabled),
+        Handle::current(),
+    );
+    builder.shared(super::SharedAcceleration::Writer {
+        initial_load: Arc::clone(&initial_load) as _,
+        writes,
+        reload: Arc::new(|| {}),
+    });
+    (builder.build().await.expect("table"), initial_load)
+}
+
+impl SlowInitialLoad {
+    fn recorded(&self) -> Option<String> {
+        self.record.0.lock().clone()
+    }
+
+    async fn write_began(&self) {
+        self.began
+            .subscribe()
+            .wait_for(|began| *began > 0)
+            .await
+            .expect("the record is being written");
+    }
+}
+
+/// The record follows the completed load at once, not at the next poll.
+#[tokio::test(start_paused = true)]
+async fn a_completed_initial_load_is_recorded_at_once() {
+    let (_writes, writes) = tokio::sync::watch::channel(true);
+    let (table, initial_load) = writer_table(1, writes).await;
+    tokio::time::sleep(Duration::from_millis(10_500)).await;
+    assert_eq!(*initial_load.began.borrow(), 0, "nothing has loaded yet");
+
+    let completed = tokio::time::Instant::now();
+    table.refresher().set_initial_load_completed(true);
+    initial_load.write_began().await;
+    assert_eq!(completed.elapsed(), Duration::ZERO);
+}
+
+/// A writer that closes just after its initial load still records it, or a
+/// replica of a copy would never serve the rows it holds.
+#[tokio::test(start_paused = true)]
+async fn a_closing_table_finishes_the_record_of_its_initial_load() {
+    let (_writes, writes) = tokio::sync::watch::channel(true);
+    let (table, initial_load) = writer_table(0, writes).await;
+    table.refresher().set_initial_load_completed(true);
+    initial_load.write_began().await;
+
+    let drain = table.drain_changes();
+    tokio::pin!(drain);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut drain)
+            .await
+            .is_err(),
+        "the table waits for its record"
+    );
+    initial_load.answers.add_permits(1);
+    drain.await.expect("the table closes");
+    assert_eq!(initial_load.recorded().as_deref(), Some("loaded"));
+}
+
+/// A load that has not completed is never recorded, and closing does not wait.
+#[tokio::test(start_paused = true)]
+async fn a_table_that_closes_during_its_initial_load_records_nothing() {
+    let (_writes, writes) = tokio::sync::watch::channel(true);
+    let (table, initial_load) = writer_table(1, writes).await;
+
+    let closing = tokio::time::Instant::now();
+    table.drain_changes().await.expect("the table closes");
+    assert_eq!(closing.elapsed(), Duration::ZERO);
+    assert_eq!(*initial_load.began.borrow(), 0);
+    assert_eq!(initial_load.recorded(), None);
+}
+
+/// A store that does not answer holds a closing table for a bounded time.
+#[tokio::test(start_paused = true)]
+async fn a_closing_table_gives_up_on_a_record_that_is_not_answered() {
+    let (_writes, writes) = tokio::sync::watch::channel(true);
+    let (table, initial_load) = writer_table(0, writes).await;
+    table.refresher().set_initial_load_completed(true);
+    initial_load.write_began().await;
+
+    let closing = tokio::time::Instant::now();
+    table.drain_changes().await.expect("the table closes");
+    let took = closing.elapsed();
+    let limit = super::INITIAL_LOAD_RECORD_CLOSE_TIMEOUT;
+    assert!(
+        (limit..limit + Duration::from_millis(100)).contains(&took),
+        "closed after {took:?}"
+    );
+    assert_eq!(initial_load.recorded(), None);
+}
+
+/// An instance that no longer writes the acceleration records nothing, neither
+/// once its load completes nor as its table closes.
+#[tokio::test(start_paused = true)]
+async fn an_instance_that_lost_writing_does_not_record_an_initial_load() {
+    let (writing, writes) = tokio::sync::watch::channel(true);
+    let (table, initial_load) = writer_table(1, writes).await;
+    writing.send_replace(false);
+    table.refresher().set_initial_load_completed(true);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    let closing = tokio::time::Instant::now();
+    table.drain_changes().await.expect("the table closes");
+    assert_eq!(closing.elapsed(), Duration::ZERO);
+    assert_eq!(*initial_load.began.borrow(), 0);
+    assert_eq!(initial_load.recorded(), None);
+}

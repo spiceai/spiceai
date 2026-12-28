@@ -35,9 +35,9 @@ use tokio::{
     task::JoinHandle,
 };
 
-use std::sync::atomic::{AtomicBool, AtomicI64};
+use std::sync::atomic::AtomicI64;
 use std::{any::Any, panic::AssertUnwindSafe, sync::Arc};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 
 use super::refresh::Refresh;
 use datafusion::{common::TableReference, datasource::TableProvider};
@@ -67,7 +67,7 @@ pub struct RefreshTaskRunnerBuilder {
     /// Shared with `CachingAccelerationScanExec`.
     accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     last_updated_at: Arc<AtomicI64>,
-    initial_load_completed: Option<Arc<AtomicBool>>,
+    initial_load_completed: Option<Arc<watch::Sender<bool>>>,
     /// Whether the acceleration uses S3 Express One Zone storage.
     is_s3_express_acceleration: bool,
     engine_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
@@ -214,7 +214,7 @@ impl RefreshTaskRunnerBuilder {
     }
 
     #[must_use]
-    pub fn with_initial_load_completed(mut self, flag: Arc<AtomicBool>) -> Self {
+    pub fn with_initial_load_completed(mut self, flag: Arc<watch::Sender<bool>>) -> Self {
         self.initial_load_completed = Some(flag);
         self
     }
