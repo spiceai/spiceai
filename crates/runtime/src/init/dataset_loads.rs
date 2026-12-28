@@ -68,6 +68,8 @@ pub(crate) struct DatasetLoads {
     /// Datasets the Spicepod change being applied loads again or removes, until
     /// its app is installed ([`DatasetLoads::is_changing`]).
     changing: parking_lot::Mutex<HashSet<ResolvedTableReference>>,
+    /// How many Spicepod changes have begun ([`DatasetLoads::changes`]).
+    changes: std::sync::atomic::AtomicU64,
 }
 
 /// A Spicepod change being applied, from [`DatasetLoads::begin_change`] until its
@@ -88,6 +90,7 @@ impl Default for DatasetLoads {
             refused: parking_lot::Mutex::new(HashSet::new()),
             rejected: parking_lot::Mutex::new(HashSet::new()),
             changing: parking_lot::Mutex::new(HashSet::new()),
+            changes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -252,7 +255,14 @@ impl DatasetLoads {
     /// Starts applying a Spicepod change. The caller holds the runtime's apply
     /// lock, and drops this once the change's app is installed.
     pub(crate) fn begin_change(self: &Arc<Self>) -> DatasetChange {
+        self.changes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         DatasetChange(Arc::clone(self))
+    }
+
+    /// How many Spicepod changes have begun, which tells one from the next.
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Notes that the Spicepod change being applied replaces or removes the table of
