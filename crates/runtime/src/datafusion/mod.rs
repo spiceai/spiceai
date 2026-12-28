@@ -4557,17 +4557,21 @@ impl DataFusion {
         name: &TableReference,
         table: &TableInstance,
     ) -> Result<Option<GenerationPermit>> {
-        let permit =
-            self.change_generations
-                .lock(name)
-                .await
-                .context(UnableToDrainChangesSnafu {
-                    dataset_name: name.to_string(),
-                })?;
-        Ok(self
-            .table_instance_is_current(table)
-            .await
-            .then_some(permit))
+        // A Spicepod change that has replaced the table can hold the permit for
+        // as long as its own load retries, so the wait ends once the table is gone.
+        while self.table_instance_is_current(table).await {
+            let locked =
+                tokio::time::timeout(Duration::from_secs(1), self.change_generations.lock(name));
+            let Ok(permit) = locked.await else {
+                continue;
+            };
+            let permit = permit.context(UnableToDrainChangesSnafu {
+                dataset_name: name.to_string(),
+            })?;
+            let current = self.table_instance_is_current(table).await;
+            return Ok(current.then_some(permit));
+        }
+        Ok(None)
     }
 
     async fn generation_lock(&self, name: &TableReference) -> Result<GenerationPermit> {
@@ -4703,7 +4707,8 @@ impl DataFusion {
         Ok(())
     }
 
-    pub async fn create_accelerated_table(
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn create_accelerated_table(
         &self,
         dataset: &Dataset,
         source: Arc<dyn DataConnector>,

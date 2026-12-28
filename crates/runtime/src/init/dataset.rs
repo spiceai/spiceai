@@ -2332,7 +2332,7 @@ impl Runtime {
                         None => return,
                     },
                     (name, table) = next_kept_table(&mut kept) => {
-                        (WriterRoleChange::Dataset(name), table)
+                        (WriterRoleChange::Dataset(name), Some(table))
                     }
                 }
             };
@@ -2363,7 +2363,7 @@ impl Runtime {
             kept.remove(&name);
             // A Spicepod change replaced or removed the table meanwhile.
             if let Some(table) = &retried
-                && !this.df.table_instance_is_current(table).await
+                && !this.still_serves(&name, table.as_ref()).await
             {
                 continue;
             }
@@ -2377,13 +2377,9 @@ impl Runtime {
             };
             // Read last: a Spicepod change marks the dataset before it touches
             // the table, and installs its app before it clears the mark.
-            if this.dataset_loads.is_changing(&name) {
+            if this.dataset_loads.is_changing(&name) || !this.is_installed(&app).await {
                 let at = tokio::time::Instant::now() + SPICEPOD_CHANGE_RETRY;
-                kept.insert(name, (at, retried));
-                continue;
-            }
-            if !this.is_installed(&app).await {
-                queued.push_front(WriterRoleChange::Dataset(name));
+                kept.insert(name, (at, served));
                 continue;
             }
             let Some(dataset) = this
@@ -2439,7 +2435,7 @@ impl Runtime {
         served: Option<TableInstance>,
         load_again: LoadAgain,
     ) {
-        let (ds, bootstrap, load) = {
+        let (ds, load) = {
             // Held until the load is queued: a change applied before that is
             // seen here, and one applied after it supersedes the load.
             let _unchanging = self.apply_app_lock.lock().await;
@@ -2463,31 +2459,54 @@ impl Runtime {
             }
             self.status
                 .update_dataset(&ds.name, status::ComponentStatus::Refreshing);
-            let bootstrap = match load_again {
-                LoadAgain::Over(bootstrap) => bootstrap,
-                LoadAgain::Anew { initialize } => {
-                    if !Arc::clone(&self)
-                        .remove_dataset(
-                            ds.name.clone(),
-                            ds.acceleration.as_ref(),
-                            CacheInvalidation::Reload,
-                        )
-                        .await
-                    {
-                        return;
-                    }
-                    if initialize {
-                        self.df.awaiting_accelerator_reinitialization(&ds.name)
-                    } else {
-                        BootstrapStatus::None.into()
-                    }
-                }
-            };
             let load = self.dataset_loads.begin(&ds.name, stored_signal(&ds));
-            (ds, bootstrap, load)
+            (ds, load)
+        };
+        let bootstrap = match load_again {
+            LoadAgain::Over(bootstrap) => bootstrap,
+            LoadAgain::Anew { initialize } => {
+                // Not under the apply lock: the table's accepted writes may have to
+                // wait for their store, and other datasets' edits should not.
+                if !self.unregister_for(&ds, &load).await {
+                    return;
+                }
+                if initialize {
+                    self.df.awaiting_accelerator_reinitialization(&ds.name)
+                } else {
+                    BootstrapStatus::None.into()
+                }
+            }
         };
         let load_semaphore = Arc::clone(&self.dataset_load_semaphore);
         self.load_dataset(ds, bootstrap, load_semaphore, load).await;
+    }
+
+    /// Unregisters `ds` so that `load` can load it anew, trying again until it can.
+    /// Returns `false` if `load` was superseded or the runtime shuts down first.
+    async fn unregister_for(self: &Arc<Self>, ds: &Dataset, load: &DatasetLoad) -> bool {
+        let shutdown_token = self.status.shutdown_token();
+        loop {
+            {
+                let Some(_attempt) = load.start_attempt().await else {
+                    return false;
+                };
+                if Arc::clone(self)
+                    .remove_dataset(
+                        ds.name.clone(),
+                        ds.acceleration.as_ref(),
+                        CacheInvalidation::Reload,
+                    )
+                    .await
+                {
+                    return true;
+                }
+            }
+            tokio::select! {
+                () = tokio::time::sleep(WRITER_ROLE_RELOAD_RETRY) => {},
+                () = load.superseded() => return false,
+                () = shutdown_token.cancelled() => return false,
+            }
+        }
     }
 
     async fn is_installed(&self, app: &Arc<App>) -> bool {
@@ -5030,8 +5049,8 @@ fn with_localpod_dependents(
 }
 
 /// The tables [`Runtime::reload_on_writer_changes`] left registered because it
-/// could not replace them, by dataset, each with the time it tries again. A
-/// request put off for a Spicepod change has no table to compare with.
+/// could not replace them, by dataset, each with the time it tries again, and
+/// `None` for a request put off for a Spicepod change while none was registered.
 type KeptTables = HashMap<TableReference, (tokio::time::Instant, Option<TableInstance>)>;
 
 /// How soon a reload put off for a Spicepod change being applied is tried again.
