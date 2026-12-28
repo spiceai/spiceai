@@ -20,13 +20,14 @@ limitations under the License.
 //! on `CayenneTableProvider`.
 
 use crate::json_shred::KeptJsonKeys;
-use crate::metadata::InlinedData;
+use crate::metadata::{InlinedData, InlinedDataStats};
 use arrow::array::BooleanArray;
 use arrow::record_batch::RecordBatch;
 use arrow_tools::batch_bytes::RetainedBytes;
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion_common::Statistics;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 /// Per-entry decoded view of one metastore inline-data row.
 ///
@@ -234,6 +235,140 @@ pub(crate) struct InlinedDurableCommit {
     /// advances `published_inlined_seq` to this value to make the appended rows
     /// visible.
     pub(crate) published_seq: Option<i64>,
+    /// The entries and stored bytes the commit added, less those its rewrite
+    /// removed.
+    pub(crate) stored: InlineStoredDelta,
+}
+
+/// A change to the entries `cayenne_inlined_data` holds for a table and to
+/// the bytes of their stored payloads, as the catalog's statistics count them
+/// ([`InlinedDataStats::entry_count`] and [`InlinedDataStats::ipc_bytes`]):
+/// what a durable commit added, less what it removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct InlineStoredDelta {
+    pub(crate) entries: i64,
+    pub(crate) bytes: i64,
+}
+
+impl InlineStoredDelta {
+    /// One entry added, whose stored payload is `stored_bytes` long.
+    #[must_use]
+    pub(crate) fn appended(stored_bytes: usize) -> Self {
+        Self {
+            entries: 1,
+            bytes: i64::try_from(stored_bytes).unwrap_or(i64::MAX),
+        }
+    }
+
+    /// Every entry of `data` added.
+    #[must_use]
+    pub(crate) fn appended_entries(data: &[InlinedData]) -> Self {
+        data.iter().fold(Self::default(), |sum, entry| {
+            sum.plus(Self::appended(entry.data_ipc.len()))
+        })
+    }
+
+    /// `entries` entries removed, whose stored payloads were `stored_bytes`
+    /// long together.
+    #[must_use]
+    pub(crate) fn removed(entries: usize, stored_bytes: i64) -> Self {
+        Self {
+            entries: i64::try_from(entries).unwrap_or(i64::MAX).saturating_neg(),
+            bytes: stored_bytes.saturating_neg(),
+        }
+    }
+
+    /// A rewrite: `deleted` entries removed, and the payloads of the entries
+    /// it replaced, `replaced_bytes` long together, stored again in
+    /// `kept_bytes`. The change in bytes is signed and can be an increase: a
+    /// replaced payload may be stored compressed, and the rows kept of it are
+    /// stored as a raw stream.
+    #[must_use]
+    pub(crate) fn rewritten(deleted: usize, replaced_bytes: i64, kept_bytes: i64) -> Self {
+        Self {
+            entries: i64::try_from(deleted).unwrap_or(i64::MAX).saturating_neg(),
+            bytes: kept_bytes.saturating_sub(replaced_bytes),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn plus(self, other: Self) -> Self {
+        Self {
+            entries: self.entries.saturating_add(other.entries),
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
+    }
+}
+
+/// The entries of a table's durable inline corpus and the bytes of their
+/// stored payloads, as this process counts them: set to what the catalog
+/// holds at open and at every read of its statistics under the write lock,
+/// and moved between those reads by every durable inline publish and every
+/// flush. It tells, without a catalog read, whether the write buffer is behind
+/// its flushes on its entries or its bytes, as the row count does for rows.
+#[derive(Debug, Default)]
+pub(crate) struct InlineStoredCount {
+    entries: AtomicI64,
+    bytes: AtomicI64,
+}
+
+impl InlineStoredCount {
+    /// The count of a corpus the catalog reports as `stats`.
+    #[must_use]
+    pub(crate) fn of(stats: &InlinedDataStats) -> Self {
+        Self {
+            entries: AtomicI64::new(stats.entry_count),
+            bytes: AtomicI64::new(stats.ipc_bytes),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn entries(&self) -> i64 {
+        self.entries.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub(crate) fn bytes(&self) -> i64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Set the count to what the catalog holds, read just now.
+    pub(crate) fn set(&self, stats: &InlinedDataStats) {
+        self.entries.store(stats.entry_count, Ordering::Relaxed);
+        self.bytes.store(stats.ipc_bytes, Ordering::Relaxed);
+    }
+
+    /// The corpus is one entry whose stored payload is `stored_bytes` long.
+    pub(crate) fn set_one_entry(&self, stored_bytes: usize) {
+        let one = InlineStoredDelta::appended(stored_bytes);
+        self.entries.store(one.entries, Ordering::Relaxed);
+        self.bytes.store(one.bytes, Ordering::Relaxed);
+    }
+
+    /// The corpus is empty.
+    pub(crate) fn clear(&self) {
+        self.entries.store(0, Ordering::Relaxed);
+        self.bytes.store(0, Ordering::Relaxed);
+    }
+
+    /// Count at least one entry whose stored payload is `stored_bytes` long.
+    /// Never lowers the count.
+    pub(crate) fn raise_to_one_entry(&self, stored_bytes: usize) {
+        let one = InlineStoredDelta::appended(stored_bytes);
+        self.entries.fetch_max(one.entries, Ordering::Relaxed);
+        self.bytes.fetch_max(one.bytes, Ordering::Relaxed);
+    }
+
+    /// Move the count by `delta`, never below zero.
+    pub(crate) fn add(&self, delta: InlineStoredDelta) {
+        let moved = |count: &AtomicI64, by: i64| {
+            let _ = count.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_add(by).max(0))
+            });
+        };
+        moved(&self.entries, delta.entries);
+        moved(&self.bytes, delta.bytes);
+    }
 }
 
 /// Resident Arrow bytes of `batches` and of the columns kept for them
