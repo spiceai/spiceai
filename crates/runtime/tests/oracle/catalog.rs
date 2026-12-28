@@ -337,6 +337,31 @@ async fn outage_failures(rt: &Runtime, relay: &Relay) -> Vec<String> {
     failures
 }
 
+/// Eleven callers wait for a pool of ten through an outage. Once Oracle is back, ten hold the
+/// connections, so the eleventh must hear that the pool is busy, not why connecting failed before.
+async fn busy_pool_failure(relay: &Relay) -> Result<Option<String>, anyhow::Error> {
+    let params = OracleConnectionParams::new(
+        common::ORACLE_USERNAME,
+        common::ORACLE_ROOT_PASSWORD,
+        &format!("//127.0.0.1:{}/FREEPDB1", relay.port),
+    );
+    let pool = connect(&params, None).await?;
+    relay.up.send_replace(false);
+    let (results, ()) = tokio::join!(
+        futures::future::join_all((0..11).map(|_| pool.get_owned())),
+        async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            relay.up.send_replace(true);
+        }
+    );
+    let errors: Vec<String> = results
+        .iter()
+        .filter_map(|result| result.as_ref().err().map(ToString::to_string))
+        .collect();
+    let expected = "No connection to the Oracle server was available within 30 seconds. The server may have stopped answering, or running queries may hold all of the connections. For details, visit: https://spiceai.org/docs/components/data-connectors/oracle";
+    Ok((errors != [expected]).then(|| format!("a busy pool gave {errors:?}")))
+}
+
 /// A table of unsupported types is there, so the catalog must not say that it does not exist.
 async fn unsupported_table_failure(port: u16) -> Result<Option<String>, anyhow::Error> {
     let params = OracleConnectionParams::new(
@@ -399,6 +424,7 @@ async fn oracle_test_catalog() -> Result<(), anyhow::Error> {
             failures.extend(unsupported_table_failure(port).await?);
             failures.extend(refresh_failures(&rt, port).await?);
             failures.extend(outage_failures(&rt, &relay).await);
+            failures.extend(busy_pool_failure(&relay).await?);
 
             container.cleanup().await;
             anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n\n"));
