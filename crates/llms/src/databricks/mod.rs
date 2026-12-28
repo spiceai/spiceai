@@ -526,6 +526,21 @@ mod tests {
             .await;
     }
 
+    async fn serve_stream(server: &MockServer, chunks: impl IntoIterator<Item = Value>) {
+        let events = chunks
+            .into_iter()
+            .map(|chunk| format!("data: {chunk}\n\n"))
+            .chain(["data: [DONE]\n\n".to_string()])
+            .collect::<Vec<_>>()
+            .concat();
+        Mock::given(method("POST"))
+            .and(path("/serving-endpoints/model/invocations"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(events, "text/event-stream"))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
     async fn a_chat_model_calls_the_invocations_path_of_its_serving_endpoint() {
         let server = MockServer::start().await;
@@ -684,31 +699,21 @@ mod tests {
 
     #[tokio::test]
     async fn streamed_content_parts_give_their_text_and_their_reasoning() {
-        let chunk = |delta: Value| {
-            format!(
-                "data: {}\n\n",
-                json!({
-                    "id": "msg_1", "object": "chat.completion.chunk", "created": 1, "model": "model",
-                    "choices": [{"index": 0, "delta": delta, "finish_reason": null}],
-                })
-            )
-        };
-        let events = [
-            chunk(json!({"role": "assistant", "content": [
+        let deltas = [
+            json!({"role": "assistant", "content": [
                 {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Add."}]},
-            ]})),
-            chunk(json!({"content": [{"type": "text", "text": "The sum "}]})),
-            chunk(json!({"content": "is 42."})),
-            "data: [DONE]\n\n".to_string(),
-        ]
-        .concat();
+            ]}),
+            json!({"content": [{"type": "text", "text": "The sum "}]}),
+            json!({"content": "is 42."}),
+        ];
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/serving-endpoints/model/invocations"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(events, "text/event-stream"))
-            .expect(1)
-            .mount(&server)
-            .await;
+        let chunks = deltas.map(|delta| {
+            json!({
+                "id": "msg_1", "object": "chat.completion.chunk", "created": 1, "model": "model",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": null}],
+            })
+        });
+        serve_stream(&server, chunks).await;
 
         let chunks: Vec<_> = model_at(&server)
             .chat_stream(request())
@@ -740,36 +745,26 @@ mod tests {
     #[tokio::test]
     async fn a_stream_reports_its_running_usage_once() {
         let texts = ["36939", "x", "8922.4", " = ", "329,511,111.6", ""];
-        let events: String = texts
+        let server = MockServer::start().await;
+        let chunks = texts
             .iter()
             .zip([20, 22, 24, 28, 30, 36])
             .map(|(text, completion)| {
-                format!(
-                    "data: {}\n\n",
-                    json!({
-                        "id": "chatcmpl_1", "object": "chat.completion.chunk", "created": 1, "model": "model",
-                        "choices": [{
-                            "index": 0,
-                            "delta": {"role": "assistant", "content": text},
-                            "finish_reason": if text.is_empty() { json!("stop") } else { Value::Null },
-                        }],
-                        "usage": {
-                            "prompt_tokens": 30,
-                            "completion_tokens": completion,
-                            "total_tokens": 30 + completion,
-                        },
-                    })
-                )
-            })
-            .collect();
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_raw(format!("{events}data: [DONE]\n\n"), "text/event-stream"),
-            )
-            .mount(&server)
-            .await;
+                json!({
+                    "id": "chatcmpl_1", "object": "chat.completion.chunk", "created": 1, "model": "model",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": text},
+                        "finish_reason": if text.is_empty() { json!("stop") } else { Value::Null },
+                    }],
+                    "usage": {
+                        "prompt_tokens": 30,
+                        "completion_tokens": completion,
+                        "total_tokens": 30 + completion,
+                    },
+                })
+            });
+        serve_stream(&server, chunks).await;
 
         let chunks: Vec<_> = model_at(&server)
             .chat_stream(request())
