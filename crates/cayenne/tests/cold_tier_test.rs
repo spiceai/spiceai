@@ -1219,6 +1219,93 @@ async fn test_cold_tier_cdc_memory_upsert_after_promotion_impl(
     Ok(())
 }
 
+test_with_backends!(test_cold_tier_limit_with_in_memory_cdc_deletes_impl);
+
+/// CDC deletes held in the in-memory tier hide rows of cold files through a
+/// filter above the cold scan, so a LIMIT must not reach that scan.
+async fn test_cold_tier_limit_with_in_memory_cdc_deletes_impl(
+    fixture: common::TestFixture,
+) -> TestResult<()> {
+    const ROWS: i64 = 1_000;
+    const DELETED: i64 = 990;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+    let cold_dir = fixture.temp_dir.path().join("cold");
+    std::fs::create_dir_all(&cold_dir)?;
+
+    let mut options = cold_table_options_with_conflict(
+        &fixture,
+        "cold_limit_t",
+        &schema,
+        &cold_dir,
+        300_000,
+        Some(OnConflict::Upsert(ColumnReference::new(vec![
+            "id".to_string(),
+        ]))),
+    );
+    options.vortex_config.cdc_durability = CdcDurability::Memory;
+    // The deletes stay in memory: only the test checkpoints the in-memory tier.
+    options.vortex_config.cdc_mem_tier_checkpoint_interval_ms = 0;
+    options.vortex_config.cdc_mem_tier_max_age_ms = 0;
+    options.vortex_config.cdc_mem_tier_seal_age_ms = 0;
+
+    let catalog: Arc<dyn MetadataCatalog> =
+        Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
+    let ctx = SessionContext::new();
+    let table =
+        Arc::new(CayenneTableProvider::create_table(catalog, options, ctx.runtime_env()).await?);
+    table.install_slot_advancer(Arc::new(NoopSlotAdvancer));
+    ctx.register_table("cold_limit_t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
+
+    let rows: Vec<(i64, i64)> = (0..ROWS).map(|i| (i, i * 2)).collect();
+    cdc_upsert(&table, &schema, &rows).await?;
+    flush_warm(&table).await;
+    assert!(table.promote_warm_to_cold().await?, "promotion fires");
+
+    let deleted = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..DELETED)),
+            Arc::new(Int64Array::from_iter_values((0..DELETED).map(|i| i * 2))),
+        ],
+    )?;
+    assert!(
+        table
+            .write_cdc_delete_keys_in_memory(&deleted)
+            .await?
+            .is_some(),
+        "the in-memory tier must absorb the deletes"
+    );
+    let live: Vec<(i64, i64)> = (DELETED..ROWS).map(|i| (i, i * 2)).collect();
+    assert_eq!(
+        collect_pairs(&ctx, "SELECT id, value FROM cold_limit_t").await?,
+        live,
+        "exactly the undeleted rows are live"
+    );
+
+    for limit in [1_usize, 5, 10, 20] {
+        let sql = format!("SELECT id, value FROM cold_limit_t LIMIT {limit}");
+        let mut got = collect_pairs(&ctx, &sql).await?;
+        assert_eq!(
+            got.len(),
+            limit.min(live.len()),
+            "`{sql}` returned {} rows while {} rows are live",
+            got.len(),
+            live.len()
+        );
+        got.dedup();
+        assert_eq!(got.len(), limit.min(live.len()), "`{sql}` repeated a row");
+        assert!(
+            got.iter().all(|row| live.contains(row)),
+            "`{sql}` returned a deleted row: {got:?}"
+        );
+    }
+    Ok(())
+}
+
 test_with_backends!(test_cold_tier_bake_preserves_cold_masking_tombstones_impl);
 
 /// THE CH-benCH `-cold` convergence bug: the seq-prefix bake rewrites WARM
