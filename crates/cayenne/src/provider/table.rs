@@ -45977,6 +45977,16 @@ impl CayenneTableProvider {
         // count is a relaxed atomic, so the common case of nothing inlined costs a load
         // and never queues for the exclusive lock the sink is about to take.
         if self.cached_inlined_row_count() > 0 {
+            // Nothing below can run until the table is opened again, and a wait for that
+            // tombstone would hold the change stream back until it timed out.
+            if self.inline_tombstone_abandoned() {
+                maintenance_metrics::track_maintenance(
+                    table_name,
+                    MaintenanceOp::Retention,
+                    MaintenanceOutcome::DeclinedWriteInFlight,
+                );
+                return Ok(RetentionPass::DeferredTransient);
+            }
             let guard = self
                 .lock_write_for_retention()
                 .await
@@ -51093,6 +51103,16 @@ impl CayenneTableProvider {
     /// Maintenance that rewrites the inline corpus defers meanwhile.
     pub(crate) fn inline_changes_unpublished(&self) -> bool {
         self.pending_inline_tombstones.load(Ordering::Acquire) > 0 || self.has_held_publishes()
+    }
+
+    /// Whether a staged tombstone is pending that no write will publish: its
+    /// upsert ended after the tombstone was committed and before it published.
+    /// Opening the table again publishes both. A staged append is registered
+    /// before it commits a tombstone and until it has published it.
+    fn inline_tombstone_abandoned(&self) -> bool {
+        self.pending_inline_tombstones.load(Ordering::Acquire) > 0
+            && !self.has_inflight_staging_appends()
+            && !self.has_held_publishes()
     }
 
     /// [`Self::inline_changes_unpublished`], leaving out the changes of the
