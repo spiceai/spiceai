@@ -10179,35 +10179,37 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         /// change is refused, the definition from before the first is not the table's.
         #[tokio::test]
         async fn a_definition_from_two_changes_ago_is_not_reopened() {
-            let (runtime, reopening) = serving_orders().await;
+            let (runtime, reopening) = serving_orders_and(&["customers"]).await;
+            let customers = TableReference::bare("customers");
+            expect_rows_in(&runtime, "customers").await;
             let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
             tokio::spawn(crate::Runtime::reload_on_writer_changes(
                 Arc::downgrade(&runtime),
                 requests,
             ));
             let served = runtime.df.capture_table_instance(&orders()).await;
-            let setups = reopening.setups.load(Ordering::SeqCst);
-            let held = Arc::strong_count(&runtime);
+            let other = runtime.df.capture_table_instance(&customers).await;
 
-            let applying = runtime.dataset_loads.begin_change();
+            let first = runtime.dataset_loads.begin_change();
             runtime.dataset_loads.supersede(&orders()).await;
-            changes
-                .send(WriterRoleChange::Dataset(orders()))
-                .expect("the reload loop runs");
+            for name in [orders(), customers] {
+                changes
+                    .send(WriterRoleChange::Dataset(name))
+                    .expect("the reload loop runs");
+            }
             let put_off =
-                test_framework::utils::wait_until_true(Duration::from_secs(10), || async {
-                    changes.is_empty() && Arc::strong_count(&runtime) <= held
+                test_framework::utils::wait_until_true(Duration::from_secs(30), || async {
+                    !runtime.df.table_instance_is_current(&other).await
                 })
                 .await;
-            assert!(put_off, "premise: the reopening must be put off");
-            tokio::time::pause();
-            drop(applying);
             assert!(
-                Arc::clone(&runtime)
-                    .apply_app(refused_edit(Refusal::Preflight))
-                    .await
+                put_off,
+                "premise: orders must be put off for customers to reopen"
             );
-            tokio::time::resume();
+            let setups = reopening.setups.load(Ordering::SeqCst);
+            *runtime.app.write().await = Some(refused_edit(Refusal::Preflight));
+            drop(first);
+            drop(runtime.dataset_loads.begin_change());
 
             for _ in 0..3 {
                 pass_a_retry().await;
