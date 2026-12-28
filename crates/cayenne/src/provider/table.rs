@@ -3734,8 +3734,9 @@ struct TestListingSeams {
     delete_shown_filter_evaluations: AtomicU64,
     delete_shown_filter_rows: AtomicU64,
     /// How often the table's `DELETE` statements planned the filter of the
-    /// period and asked it of no row, so a test can tell a statement that
-    /// went by the remembered answer from one that asked.
+    /// period and asked it of no row
+    /// (`CayenneTableProvider::plan_and_ask_of_no_row`), so a test can tell a
+    /// statement that went by the remembered answer from one that asked.
     retention_filters_asked_of_no_row: AtomicU64,
     /// Runs once a scan has selected its files from the listing. Consumed on
     /// first fire.
@@ -61879,18 +61880,8 @@ impl CayenneTableProvider {
         {
             return Ok(Some(shown));
         }
-        #[cfg(test)]
-        self.test_listing
-            .retention_filters_asked_of_no_row
-            .fetch_add(1, Ordering::Relaxed);
-        if let Some(planned) = self
-            .plan_shown_filter(Some(&shown))
-            .map_err(|cause| warning(&cause))?
-        {
-            planned
-                .answers_for_no_row(&schema)
-                .map_err(|cause| warning(&cause))?;
-        }
+        self.plan_and_ask_of_no_row(&shown, &schema)
+            .map_err(|cause| warning(&cause))?;
         // The plan reads the stored schema itself: the answer is remembered
         // for `schema` only while that is still the stored one.
         if let Some(shape) = shape
@@ -61899,6 +61890,29 @@ impl CayenneTableProvider {
             self.shown_filter_answered.remember(shape);
         }
         Ok(Some(shown))
+    }
+
+    /// Plans `shown`, a statement's shown filter, and asks it of no row of
+    /// `schema`, the stored schema it was written for.
+    ///
+    /// # Errors
+    ///
+    /// The failure of a filter that cannot be planned, or that fails with no
+    /// row to ask
+    /// ([`crate::provider::delete::ShownFilter::answers_for_no_row`]).
+    fn plan_and_ask_of_no_row(
+        &self,
+        shown: &crate::provider::delete::StatementShownFilter,
+        schema: &SchemaRef,
+    ) -> datafusion_common::Result<()> {
+        #[cfg(test)]
+        self.test_listing
+            .retention_filters_asked_of_no_row
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(planned) = self.plan_shown_filter(Some(shown))? {
+            planned.answers_for_no_row(schema)?;
+        }
+        Ok(())
     }
 
     /// `shown`, a delete's shown filter, planned to be asked of rows laid out
@@ -108079,7 +108093,9 @@ mod tests {
     /// it removes finds that it fails with no row to ask too, counts every
     /// row, and the statement logs the same warning as it ends.
     ///
-    /// Each statement logs the warning once, with the whole text.
+    /// Each statement logs the warning once, at `WARN`, with the whole text:
+    /// the cause is the failure to read `not-a-date` as a timestamp, by the
+    /// function and by the cast alike.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delete_statement_counts_the_rows_it_removes_when_the_filter_of_its_period_cannot_be_evaluated()
      {
@@ -108091,7 +108107,6 @@ mod tests {
         use util::session_state::with_statement_delete;
 
         let rows = [(1, Some(10)), (2, Some(20)), (3, None), (4, Some(-10))];
-        let (warnings, _logged) = WarningsLogged::on_this_thread();
         let mut tables = 0;
         let mut wrong = Vec::new();
         for (read_by_a_cast, remembers) in [(false, false), (true, false), (false, true)] {
@@ -108147,13 +108162,11 @@ mod tests {
                     let written = provider
                         .retention_keep_filter(&provider.table_schema())
                         .is_ok();
-                    let warning = match provider.counted_retention_keep_filter() {
-                        Ok(filter) => format!("no warning: the filter is {filter:?}"),
-                        Err(warning) => warning,
-                    };
-                    let warned = warning.starts_with(&format!(
-                        "Failed to evaluate the `retention_period` filter of table '{name}' (Cayenne), so the number of rows this DELETE reports includes rows that queries no longer return. Every row the DELETE matches is deleted."
-                    )) && warning.contains("not-a-date");
+                    let warning = warning_of_an_uncounted_delete(
+                        &name,
+                        "Arrow error: Parser error: Error parsing timestamp from 'not-a-date': error parsing date",
+                    );
+                    let reported = provider.counted_retention_keep_filter().err();
                     if remembers {
                         let schema = provider.table_schema();
                         let filter = provider
@@ -108168,19 +108181,21 @@ mod tests {
                     let counted_by = provider.shown_filter_of_a_delete();
 
                     provider.take_delete_shown_filter_asks();
-                    // What the calls above logged is not the statement's.
-                    warnings.take();
                     let statement = SessionContext::new_with_config(with_statement_delete(
                         SessionConfig::new(),
                     ));
-                    let outcome = match provider.delete_from(&statement.state(), filters).await {
-                        Ok(plan) => collect(plan, statement.task_ctx())
-                            .await
-                            .map(|batches| update_count(&batches)),
-                        Err(error) => Err(error),
-                    }
-                    .map_err(|failure| failure.to_string());
-                    let logged = warnings.take_of_a_delete_on(&[&name]);
+                    let state = statement.state();
+                    let logged_by_the_statement = WarningsLogged::new();
+                    let outcome = logged_by_the_statement
+                        .of(async {
+                            let plan = provider.delete_from(&state, filters).await?;
+                            collect(plan, statement.task_ctx())
+                                .await
+                                .map(|batches| update_count(&batches))
+                        })
+                        .await
+                        .map_err(|failure| failure.to_string());
+                    let logged = logged_by_the_statement.take_of_deletes();
                     let asks = provider.take_delete_shown_filter_asks();
 
                     // With no period a scan shows every row the table holds.
@@ -108196,8 +108211,8 @@ mod tests {
                     };
                     if outcome != Ok(4)
                         || written == read_by_a_cast
-                        || !warned
-                        || logged != [warning.clone()]
+                        || reported.as_ref() != Some(&warning)
+                        || logged != [at_warn(warning.clone())]
                         || counted_by.is_some() != remembers
                         || (!remembers && asks != ShownFilterAsks::default())
                         || !held_by_the_table.is_empty()
@@ -108205,7 +108220,7 @@ mod tests {
                         || !stored.is_empty()
                     {
                         wrong.push(format!(
-                            "{name}: {outcome:?}; written {written}; warning `{warning}`; the statement \
+                            "{name}: {outcome:?}; written {written}; reported {reported:?}; the statement \
                              logged {logged:?}; counted by {counted_by:?}; {asks:?}; the table then \
                              holds {held_by_the_table:?}, a scan shows {shown:?}, stored {stored:?}"
                         ));
@@ -108337,7 +108352,8 @@ mod tests {
     /// A statement asks its filter inside its hold of the table. So one
     /// statement of the first pair plans the filter and asks it of no row, the
     /// other finds its answer remembered, and no statement of a later pair
-    /// plans or asks. So it is wherever the table keeps its rows.
+    /// plans or asks. So it is wherever the table keeps its rows, and for a
+    /// time column whose name has upper-case letters.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_delete_statements_at_one_time_on_one_table_each_count_the_rows_a_scan_shows() {
         use arrow::array::{Int64Array, TimestampMicrosecondArray};
@@ -108348,11 +108364,19 @@ mod tests {
         const HOUR_MICROS: i64 = HOUR_SECONDS * 1_000_000;
 
         let mut wrong = Vec::new();
-        for kept_in in [RowsKeptIn::Files, RowsKeptIn::Inline, RowsKeptIn::Memory] {
+        for (kept_in, time_column) in [
+            (RowsKeptIn::Files, "t"),
+            (RowsKeptIn::Inline, "t"),
+            (RowsKeptIn::Memory, "t"),
+            (RowsKeptIn::Files, "EventTime"),
+        ] {
             let ctx = SessionContext::new();
-            let name = format!("two_at_one_time_{kept_in:?}").to_lowercase();
-            let (mut provider, catalog, _dir) =
-                create_table_that_keeps_rows_in(&name, kept_in, FixedCutoffKey::None, &ctx).await;
+            let name = format!("two_at_one_time_{kept_in:?}_{time_column}").to_lowercase();
+            let (mut provider, catalog, _dir) = if time_column == "t" {
+                create_table_that_keeps_rows_in(&name, kept_in, FixedCutoffKey::None, &ctx).await
+            } else {
+                create_table_with_a_period_on(&name, time_column, &ctx).await
+            };
             let period = provider
                 .time_retention_filter_builder
                 .clone()
@@ -108412,7 +108436,7 @@ mod tests {
                     .expect("the filter is written")
                     .expect("a period");
                 let remembered =
-                    crate::provider::delete::ShownFilterShape::of(&schema, "t", &written)
+                    crate::provider::delete::ShownFilterShape::of(&schema, time_column, &written)
                         .is_some_and(|shape| provider.shown_filter_answered.holds(&shape));
                 if !remembered {
                     wrong.push(format!(
@@ -108432,6 +108456,43 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} failures: {wrong:#?}", wrong.len());
+    }
+
+    /// A table of an `id` and a time column named `time_column`, a timestamp
+    /// in UTC, that writes its rows to data files, with a retention period of
+    /// one hour on that column.
+    async fn create_table_with_a_period_on(
+        name: &str,
+        time_column: &str,
+        ctx: &SessionContext,
+    ) -> (CayenneTableProvider, Arc<dyn MetadataCatalog>, TempDir) {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                time_column,
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+        ]));
+        let (mut provider, catalog, dir) = create_table_of_a_schema_with_a_time_column(
+            name,
+            Arc::clone(&schema),
+            None,
+            ctx.runtime_env(),
+            rows_inline_or_in_files(false),
+            FixedCutoffKey::None,
+        )
+        .await;
+        provider.time_retention_filter_builder = Some(
+            crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                time_column,
+                3600,
+                &schema,
+                None,
+            )
+            .expect("retention builder"),
+        );
+        (provider, catalog, dir)
     }
 
     /// A filter of a period that a table whose time column `t` is an `Int32`
@@ -108486,24 +108547,41 @@ mod tests {
         (provider, catalog, dir)
     }
 
+    /// The warning of a `DELETE` statement on `table` whose filter of the
+    /// period cannot be evaluated for `cause`, whole.
+    fn warning_of_an_uncounted_delete(table: &str, cause: &str) -> String {
+        format!(
+            "Failed to evaluate the `retention_period` filter of table '{table}' (Cayenne), so the number of rows this DELETE reports includes rows that queries no longer return. Every row the DELETE matches is deleted. This is a bug; report it at https://github.com/spiceai/spiceai/issues. Cause: {cause}"
+        )
+    }
+
+    /// What every such warning opens with, whatever table it names.
+    const UNCOUNTED_DELETE_WARNING_OPENS: &str =
+        "Failed to evaluate the `retention_period` filter of table '";
+
     /// The warning of a `DELETE` statement on `table`, whose time column is an
     /// `Int64`, where the filter of its period reads the time as a time of
     /// day: no cast reads an `Int64` as one, so the filter is not planned.
     fn warning_of_a_time_of_day_that_cannot_be_read(table: &str) -> String {
-        format!(
-            "Failed to evaluate the `retention_period` filter of table '{table}' (Cayenne), so the number of rows this DELETE reports includes rows that queries no longer return. Every row the DELETE matches is deleted. This is a bug; report it at https://github.com/spiceai/spiceai/issues. Cause: This feature is not implemented: Unsupported CAST from Int64 to Time32(s)"
+        warning_of_an_uncounted_delete(
+            table,
+            "This feature is not implemented: Unsupported CAST from Int64 to Time32(s)",
         )
     }
 
-    /// What is logged at `WARN` on this thread while the guard made with it
-    /// lives, a line for each warning. A test polls the statement it awaits
-    /// on its own thread, so what the statement logs is here. So is what any
-    /// other task logs that the test's runtime polls on this thread between
-    /// the test's awaits: a table's post-write maintenance task is one.
-    #[derive(Clone, Default)]
-    struct WarningsLogged(Arc<parking_lot::Mutex<Vec<u8>>>);
+    /// A line logged at `WARN` or above: its level and its text.
+    type LoggedLine = (String, String);
 
-    impl std::io::Write for WarningsLogged {
+    /// `text` as a line logged at `WARN`.
+    fn at_warn(text: String) -> LoggedLine {
+        ("WARN".to_string(), text)
+    }
+
+    /// What is written to a [`WarningsLogged`].
+    #[derive(Clone, Default)]
+    struct LoggedBytes(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LoggedBytes {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             self.0.lock().extend_from_slice(buf);
             Ok(buf.len())
@@ -108514,61 +108592,88 @@ mod tests {
         }
     }
 
+    /// What a statement logs at `WARN` or above, a line for each event with
+    /// its level.
+    ///
+    /// A statement made to log here ([`Self::of`]) logs here while it is
+    /// polled, on the thread that polls it. So a line here is the statement's
+    /// own: each of two statements at one time has its own lines, and a line
+    /// another task logs on that thread between the statement's polls is not
+    /// here. A table's post-write maintenance task is such a task.
+    struct WarningsLogged {
+        lines: LoggedBytes,
+        logs_here: tracing::Dispatch,
+        // tracing-core's single-dispatcher callsite cache consults the
+        // registering thread's default subscriber; a second dispatcher makes
+        // interest depend on every registered subscriber, so `logs_here` sees
+        // the line.
+        _callsites: tracing::Dispatch,
+    }
+
     impl WarningsLogged {
-        /// Keeps the warnings logged on this thread until the guard drops.
-        fn on_this_thread() -> (Self, (tracing::subscriber::DefaultGuard, tracing::Dispatch)) {
-            let logged = Self::default();
-            let writer = logged.clone();
+        fn new() -> Self {
+            let lines = LoggedBytes::default();
+            let writer = lines.clone();
             let subscriber = tracing_subscriber::fmt()
                 .with_ansi(false)
                 .without_time()
-                .with_level(false)
                 .with_target(false)
                 .with_max_level(tracing::Level::WARN)
                 .with_writer(move || writer.clone())
                 .finish();
-            // tracing-core's single-dispatcher callsite cache consults the
-            // registering thread's default subscriber; a second dispatcher
-            // makes interest depend on every registered subscriber, so this
-            // one sees the line.
-            let callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
-            (
-                logged,
-                (
-                    tracing::subscriber::set_default(subscriber),
-                    callsite_dispatch,
-                ),
-            )
+            Self {
+                lines,
+                logs_here: tracing::Dispatch::new(subscriber),
+                _callsites: tracing::Dispatch::new(tracing_subscriber::fmt().finish()),
+            }
         }
 
-        /// The warnings logged since the last call, a line each.
-        fn take(&self) -> Vec<String> {
-            let logged = std::mem::take(&mut *self.0.lock());
+        /// `statement`, logging here while it is polled.
+        fn of<F: Future>(&self, statement: F) -> tracing::instrument::WithDispatch<F> {
+            use tracing::instrument::WithSubscriber;
+
+            statement.with_subscriber(self.logs_here.clone())
+        }
+
+        /// The lines logged since the last call, each with its level.
+        fn take(&self) -> Vec<LoggedLine> {
+            let logged = std::mem::take(&mut *self.lines.0.lock());
             String::from_utf8(logged)
                 .expect("a log in UTF-8")
                 .lines()
-                .map(str::to_string)
+                .map(|line| {
+                    let (level, text) = line
+                        .trim_start()
+                        .split_once(' ')
+                        .expect("a level and a text");
+                    (level.to_string(), text.to_string())
+                })
                 .collect()
         }
 
-        /// Of the warnings logged since the last call, those of a `DELETE`
-        /// statement on one of `tables` whose filter of the period cannot be
-        /// evaluated: the lines that open with the text that warning has for
-        /// the table, whatever its cause
-        /// ([`uncounted_retention_filter_warning`](crate::provider::delete::uncounted_retention_filter_warning)).
-        /// A line of another source on the thread is not a statement's.
-        fn take_of_a_delete_on(&self, tables: &[&str]) -> Vec<String> {
-            let opens: Vec<String> = tables
-                .iter()
-                .map(|table| {
-                    crate::provider::delete::uncounted_retention_filter_warning(table, &"")
-                })
-                .collect();
+        /// Of the lines logged since the last call, the warnings of `DELETE`
+        /// statements whose filter of the period cannot be evaluated,
+        /// whatever table each names: the lines that open as that warning
+        /// does ([`UNCOUNTED_DELETE_WARNING_OPENS`]). A line of another text
+        /// is not such a warning.
+        fn take_of_deletes(&self) -> Vec<LoggedLine> {
             self.take()
                 .into_iter()
-                .filter(|line| opens.iter().any(|open| line.starts_with(open)))
+                .filter(|(_, text)| text.starts_with(UNCOUNTED_DELETE_WARNING_OPENS))
                 .collect()
         }
+    }
+
+    /// What a `DELETE` statement of the rows `filter` holds for counts, and
+    /// the warnings of `DELETE` statements it logs
+    /// ([`WarningsLogged::take_of_deletes`]).
+    async fn statement_delete_count_and_warnings(
+        provider: &CayenneTableProvider,
+        filter: datafusion_expr::Expr,
+    ) -> (u64, Vec<LoggedLine>) {
+        let logged = WarningsLogged::new();
+        let count = logged.of(statement_delete_count(provider, filter)).await;
+        (count, logged.take_of_deletes())
     }
 
     /// A table does not go by the answer its filter of the period gave for
@@ -108576,7 +108681,8 @@ mod tests {
     /// statement counts by it and logs no warning, and the table remembers
     /// the answer. Then the time column is widened, and the same expression
     /// cannot be planned: the next statement counts every row it removes and
-    /// logs the warning, once, as the first statement of a table does.
+    /// logs the warning, once and at `WARN`, as the first statement of a table
+    /// does.
     ///
     /// Each statement matches a row at 50 seconds, one at 200 and one with no
     /// time: 2 by the filter, and 3 with none.
@@ -108595,12 +108701,12 @@ mod tests {
             "stored rows"
         );
 
-        let (warnings, _logged) = WarningsLogged::on_this_thread();
-        let first = statement_delete_count(&provider, col("id").lt_eq(lit(3_i64))).await;
+        let (first, logged) =
+            statement_delete_count_and_warnings(&provider, col("id").lt_eq(lit(3_i64))).await;
         assert_eq!(first, 2, "the first statement counts by the filter");
         assert_eq!(
-            warnings.take_of_a_delete_on(&[name]),
-            Vec::<String>::new(),
+            logged,
+            Vec::<LoggedLine>::new(),
             "the first statement logs no warning"
         );
         let schema = provider.table_schema();
@@ -108615,16 +108721,15 @@ mod tests {
         );
 
         widen_live(&provider, "t", &DataType::Int64).await;
-        // What the widening logged is not the statement's.
-        warnings.take();
-        let second = statement_delete_count(&provider, col("id").gt(lit(0_i64))).await;
+        let (second, logged) =
+            statement_delete_count_and_warnings(&provider, col("id").gt(lit(0_i64))).await;
         assert_eq!(
             second, 3,
             "the statement after the widening counts every row it removes"
         );
         assert_eq!(
-            warnings.take_of_a_delete_on(&[name]),
-            vec![warning_of_a_time_of_day_that_cannot_be_read(name)],
+            logged,
+            vec![at_warn(warning_of_a_time_of_day_that_cannot_be_read(name))],
             "the statement after the widening logs its warning once"
         );
         assert_eq!(
@@ -108640,8 +108745,8 @@ mod tests {
     /// time. The filter answers for the `Int32` column, and each statement on
     /// that table counts by it and logs no warning; it cannot be planned for
     /// the `Int64` column, and each statement on that table counts every row
-    /// it removes and logs the warning, once, whichever of the two statements
-    /// starts first.
+    /// it removes and logs the warning, once and at `WARN`, whichever of the
+    /// two statements starts first. Each statement's lines are its own.
     ///
     /// Each statement matches a row at 50 seconds, one at 200 and one with no
     /// time: 2 by the filter, and 3 with none.
@@ -108670,8 +108775,9 @@ mod tests {
         )
         .await;
 
-        let (warnings, _logged) = WarningsLogged::on_this_thread();
-        let the_wide_table_alone = vec![warning_of_a_time_of_day_that_cannot_be_read(wide_name)];
+        let the_warning_of_the_wide_table = vec![at_warn(
+            warning_of_a_time_of_day_that_cannot_be_read(wide_name),
+        )];
         let mut wrong = Vec::new();
         for statement in 0..STATEMENTS {
             let three = || {
@@ -108679,27 +108785,31 @@ mod tests {
                     .gt(lit(3 * statement))
                     .and(col("id").lt_eq(lit(3 * statement + 3)))
             };
-            let (narrow_count, wide_count) = if statement % 2 == 0 {
+            let ((narrow_count, narrow_logged), (wide_count, wide_logged)) = if statement % 2 == 0 {
                 tokio::join!(
-                    statement_delete_count(&narrow, three()),
-                    statement_delete_count(&wide, three()),
+                    statement_delete_count_and_warnings(&narrow, three()),
+                    statement_delete_count_and_warnings(&wide, three()),
                 )
             } else {
-                let (wide_count, narrow_count) = tokio::join!(
-                    statement_delete_count(&wide, three()),
-                    statement_delete_count(&narrow, three()),
+                let (of_the_wide, of_the_narrow) = tokio::join!(
+                    statement_delete_count_and_warnings(&wide, three()),
+                    statement_delete_count_and_warnings(&narrow, three()),
                 );
-                (narrow_count, wide_count)
+                (of_the_narrow, of_the_wide)
             };
             if (narrow_count, wide_count) != (2, 3) {
                 wrong.push(format!(
                     "statement {statement}: the tables count ({narrow_count}, {wide_count}), not (2, 3)"
                 ));
             }
-            let logged = warnings.take_of_a_delete_on(&[narrow_name, wide_name]);
-            if logged != the_wide_table_alone {
+            if !narrow_logged.is_empty() {
                 wrong.push(format!(
-                    "statement {statement}: the two statements log {logged:#?}, not the one warning of the Int64 table"
+                    "statement {statement}: the statement on the Int32 table logs {narrow_logged:#?}, not nothing"
+                ));
+            }
+            if wide_logged != the_warning_of_the_wide_table {
+                wrong.push(format!(
+                    "statement {statement}: the statement on the Int64 table logs {wide_logged:#?}, not its one warning"
                 ));
             }
         }

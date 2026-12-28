@@ -5016,12 +5016,15 @@ mod tests {
     /// decides what else of the filter is asked. A literal beside such an
     /// operand stays in the shape with its value.
     ///
-    /// The time column `t` of the first schema is an `Int64`, and
-    /// `arrow_typeof(t)` is `'Int64'` whatever the rows are. Compared with
-    /// `'Int64'` it is TRUE, the `OR` asks nothing more, and the filter
-    /// answers. Compared with `'Int32'` it is FALSE, the other side of the
-    /// `OR` is asked, and its cast of `'Int64'` to a number fails. The two
-    /// filters differ in that text alone, and are not of one shape.
+    /// The time column of the first schema is an `Int64`, and `arrow_typeof`
+    /// of it is `'Int64'` whatever the rows are. Compared with `'Int64'` it
+    /// is TRUE, the `OR` asks nothing more, and the filter answers. Compared
+    /// with `'Int32'` it is FALSE, the other side of the `OR` is asked, and
+    /// its cast of `'Int64'` to a number fails. The two filters differ in
+    /// that text alone, and are not of one shape.
+    ///
+    /// Each case is asked of a time column named `t` and of one named
+    /// `EventTime`: a name with upper-case letters is that name.
     #[test]
     fn a_literal_is_a_cutoff_only_beside_the_time_column_as_a_period_reads_it() {
         use datafusion::functions::core::expr_fn::arrow_typeof;
@@ -5030,117 +5033,122 @@ mod tests {
         use datafusion::logical_expr::try_cast;
 
         let mut wrong = Vec::new();
+        for time in ["t", "EventTime"] {
+            let t = || Expr::Column(datafusion_common::Column::from_name(time));
 
-        let number_time = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("t", DataType::Int64, true),
-        ]));
-        let typed = |name: &str| {
-            arrow_typeof(col("t"))
-                .eq(lit(name))
-                .or(cast(arrow_typeof(col("t")), DataType::Int64).gt(lit(0_i64)))
-        };
-        let (answers, fails) = (typed("Int64"), typed("Int32"));
-        assert_eq!(answer_for_no_row(&number_time, &answers), Ok(()));
-        assert_eq!(
-            answer_for_no_row(&number_time, &fails),
-            Err(
-                "Arrow error: Cast error: Cannot cast string 'Int64' to value of Int64 type"
-                    .to_string()
-            )
-        );
-        if of_one_shape(&number_time, "t", &answers, &fails) {
-            wrong.push(format!(
-                "`{answers}` answers and `{fails}` fails with no row to ask, and they are of one shape"
-            ));
+            let number_time = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new(time, DataType::Int64, true),
+            ]));
+            let typed = |name: &str| {
+                arrow_typeof(t())
+                    .eq(lit(name))
+                    .or(cast(arrow_typeof(t()), DataType::Int64).gt(lit(0_i64)))
+            };
+            let (answers, fails) = (typed("Int64"), typed("Int32"));
+            assert_eq!(answer_for_no_row(&number_time, &answers), Ok(()));
+            assert_eq!(
+                answer_for_no_row(&number_time, &fails),
+                Err(
+                    "Arrow error: Cast error: Cannot cast string 'Int64' to value of Int64 type"
+                        .to_string()
+                )
+            );
+            if of_one_shape(&number_time, time, &answers, &fails) {
+                wrong.push(format!(
+                    "`{answers}` answers and `{fails}` fails with no row to ask, and they are of one shape"
+                ));
+            }
+
+            let text_time = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new(time, DataType::Utf8, true),
+                Field::new("other", DataType::Utf8, true),
+            ]));
+            let micros = || DataType::Timestamp(TimeUnit::Microsecond, None);
+            let at = |micros: i64| lit(ScalarValue::TimestampMicrosecond(Some(micros), None));
+            let rewritten =
+                |text: Expr, pattern: Expr| regexp_replace(text, pattern, lit("${1}-${2}"), None);
+            let year_and_month = || lit("^([0-9]{4})([0-9]{2})");
+            // (two filters that differ in one literal, whether they are of
+            // one shape, the operand the literal is beside)
+            let cases: Vec<(Expr, Expr, bool, &str)> = vec![
+                (
+                    t().gt_eq(lit("2020-01-01")),
+                    t().gt_eq(lit("2021-01-01")),
+                    true,
+                    "the column",
+                ),
+                (
+                    cast(t(), micros()).gt(at(1)),
+                    cast(t(), micros()).gt(at(2)),
+                    true,
+                    "a cast of the column",
+                ),
+                (
+                    try_cast(t(), micros()).gt(at(1)),
+                    try_cast(t(), micros()).gt(at(2)),
+                    true,
+                    "a try-cast of the column",
+                ),
+                (
+                    cast(rewritten(t(), year_and_month()), micros()).gt(at(1)),
+                    cast(rewritten(t(), year_and_month()), micros()).gt(at(2)),
+                    true,
+                    "a cast of the column rewritten by a pattern",
+                ),
+                (
+                    try_cast(
+                        rewritten(rewritten(t(), year_and_month()), lit("(T)(.*)")),
+                        micros(),
+                    )
+                    .eq(at(1)),
+                    try_cast(
+                        rewritten(rewritten(t(), year_and_month()), lit("(T)(.*)")),
+                        micros(),
+                    )
+                    .eq(at(2)),
+                    true,
+                    "a try-cast of the column rewritten by two patterns",
+                ),
+                (
+                    rewritten(t(), col("other")).gt_eq(lit("2020")),
+                    rewritten(t(), col("other")).gt_eq(lit("2021")),
+                    false,
+                    "the column rewritten by a pattern another column holds",
+                ),
+                (
+                    rewritten(lit("202001"), t()).gt_eq(lit("2020")),
+                    rewritten(lit("202001"), t()).gt_eq(lit("2021")),
+                    false,
+                    "a text rewritten by a pattern the column holds",
+                ),
+                (
+                    btrim(vec![t()]).gt_eq(lit("2020")),
+                    btrim(vec![t()]).gt_eq(lit("2021")),
+                    false,
+                    "a function of the column that no filter of a period applies",
+                ),
+                (
+                    arrow_typeof(t()).eq(lit("Utf8")),
+                    arrow_typeof(t()).eq(lit("Int64")),
+                    false,
+                    "a function of the column that is one value for the whole batch",
+                ),
+            ];
+            wrong.extend(
+                cases
+                    .iter()
+                    .filter(|(first, second, one, _)| {
+                        of_one_shape(&text_time, time, first, second) != *one
+                    })
+                    .map(|(first, second, one, beside)| {
+                        format!(
+                            "beside {beside}: `{first}` and `{second}` must be of one shape: {one}"
+                        )
+                    }),
+            );
         }
-
-        let text_time = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("t", DataType::Utf8, true),
-            Field::new("other", DataType::Utf8, true),
-        ]));
-        let micros = || DataType::Timestamp(TimeUnit::Microsecond, None);
-        let at = |micros: i64| lit(ScalarValue::TimestampMicrosecond(Some(micros), None));
-        let rewritten =
-            |text: Expr, pattern: Expr| regexp_replace(text, pattern, lit("${1}-${2}"), None);
-        let year_and_month = || lit("^([0-9]{4})([0-9]{2})");
-        // (two filters that differ in one literal, whether they are of one
-        // shape, the operand the literal is beside)
-        let cases: Vec<(Expr, Expr, bool, &str)> = vec![
-            (
-                col("t").gt_eq(lit("2020-01-01")),
-                col("t").gt_eq(lit("2021-01-01")),
-                true,
-                "the column",
-            ),
-            (
-                cast(col("t"), micros()).gt(at(1)),
-                cast(col("t"), micros()).gt(at(2)),
-                true,
-                "a cast of the column",
-            ),
-            (
-                try_cast(col("t"), micros()).gt(at(1)),
-                try_cast(col("t"), micros()).gt(at(2)),
-                true,
-                "a try-cast of the column",
-            ),
-            (
-                cast(rewritten(col("t"), year_and_month()), micros()).gt(at(1)),
-                cast(rewritten(col("t"), year_and_month()), micros()).gt(at(2)),
-                true,
-                "a cast of the column rewritten by a pattern",
-            ),
-            (
-                try_cast(
-                    rewritten(rewritten(col("t"), year_and_month()), lit("(T)(.*)")),
-                    micros(),
-                )
-                .eq(at(1)),
-                try_cast(
-                    rewritten(rewritten(col("t"), year_and_month()), lit("(T)(.*)")),
-                    micros(),
-                )
-                .eq(at(2)),
-                true,
-                "a try-cast of the column rewritten by two patterns",
-            ),
-            (
-                rewritten(col("t"), col("other")).gt_eq(lit("2020")),
-                rewritten(col("t"), col("other")).gt_eq(lit("2021")),
-                false,
-                "the column rewritten by a pattern another column holds",
-            ),
-            (
-                rewritten(lit("202001"), col("t")).gt_eq(lit("2020")),
-                rewritten(lit("202001"), col("t")).gt_eq(lit("2021")),
-                false,
-                "a text rewritten by a pattern the column holds",
-            ),
-            (
-                btrim(vec![col("t")]).gt_eq(lit("2020")),
-                btrim(vec![col("t")]).gt_eq(lit("2021")),
-                false,
-                "a function of the column that no filter of a period applies",
-            ),
-            (
-                arrow_typeof(col("t")).eq(lit("Utf8")),
-                arrow_typeof(col("t")).eq(lit("Int64")),
-                false,
-                "a function of the column that is one value for the whole batch",
-            ),
-        ];
-        wrong.extend(
-            cases
-                .iter()
-                .filter(|(first, second, one, _)| {
-                    of_one_shape(&text_time, "t", first, second) != *one
-                })
-                .map(|(first, second, one, beside)| {
-                    format!("beside {beside}: `{first}` and `{second}` must be of one shape: {one}")
-                }),
-        );
         assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
     }
 
