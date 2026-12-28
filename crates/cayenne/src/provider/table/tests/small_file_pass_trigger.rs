@@ -1236,9 +1236,31 @@ async fn a_file_written_back_that_leaves_the_mid_tier_is_offered() {
     assert_eq!(offered(4 << 20), 3);
 }
 
+/// The single `Int64` value `sql` answers over `provider`, registered as
+/// `counted`.
+async fn count_with(provider: &CayenneTableProvider, sql: &str) -> i64 {
+    let ctx = SessionContext::new();
+    ctx.register_table("counted", Arc::new(provider.clone_for_write()))
+        .expect("register the table");
+    let batches = ctx
+        .sql(sql)
+        .await
+        .expect("plan the count")
+        .collect()
+        .await
+        .expect("count");
+    batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("an Int64 count")
+        .value(0)
+}
+
 /// What a keyless table counts once its writes' maintenance has run: `SELECT
-/// count(*)`, which an exact row count answers without a scan, and the row
-/// count the table reports.
+/// count(*)`, which an exact row count answers without a scan and which must
+/// agree with a count the filter makes scan, and the row count the table
+/// reports.
 async fn counted_rows(
     provider: &CayenneTableProvider,
 ) -> (i64, Option<datafusion::common::stats::Precision<usize>>) {
@@ -1247,22 +1269,12 @@ async fn counted_rows(
         .await
         .expect("the writes' maintenance runs");
     let reported = TableProvider::statistics(provider).map(|statistics| statistics.num_rows);
-    let ctx = SessionContext::new();
-    ctx.register_table("counted", Arc::new(provider.clone_for_write()))
-        .expect("register the table");
-    let batches = ctx
-        .sql("SELECT count(*) AS n FROM counted")
-        .await
-        .expect("plan the count")
-        .collect()
-        .await
-        .expect("count");
-    let counted = batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("an Int64 count")
-        .value(0);
+    let counted = count_with(provider, "SELECT count(*) AS n FROM counted").await;
+    let scanned = count_with(provider, "SELECT count(*) AS n FROM counted WHERE id >= 0").await;
+    assert_eq!(
+        counted, scanned,
+        "count(*) agrees with a count that scans ({reported:?})"
+    );
     (counted, reported)
 }
 
@@ -1329,6 +1341,28 @@ async fn assert_counts(table: &Keyless, committed: i64) {
     );
 }
 
+/// After a held UPDATE of `table` that did not commit: the reported row count
+/// is the `committed` rows, with no live-row delta left outstanding. It is an
+/// estimate because the UPDATE's delete leg marks the count inexact before it
+/// deletes, and nothing undoes that mark when the UPDATE does not commit.
+async fn assert_uncommitted_update_counted_no_row(table: &Keyless, committed: i64) {
+    let (_, reported) = counted_rows(&table.provider).await;
+    assert_eq!(
+        reported,
+        Some(datafusion::common::stats::Precision::Inexact(
+            usize::try_from(committed).expect("fits")
+        )),
+        "the UPDATE that did not commit counted no row"
+    );
+    assert!(
+        !table
+            .provider
+            .post_write_maintenance
+            .has_unapplied_live_rows_delta(),
+        "the UPDATE that did not commit left no live-row delta outstanding"
+    );
+}
+
 /// A held UPDATE of a keyless table cancelled after its legs ran and before its
 /// change was handed over committed nothing, so the table counts the rows it
 /// was seeded with.
@@ -1370,13 +1404,7 @@ async fn a_held_update_cancelled_before_its_hand_over_counts_no_row() {
         "the UPDATE ended by its cancellation"
     );
     BEFORE_HELD_COMMIT.lock().remove(table.name);
-    // Its delete leg may leave the count an estimate; the value is the seed.
-    let (_, reported) = counted_rows(&table.provider).await;
-    assert_eq!(
-        reported_value(reported),
-        Some(seeded),
-        "the cancelled UPDATE counted no row ({reported:?})"
-    );
+    assert_uncommitted_update_counted_no_row(&table, seeded).await;
     assert_counts(&table, seeded).await;
 }
 
@@ -1402,12 +1430,53 @@ async fn a_held_update_that_fails_after_its_legs_counts_no_row() {
         error.contains("the UPDATE matched 10 rows but wrote 9 of them back"),
         "the written check's error: {error}"
     );
-    // Its delete leg may leave the count an estimate; the value is the seed.
-    let (_, reported) = counted_rows(&table.provider).await;
-    assert_eq!(
-        reported_value(reported),
-        Some(seeded),
-        "the failed UPDATE counted no row ({reported:?})"
-    );
+    assert_uncommitted_update_counted_no_row(&table, seeded).await;
     assert_counts(&table, seeded).await;
+}
+
+/// A held UPDATE of a keyless table that commits counts its replacement rows
+/// once, in place of the rows it replaced, so the table still counts the rows
+/// it was seeded with. The reported row count is not checked: the delete leg
+/// of an UPDATE of a keyless table does not take its rows off the count, so it
+/// stays an overestimate until a full rewrite counts the table again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_update_that_commits_counts_its_rows_once() {
+    use crate::provider::update_exec::BEFORE_HELD_COMMIT;
+    let table = Keyless::seeded("held_update_commit_row_count").await;
+    let seeded = SEEDED_WRITES * ROWS_PER_WRITE;
+    let sum_first_ten = "SELECT sum(v) AS n FROM counted WHERE id < 10";
+    let before = count_with(&table.provider, sum_first_ten).await;
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reached = Arc::clone(&held);
+    BEFORE_HELD_COMMIT.lock().insert(
+        table.name.to_string(),
+        vec![Box::pin(async move {
+            reached.store(true, std::sync::atomic::Ordering::SeqCst);
+        })],
+    );
+    let update = increment_first_ten(table.provider.clone_for_write()).await;
+    BEFORE_HELD_COMMIT.lock().remove(table.name);
+    update.expect("the UPDATE commits");
+    assert!(
+        held.load(std::sync::atomic::Ordering::SeqCst),
+        "the UPDATE committed as one held change"
+    );
+    assert_eq!(
+        count_with(&table.provider, sum_first_ten).await,
+        before + 10,
+        "the UPDATE's ten rows are visible, each incremented once"
+    );
+    assert_eq!(counted_rows(&table.provider).await.0, seeded, "count(*)");
+    insert_batch(&table.provider, rows(seeded, ROWS_PER_WRITE)).await;
+    assert_eq!(
+        counted_rows(&table.provider).await.0,
+        seeded + ROWS_PER_WRITE,
+        "count(*) after one more write"
+    );
+    let reopened = table.reopen().await;
+    assert_eq!(
+        counted_rows(&reopened).await.0,
+        seeded + ROWS_PER_WRITE,
+        "count(*) after a reopen"
+    );
 }

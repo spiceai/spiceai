@@ -1703,21 +1703,21 @@ impl<'a> AppendMutationWriter<'a> {
             .saturating_sub(i64::try_from(superseded).unwrap_or(i64::MAX));
         self.table
             .publish_when_committed(async move {
-                let published_live_rows_delta = match publish {
-                    Some(WrittenSnapshotPublish {
+                let published_live_rows_delta = {
+                    let _visibility = table.visibility_for_publish().await;
+                    if let Some(WrittenSnapshotPublish {
                         update,
                         snapshot: (snapshot_id, sequence),
-                    }) => {
-                        let _visibility = table.visibility_for_publish().await;
+                    }) = publish
+                    {
                         let _fence = table.listing_fence_for_publish().await;
                         let cas_start = Instant::now();
                         table
                             .commit_on_conflict_publish(update, Some((&snapshot_id, sequence)))
                             .await;
                         record_cayenne_write_phase(table.table_name(), "publish_cas", cas_start);
-                        reserved_live_rows_delta.published(table.statistics_epoch())
                     }
-                    None => reserved_live_rows_delta.published(table.statistics_epoch()),
+                    reserved_live_rows_delta.published(table.statistics_epoch())
                 };
                 table.schedule_post_write_maintenance(
                     Some(stats),
@@ -1774,8 +1774,15 @@ impl<'a> AppendMutationWriter<'a> {
             wrote_new_snapshot: false,
         };
         // Inside a held change the staged files become visible once it
-        // commits, so their accounting waits for that commit too.
+        // commits, so their accounting waits for that commit too. The owner
+        // holds the visibility lock across both publishes, so no rewrite moves
+        // the statistics epoch between them.
         if held_change_owner_commits() {
+            debug_assert!(
+                crate::catalog::held_changes()
+                    .is_some_and(|held| held.publishes_under_owner_fences()),
+                "a held staged append's accounting runs under its owner's fences"
+            );
             return Ok(self
                 .finish_after_held_commit(None, write, reserved_live_rows_delta)
                 .await);
