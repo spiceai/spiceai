@@ -155,7 +155,10 @@ impl Reported {
                 return None;
             }
             Asked::Failed(cause) => (None, cause),
-            Asked::Unanswered(cause) => (Some(*self.unanswered_since.get_or_insert(now)), cause),
+            Asked::Unanswered(cause) => {
+                self.unreachable_since = None;
+                (Some(*self.unanswered_since.get_or_insert(now)), cause)
+            }
             Asked::Unreachable(cause) => (Some(*self.unreachable_since.get_or_insert(now)), cause),
         };
         (since.is_none_or(|since| now.duration_since(since) >= REPORT_UNREACHABLE_AFTER)
@@ -218,7 +221,7 @@ async fn merge_once(df: &DataFusion, dataset: &str, store: &dyn AcceleratedStore
     };
     let merged = match store.run_handed_out_merge(&merge).await {
         Ok(Some(merged)) => merged,
-        Ok(None) => return Asked::Overtaken,
+        Ok(None) => return Asked::Nothing,
         Err(error) => return Asked::Failed(error.to_string()),
     };
     let sent = match find_publisher(df, dataset) {
@@ -313,6 +316,15 @@ mod tests {
             Some("reset".to_string())
         );
         assert_eq!(reported.after(unanswered(), at(90)), None);
+        let mut reached = Reported::default();
+        let lost = || Asked::Unreachable("refused".to_string());
+        assert_eq!(reached.after(lost(), at(0)), None);
+        assert_eq!(reached.after(unanswered(), at(30)), None);
+        assert_eq!(
+            reached.after(lost(), at(61)),
+            None,
+            "the writer answered the ask before"
+        );
         let mut answered = Reported::default();
         assert_eq!(answered.after(unanswered(), at(0)), None);
         assert_eq!(answered.after(Asked::Overtaken, at(30)), None);

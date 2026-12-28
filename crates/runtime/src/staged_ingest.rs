@@ -326,6 +326,7 @@ pub(crate) struct Publisher {
     /// The places of returned merges, which wait for storage and for other
     /// maintenance: their own, so that no batch waits for them.
     merge_admission: Arc<tokio::sync::Semaphore>,
+    merge_queue: tokio::sync::Semaphore,
 }
 
 impl Publisher {
@@ -336,6 +337,7 @@ impl Publisher {
             admission,
             queue: tokio::sync::Semaphore::new(PUBLISHER_QUEUE_PERMITS),
             merge_admission: Arc::new(tokio::sync::Semaphore::new(PUBLISHER_MAX_WAITING_COMMITS)),
+            merge_queue: tokio::sync::Semaphore::new(PUBLISHER_QUEUE_PERMITS),
         }
     }
 }
@@ -347,11 +349,11 @@ impl PublisherService for Publisher {
         request: tonic::Request<PublishRequest>,
     ) -> std::result::Result<tonic::Response<PublishReply>, Status> {
         let request = request.into_inner();
-        let admission = match &request.change {
-            Some(Change::ReplaceFiles(_)) => &self.merge_admission,
-            _ => &self.admission,
+        let (admission, queue) = match &request.change {
+            Some(Change::ReplaceFiles(_)) => (&self.merge_admission, &self.merge_queue),
+            _ => (&self.admission, &self.queue),
         };
-        handle_commit(&self.df, admission, &self.queue, request)
+        handle_commit(&self.df, admission, queue, request)
             .await
             .map(tonic::Response::new)
     }
@@ -426,6 +428,10 @@ pub(crate) async fn handle_commit(
     let (Change::StagedFiles(bytes) | Change::InlineRows(bytes) | Change::ReplaceFiles(bytes)) =
         &change;
     let bytes = bytes.len();
+    let busy = || match &change {
+        Change::ReplaceFiles(_) => publisher_busy(&request.dataset, "merge", "merges"),
+        _ => publisher_busy(&request.dataset, "batch", "staged batches"),
+    };
     // Kept for the ingest runtime only while fewer than the bound are. Past
     // it the send waits its turn, starting nothing (its sender that stops
     // waiting leaves nothing behind), unless too many already wait or its
@@ -435,13 +441,13 @@ pub(crate) async fn handle_commit(
         permit
     } else {
         let Ok(_queued) = queue.try_acquire_many(queue_permits(bytes)) else {
-            return Err(publisher_busy(&request.dataset));
+            return Err(busy());
         };
         match tokio::time::timeout(PUBLISHER_QUEUE_WAIT, Arc::clone(admission).acquire_owned())
             .await
         {
             Ok(Ok(permit)) => permit,
-            Ok(Err(_)) | Err(_) => return Err(publisher_busy(&request.dataset)),
+            Ok(Err(_)) | Err(_) => return Err(busy()),
         }
     };
     // The commit decodes the declaration, rebuilds its statistics and
@@ -533,9 +539,9 @@ pub(crate) async fn handle_commit(
 /// ([`PUBLISHER_MAX_QUEUED_BYTES`]) or the batch waited
 /// [`PUBLISHER_QUEUE_WAIT`]: nothing was started, and its sender, which reads
 /// it as an unknown outcome, may send it again.
-fn publisher_busy(dataset: &str) -> Status {
+fn publisher_busy(dataset: &str, sent: &str, others: &str) -> Status {
     Status::unavailable(format!(
-        "the batch of dataset '{dataset}' was not committed, as this instance already has {PUBLISHER_MAX_WAITING_COMMITS} staged batches committing and more waiting; send it again"
+        "the {sent} of dataset '{dataset}' was not committed, as this instance already has {PUBLISHER_MAX_WAITING_COMMITS} {others} committing and more waiting; send it again"
     ))
 }
 
@@ -2891,14 +2897,20 @@ pub(crate) mod tests {
             change: Some(Change::ReplaceFiles(Vec::new())),
             ..commit_request()
         };
-        for (held, sent) in [
-            (&publisher.merge_admission, commit_request()),
-            (&publisher.admission, merge()),
+        let queued = u32::try_from(PUBLISHER_QUEUE_PERMITS).expect("a small bound");
+        for (held, queue, sent) in [
+            (
+                &publisher.merge_admission,
+                &publisher.merge_queue,
+                commit_request(),
+            ),
+            (&publisher.admission, &publisher.queue, merge()),
         ] {
             let _places = Arc::clone(held)
                 .acquire_many_owned(all)
                 .await
                 .expect("every place");
+            let _queue = queue.try_acquire_many(queued).expect("the whole queue");
             let answer = tokio::time::timeout(
                 Duration::from_secs(10),
                 publisher.publish(tonic::Request::new(sent)),

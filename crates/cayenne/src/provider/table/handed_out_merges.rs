@@ -86,6 +86,14 @@ struct Assigned {
     committing: bool,
 }
 
+impl Assigned {
+    /// Releases the claim, so that the writer merges the inputs.
+    fn leave_to_writer(&mut self, writer_merges: &mut HashSet<String>) {
+        self.claim = None;
+        writer_merges.extend(self.input_ids.iter().cloned());
+    }
+}
+
 /// The writer's record, in memory only, of the merges it handed out.
 #[derive(Default)]
 pub(crate) struct HandedOutMerges {
@@ -113,12 +121,10 @@ impl HandedOutMerges {
     fn expire(&mut self, now: Instant) -> usize {
         let mut expired = 0;
         for assigned in self.assigned.values_mut() {
-            if assigned.committing || assigned.expires_at > now || assigned.claim.take().is_none() {
-                continue;
+            if !assigned.committing && assigned.expires_at <= now && assigned.claim.is_some() {
+                expired += 1;
+                assigned.leave_to_writer(&mut self.writer_merges);
             }
-            expired += 1;
-            self.writer_merges
-                .extend(assigned.input_ids.iter().cloned());
         }
         expired
     }
@@ -136,7 +142,7 @@ impl HandedOutMerges {
     fn next_expiry(&self) -> Option<Instant> {
         self.assigned
             .values()
-            .filter(|assigned| assigned.claim.is_some())
+            .filter(|assigned| assigned.claim.is_some() && !assigned.committing)
             .map(|assigned| assigned.expires_at)
             .min()
     }
@@ -793,15 +799,18 @@ impl CayenneTableProvider {
             return Ok(false);
         }
         // Reads up to the whole index.
-        tokio::task::spawn_blocking(move || deletes.holds_delete_between(cutoff, newest_input))
-            .await
-            .map_err(|error| {
-                HandedOutMergeSnafu {
-                    table: self.table_name(),
-                    reason: format!("the check of its deletes stopped: {error}"),
-                }
-                .build()
-            })
+        let (answer, read) = tokio::sync::oneshot::channel();
+        rayon::spawn(move || {
+            // The receiver is gone only when the commit was dropped.
+            let _ = answer.send(deletes.holds_delete_between(cutoff, newest_input));
+        });
+        read.await.map_err(|error| {
+            HandedOutMergeSnafu {
+                table: self.table_name(),
+                reason: format!("the check of its deletes stopped: {error}"),
+            }
+            .build()
+        })
     }
 
     /// Commits and publishes the swap. `false` when an input is gone.
@@ -883,7 +892,8 @@ impl CayenneTableProvider {
 }
 
 /// A returned merge being committed, and what the writer handed out for it.
-/// Dropped before [`Self::answered`], it leaves the merge to be sent again.
+/// Dropped before [`Self::answered`], it leaves the merge to the writer, which
+/// still takes another return of it until it merged the inputs.
 struct Committing<'a> {
     handed_out: &'a parking_lot::Mutex<HandedOutMerges>,
     id: &'a str,
@@ -908,8 +918,15 @@ impl Committing<'_> {
 
 impl Drop for Committing<'_> {
     fn drop(&mut self) {
-        if let Some(assigned) = self.handed_out.lock().assigned.get_mut(self.id) {
+        let mut handed_out = self.handed_out.lock();
+        let HandedOutMerges {
+            assigned,
+            writer_merges,
+            ..
+        } = &mut *handed_out;
+        if let Some(assigned) = assigned.get_mut(self.id) {
             assigned.committing = false;
+            assigned.leave_to_writer(writer_merges);
         }
     }
 }

@@ -321,6 +321,11 @@ async fn a_replicas_merge_commits_beside_the_writes_that_came_meanwhile() {
     pair.delete(80, 89).await;
     let claims_at_release = Arc::new(AtomicUsize::new(usize::MAX));
     let table = &pair.writer.table;
+    // The hook is for the commit's release of the lock, not for a write's pass.
+    table
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
     *table.compaction_lock.release_hook.lock() = Some(Box::new({
         let claims = Arc::clone(&table.protected_merge_claims);
         let seen = Arc::clone(&claims_at_release);
@@ -535,12 +540,50 @@ async fn a_return_during_the_commit_of_another_gets_no_definite_answer() {
     .expect("answered without waiting for the first");
     let error = second.expect_err("no definite answer").to_string();
     assert!(error.contains("it is being committed"), "{error}");
+    {
+        let mut handed_out = table.handed_out_merges.lock();
+        for assigned in handed_out.assigned.values_mut() {
+            assigned.expires_at = Instant::now();
+        }
+        assert_eq!(handed_out.expire(Instant::now()), 0);
+        assert_eq!(
+            handed_out.next_expiry(),
+            None,
+            "a merge being committed does not run out, so nothing wakes for it"
+        );
+    }
     drop(whole_table);
     let first = first.await.expect("join").expect("a definite outcome");
     assert_eq!(first, MergeCommitOutcome::Committed);
     assert_eq!(
         pair.commit(&merged).await,
         MergeCommitOutcome::AlreadyCommitted
+    );
+    pair.assert_rows().await;
+}
+
+/// A commit that fails gives the inputs back at once: the instance does not
+/// send the merge again, and a held claim would keep others from being merged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_return_whose_commit_stops_leaves_the_merge_to_the_writer() {
+    let pair = Pair::with_batches("handed_out_stopped", 9).await;
+    let merge = pair.hand_out().await;
+    let merged = pair.merge(&merge).await;
+    let table = &pair.writer.table;
+    let whole_table = table.compaction_lock.lock.write().await;
+    let stopped = tokio::time::timeout(
+        Duration::from_millis(50),
+        table.commit_handed_out_merge(&merged),
+    )
+    .await;
+    assert!(stopped.is_err(), "it waits for the lock");
+    drop(whole_table);
+    assert_eq!(table.protected_merge_claims.lock().view().len(), 0);
+    assert!(!table.leaves_merge_to_other_instances());
+    assert_eq!(
+        pair.commit(&merged).await,
+        MergeCommitOutcome::Committed,
+        "sent again before the writer merged the inputs"
     );
     pair.assert_rows().await;
 }
