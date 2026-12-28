@@ -45914,6 +45914,25 @@ impl CayenneTableProvider {
         )
     }
 
+    /// `write_lock` for a retention pass, taken as a `DELETE` takes it: on a table
+    /// whose deletes hide whole keys, once the appends staged before the pass have
+    /// published ([`Self::key_tombstones_wait_for_staged_appends`]). The pass sees
+    /// only the published version of a key, so its tombstone would hide a staged
+    /// newer version that no longer matches `retention_sql`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when those appends have not committed within the drain
+    /// timeout.
+    async fn lock_write_for_retention(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        if self.key_tombstones_wait_for_staged_appends() {
+            self.lock_write_after_staged_appends("the retention pass")
+                .await
+        } else {
+            Ok(self.write_lock_arc().lock_owned().await)
+        }
+    }
+
     /// Apply retention filters by running the configured delete sink against
     /// the current table state.
     ///
@@ -45923,7 +45942,8 @@ impl CayenneTableProvider {
     /// the in-memory CDC tier durable, building the deletion sink and running both
     /// arms of the delete — the durable sink, then the mem-tier arm — so no insert
     /// or listing refresh lands between what the sink scans and what it deletes, or
-    /// between the two halves of one pass.
+    /// between the two halves of one pass. Where a `DELETE` waits for the appends
+    /// staged before it, the pass does too ([`Self::lock_write_for_retention`]).
     pub(crate) async fn apply_retention_filters(&self) -> CatalogResult<RetentionPass> {
         let table_name = self.table_metadata.table_name.as_str();
         if self.retention_filters.is_empty() {
@@ -45935,6 +45955,18 @@ impl CayenneTableProvider {
             return Ok(RetentionPass::Deleted(0));
         }
 
+        let retention_failed = |err: Box<dyn std::error::Error + Send + Sync>| {
+            maintenance_metrics::track_maintenance(
+                table_name,
+                MaintenanceOp::Retention,
+                MaintenanceOutcome::Failed,
+            );
+            CatalogError::InvalidOperation {
+                message: self.retention_failed_message(),
+                source: err,
+            }
+        };
+
         // The sink below scans this table's Vortex files, so rows in the metastore's
         // inline tier are invisible to it. Most producers cannot leave any on a
         // retention table — `inline_overwrite_admissible` and
@@ -45945,7 +45977,10 @@ impl CayenneTableProvider {
         // count is a relaxed atomic, so the common case of nothing inlined costs a load
         // and never queues for the exclusive lock the sink is about to take.
         if self.cached_inlined_row_count() > 0 {
-            let guard = self.write_lock.lock().await;
+            let guard = self
+                .lock_write_for_retention()
+                .await
+                .map_err(|err| retention_failed(Box::new(err)))?;
             let checkpoint_guard = self.mem_checkpoint_lock_for_writer().lock_owned().await;
             // Defer while a staged inline-conflict tombstone is unpublished (Option D),
             // as `checkpoint_inlined_data_if_memtable_pressure_exceeded` does. The
@@ -46071,18 +46106,10 @@ impl CayenneTableProvider {
         // own because this hold is it. In memory-resident mode the checkpoint returns
         // immediately — there the tier is the permanent store, with no durable tier to
         // checkpoint into — and the mem-tier arm below reaches it under this same hold.
-        let retention_failed = |err: Box<dyn std::error::Error + Send + Sync>| {
-            maintenance_metrics::track_maintenance(
-                table_name,
-                MaintenanceOp::Retention,
-                MaintenanceOutcome::Failed,
-            );
-            CatalogError::InvalidOperation {
-                message: self.retention_failed_message(),
-                source: err,
-            }
-        };
-        let write_guard = self.write_lock.lock().await;
+        let write_guard = self
+            .lock_write_for_retention()
+            .await
+            .map_err(|err| retention_failed(Box::new(err)))?;
         self.checkpoint_mem_tier_for_delete()
             .await
             .map_err(|err| retention_failed(Box::new(err)))?;
@@ -118963,6 +118990,7 @@ mod tests {
     mod partitioned_encode_budget;
     mod repeated_keys;
     mod replica_read_deadline;
+    mod retention_staged_appends;
     mod retired_segment_release;
     mod rows_written_after_delete;
     mod scan_deletes_across_compaction;
