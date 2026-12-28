@@ -22,7 +22,7 @@ sources:
       - |
         import base64, gzip, hashlib, threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        from urllib.parse import parse_qs, urlparse
+        from urllib.parse import parse_qs, unquote, urlparse
 
         # Two files with one layout: four row groups of 2,048 rows. `v` is 10 or 11 in the
         # first and 20 or 21 in the second (DuckDB, COMPRESSION uncompressed).
@@ -62,7 +62,7 @@ sources:
             def do_GET(self):
                 url = urlparse(self.path)
                 query = parse_qs(url.query, keep_blank_values=True)
-                bucket = url.path.split("/")[1]
+                bucket = unquote(url.path.split("/")[1])
                 with lock:
                     state = buckets.setdefault(bucket, {"file": 0, "reads_left": None, "refused": 0})
                     # `/<bucket>?overwrite-after=N`: the first file again, until N more reads.
