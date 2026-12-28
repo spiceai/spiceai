@@ -229,7 +229,9 @@ impl CayenneTransaction {
     ///    participant set (`unregistered_read`) — the snapshot is not fully
     ///    validated, so serializability cannot be guaranteed.
     /// 2. Take every participant's `write_lock` in canonical `table_id` order
-    ///    (deadlock-free), heal any interrupted write on the written tables, then
+    ///    (deadlock-free), then each written table's mem-tier checkpoint lock in
+    ///    the same order (see [`CommitLocks`]), heal any interrupted write on the
+    ///    written tables, then
     ///    per-key OCC re-check **every** participant — read-only tables by their
     ///    read footprint, written tables by footprint ∪ write-set. Any table
     ///    committed to since the transaction began aborts with a retryable
@@ -285,14 +287,9 @@ impl CayenneTransaction {
             return Ok(TransactionCommit::empty());
         }
 
-        // 1. write_lock every participant in canonical order.
-        let write_guards = {
-            let mut guards = Vec::with_capacity(participants.len());
-            for p in &participants {
-                guards.push(p.provider.write_lock_arc().lock_owned().await);
-            }
-            guards
-        };
+        // 1. write_lock every participant in canonical order, then hold off the
+        //    mem-tier checkpoint of every written one.
+        let commit_locks = CommitLocks::acquire(&participants).await;
 
         // The commit is a write of each written table until it returns
         // (`super::hand_over`): refused, before anything changed, once a
@@ -305,7 +302,7 @@ impl CayenneTransaction {
             match p.provider.admit_write() {
                 Ok(permit) => permits.push(permit),
                 Err(e) => {
-                    drop(write_guards);
+                    drop(commit_locks);
                     rollback_staged(participants).await;
                     return Err(e);
                 }
@@ -347,12 +344,12 @@ impl CayenneTransaction {
             }
         }
         if let Some(e) = hard_err {
-            drop(write_guards);
+            drop(commit_locks);
             rollback_staged(participants).await;
             return Err(e);
         }
         if let Some(table) = conflict {
-            drop(write_guards);
+            drop(commit_locks);
             rollback_staged(participants).await;
             return Err(Error::WriteConflict { table });
         }
@@ -379,7 +376,7 @@ impl CayenneTransaction {
             }
         }
         if staged_with_rows.is_empty() {
-            drop(write_guards);
+            drop(commit_locks);
             return Ok(TransactionCommit::empty());
         }
         let mut staged_iter = staged_with_rows.into_iter();
@@ -389,7 +386,7 @@ impl CayenneTransaction {
                 Ok(pc) => prepared.push(pc),
                 Err(e) => {
                     rollback_prepared(prepared).await;
-                    drop(write_guards);
+                    drop(commit_locks);
                     for remaining in staged_iter {
                         let _ = remaining.rollback().await;
                     }
@@ -410,7 +407,7 @@ impl CayenneTransaction {
             )
         }) {
             rollback_prepared(prepared).await;
-            drop(write_guards);
+            drop(commit_locks);
             return Err(Error::Internal {
                 table: "<transaction>".to_string(),
                 message: "multi-table transaction spans more than one metastore database"
@@ -436,10 +433,10 @@ impl CayenneTransaction {
             Err(FusedFailure::Uncommitted(e)) => {
                 drop(fence_guards);
                 drop(visibility_guards);
-                // Under the write locks, so that no later write can commit
+                // Under the commit locks, so that no later write can commit
                 // beside a staging WAL that never did.
                 rollback_prepared(prepared).await;
-                drop(write_guards);
+                drop(commit_locks);
                 return Err(e);
             }
             // The catalog may reference the staged files: keep them.
@@ -471,9 +468,48 @@ impl CayenneTransaction {
         }
         drop(fence_guards);
         drop(visibility_guards);
-        drop(write_guards);
+        drop(commit_locks);
         drop(permits);
         Ok(summary)
+    }
+}
+
+/// The locks a transaction commit holds from before its conflict check until
+/// its publication: every participant's `write_lock`, and the mem-tier
+/// checkpoint lock of every written participant, both in canonical `table_id`
+/// order. `write_lock` comes first, the order every holder of both takes.
+///
+/// A checkpoint reads the inline corpus and its tombstones, writes the visible
+/// inline rows to a file, and then removes every inline row and tombstone. A
+/// commit that wrote an inline tombstone inside that window would lose it, and
+/// the row it hid would stay live in the file beside its replacement (#16903).
+/// With the checkpoint lock held, a checkpoint either completed before the
+/// conflict check, which then sees the rows it moved, or starts after the
+/// publication and reads its tombstone.
+struct CommitLocks {
+    // Declared first so it is released before `write`.
+    _checkpoint: Vec<tokio::sync::OwnedMutexGuard<()>>,
+    _write: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl CommitLocks {
+    async fn acquire(participants: &[TxnTable]) -> Self {
+        let mut write = Vec::with_capacity(participants.len());
+        for p in participants {
+            write.push(p.provider.write_lock_arc().lock_owned().await);
+        }
+        let mut checkpoint = Vec::with_capacity(participants.len());
+        for p in participants.iter().filter(|p| p.stage.is_some()) {
+            checkpoint.push(
+                p.provider
+                    .lock_mem_tier_checkpoint_for_durable_write()
+                    .await,
+            );
+        }
+        Self {
+            _checkpoint: checkpoint,
+            _write: write,
+        }
     }
 }
 
