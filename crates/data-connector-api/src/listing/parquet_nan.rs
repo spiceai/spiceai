@@ -689,8 +689,8 @@ fn known_ordering(
 ///
 /// A file declares the order of the rows in each row group. The row groups are in
 /// that order too if none begins before the previous one ends. The order ends
-/// before a column with a `NULL`, which the bounds do not show. A row group without
-/// a null count has none, as some writers leave out the count then.
+/// before a column that can hold a `NULL`, which the bounds do not show. A missing
+/// null count is unknown, unless the writer leaves out zeros.
 fn proven_ordering(ordering: &LexOrdering, footer: &ParquetMetaData) -> Option<LexOrdering> {
     let row_groups = footer.row_groups();
     let declared = row_groups.first()?.sorting_columns();
@@ -703,18 +703,25 @@ fn proven_ordering(ordering: &LexOrdering, footer: &ParquetMetaData) -> Option<L
     let file = footer.file_metadata();
     let file_schema = parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata());
     let file_schema = file_schema.ok()?;
+    let columns = ordering.iter().filter_map(|sort| {
+        let column = sort.expr.downcast_ref::<Column>()?;
+        file_schema.index_of(column.name()).ok()
+    });
+    let sorted = Arc::new(file_schema.project(&columns.collect::<Vec<_>>()).ok()?);
+    // In the types of the file: statistics in another type have no null count.
+    let statistics = DFParquetMetadata::statistics_from_parquet_metadata(footer, &sorted).ok()?;
     let mut comparators = Vec::new();
     let mut follows = |sort: &PhysicalSortExpr| {
         let column = sort.expr.downcast_ref::<Column>()?;
-        let converter =
-            StatisticsConverter::try_new(column.name(), &file_schema, file.schema_descr()).ok()?;
-        let nulls = converter.row_group_null_counts(row_groups).ok()?;
-        if nulls.iter().flatten().any(|nulls| nulls > 0) {
+        let index = sorted.index_of(column.name()).ok()?;
+        if statistics.column_statistics[index].null_count != Precision::Exact(0) {
             return None;
         }
         if row_groups.len() == 1 {
             return Some(());
         }
+        let converter =
+            StatisticsConverter::try_new(column.name(), &file_schema, file.schema_descr()).ok()?;
         let min = converter.row_group_mins(row_groups).ok()?;
         let max = converter.row_group_maxes(row_groups).ok()?;
         if min.null_count() > 0 || max.null_count() > 0 {

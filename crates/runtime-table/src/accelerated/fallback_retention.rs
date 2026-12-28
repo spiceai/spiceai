@@ -209,11 +209,16 @@ impl FallbackRetentionKeep {
     /// Returns an error if a time column cannot be converted or the combined
     /// predicate cannot be simplified against `schema`.
     pub fn keep_filters(&self, schema: &SchemaRef) -> Result<Vec<Expr>> {
-        self.keep_filters_at(schema, SystemTime::now())
+        self.keep_filters_at(schema, SystemTime::now(), true)
     }
 
     /// [`Self::keep_filters`] with every time cutoff measured back from `now`.
-    fn keep_filters_at(&self, schema: &SchemaRef, now: SystemTime) -> Result<Vec<Expr>> {
+    pub(super) fn keep_filters_at(
+        &self,
+        schema: &SchemaRef,
+        now: SystemTime,
+        normalize_iso8601: bool,
+    ) -> Result<Vec<Expr>> {
         let mut delete_preds = Vec::with_capacity(self.filters.len());
         for filter in &self.filters {
             match filter {
@@ -227,15 +232,18 @@ impl FallbackRetentionKeep {
                     time_partition_column,
                     time_partition_format,
                 } => {
-                    delete_preds.push(time_retention_delete_expr(
+                    let converter = time_retention_converter(
                         schema,
-                        now,
-                        *period,
                         time_column,
                         *time_format,
                         time_partition_column.as_ref(),
                         *time_partition_format,
-                    )?);
+                    )?;
+                    delete_preds.push(
+                        converter
+                            .with_iso8601_rewrite(normalize_iso8601)
+                            .convert(refresh::get_timestamp(now - *period), Operator::Lt),
+                    );
                 }
             }
         }
@@ -262,22 +270,20 @@ impl FallbackRetentionKeep {
     }
 }
 
-fn time_retention_delete_expr(
+fn time_retention_converter(
     schema: &SchemaRef,
-    now: SystemTime,
-    period: std::time::Duration,
     time_column: &str,
     time_format: Option<TimeFormat>,
     time_partition_column: Option<&String>,
     time_partition_format: Option<TimeFormat>,
-) -> Result<Expr> {
+) -> Result<crate::filter_converter::TimestampFilterConvert> {
     let field = schema.column_with_name(time_column).map(|(_, f)| f.clone());
     let partition_field = time_partition_column.and_then(|column| {
         schema
             .column_with_name(column.as_str())
             .map(|(_, f)| f.clone())
     });
-    let converter = create_timestamp_filter_convert(
+    create_timestamp_filter_convert(
         field,
         Some(time_column.to_string()),
         time_format,
@@ -287,10 +293,7 @@ fn time_retention_delete_expr(
     )
     .ok_or_else(|| Error::UntranslatableTime {
         time_column: time_column.to_string(),
-    })?;
-    let start = now - period;
-    let timestamp = refresh::get_timestamp(start);
-    Ok(converter.convert(timestamp, Operator::Lt))
+    })
 }
 
 #[cfg(test)]
@@ -708,7 +711,7 @@ mod tests {
                     None,
                 );
                 let keep_expr = keep
-                    .keep_filters_at(&schema, now)
+                    .keep_filters_at(&schema, now, true)
                     .expect("keep")
                     .into_iter()
                     .next()
