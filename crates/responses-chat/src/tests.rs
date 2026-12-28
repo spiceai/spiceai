@@ -17,7 +17,7 @@ limitations under the License.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use async_openai::error::{ApiError, OpenAIError};
+use async_openai::error::{ApiError, OpenAIError, StreamError};
 use async_openai::types::chat::{
     ChatCompletionResponseStream, CreateChatCompletionRequest, CreateChatCompletionResponse,
     CreateChatCompletionStreamResponse,
@@ -1085,9 +1085,16 @@ fn chat_errors_become_response_errors_of_their_kind() {
             "server_error",
             "invalid args: bad",
         ),
+        (
+            OpenAIError::StreamError(Box::new(StreamError::EventStream(
+                "error sending request for url (http://10.0.0.1/v1/messages)".to_string(),
+            ))),
+            "server_error",
+            "Failed to run model 'm': the connection to the model's endpoint failed before its answer was complete. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models",
+        ),
     ];
     for (error, code, message) in cases {
-        let object = json_of(&error_object(&error));
+        let object = json_of(&error_object("m", &error));
         assert_eq!(
             object,
             json!({"code": code, "message": message}),

@@ -36,7 +36,7 @@ use async_openai::types::responses::{
     OutputTextContent, OutputTokenDetails, RefusalContent, Response, ResponseUsage, Status, Tool,
     ToolChoiceParam,
 };
-use chat_api::ApiErrorKind;
+use chat_api::{ApiErrorKind, endpoint_failure_message};
 use rand::distr::Alphanumeric;
 use rand::{RngExt, rng};
 use serde_json::{Value, json};
@@ -379,10 +379,11 @@ pub fn response(
     Ok(response)
 }
 
-/// `error`, a chat completion's error, as the error of a failed Response. Its `code` is the
-/// provider's own code when it gave one, and otherwise the Responses API code for its kind.
+/// `error`, a chat completion's error from `model`, as the error of a failed Response. Its `code`
+/// is the provider's own code when it gave one, and otherwise the Responses API code for its kind.
+/// A failure of the model's endpoint is described without the endpoint's address or response.
 #[must_use]
-pub fn error_object(error: &OpenAIError) -> ErrorObject {
+pub fn error_object(model: &str, error: &OpenAIError) -> ErrorObject {
     match error {
         OpenAIError::ApiError(api_error) => ErrorObject {
             code: api_error
@@ -408,7 +409,7 @@ pub fn error_object(error: &OpenAIError) -> ErrorObject {
         },
         other => ErrorObject {
             code: "server_error".to_string(),
-            message: other.to_string(),
+            message: endpoint_failure_message(model, other).unwrap_or_else(|| other.to_string()),
         },
     }
 }
