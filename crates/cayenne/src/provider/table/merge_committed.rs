@@ -173,9 +173,16 @@ impl CayenneTableProvider {
         self.follow_committed_revision().await?;
         let snapshot = self.get_current_snapshot_id();
         let names: Vec<&str> = inputs.iter().map(|(name, _)| name.as_str()).collect();
-        let Some((picked, _, Some(recorded))) =
+        let Some((picked, _, Some(shapes))) =
             self.committed_rows_named(&snapshot, &names, &[]).await?
         else {
+            return Ok(None);
+        };
+        // The rows the dataset records for the files, which their merge must
+        // account for; one without a count cannot be checked.
+        let Some(recorded) = shapes.iter().try_fold(0_u64, |total, shape| {
+            shape.map(|(rows, _)| total.saturating_add(rows))
+        }) else {
             return Ok(None);
         };
 
