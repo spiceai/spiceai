@@ -4547,31 +4547,27 @@ impl DataFusion {
     }
 
     /// The permit to replace `table`, or `None` if it is no longer the one
-    /// registered. Nothing else replaces or removes it while the permit is held.
+    /// registered or something else holds the permit. Nothing else replaces or
+    /// removes the table while the permit is held.
     ///
     /// Unlike [`Self::generation_lock`], this revokes no bootstrap: one that a
     /// Spicepod change is loading with is not this caller's to end, and none has
-    /// begun a generation while the permit is free.
+    /// begun a generation while the permit is free. A Spicepod change can hold the
+    /// permit until it has applied to other datasets too, so the wait is short.
     pub(crate) async fn permit_to_replace(
         &self,
         name: &TableReference,
         table: &TableInstance,
     ) -> Result<Option<GenerationPermit>> {
-        // A Spicepod change that has replaced the table can hold the permit for
-        // as long as its own load retries, so the wait ends once the table is gone.
-        while self.table_instance_is_current(table).await {
-            let locked =
-                tokio::time::timeout(Duration::from_secs(1), self.change_generations.lock(name));
-            let Ok(permit) = locked.await else {
-                continue;
-            };
-            let permit = permit.context(UnableToDrainChangesSnafu {
-                dataset_name: name.to_string(),
-            })?;
-            let current = self.table_instance_is_current(table).await;
-            return Ok(current.then_some(permit));
-        }
-        Ok(None)
+        let locked = tokio::time::timeout(REPLACE_PERMIT_WAIT, self.change_generations.lock(name));
+        let Ok(permit) = locked.await else {
+            return Ok(None);
+        };
+        let permit = permit.context(UnableToDrainChangesSnafu {
+            dataset_name: name.to_string(),
+        })?;
+        let current = self.table_instance_is_current(table).await;
+        Ok(current.then_some(permit))
     }
 
     async fn generation_lock(&self, name: &TableReference) -> Result<GenerationPermit> {
@@ -9379,6 +9375,9 @@ async fn reload_when_shared_sink_is_recorded(
         }
     }
 }
+
+/// How long a change of writer waits for the permit to replace a table.
+const REPLACE_PERMIT_WAIT: Duration = Duration::from_secs(1);
 
 /// How often a table that serves the wrong writer role asks again for its
 /// dataset to be reloaded, after a reload that did not replace it.

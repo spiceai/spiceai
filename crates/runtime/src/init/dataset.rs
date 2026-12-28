@@ -2322,6 +2322,7 @@ impl Runtime {
         // replaces, the watch that asks for the reload among them, so a reload
         // that leaves that table registered is tried again from here.
         let mut kept = KeptTables::new();
+        let loads = tokio_util::task::TaskTracker::new();
         loop {
             let (change, retried) = if let Some(change) = queued.pop_front() {
                 (change, None)
@@ -2329,7 +2330,11 @@ impl Runtime {
                 tokio::select! {
                     change = changes.recv() => match change {
                         Some(change) => (change, None),
-                        None => return,
+                        None => {
+                            loads.close();
+                            loads.wait().await;
+                            return;
+                        }
                     },
                     (name, table) = next_kept_table(&mut kept) => {
                         (WriterRoleChange::Dataset(name), Some(table))
@@ -2401,7 +2406,7 @@ impl Runtime {
                 .await
             {
                 // Not awaited here: a Spicepod change can take long to apply.
-                tokio::spawn(this.load_again_if_unchanged(dataset, served, load_again));
+                loads.spawn(this.load_again_if_unchanged(dataset, served, load_again));
             } else if let Some(served) = served
                 && this.df.table_instance_is_current(&served).await
             {
@@ -2689,6 +2694,8 @@ impl Runtime {
                             }
                             return None;
                         }
+                        // `reload_on_writer_changes` tries again.
+                        Ok(HotReload::PutOff) => return None,
                         Ok(HotReload::Superseded) => {
                             return Some(LoadAgain::Anew { initialize: false });
                         }
@@ -2959,7 +2966,13 @@ impl Runtime {
                 None => None,
             };
             if permit.is_none() {
-                return Ok(HotReload::Superseded);
+                return Ok(
+                    if served.is_some() && self.still_serves(&ds.name, served).await {
+                        HotReload::PutOff
+                    } else {
+                        HotReload::Superseded
+                    },
+                );
             }
             self.status
                 .update_dataset(&ds.name, status::ComponentStatus::Refreshing);
@@ -5096,6 +5109,9 @@ enum ReloadCause {
 
 /// How a hot reload ended.
 enum HotReload {
+    /// Something else, such as a Spicepod change, holds the registered table's
+    /// permit. Nothing was stopped.
+    PutOff,
     /// The replacement is registered, and has completed its initial load if `loaded`.
     Replaced { loaded: bool },
     /// The table it was to replace is no longer the registered one, so it
@@ -9197,6 +9213,11 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
         /// A runtime that has loaded the accelerated dataset `orders`.
         async fn serving_orders() -> (Arc<crate::Runtime>, Arc<Reopening>) {
+            serving_orders_and(&[]).await
+        }
+
+        /// A runtime that has loaded `orders` and `others`, all accelerated.
+        async fn serving_orders_and(others: &[&str]) -> (Arc<crate::Runtime>, Arc<Reopening>) {
             let reopening = Arc::new(Reopening::default());
             register_connector_factory(
                 "reopening",
@@ -9205,15 +9226,21 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 }),
             )
             .await;
-            let mut dataset = spicepod_dataset("reopening:any", "orders");
-            dataset.acceleration = Some(spicepod::acceleration::Acceleration {
-                enabled: true,
-                ..spicepod::acceleration::Acceleration::default()
-            });
-            let app = app::AppBuilder::new("writer_change_reload")
-                .with_dataset(dataset)
-                .build();
-            let runtime = Arc::new(crate::Runtime::builder().with_app(app).build().await);
+            let mut app = app::AppBuilder::new("writer_change_reload");
+            for name in std::iter::once(&"orders").chain(others) {
+                let mut dataset = spicepod_dataset("reopening:any", name);
+                dataset.acceleration = Some(spicepod::acceleration::Acceleration {
+                    enabled: true,
+                    ..spicepod::acceleration::Acceleration::default()
+                });
+                app = app.with_dataset(dataset);
+            }
+            let runtime = Arc::new(
+                crate::Runtime::builder()
+                    .with_app(app.build())
+                    .build()
+                    .await,
+            );
             Arc::clone(&runtime).set_components_initializing().await;
             Arc::clone(&runtime).load_datasets().await;
             expect_orders(&runtime).await;
@@ -9436,16 +9463,13 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                     assert!(edit.await.expect("the edit is applied"));
                 }
             }
-            // The loop ends once it has handled the request.
+            // The loop ends once it has handled the request, and any load it asked for has ended.
             drop(changes);
             tokio::time::timeout(Duration::from_secs(60), reopenings)
                 .await
                 .expect("the reopening must end")
                 .expect("the reload loop does not panic");
             reopening.unreadable.store(false, Ordering::SeqCst);
-            // The lock is fair and the loop has ended, so any load it asked for
-            // is queued by the time this gets the lock.
-            drop(runtime.apply_app_lock.lock().await);
             let settled =
                 test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
                     !runtime.dataset_loads.is_active(&orders())
@@ -9528,6 +9552,62 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 );
                 runtime.status.mark_shutdown();
             }
+        }
+
+        /// Datasets reopen one after another, so one whose table something else is
+        /// about to replace must not keep the next one waiting.
+        #[tokio::test]
+        async fn a_dataset_that_cannot_reopen_yet_does_not_hold_up_another() {
+            let (runtime, _reopening) = serving_orders_and(&["customers"]).await;
+            let customers = TableReference::bare("customers");
+            let loaded =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    !runtime.dataset_loads.is_active(&customers)
+                        && runtime.df.table_exists(&customers)
+                })
+                .await;
+            assert!(loaded, "premise: customers must load");
+            let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                Arc::downgrade(&runtime),
+                requests,
+            ));
+            let served = runtime.df.capture_table_instance(&orders()).await;
+            let other = runtime.df.capture_table_instance(&customers).await;
+
+            let permit = runtime
+                .df
+                .permit_to_replace(&orders(), &served)
+                .await
+                .expect("the runtime is not shutting down")
+                .expect("nothing else is replacing orders");
+            for name in [orders(), customers.clone()] {
+                changes
+                    .send(WriterRoleChange::Dataset(name))
+                    .expect("the reload loop runs");
+            }
+            let reopened =
+                test_framework::utils::wait_until_true(Duration::from_secs(30), || async {
+                    !runtime.df.table_instance_is_current(&other).await
+                })
+                .await;
+            assert!(reopened, "customers must reopen while orders cannot");
+            assert!(runtime.df.table_instance_is_current(&served).await);
+            assert_eq!(ids(&runtime).await, Ok(vec![1, 2, 3]));
+
+            drop(permit);
+            let reopened =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    if !runtime.df.table_instance_is_current(&served).await {
+                        return true;
+                    }
+                    pass_a_retry().await;
+                    false
+                })
+                .await;
+            assert!(reopened, "orders must reopen by itself once it can");
+            expect_orders(&runtime).await;
+            runtime.status.mark_shutdown();
         }
 
         /// While a Spicepod change to a dataset is applied, its table may be the
