@@ -2700,7 +2700,9 @@ compaction can change.
 
 ### Maintenance beside the writer
 
-One ingest writer per dataset stays. Compaction, the bake and cold promotion run
+One ingest writer per dataset stays. Today a merge runs on another instance only
+when [the writer hands it out](#merges-the-writer-hands-out). Next, where the
+writer's commits become the limit, compaction, the bake and cold promotion run
 on any node and commit by CAS, racing the writer, under leases over file sets: a
 compaction group in one key range, or a file-group range for the bake. They need
 the lost-race classes below, but not key footprints or the lost-race `seq` rule:
@@ -2726,6 +2728,52 @@ not enough. GC on another node holds a GC lease for its empty commits
 ([Uploads outside the retirement record](#uploads-outside-the-retirement-record)).
 
 Model: `remote-maintenance`, `remote-maintenance-prepare`, `remote-maintenance-minimal-lease-outside-head`, `remote-maintenance-no-retry-lease-check`, `remote-maintenance-no-stable-high-water`, `remote-maintenance-no-committed-cutoff`, `remote-maintenance-no-file-set-lease-no-guard-revalidation`.
+
+### Merges the writer hands out
+
+A merge of protected snapshots runs on any instance that shares the location,
+and the writer commits it. The writer keeps the one place that commits, so a
+merge needs no lease and no CAS of its own, and never makes an ingest commit
+lose the head: its swap rides in the writer's next record.
+
+1. **Ask.** Each replica asks each dataset's writer for a merge every 5 seconds
+   (`TakeMerge` on the internal `PublisherService`), and runs one at a time.
+2. **Hand out.** The writer chooses inputs as for a merge of its own, claims
+   them in memory, commits what it holds buffered, and then answers with the
+   inputs, their files and deletion thresholds, and the merge's *cutoff*: the
+   newest delete it saw, below any delete still only in its memory.
+3. **Merge.** The replica reads the head after the answer arrived, so its state
+   holds every delete up to the cutoff. It merges the inputs only if it holds
+   exactly the files named, uploads the outputs with create-only `PUT`s, and
+   returns their names, sizes and statistics (`Publish` with `replace_files`).
+   It deletes nothing, since a merge whose answer was lost may have committed.
+4. **Commit.** The writer holds the outputs against its orphan sweep, then
+   checks them: each is in the store with its declared size and is too young for
+   an earlier sweep to have taken, and the rows read equal the rows the inputs'
+   entries record. It swaps the snapshots under its buffered state with the
+   cutoff as the output's threshold, and waits up to a second for a write's
+   commit to carry the swap.
+
+The guard is that every input is still live when the swap is applied; claims
+only avoid duplicate work. Deletes committed after the cutoff stay in the
+index and apply to the output when it is read. An input may have a threshold
+above the cutoff, when no delete lies between them. Should one surface before
+the swap, the writer drops the merge, as that delete would hide rows the input
+was exempt from.
+
+**A merge that does not come back.** A claim lasts one compaction interval and
+the time to merge its bytes at 16 MiB/s, at most 20 minutes, well within the
+orphan sweep's age floor. Past it the writer merges those snapshots itself, as
+it does a merge that no replica takes within one interval, and one it refused.
+A late result still commits if its inputs are live. Claims are lost with the
+writer: its successor hands out anew, and commits what the old writer handed out
+under the same checks.
+
+Only the merges of protected snapshots of tables that delete by key are handed
+out. The bake, merges of the current snapshot's small files, and tables with a
+lookup or full-text index stay on the writer.
+
+Model: `compaction-handout-protected`, `compaction-handout-protected-reached`, `compaction-handout-protected-no-input-guard`, `compaction-handout-protected-checks-committed`, `compaction-handout-protected-cutoff-ignores-memory`, `compaction-handout-protected-cutoff-at-landing`, `compaction-handout-protected-hands-out-above-cutoff`, `compaction-handout-protected-reads-older-head`; the holds, the sweep and lost answers: `compaction-handout-keyed`, `compaction-handout-sweep-ignores-hold`, `compaction-handout-holds-retired-output`, `compaction-handout-delete-on-refusal`.
 
 ### Lost races
 

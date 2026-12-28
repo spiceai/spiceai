@@ -236,7 +236,7 @@ impl Pair {
         let merged = self
             .replica
             .table
-            .run_handed_out_merge(merge)
+            .run_handed_out_merge(merge.clone())
             .await
             .expect("merge on the replica")
             .expect("the replica holds the inputs");
@@ -361,11 +361,7 @@ async fn the_writer_merges_what_was_not_returned_in_time() {
             .expect("the writer merges"),
         "the claim was released"
     );
-    let outcome = pair.commit(&merged).await;
-    assert_eq!(
-        refused(&outcome),
-        "its snapshots were merged by another pass"
-    );
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Overtaken);
     pair.assert_rows().await;
     assert_eq!(
         pair.replica_outcomes(),
@@ -391,11 +387,7 @@ async fn an_overwrite_drops_the_merge_it_overtook() {
         ))
         .await;
     pair.expected = (1..=5).map(|id| (id, 7)).collect();
-    let outcome = pair.commit(&merged).await;
-    assert_eq!(
-        refused(&outcome),
-        "its snapshots were merged by another pass"
-    );
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Overtaken);
     pair.assert_rows().await;
 }
 
@@ -503,11 +495,34 @@ async fn each_side_refuses_the_others_part() {
     assert!(
         pair.writer
             .table
-            .run_handed_out_merge(&merge)
+            .run_handed_out_merge(merge)
             .await
             .expect("run")
             .is_none()
     );
     assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    pair.assert_rows().await;
+}
+
+/// A delete that surfaces between the merge's cutoff and an input's threshold did
+/// not apply to that input, and would to the merged rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_an_input_was_exempt_from_overtakes_the_merge() {
+    let pair = Pair::with_batches("handed_out_exempt", 9).await;
+    let before = pair.live();
+    let merge = pair.hand_out().await;
+    let mut merged = pair.merge(&merge).await;
+    let thresholds: Vec<i64> = merge.inputs.iter().map(|input| input.threshold).collect();
+    let oldest = *thresholds.iter().min().expect("inputs");
+    let newest = *thresholds.iter().max().expect("inputs");
+    let deletes = pair.writer.table.pk_deletion_snapshot();
+    assert!(
+        deletes.holds_delete_between(oldest, newest),
+        "later upserts deleted keys of the oldest input"
+    );
+    assert!(!deletes.holds_delete_between(newest, newest));
+    merged.cutoff = oldest;
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Overtaken);
+    assert_eq!(pair.live(), before);
     pair.assert_rows().await;
 }

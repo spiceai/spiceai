@@ -52,7 +52,7 @@ const DEFAULT_INTERVAL: Duration = Duration::from_secs(30);
 const SLOWEST_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
 
 /// The longest a claim lasts, well within the orphan sweep's age floor.
-const LONGEST_CLAIM: Duration = Duration::from_secs(20 * 60);
+const LONGEST_CLAIM: Duration = Duration::from_mins(20);
 
 /// What the writer did with a merge another instance returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +61,9 @@ pub enum MergeCommitOutcome {
     Committed,
     /// An earlier call committed it.
     AlreadyCommitted,
-    /// Not committed by this call, and sending it again does not commit it.
+    /// Not committed: another change took one of its inputs since.
+    Overtaken,
+    /// Not committed, for what it is; sending it again does not commit it.
     Refused {
         /// Why, for a log.
         reason: String,
@@ -100,11 +102,6 @@ impl std::fmt::Debug for HandedOutMerges {
 }
 
 impl HandedOutMerges {
-    fn is_asked_for(&self, now: Instant, interval: Duration) -> bool {
-        self.last_asked
-            .is_some_and(|asked| now.duration_since(asked) < interval * 2)
-    }
-
     /// Takes out the claims that ran out by `now`.
     fn take_expired(&mut self, now: Instant) -> usize {
         let expired: Vec<Claimed> = self
@@ -161,10 +158,12 @@ impl CayenneTableProvider {
         let interval = self.merge_hand_out_interval();
         let now = Instant::now();
         let mut handed_out = self.handed_out_merges.lock();
-        if handed_out.last_asked.is_none() {
+        let Some(last_asked) = handed_out.last_asked else {
             return false;
-        }
-        if !handed_out.is_asked_for(now, interval) {
+        };
+        let silent_for = now.duration_since(last_asked);
+        // An instance asks for nothing while it merges, for no longer than a claim.
+        if silent_for > LONGEST_CLAIM {
             handed_out.last_asked = None;
             handed_out.due_since = None;
             drop(handed_out);
@@ -172,6 +171,9 @@ impl CayenneTableProvider {
                 "Dataset '{}' (cayenne) has its files merged by this instance again, because no other instance is asking to merge them.",
                 self.table_name()
             );
+            return false;
+        }
+        if silent_for > interval * 2 {
             return false;
         }
         let live = self.protected_snapshots.load();
@@ -293,6 +295,14 @@ impl CayenneTableProvider {
             });
         }
         let id = uuid::Uuid::now_v7().to_string();
+        tracing::debug!(
+            target: "cayenne::compaction",
+            table = self.table_name(),
+            merge = id.as_str(),
+            input_count = handed_inputs.len(),
+            bytes,
+            "Handed out a protected-snapshot merge to another instance"
+        );
         let lasts = self
             .merge_hand_out_interval()
             .saturating_add(Duration::from_secs(bytes / SLOWEST_BYTES_PER_SEC))
@@ -331,8 +341,30 @@ impl CayenneTableProvider {
     /// The read, merge or upload that failed.
     pub async fn run_handed_out_merge(
         &self,
-        merge: &HandedOutMerge,
+        merge: HandedOutMerge,
     ) -> Result<Option<MergedSnapshot>> {
+        let Ok(permit) = crate::provider::compaction_budget().acquire_owned().await else {
+            return Ok(None);
+        };
+        let table = self.clone_for_write();
+        crate::provider::compaction::spawn_compaction(async move {
+            let _permit = permit;
+            let Some(_pass) = crate::provider::compaction::try_track_compaction_pass() else {
+                return Ok(None);
+            };
+            table.merge_handed_out(&merge).await
+        })
+        .await
+        .map_err(|error| {
+            HandedOutMergeSnafu {
+                table: self.table_name(),
+                reason: format!("the merge stopped: {error}"),
+            }
+            .build()
+        })?
+    }
+
+    async fn merge_handed_out(&self, merge: &HandedOutMerge) -> Result<Option<MergedSnapshot>> {
         let _running = MaintenanceTickRunning::enter(&self.maintenance_ticks_running);
         if !self.maintenance_still_admitted()
             || !self.serves_from_writer()
@@ -452,7 +484,7 @@ impl CayenneTableProvider {
                 return Ok(None);
             }
             let files = self.capture_warm_files(&input.snapshot_id).await?;
-            let mut captured: Vec<MergeInputFile> = files
+            let mut named: Vec<MergeInputFile> = files
                 .files
                 .iter()
                 .map(|file| MergeInputFile {
@@ -460,8 +492,8 @@ impl CayenneTableProvider {
                     size: file.object_meta.size,
                 })
                 .collect();
-            captured.sort_unstable();
-            if captured != input.files {
+            named.sort_unstable();
+            if named != input.files {
                 return Ok(None);
             }
             captures.push(files);
@@ -491,9 +523,7 @@ impl CayenneTableProvider {
         let (_committing, _claim) = {
             let mut handed_out = self.handed_out_merges.lock();
             if !handed_out.committing.insert(merged.id.clone()) {
-                return Ok(MergeCommitOutcome::Refused {
-                    reason: "it is being committed already".to_string(),
-                });
+                return Ok(MergeCommitOutcome::Overtaken);
             }
             (
                 Committing {
@@ -504,29 +534,17 @@ impl CayenneTableProvider {
             )
         };
         let outcome = self.commit_merged_snapshot(merged).await;
-        if matches!(
-            outcome,
-            Ok((MergeCommitOutcome::Refused { .. }, Refusal::Invalid))
-        ) {
+        if matches!(outcome, Ok(MergeCommitOutcome::Refused { .. })) {
             self.handed_out_merges
                 .lock()
                 .writer_merges
                 .extend(merged.input_ids.iter().cloned());
         }
         let recorded = match &outcome {
-            Ok((MergeCommitOutcome::Committed, _)) => Some(CompactionOutcome::Committed),
-            Ok((MergeCommitOutcome::Refused { .. }, Refusal::Overtaken)) => {
-                Some(CompactionOutcome::AbortedConcurrentChange)
-            }
-            Ok((MergeCommitOutcome::Refused { .. }, Refusal::Invalid)) | Err(_) => {
-                Some(CompactionOutcome::Failed)
-            }
-            Ok((
-                MergeCommitOutcome::AlreadyCommitted
-                | MergeCommitOutcome::NotWriter
-                | MergeCommitOutcome::Refused { .. },
-                _,
-            )) => None,
+            Ok(MergeCommitOutcome::Committed) => Some(CompactionOutcome::Committed),
+            Ok(MergeCommitOutcome::Overtaken) => Some(CompactionOutcome::AbortedConcurrentChange),
+            Ok(MergeCommitOutcome::Refused { .. }) | Err(_) => Some(CompactionOutcome::Failed),
+            Ok(MergeCommitOutcome::AlreadyCommitted | MergeCommitOutcome::NotWriter) => None,
         };
         if let Some(recorded) = recorded {
             maintenance_metrics::track_compaction_on(
@@ -536,46 +554,24 @@ impl CayenneTableProvider {
                 RanOn::Replica,
             );
         }
-        if let Ok((MergeCommitOutcome::Refused { reason }, _)) = &outcome {
-            tracing::debug!(
-                target: "cayenne::compaction",
-                table = self.table_name(),
-                merged.snapshot_id,
-                reason,
-                "Did not commit a protected-snapshot merge another instance ran"
-            );
-        }
-        outcome.map(|(outcome, _)| outcome)
+        outcome
     }
 
-    async fn commit_merged_snapshot(
-        &self,
-        merged: &MergedSnapshot,
-    ) -> Result<(MergeCommitOutcome, Refusal)> {
-        let refused = |reason: &str, refusal: Refusal| {
-            Ok((
-                MergeCommitOutcome::Refused {
-                    reason: reason.to_string(),
-                },
-                refusal,
-            ))
-        };
+    async fn commit_merged_snapshot(&self, merged: &MergedSnapshot) -> Result<MergeCommitOutcome> {
+        let refused = |reason: String| Ok(MergeCommitOutcome::Refused { reason });
         let _running = MaintenanceTickRunning::enter(&self.maintenance_ticks_running);
         if !self.maintenance_still_admitted() || !self.table_writes.allows() {
-            return Ok((MergeCommitOutcome::NotWriter, Refusal::Uncounted));
+            return Ok(MergeCommitOutcome::NotWriter);
         }
         self.ensure_publication_outcome_known()?;
         if !self.merges_on_other_instances() {
-            return refused(
-                "the dataset's merges now run on its writer",
-                Refusal::Invalid,
-            );
+            return refused("the dataset's merges now run on its writer".to_string());
         }
         // Shared, as a local merge holds it: a bake or full rewrite replaces the
         // protected set as a whole.
         let _compaction = self.compaction_lock_shared().await;
         if !self.maintenance_still_admitted() {
-            return Ok((MergeCommitOutcome::NotWriter, Refusal::Uncounted));
+            return Ok(MergeCommitOutcome::NotWriter);
         }
         let snapshot_at_capture = self.get_current_snapshot_id();
         if self
@@ -583,26 +579,39 @@ impl CayenneTableProvider {
             .load()
             .contains_key(&merged.snapshot_id)
         {
-            return Ok((MergeCommitOutcome::AlreadyCommitted, Refusal::Uncounted));
+            return Ok(MergeCommitOutcome::AlreadyCommitted);
         }
         let input_ids: BTreeSet<&String> = merged.input_ids.iter().collect();
         if input_ids.len() < 2 || input_ids.len() != merged.input_ids.len() {
-            return refused("it does not name two or more snapshots", Refusal::Invalid);
+            return refused("it does not name two or more snapshots".to_string());
         }
         let _held = match self.hold_merged_snapshot(merged).await? {
             Ok(held) => held,
-            Err(reason) => return refused(&reason, Refusal::Invalid),
+            Err(reason) => return refused(reason),
         };
+        // The merge gave its rows the threshold `cutoff`, so a delete above it that
+        // an input was exempt from would now hide that input's rows.
+        let newest_input = {
+            let live = self.protected_snapshots.load();
+            let thresholds = merged.input_ids.iter().map(|id| live.get(id).copied());
+            match thresholds.collect::<Option<Vec<i64>>>() {
+                Some(thresholds) => thresholds.into_iter().max().unwrap_or(merged.cutoff),
+                None => return Ok(MergeCommitOutcome::Overtaken),
+            }
+        };
+        if self
+            .min_pending_mem_tier_delete_sequence()
+            .is_some_and(|pending| pending <= newest_input)
+            || self
+                .pk_deletion_snapshot()
+                .holds_delete_between(merged.cutoff, newest_input)
+        {
+            return Ok(MergeCommitOutcome::Overtaken);
+        }
         let rows_kept = merged.rows();
         let mut rows = 0_u64;
         let mut range: Option<(i64, i64)> = None;
         for id in &merged.input_ids {
-            if !self.protected_snapshots.load().contains_key(id) {
-                return refused(
-                    "its snapshots were merged by another pass",
-                    Refusal::Overtaken,
-                );
-            }
             for file in self
                 .catalog
                 .get_snapshot_files(self.table_id(), id)
@@ -620,17 +629,18 @@ impl CayenneTableProvider {
                 );
             }
         }
+        let replaced = |id: &String| !self.protected_snapshots.load().contains_key(id);
+        if merged.input_ids.iter().any(replaced) {
+            return Ok(MergeCommitOutcome::Overtaken);
+        }
         if rows != merged.rows_read {
-            return refused(
-                &format!(
-                    "it read {} rows, and its snapshots hold {rows}",
-                    merged.rows_read
-                ),
-                Refusal::Invalid,
-            );
+            return refused(format!(
+                "it read {} rows, and its snapshots hold {rows}",
+                merged.rows_read
+            ));
         }
         let Some(range) = range else {
-            return refused("its snapshots name no file", Refusal::Overtaken);
+            return Ok(MergeCommitOutcome::Overtaken);
         };
         let manifest = self
             .uniform_snapshot_manifest_rows(&merged.snapshot_id, range.0, range.1)
@@ -640,16 +650,13 @@ impl CayenneTableProvider {
             .swap_merged_snapshot(merged, &manifest, &snapshot_at_capture)
             .await?
         {
-            return refused(
-                "its snapshots were merged by another pass",
-                Refusal::Overtaken,
-            );
+            return Ok(MergeCommitOutcome::Overtaken);
         }
         self.reclaim_yield_inputs
             .record_rows_removed_before_reclaim(merged.rows_read.saturating_sub(rows_kept));
         self.schedule_retired_file_sweep();
         self.schedule_orphan_dv_sweep();
-        Ok((MergeCommitOutcome::Committed, Refusal::Uncounted))
+        Ok(MergeCommitOutcome::Committed)
     }
 
     /// Commits and publishes the swap. `false` when an input is gone.
@@ -728,13 +735,6 @@ impl CayenneTableProvider {
         guard.disarm();
         Ok(landed)
     }
-}
-
-/// How a returned merge that did not commit is counted.
-enum Refusal {
-    Overtaken,
-    Invalid,
-    Uncounted,
 }
 
 /// Marks a returned merge as being committed, until dropped.

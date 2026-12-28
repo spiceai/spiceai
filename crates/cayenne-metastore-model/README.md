@@ -769,8 +769,8 @@ deletion of a replaced file's object.
 | `compaction-handout-delete-on-refusal` | A worker deletes its output when a swap is refused | A live file's object is gone |
 | `compaction-handout-keyed-reads-buffered` | A worker applies a delete that is not committed | A row is gone while its delete may still be dropped |
 
-`compaction-handout-protected` checks the same proposal for merges of protected
-snapshots, whose swaps are buffered and ride on the commit of the publisher's next
+`compaction-handout-protected` checks the merges of protected snapshots the engine
+hands out, whose swaps are buffered and ride on the commit of the publisher's next
 writes. It has three protected snapshots at the start and two hand-outs. `bound` is
 the number of deletes and upserts. A write waits in the publisher's memory and can
 commit after later ones, everything buffered can be lost once (a failed commit or a

@@ -51,6 +51,8 @@ limitations under the License.
 //! have committed, and sending its rows again stores them twice unless the
 //! dataset's primary key drops them.
 
+pub(crate) mod merges;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -66,8 +68,8 @@ use data_accelerator_api::{
 use datafusion::common::TableReference;
 use runtime_proto::{
     PublishAlreadyCommitted, PublishCommitted, PublishConflict, PublishNotPublisher,
-    PublishOutOfOrder, PublishRefused, PublishReply, PublishRequest,
-    publish_reply::Outcome as ReplyOutcome, publish_request::Change,
+    PublishOutOfOrder, PublishRefused, PublishReply, PublishRequest, TakeMergeReply,
+    TakeMergeRequest, publish_reply::Outcome as ReplyOutcome, publish_request::Change,
     publisher_service_client::PublisherServiceClient, publisher_service_server::PublisherService,
 };
 use runtime_request_context::{AsyncMarker, RequestContext};
@@ -344,6 +346,15 @@ impl PublisherService for Publisher {
             .await
             .map(tonic::Response::new)
     }
+
+    async fn take_merge(
+        &self,
+        request: tonic::Request<TakeMergeRequest>,
+    ) -> std::result::Result<tonic::Response<TakeMergeReply>, Status> {
+        merges::hand_out(&self.df, request.into_inner())
+            .await
+            .map(tonic::Response::new)
+    }
 }
 
 /// The largest request `PublisherService` reads: a staged batch's
@@ -403,7 +414,8 @@ pub(crate) async fn handle_commit(
             request.dataset
         )));
     };
-    let (Change::StagedFiles(bytes) | Change::InlineRows(bytes)) = &change;
+    let (Change::StagedFiles(bytes) | Change::InlineRows(bytes) | Change::ReplaceFiles(bytes)) =
+        &change;
     let bytes = bytes.len();
     // Kept for the ingest runtime only while fewer than the bound are. Past
     // it the send waits its turn, starting nothing (its sender that stops
@@ -436,6 +448,11 @@ pub(crate) async fn handle_commit(
                 Change::StagedFiles(batch) => batch,
                 Change::InlineRows(rows) => {
                     return append_inline_rows(&df, &dataset, &rows, signal)
+                        .await
+                        .map(|outcome| (outcome, false));
+                }
+                Change::ReplaceFiles(merged) => {
+                    return merges::commit(&df, &dataset, &merged)
                         .await
                         .map(|outcome| (outcome, false));
                 }
@@ -1054,11 +1071,42 @@ async fn send_change_to(
     change: Change,
     signal: Option<OtlpSignal>,
 ) -> Result<Answer> {
-    let not_sent = |cause: String| Error::NotSent {
+    let unknown = |cause: String| Error::OutcomeUnknown {
         dataset: dataset.to_string(),
         cause,
     };
-    let unknown = |cause: String| Error::OutcomeUnknown {
+    // Connected before anything is sent: a failure here sent nothing.
+    let mut client = connect(dataset, id, url, tls).await?;
+    let request = publish_request(dataset, change, signal);
+    // From here on the batch may reach the publisher.
+    let reply = match tokio::time::timeout(ANSWER_TIMEOUT, client.publish(request)).await {
+        Ok(Ok(reply)) => reply.into_inner(),
+        Ok(Err(status)) => return classify_status(&status, dataset, id).map(Answer::of),
+        Err(_) => {
+            return Err(unknown(format!(
+                "its writer '{id}' did not answer within {ANSWER_TIMEOUT:?}"
+            )));
+        }
+    };
+    let publisher_takes_no_rows = reply.takes_no_rows;
+    classify_reply(reply, dataset, id).map(|sent| Answer {
+        sent,
+        publisher_takes_no_rows,
+    })
+}
+
+/// A connection to `dataset`'s writer `id` at `url`, on its internal port.
+///
+/// # Errors
+///
+/// [`Error::NotSent`] when it cannot be reached the way this instance may.
+async fn connect(
+    dataset: &str,
+    id: &str,
+    url: &str,
+    tls: Option<tonic::transport::ClientTlsConfig>,
+) -> Result<PublisherServiceClient<tonic::transport::Channel>> {
+    let not_sent = |cause: String| Error::NotSent {
         dataset: dataset.to_string(),
         cause,
     };
@@ -1089,31 +1137,14 @@ async fn send_change_to(
             )));
         }
     };
-    // Connected before anything is sent: a failure here sent nothing.
     let channel = endpoint.connect().await.map_err(|e| {
         not_sent(format!(
             "connecting to its writer '{id}' at '{url}' failed: {e}"
         ))
     })?;
-    let mut client = PublisherServiceClient::new(channel)
+    Ok(PublisherServiceClient::new(channel)
         .max_decoding_message_size(MAX_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_MESSAGE_BYTES);
-    let request = publish_request(dataset, change, signal);
-    // From here on the batch may reach the publisher.
-    let reply = match tokio::time::timeout(ANSWER_TIMEOUT, client.publish(request)).await {
-        Ok(Ok(reply)) => reply.into_inner(),
-        Ok(Err(status)) => return classify_status(&status, dataset, id).map(Answer::of),
-        Err(_) => {
-            return Err(unknown(format!(
-                "its writer '{id}' did not answer within {ANSWER_TIMEOUT:?}"
-            )));
-        }
-    };
-    let publisher_takes_no_rows = reply.takes_no_rows;
-    classify_reply(reply, dataset, id).map(|sent| Answer {
-        sent,
-        publisher_takes_no_rows,
-    })
+        .max_encoding_message_size(MAX_MESSAGE_BYTES))
 }
 
 /// The request that sends `change` of `dataset`, holding `signal`'s records if any, in the
