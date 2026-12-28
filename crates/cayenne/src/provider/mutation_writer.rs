@@ -368,16 +368,16 @@ pub(super) struct AppendMutationWriter<'a> {
     into_empty_table: bool,
 }
 
-/// What a write whose rows are already visible hands to
-/// [`AppendMutationWriter::finish_published_write`].
-/// The in-memory publish of a written snapshot, left for after the commit of
-/// the same-record scope that holds its catalog change.
+/// The in-memory publish of a written snapshot, left for after the held
+/// change that holds its catalog change commits.
 struct WrittenSnapshotPublish {
     update: super::on_conflict::OnConflictUpdate,
-    /// The protected snapshot and its sequence; `None` for a write of no rows.
-    snapshot: Option<(String, i64)>,
+    /// The protected snapshot and its sequence.
+    snapshot: (String, i64),
 }
 
+/// What a write whose rows are already visible hands to
+/// [`AppendMutationWriter::finish_published_write`].
 struct PublishedWrite {
     /// Rows the write stored.
     rows: u64,
@@ -1658,9 +1658,9 @@ impl<'a> AppendMutationWriter<'a> {
     }
 
     /// [`Self::finish_published_write`] for a written snapshot whose catalog
-    /// change the enclosing same-record scope's owner commits: the publish and
-    /// the live-row accounting run once that record commits, and are abandoned
-    /// with the scope if it never does.
+    /// change the enclosing held change's owner commits: the publish and the
+    /// live-row accounting run once it commits, and are abandoned with the
+    /// scope if it never does.
     async fn finish_written_snapshot_after_commit(
         &self,
         publish: WrittenSnapshotPublish,
@@ -1688,20 +1688,20 @@ impl<'a> AppendMutationWriter<'a> {
         let live_rows_delta = i64::try_from(rows)
             .unwrap_or(i64::MAX)
             .saturating_sub(i64::try_from(superseded).unwrap_or(i64::MAX));
-        let WrittenSnapshotPublish { update, snapshot } = publish;
+        let WrittenSnapshotPublish {
+            update,
+            snapshot: (snapshot_id, sequence),
+        } = publish;
         self.table
             .publish_when_committed(async move {
                 let published_live_rows_delta = {
                     let _visibility = table.visibility_for_publish().await;
                     let _fence = table.listing_fence_for_publish().await;
+                    let cas_start = Instant::now();
                     table
-                        .commit_on_conflict_publish(
-                            update,
-                            snapshot
-                                .as_ref()
-                                .map(|(id, sequence)| (id.as_str(), *sequence)),
-                        )
+                        .commit_on_conflict_publish(update, Some((&snapshot_id, sequence)))
                         .await;
+                    record_cayenne_write_phase(table.table_name(), "publish_cas", cas_start);
                     reserved_live_rows_delta.published(table.statistics_epoch())
                 };
                 table.schedule_post_write_maintenance(
@@ -1886,16 +1886,28 @@ impl<'a> AppendMutationWriter<'a> {
     /// Resolve `on_conflict_deletions` and publish `new_snapshot_id`, holding
     /// `rows` written rows, as a protected snapshot, atomically with the
     /// deletions. A write of no rows publishes only the deletions. Inside a
-    /// same-record scope whose owner commits the write's catalog change, the
-    /// publish is returned instead, for after that commit.
+    /// held change ([`crate::catalog::with_one_change_commits`]), whose owner
+    /// commits the write's catalog change, the publish is returned instead,
+    /// for after that commit.
     async fn publish_written_snapshot(
         &self,
         new_snapshot_id: &str,
         rows: u64,
         on_conflict_deletions: super::on_conflict::OnConflictDeletions,
     ) -> Result<Option<WrittenSnapshotPublish>> {
-        let left_to_owner = crate::catalog::same_record_scope_id().is_some()
+        let left_to_owner = crate::catalog::held_changes().is_some()
+            && crate::catalog::same_record_scope_id().is_some()
             && crate::catalog::commit_left_to_scope_owner();
+        // Conflict deletions are visible from when they are applied below, so
+        // a held change, whose rows stay hidden until it commits, cannot carry
+        // them: its legs run only on tables without an upsert key.
+        if left_to_owner && !on_conflict_deletions.is_empty() {
+            self.table.uncommitted_files().forget(new_snapshot_id);
+            return Err(super::Error::Internal {
+                table: self.table.table_name().to_string(),
+                message: "a held UPDATE's new rows replaced existing rows on conflict, which it cannot keep hidden until it commits".to_string(),
+            });
+        }
         // A refused index upload must precede any durable conflict deletion.
         let files = self.table.uncommitted_files().files(new_snapshot_id);
         let staged = async {
@@ -1948,12 +1960,6 @@ impl<'a> AppendMutationWriter<'a> {
         // is the steady state of a scheduled append refresh whose source has
         // no new rows.
         if rows == 0 {
-            if left_to_owner {
-                return Ok(Some(WrittenSnapshotPublish {
-                    update,
-                    snapshot: None,
-                }));
-            }
             self.table.commit_on_conflict_publish(update, None).await;
             return Ok(None);
         }
@@ -1981,7 +1987,7 @@ impl<'a> AppendMutationWriter<'a> {
         if left_to_owner {
             return Ok(Some(WrittenSnapshotPublish {
                 update,
-                snapshot: Some((new_snapshot_id.to_string(), new_sequence)),
+                snapshot: (new_snapshot_id.to_string(), new_sequence),
             }));
         }
         // Atomically publish the deletion-cache update and the protected snapshot

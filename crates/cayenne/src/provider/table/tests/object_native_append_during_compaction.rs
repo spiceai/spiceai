@@ -4610,9 +4610,10 @@ async fn a_held_update_refused_once_publishes_no_snapshot_before_its_commit() {
     );
     let after = protected_snapshot_ids(&placed.provider);
     let added: Vec<&String> = after.iter().filter(|id| !before.contains(id)).collect();
-    assert!(
-        added.len() <= 1,
-        "only the applied attempt's snapshot is served after it: {added:?}"
+    assert_eq!(
+        added.len(),
+        1,
+        "the applied attempt's snapshot, and only it, is served after it: {added:?}"
     );
     let mut expected: Vec<(i64, i64)> = (0..10).map(|id| (id, id * 10 + 1)).collect();
     expected.extend(rows_in(10..SEEDED_WRITES * ROWS_PER_WRITE));
@@ -4700,6 +4701,27 @@ async fn a_held_update_cancelled_before_its_hand_over_publishes_no_snapshot() {
         sorted_rows(&placed.reopen().await).await,
         seeded,
         "nothing of it is in the store"
+    );
+    let counts = increment_first_ten(&placed)
+        .await
+        .expect("the next UPDATE runs without a reload");
+    assert_eq!(reported_counts(&counts), vec![10], "the rows it matched");
+    let added: Vec<String> = protected_snapshot_ids(&placed.provider)
+        .into_iter()
+        .filter(|id| !before.contains(id))
+        .collect();
+    assert_eq!(
+        added.len(),
+        1,
+        "premise: an UPDATE's new rows go to a snapshot of their own on this table: {added:?}"
+    );
+    let mut expected: Vec<(i64, i64)> = (0..10).map(|id| (id, id * 10 + 1)).collect();
+    expected.extend(rows_in(10..SEEDED_WRITES * ROWS_PER_WRITE));
+    expected.sort_unstable();
+    assert_eq!(
+        sorted_rows(&placed.provider).await,
+        expected,
+        "the next UPDATE applied once"
     );
 }
 

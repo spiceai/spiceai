@@ -1140,6 +1140,15 @@ pub(crate) struct OnConflictDeletions {
 }
 
 impl OnConflictDeletions {
+    /// Whether the write supersedes no row, so applying these changes nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.delete_specs.is_empty()
+            && self.deleted_pk_i64.is_empty()
+            && self.deleted_row_keys.is_empty()
+            && self.deleted_inlined_pk_i64.is_empty()
+            && self.deleted_inlined_row_keys.is_empty()
+    }
+
     /// Total number of existing rows superseded (deleted) by this upsert across
     /// all strategies, each superseded row counted exactly ONCE. Used to net the
     /// live row count: an upsert that replaces N existing rows adds
