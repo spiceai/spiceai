@@ -1188,6 +1188,7 @@ impl DataFusionBuilder {
             ),
         )));
 
+        #[cfg(feature = "adbc")]
         ctx.add_analyzer_rule(super::point_lookup::skippable_analyzer_rule(Arc::new(
             datafusion_ddl::DdlAnalyzerRule::new(
                 ctx.state().catalog_list(),
@@ -4340,7 +4341,7 @@ mod tests {
 
         assert_eq!(
             rule_names,
-            vec![
+            [
                 "spice_ddl_rewrite",
                 "decimal_comparison_float_constant",
                 "federation_optimizer_rule",
@@ -4349,6 +4350,7 @@ mod tests {
                 "exact_float_literal_decimal_cast",
                 "checked_integer_overflow",
                 "spice_ddl_rewrite",
+                #[cfg(feature = "adbc")]
                 "spice_ddl_rewrite",
             ],
             "Analyzer rule list or ordering has changed"

@@ -160,6 +160,7 @@ pub fn validate_sql_query_operations(
             // Allow PREPARE, EXECUTE, and DEALLOCATE statements using enum pattern matching
             match stmt {
                 // A transaction refuses these statements, and could not see one that is prepared.
+                #[cfg(feature = "adbc")]
                 Statement::Prepare(prepare)
                     if super::ducklake_ddl::changes_ducklake(
                         &prepare.input,

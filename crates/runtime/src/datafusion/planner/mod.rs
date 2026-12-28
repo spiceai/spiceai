@@ -333,6 +333,7 @@ pub async fn create_logical_plan_from_statement(
         }
     }
 
+    #[cfg(feature = "adbc")]
     let (create_table, schema_clause) = match &statement {
         Statement::Statement(sql_statement) => match sql_statement.as_ref() {
             SQLStatement::CreateTable(table) => (Some(table.clone()), None),
@@ -344,17 +345,19 @@ pub async fn create_logical_plan_from_statement(
         _ => (None, None),
     };
     let plan = plan_retaining_float_spellings(statement, session).await?;
+    #[cfg(feature = "adbc")]
     if let Some(clause) = schema_clause {
         super::ducklake_ddl::refuse_schema_clause(&plan, clause, session.catalog_list().as_ref())?;
     }
-    match create_table {
-        Some(table) => super::ducklake_ddl::with_declared_columns(
+    #[cfg(feature = "adbc")]
+    if let Some(table) = create_table {
+        return super::ducklake_ddl::with_declared_columns(
             plan,
             &table,
             session.catalog_list().as_ref(),
-        ),
-        None => Ok(plan),
+        );
     }
+    Ok(plan)
 }
 
 /// `session.statement_to_plan`, with the spellings of number tokens the planned

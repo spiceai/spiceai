@@ -354,6 +354,7 @@ async fn prepare_transaction(
             .statement_to_plan(statement)
             .await
             .map_err(TransactionError::Plan)?;
+        #[cfg(feature = "adbc")]
         if crate::datafusion::ducklake_ddl::changes_ducklake(&plan, session.catalog_list().as_ref())
         {
             return Err(TransactionError::Rejected(
