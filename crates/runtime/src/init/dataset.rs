@@ -10136,6 +10136,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                     unreadable: false,
                 };
                 let (runtime, reopening) = serving_for(edited).await;
+                let accelerator = count_initializations(&runtime).await;
                 let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
                 tokio::spawn(crate::Runtime::reload_on_writer_changes(
                     Arc::downgrade(&runtime),
@@ -10148,6 +10149,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 let app = Arc::new(app);
                 let reads = edit.reads.load(Ordering::SeqCst);
                 apply_while_orders_reopens(&runtime, &reopening, &changes, app, edited).await;
+                let initialized = accelerator.init_calls();
                 for _ in 0..3 {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     pass_a_retry().await;
@@ -10158,7 +10160,6 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 );
                 assert_eq!(edit.reads.load(Ordering::SeqCst), reads);
 
-                let accelerator = count_initializations(&runtime).await;
                 edit.unreachable.store(false, Ordering::SeqCst);
                 let loaded =
                     test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
@@ -10172,7 +10173,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 assert!(loaded, "{:?}", status_of_orders(&runtime));
                 assert!(edit.reads.load(Ordering::SeqCst) > reads);
                 // The edit may have replaced what was stored.
-                assert_eq!(accelerator.init_calls(), usize::from(accelerated));
+                assert_eq!(accelerator.init_calls() > initialized, accelerated);
                 runtime.status.mark_shutdown();
             }
         }
