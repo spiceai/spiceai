@@ -98,6 +98,7 @@ sources:
         ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
     ready: python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready?refused')"
 
+# Each variant has buckets of its own, because the variants run at the same time.
 variants:
   plain: {}
   service-account-in-environment:
@@ -110,13 +111,13 @@ spicepod:
   runtime:
     caching: { sql_results: { enabled: false } }
   datasets:
-    - from: gs://federated/data/
+    - from: gs://${variant.name}-federated/data/
       name: federated
       params: &gcs
         file_format: parquet
         allow_http: 'true'
         gcs_service_account_key: '{"type":"service_account","gcs_base_url":"http://127.0.0.1:${sources.gcs.port.8000}","disable_oauth":true,"client_email":"","private_key":"","private_key_id":""}'
-    - from: gs://accelerated/data/
+    - from: gs://${variant.name}-accelerated/data/
       name: accelerated
       params: *gcs
       acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
@@ -129,25 +130,26 @@ steps:
 
   # Spice reads one row group at a time, so an overwrite after one, two or three reads falls
   # between two row groups.
-  - source-exec: { gcs: "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/federated?overwrite-after=1')\"" }
+  - source-exec: { gcs: "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/${variant.name}-federated?overwrite-after=1')\"" }
   - query: SELECT v, count(*) AS n FROM federated GROUP BY v
     expect-error: Request precondition failure
   - query: SELECT v, count(*) AS n FROM federated GROUP BY v
     expect: &second { rows: [['20', '4096'], ['21', '4096']] }
-  - source-exec: { gcs: "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/federated?overwrite-after=2')\"" }
+  - source-exec: { gcs: "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/${variant.name}-federated?overwrite-after=2')\"" }
   - query: SELECT v, count(*) AS n FROM federated GROUP BY v
     expect-error: Request precondition failure
   - query: SELECT v, count(*) AS n FROM federated GROUP BY v
     expect: *second
-  - source-exec: { gcs: "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/federated?overwrite-after=3')\"" }
+  - source-exec: { gcs: "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/${variant.name}-federated?overwrite-after=3')\"" }
   - query: SELECT v, count(*) AS n FROM federated GROUP BY v
     expect-error: Request precondition failure
   - query: SELECT v, count(*) AS n FROM federated GROUP BY v
     expect: *second
 
-  # The refresh meets the overwrite once, lists again, and stores the new object.
-  - source-exec: { gcs: "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/accelerated?overwrite-after=2')\"" }
-  - refresh: accelerated
-  - { query: 'SELECT v, count(*) AS n FROM accelerated GROUP BY v', expect: *second }
-  - source-query: { gcs: "python -c \"import urllib.request; print(int(urllib.request.urlopen('http://127.0.0.1:8000/accelerated?refused').read()) > 0)\"" }
+  # The refresh meets the overwrite once, lists again, and stores the new object. `refresh:` alone
+  # would stop at the first attempt, which leaves the dataset in Error until the retry.
+  - source-exec: { gcs: "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/${variant.name}-accelerated?overwrite-after=2')\"" }
+  - refresh: { dataset: accelerated, wait: false }
+  - { query: 'SELECT v, count(*) AS n FROM accelerated GROUP BY v', expect: *second, eventually: 60s }
+  - source-query: { gcs: "python -c \"import urllib.request; print(int(urllib.request.urlopen('http://127.0.0.1:8000/${variant.name}-accelerated?refused').read()) > 0)\"" }
     expect: { rows: [['True']] }
