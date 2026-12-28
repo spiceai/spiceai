@@ -71,8 +71,8 @@ pub fn new_spiceai_chat_client(
 /// Creates an embeddings client for a model served by the Spice.ai Cloud Platform, or by another
 /// Spice runtime. Chat uses [`new_spiceai_chat_client`].
 ///
-/// The embeddings retry policy retries a refusal that `async-openai` cannot read, and not one
-/// with an error code it does not list, so this client leaves error bodies to `async-openai`.
+/// [`crate::openai::embed::OpenaiEmbed`] reads the error bodies itself, because its retry policy
+/// needs the HTTP status in them.
 ///
 /// `api_key` is optional: the Spice.ai Cloud Platform requires one, but a Spice runtime reached
 /// over a trusted network may not have authentication enabled.
