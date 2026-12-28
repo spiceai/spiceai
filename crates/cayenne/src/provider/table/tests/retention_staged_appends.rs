@@ -17,9 +17,9 @@ limitations under the License.
 //! A retention pass on a table with a primary key hides whole keys, and an
 //! append that staged a newer version of a key took its sequences before the
 //! pass. A pass that ran in between would hide the newer version with the
-//! expired one. Each test stages an append, starts a pass, ends the append once
-//! the pass waits for it, and checks what the pass deleted and the rows left,
-//! before and after a reopen.
+//! expired one. These tests end a staged append once a pass waits for it, or
+//! publish one while a pass ends, and check what the pass deleted and the rows
+//! left, before and after a reopen.
 
 use super::*;
 use crate::metadata::{CdcDurability, DeletionMode, ObjectStoreConfig};
@@ -49,9 +49,9 @@ struct Table {
 
 impl Table {
     /// A table in the default location, or in the object-native one, with keys
-    /// 1 and 3 expired and key 2 kept. With `inline_row`, key 4 is an expired
-    /// row in the inline tier.
-    async fn seeded(name: &'static str, object_native: bool, inline_row: bool) -> Self {
+    /// 1 and 3 expired and key 2 kept. With `inline_rows`, keys 4 and 5 are
+    /// expired rows in the inline tier.
+    async fn seeded(name: &'static str, object_native: bool, inline_rows: bool) -> Self {
         let ctx = SessionContext::new();
         let (provider, catalog, object_store, dir) = if object_native {
             let (provider, catalog, store) =
@@ -68,8 +68,11 @@ impl Table {
             id_value_batch(Arc::clone(&schema), &[1, 2, 3], &[10, 60, 20]),
         )
         .await;
-        if inline_row {
-            insert_batch(&provider, id_value_batch(schema, &[4], &[30])).await;
+        if inline_rows {
+            for (id, value) in [(4, 30), (5, 40)] {
+                let row = id_value_batch(Arc::clone(&schema), &[id], &[value]);
+                insert_batch(&provider, row).await;
+            }
         }
         provider
             .drain_in_flight_maintenance()
@@ -86,7 +89,7 @@ impl Table {
         table.reopen().await;
         assert_eq!(
             table.provider.cached_inlined_row_count() > 0,
-            inline_row,
+            inline_rows,
             "premise: whether the pass finds inline rows"
         );
         table
@@ -103,10 +106,11 @@ impl Table {
         self.provider = Arc::new(builder.open(self.name).await.expect("open the table"));
     }
 
-    /// Stages new versions of keys 1 and 2, neither expired, and returns them
-    /// unpublished.
-    async fn stage_update(&self) -> CayenneCdcWrite {
-        let batch = id_value_batch(self.provider.table_schema(), &[1, 2], &[61, 62]);
+    /// Stages a new version of each of `ids`, `id + 60` and so not expired, and
+    /// returns them unpublished.
+    async fn stage_update(&self, ids: &[i64]) -> CayenneCdcWrite {
+        let values: Vec<i64> = ids.iter().map(|id| id + 60).collect();
+        let batch = id_value_batch(self.provider.table_schema(), ids, &values);
         let staged = self
             .provider
             .write_cdc_append_stream(single_batch_stream(batch), &self.ctx.task_ctx())
@@ -117,6 +121,14 @@ impl Table {
             "premise: the update is staged and not published"
         );
         staged
+    }
+
+    /// Keeps the table's own maintenance, which runs retention after a write,
+    /// from running beside the pass a test starts.
+    fn hold_maintenance(&self) -> impl Drop + use<> {
+        self.provider
+            .hold_post_write_maintenance()
+            .expect("no maintenance is scheduled")
     }
 
     /// Runs a retention pass, and `end_append` once the pass waits or has ended.
@@ -141,36 +153,44 @@ impl Table {
     }
 }
 
-/// The update publishes: only the keys whose newest version is expired go.
-async fn the_updated_rows_stay(mut table: Table, expired: u64) {
-    let staged = table.stage_update().await;
+/// The rows [`Table::stage_update`] writes for `ids`.
+fn updated(ids: &[i64]) -> Vec<(i64, i64)> {
+    ids.iter().map(|id| (*id, id + 60)).collect()
+}
+
+/// An update of `ids` publishes once the pass waits: only the `expired` keys
+/// whose newest version is expired go.
+async fn the_updated_rows_stay(mut table: Table, ids: &[i64], expired: u64) {
+    let held = table.hold_maintenance();
+    let staged = table.stage_update(ids).await;
     let pass = table
         .retention_pass_during(async {
             staged.finish().await.expect("the update publishes");
         })
         .await;
-    assert_eq!(table.rows().await, [(1, 61), (2, 62)]);
+    assert_eq!(table.rows().await, updated(ids));
     assert_eq!(pass, RetentionPass::Deleted(expired));
+    drop(held);
     table.reopen().await;
-    assert_eq!(table.rows().await, [(1, 61), (2, 62)], "after a reopen");
+    assert_eq!(table.rows().await, updated(ids), "after a reopen");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_retention_pass_keeps_rows_a_staged_update_renews() {
     let table = Table::seeded("retention_staged_update", false, false).await;
-    the_updated_rows_stay(table, 1).await;
+    the_updated_rows_stay(table, &[1, 2], 1).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_retention_pass_over_inline_rows_waits_for_a_staged_update() {
     let table = Table::seeded("retention_staged_update_inline", false, true).await;
-    the_updated_rows_stay(table, 2).await;
+    the_updated_rows_stay(table, &[1, 2, 4], 2).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_object_native_retention_pass_keeps_rows_a_staged_update_renews() {
     let table = Table::seeded("retention_staged_update_object_native", true, false).await;
-    the_updated_rows_stay(table, 1).await;
+    the_updated_rows_stay(table, &[1, 2], 1).await;
 }
 
 /// An update that ends unpublished leaves the committed versions, which the
@@ -179,7 +199,8 @@ async fn an_object_native_retention_pass_keeps_rows_a_staged_update_renews() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dropped_update_releases_the_retention_pass_that_waits_for_it() {
     let mut table = Table::seeded("retention_dropped_update", true, false).await;
-    let staged = table.stage_update().await;
+    let held = table.hold_maintenance();
+    let staged = table.stage_update(&[1, 2]).await;
     let provider = Arc::clone(&table.provider);
     let pass = table
         .retention_pass_during(async move {
@@ -192,13 +213,54 @@ async fn a_dropped_update_releases_the_retention_pass_that_waits_for_it() {
         .await;
     assert_eq!(pass, RetentionPass::Deleted(2));
     assert_eq!(table.rows().await, [(2, 60)]);
-    table
-        .stage_update()
-        .await
-        .finish()
-        .await
-        .expect("a later update publishes");
-    assert_eq!(table.rows().await, [(1, 61), (2, 62)]);
+    let later = table.stage_update(&[1, 2]).await;
+    later.finish().await.expect("a later update publishes");
+    assert_eq!(table.rows().await, updated(&[1, 2]));
+    drop(held);
     table.reopen().await;
-    assert_eq!(table.rows().await, [(1, 61), (2, 62)], "after a reopen");
+    assert_eq!(table.rows().await, updated(&[1, 2]), "after a reopen");
+}
+
+/// An update that publishes after the pass has deleted its rows, and before the
+/// pass ends, still hides the versions it replaces.
+async fn an_update_during_the_end_of_a_pass_replaces_its_rows(mut table: Table) {
+    let held = table.hold_maintenance();
+    // A pass that reads the table's deletes back from the catalog parks here.
+    let (hook, mut entered, release) = parking_hook();
+    TEST_POST_DELETION_ROWS_READ_HOOKS
+        .lock()
+        .insert(table.provider.table_metadata.table_id.clone(), hook);
+    let provider = Arc::clone(&table.provider);
+    let mut pass = tokio::spawn(async move { provider.apply_retention_filters().await });
+    let ended = tokio::select! {
+        ended = &mut pass => Some(ended),
+        _ = &mut entered => None,
+    };
+    let update = table.stage_update(&[1, 2]).await;
+    update.finish().await.expect("the update publishes");
+    release.send(()).expect("release the hook");
+    let ended = match ended {
+        Some(ended) => ended,
+        None => pass.await,
+    };
+    assert_eq!(
+        ended.expect("the pass runs").expect("the pass succeeds"),
+        RetentionPass::Deleted(2)
+    );
+    assert_eq!(table.rows().await, updated(&[1, 2]));
+    drop(held);
+    table.reopen().await;
+    assert_eq!(table.rows().await, updated(&[1, 2]), "after a reopen");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_during_the_end_of_a_retention_pass_replaces_its_rows() {
+    let table = Table::seeded("retention_update_at_end", false, false).await;
+    an_update_during_the_end_of_a_pass_replaces_its_rows(table).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_during_the_end_of_an_object_native_retention_pass_replaces_its_rows() {
+    let table = Table::seeded("retention_update_at_end_object_native", true, false).await;
+    an_update_during_the_end_of_a_pass_replaces_its_rows(table).await;
 }

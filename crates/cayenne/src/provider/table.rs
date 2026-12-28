@@ -46156,17 +46156,20 @@ impl CayenneTableProvider {
             .await
             .map_err(|err| retention_failed(Box::new(err)))?;
 
-        // Cleared INSIDE the hold, unlike the durable clear below. A key this pass just
-        // removed from the tier stays in the existence cache until something clears it,
-        // and on a `DoNothing` table a concurrent insert that takes `write_lock` in that
-        // window is dropped as a duplicate of a row that no longer exists. Clearing after
-        // the fact cannot undo a conflict decision already taken.
-        if mem_tier_deleted > 0 {
+        let deleted_count = file_deleted.saturating_add(mem_tier_deleted);
+        // Cleared INSIDE the hold. A key this pass just removed stays in the existence
+        // cache until something clears it, and on a `DoNothing` table a concurrent insert
+        // that takes `write_lock` in that window is dropped as a duplicate of a row that
+        // no longer exists. Clearing after the fact cannot undo a conflict decision
+        // already taken.
+        //
+        // The in-memory deletion index needs no reload: the sink published its deletes
+        // to it. A reload outside this hold could drop a delete published meanwhile, so
+        // a row an upsert has just replaced would show again.
+        if deleted_count > 0 {
             self.clear_cached_pk_keyset();
         }
         drop(write_guard);
-
-        let deleted_count = file_deleted.saturating_add(mem_tier_deleted);
 
         maintenance_metrics::track_maintenance(
             table_name,
@@ -46194,35 +46197,13 @@ impl CayenneTableProvider {
             deleted_count,
         );
 
-        // Refresh deletion cache after applying retention filters
-        if deleted_count > 0 {
-            // `file_deleted`, not `deleted_count`: the mem-tier arm already cleared its own
-            // keys inside the hold above. A file delete clears here, before
-            // `refresh_deletion_cache` awaits the catalog, so a writer in that window cannot
-            // judge a deleted key present; the refresh clears again once it has loaded the
-            // new deletion vectors.
-            if file_deleted > 0 {
-                self.clear_cached_pk_keyset();
-            }
-            // The sink published each file's whole deletion vector under the
-            // write lock. Reloading the cache now, without it, could overwrite a
-            // vector a later delete published, and the delete after that would
-            // build its vector from the stale bitmap and replace the newer row.
-            // The files' statistics are cached before deletes, so they stay.
-            if !self.pk_deletion_strategy.is_position_based() {
-                self.refresh_deletion_cache().await?;
-            }
-        }
-
         Ok(RetentionPass::Deleted(deleted_count))
     }
 
     /// Refresh the cached deletion vectors by reloading from the catalog.
     ///
-    /// This should be called after operations that modify deletion vectors:
-    /// - After applying retention filters
-    /// - After manual delete operations
-    /// - After compaction that removes deleted rows
+    /// The loaded deletes replace the ones in memory, so a delete published while
+    /// they load is lost from memory: call this only while no writer can publish.
     ///
     /// # Errors
     ///
