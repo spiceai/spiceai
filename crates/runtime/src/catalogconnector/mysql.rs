@@ -183,15 +183,19 @@ impl MySQLCatalog {
     ) -> std::result::Result<mysql_async::Pool, Box<dyn std::error::Error + Send + Sync>> {
         use secrecy::ExposeSecret;
         use std::io;
-        use std::path::PathBuf;
 
         let secret_map = params.parameters.to_secret_map();
+        let ssl_opts = Self::metadata_pool_ssl_opts_from_params(&secret_map)?;
 
         // Build connection URL from parameters, similar to how MySQLConnectionPool does it.
         if let Some(conn_string) = secret_map.get("connection_string") {
             let url = conn_string.expose_secret();
             let opts = mysql_async::Opts::from_url(url)
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            // As `MySQLConnectionPool` does for queries: `sslmode` decides, not the URL.
+            let opts = mysql_async::Opts::from(
+                mysql_async::OptsBuilder::from_opts(opts).ssl_opts(ssl_opts),
+            );
             let opts = Self::with_metadata_pool_constraints(opts)?;
             return Ok(mysql_async::Pool::new(opts));
         }
@@ -218,6 +222,37 @@ impl MySQLCatalog {
             .get("db")
             .map_or_default(|s| s.expose_secret().to_string());
 
+        let mut builder = mysql_async::OptsBuilder::from_opts(mysql_async::Opts::default());
+        if !user.is_empty() {
+            builder = builder.user(Some(user));
+        }
+        if !pass.is_empty() {
+            builder = builder.pass(Some(pass));
+        }
+        if !host.is_empty() {
+            builder = builder.ip_or_hostname(host);
+        }
+        if !db.is_empty() {
+            builder = builder.db_name(Some(db));
+        }
+        builder = builder.tcp_port(port);
+        builder = builder.ssl_opts(ssl_opts);
+
+        let opts = mysql_async::Opts::from(builder);
+        let opts = Self::with_metadata_pool_constraints(opts)?;
+        Ok(mysql_async::Pool::new(opts))
+    }
+
+    /// The metadata pool's TLS options from `sslmode` and `sslrootcert`, for a connection given
+    /// either as a connection string or as individual parameters.
+    fn metadata_pool_ssl_opts_from_params(
+        secret_map: &std::collections::HashMap<String, secrecy::SecretString>,
+    ) -> std::result::Result<Option<mysql_async::SslOpts>, Box<dyn std::error::Error + Send + Sync>>
+    {
+        use secrecy::ExposeSecret;
+        use std::io;
+        use std::path::PathBuf;
+
         let ssl_mode = secret_map.get("sslmode").map_or_else(
             || "required".to_string(),
             |s| s.expose_secret().to_lowercase(),
@@ -242,25 +277,7 @@ impl MySQLCatalog {
             None
         };
 
-        let mut builder = mysql_async::OptsBuilder::from_opts(mysql_async::Opts::default());
-        if !user.is_empty() {
-            builder = builder.user(Some(user));
-        }
-        if !pass.is_empty() {
-            builder = builder.pass(Some(pass));
-        }
-        if !host.is_empty() {
-            builder = builder.ip_or_hostname(host);
-        }
-        if !db.is_empty() {
-            builder = builder.db_name(Some(db));
-        }
-        builder = builder.tcp_port(port);
-        builder = builder.ssl_opts(Self::metadata_pool_ssl_opts(&ssl_mode, ssl_rootcert_path));
-
-        let opts = mysql_async::Opts::from(builder);
-        let opts = Self::with_metadata_pool_constraints(opts)?;
-        Ok(mysql_async::Pool::new(opts))
+        Ok(Self::metadata_pool_ssl_opts(&ssl_mode, ssl_rootcert_path))
     }
 
     fn with_metadata_pool_constraints(
@@ -377,6 +394,39 @@ mod tests {
         let connector_params = make_connector_params(params).await;
         MySQLCatalog::create_metadata_pool(&connector_params)
             .expect("should create pool from connection string");
+    }
+
+    #[tokio::test]
+    async fn metadata_pool_applies_sslmode_to_a_connection_string() {
+        let url = "mysql://root:pass@127.0.0.1:3306/testdb";
+        let preferred = mysql_async::SslOpts::default()
+            .with_danger_accept_invalid_certs(true)
+            .with_danger_skip_domain_validation(true);
+        for (sslmode, ssl_opts) in [
+            (None, Some(mysql_async::SslOpts::default())),
+            (Some("required"), Some(mysql_async::SslOpts::default())),
+            (Some("preferred"), Some(preferred)),
+            (Some("disabled"), None),
+        ] {
+            let mut params = HashMap::from([("connection_string".to_string(), url.to_string())]);
+            if let Some(sslmode) = sslmode {
+                params.insert("sslmode".to_string(), sslmode.to_string());
+            }
+            let pool = MySQLCatalog::create_metadata_pool(&make_connector_params(params).await)
+                .expect("should create pool from connection string");
+            let expected = mysql_async::Opts::from(
+                mysql_async::OptsBuilder::from_opts(
+                    mysql_async::Opts::from_url(url).expect("valid URL"),
+                )
+                .ssl_opts(ssl_opts)
+                .pool_opts(metadata_pool_opts()),
+            );
+            assert_eq!(
+                pool_opts_debug(&pool),
+                format!("{expected:?}"),
+                "sslmode {sslmode:?}"
+            );
+        }
     }
 
     #[tokio::test]
