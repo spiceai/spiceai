@@ -3567,7 +3567,12 @@ mod tests {
             source_data_file_path: Some(format!("tables/{table}/data/{source}.vortex")),
             path: format!("data/deletions/delete_{id}.arrow"),
             path_is_relative: false,
-            format: "arrow_ipc".to_string(),
+            format: if inline {
+                cayenne_metastore_actions::proto::INLINE_DELETION_FORMAT
+            } else {
+                cayenne_metastore_actions::proto::DELETION_OBJECT_FORMAT
+            }
+            .to_string(),
             delete_count: 1,
             file_size_bytes: 8,
             deletion_type: crate::metadata::DeletionType::PositionBased,

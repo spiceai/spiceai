@@ -4252,6 +4252,7 @@ mod tests {
         let mut inline = position_dv("d3", "b");
         if let Some(Kind::AddDeleteFiles(added)) = inline.kind.take() {
             let mut added = added;
+            added.files[0].format = INLINE_DELETION_FORMAT.into();
             added.files[0].inline = Some(crate::proto::InlineDeletes {
                 encoding: InlineDeletesEncoding::SortedPositions as i32,
                 payload: Vec::new(),

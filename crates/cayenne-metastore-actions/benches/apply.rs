@@ -12,8 +12,8 @@
 #![expect(clippy::expect_used, reason = "a bench's setup fails loudly")]
 
 use cayenne_metastore_actions::proto::{
-    AddDeleteFiles, AddFiles, CreateTable, DvEntry, FileEntry, ObjRef, ReplaceFiles,
-    SetCurrentSnapshot, SetTableStats,
+    AddDeleteFiles, AddFiles, CreateTable, DELETION_OBJECT_FORMAT, DvEntry, FileEntry, ObjRef,
+    ReplaceFiles, SetCurrentSnapshot, SetTableStats,
 };
 use cayenne_metastore_actions::{Action, DatasetState, Kind, Record};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
@@ -103,6 +103,7 @@ fn apply(c: &mut Criterion) {
         files: vec![DvEntry {
             id: "dv".into(),
             path: "deletions/dv.arrow".into(),
+            format: DELETION_OBJECT_FORMAT.into(),
             source: Some(format!("t/{}", file(FILES / 2).path)),
             count: 1,
             seq: 1,
