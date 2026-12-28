@@ -1176,6 +1176,8 @@ struct BootstrapOwner {
 struct BootstrapOwnerState {
     generation: Option<PreparedGeneration<BootstrapStatus>>,
     revoked: bool,
+    /// The accelerator was initialized for this owner, whatever became of it since.
+    initialized: bool,
 }
 
 impl BootstrapOwner {
@@ -1216,6 +1218,12 @@ impl AcceleratorBootstrap {
         self.owner
             .as_ref()
             .is_some_and(|owner| owner.state.lock().revoked)
+    }
+
+    pub(crate) fn was_initialized(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.state.lock().initialized)
     }
 
     /// [`Self::is_revoked`], for a claim of [`DataFusion::claim_for_reload`]: what
@@ -4546,6 +4554,7 @@ impl DataFusion {
             })?;
         {
             let mut state = owner.state.lock();
+            state.initialized = true;
             if state.revoked {
                 return Err(Error::UnableToDrainChanges {
                     dataset_name: name,

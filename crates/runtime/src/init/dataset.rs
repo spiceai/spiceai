@@ -2378,10 +2378,12 @@ impl Runtime {
             let asked_again = retried.is_none();
             let mut unloaded = None;
             if let Some(earlier) = retried.or_else(|| kept.remove(&name)) {
-                if this.still_serves(&name, earlier.served.as_ref()).await {
+                if this.still_serves(&name, earlier.served.as_ref()).await
+                    || !this.df.table_exists(&name)
+                {
                     unloaded = earlier.unloaded;
                 } else if !asked_again {
-                    // A Spicepod change replaced or removed the table meanwhile.
+                    // A Spicepod change replaced the table meanwhile.
                     continue;
                 }
             }
@@ -2390,6 +2392,8 @@ impl Runtime {
             } else {
                 None
             };
+            // One installed from here on counts as a change since.
+            let replacements = this.dataset_loads.replacements(&name);
             let Some(app) = this.read_app().await else {
                 continue;
             };
@@ -2397,13 +2401,14 @@ impl Runtime {
             // the table, and installs its app before it clears the mark.
             if this.dataset_loads.is_changing(&name) || !this.is_installed(&app).await {
                 let unloaded = unloaded.unwrap_or(Unloaded {
-                    replacements: this.dataset_loads.replacements(&name),
+                    replacements,
                     recreate: false,
                 });
                 let again = Kept::after(SPICEPOD_CHANGE_RETRY, served, Some(unloaded));
                 kept.insert(name, again);
                 continue;
             }
+            // The changes `app` already has are no longer to come.
             let replacements = this.dataset_loads.replacements(&name);
             let Some(dataset) = this.definition_to_load(&app, &name) else {
                 continue;
@@ -2526,6 +2531,10 @@ impl Runtime {
                 if !self.still_wanted(ds, served).await {
                     return LoadedAgain::PutOff;
                 }
+                if served.is_none() {
+                    self.status
+                        .update_dataset(&ds.name, status::ComponentStatus::Initializing);
+                }
                 (bootstrap, load)
             }
             LoadAgain::Anew {
@@ -2560,8 +2569,7 @@ impl Runtime {
                     )
                     .await;
                 let unloaded = LoadedAgain::Unloaded {
-                    // As a retry of it would be, unless it was initialized and not used.
-                    recreate: recreate && claim.is_consumed(),
+                    recreate: recreate && !claim.was_initialized(),
                 };
                 let Some(bootstrap) = failed else {
                     return if claim.is_revoked() {
@@ -3858,6 +3866,8 @@ impl Runtime {
 
         for name in &removed_datasets {
             self.dataset_loads.replaced(name);
+            // Unloading one whose installed definition is invalid does not.
+            self.df.revoke_reload_claim(name);
         }
         for ds in &datasets_to_apply {
             // A refused definition leaves the dataset as it was.
@@ -10453,6 +10463,140 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 .await;
             assert!(loaded, "{:?}", status_of_orders(&runtime));
             assert!(edit.reads.load(Ordering::SeqCst) > 0);
+            runtime.status.mark_shutdown();
+        }
+
+        /// The table a reopening was put off for can be gone by the time it is tried again.
+        #[tokio::test]
+        async fn a_dataset_whose_table_a_given_up_edit_removed_is_loaded_again() {
+            let (runtime, _reopening) = serving_orders().await;
+            let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                Arc::downgrade(&runtime),
+                requests,
+            ));
+            let served = runtime.df.capture_table_instance(&orders()).await;
+            let applying = runtime.dataset_loads.begin_change();
+            runtime.dataset_loads.supersede(&orders()).await;
+            changes
+                .send(WriterRoleChange::Dataset(orders()))
+                .expect("the reload loop runs");
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                pass_a_retry().await;
+            }
+            assert!(
+                runtime.df.table_instance_is_current(&served).await,
+                "premise: the reopening must be put off"
+            );
+            unregister_orders(&runtime).await;
+            drop(applying);
+            let loaded =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    if ids(&runtime).await == Ok(vec![1, 2, 3]) {
+                        return true;
+                    }
+                    pass_a_retry().await;
+                    false
+                })
+                .await;
+            assert!(loaded, "{:?}", status_of_orders(&runtime));
+            runtime.status.mark_shutdown();
+        }
+
+        /// Regression test for #18466. An acceleration that is not valid is not unloaded.
+        #[tokio::test]
+        async fn a_dataset_removed_after_an_invalid_edit_stays_removed() {
+            let (runtime, reopening) = serving_orders().await;
+            unregister_orders(&runtime).await;
+            let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
+            let reopenings = tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                Arc::downgrade(&runtime),
+                requests,
+            ));
+            let source = reopening.source.lock().await;
+            let reads = reopening.reads.load(Ordering::SeqCst);
+            changes
+                .send(WriterRoleChange::Dataset(orders()))
+                .expect("the reload loop runs");
+            let loading =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    reopening.reads.load(Ordering::SeqCst) > reads
+                })
+                .await;
+            assert!(loading, "premise: orders must be loading again");
+
+            let mut invalid = App::clone(&app_with_orders("reopening:any", None));
+            invalid.datasets[0]
+                .acceleration
+                .as_mut()
+                .expect("an acceleration")
+                .refresh_check_interval = Some("nonsense".to_string());
+            let invalid = Arc::new(invalid);
+            assert!(runtime.declared_dataset(&invalid, &orders()).is_none());
+            for app in [
+                invalid,
+                Arc::new(app::AppBuilder::new("writer_change_reload").build()),
+            ] {
+                assert!(Arc::clone(&runtime).apply_app(app).await);
+            }
+            drop(source);
+            drop(changes);
+            tokio::time::timeout(Duration::from_secs(60), reopenings)
+                .await
+                .expect("the reopening must end")
+                .expect("the reload loop does not panic");
+            assert!(!runtime.df.table_exists(&orders()));
+            assert!(!runtime.dataset_loads.is_active(&orders()));
+            runtime.status.mark_shutdown();
+        }
+
+        /// Recreating an acceleration deletes its stored rows, so it is done once.
+        #[tokio::test]
+        async fn a_recreated_dataset_whose_edit_is_refused_is_not_recreated_again() {
+            let (runtime, reopening) = serving_orders().await;
+            unregister_orders(&runtime).await;
+            let accelerator = count_initializations(&runtime).await;
+            let app = runtime.read_app().await.expect("an app is installed");
+            let dataset = runtime
+                .declared_dataset(&app, &orders())
+                .expect("orders is declared");
+            let connector = runtime
+                .load_dataset_connector(Arc::clone(&dataset))
+                .await
+                .expect("a connector");
+            let source = reopening.source.lock().await;
+            let reads = reopening.reads.load(Ordering::SeqCst);
+            let reload = tokio::spawn({
+                let runtime = Arc::clone(&runtime);
+                async move {
+                    let recreate = LoadAgain::Anew {
+                        connector,
+                        recreate: true,
+                    };
+                    runtime
+                        .load_again_if_unchanged(&dataset, None, recreate)
+                        .await
+                }
+            });
+            let loading =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    reopening.reads.load(Ordering::SeqCst) > reads
+                })
+                .await;
+            assert!(loading, "premise: orders must be loading again");
+            assert_eq!(accelerator.init_calls(), 1);
+
+            accelerator.fail_next_init();
+            let edit = app_with_orders("reopening:other", None);
+            assert!(Arc::clone(&runtime).apply_app(edit).await);
+            assert_eq!(accelerator.init_calls(), 2);
+            drop(source);
+            assert_eq!(
+                reload.await.expect("the reload does not panic"),
+                LoadedAgain::Unloaded { recreate: false }
+            );
+            assert!(!runtime.df.table_exists(&orders()));
             runtime.status.mark_shutdown();
         }
 
