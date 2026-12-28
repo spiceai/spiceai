@@ -7,7 +7,8 @@ description: >
   `next_page_token` while a page is full, so a schema of exactly 100 tables ends
   with an empty page. A table whose first page of effective permissions is empty
   and names a next page, which the Databricks API permits, is registered when a
-  later page grants SELECT, and skipped when none does.
+  later page grants SELECT, and skipped when none does. That endpoint, which only
+  Databricks has, rejects a request without `max_results`, as Databricks is to do.
 
   A refresh reads every page too: it adds a created table and schema, removes
   dropped ones, and keeps the rest.
@@ -75,6 +76,9 @@ sources:
                     SCHEMAS[SCHEMAS.index("s100")] = "s101"
                     TABLES["s101"] = ["created"]
                     return self.answer(200, b"")
+                # https://docs.databricks.com/aws/en/data-governance/unity-catalog/paginate-legacy-list-apis
+                if path.startswith(API + "effective-permissions/") and "max_results" not in query:
+                    return self.answer(400, b'{"error_code": "INVALID_PARAMETER_VALUE", "message": "max_results is required"}')
                 if path == API + "schemas":
                     names, following = page(SCHEMAS, token)
                     body = {"schemas": [{"name": name, "catalog_name": "cat"} for name in names], **following}

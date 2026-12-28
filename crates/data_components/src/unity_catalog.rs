@@ -429,27 +429,30 @@ impl UnityCatalog {
 
     /// Reads every page of a listing, or returns `Ok(None)` when it is not found (404).
     ///
+    /// Every request sends `max_results=0`, a page size of the server's choice, because
+    /// Databricks is to reject requests without it:
+    /// <https://docs.databricks.com/aws/en/data-governance/unity-catalog/paginate-legacy-list-apis>.
     /// A page can be short or empty and still have a successor: only an absent
-    /// `next_page_token` ends the listing. An open-source Unity Catalog server returns at
-    /// most 100 entries a page, whatever the request asks for.
+    /// `next_page_token` ends the listing.
     async fn get_all_pages<T: serde::de::DeserializeOwned>(
         &self,
         operation: &str,
         path: &str,
     ) -> Result<Option<Vec<T>>> {
         let separator = if path.contains('?') { '&' } else { '?' };
+        let first_page = format!("{path}{separator}max_results=0");
         let mut items = Vec::new();
         let mut page_token: Option<String> = None;
         loop {
             let response = match &page_token {
-                None => self.send_get_with_retry(operation, path).await?,
+                None => self.send_get_with_retry(operation, &first_page).await?,
                 Some(token) => {
                     let token = percent_encoding::utf8_percent_encode(
                         token,
                         percent_encoding::NON_ALPHANUMERIC,
                     );
-                    let page_path = format!("{path}{separator}page_token={token}");
-                    self.send_get_with_retry(operation, &page_path).await?
+                    let next_page = format!("{first_page}&page_token={token}");
+                    self.send_get_with_retry(operation, &next_page).await?
                 }
             };
 

@@ -1023,15 +1023,17 @@ mod tests {
         assert_eq!(changes.load(Ordering::SeqCst), 1);
     }
 
-    /// Serves one page of a listing: the request for `page_token`, or the first page.
+    /// Serves one page of a listing: the request for `page_token`, or the first page. A
+    /// request that does not ask for pages is not answered.
     async fn serve_page(
         server: &MockServer,
         endpoint: &str,
         page_token: Option<&str>,
         body: serde_json::Value,
     ) {
-        let request =
-            Mock::given(method("GET")).and(path(format!("/api/2.1/unity-catalog/{endpoint}")));
+        let request = Mock::given(method("GET"))
+            .and(path(format!("/api/2.1/unity-catalog/{endpoint}")))
+            .and(query_param("max_results", "0"));
         let request = match page_token {
             Some(token) => request.and(query_param("page_token", token)),
             None => request.and(query_param_is_missing("page_token")),
