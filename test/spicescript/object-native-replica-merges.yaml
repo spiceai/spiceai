@@ -150,7 +150,7 @@ steps:
     only: a
   - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders, kind: subset, outcome: committed, ran_on: replica }, above: 2, timeout: 90s }
     only: a
-  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: '"Quoted"', kind: subset, outcome: committed, ran_on: replica }, above: 0, timeout: 90s }
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: Quoted, kind: subset, outcome: committed, ran_on: replica }, above: 0, timeout: 90s }
     only: a
   - wait-metric: { name: cayenne_compaction_merged_bytes_count, labels: { table: orders, kind: subset, ran_on: replica }, above: 2, timeout: 10s }
     only: b
@@ -163,7 +163,7 @@ steps:
   - <<: *same_rows
     only: [a, b]
   - query: SELECT id, v FROM "Quoted" ORDER BY id
-    expect: { oracle: src, oracle-sql: SELECT id, v FROM quoted ORDER BY id }
+    oracle-sql: SELECT id, v FROM quoted ORDER BY id
     eventually: 60s
 
   # B says once that it cannot merge, and A's writes go on.

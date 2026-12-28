@@ -411,7 +411,7 @@ impl CayenneTableProvider {
                 .get_snapshot_files(self.table_id(), &snapshot_id)
                 .await
                 .map_err(|source| Error::Catalog { source })?;
-            if files.is_empty() || files.iter().any(|file| file.recorded_statistics.is_none()) {
+            if files.iter().any(|file| file.recorded_statistics.is_none()) {
                 return Ok(None);
             }
             let mut files: Vec<MergeInputFile> = files
@@ -432,9 +432,8 @@ impl CayenneTableProvider {
     }
 
     /// Merges the protected snapshots the dataset's writer handed out, into
-    /// files no commit names yet. `None` when the dataset changed so that the
-    /// merge could not commit, or when every row was deleted, which the writer
-    /// handles itself. Nothing uploaded is deleted here: a merge that is sent may
+    /// files no commit names yet, or into none when every row was deleted. `None`
+    /// when the dataset changed so that the merge could not commit. Nothing uploaded is deleted here: a merge that is sent may
     /// commit at any time later, and the writer's orphan sweep takes the rest.
     ///
     /// # Errors
@@ -533,7 +532,7 @@ impl CayenneTableProvider {
             rows, rows_deleted, ..
         } = rewrite?;
         // This instance became the writer: its table reopens, and merges itself.
-        if rows == 0 || !self.serves_from_writer() {
+        if !self.serves_from_writer() {
             return Ok(None);
         }
         maintenance_metrics::track_compaction_merged_bytes(
@@ -763,9 +762,8 @@ impl CayenneTableProvider {
                 "it read {read} rows, and its snapshots hold {rows}"
             ));
         }
-        let Some(range) = range else {
-            return Ok(MergeCommitOutcome::Overtaken);
-        };
+        // As a local merge of snapshots without files.
+        let range = range.unwrap_or((0, merged.cutoff));
         let manifest = self
             .uniform_snapshot_manifest_rows(&merged.id, range.0, range.1)
             .await

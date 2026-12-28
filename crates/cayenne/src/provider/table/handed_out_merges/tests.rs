@@ -363,6 +363,34 @@ async fn a_replicas_merge_commits_beside_the_writes_that_came_meanwhile() {
     assert_eq!(pair.replica_outcomes(), [CompactionOutcome::Committed]);
 }
 
+/// A merge that leaves no row commits as an empty snapshot, which a later merge
+/// takes as an input: neither waits for the claim to run out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_that_leaves_no_row_commits() {
+    let mut pair = Pair::with_batches("handed_out_no_rows", 9).await;
+    pair.delete(0, 10_000).await;
+    let merge = pair.hand_out().await;
+    let merged = pair.merge(&merge).await;
+    assert_eq!((merged.rows_written, merged.outputs.len()), (0, 0));
+    assert!(merged.rows_deleted > 0);
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    pair.assert_rows().await;
+    let empty = merged.id;
+    assert!(pair.live().contains(&empty));
+    for batch in 0..9 {
+        pair.upsert(batch * 50, batch * 50 + 99, batch).await;
+    }
+    let merge = pair.hand_out().await;
+    assert!(
+        merge.inputs.iter().any(|input| input.snapshot_id == empty),
+        "the empty snapshot is an input"
+    );
+    let merged = pair.merge(&merge).await;
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    assert!(!pair.live().contains(&empty));
+    pair.assert_rows().await;
+}
+
 /// While an instance asks, the writer leaves the merge, and it merges what an
 /// instance took and did not return in time. A late return then changes nothing.
 #[tokio::test(flavor = "multi_thread")]

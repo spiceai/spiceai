@@ -242,10 +242,8 @@ impl CayenneTableProvider {
             .iter()
             .map(|file| (file.name.as_str(), file.size))
             .collect();
-        if declared.is_empty() || declared.len() != merged.outputs.len() {
-            return Ok(Err(
-                "it declares no file, or one of its files twice".to_string()
-            ));
+        if declared.len() != merged.outputs.len() {
+            return Ok(Err("it declares one of its files twice".to_string()));
         }
         let schema = crate::stats::schema_identity(&self.table_schema());
         let mut rows = 0_u64;
@@ -318,7 +316,9 @@ impl CayenneTableProvider {
         // age floor, so it took none written within the limit of this time.
         let swept = self.swept_store_time().await?;
         let max_age_ms = i64::try_from(self.stamp_max_age().as_millis()).unwrap_or(i64::MAX);
-        if written.is_none_or(|written| written.oldest_ms < swept.saturating_sub(max_age_ms)) {
+        if !declared.is_empty()
+            && written.is_none_or(|written| written.oldest_ms < swept.saturating_sub(max_age_ms))
+        {
             return Ok(Err(
                 "it took so long that a cleanup may have removed its files".to_string(),
             ));

@@ -2749,6 +2749,7 @@ lose the head: its swap rides in the writer's next record.
    holds every delete up to the cutoff. It merges the inputs only if it holds
    exactly the files named, uploads the outputs with create-only `PUT`s, and
    returns their names, sizes and statistics (`Publish` with `replace_files`).
+   When every row was deleted it returns none, and the merge commits empty.
    It deletes nothing, since a merge whose answer was lost may have committed.
 4. **Commit.** The writer takes only a merge it has on record, with the inputs and
    the cutoff it handed out. It holds the outputs against its orphan sweep, then
