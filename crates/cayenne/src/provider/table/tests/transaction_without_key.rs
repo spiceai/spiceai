@@ -271,12 +271,15 @@ async fn a_rolled_back_transaction_leaves_nothing() {
 }
 
 /// The metastore refuses a COMMIT whose files are staged and whose staging WAL is
-/// written, while a checkpoint of each table waits for the commit's locks: the
-/// rollback ends and leaves no row and no file, the checkpoints run only once its
-/// files are gone, and the next transaction commits.
+/// written, while a writer and a checkpoint of each table wait for the commit's
+/// locks: the rollback ends and leaves no row and no file, the others get the
+/// locks only once its files are gone, and the next transaction commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_commit_leaves_nothing_and_lets_waiting_checkpoints_run() {
     const NAMES: [&str; 2] = ["refused", "refused_keyed"];
+    /// More files for the rollback to remove, so that it takes much longer than
+    /// a task that waits for a lock takes to get it.
+    const MORE_FILES: usize = 2_000;
     const LIMIT: Duration = Duration::from_secs(60);
     // One shard waits for the checkpoint lock only, more also for the write lock.
     for shards in [1, 2] {
@@ -330,28 +333,40 @@ async fn a_refused_commit_leaves_nothing_and_lets_waiting_checkpoints_run() {
         })
         .await
         .expect("the commit writes its staging WAL");
+        for write in std::fs::read_dir(&staging).expect("read dir").flatten() {
+            for file in 0..MORE_FILES {
+                std::fs::write(write.path().join(format!("{file}.more")), []).expect("write");
+            }
+        }
         let written: Vec<_> = files_under(&data).difference(&before).cloned().collect();
         assert_eq!(
             written.len(),
-            3,
-            "fixture: a data file of each table and a staging WAL: {written:?}"
+            3 + MORE_FILES,
+            "fixture: a data file of each table and one staging WAL"
         );
-        let checkpoints: Vec<_> = tables
-            .iter()
-            .map(|table| {
+        let mut waiting = Vec::new();
+        for table in &tables {
+            for checkpoint in [false, true] {
                 let table = table.clone_for_write_operations();
                 let written = written.clone();
-                tokio::spawn(async move {
-                    let moved = table.checkpoint_mem_tier().await.expect("checkpoint");
+                waiting.push(tokio::spawn(async move {
+                    let mut writer = None;
+                    let mut moved = 0;
+                    if checkpoint {
+                        moved = table.checkpoint_mem_tier().await.expect("checkpoint");
+                    } else {
+                        writer = Some(table.write_lock_arc().lock_owned().await);
+                    }
                     let left = written.iter().filter(|file| file.exists()).count();
+                    drop(writer);
                     (moved, left)
-                })
-            })
-            .collect();
+                }));
+            }
+        }
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
-            !commit.is_finished() && checkpoints.iter().all(|task| !task.is_finished()),
-            "fixture: the checkpoints wait for the commit"
+            !commit.is_finished() && waiting.iter().all(|task| !task.is_finished()),
+            "fixture: the writers and the checkpoints wait for the commit"
         );
         drop(fence);
 
@@ -362,18 +377,18 @@ async fn a_refused_commit_leaves_nothing_and_lets_waiting_checkpoints_run() {
             .expect_err("the metastore refuses the commit");
         assert!(refused.to_string().contains("refused here"), "{refused}");
         let mut found = Vec::new();
-        for checkpoint in checkpoints {
+        for task in waiting {
             found.push(
-                tokio::time::timeout(LIMIT, checkpoint)
+                tokio::time::timeout(LIMIT, task)
                     .await
-                    .expect("the checkpoint runs")
-                    .expect("join the checkpoint"),
+                    .expect("the waiting task gets its lock")
+                    .expect("join the waiting task"),
             );
         }
         assert_eq!(
             found,
-            [(0, 0), (1, 0)],
-            "rows each checkpoint moved to files, and files of the refused commit it met"
+            [(0, 0), (0, 0), (0, 0), (1, 0)],
+            "rows each task moved to files, and files of the refused commit it met"
         );
         assert_eq!(staged_files(keyless), 0);
         for (table, expected) in tables.iter().zip([vec![1], vec![1, 2]]) {
