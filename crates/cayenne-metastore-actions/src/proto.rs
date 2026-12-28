@@ -27,11 +27,17 @@ limitations under the License.
 //! floating point, and a field whose zero differs from "absent" is `optional`.
 //!
 //! From 2.5.0 on, whatever changes what the rows mean, or has to last, is a new
-//! action kind, [`Select`] or encoding value, or head feature, never only a new
-//! field. A build refuses one of those it does not know (an [`InlineEncoding`]
-//! when it reads the rows). It drops an unknown field of the messages below
-//! without an error, and its next checkpoint (inside a [`Prepare`], the one
-//! after its [`Resolve`]) removes the field for good.
+//! action kind, [`Select`], encoding or [`DvEntry::format`] value, or head
+//! feature, never only a new field. A build refuses one of those it does not
+//! know (an [`InlineEncoding`] when it reads the rows). It drops an unknown field
+//! of the messages below without an error, and its next checkpoint (inside a
+//! [`Prepare`], the one after its [`Resolve`]) removes the field for good.
+//!
+//! A table's settings are JSON (`vortex_config_json`). A build keeps a setting
+//! that it does not know, but does not follow it, so one that an older build must
+//! not ignore takes a head feature. When it opens the table, it refuses an unknown
+//! value of a setting that it does know. It drops an unknown member inside such a
+//! setting, so a new setting is a member of its own.
 
 /// A reference to an immutable object: its BLAKE3 digest, its length, and its
 /// key under its table's directory, or the object's bytes themselves.
@@ -216,6 +222,11 @@ pub struct DictionaryColumn {
     pub max_values: u64,
 }
 
+/// The [`DvEntry::format`] of a deletion vector stored as an object: Arrow IPC.
+pub const DELETION_OBJECT_FORMAT: &str = "arrow_ipc";
+/// The [`DvEntry::format`] of a deletion vector carried in the record.
+pub const INLINE_DELETION_FORMAT: &str = "inline";
+
 /// One deletion vector (`cayenne_delete_file`).
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct DvEntry {
@@ -225,6 +236,8 @@ pub struct DvEntry {
     pub path: String,
     #[prost(bool, tag = "3")]
     pub relative: bool,
+    /// How the vector is stored: [`DELETION_OBJECT_FORMAT`] or, with `inline`,
+    /// [`INLINE_DELETION_FORMAT`]. A build refuses a record with any other value.
     #[prost(string, tag = "4")]
     pub format: String,
     #[prost(int64, tag = "5")]

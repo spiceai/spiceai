@@ -247,3 +247,43 @@ steps:
         - { pointer: /choices/0/message/content, equals: native-answer }
   - source-query: { api: json /v1/messages /system last }
     expect: { rows: [['["SPICEPOD-SYSTEM\nAnswer in French.\nBe brief."]']] }
+
+  # `tool_choice: none` forbids tool calls, so it reaches Anthropic, whose default for a request
+  # with tools is `auto`. The tools go with it, for a conversation that already called one.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude", "tool_choice": "none", "messages": [{"role": "user", "content": "Weather in Paris?"}], "tools": [{"type": "function", "function": {"name": "weather", "description": "Weather of a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]}'
+    expect: { status: 200 }
+  - source-query: { api: json /v1/messages /tool_choice last }
+    expect: { rows: [['[{"type":"none"}]']] }
+  - source-query: { api: json /v1/messages /tools/*/name last }
+    expect: { rows: [['["weather"]']] }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude", "tool_choice": "none", "parallel_tool_calls": false, "messages": [{"role": "user", "content": "Weather in Paris?"}], "tools": [{"type": "function", "function": {"name": "weather", "description": "Weather of a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]}'
+    expect: { status: 200 }
+  - source-query: { api: json /v1/messages /tool_choice last }
+    expect: { rows: [['[{"type":"none"}]']] }
+  - source-exec: { api: [*messages-two-tools] }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude", "tool_choice": "none", "stream": true, "messages": [{"role": "user", "content": "Weather in Paris?"}], "tools": [{"type": "function", "function": {"name": "weather", "description": "Weather of a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]}'
+    expect: { status: 200 }
+  - source-query: { api: json /v1/messages /tool_choice last }
+    expect: { rows: [['[{"type":"none"}]']] }
+  # Without tools there is nothing to forbid.
+  - source-exec: { api: [*messages-json] }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude", "tool_choice": "none", "messages": [{"role": "user", "content": "Say hello."}]}'
+    expect: { status: 200 }
+  - source-query: { api: json /v1/messages /tool_choice last }
+    expect: { rows: [['[]']] }
