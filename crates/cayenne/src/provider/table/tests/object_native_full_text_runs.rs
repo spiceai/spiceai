@@ -193,6 +193,34 @@ impl Fixture {
             .expect("drain after the insert");
     }
 
+    /// Insert ids `first..=last` while the compaction writes schedule is held
+    /// off ([`Self::hold_off_scheduled_compaction`]). Waits for the write's
+    /// maintenance but not for a compaction, which a held-off table never ends.
+    async fn insert_without_compaction(&self, first: i64, last: i64) {
+        self.run(&format!(
+            "INSERT INTO {TABLE} SELECT value AS id, CASE WHEN value % 3 = 0 THEN 'fizz every' ELSE 'buzz every' END AS body FROM generate_series({first}, {last})"
+        ))
+        .await;
+        self.table
+            .flush_pending_maintenance()
+            .await
+            .expect("the insert's maintenance");
+    }
+
+    /// Hold off the compaction that writes schedule once `compaction_trigger_files`
+    /// files are small, so a test's own pass is the only one. Release it before
+    /// any `drain_in_flight_maintenance`, which waits for that pass to end.
+    fn hold_off_scheduled_compaction(&self, held: bool) {
+        self.table.post_write_compaction_state.store(
+            if held {
+                super::super::COALESCED_TASK_RUNNING
+            } else {
+                super::super::COALESCED_TASK_IDLE
+            },
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
     /// The registered full-text runs, by the key their objects are retired by.
     async fn registered_runs(&self) -> BTreeSet<String> {
         self.catalog
@@ -352,12 +380,17 @@ fn fizz(ids: impl Iterator<Item = i64>) -> Vec<i64> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replaced_runs_leave_after_their_files_and_their_objects_after_the_retention() {
     let f = Fixture::new(1, true).await;
+    // The third append reaches `compaction_trigger_files`; the pass it would
+    // schedule is held off so the replaced runs are seen before it.
+    f.hold_off_scheduled_compaction(true);
     for round in 0..3 {
-        f.insert(round * 20 + 1, round * 20 + 20).await;
+        f.insert_without_compaction(round * 20 + 1, round * 20 + 20)
+            .await;
     }
     let appended = f.registered_runs().await;
     assert_eq!(appended.len(), 3, "one run per append: {appended:?}");
 
+    f.hold_off_scheduled_compaction(false);
     f.compact_small_files().await;
     let committed = f.registered_runs().await;
     let output: BTreeSet<String> = committed.difference(&appended).cloned().collect();
