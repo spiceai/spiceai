@@ -140,7 +140,7 @@ async fn staged(tables: &[&CayenneTableProvider], ids: &[i64]) -> CayenneTransac
 /// `root`, as a start after a stop at this moment finds them.
 async fn ids_after_a_stop(root: &std::path::Path, name: &str) -> Vec<i64> {
     let copy = tempfile::tempdir().expect("temp dir");
-    copy_dir(root, copy.path());
+    copy_dir(root, copy.path()).await;
     let connection = rusqlite::Connection::open(database(copy.path())).expect("open the copy");
     let moved = connection
         .execute(
@@ -164,16 +164,51 @@ async fn ids_after_a_stop(root: &std::path::Path, name: &str) -> Vec<i64> {
     scan_sorted_ids(&opened).await
 }
 
-fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).expect("create dir");
-    for entry in std::fs::read_dir(from).expect("read dir").flatten() {
-        let target = to.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).expect("copy file");
+/// Copies `from` as it is at one moment, which is what a stop leaves. The table
+/// may still be compacting and deleting files, so the folder is read until two
+/// reads in a row agree: a copy made file by file could pair the metastore of
+/// one moment with the data files of another.
+async fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    let mut last = None;
+    for _ in 0..1000 {
+        let read = read_dir_contents(from).ok();
+        if read == last
+            && let Some(entries) = read
+        {
+            for (path, contents) in entries {
+                let target = to.join(path);
+                match contents {
+                    Some(bytes) => std::fs::write(target, bytes).expect("write file"),
+                    None => std::fs::create_dir_all(target).expect("create dir"),
+                }
+            }
+            return;
+        }
+        last = read;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("{} never came to rest", from.display());
+}
+
+/// Every folder (`None`) and file below `root`, by its path relative to `root`.
+fn read_dir_contents(
+    root: &std::path::Path,
+) -> std::io::Result<BTreeMap<std::path::PathBuf, Option<Vec<u8>>>> {
+    let mut entries = BTreeMap::new();
+    let mut folders = vec![std::path::PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(root.join(&folder))? {
+            let entry = entry?;
+            let path = folder.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                folders.push(path.clone());
+                entries.insert(path, None);
+            } else {
+                entries.insert(path, Some(std::fs::read(entry.path())?));
+            }
         }
     }
+    Ok(entries)
 }
 
 /// The data files under the table's `_staging/`.
