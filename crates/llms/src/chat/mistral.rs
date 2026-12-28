@@ -101,8 +101,7 @@ fn to_openai_response(
 }
 
 /// Why mistral.rs cannot load `weights` with the files the model has. Safetensors and the other
-/// tensor-only formats need `config.json` and `tokenizer.json`, which a GGUF file carries. The
-/// engine loads GGML weights, but panics on the first request to them.
+/// tensor-only formats need `config.json` and `tokenizer.json`, which a GGUF file carries.
 fn unloadable(
     weights: &Path,
     config: Option<&Path>,
@@ -117,7 +116,6 @@ fn unloadable(
     };
     match weights.extension().and_then(|e| e.to_str()) {
         Some("gguf") => None,
-        Some("ggml") => Some(ChatError::GgmlWeights { weights: path }),
         _ if config.is_none() => not_provided("config.json"),
         _ if tokenizer.is_none() => not_provided("tokenizer.json"),
         _ => None,
@@ -202,7 +200,20 @@ impl MistralLlama {
             });
         }
 
-        if let Some(error) = model_weights
+        let ggml = model_weights
+            .iter()
+            .any(|p| spicepod::component::model::is_ggml(p));
+        if ggml {
+            if model_weights.len() != 1 {
+                return Err(ChatError::InvalidParamValueError {
+                    param: "files".into(),
+                    message: format!(
+                        "Model '{}' needs exactly one GGML weights file. Remove the other weights from `files`.",
+                        reasoning.model_name
+                    ),
+                });
+            }
+        } else if let Some(error) = model_weights
             .first()
             .and_then(|weights| unloadable(weights, config, tokenizer))
         {
@@ -232,30 +243,58 @@ impl MistralLlama {
         };
         let device_map = DeviceMapSetting::Auto(Self::text_device_map_params(context_length));
         let paged_attn_requested = paged_attn_config.is_some();
-        let load = match model_weights
-            .first()
-            .and_then(|weights| weights.extension())
-        {
-            Some(extension) if extension == "gguf" => Self::load_gguf_pipeline,
-            _ => Self::load_default_pipeline,
+        let pipeline = if ggml {
+            let template = chat_template_literal.map(str::to_owned);
+            let load = move || {
+                catch_loader_panic(|| {
+                    Self::load_ggml_pipeline(
+                        *paths,
+                        &device,
+                        &model_id,
+                        template.as_deref(),
+                        device_map,
+                        paged_attn_config,
+                    )
+                })
+            };
+            // Hand off the worker but keep the load in the runtime task so cancellation
+            // cannot detach it. A current-thread runtime has no worker to hand off.
+            if tokio::runtime::Handle::current().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread
+            {
+                tokio::task::block_in_place(load)?
+            } else {
+                tokio::task::spawn_blocking(load)
+                    .await
+                    .boxed()
+                    .context(super::FailedToLoadModelSnafu)??
+            }
+        } else {
+            let load = match model_weights
+                .first()
+                .and_then(|weights| weights.extension())
+            {
+                Some(extension) if extension == "gguf" => Self::load_gguf_pipeline,
+                _ => Self::load_default_pipeline,
+            };
+            catch_loader_panic(|| {
+                load(
+                    paths,
+                    &device,
+                    &model_id,
+                    chat_template_literal,
+                    device_map,
+                    paged_attn_config,
+                )
+            })?
         };
-        let pipeline = catch_loader_panic(|| {
-            load(
-                paths,
-                &device,
-                &model_id,
-                chat_template_literal,
-                device_map,
-                paged_attn_config,
-            )
-        })?;
 
         Self::from_pipeline(pipeline, paged_attn_requested, ring_config_path, reasoning).await
     }
 
     /// Create paths object, [`ModelPaths`], to create new [`MistralLlama`].
     ///
-    /// `model_weights`: Currently only single file formats (GGUF, safetensors).
+    /// `model_weights`: Currently only single file formats (GGUF, GGML, safetensors).
     /// `config`: e.g. `config.json`. Not needed for GGUF.
     /// `tokenizer`: e.g. `tokenizer.json`. Not needed for GGUF.
     /// `tokenizer_config`: e.g. `tokenizer_config.json`. Not needed for GGUF.
@@ -266,7 +305,7 @@ impl MistralLlama {
         tokenizer: Option<&Path>,
         tokenizer_config: Option<&Path>,
         generation_config: Option<&Path>,
-    ) -> Box<dyn ModelPaths> {
+    ) -> Box<LocalModelPaths<PathBuf>> {
         // NOTE: `LocalModelPaths::new` wraps its 3rd arg (`template_filename`) in `Some`,
         // so passing an empty `PathBuf` (GGUF models carry no `tokenizer_config`) yields
         // `Some("")`, which panics in mistral.rs `get_chat_template` (`.extension()` on an
@@ -378,6 +417,77 @@ impl MistralLlama {
             paged_attn_config,
         )
         .map_err(|e| failed_to_load(&e))
+    }
+
+    /// The legacy mistral.rs GGML pipeline has no metadata for its normal KV cache.
+    /// Use its current Llama loader, with the original tokenizer and generation settings.
+    fn load_ggml_pipeline(
+        mut paths: LocalModelPaths<PathBuf>,
+        device: &Device,
+        model_id: &str,
+        template: Option<&str>,
+        device_map: DeviceMapSetting,
+        paged_attn_config: Option<mistralrs::PagedAttentionConfig>,
+    ) -> Result<Arc<tokio::sync::Mutex<dyn Pipeline + Sync + Send>>> {
+        // The loader interprets the fallback argument as a file name.
+        // Supply a literal through GGUF metadata when there is no template file.
+        let source = super::ggml::template(
+            Path::new(model_id),
+            paths.template_filename.as_deref(),
+            template,
+        )?;
+        let merged;
+        paths.template_filename =
+            if let super::ggml::Template::TokenizerConfig(Some(config)) = &source {
+                let failed = |e: std::io::Error| ChatError::FailedToLoadModel { source: e.into() };
+                merged = tempfile::Builder::new()
+                    .suffix(".json")
+                    .tempfile()
+                    .map_err(failed)?;
+                serde_json::to_writer(merged.as_file(), config).map_err(|e| failed(e.into()))?;
+                Some(merged.path().to_owned())
+            } else {
+                source.file(paths.template_filename)
+            };
+        let config = (!paths.config_filename.as_os_str().is_empty())
+            .then_some(paths.config_filename.as_path());
+        let repacked = super::ggml::repack(
+            Path::new(model_id),
+            config,
+            template,
+            paths.tokenizer_filename.as_os_str().is_empty(),
+        )?;
+        // GGML config overrides now live in GGUF metadata. Passing the file again
+        // would tell the engine to interpret it as a full Transformers model.
+        paths.config_filename.clear();
+        if let Some(tokenizer) = &repacked.tokenizer {
+            paths.tokenizer_filename = tokenizer.path().to_path_buf();
+        }
+        let filename = repacked.weights.path().to_path_buf();
+        paths.filenames = vec![filename.clone()];
+        let builder = GGUFLoaderBuilder::new(
+            None,
+            None,
+            model_id.to_owned(),
+            vec![filename.to_string_lossy().into_owned()],
+            GGUFSpecificConfig::default(),
+            false,
+            None,
+        );
+        builder
+            // Explicit assets must match the vocabulary, never silently fall back.
+            .with_tokenizer_json(paths.tokenizer_filename.to_string_lossy().into_owned())
+            .build()
+            .load_model_from_path(
+                &paths,
+                &ModelDType::Auto,
+                device,
+                true,
+                device_map,
+                None,
+                paged_attn_config,
+            )
+            .map_err(|e| failed_to_load(&e))
     }
 
     /// Build the mistral.rs `PagedAttention` config for a locally served model, or `None`

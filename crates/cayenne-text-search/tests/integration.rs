@@ -79,25 +79,21 @@ async fn analyzed_run_can_be_read_by_object_store_range() {
     assert_eq!(header.terms[0].term, "café");
     let list = &header.terms[0].listings[0];
     assert_eq!(list.file_id, 0);
-    let listing = store
-        .get_range(&path, list.bytes.clone())
+    // ROWS: one posting, row 0, frequency 2 (stored as 1).
+    let rows = store
+        .get_range(&path, list.rows_bytes.clone())
         .await
-        .expect("read posting");
-    assert_eq!(
-        &listing[..16],
-        &[0_u64.to_le_bytes(), 2_u64.to_le_bytes()].concat()
-    );
-    assert_eq!(&listing[16..], &header.positions.start.to_le_bytes());
+        .expect("read rows");
+    assert_eq!(rows.as_ref(), &[1, 0, 1]);
+    // POSITIONS: 0, then 1 as the gap 1 - 0 - 1.
     let positions = store
-        .get_range(&path, header.positions)
+        .get_range(&path, list.positions_bytes.clone())
         .await
         .expect("read positions");
-    assert_eq!(
-        positions.as_ref(),
-        &[0_u64.to_le_bytes(), 1_u64.to_le_bytes()].concat()
-    );
+    assert_eq!(positions.as_ref(), &[0, 0]);
+    assert_eq!(header.positions_bytes, list.positions_bytes);
     let lengths = store
-        .get_range(&path, header.files[0].row_lengths.clone())
+        .get_range(&path, header.files[0].row_lengths_bytes.clone())
         .await
         .expect("read row lengths");
     assert_eq!(lengths.as_ref(), &11_u64.to_le_bytes());

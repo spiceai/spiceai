@@ -221,10 +221,11 @@ struct Inner {
     /// collections, so it costs what the change touches, not the state's size.
     reader: Arc<DatasetStateReader>,
     head: Head,
-    /// Rises each time the committed state changes: a commit, records
-    /// followed from the writer, or the state read again. A table reloads
-    /// what it caches from the catalog when the revision differs from the one
-    /// it last loaded at (see [`crate::catalog::MetadataCatalog::follow_commits`]).
+    /// Rises when a change is buffered, records are followed from the writer, or
+    /// the state is read again. The commit of a buffered change does not raise it
+    /// again, so equal revisions can be of different committed states. A table
+    /// reloads what it caches from the catalog when the revision differs from the
+    /// one it last loaded at (see [`crate::catalog::MetadataCatalog::follow_commits`]).
     revision: u64,
     /// For the latest revisions a replica reached by following the writer,
     /// oldest first: the revision, and when the writer prepared the oldest

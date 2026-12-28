@@ -1734,7 +1734,7 @@ pub async fn commit_at_acknowledgement_for(
 /// What [`MetadataCatalog::follow_commits`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FollowedCommits {
-    /// The revision of the committed state, which changes whenever it does.
+    /// The catalog's revision. The commit of a change buffered earlier keeps it.
     pub revision: u64,
     /// When the writer prepared the oldest commit after the caller's
     /// `served_revision`, as Unix milliseconds on the writer's clock; `None`
@@ -1885,12 +1885,13 @@ pub trait MetadataCatalog: Send + Sync {
     /// Bring this instance's view of `table_id` up to the commits another
     /// instance made to it: on a replica of an object-native location, one
     /// conditional read of the dataset head, and the records after it when it
-    /// moved. Returns the revision of the committed state afterwards, which
-    /// changes whenever that state does: a table reloads what it caches from
-    /// the catalog when the revision differs from the one it last loaded at,
-    /// so a reload that failed, or another table's follow, is caught up by the
-    /// next call. A metastore this instance alone writes is always current and
-    /// returns a constant.
+    /// moved. Returns the catalog's revision afterwards: a table reloads what
+    /// it caches from the catalog when the revision differs from the one it
+    /// last loaded at, so a reload that failed, or another table's follow, is
+    /// caught up by the next call. The commit of a change buffered earlier does
+    /// not change the revision, so a table also compares the committed state
+    /// where it has one. A metastore this instance alone writes is always
+    /// current and returns a constant.
     ///
     /// No default: a wrapper must forward it, or its replica never sees new
     /// commits.
