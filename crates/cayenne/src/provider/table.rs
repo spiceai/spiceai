@@ -7414,6 +7414,9 @@ struct SubsetInPlace<'a> {
     /// ([`super::hand_over::WriteAdmission::turnover`]).
     write_turnover: u64,
     candidate: &'a CompactionCandidate<&'a str>,
+    /// The rows and bytes the catalog records for each of `candidate`'s paths, in
+    /// order, when it recorded them ([`file_shape`]).
+    picked_shapes: Option<&'a [Option<(u64, i64)>]>,
     files: &'a [(String, u64)],
     source_snapshot_id: &'a str,
     new_snapshot_id: &'a str,
@@ -33455,6 +33458,7 @@ impl CayenneTableProvider {
                     pass_start,
                     write_turnover,
                     candidate,
+                    picked_shapes: picked_shapes.as_deref(),
                     files,
                     source_snapshot_id,
                     new_snapshot_id: &new_snapshot_id,
@@ -33835,32 +33839,6 @@ impl CayenneTableProvider {
             // the reclaim that takes them out counts the rows they hid here.
             self.reclaim_yield_inputs
                 .record_rows_removed_before_reclaim(rows_deleted_by_filters);
-            if append_only
-                && candidate.tier == super::compaction::Tier::Mid
-                && let (Some(shapes), Some(manifest)) = (&picked_shapes, &native_manifest)
-            {
-                let tiers = self.context.compaction_picker_config().tiers;
-                let kept: HashSet<&str> =
-                    read_files.iter().map(|path| file_name_of(path)).collect();
-                self.returned_files.lock().record_merge(
-                    picked_list
-                        .iter()
-                        .zip(shapes)
-                        .filter_map(|(path, shape)| Some((file_name_of(path), (*shape)?))),
-                    manifest
-                        .files
-                        .iter()
-                        .map(|file| (file_name_of(&file.file_path), file))
-                        .filter(|(name, _)| !kept.contains(name))
-                        .filter(|(_, file)| {
-                            u64::try_from(file.file_size_bytes).is_ok_and(|bytes| {
-                                super::compaction::Tier::classify(bytes, &tiers)
-                                    == Some(super::compaction::Tier::Mid)
-                            })
-                        })
-                        .filter_map(|(name, file)| Some((name, file_shape(file)?))),
-                );
-            }
             // An append-only table keeps the compaction-eligible files this pass left
             // unmerged (excluding settled files at or above `mid_max_bytes` and newly
             // written outputs) on the trigger counter so remaining Small/Mid backlogs
@@ -34000,6 +33978,7 @@ impl CayenneTableProvider {
             pass_start,
             write_turnover,
             candidate,
+            picked_shapes,
             files,
             source_snapshot_id,
             new_snapshot_id,
@@ -34406,6 +34385,30 @@ impl CayenneTableProvider {
             self.retire_position_deletes(picked_names, None);
             self.reclaim_yield_inputs
                 .record_rows_removed_before_reclaim(rows_deleted_by_filters);
+            if append_only
+                && candidate.tier == super::compaction::Tier::Mid
+                && let Some(shapes) = picked_shapes
+            {
+                let tiers = self.context.compaction_picker_config().tiers;
+                self.returned_files.lock().record_merge(
+                    candidate
+                        .paths
+                        .iter()
+                        .zip(shapes)
+                        .filter_map(|(path, shape)| Some((file_name_of(path), (*shape)?))),
+                    outputs
+                        .iter()
+                        .filter(|file| {
+                            u64::try_from(file.file_size_bytes).is_ok_and(|bytes| {
+                                super::compaction::Tier::classify(bytes, &tiers)
+                                    == Some(super::compaction::Tier::Mid)
+                            })
+                        })
+                        .filter_map(|file| {
+                            Some((file_name_of(&file.file_path), file_shape(file)?))
+                        }),
+                );
+            }
             // The compaction-eligible files the pass left, and the credits of those
             // appended during its encode, stay on the trigger counter, so a
             // remaining backlog still triggers a pass; the files it wrote owe none.
@@ -34437,7 +34440,7 @@ impl CayenneTableProvider {
         // While a backlog remains, run the next pass now, but only after a pass
         // that merged its picked files into fewer.
         if written.len() < candidate.paths.len() {
-            self.subset_pass_shrank.store(true, Ordering::Release);
+            self.small_file_pass_follows.store(true, Ordering::Release);
             self.schedule_post_write_compaction();
         }
         self.schedule_old_snapshot_cleanup();

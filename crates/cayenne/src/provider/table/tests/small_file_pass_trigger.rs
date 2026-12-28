@@ -687,15 +687,16 @@ async fn tiny_files_do_not_hide_a_tables_larger_small_files() {
 /// 4 MiB target, uncompressed.
 const FIRST_FILE_ROWS: i64 = 262_144;
 
-/// A merge whose rows are cut into the files it read changes nothing, and is not
-/// repeated: of a sorted table's four Mid files, whose id ranges do not overlap,
-/// the two it wrote back sit out the next pick, and the two it left do not
-/// qualify the tier.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_merge_that_writes_its_files_back_is_not_repeated() {
-    const FILES: i64 = 4;
-    let name = "written_back_pair";
-    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+/// The files of [`written_back_quartet`].
+const WRITTEN_BACK_FILES: i64 = 4;
+
+/// The four files a merge writes back as it reads them: a sorted keyless table
+/// in the object-native location of `bucket`, whose four Mid files hold id
+/// ranges that do not overlap and together qualify their tier.
+async fn written_back_quartet(
+    name: &'static str,
+    bucket: Arc<dyn ObjectStore>,
+) -> (CayenneTableProvider, String) {
     let catalog = Keyless::open_catalog(&bucket).await;
     catalog.init().await.expect("init the catalog");
     let data_url = format!(
@@ -738,7 +739,7 @@ async fn a_merge_that_writes_its_files_back_is_not_repeated() {
     .await
     .expect("create the keyless table");
     let held = provider.compaction_lock.write().await;
-    for file in 0..FILES {
+    for file in 0..WRITTEN_BACK_FILES {
         let ids = file * FIRST_FILE_ROWS..(file + 1) * FIRST_FILE_ROWS;
         // Only `v1` takes space once encoded, more of it in each file.
         let mut columns: Vec<arrow::array::ArrayRef> = vec![
@@ -765,13 +766,157 @@ async fn a_merge_that_writes_its_files_back_is_not_repeated() {
             && live.iter().map(|(_, size)| size).sum::<u64>() >= tiers.target_file_size,
         "precondition: Mid files that qualify their tier: {live:?}"
     );
+    (provider, data_url)
+}
+
+/// A merge whose rows are cut into the files it read changes nothing, and is not
+/// repeated: of a sorted table's four Mid files, whose id ranges do not overlap,
+/// the two it wrote back sit out the next pick, and the two it left do not
+/// qualify the tier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_that_writes_its_files_back_is_not_repeated() {
+    let (provider, _) = written_back_quartet("written_back_pair", Arc::new(InMemory::new())).await;
     let mut commits = 0;
     while commits < 6 && pass(&provider).await {
         commits += 1;
     }
     assert_eq!(commits, 1);
     let ids = sorted_ids(&provider).await;
-    assert!(ids.into_iter().eq(0..FILES * FIRST_FILE_ROWS));
+    assert!(ids.into_iter().eq(0..WRITTEN_BACK_FILES * FIRST_FILE_ROWS));
+}
+
+/// A merge records the files it wrote back only once its commit in place is
+/// known to have landed: when the record lands with its answer lost, once the
+/// log reads back that it landed; not when another writer overtakes it, and not
+/// while no read of the log answers whether it landed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_records_the_files_it_wrote_back_only_once_its_commit_lands() {
+    use datafusion_expr::{col, lit};
+    use object_store_sim::Op;
+    use object_store_sim::fault::{Fault, FaultStore};
+    fn is_head(path: &ObjectStorePath) -> bool {
+        path.as_ref().ends_with("/head")
+    }
+    // One id in each of the four files, so a delete of them names whichever
+    // files the merge picked.
+    let deleted: Vec<i64> = (0..WRITTEN_BACK_FILES)
+        .map(|f| f * FIRST_FILE_ROWS)
+        .collect();
+    for (case, name, outcome_expected, records) in [
+        ("accepted", "written_back_accepted", Some(true), true),
+        ("answer lost", "written_back_answer_lost", Some(true), true),
+        ("overtaken", "written_back_overtaken", Some(false), false),
+        ("unresolved", "written_back_unresolved", None, false),
+    ] {
+        let store = Arc::new(FaultStore::new(
+            Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
+        ));
+        let bucket = Arc::clone(&store) as Arc<dyn ObjectStore>;
+        let (provider, data_url) = written_back_quartet(name, Arc::clone(&bucket)).await;
+        assert!(
+            !provider.returned_files.lock().any_sits_out(),
+            "{case}: precondition: no file sits out before the pass"
+        );
+        // Armed once the pass has encoded, so the faults meet the commit of its
+        // record and no earlier write of the pass.
+        let seen = Arc::new(AtomicUsize::new(usize::MAX));
+        let hook_store = Arc::clone(&store);
+        let hook_seen = Arc::clone(&seen);
+        *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                hook_seen.store(hook_store.log().len(), Ordering::Release);
+                match case {
+                    "answer lost" => {
+                        hook_store.arm(Op::Cas, is_head, Fault::DropResponse);
+                        hook_store.arm(Op::Get, is_head, Fault::Fail);
+                    }
+                    // The record lands but no read of the head answers whether.
+                    "unresolved" => {
+                        hook_store.arm(Op::Cas, is_head, Fault::DropResponse);
+                        hook_store.fail_while(Op::Get, is_head);
+                    }
+                    _ => {}
+                }
+            })
+        }));
+        // A second writer on the same catalog, whose locks the pass does not
+        // hold, deletes in the picked files before the pass buffers its record.
+        let overtaken = (case == "overtaken").then(|| {
+            let other_ctx = SessionContext::new();
+            let catalog = Arc::clone(provider.catalog());
+            let bucket = Arc::clone(&bucket);
+            let data_url = data_url.clone();
+            let deleted = deleted.clone();
+            let reached = Arc::new(AtomicBool::new(false));
+            let hook_reached = Arc::clone(&reached);
+            *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
+                Box::pin(async move {
+                    let other = Keyless::builder(&bucket, &data_url, catalog, &other_ctx)
+                        .open(name)
+                        .await
+                        .expect("open a second writer on the same catalog");
+                    other
+                        .post_write_compaction_state
+                        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+                    let plan = other
+                        .delete_from(
+                            &other_ctx.state(),
+                            vec![col("id").in_list(deleted.into_iter().map(lit).collect(), false)],
+                        )
+                        .await
+                        .expect("delete plan");
+                    datafusion::physical_plan::collect(plan, other_ctx.task_ctx())
+                        .await
+                        .expect("the second writer's delete commits");
+                    hook_reached.store(true, Ordering::Release);
+                })
+            }));
+            reached
+        });
+        let outcome = provider.compact_current_snapshot_small_files().await;
+        let seen = seen.load(Ordering::Acquire);
+        assert_ne!(seen, usize::MAX, "{case}: the pass reached its commit");
+        if let Some(reached) = &overtaken {
+            assert!(
+                reached.load(Ordering::Acquire),
+                "{case}: the second writer deleted before the record was buffered"
+            );
+        }
+        let first_head_write = store.log()[seen..]
+            .iter()
+            .find(|applied| applied.op == Op::Cas && is_head(&applied.path))
+            .map(|applied| applied.result.is_ok());
+        let sits_out = provider.returned_files.lock().any_sits_out();
+        assert_eq!(
+            (
+                outcome.as_ref().ok().copied(),
+                first_head_write,
+                sits_out,
+                // A table that cannot tell whether its record landed refuses work
+                // until it reloads; one that lost to another writer keeps working,
+                // and one whose merge landed serves every row once.
+                match case {
+                    "unresolved" => provider.refuses_work_until_reload(),
+                    "overtaken" => !provider.refuses_work_until_reload(),
+                    _ => sorted_ids(&provider)
+                        .await
+                        .into_iter()
+                        .eq(0..WRITTEN_BACK_FILES * FIRST_FILE_ROWS),
+                },
+            ),
+            (
+                outcome_expected,
+                // The overtaken record's head is refused by the catalog before any
+                // send; the second writer's own head write comes first.
+                Some(true),
+                records,
+                true
+            ),
+            "{case}: the pass ({outcome:?}), the first head write after the encode, \
+             files the merge wrote back sit out, the table's state"
+        );
+        store.clear_rules();
+    }
 }
 
 /// Rows of an append whose file is in the Mid tier of [`Keyless`]'s 1 MiB target,
