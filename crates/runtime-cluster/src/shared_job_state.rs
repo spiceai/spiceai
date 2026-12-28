@@ -1643,6 +1643,7 @@ mod tests {
         use futures::{StreamExt, TryStreamExt, stream};
         use object_store::throttle::{ThrottleConfig, ThrottledStore};
         use object_store::{ObjectStore, memory::InMemory};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::time::{sleep, timeout};
 
         use super::{JobId, running_graph, test_state_on};
@@ -1782,6 +1783,70 @@ mod tests {
             let server = tonic::transport::Server::builder().add_service(service);
             tokio::spawn(server.serve_with_incoming(incoming));
             port
+        }
+
+        /// Relays one connection to the peer on `port`. It carries `limit` bytes from the
+        /// peer, or fewer if it is `silenced`, then none, and stays open. Returns its port,
+        /// and what the client sends.
+        async fn relay(
+            port: u16,
+            limit: u64,
+            silenced: Arc<tokio::sync::Notify>,
+        ) -> (u16, Arc<parking_lot::Mutex<Vec<u8>>>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
+            let listener = listener.expect("bind");
+            let relay_port = listener.local_addr().expect("local address").port();
+            let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let log = Arc::clone(&sent);
+            tokio::spawn(async move {
+                let (client, _) = listener.accept().await.expect("accept");
+                let peer = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+                let (from_peer, mut to_peer) = peer.expect("connect").into_split();
+                let (mut from_client, mut to_client) = client.into_split();
+                let requests = async {
+                    let mut bytes = vec![0; 16 * 1024];
+                    while let Ok(n @ 1..) = from_client.read(&mut bytes).await {
+                        log.lock().extend_from_slice(&bytes[..n]);
+                        to_peer.write_all(&bytes[..n]).await.expect("forward");
+                    }
+                };
+                let answers = async {
+                    let mut from_peer = from_peer.take(limit);
+                    tokio::select! {
+                        copied = tokio::io::copy(&mut from_peer, &mut to_client) => {
+                            copied.expect("forward");
+                        }
+                        () = silenced.notified() => {}
+                    }
+                    std::future::pending::<()>().await;
+                };
+                tokio::select! {
+                    () = requests => {}
+                    () = answers => {}
+                }
+            });
+            (relay_port, sent)
+        }
+
+        /// Serves the shuffle file it writes at `path`, and goes silent within its second
+        /// batch. Returns the first one.
+        async fn serve_half_a_shuffle_file(path: &Path) -> (RecordBatch, u16) {
+            const MIB: usize = 1024 * 1024;
+            let batch = |values: Vec<&str>| {
+                let values: ArrayRef = Arc::new(StringArray::from(values));
+                RecordBatch::try_from_iter([("s", values)]).expect("batch")
+            };
+            let first = batch(vec!["a", "b"]);
+            let file = std::fs::File::create(path).expect("create");
+            let mut writer =
+                arrow_ipc::writer::StreamWriter::try_new(file, &first.schema()).expect("writer");
+            for part in [&first, &batch(vec![&"c".repeat(9 * MIB)])] {
+                writer.write(part).expect("write");
+            }
+            writer.finish().expect("finish");
+            let limit = u64::try_from(8 * MIB + MIB / 2).expect("limit");
+            let (port, _) = relay(serve_shuffle_files(), limit, Arc::default()).await;
+            (first, port)
         }
 
         /// Reads, as a later stage does, the shuffle file at `path`, which `executor-1`
@@ -2099,43 +2164,162 @@ mod tests {
             }
         }
 
-        /// A peer can stop sending rows and still answer keepalives. The read must fail,
-        /// so that the scheduler can rerun the stage, and not wait for ever.
-        #[tokio::test]
-        async fn a_read_from_a_peer_that_stops_sending_fails() {
-            let values: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
-            let batch = RecordBatch::try_from_iter([("s", values)]).expect("batch");
-            let peer = StalledPeer(batch.clone());
-            let port = serve_flight(ServingFlightService::new(peer));
-            let config = SessionConfig::new_with_ballista()
+        /// Reads `first` from a peer that sends no other batch, and returns the read of the
+        /// rest. From then on the clock is paused.
+        async fn read_until_the_peer_stalls(
+            path: &Path,
+            port: u16,
+            first: &RecordBatch,
+            config: SessionConfig,
+        ) -> impl Future<Output = datafusion::error::Result<Vec<RecordBatch>>> {
+            let config = config
                 .with_batch_size(2)
-                .with_ballista_shuffle_reader_force_remote_read(true)
-                .with_ballista_override_create_grpc_client_endpoint(Arc::new(|endpoint| {
-                    // The test moves the clock past any keepalive.
-                    Ok(endpoint.http2_keep_alive_interval(Duration::from_hours(24)))
-                }));
-            let path = Path::new("data.arrow");
-            let rows = open_shuffle_file(path, Some(5), port, DataType::Utf8, config);
+                .with_ballista_shuffle_reader_force_remote_read(true);
+            let rows = open_shuffle_file(path, None, port, DataType::Utf8, config);
             let mut rows = rows.expect("the read starts");
-            let first = timeout(Duration::from_secs(30), rows.next()).await;
-            let first = first.expect("in time").expect("a batch").expect("no error");
-            assert_eq!(first, batch);
-            let mut rest = std::pin::pin!(rows.try_collect::<Vec<_>>());
-
-            // The time in which the task itself does not read does not count.
+            let read = timeout(Duration::from_secs(30), rows.next()).await;
+            let read = read.expect("in time").expect("a batch").expect("no error");
+            assert_eq!(read, *first);
             tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(301)).await;
-            let early = timeout(Duration::from_secs(1), &mut rest).await;
-            assert!(early.is_err(), "a slow reader's fetch fails: {early:?}");
-            tokio::time::advance(Duration::from_secs(301)).await;
-            let rest = timeout(Duration::from_secs(1), rest).await;
-            let rest = rest.expect("the read still waits after five minutes");
-            let error = rest.expect_err("the read fails");
+            rows.try_collect()
+        }
+
+        /// The cause of the failed fetch that the scheduler is told of.
+        fn fetch_failure(error: DataFusionError) -> String {
             let BallistaError::FetchFailed(executor, 1, 0, cause) = error.into() else {
                 panic!("the scheduler is not told which fetch failed");
             };
             assert_eq!(executor, "executor-1");
+            cause
+        }
+
+        /// A peer can stop sending rows and still answer keepalives. The read must fail,
+        /// so that the scheduler can rerun the stage, and not wait for ever.
+        async fn check_that_a_stalled_read_fails(
+            path: &Path,
+            port: u16,
+            first: &RecordBatch,
+            flight: bool,
+        ) {
+            let config = SessionConfig::new_with_ballista()
+                .with_ballista_shuffle_reader_remote_prefer_flight(flight)
+                .with_ballista_override_create_grpc_client_endpoint(Arc::new(|endpoint| {
+                    // The test moves the clock past any keepalive.
+                    Ok(endpoint.http2_keep_alive_interval(Duration::from_hours(24)))
+                }));
+            let rest = read_until_the_peer_stalls(path, port, first, config).await;
+            let mut rest = std::pin::pin!(rest);
+
+            // The time in which the task itself does not read does not count.
+            tokio::time::advance(Duration::from_secs(301)).await;
+            let early = timeout(Duration::from_secs(299), &mut rest).await;
+            assert!(early.is_err(), "a slow reader's fetch fails: {early:?}");
+            let rest = timeout(Duration::from_secs(2), rest).await;
+            let rest = rest.expect("the read still waits after five minutes");
+            let cause = fetch_failure(rest.expect_err("the read fails"));
             assert!(cause.contains("no data received for 300s"), "{cause}");
+        }
+
+        /// Serves a [`StalledPeer`], and returns its batch and port.
+        fn serve_a_stalled_peer() -> (RecordBatch, u16) {
+            let values: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
+            let batch = RecordBatch::try_from_iter([("s", values)]).expect("batch");
+            let peer = StalledPeer(batch.clone());
+            (batch, serve_flight(ServingFlightService::new(peer)))
+        }
+
+        #[tokio::test]
+        async fn a_read_from_a_peer_that_stops_sending_fails() {
+            let (batch, port) = serve_a_stalled_peer();
+            check_that_a_stalled_read_fails(Path::new("data.arrow"), port, &batch, true).await;
+        }
+
+        /// The same for a read that takes the file's bytes in blocks.
+        #[tokio::test]
+        async fn a_block_transfer_that_stops_half_way_fails() {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("data.arrow");
+            let (first, port) = serve_half_a_shuffle_file(&path).await;
+            check_that_a_stalled_read_fails(&path, port, &first, false).await;
+        }
+
+        /// A busy peer has a minute to answer a keepalive, which here goes out after ten
+        /// seconds without data.
+        #[tokio::test]
+        async fn a_connection_waits_a_minute_for_a_keepalive_answer() {
+            let (batch, port) = serve_a_stalled_peer();
+            let silenced = Arc::new(tokio::sync::Notify::new());
+            let (port, _) = relay(port, u64::MAX, Arc::clone(&silenced)).await;
+            let config = SessionConfig::new_with_ballista()
+                .with_ballista_override_create_grpc_client_endpoint(Arc::new(|endpoint| {
+                    Ok(endpoint.http2_keep_alive_interval(Duration::from_secs(10)))
+                }));
+            let path = Path::new("data.arrow");
+            let rest = read_until_the_peer_stalls(path, port, &batch, config).await;
+            let mut rest = std::pin::pin!(rest);
+            silenced.notify_one();
+
+            let early = timeout(Duration::from_secs(65), &mut rest).await;
+            assert!(early.is_err(), "the connection is closed early: {early:?}");
+            let rest = timeout(Duration::from_secs(10), rest).await;
+            let rest = rest.expect("the peer is not given up on");
+            let cause = fetch_failure(rest.expect_err("the read fails"));
+            assert!(!cause.contains("no data received"), "{cause}");
+        }
+
+        /// The size of the receive windows a client opens for a stream and for the whole
+        /// connection, from the first bytes it sends (RFC 9113, sections 3.4 and 6).
+        fn receive_windows(sent: &[u8]) -> (Option<u32>, Option<u32>) {
+            let number = |bytes: &[u8]| bytes.iter().fold(0, |n, b| n << 8 | u32::from(*b));
+            let mut frames = sent
+                .strip_prefix(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                .expect("the connection preface");
+            let (mut stream, mut connection) = (None, None);
+            while let Some((header, rest)) = frames.split_at_checked(9) {
+                let length = usize::try_from(number(&header[..3])).expect("length");
+                let Some((payload, rest)) = rest.split_at_checked(length) else {
+                    break;
+                };
+                match (header[3], number(&header[5..])) {
+                    // SETTINGS, of which 4 is SETTINGS_INITIAL_WINDOW_SIZE.
+                    (4, 0) if stream.is_none() => {
+                        let settings = payload.chunks_exact(6);
+                        let mut window = settings.filter(|setting| setting[..2] == [0, 4]);
+                        stream = window.next().map(|setting| number(&setting[2..]));
+                    }
+                    // WINDOW_UPDATE adds to the 65,535 bytes a connection starts with.
+                    (8, 0) if connection.is_none() => {
+                        connection = Some(65_535 + number(payload));
+                    }
+                    _ => {}
+                }
+                frames = rest;
+            }
+            (stream, connection)
+        }
+
+        /// With small receive windows a large shuffle waits for one round trip after another.
+        #[tokio::test]
+        async fn a_fetch_opens_the_configured_receive_windows() {
+            const MIB: u32 = 1024 * 1024;
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("data.arrow");
+            let written = write_shuffle_file(&path);
+            let config = SessionConfig::new_with_ballista()
+                .with_ballista_shuffle_reader_force_remote_read(true);
+            let configured = config
+                .clone()
+                .set_str("ballista.client.initial_stream_window_size", "3145728")
+                .set_str("ballista.client.initial_connection_window_size", "7340032");
+            for (config, stream, connection) in
+                [(config, 16 * MIB, 64 * MIB), (configured, 3 * MIB, 7 * MIB)]
+            {
+                let (port, sent) = relay(serve_shuffle_files(), u64::MAX, Arc::default()).await;
+                let rows = read_shuffle_file(&path, Some(3), port, DataType::Utf8, config).await;
+                assert_eq!(rows.expect("the file is read"), [written.clone()]);
+                let windows = receive_windows(&sent.lock());
+                assert_eq!(windows, (Some(stream), Some(connection)));
+            }
         }
 
         /// Only a Flight read decodes a Vortex shuffle file.
