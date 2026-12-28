@@ -370,6 +370,8 @@ fn resolve_pool_settings(params: &ConnectorParams) -> pool::Result<PoolSettings>
             pool_max: params.user_set("pool_max"),
             connection_max_lifetime: params.user_set("connection_max_lifetime"),
             connection_string: params.parameters.get("connection_string").expose().ok(),
+            tcp_port: params.parameters.get("tcp_port").expose().ok(),
+            sslmode: params.parameters.get("sslmode").expose().ok(),
         },
         Some(if is_changes_mode {
             CHANGES_MODE_POOL

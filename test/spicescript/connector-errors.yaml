@@ -33,10 +33,18 @@ spicepod:
   version: v1
   kind: Spicepod
   name: connector-errors
+  catalogs:
+    - { from: mysql, name: my_catalog_bad_port, params: { $merge: '${sources.my.params}', mysql_tcp_port: 33o6 } }
   datasets:
     - { from: 'mysql:t', name: my_healthy, params: '${sources.my.params}' }
     - { from: 'mysql:t', name: my_bad_host, params: { $merge: '${sources.my.params}', mysql_host: no-such-host.invalid } }
     - { from: 'mysql:t', name: my_bad_password, params: { $merge: '${sources.my.params}', mysql_pass: wrong } }
+    # Neither may connect to MySQL's default port instead.
+    - { from: 'mysql:t', name: my_bad_port, params: { $merge: '${sources.my.params}', mysql_tcp_port: 33o6 } }
+    - { from: 'mysql:t', name: my_port_out_of_range, params: { $merge: '${sources.my.params}', mysql_tcp_port: '70000' } }
+    - { from: 'mysql:t', name: my_bad_sslmode, params: { $merge: '${sources.my.params}', mysql_sslmode: require } }
+    # The source has no TLS certificate Spice trusts, so this loads only when TLS is off.
+    - { from: 'mysql:t', name: my_mixed_case_sslmode, params: { $merge: '${sources.my.params}', mysql_sslmode: Disabled } }
     - { from: 'mysql:no_such_table', name: my_bad_table, params: '${sources.my.params}' }
     - { from: 'clickhouse:t', name: ch_healthy, params: '${sources.ch.params}' }
     - { from: 'clickhouse:t', name: ch_bad_host, params: { $merge: '${sources.ch.params}', clickhouse_host: no-such-host.invalid } }
@@ -85,6 +93,15 @@ steps:
     eventually: 30s
   - assert-status: { dataset: my_bad_password, status: Error, message-contains: "Cannot connect to the dataset my_bad_password (mysql). Authentication failed. Ensure that the username and password are correctly configured" }
     eventually: 30s
+  - assert-status: { dataset: my_bad_port, status: Error, message-contains: "`mysql_tcp_port` must be a port number from 1 to 65535, such as `3306`, but is '33o6'" }
+    eventually: 30s
+  - assert-status: { dataset: my_port_out_of_range, status: Error, message-contains: "`mysql_tcp_port` must be a port number from 1 to 65535, such as `3306`, but is '70000'" }
+    eventually: 30s
+  - assert-status: { dataset: my_bad_sslmode, status: Error, message-contains: "`mysql_sslmode` must be `required`, `preferred` or `disabled`, but is 'require'" }
+    eventually: 30s
+  - query: SELECT count(*) AS n FROM my_mixed_case_sslmode
+    expect: { rows: [['1']] }
+    eventually: 60s
   - assert-status: { dataset: my_bad_table, status: Error, message-contains: "Failed to load the dataset my_bad_table (mysql). The table, 'no_such_table', was not found." }
     eventually: 30s
   - assert-status: { dataset: ch_bad_host, status: Error, message-contains: "Cannot connect to the dataset ch_bad_host (clickhouse) on no-such-host.invalid:" }
@@ -110,7 +127,7 @@ steps:
   # Key-pair auth signs a JWT before connecting, so a fake account still exercises signing.
   - assert-status: { dataset: sf_keypair_bad_account, status: Error, message-contains: "Failed to authenticate with Snowflake" }
     eventually: 30s
-  - assert-log: { lacks: ['panicked at'] }
+  - assert-log: { contains: ["the catalog my_catalog_bad_port (mysql) with an invalid configuration. `mysql_tcp_port` must be a port number"], lacks: ['panicked at'] }
   # The MongoDB driver gives up selecting a server after 30 seconds.
   - assert-status: { dataset: mg_bad_host, status: Error, message-contains: "Cannot connect to the dataset mg_bad_host (mongodb)" }
     eventually: 60s

@@ -19,8 +19,12 @@ limitations under the License.
 //! Each setting comes from the Spicepod parameter when the user set one, else from the same
 //! setting in the `connection_string` URL's query, else from its default. A setting given in
 //! both places with different values is a configuration error, so that neither silently wins.
+//!
+//! The port and TLS mode are checked here too, because `MySQLConnectionPool` connects to port
+//! 3306 when it cannot parse the port.
 
 use std::collections::HashMap;
+use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 
 use datafusion_table_providers::sql::db_connection_pool::mysqlpool::{
@@ -32,6 +36,8 @@ use snafu::prelude::*;
 
 const POOL_DOCS: &str =
     "https://spiceai.org/docs/components/data-connectors/mysql/deployment#connection-pool-sizing";
+
+const PARAMS_DOCS: &str = "https://spiceai.org/docs/components/data-connectors/mysql#params";
 
 /// The `connection_max_lifetime` parameter's description, shared by the dataset connector and
 /// the catalog.
@@ -57,6 +63,8 @@ const LIFETIME_JITTER_DIVISOR: u32 = 5;
 /// After a pool's connection to a server is logged at INFO, its later connections to that
 /// server are logged at DEBUG for this long.
 const SERVER_LOG_INTERVAL: Duration = Duration::from_mins(10);
+
+const DEFAULT_TCP_PORT: u16 = 3306;
 
 /// How long a pool keeps an idle connection above its minimum before closing it.
 /// `mysql_async` resets a returned connection before it can be used again, and a query that
@@ -118,18 +126,31 @@ pub enum Error {
         value: String,
         url_value: String,
     },
+
+    #[snafu(display(
+        "`mysql_tcp_port` must be a port number from 1 to 65535, such as `3306`, but is '{value}'. See: {PARAMS_DOCS}"
+    ))]
+    InvalidPort { value: String },
+
+    #[snafu(display(
+        "`mysql_sslmode` must be `required`, `preferred` or `disabled`, but is '{value}'. See: {PARAMS_DOCS}"
+    ))]
+    InvalidSslMode { value: String },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// The pool settings as the user gave them: the Spicepod parameters the user set (`None` for
-/// one left at its default) and the connection string, if any.
+/// The settings as the user gave them: the Spicepod parameters the user set (`None` for one
+/// left at its default) and the connection string, if any.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PoolParams<'a> {
     pub pool_min: Option<&'a str>,
     pub pool_max: Option<&'a str>,
     pub connection_max_lifetime: Option<&'a str>,
     pub connection_string: Option<&'a str>,
+    /// Checked only without a `connection_string`, which replaces it.
+    pub tcp_port: Option<&'a str>,
+    pub sslmode: Option<&'a str>,
 }
 
 /// The pool settings used where neither the Spicepod nor the connection string sets them.
@@ -172,10 +193,21 @@ impl PoolSettings {
     ///
     /// # Errors
     ///
-    /// Returns an error when a value is invalid, when the pool minimum exceeds a maximum the
+    /// Returns an error when a value is invalid, the port and TLS mode included, when the pool minimum exceeds a maximum the
     /// user set, or when a setting is given in both the Spicepod and the connection string
     /// with different values.
     pub fn resolve(params: PoolParams<'_>, defaults: Option<PoolDefaults>) -> Result<Self> {
+        if params.connection_string.is_none() {
+            parse_tcp_port(params.tcp_port)?;
+        }
+        if let Some(value) = params.sslmode {
+            ensure!(
+                ["required", "preferred", "disabled"]
+                    .contains(&value.trim().to_lowercase().as_str()),
+                InvalidSslModeSnafu { value }
+            );
+        }
+
         let url = UrlPoolSettings::parse(params.connection_string)?;
 
         let size = match defaults {
@@ -255,6 +287,38 @@ impl PoolSettings {
     }
 }
 
+/// The port `tcp_port` names, or `MySQL`'s own when it is unset or blank.
+///
+/// # Errors
+///
+/// Returns an error when the value is not a port number.
+pub fn parse_tcp_port(tcp_port: Option<&str>) -> Result<u16> {
+    match tcp_port {
+        Some(value) if !value.trim().is_empty() => value
+            .trim()
+            .parse::<NonZeroU16>()
+            .map(NonZeroU16::get)
+            .ok()
+            .context(InvalidPortSnafu { value }),
+        _ => Ok(DEFAULT_TCP_PORT),
+    }
+}
+
+/// Rewrites the port and TLS mode to the one spelling `MySQLConnectionPool` reads as
+/// [`PoolSettings::resolve`] does: it takes ` 3307` as 3306, and `Disabled` as `required`.
+fn normalize_connection_params(params: &mut HashMap<String, SecretString>) {
+    for key in ["tcp_port", "mysql_tcp_port"] {
+        if let Some(port) = params.get_mut(key) {
+            *port = SecretString::from(port.expose_secret().trim().to_string());
+        }
+    }
+    for key in ["sslmode", "mysql_sslmode"] {
+        if let Some(sslmode) = params.get_mut(key) {
+            *sslmode = SecretString::from(sslmode.expose_secret().trim().to_lowercase());
+        }
+    }
+}
+
 /// Opens a pool with these settings, logging the server each new connection reached for
 /// `component` (such as `dataset 'orders'`). The pool settings are removed from a
 /// `connection_string` first: they were resolved into `settings`, and `mysql_async` would
@@ -270,6 +334,7 @@ pub async fn connect(
     component: String,
 ) -> std::result::Result<MySQLConnectionPool, mysqlpool::Error> {
     let mut params: HashMap<String, SecretString> = params.into_iter().collect();
+    normalize_connection_params(&mut params);
     if settings.size.is_some() {
         for key in ["connection_string", "mysql_connection_string"] {
             if let Some(connection_string) = params.get_mut(key) {
@@ -694,6 +759,90 @@ mod tests {
                 "`mysql_connection_max_lifetime` is '5m', but `mysql_connection_string` sets `abs_conn_ttl=600`. Set it in one place. See: {POOL_DOCS}"
             )
         );
+    }
+
+    #[test]
+    fn an_invalid_port_is_an_error_and_never_the_default_port() {
+        for value in ["33o6", "70000", "0", "-1", "3306.0", "33 06"] {
+            let error = resolve(PoolParams {
+                tcp_port: Some(value),
+                ..PoolParams::default()
+            })
+            .expect_err(value);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "`mysql_tcp_port` must be a port number from 1 to 65535, such as `3306`, but is '{value}'. See: {PARAMS_DOCS}"
+                )
+            );
+        }
+        for (value, port) in [
+            (None, 3306),
+            (Some(""), 3306),
+            (Some("1"), 1),
+            (Some(" 3307\n"), 3307),
+            (Some("65535"), 65535),
+        ] {
+            assert_eq!(parse_tcp_port(value), Ok(port), "{value:?}");
+        }
+        // The connection string replaces the port, so an unused value is not checked.
+        assert!(
+            resolve(PoolParams {
+                tcp_port: Some("33o6"),
+                connection_string: Some("mysql://user:pass@db.internal:3307/app"),
+                ..PoolParams::default()
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_invalid_sslmode_names_the_parameter_and_its_values() {
+        for connection_string in [None, Some("mysql://user:pass@db.internal/app")] {
+            let error = resolve(PoolParams {
+                sslmode: Some("require"),
+                connection_string,
+                ..PoolParams::default()
+            })
+            .expect_err("an sslmode MySQL connections do not have");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "`mysql_sslmode` must be `required`, `preferred` or `disabled`, but is 'require'. See: {PARAMS_DOCS}"
+                )
+            );
+            for sslmode in ["required", "preferred", "disabled", "Disabled"] {
+                assert!(
+                    resolve(PoolParams {
+                        sslmode: Some(sslmode),
+                        connection_string,
+                        ..PoolParams::default()
+                    })
+                    .is_ok(),
+                    "{sslmode}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_pool_gets_the_port_and_sslmode_that_were_checked() {
+        for prefix in ["", "mysql_"] {
+            let mut params = HashMap::from([
+                (format!("{prefix}tcp_port"), SecretString::from(" 3307\n")),
+                (format!("{prefix}sslmode"), SecretString::from("Disabled")),
+                (format!("{prefix}pass"), SecretString::from(" Secret ")),
+            ]);
+            normalize_connection_params(&mut params);
+            let value = |key: &str| {
+                params
+                    .get(&format!("{prefix}{key}"))
+                    .map(|value| value.expose_secret().to_string())
+            };
+            assert_eq!(value("tcp_port").as_deref(), Some("3307"));
+            assert_eq!(value("sslmode").as_deref(), Some("disabled"));
+            assert_eq!(value("pass").as_deref(), Some(" Secret "));
+        }
     }
 
     #[test]
