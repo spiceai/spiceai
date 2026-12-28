@@ -31,6 +31,7 @@ chunking = { path = "../chunking" }
 futures = { workspace = true }
 google-genai = { path = "../google-genai" }
 governor.workspace = true
+half = { version = "2", optional = true }
 
 huggingface-hub = { path = "../huggingface-hub" }
 http.workspace = true
@@ -104,7 +105,7 @@ yaml = { path = "../yaml" }
 
 # Integration tests are modules of `integration` (`tests/integration.rs`);
 # `model2vec_hf_cache` is compiled only with `local_embed`, which `llms::model2vec`
-# needs, and `safetensors_hf_cache` and `gguf_hf_cache` only with `local_llm`, which
+# needs, and `ggml`, `safetensors_hf_cache` and `gguf_hf_cache` only with `local_llm`, which
 # `llms::chat::hf_files` needs.
 [[test]]
 name = "integration"
@@ -148,7 +149,7 @@ local_embed = [
     "dep:tei_core",
     "dep:model2vec-rs",
 ]
-local_llm = ["dep:mistralrs", "dep:mistralrs-core"]
+local_llm = ["dep:mistralrs", "dep:mistralrs-core", "dep:half"]
 metal = [
     "tei_backend/metal",
     "tei_candle/metal",

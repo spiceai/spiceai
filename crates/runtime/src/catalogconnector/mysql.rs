@@ -153,6 +153,7 @@ impl CatalogConnector for MySQLCatalog {
         })?;
 
         let catalog_provider = Arc::new(MySQLCatalogProvider::new(
+            catalog.name.clone(),
             metadata_pool,
             table_factory,
             table_selector(catalog),
