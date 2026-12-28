@@ -1672,8 +1672,8 @@ its key tombstones and position deletes cannot be retired apart.
 **Which pass runs.** The small-file pass rewrites the files it picked, in place, and
 takes the full rewrite only for a table with `cayenne_cluster_by`, for a table sorted
 by inferred columns that has no primary key, for a keyed table with position deletes,
-and for a pick of every file of a keyed table while key deletes are pending: the full
-rewrite encodes the same rows and drops those deletes.
+and for a pick of every file of a keyed table while key deletes are pending, other than
+to lay the table out: the full rewrite encodes the same rows and drops those deletes.
 The full rewrite also runs on its own trigger, to drop the key deletes of rows in the
 current snapshot, which no bake reaches and no pass in place frees: once their vectors
 pile up, or once they hold more than a quarter of the query memory pool. On a
@@ -1706,10 +1706,12 @@ as in no order.
   where the new layout prunes on all of its columns too, half those of the hottest. A table
   whose files record none takes the filtered columns at once. Filter counts are not stored:
   after a restart they start at zero, and the layout stands until they pass that floor.
-- *It is paced.* Passes that lay the whole table out take at most a tenth of the time, so
-  alternating filters cannot keep the table rewriting. One is also due once less than
-  half of the table's bytes are in its layout. After one fails, ordinary merges go first,
-  so a table too large to sort in memory still merges its small files.
+- *It is paced.* A layout is chosen only in a small-file pass that has files to merge.
+  Passes that lay the whole table out take at most a tenth of one process's time, so
+  alternating filters cannot keep the table rewriting. One is also due once less than half
+  of the table's bytes are in its layout, unless that is the inferred order, which only
+  merges bring files into. After one fails, the picker's own choice of files is merged
+  first, so a table too large to sort whole still merges some of its files.
 - *It does not wait for key deletes.* The pass runs while they are pending and keeps them;
   their own trigger drops them. Otherwise a table with steady upserts would never be laid
   out.

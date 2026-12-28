@@ -9578,7 +9578,7 @@ struct TableLayout {
 }
 
 /// The layout the most bytes of `files` (each a layout, if its file records one,
-/// and a size) are in; the first in column order on a tie. `None` when no file
+/// and a size) are in; the first in order on a tie. `None` when no file
 /// records one.
 fn table_layout_of(files: impl Iterator<Item = (Option<FileLayout>, u64)>) -> Option<TableLayout> {
     let mut total = 0_u64;
@@ -9590,9 +9590,9 @@ fn table_layout_of(files: impl Iterator<Item = (Option<FileLayout>, u64)>) -> Op
             *held = held.saturating_add(bytes);
         }
     }
-    let (layout, bytes) = by_layout.into_iter().max_by(|(a, a_bytes), (b, b_bytes)| {
-        a_bytes.cmp(b_bytes).then_with(|| b.columns.cmp(&a.columns))
-    })?;
+    let (layout, bytes) = by_layout
+        .into_iter()
+        .max_by(|(a, a_bytes), (b, b_bytes)| a_bytes.cmp(b_bytes).then_with(|| b.cmp(a)))?;
     Some(TableLayout {
         layout,
         covers_table: bytes >= total.div_ceil(2),
@@ -9603,6 +9603,59 @@ fn table_layout_of(files: impl Iterator<Item = (Option<FileLayout>, u64)>) -> Op
 /// laid out by for its queries. Filter counts start at zero in each process, so
 /// without a floor the first query after a restart could re-sort the table.
 const MIN_HITS_TO_REPLACE_LAYOUT: u64 = 64;
+
+/// Whether a layout chosen for a table may sort by a column of type `dt`.
+///
+/// Auto-observed columns feed a `SortExec` row-format merge whose `RowConverter` rejects
+/// `Map`/`Union`/nested types (e.g. a `Map` recorded from an `attrs['k'] = ...` filter), so
+/// a hot unsortable column would wedge every rewrite. Explicit `sort_columns` remain the
+/// operator's responsibility.
+fn is_row_sortable_type(dt: &DataType) -> bool {
+    match dt {
+        DataType::Boolean
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float16
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Decimal128(..)
+        | DataType::Decimal256(..)
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Timestamp(..)
+        | DataType::Duration(_)
+        | DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_) => true,
+        DataType::Dictionary(_, value) => is_row_sortable_type(value),
+        _ => false,
+    }
+}
+
+/// Whether a sort by `columns` sorts by exactly those columns of `schema`: each names one, of
+/// a type that sorts, with no space around it, which a sort entry drops
+/// ([`util::stream_utils::build_lex_ordering`]).
+fn sorts_by_named_columns(schema: &arrow_schema::Schema, columns: &[String]) -> bool {
+    !columns.is_empty()
+        && columns.iter().all(|name| {
+            name.trim() == name
+                && schema
+                    .field_with_name(name)
+                    .is_ok_and(|field| is_row_sortable_type(field.data_type()))
+        })
+}
 
 /// The columns a scan filtering on one of them reads fewer files for in `layout`: the first
 /// of a sort, each of a curve's.
@@ -31035,45 +31088,6 @@ impl CayenneTableProvider {
     /// table, so an inference-derived key can be *equal* to
     /// `context.sort_columns()` while meaning something entirely different.
     fn effective_rewrite_layout(&self) -> RewriteLayout {
-        // Auto-observed columns feed a `SortExec` row-format merge whose
-        // `RowConverter` rejects `Map`/`Union`/nested types (e.g. a `Map` recorded
-        // from an `attrs['k'] = ...` filter). Restrict inferred layouts to scalar
-        // types the merge can encode so a hot unsortable column can't wedge every
-        // rewrite; explicit `sort_columns` remain the operator's responsibility.
-        fn is_row_sortable_type(dt: &DataType) -> bool {
-            match dt {
-                DataType::Boolean
-                | DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64
-                | DataType::Float16
-                | DataType::Float32
-                | DataType::Float64
-                | DataType::Decimal128(..)
-                | DataType::Decimal256(..)
-                | DataType::Date32
-                | DataType::Date64
-                | DataType::Time32(_)
-                | DataType::Time64(_)
-                | DataType::Timestamp(..)
-                | DataType::Duration(_)
-                | DataType::Utf8
-                | DataType::LargeUtf8
-                | DataType::Utf8View
-                | DataType::Binary
-                | DataType::LargeBinary
-                | DataType::BinaryView
-                | DataType::FixedSizeBinary(_) => true,
-                DataType::Dictionary(_, value) => is_row_sortable_type(value),
-                _ => false,
-            }
-        }
-
         // Rung 1: an explicit operator sort order wins outright.
         if self.context.sort_columns_are_authoritative() {
             return RewriteLayout::configured(self.context.sort_columns().to_vec());
@@ -32751,32 +32765,40 @@ impl CayenneTableProvider {
     }
 
     /// The order that writes rows in `layout`; `None` when the table's schema no longer
-    /// has a column of it, or no longer clusters by one.
+    /// has a column of it, or no longer sorts or clusters by one.
     fn rewrite_order_of(&self, layout: &FileLayout) -> Option<RewriteOrder> {
         let schema = self.table_schema();
-        let indices: Option<Vec<usize>> = layout
-            .columns
-            .iter()
-            .map(|name| schema.index_of(name).ok())
-            .collect();
-        let indices = indices.filter(|indices| !indices.is_empty())?;
         match layout.order {
-            FileOrder::Sort => Some(RewriteOrder::Sorted(layout.columns.clone())),
-            FileOrder::Hilbert => (indices.len() > 1
-                && indices.iter().all(|index| {
-                    super::clustering::is_clusterable(schema.field(*index).data_type())
-                }))
-            .then_some(RewriteOrder::Curve(indices)),
+            FileOrder::Sort => sorts_by_named_columns(&schema, &layout.columns)
+                .then(|| RewriteOrder::Sorted(layout.columns.clone())),
+            FileOrder::Hilbert => {
+                let indices: Vec<usize> = layout
+                    .columns
+                    .iter()
+                    .map(|name| schema.index_of(name).ok())
+                    .collect::<Option<_>>()?;
+                (indices.len() > 1
+                    && indices.iter().all(|index| {
+                        super::clustering::is_clusterable(schema.field(*index).data_type())
+                    }))
+                .then_some(RewriteOrder::Curve(indices))
+            }
         }
     }
 
-    /// `order` as the files written in it record it; `None` for rows in no order.
+    /// `order` as the files written in it record it; `None` for rows in no order, and for a
+    /// sort that would not be by the columns it names ([`sorts_by_named_columns`]).
     fn file_layout_of(&self, order: &RewriteOrder) -> Option<FileLayout> {
         let schema = self.table_schema();
         let name = |index: &usize| Some(schema.fields().get(*index)?.name().clone());
         let (columns, order) = match order {
             RewriteOrder::Unordered => return None,
-            RewriteOrder::Sorted(columns) => (columns.clone(), FileOrder::Sort),
+            RewriteOrder::Sorted(columns) => {
+                if !sorts_by_named_columns(&schema, columns) {
+                    return None;
+                }
+                (columns.clone(), FileOrder::Sort)
+            }
             RewriteOrder::Column(index) => (vec![name(index)?], FileOrder::Sort),
             RewriteOrder::Curve(indices) => (
                 indices.iter().map(name).collect::<Option<Vec<_>>>()?,
@@ -32813,7 +32835,8 @@ impl CayenneTableProvider {
             table
                 .filter(|table| {
                     !table.covers_table
-                        && table.layout.columns != self.context.inferred_sort_columns()
+                        && (table.layout.order != FileOrder::Sort
+                            || table.layout.columns != self.context.inferred_sort_columns())
                 })
                 .map(|table| table.layout)
         }))

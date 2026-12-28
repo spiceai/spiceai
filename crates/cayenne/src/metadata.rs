@@ -2488,7 +2488,7 @@ pub struct SnapshotFile {
 }
 
 /// The order a compaction wrote a data file's rows in.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileLayout {
     /// The columns, in order of precedence for a sort.
     pub columns: Vec<String>,
@@ -2497,7 +2497,7 @@ pub struct FileLayout {
 }
 
 /// How a [`FileLayout`] orders rows by its columns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FileOrder {
     /// Lexicographic by the columns.
     Sort,

@@ -4379,12 +4379,8 @@ async fn a_layout_outlives_a_restart() {
         reopened.last_small_file_compact_path(),
         LastSmallFileCompactPath::Subset
     );
-    let layouts = recorded_layouts(&reopened).await;
-    assert!(
-        layouts.iter().all(|layout| *layout == Some(sorted_by("v"))),
-        "a merge: {layouts:?}"
-    );
-    assert_eq!(sorted_rows(&reopened).await, rows);
+    assert_eq!(recorded_layouts(&reopened).await, [Some(sorted_by("v"))]);
+    assert_eq!(stored_rows(&reopened).await, by_v(&rows), "a merge");
 
     assert!(reopened.force_full_compaction().await.expect("rewrite"));
     assert_eq!(recorded_layouts(&reopened).await, [Some(sorted_by("v"))]);
@@ -4489,6 +4485,109 @@ async fn a_table_with_key_deletes_pending_is_laid_out_in_place() {
     reads_the_same_until_folded(&placed, &expected).await;
 }
 
+/// Lays out `placed`, whose key deletes are pending, in place, with `during` run once the
+/// pass has encoded, and requires that it reads `expected` then and after a reopen.
+async fn lays_out_beside_deletes(
+    placed: &Placed,
+    during: impl FnOnce(CayenneTableProvider) -> futures::future::BoxFuture<'static, ()>
+    + Send
+    + Sync
+    + 'static,
+    expected: &[(i64, i64)],
+) {
+    let provider = &placed.provider;
+    assert!(provider.has_pending_deletions(), "premise");
+    filter_on(provider, "v", 1);
+    let source = provider.get_current_snapshot_id();
+    assert!(small_file_pass(provider, during).await, "commits");
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    assert_eq!(sorted_rows(provider).await, expected);
+    assert_eq!(
+        count_star(provider).await,
+        i64::try_from(expected.len()).expect("fits")
+    );
+    let reopened = placed.reopen().await;
+    assert_eq!(sorted_rows(&reopened).await, expected, "after a reopen");
+    // Folds the protected snapshots and drops the tombstones, where there is a row to write.
+    reopened.force_full_compaction().await.expect("rewrite");
+    assert_eq!(sorted_rows(&reopened).await, expected, "after a rewrite");
+    let again = placed.reopen().await;
+    assert_eq!(sorted_rows(&again).await, expected, "and a reopen of it");
+}
+
+async fn inferred_sort_table(name: &'static str) -> Placed {
+    Placed::seeded_with(
+        name,
+        Shape {
+            inferred_sort: true,
+            ..Shape::default()
+        },
+    )
+    .await
+}
+
+async fn delete_ids(provider: &CayenneTableProvider, ids: std::ops::Range<i64>) {
+    let id = || datafusion::prelude::col("id");
+    let filter = id()
+        .gt_eq(datafusion::prelude::lit(ids.start))
+        .and(id().lt(datafusion::prelude::lit(ids.end)));
+    try_delete(provider, filter).await.expect("delete");
+}
+
+/// Keys written and deleted before a layout pass and again while it encodes keep their last
+/// write: an upsert over an upsert, a delete, an upsert then a delete, and a delete then an
+/// upsert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layout_pass_keeps_the_last_write_of_each_key() {
+    let placed = inferred_sort_table("layout_last_write").await;
+    let provider = &placed.provider;
+    upsert_row(provider, 5, 5_000).await;
+    upsert_row(provider, 6, 6_000).await;
+    delete_ids(provider, 7..8).await;
+    delete_ids(provider, 8..9).await;
+    let during = |racer: CayenneTableProvider| -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async move {
+            upsert_row(&racer, 5, 5_001).await;
+            delete_ids(&racer, 6..7).await;
+            upsert_row(&racer, 7, 7_001).await;
+            delete_ids(&racer, 9..10).await;
+            upsert_row(&racer, 10, 10_001).await;
+            delete_ids(&racer, 10..11).await;
+        })
+    };
+    let expected: Vec<_> = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE)
+        .into_iter()
+        .filter(|(id, _)| ![6, 8, 9, 10].contains(id))
+        .map(|(id, v)| match id {
+            5 => (id, 5_001),
+            7 => (id, 7_001),
+            _ => (id, v),
+        })
+        .collect();
+    lays_out_beside_deletes(&placed, during, &expected).await;
+}
+
+/// A layout pass over files whose rows are all deleted, before it reads them or while it
+/// encodes, brings none back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layout_pass_brings_back_no_row_of_a_table_deleted_whole() {
+    let every_id = 0..SEEDED_WRITES * ROWS_PER_WRITE;
+    let placed = inferred_sort_table("layout_deleted_before").await;
+    delete_ids(&placed.provider, every_id.clone()).await;
+    lays_out_beside_deletes(&placed, |_| Box::pin(async {}), &[]).await;
+
+    let placed = inferred_sort_table("layout_deleted_during").await;
+    delete_ids(&placed.provider, 0..1).await;
+    let during = move |racer: CayenneTableProvider| -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async move { delete_ids(&racer, every_id).await })
+    };
+    lays_out_beside_deletes(&placed, during, &[]).await;
+}
+
 /// A layout is replaced only by one that prunes on a column it does not: a sort prunes on
 /// its first column, a curve on all of its columns.
 #[test]
@@ -4573,4 +4672,36 @@ fn a_tables_layout_is_the_one_most_bytes_are_in() {
         layout("a", true)
     );
     assert_eq!(of(&[(Some("b"), 5), (Some("a"), 5)]), layout("a", true));
+    let curve = || FileLayout {
+        order: FileOrder::Hilbert,
+        ..sorted_by("a")
+    };
+    // A hash map's order differs from one map to the next, so one try could pass by luck.
+    for _ in 0..32 {
+        let tied = [(Some(curve()), 5), (Some(sorted_by("a")), 5)];
+        assert_eq!(table_layout_of(tied.into_iter()), layout("a", true));
+    }
+}
+
+/// A sort records its columns only where it sorts by them: a sort entry drops the space
+/// around a name, a column may be gone, and some types do not sort.
+#[test]
+fn a_sort_by_other_columns_than_it_names_is_not_a_layout() {
+    let map = DataType::Struct(vec![Field::new("k", DataType::Int64, true)].into());
+    let schema = Schema::new(vec![
+        Field::new("v", DataType::Int64, true),
+        Field::new(" v ", DataType::Int64, true),
+        Field::new("Attrs", map, true),
+    ]);
+    let sorts = |columns: &[&str]| {
+        let columns: Vec<String> = columns.iter().map(ToString::to_string).collect();
+        sorts_by_named_columns(&schema, &columns)
+    };
+    assert!(sorts(&["v"]));
+    assert!(!sorts(&[" v "]), "sorts by `v`");
+    assert!(!sorts(&["v", "gone"]));
+    assert!(!sorts(&["V"]), "names are case-sensitive");
+    assert!(!sorts(&["v DESC"]));
+    assert!(!sorts(&["Attrs"]));
+    assert!(!sorts(&[]));
 }
