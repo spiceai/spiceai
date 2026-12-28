@@ -867,8 +867,9 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
 - **Live files,** keyed by (snapshot, path): path, rows, bytes, min/max `seq`,
   digest, optional ETag from the write, the footer statistics its writer
   recorded, and the order a compaction wrote it in ([Compaction in
-  place](#compaction-in-place)) (`FileEntry`). Reads use `If-Match` when the ETag is present, except
-  on read-only copies or with `cayenne_integrity_checksums: false`.
+  place](#compaction-in-place)) (`FileEntry`). Reads use `If-Match` when the
+  ETag is present, except on read-only copies or with
+  `cayenne_integrity_checksums: false`.
   `AddFiles` adds them under a snapshot, `RemoveFiles` removes a snapshot's
   files, and `ReplaceFiles` swaps a compaction's inputs for its outputs in the
   current snapshot ([Compaction in place](#compaction-in-place)). A file's
@@ -1670,8 +1671,9 @@ its key tombstones and position deletes cannot be retired apart.
 
 **Which pass runs.** The small-file pass rewrites the files it picked, in place, and
 takes the full rewrite only for a table with `cayenne_cluster_by`, for a table sorted
-by inferred columns that has no primary key, for a keyed table with position deletes, and for a pick of every file of a keyed table while key
-deletes are pending: the full rewrite encodes the same rows and drops those deletes.
+by inferred columns that has no primary key, for a keyed table with position deletes,
+and for a pick of every file of a keyed table while key deletes are pending: the full
+rewrite encodes the same rows and drops those deletes.
 The full rewrite also runs on its own trigger, to drop the key deletes of rows in the
 current snapshot, which no bake reaches and no pass in place frees: once their vectors
 pile up, or once they hold more than a quarter of the query memory pool. On a

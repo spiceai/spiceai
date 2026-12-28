@@ -451,7 +451,7 @@ mod tests {
             };
         }
         let messages = messages![
-            ObjRef FileEntry PartitionValues PartitionField SetPartitionSpec RecordedStats
+            ObjRef FileEntry FileLayout PartitionValues PartitionField SetPartitionSpec RecordedStats
             DictionaryColumns DictionaryColumn DvEntry InlineDeletes ColdEntry PkSeq CreateTable
             TableRef SetSchema SetConfig SetCurrentSnapshot AdvanceSeq AddFiles RemoveBySnapshot
             FileKeys SnapshotDelta SeqRange SeqRangeException SetGroup RemoveGroups RetiredFiles
