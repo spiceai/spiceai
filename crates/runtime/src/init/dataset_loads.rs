@@ -48,6 +48,7 @@ use std::{
     sync::Arc,
 };
 
+use app::App;
 use datafusion::common::{ResolvedTableReference, TableReference};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
@@ -68,8 +69,9 @@ pub(crate) struct DatasetLoads {
     /// Datasets the Spicepod change being applied loads again or removes, until
     /// its app is installed ([`DatasetLoads::is_changing`]).
     changing: parking_lot::Mutex<HashSet<ResolvedTableReference>>,
-    /// How many Spicepod changes have begun ([`DatasetLoads::changes`]).
-    changes: std::sync::atomic::AtomicU64,
+    /// The app with the definition that stands for each dataset whose installed one was
+    /// refused ([`DatasetLoads::stands`]).
+    standing: parking_lot::Mutex<HashMap<ResolvedTableReference, Arc<App>>>,
 }
 
 /// A Spicepod change being applied, from [`DatasetLoads::begin_change`] until its
@@ -90,7 +92,7 @@ impl Default for DatasetLoads {
             refused: parking_lot::Mutex::new(HashSet::new()),
             rejected: parking_lot::Mutex::new(HashSet::new()),
             changing: parking_lot::Mutex::new(HashSet::new()),
-            changes: std::sync::atomic::AtomicU64::new(0),
+            standing: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 }
@@ -255,14 +257,32 @@ impl DatasetLoads {
     /// Starts applying a Spicepod change. The caller holds the runtime's apply
     /// lock, and drops this once the change's app is installed.
     pub(crate) fn begin_change(self: &Arc<Self>) -> DatasetChange {
-        self.changes
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         DatasetChange(Arc::clone(self))
     }
 
-    /// How many Spicepod changes have begun, which tells one from the next.
-    pub(crate) fn changes(&self) -> u64 {
-        self.changes.load(std::sync::atomic::Ordering::SeqCst)
+    /// Records that a Spicepod change to `name` was refused, so the definition `app` has
+    /// for it stands, unless an earlier one already does.
+    pub(crate) fn stands(&self, name: &TableReference, app: &Arc<App>) {
+        self.standing
+            .lock()
+            .entry(resolve_table_reference(name.clone()))
+            .or_insert_with(|| Arc::clone(app));
+    }
+
+    /// Records that a Spicepod change replaces the definition of `name` or removes it.
+    pub(crate) fn replaced(&self, name: &TableReference) {
+        self.standing
+            .lock()
+            .remove(&resolve_table_reference(name.clone()));
+    }
+
+    /// The app with the definition that stands for `name`, if the installed one was
+    /// refused ([`Self::stands`]).
+    pub(crate) fn standing(&self, name: &TableReference) -> Option<Arc<App>> {
+        self.standing
+            .lock()
+            .get(&resolve_table_reference(name.clone()))
+            .cloned()
     }
 
     /// Notes that the Spicepod change being applied replaces or removes the table of

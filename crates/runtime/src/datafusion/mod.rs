@@ -4576,15 +4576,14 @@ impl DataFusion {
         &self,
         name: &TableReference,
     ) -> AcceleratorBootstrap {
-        self.own_bootstrap(name, BootstrapOwner::default())
-    }
-
-    /// Registers `owner` for `name`, or revokes it if there is a live one.
-    fn own_bootstrap(&self, name: &TableReference, owner: BootstrapOwner) -> AcceleratorBootstrap {
-        let owner = Arc::new(owner);
+        let owner = Arc::new(BootstrapOwner::default());
         let mut owners = self.bootstrap_owners.lock();
         let resolved = resolve_table_reference(name.clone());
-        if owners.get(&resolved).and_then(Weak::upgrade).is_some() {
+        let live = owners.get(&resolved).and_then(Weak::upgrade);
+        if let Some(claim) = live.as_ref().filter(|live| live.claim) {
+            // A Spicepod change takes the dataset from its full reload.
+            claim.revoke();
+        } else if live.is_some() {
             owner.revoke();
             return AcceleratorBootstrap {
                 owner: Some(owner),
@@ -4640,11 +4639,14 @@ impl DataFusion {
     /// the reload's source. A table built with a revoked claim is refused by the
     /// synchronous step that would publish it, so the claim is compared and the table
     /// registered as one.
-    pub(crate) async fn claim_for_reload(
+    pub(crate) async fn claim_for_reload<Wanted>(
         &self,
         name: &TableReference,
-        wanted: impl Future<Output = bool>,
-    ) -> Result<Option<AcceleratorBootstrap>> {
+        wanted: impl Fn() -> Wanted,
+    ) -> Result<Option<AcceleratorBootstrap>>
+    where
+        Wanted: Future<Output = bool>,
+    {
         let drained = UnableToDrainChangesSnafu {
             dataset_name: name.to_string(),
         };
@@ -4653,14 +4655,34 @@ impl DataFusion {
             return Ok(None);
         };
         let mut permit = permit.context(drained.clone())?;
-        let owner = BootstrapOwner {
+        // Its bootstrap was used, as the permit is free, unless a load is still to use it,
+        // which is then not `wanted`.
+        let resolved = resolve_table_reference(name.clone());
+        let used = self.bootstrap_owners.lock().get(&resolved).cloned();
+        if !wanted().await {
+            return Ok(None);
+        }
+        let claim = Arc::new(BootstrapOwner {
             claim: true,
             ..BootstrapOwner::default()
+        });
+        {
+            let mut owners = self.bootstrap_owners.lock();
+            if let Some(owner) = owners.get(&resolved).and_then(Weak::upgrade) {
+                if !used.is_some_and(|used| std::ptr::eq(used.as_ptr(), Arc::as_ptr(&owner))) {
+                    return Ok(None);
+                }
+                owner.revoke();
+            }
+            owners.insert(resolved, Arc::downgrade(&claim));
+        }
+        let claim = AcceleratorBootstrap {
+            owner: Some(claim),
+            unowned: BootstrapStatus::None,
         };
-        let claim = self.own_bootstrap(name, owner);
-        // Asked only now: a change that began before the claim could be revoked is
-        // seen by `wanted`, and one that begins after it revokes it.
-        if claim.is_revoked() || !wanted.await || claim.is_revoked() {
+        // Asked again: a change that began before the claim could be revoked is seen by
+        // `wanted`, and one that begins after it revokes it.
+        if !wanted().await || claim.is_revoked() {
             return Ok(None);
         }
         permit.drain_previous().await.context(drained.clone())?;
