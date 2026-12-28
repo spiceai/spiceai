@@ -17,6 +17,7 @@ limitations under the License.
 //! The non-null values of a decoded array, and their hashes.
 
 use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+use vortex::array::buffer::BufferHandle;
 use vortex::array::{ArrayRef, Canonical, ExecutionCtx, IntoArray as _, match_each_integer_ptype};
 use vortex::error::{VortexResult, vortex_bail};
 use vortex::mask::Mask;
@@ -51,7 +52,7 @@ pub(crate) fn for_each_value(
     let buffers: Vec<_> = array
         .data_buffers()
         .iter()
-        .map(|buffer| buffer.as_host())
+        .map(BufferHandle::as_host)
         .collect();
     for (row, view) in array.views().iter().enumerate() {
         if !valid.value(row) {

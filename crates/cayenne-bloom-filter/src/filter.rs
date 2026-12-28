@@ -60,12 +60,7 @@ fn mask(hash: u64) -> Block {
 
 /// The block a hash is in, of `blocks`, which fit in a `u32`.
 fn block_index(hash: u64, blocks: usize) -> usize {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a product of two 32-bit numbers shifted right by 32 bits fits 32 bits"
-    )]
-    let index = (((hash >> 32) * blocks as u64) >> 32) as usize;
-    index
+    (((hash >> 32) * blocks as u64) >> 32) as usize
 }
 
 /// A filter being built.
@@ -211,7 +206,10 @@ mod tests {
         let mut ours = Filter::empty(BLOCKS);
         let mut parquets = Sbbf::new(&vec![0; BLOCKS.get() as usize * BLOCK_BYTES]);
         for i in 0..2_000_i64 {
-            let text = format!("{:032x}", i.wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as i64));
+            let text = format!(
+                "{:032x}",
+                i.wrapping_mul(0x9e37_79b9_7f4a_7c15_u64.cast_signed())
+            );
             let narrow = i32::try_from(i).expect("small") - 1_000;
             ours.insert_hash(hash_of(&Scalar::utf8(text.as_str(), NonNullable)));
             ours.insert_hash(hash_of(&Scalar::primitive(i << 33, NonNullable)));
@@ -250,7 +248,7 @@ mod tests {
     fn a_stored_filter_of_another_size_is_an_error() {
         assert!(!may_hold_any(&[], BLOCKS, &[1]).expect("no values"));
         for bytes in [31, 32, 255 * BLOCK_BYTES, 256 * BLOCK_BYTES + 1] {
-            assert!(may_hold_any(&vec![u8::MAX; bytes], BLOCKS, &[1]).is_err());
+            may_hold_any(&vec![u8::MAX; bytes], BLOCKS, &[1]).expect_err("another size");
         }
     }
 }

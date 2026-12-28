@@ -22,6 +22,7 @@ limitations under the License.
     reason = "a test helper fails the test it is called from"
 )]
 
+use std::future::ready;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -75,7 +76,7 @@ fn column(name: &str, rows: usize) -> ArrayRef {
         "id" => VarBinViewArray::from_iter_str(rows.map(|row| format!("{:032x}", mix(row))))
             .into_array(),
         "sparse_id" => VarBinViewArray::from_iter_nullable_str(
-            rows.map(|row| (row % 3 != 0).then(|| format!("{:016x}", mix(row)))),
+            rows.map(|row| (!row.is_multiple_of(3)).then(|| format!("{:016x}", mix(row)))),
         )
         .into_array(),
         "bytes" => {
@@ -83,7 +84,7 @@ fn column(name: &str, rows: usize) -> ArrayRef {
         }
         "unsigned" => PrimitiveArray::from_iter(rows.map(mix)).into_array(),
         "signed" => PrimitiveArray::from_option_iter(
-            rows.map(|row| (row % 5 != 0).then(|| mix(row).cast_signed())),
+            rows.map(|row| (!row.is_multiple_of(5)).then(|| mix(row).cast_signed())),
         )
         .into_array(),
         "narrow" => PrimitiveArray::from_iter(rows.map(|row| {
@@ -106,13 +107,32 @@ fn column(name: &str, rows: usize) -> ArrayRef {
             let trace = |row: usize| (row / 400) * 20 + row % 20;
             VarBinViewArray::from_iter_str(rows.map(|row| id(trace(row)))).into_array()
         }
+        "busy_trace" => {
+            VarBinViewArray::from_iter_str(rows.map(|row| id(busy_trace(row)))).into_array()
+        }
+        "mostly_empty" => VarBinViewArray::from_iter_str(rows.map(|row| {
+            if row.is_multiple_of(3) {
+                id(row)
+            } else {
+                String::new()
+            }
+        }))
+        .into_array(),
+        "braced" => {
+            VarBinViewArray::from_iter_str(rows.map(|row| format!("{{{:032x}}}", mix(row))))
+                .into_array()
+        }
+        "tagged" => VarBinViewArray::from_iter_bin(
+            rows.map(|row| [&b"[\""[..], &mix(row).to_be_bytes()].concat()),
+        )
+        .into_array(),
         "user" => PrimitiveArray::from_iter(rows.map(|row| random(row) % 50_000)).into_array(),
         "pod_of_run" => VarBinViewArray::from_iter_str(
             rows.map(|row| format!("pod-{}", mix(row / 1_000) % 500)),
         )
         .into_array(),
         "late" => PrimitiveArray::from_iter(
-            rows.map(|row| (row / 8 - if row % 200 == 0 { row / 16 } else { 0 }) as u64),
+            rows.map(|row| (row / 8 - if row.is_multiple_of(200) { row / 16 } else { 0 }) as u64),
         )
         .into_array(),
         "document" => {
@@ -128,6 +148,13 @@ fn column(name: &str, rows: usize) -> ArrayRef {
         }
         other => panic!("no column '{other}'"),
     }
+}
+
+/// The trace of `row` when 1,000 are open at a time, each of about 20 rows.
+fn busy_trace(row: usize) -> usize {
+    let slot = usize::try_from(random(row) % 1_000).expect("small");
+    // Each slot starts its next trace every 20,000 rows, at a row of its own.
+    slot + 1_000 * ((row + slot * 20) / 20_000)
 }
 
 /// A file of `rows` rows of `names`, with filters for the columns that call for them.
@@ -242,7 +269,16 @@ async fn filters_are_written_for_the_columns_worth_one() {
     let session = session();
     let filtered = [
         &FILTERED[..],
-        &["trace", "long_trace", "scattered_trace", "user"],
+        &[
+            "trace",
+            "long_trace",
+            "scattered_trace",
+            "busy_trace",
+            "mostly_empty",
+            "braced",
+            "tagged",
+            "user",
+        ],
     ]
     .concat();
     let not = [
@@ -267,15 +303,52 @@ async fn filters_are_written_for_the_columns_worth_one() {
     assert_eq!(filtered_columns(&session, &file), ["bytes"]);
 }
 
+/// A column whose first segment of filters shows that the same values are in every zone
+/// has none, and is stored as one without filters is. One whose values come and go over
+/// a few zones has them.
+#[tokio::test]
+async fn a_long_column_is_judged_by_its_first_segment_of_zones() {
+    let session = session();
+    let rows = 40 * ZONE_ROWS + 7;
+    let names = ["few", "busy_trace", "ordered"];
+    let file = file_of(&session, &names, rows).await;
+    assert_eq!(filtered_columns(&session, &file), ["busy_trace"]);
+
+    let few = ["few", "ordered"];
+    let table = StructArray::from_fields(&few.map(|name| (name, column(name, rows))))
+        .expect("columns of one length");
+    assert_eq!(
+        file_of(&session, &few, rows).await,
+        write(&session, table, &["few"]).await
+    );
+
+    let last = busy_trace(rows - 1);
+    let expected: Vec<u64> = (0..rows)
+        .filter(|&row| busy_trace(row) == last)
+        .map(|row| row as u64)
+        .collect();
+    let lookup = eq(get_item("busy_trace", root()), lit(id(last)));
+    let (found, zones) = scan(&session, &file, &lookup).await;
+    assert_eq!(found, expected);
+    assert!(zones <= 8, "{zones} of 41 zones left");
+
+    let pod = eq(get_item("few", root()), lit("pod-7"));
+    let expected: Vec<u64> = (0..rows)
+        .filter(|&row| random(row) % 500 == 7)
+        .map(|row| row as u64)
+        .collect();
+    assert_eq!(scan(&session, &file, &pod).await.0, expected);
+}
+
 /// The value of `row` in a filtered column as Parquet's plain encoding.
 fn plain(name: &str, row: usize) -> Option<Vec<u8>> {
     let value = mix(row);
     match name {
         "id" => Some(format!("{value:032x}").into_bytes()),
-        "sparse_id" => (row % 3 != 0).then(|| format!("{value:016x}").into_bytes()),
+        "sparse_id" => (!row.is_multiple_of(3)).then(|| format!("{value:016x}").into_bytes()),
         "bytes" => Some(value.to_be_bytes().to_vec()),
         "unsigned" => Some(value.to_le_bytes().to_vec()),
-        "signed" => (row % 5 != 0).then(|| value.to_le_bytes().to_vec()),
+        "signed" => (!row.is_multiple_of(5)).then(|| value.to_le_bytes().to_vec()),
         "narrow" => Some(value.to_be_bytes()[..4].to_vec()),
         other => panic!("column '{other}' is not filtered"),
     }
@@ -542,20 +615,20 @@ async fn a_column_is_judged_by_its_first_zone_with_values() {
 struct Written(Arc<Mutex<Vec<u8>>>);
 
 impl VortexWrite for Written {
-    async fn write_all<B: IoBuf>(&mut self, buffer: B) -> std::io::Result<B> {
+    fn write_all<B: IoBuf>(&mut self, buffer: B) -> impl Future<Output = std::io::Result<B>> {
         self.0
             .lock()
             .expect("lock")
             .extend_from_slice(buffer.as_slice());
-        Ok(buffer)
+        ready(Ok(buffer))
     }
 
-    async fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+    fn flush(&mut self) -> impl Future<Output = std::io::Result<()>> {
+        ready(Ok(()))
     }
 
-    async fn shutdown(&mut self) -> std::io::Result<()> {
-        Ok(())
+    fn shutdown(&mut self) -> impl Future<Output = std::io::Result<()>> {
+        ready(Ok(()))
     }
 }
 
@@ -700,8 +773,8 @@ async fn only_the_filters_a_lookup_needs_are_read() {
         .open_options()
         .open_buffer(file_of(&session, &["id", "ordered"], rows).await)
         .expect("open");
-    let column = file.footer().layout().children().expect("columns")[0].clone();
-    let filters = column.children().expect("data and filters")[1].clone();
+    let column = &file.footer().layout().children().expect("columns")[0];
+    let filters = &column.children().expect("data and filters")[1];
     let segments: Vec<SegmentId> = filters
         .children()
         .expect("chunks")
