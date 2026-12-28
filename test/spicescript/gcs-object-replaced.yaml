@@ -58,7 +58,7 @@ sources:
 
             def do_GET(self):
                 url = urlparse(self.path)
-                query = parse_qs(url.query)
+                query = parse_qs(url.query, keep_blank_values=True)
                 bucket = url.path.split("/")[1]
                 with lock:
                     state = buckets.setdefault(bucket, {"file": 0, "reads_left": None, "refused": 0})
