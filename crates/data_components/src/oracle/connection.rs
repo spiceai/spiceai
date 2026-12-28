@@ -31,8 +31,8 @@ pub struct OracleConnectionPool {
     last_error: LastConnectionError,
 }
 
-/// The reason the pool last failed to connect, unless it has connected since. The pool retries a
-/// failed connection until the caller's wait ends, and then reports only that the wait timed out.
+/// The pool's last connection error, for any caller, unless it has opened a connection since. The
+/// pool retries until the caller's wait ends, and then reports only that the wait timed out.
 #[derive(Debug, Clone, Default)]
 struct LastConnectionError(Arc<Mutex<Option<(Instant, String)>>>);
 
@@ -283,7 +283,7 @@ mod tests {
         )));
         assert_eq!(
             last_error.explain(started, RunError::TimedOut).to_string(),
-            "Failed to connect to the Oracle server within 30 seconds. Check that the server is running and that the connection parameters are correct. For details, visit: https://spiceai.org/docs/components/data-connectors/oracle. The last attempt failed: ORA-12541: Cannot connect. Help: https://docs.oracle.com/error-help/db/ora-12541/"
+            "Failed to connect to the Oracle server within 30 seconds. Check that the server is running and that the connection parameters are correct. For details, visit: https://spiceai.org/docs/components/data-connectors/oracle. The last connection error in that time: ORA-12541: Cannot connect. Help: https://docs.oracle.com/error-help/db/ora-12541/"
         );
 
         let later = Instant::now() + Duration::from_secs(1);

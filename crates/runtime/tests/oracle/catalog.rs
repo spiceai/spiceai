@@ -315,7 +315,8 @@ async fn outage_failures(rt: &Runtime, relay: &Relay) -> Vec<String> {
         Err(e)
             if e.to_string()
                 .contains("Failed to connect to the Oracle server within 30 seconds")
-                && e.to_string().contains("The last attempt failed: ORA-") => {}
+                && e.to_string()
+                    .contains("The last connection error in that time: ORA-") => {}
         other => failures.push(format!("a query during an outage gave {other:?}")),
     }
     failures.extend(
