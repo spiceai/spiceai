@@ -289,6 +289,7 @@ impl MetadataCatalog for Domain {
             options,
             uuid::Uuid::now_v7().to_string(),
             uuid::Uuid::now_v7().to_string(),
+            false,
         )
         .await
     }
@@ -818,7 +819,16 @@ impl MetadataCatalog for Domain {
                 data.sequence_number,
             ));
         }
-        batch.extend(actions::add_delete_files(table_id, delete_files));
+        // The clear removes every vector the table has; the new ones get their ids
+        // here, as the writer leaves them without one.
+        let removed: Vec<String> = inner
+            .table(table_id)?
+            .delete_files
+            .keys()
+            .cloned()
+            .collect();
+        let (_, added) = inner.delete_batch_after_removal(delete_files, &removed)?;
+        batch.extend(added);
         // After the clear, which removes the replaced rows' record.
         batch.extend(statistics);
         inner.commit(batch).await

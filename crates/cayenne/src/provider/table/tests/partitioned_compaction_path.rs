@@ -162,12 +162,11 @@ async fn keyed_table_of(
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let native = open_catalog(&bucket).await;
     native.init().await.expect("init the catalog");
-    let data_prefix = format!(
-        "{}/{}/data",
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
         native.datasets_prefix(),
         new_dataset_folder(name)
     );
-    let data_url = format!("s3://bucket/{data_prefix}");
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
     let ctx = SessionContext::new();
     let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
@@ -206,6 +205,11 @@ async fn keyed_table_of(
         })
         .await
         .expect("create the table");
+    let data_url = provider.table_path_str().to_string();
+    let data_prefix = data_url
+        .strip_prefix("s3://bucket/")
+        .expect("the data url is in the bucket")
+        .to_string();
     Table {
         name: name.to_string(),
         provider,
@@ -1151,4 +1155,72 @@ async fn a_key_larger_than_a_merge_groups_share_is_cut_into_parts() {
         expected,
         "every row once"
     );
+}
+
+/// A file that merges wrote back and that sits out picks counts for nothing in
+/// its key: the file beside it is a lone file, so the pass takes the other key's
+/// files alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_written_back_leaves_its_neighbour_a_lone_file_of_the_key() {
+    /// Rows of each key in a write, at 24 bytes a row one file of the Mid tier.
+    const ROWS: i64 = 15_000;
+    let table = keyed_table_of(
+        "written_back_keyed",
+        Layout::Unordered,
+        Rows::AppendOnly,
+        DeletionMode::Key,
+        schema(),
+        2,
+    )
+    .await;
+    let provider = &table.provider;
+    let held = provider.hold_compaction().await;
+    for write in 0..3 {
+        let ids: Vec<i64> = (write * 2 * ROWS..(write + 1) * 2 * ROWS).collect();
+        insert_batch(provider, rows(&ids)).await;
+    }
+    let snapshot = provider.get_current_snapshot_id();
+    let files = provider
+        .list_snapshot_files_with_sizes(&snapshot)
+        .await
+        .expect("list the files");
+    let cfg = crate::provider::compaction::CompactionPickerConfig::new(2, 8, 1 << 20);
+    let tags = provider
+        .snapshot_file_partition_tags(&snapshot)
+        .await
+        .expect("the files' keys");
+    let (first, second): (Vec<&str>, Vec<&str>) = files
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .partition(|name| tags[*name] == tags[&files[0].0]);
+    let mid = super::super::mid_file_names(&files, &cfg.tiers);
+    assert_eq!(
+        (first.len(), second.len(), mid.len()),
+        (3, 3, 6),
+        "{files:?}"
+    );
+
+    let pick = async |offered: &[(String, u64)]| {
+        let (_, candidate) = provider
+            .small_file_merge_set(&snapshot, offered, &cfg)
+            .await
+            .expect("pick")
+            .expect("a key's files qualify");
+        let mut paths: Vec<String> = candidate.paths.iter().map(ToString::to_string).collect();
+        paths.sort_unstable();
+        paths
+    };
+    assert_eq!(
+        pick(&files).await.len(),
+        6,
+        "without a wait both keys merge"
+    );
+    provider.returned_files.lock().record_merge(
+        [("read", (1, 1)), ("too", (2, 2))],
+        [(first[0], (1, 1)), (first[1], (2, 2))],
+    );
+    let offered = provider.files_offered_to_pick(&files, &mid);
+    assert_eq!(offered.len(), 4);
+    assert_eq!(pick(&offered).await, second);
+    drop(held);
 }

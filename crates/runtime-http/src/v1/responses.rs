@@ -22,7 +22,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 use tracing::{Instrument, Span};
 
-use llms::responses::Responses;
+use llms::responses::{Responses, stream_event_failure};
 use model_capabilities::Refusal;
 use runtime::{Runtime, status::RuntimeStatus};
 
@@ -368,6 +368,9 @@ async fn create_response_sse_response(
                 if let Some(msg) = strm.next().instrument(span.clone()).await {
                     match msg {
                         Ok(response_event) => {
+                            if let Some(reason) = stream_event_failure(&response_event) {
+                                tracing::error!(target: "task_history", parent: &span, "{reason}");
+                            }
                             let should_break = match &response_event {
                                 ResponseStreamEvent::ResponseOutputTextDelta(delta) => {
                                     captured_output.push_str(&delta.delta);
@@ -411,6 +414,7 @@ async fn create_response_sse_response(
                             }
                         }
                         Err(e) => {
+                            tracing::error!(target: "task_history", parent: &span, "{e}");
                             let event = Ok(to_openai_error_event(e.to_string()));
                             tracing::info!(target: "task_history", parent: &span, captured_output = %captured_output);
                             if let Some(id) = id {

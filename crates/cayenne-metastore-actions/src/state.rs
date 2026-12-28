@@ -54,8 +54,8 @@ use snafu::{Snafu, ensure};
 
 use crate::data_files::DataFiles;
 use crate::proto::{
-    Action, ColdEntry, DvEntry, FileEntry, InlineDeletes, InlineDeletesEncoding, ObjRef,
-    PartitionField, Record, Select, action::Kind,
+    Action, ColdEntry, DELETION_OBJECT_FORMAT, DvEntry, FileEntry, INLINE_DELETION_FORMAT,
+    InlineDeletes, InlineDeletesEncoding, ObjRef, PartitionField, Record, Select, action::Kind,
 };
 
 /// Why a record could not be applied: a guard failed or an action referred to
@@ -76,6 +76,21 @@ pub enum ApplyError {
     },
     #[snafu(display("an action has no kind"))]
     EmptyAction,
+    #[snafu(display("action {action} on table {table_id} has an unknown selection {select}"))]
+    UnknownSelect {
+        action: &'static str,
+        table_id: String,
+        select: i32,
+    },
+    #[snafu(display(
+        "action {action} on table {table_id} adds deletion vector {path} in the unknown format '{format}'"
+    ))]
+    UnknownDeletionFormat {
+        action: &'static str,
+        table_id: String,
+        path: String,
+        format: String,
+    },
 }
 
 pub type Result<T, E = ApplyError> = std::result::Result<T, E>;
@@ -365,8 +380,14 @@ pub fn add_delete_files_action(table_id: &str, files: Vec<DvEntry>, inline: bool
     })
 }
 
-fn select(value: i32) -> Select {
-    Select::try_from(value).unwrap_or(Select::Listed)
+/// The recorded [`Select`] value `select` of `action`. One this build does not
+/// know is refused: read as another, it would remove other rows than recorded.
+fn known_select(action: &'static str, table_id: &str, select: i32) -> Result<Select> {
+    Select::try_from(select).map_err(|_| ApplyError::UnknownSelect {
+        action,
+        table_id: table_id.to_string(),
+        select,
+    })
 }
 
 fn selects(select_kind: Select, ids: &[String], id: &str) -> bool {
@@ -771,14 +792,14 @@ impl DatasetState {
                 Some(Kind::AddFilesFrom(d)) => {
                     (&d.table_id, vec![Arc::from(d.snapshot_id.as_str())])
                 }
-                Some(Kind::RemoveFiles(a)) if select(a.select) == Select::Listed => (
+                Some(Kind::RemoveFiles(a)) if a.select == Select::Listed as i32 => (
                     &a.table_id,
                     a.snapshot_ids
                         .iter()
                         .map(|s| Arc::from(s.as_str()))
                         .collect(),
                 ),
-                Some(Kind::RemoveFiles(a)) if select(a.select) == Select::AllExcept => {
+                Some(Kind::RemoveFiles(a)) if a.select == Select::AllExcept as i32 => {
                     let Some(table) = self.tables.get(&a.table_id) else {
                         continue;
                     };
@@ -1061,7 +1082,7 @@ impl DatasetState {
             }
             Kind::RemoveFiles(a) => {
                 let table = self.table(name, &a.table_id)?;
-                let kind = select(a.select);
+                let kind = known_select(name, &a.table_id, a.select)?;
                 table
                     .files
                     .retain(|(snapshot, _), _| !selects(kind, &a.snapshot_ids, snapshot));
@@ -1097,7 +1118,7 @@ impl DatasetState {
                         }
                     );
                 }
-                let kind = select(a.select);
+                let kind = known_select(name, &a.table_id, a.select)?;
                 table
                     .groups
                     .retain(|snapshot, _| !selects(kind, &a.snapshot_ids, snapshot));
@@ -1125,6 +1146,20 @@ impl DatasetState {
                                     "an object"
                                 }
                             ),
+                        }
+                    );
+                    let known_format = if inline {
+                        INLINE_DELETION_FORMAT
+                    } else {
+                        DELETION_OBJECT_FORMAT
+                    };
+                    ensure!(
+                        file.format == known_format,
+                        UnknownDeletionFormatSnafu {
+                            action: name,
+                            table_id: a.table_id.clone(),
+                            path: file.path.clone(),
+                            format: file.format.clone(),
                         }
                     );
                     // Unique by path: an identical re-add is a no-op that keeps
@@ -1171,7 +1206,7 @@ impl DatasetState {
             }
             Kind::RemoveDeleteFiles(a) => {
                 let table = self.table(name, &a.table_id)?;
-                let kind = select(a.select);
+                let kind = known_select(name, &a.table_id, a.select)?;
                 table.delete_files.retain(|id, dv| {
                     let chosen =
                         selects(kind, &a.ids, id) && a.seq_le.is_none_or(|seq_le| dv.seq <= seq_le);
@@ -1274,7 +1309,7 @@ impl DatasetState {
             }
             Kind::RemoveInlinedData(a) => {
                 let table = self.table(name, &a.table_id)?;
-                let kind = select(a.select);
+                let kind = known_select(name, &a.table_id, a.select)?;
                 table
                     .inlined_data
                     .retain(|id, _| !selects(kind, &a.ids, id));
@@ -1305,7 +1340,7 @@ impl DatasetState {
             }
             Kind::SetInlinedDeletesPublished(a) => {
                 let table = self.table(name, &a.table_id)?;
-                let kind = select(a.select);
+                let kind = known_select(name, &a.table_id, a.select)?;
                 let chosen: Vec<String> = table
                     .inlined_deletes
                     .keys()
@@ -1320,7 +1355,7 @@ impl DatasetState {
             }
             Kind::RemoveInlinedDeletes(a) => {
                 let table = self.table(name, &a.table_id)?;
-                let kind = select(a.select);
+                let kind = known_select(name, &a.table_id, a.select)?;
                 table
                     .inlined_deletes
                     .retain(|id, _| !selects(kind, &a.ids, id));
@@ -1455,7 +1490,7 @@ impl DatasetState {
             Kind::ForgetSnapshots(a) => {
                 let table = self.table(name, &a.table_id)?;
                 ensure!(
-                    select(a.select) == Select::Listed,
+                    known_select(name, &a.table_id, a.select)? == Select::Listed,
                     GuardSnafu {
                         action: name,
                         table_id: a.table_id.clone(),
@@ -2002,6 +2037,7 @@ mod tests {
             files: vec![DvEntry {
                 id: id.into(),
                 path: format!("data/{snapshot}/deletions/{id}.arrow"),
+                format: DELETION_OBJECT_FORMAT.into(),
                 seq: 1,
                 ..DvEntry::default()
             }],
@@ -2674,6 +2710,7 @@ mod tests {
             vec![DvEntry {
                 id: id.into(),
                 path: format!("inline:{id}"),
+                format: INLINE_DELETION_FORMAT.into(),
                 seq: 1,
                 count: 1,
                 inline: Some(InlineDeletes {

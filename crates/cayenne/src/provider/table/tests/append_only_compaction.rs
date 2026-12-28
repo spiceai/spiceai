@@ -2080,9 +2080,15 @@ async fn a_small_file_landing_during_a_declined_pass_is_compacted_without_anothe
     .await;
     let trigger = provider.context.compaction_picker_config().trigger_files;
     assert_eq!(trigger, 4, "fixture: four files qualify the tier by count");
+    // Every append here schedules a pass of its own. Hold that worker off, so the
+    // two passes this test runs are the only ones and find the compaction lock free.
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
     for i in 0..3 {
         insert_batch(&provider, id_value_rows(&schema, i * 50, 50)).await;
     }
+    wait_out_maintenance(&provider).await;
     let listed_before = list_current(&provider).await;
     assert_eq!(
         listed_before.files.len(),
@@ -2114,11 +2120,6 @@ async fn a_small_file_landing_during_a_declined_pass_is_compacted_without_anothe
             appended_flag.store(true, Ordering::Release);
         })
     }));
-    // The append schedules its own pass. Hold that worker off so the retry this
-    // test runs is the only one, and it runs after retirement.
-    provider
-        .post_write_compaction_state
-        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
 
     let snapshot_before = provider.get_current_snapshot_id();
     assert!(
@@ -2488,7 +2489,7 @@ impl PlacedFourFiles {
         Self {
             bucket,
             name,
-            data_url,
+            data_url: provider.table_path_str().to_string(),
             provider,
             ctx,
         }
@@ -3108,9 +3109,9 @@ impl PlacedTable {
             "precondition: the table is placed"
         );
         Self {
+            data_url: provider.table_path_str().to_string(),
             provider,
             bucket,
-            data_url,
         }
     }
 
