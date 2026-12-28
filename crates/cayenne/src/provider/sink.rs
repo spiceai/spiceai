@@ -17,6 +17,7 @@ limitations under the License.
 //! A [`DataSink`] implementation that writes data to a Cayenne table.
 
 use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
@@ -226,6 +227,34 @@ fn inserts_as_one_write(context: &TaskContext) -> bool {
         .session_config()
         .get_extension::<datafusion_dml::InsertAsOneWrite>()
         .is_some()
+}
+
+/// Whether the insert running in `context` writes a refresh's rows, which arrive
+/// at the pace of the refresh's source. The caller of any other insert written as
+/// one holds all of its rows and states their size
+/// ([`datafusion_dml::InsertSizeBytes`]).
+pub(super) fn appends_a_refresh(context: &TaskContext) -> bool {
+    inserts_as_one_write(context)
+        && context
+            .session_config()
+            .get_extension::<datafusion_dml::InsertSizeBytes>()
+            .is_none()
+}
+
+/// `data`, and for a refresh's rows only once the first batch has arrived or the
+/// source has ended. A write holds the table's write lock until its input ends,
+/// and a source can stay silent for any time before its first batch.
+async fn wait_for_source(
+    data: SendableRecordBatchStream,
+    context: &TaskContext,
+) -> SendableRecordBatchStream {
+    if !appends_a_refresh(context) {
+        return data;
+    }
+    let schema = data.schema();
+    let mut data = data.peekable();
+    let _ = Pin::new(&mut data).peek().await;
+    Box::pin(RecordBatchStreamAdapter::new(schema, data))
 }
 
 /// What [`CayenneDataSink::write_all_admitted`] did with the input.
@@ -466,6 +495,7 @@ impl CayenneDataSink {
                 interval,
             })
         } else if !crate::catalog::commits_deferred() && !super::write_lock_held::is_held() {
+            let normalized = wait_for_source(normalized, context).await;
             *committed = true;
             let sink = Self::new(
                 self.table.clone_for_write(),
@@ -484,6 +514,7 @@ impl CayenneDataSink {
             // that assume the caller already holds the write lock. When
             // autocommit UPDATE already holds it, `acquire_or_share` must not
             // take it again (the mutex is not reentrant).
+            let normalized = wait_for_source(normalized, context).await;
             let write_guard =
                 super::write_lock_held::acquire_or_share(&self.table.write_lock_arc()).await;
             self.write_all_append(normalized, context, write_guard, false)
@@ -944,6 +975,7 @@ mod tests {
     use datafusion_table_providers::util::column_reference::ColumnReference;
     use datafusion_table_providers::util::on_conflict::OnConflict;
     use datafusion_table_providers::util::retriable_error::is_retriable_error;
+    use futures::StreamExt;
     use tokio::sync::Notify;
 
     use super::CayenneDataSink;
@@ -952,6 +984,10 @@ mod tests {
     use crate::metadata::{CreateTableOptions, VortexConfig};
     use crate::provider::context::CayenneContext;
     use crate::provider::table::{CayenneTableProvider, CayenneTableProviderBuilder};
+    use crate::provider::write_budget::{
+        GLOBAL_ENCODE_BUDGET_TEST_LOCK, clear_global_encode_budget, encode_budget_snapshot,
+        set_global_encode_concurrency,
+    };
 
     async fn visible_rows(ctx: &SessionContext, provider: &CayenneTableProvider) -> usize {
         let df = ctx
@@ -1673,6 +1709,139 @@ mod tests {
             4,
             "all rows visible after stream end"
         );
+    }
+
+    /// While the source of a refresh has sent nothing yet, the refresh holds
+    /// nothing a write to the same table needs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_with_a_silent_source_does_not_block_its_table() {
+        assert_eq!(writes_during_refresh(1, 0, "t").await, (1, true));
+    }
+
+    /// While the source of a refresh is sending, the refresh holds nothing a
+    /// write to another table needs, also with an encode budget of one permit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_with_a_slow_source_does_not_block_other_tables() {
+        assert_eq!(writes_during_refresh(1, 1, "u").await, (1, true));
+    }
+
+    /// A first load holds its permit until its source ends: the permits bound the
+    /// memory of many first loads at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn first_load_takes_encode_permits() {
+        assert_eq!(writes_during_refresh(0, 1, "u").await, (0, false));
+    }
+
+    /// Appends to table `t`, which holds `stored` rows, as a refresh does, from a
+    /// source that goes silent after `sent` rows. How many permits of an encode
+    /// budget of one are free then, and whether a write to table `into` finishes
+    /// meanwhile.
+    async fn writes_during_refresh(stored: usize, sent: usize, into: &str) -> (u64, bool) {
+        use datafusion_expr::{col, lit};
+
+        let ctx = SessionContext::new();
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = format!("{}/metadata", temp_dir.path().to_str().expect("path"));
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir");
+        let connection_string = format!("sqlite://{metadata_dir}/cayenne.db");
+        let catalog = Arc::new(CayenneCatalog::new(connection_string).expect("catalog"))
+            as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog init");
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let mut tables = std::collections::HashMap::new();
+        for name in ["t", "u"] {
+            let vortex_config = VortexConfig {
+                stream_publish_interval_ms: 100,
+                // As on one core: a write that may use more encoders reads a small
+                // input before it takes its permits.
+                write_concurrency: Some(1),
+                ..VortexConfig::default()
+            };
+            let context = CayenneContext::new(&vortex_config, ctx.runtime_env(), name);
+            let options = CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: format!("{}/{name}", temp_dir.path().to_str().expect("path")),
+                partition_column: None,
+                vortex_config,
+            };
+            let provider =
+                CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+                    .with_context(Arc::clone(&context))
+                    // Matches no row. A table with a retention filter writes its
+                    // files at once instead of keeping a small write in memory.
+                    .with_retention_filters(vec![col("id").lt(lit(0_i64))])
+                    .create(options)
+                    .await
+                    .expect("table created");
+            tables.insert(name, (provider, context));
+        }
+
+        let (refreshed, refreshed_context) = &tables["t"];
+        for _ in 0..stored {
+            let row = vec![int64_batch(&schema, vec![0])];
+            append_rows(refreshed, refreshed_context, &schema, &ctx, row)
+                .await
+                .expect("stored row");
+        }
+        // The table counts as empty until its file list has the stored row.
+        refreshed.flush_pending_maintenance().await.expect("flush");
+
+        let _serialized = GLOBAL_ENCODE_BUDGET_TEST_LOCK.lock().await;
+        set_global_encode_concurrency(1);
+
+        let silent = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let (now_silent, resumed) = (Arc::clone(&silent), Arc::clone(&resume));
+        let last = int64_batch(&schema, vec![1]);
+        let source = futures::stream::iter(vec![last.clone(); sent].into_iter().map(Ok)).chain(
+            futures::stream::once(async move {
+                now_silent.notify_one();
+                resumed.notified().await;
+                Ok(last)
+            }),
+        );
+        let sink = CayenneDataSink::new(
+            refreshed.clone_for_write(),
+            InsertOp::Append,
+            Arc::clone(&schema),
+            Arc::clone(refreshed_context),
+        );
+        let as_one = SessionContext::new_with_config_rt(
+            ctx.copied_config()
+                .with_extension(Arc::new(datafusion_dml::InsertAsOneWrite)),
+            ctx.runtime_env(),
+        )
+        .task_ctx();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), source));
+        let refresh = tokio::spawn(async move { sink.write_all(stream, &as_one).await });
+
+        let limit = std::time::Duration::from_secs(5);
+        let went_silent = tokio::time::timeout(limit, silent.notified()).await;
+        let free = encode_budget_snapshot().expect("a budget").available;
+        let (provider, context) = &tables[into];
+        let row = vec![int64_batch(&schema, vec![100])];
+        let write = append_rows(provider, context, &schema, &ctx, row);
+        tokio::pin!(write);
+        let finished = tokio::time::timeout(limit, &mut write).await;
+        resume.notify_one();
+        // A late write can hold the lock the refresh needs next: poll both.
+        let (in_time, (rows, result)) = match finished {
+            Ok(result) => (true, (refresh.await, result)),
+            Err(_) => (false, tokio::join!(refresh, write)),
+        };
+        let rows = rows.expect("join");
+        clear_global_encode_budget();
+
+        went_silent.expect("the refresh reads its source until that is silent");
+        result.expect("write");
+        assert_eq!(rows.expect("refresh"), sent as u64 + 1);
+        let visible = visible_rows(&ctx, refreshed).await;
+        assert_eq!(visible, stored + sent + 1 + usize::from(into == "t"));
+        (free, in_time)
     }
 
     /// Regression test for slow cold starts of an unkeyed, sorted `append`

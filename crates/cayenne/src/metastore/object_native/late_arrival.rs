@@ -734,7 +734,8 @@ mod tests {
     async fn referenced_objects_are_exactly_the_objects_in_the_commit() {
         use super::{DatasetState, DatasetStateReader, Reader, referenced_objects, replay};
         use proto::{
-            AddDeleteFiles, DvEntry, IndexRun, InlinedData, ObjRef, SetPkIndex, SetSchema,
+            AddDeleteFiles, DELETION_OBJECT_FORMAT, DvEntry, IndexRun, InlinedData, ObjRef,
+            SetPkIndex, SetSchema,
         };
 
         let (store, prefix, mut writer) = new_log().await;
@@ -751,11 +752,13 @@ mod tests {
                         DvEntry {
                             id: "object-delete".into(),
                             path: format!("{DATA_PATH}/initial/deletions/vector.arrow"),
+                            format: DELETION_OBJECT_FORMAT.into(),
                             ..Default::default()
                         },
                         DvEntry {
                             id: "relative-delete".into(),
                             path: "deletions/cross-snapshot.arrow".into(),
+                            format: DELETION_OBJECT_FORMAT.into(),
                             relative: true,
                             ..Default::default()
                         },
