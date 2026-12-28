@@ -119,6 +119,59 @@ impl RefreshSQL {
         sql
     }
 
+    /// Whether the user's WHERE clause leaves out every row in which `column` is NULL.
+    ///
+    /// Only a comparison, `BETWEEN`, `IN` or `IS NOT NULL` on the column itself counts,
+    /// alone or joined by `AND`. For anything else the answer is `false`.
+    #[must_use]
+    pub fn excludes_null(&self, column: &str) -> bool {
+        self.user_filters
+            .iter()
+            .any(|filter| self.filter_excludes_null(filter, column))
+    }
+
+    fn filter_excludes_null(&self, filter: &sqlparser::ast::Expr, column: &str) -> bool {
+        use sqlparser::ast::{BinaryOperator as Op, Expr};
+        // An unquoted name that is not lowercase may stand for another column.
+        let names = |ident: &sqlparser::ast::Ident, name: &str| {
+            ident.value == name
+                && (ident.quote_style.is_some() || !name.contains(|c: char| c.is_uppercase()))
+        };
+        let is_column = |expr: &Expr| match expr {
+            Expr::Identifier(ident) => names(ident, column),
+            Expr::CompoundIdentifier(idents) => matches!(
+                idents.as_slice(),
+                [table, ident] if names(table, self.table.table()) && names(ident, column)
+            ),
+            _ => false,
+        };
+        match filter {
+            Expr::Nested(inner) => self.filter_excludes_null(inner, column),
+            Expr::BinaryOp { left, op, right } => match op {
+                Op::And => {
+                    self.filter_excludes_null(left, column)
+                        || self.filter_excludes_null(right, column)
+                }
+                Op::Eq | Op::NotEq | Op::Lt | Op::LtEq | Op::Gt | Op::GtEq => {
+                    is_column(left) || is_column(right)
+                }
+                _ => false,
+            },
+            Expr::IsNotNull(expr)
+            | Expr::Between {
+                expr,
+                negated: false,
+                ..
+            }
+            | Expr::InList {
+                expr,
+                negated: false,
+                ..
+            } => is_column(expr),
+            _ => false,
+        }
+    }
+
     /// The partition filters as stored: `None` when the table is not
     /// partition-scoped, `Some` (possibly empty) when it is. Callers applying
     /// the predicate to a refresh should use

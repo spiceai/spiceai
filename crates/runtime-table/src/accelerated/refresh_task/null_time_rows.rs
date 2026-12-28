@@ -74,7 +74,7 @@ impl RefreshTask {
             converter.convert_high_water_mark(mark.time, mark.partition),
             Expr::and,
         );
-        if !self.appends_null_times(refresh) {
+        if !self.appends_null_times(refresh) || refresh_sql_excludes_null_times(refresh) {
             return after_mark;
         }
         let or_null_time = text_bound
@@ -207,6 +207,15 @@ impl RefreshTask {
                 );
             })
             .ok()
+    }
+}
+
+/// Whether `refresh_sql` leaves out every row with a NULL time. The source then has none
+/// to send, and asking for them could cost it the use of an index on the time.
+fn refresh_sql_excludes_null_times(refresh: &Refresh) -> bool {
+    match (&refresh.sql, &refresh.time_column) {
+        (Some(sql), Some(time_column)) => sql.excludes_null(time_column),
+        _ => false,
     }
 }
 
@@ -384,10 +393,12 @@ mod tests {
     use futures::TryStreamExt;
     use runtime_component::dataset::TimeFormat;
     use runtime_component::dataset::acceleration::RefreshMode;
+    use runtime_datafusion::refresh_sql::parse_refresh_sql;
     use runtime_table_partition::creator::{Error as PartitionCreatorError, PartitionCreator};
     use runtime_table_partition::{Partition, expression::PartitionedBy};
     use spice_table::{Index, IndexLayer, SpiceTable};
     use std::time::Duration;
+    use util::timestamp_filter::PartitionMark;
 
     /// `(id, ts, val)`.
     type Row = (i32, Option<i64>, i32);
@@ -753,6 +764,66 @@ mod tests {
                 .await
                 .expect("the partitions make a table"),
         )
+    }
+
+    /// A late row with a NULL time arrives unless a condition on the time column itself
+    /// leaves it out. Only then is the source not asked for such rows.
+    #[tokio::test]
+    async fn an_append_asks_for_null_times_unless_refresh_sql_excludes_them() {
+        let schema = schema(true);
+        let since = "TIMESTAMP '1970-01-01'";
+        for (condition, arrives) in [
+            (r#""Ts" IS NOT NULL"#.to_string(), false),
+            (format!(r#""Ts" >= {since}"#), false),
+            (format!(r#"{since} < "Ts""#), false),
+            (format!(r#""Ts" BETWEEN {since} AND now()"#), false),
+            (r#""Ts" IN (to_timestamp_nanos(200))"#.to_string(), false),
+            (format!(r#"null_times."Ts" >= {since}"#), false),
+            (
+                format!(r#"val = 0 AND (val < 5 AND "Ts" >= {since})"#),
+                false,
+            ),
+            ("val = 0".to_string(), true),
+            (format!(r#""Ts" IS NULL OR "Ts" >= {since}"#), true),
+            (format!(r#"("Ts" >= {since} OR val = 0)"#), true),
+            (format!(r#"COALESCE("Ts", now()) >= {since}"#), true),
+            (r#"NOT ("Ts" IS NOT NULL AND val = 5)"#.to_string(), true),
+            (
+                r#""Ts" IS DISTINCT FROM to_timestamp_nanos(5)"#.to_string(),
+                true,
+            ),
+            (
+                format!(r#"CASE WHEN "Ts" IS NULL THEN true ELSE "Ts" >= {since} END"#),
+                true,
+            ),
+        ] {
+            let sql = format!("SELECT * FROM null_times WHERE {condition}");
+            let name = TableReference::bare("null_times");
+            let mut refresh = append();
+            let parsed = parse_refresh_sql(name, &sql, Arc::clone(&schema));
+            refresh.sql = Some(parsed.expect("the refresh_sql is valid").0);
+            let source = [(1, Some(100), 0), (2, None, 0), (3, Some(200), 0)];
+            let source = table(&schema, &source, &[]).await;
+            let stored = table(&schema, &[(1, Some(100), 0)], &[]).await;
+
+            let task = task(Arc::clone(&source), Arc::clone(&stored));
+            let converter = task.get_filter_converter(&refresh).expect("a time column");
+            let mark = AppendMark {
+                time: 100,
+                partition: PartitionMark::Unbounded,
+            };
+            let filter = task.append_filter(&refresh, &converter, mark, &source);
+            let asks = filter.to_string().contains("IS NULL");
+            assert_eq!(asks, arrives, "{condition}: {filter}");
+
+            let rows = appended(source, stored, &refresh).await;
+            assert_eq!(
+                rows.contains(&(2, None, 0)),
+                arrives,
+                "{condition}: {rows:?}"
+            );
+            assert!(rows.contains(&(3, Some(200), 0)), "{condition}: {rows:?}");
+        }
     }
 
     /// An append asks for no rows with a NULL time where its scan computes a column or
