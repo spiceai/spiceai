@@ -23452,6 +23452,11 @@ impl CayenneTableProvider {
     /// Returns an error if the index cannot be built.
     pub(crate) async fn warm_pk_index(&self) -> Result<()> {
         let _write_guard = self.write_lock().lock().await;
+        self.warm_pk_index_under_write_lock().await
+    }
+
+    /// [`Self::warm_pk_index`] for a caller that holds the write lock.
+    pub(crate) async fn warm_pk_index_under_write_lock(&self) -> Result<()> {
         if self.pk_keyset_cache.lock().is_some() {
             return Ok(());
         }

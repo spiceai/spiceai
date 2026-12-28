@@ -408,9 +408,9 @@ async fn apply_held_update(
     // The change has committed, so its publishes run to the end in their own
     // task even if this UPDATE is cancelled: dropped, they would leave the
     // committed rows hidden from readers.
-    let table = table.clone_for_write();
+    let publisher = table.clone_for_write();
     let publishing = tokio::spawn(async move {
-        table
+        publisher
             .run_under_publish_fences(&fences, after_commit.run())
             .await;
         drop(fences);
@@ -418,6 +418,18 @@ async fn apply_held_update(
     publishing
         .await
         .map_err(|source| DataFusionError::External(Box::new(source)))?;
+    // The replacements went in without a key lookup, and the cached keys were
+    // cleared. Rebuilt now, under this UPDATE's write lock, as an insert leg's
+    // key lookup rebuilds them, a transaction that began before this UPDATE
+    // keeps its per-key conflict check. Left cleared on a failure, every such
+    // transaction conflicts instead.
+    if let Err(error) = table.warm_pk_index_under_write_lock().await {
+        tracing::debug!(
+            table = table.table_name(),
+            %error,
+            "Rebuilding the cached keys after a held UPDATE failed"
+        );
+    }
     Ok(HeldAttempt::Committed(matched))
 }
 
