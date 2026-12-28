@@ -22,6 +22,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use cayenne_bloom_filter::{with_filters, with_zone_filters};
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::provider::DefaultTableFactory;
@@ -41,9 +42,10 @@ use url::Url;
 use vortex::VortexSessionDefault;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::arrow::ArrowSessionExt;
-use vortex::file::{EOF_SIZE, MAX_POSTSCRIPT_SIZE, WriteOptionsSessionExt};
+use vortex::file::{EOF_SIZE, MAX_POSTSCRIPT_SIZE, WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex::io::VortexWrite;
 use vortex::io::object_store::ObjectStoreWrite;
+use vortex::layout::LayoutStrategy;
 use vortex::session::VortexSession;
 use vortex_datafusion::VortexFormatFactory;
 
@@ -139,13 +141,28 @@ impl ObjectStore for RecordingStore {
     }
 }
 
+fn default_strategy() -> WriteStrategyBuilder {
+    WriteStrategyBuilder::from_session(&VortexSession::default())
+}
+
 pub(super) async fn write_file(
     store: &Arc<dyn ObjectStore>,
     name: &str,
     ids: &[i64],
     values: &[i64],
 ) -> u64 {
-    let session = VortexSession::default();
+    let strategy = default_strategy().build();
+    write_file_with(store, name, ids, values, strategy).await
+}
+
+async fn write_file_with(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+    ids: &[i64],
+    values: &[i64],
+    strategy: Arc<dyn LayoutStrategy>,
+) -> u64 {
+    let session = with_filters(VortexSession::default());
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("v", DataType::Int64, false),
@@ -170,6 +187,7 @@ pub(super) async fn write_file(
         .expect("open vortex file for writing");
     session
         .write_options()
+        .with_strategy(strategy)
         .write(&mut writer, stream)
         .await
         .expect("write vortex file");
@@ -236,9 +254,17 @@ async fn assert_exact_rows(ctx: &SessionContext, ids: &[i64], values: &[i64]) {
 }
 
 async fn setup(ids: &[i64], values: &[i64]) -> (Arc<RecordingStore>, SessionContext, u64) {
+    setup_with(ids, values, default_strategy().build()).await
+}
+
+async fn setup_with(
+    ids: &[i64],
+    values: &[i64],
+    strategy: Arc<dyn LayoutStrategy>,
+) -> (Arc<RecordingStore>, SessionContext, u64) {
     let recording = Arc::new(RecordingStore::new());
     let store = Arc::clone(&recording) as Arc<dyn ObjectStore>;
-    let size = write_file(&store, "data/part-000.vortex", ids, values).await;
+    let size = write_file_with(&store, "data/part-000.vortex", ids, values, strategy).await;
 
     // The ordinary factory has no segment cache unless one is requested.
     let factory = Arc::new(VortexFormatFactory::new());
@@ -388,9 +414,20 @@ async fn small_file_scans_keep_one_full_file_read() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn large_file_second_scan_reuses_the_footer() {
+    let plain = second_scan_reuses_the_footer(default_strategy().build()).await;
+    // The filters of `v` are after its rows, in the initial read.
+    let filtered = second_scan_reuses_the_footer(with_zone_filters(default_strategy(), [])).await;
+    assert!(
+        filtered >= plain + 4 * 8_192,
+        "a filter for each of the four zones of `v`: {filtered} bytes, {plain} without"
+    );
+}
+
+/// Returns the size of the file scanned.
+async fn second_scan_reuses_the_footer(strategy: Arc<dyn LayoutStrategy>) -> u64 {
     let ids = (0..32_768).collect::<Vec<i64>>();
     let values = random_values(32_768, 0);
-    let (recording, ctx, size) = setup(&ids, &values).await;
+    let (recording, ctx, size) = setup_with(&ids, &values, strategy).await;
     assert!(size > INITIAL_READ_SIZE, "fixture exceeds the initial read");
     let expected = (
         i64::try_from(values.len()).expect("row count fits i64"),
@@ -428,6 +465,7 @@ async fn large_file_second_scan_reuses_the_footer() {
         "second scan reuses the footer: {second:?}"
     );
     assert_exact_rows(&ctx, &ids, &values).await;
+    size
 }
 
 fn random_values(rows: u64, seed: u64) -> Vec<i64> {
