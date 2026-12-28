@@ -38,6 +38,12 @@ pub struct RefreshWrite {
     /// Orders the copies of a key the write repeats by version, for
     /// a refresh that orders versions by `time_column`.
     pub row_versions: Option<Arc<dyn util::session_state::RowVersions>>,
+    /// Commit the write's rows together once its input ends, or none of them:
+    /// a refresh's, since the next refresh resumes from the rows stored.
+    /// [`TableSink`] does so. [`MultiSink`] does not: the input of a synchronized
+    /// table ends only after the dataset's own table is written, so one that keeps
+    /// its encode permits until then can block that write for good.
+    pub as_one_write: bool,
 }
 
 impl RefreshWrite {

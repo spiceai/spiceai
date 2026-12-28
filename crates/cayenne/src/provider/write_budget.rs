@@ -49,7 +49,13 @@ limitations under the License.
 //! exemption is safe because coupled tables are also forced to serial writes
 //! (one encode shard — the pre-budget baseline; the budget exists to cap
 //! encode *fan-out*), so an exempt child contributes the minimum possible
-//! encode footprint. Every uncoupled write, serial included, still queues.
+//! encode footprint.
+//!
+//! A refresh's append encodes at the pace of the refresh's source, so permits it
+//! held would wait for that source with every other table's writes behind them.
+//! Into a table that holds rows it takes none and is limited to one encode shard
+//! (`WritePolicy::REFRESH_APPEND`). Every other uncoupled write, a first load
+//! and a serial write included, still queues.
 //!
 //! When unset (unit tests, embedders that don't wire it up) acquisition is a
 //! no-op and writes proceed ungated, preserving the prior per-table behavior.
