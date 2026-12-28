@@ -816,6 +816,11 @@ impl UnreadableLog {
     }
 
     fn flip_changed_byte(&self) {
+        self.flip_byte(self.changed);
+    }
+
+    /// Changes the byte at `at` of the log's first segment file, and back at the next call.
+    fn flip_byte(&self, at: u64) {
         use std::io::{Read, Seek, SeekFrom, Write};
         let mut file = std::fs::OpenOptions::new()
             .read(true)
@@ -823,10 +828,10 @@ impl UnreadableLog {
             .open(&self.segment)
             .expect("open the segment");
         let mut byte = [0_u8];
-        file.seek(SeekFrom::Start(self.changed)).expect("seek");
+        file.seek(SeekFrom::Start(at)).expect("seek");
         file.read_exact(&mut byte).expect("read the byte");
         byte[0] ^= 0x10;
-        file.seek(SeekFrom::Start(self.changed)).expect("seek");
+        file.seek(SeekFrom::Start(at)).expect("seek");
         file.write_all(&byte).expect("write the byte");
         file.sync_all().expect("sync the segment");
     }
@@ -953,6 +958,36 @@ async fn an_unreadable_ingest_log_file_is_reported_and_left_behind_once_moved_ou
         stored_rows(&rt).await?,
         sorted(expected.into_iter().chain(expected_rows(&last)).collect())
     );
+    rt.shutdown().await;
+    Ok(())
+}
+
+/// A file of the ingest log whose header is damaged, with every record behind it whole, is read
+/// by its records: the dataset reads every acknowledged export and takes exports as before.
+#[tokio::test]
+async fn an_ingest_log_file_with_a_damaged_header_loses_no_export() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let mut log = unreadable_log(0x5eed_3003).await?;
+    let more = seeded_export(&mut log.rng, 1_800_000_000_000_000_000, 10);
+    // The record is put right, and the header's stated first record is changed instead.
+    log.flip_changed_byte();
+    log.flip_byte(33);
+
+    let rt = start_runtime_with_ingest_log(&log.state).await;
+    assert_eq!(stored_rows(&rt).await?, log.rows(&[0, 1, 2, 3]));
+    export(&rt, more.clone()).await?;
+    let expected = sorted(
+        log.rows(&[0, 1, 2, 3])
+            .into_iter()
+            .chain(expected_rows(&more))
+            .collect(),
+    );
+    assert_eq!(stored_rows(&rt).await?, expected);
+    rt.shutdown().await;
+    drop(rt);
+
+    let rt = start_runtime_with_ingest_log(&log.state).await;
+    assert_eq!(stored_rows(&rt).await?, expected);
     rt.shutdown().await;
     Ok(())
 }
