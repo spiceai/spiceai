@@ -35,7 +35,7 @@ use arrow::{
     datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit},
 };
 use cayenne::MetadataCatalog;
-use data_accelerator_api::{AccelerationSource, DataAccelerator};
+use data_accelerator_api::{AccelerationSource, AcceleratorEngineRegistry, DataAccelerator};
 use datafusion::{
     common::TableReference,
     datasource::TableProvider,
@@ -96,7 +96,7 @@ fn shapes() -> Vec<Shape> {
 }
 
 /// The file-mode acceleration `t (id, w, v)` in `shape`, stored under `dir`.
-fn source(dir: &Path, shape: Shape) -> TestAccelerationSource {
+pub(crate) fn source(dir: &Path, shape: Shape) -> TestAccelerationSource {
     let mut params = vec![(
         "cayenne_metadata_dir".to_string(),
         dir.join("metadata").to_string_lossy().into_owned(),
@@ -168,7 +168,16 @@ async fn open_source(
     source: &TestAccelerationSource,
     schema: SchemaRef,
 ) -> Result<Arc<dyn TableProvider>, String> {
-    let (accelerator, registry) = process().await;
+    open_in(process().await, ctx, source, schema).await
+}
+
+/// The table of `source` in the process of `accelerator`, registered as `t`.
+pub(crate) async fn open_in(
+    (accelerator, registry): (Arc<CayenneAccelerator>, Arc<AcceleratorEngineRegistry>),
+    ctx: &SessionContext,
+    source: &TestAccelerationSource,
+    schema: SchemaRef,
+) -> Result<Arc<dyn TableProvider>, String> {
     accelerator
         .init(source)
         .await

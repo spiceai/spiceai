@@ -659,8 +659,9 @@ impl CayenneTableProvider {
     ///
     /// # Errors
     ///
-    /// Returns an error if the table is partitioned (unsupported for the MVP) or
-    /// if writing the staged data fails.
+    /// Returns an error if the table is partitioned (unsupported for the MVP), if
+    /// it has no primary key and keeps its files in an object store beside a
+    /// `SQLite` metastore, or if writing the staged data fails.
     pub async fn begin_staged_upsert_occ(
         &self,
         token: TransactionWriteToken,
@@ -669,8 +670,8 @@ impl CayenneTableProvider {
     ) -> Result<CayenneStagedUpsert> {
         let staging = if self.transaction_joins_current_snapshot() {
             if self.data_in_store() {
-                return Err(Error::Unsupported {
-                    operation: "transaction write to a dataset without a primary key whose data files are in an object store",
+                return Err(Error::TransactionNeedsPrimaryKey {
+                    dataset: self.dataset_name().to_string(),
                 });
             }
             let staging = ManifestCommitStaging::register(self, &Self::new_staging_snapshot_id());

@@ -20,19 +20,25 @@ limitations under the License.
 
 use std::{path::Path, sync::Arc};
 
+use accelerator_cayenne::CayenneAccelerator;
 use arrow::array::{ArrayRef, Int64Array, RecordBatch};
 use cayenne::{CayenneTableProvider, CayenneTransaction, MetadataCatalog};
+use data_accelerator_api::{AccelerationSource, CayenneRuntimeConfig};
 use datafusion::{
     datasource::{TableProvider, memory::MemorySourceConfig},
     execution::{SessionStateBuilder, context::SessionContext},
     logical_expr::dml::InsertOp,
     physical_plan::collect,
 };
+use runtime_component::ClusterRole;
 use runtime_request_context::{Protocol, RequestContext};
 use spice_table::{LayerWalk, find_concrete};
 
-use crate::partitioned_deletes::{Shape, Storage, catalog, difference, insert, open, restart};
+use crate::partitioned_deletes::{
+    Shape, Storage, catalog, difference, insert, open, open_in, restart, source,
+};
 use crate::partitioned_keyed_writes::{Row, schema, sql};
+use crate::snapshot_restore_over_leftovers::process_of;
 
 const WITHOUT_KEY: Shape = Shape {
     partitioned: false,
@@ -238,6 +244,76 @@ async fn an_update_in_a_transaction_needs_a_primary_key() {
             "{shape:?} after a restart"
         );
         drop(table);
+    }
+}
+
+/// `t`, created or reopened under `dir` on a cluster executor with
+/// `runtime.params.cayenne_vnext` on. It stays in the `SQLite` metastore, and its files
+/// go through an object store.
+async fn open_on_an_executor(
+    ctx: &SessionContext,
+    dir: &Path,
+    keyed: bool,
+) -> Arc<dyn TableProvider> {
+    let source = source(
+        dir,
+        Shape {
+            partitioned: false,
+            keyed,
+            storage: Storage::StateLocation,
+        },
+    );
+    let mut acceleration = source.acceleration().expect("acceleration").clone();
+    acceleration.params.insert(
+        "cayenne_file_path".to_string(),
+        dir.join("data").to_string_lossy().into_owned(),
+    );
+    let executor = CayenneAccelerator::from_runtime_config(&CayenneRuntimeConfig {
+        cluster_role: Some(ClusterRole::Executor),
+        ..CayenneRuntimeConfig::default()
+    });
+    open_in(
+        process_of(executor).await,
+        ctx,
+        &source.with_acceleration(acceleration),
+        schema(),
+    )
+    .await
+    .expect("open the dataset")
+}
+
+/// A dataset created on a cluster executor with `runtime.params.cayenne_vnext` on
+/// takes a transaction only if it has a primary key. One without refuses it and keeps
+/// its rows; the same INSERT by itself works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_insert_in_a_transaction_on_a_cluster_executor_needs_a_primary_key() {
+    const INSERT: &str = "INSERT INTO t VALUES (21, 0, 0)";
+    const REFUSAL: &str = "Failed to run the transaction on dataset 't' (cayenne): with `runtime.params.cayenne_vnext` enabled, this dataset stays in the SQLite metastore, and there a transaction can write to it only if it has a primary key. Set `acceleration.primary_key`, or run the INSERT without a transaction. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+    for keyed in [false, true] {
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = SessionContext::new();
+        let mut expected = Vec::new();
+        let table = open_on_an_executor(&ctx, dir.path(), keyed).await;
+        insert(&ctx, &mut expected, 1..=20).await;
+        let ran = transact(&ctx, &table, INSERT).await;
+        if keyed {
+            ran.expect("an INSERT into a dataset with a primary key");
+        } else {
+            let refused = ran.expect_err("an INSERT without a primary key");
+            assert!(refused.ends_with(REFUSAL), "{refused}");
+            assert_eq!(difference(&ctx, &expected).await, None, "refused");
+            sql(&ctx, INSERT).await;
+        }
+        expected.push((21, 0, 0));
+        assert_eq!(difference(&ctx, &expected).await, None, "keyed: {keyed}");
+        drop(table);
+        ctx.deregister_table("t").expect("deregister");
+        open_on_an_executor(&ctx, dir.path(), keyed).await;
+        assert_eq!(
+            difference(&ctx, &expected).await,
+            None,
+            "keyed: {keyed}, after a restart"
+        );
     }
 }
 
