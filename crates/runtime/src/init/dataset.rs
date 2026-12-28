@@ -9443,11 +9443,18 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 .expect("the reopening must end")
                 .expect("the reload loop does not panic");
             reopening.unreadable.store(false, Ordering::SeqCst);
-            // A load it queued registers its table within its first retries.
-            for _ in 0..3 {
-                pass_a_retry().await;
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
+            // The lock is fair and the loop has ended, so any load it asked for
+            // is queued by the time this gets the lock.
+            drop(runtime.apply_app_lock.lock().await);
+            let settled =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    !runtime.dataset_loads.is_active(&orders())
+                })
+                .await;
+            assert!(
+                settled,
+                "every load must end (edited at {at:?}, unreadable: {unreadable})"
+            );
             runtime
         }
 
@@ -9501,12 +9508,17 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 )
                 .await;
                 expect_orders(&runtime).await;
+                let table = runtime
+                    .df
+                    .get_accelerated_table_provider("orders")
+                    .await
+                    .expect("orders is registered");
                 assert!(
-                    runtime
-                        .df
-                        .get_accelerated_table_provider("orders")
-                        .await
-                        .is_err(),
+                    spice_table::find_layer::<runtime_table::accelerated::AcceleratedTable>(
+                        table.as_ref(),
+                        spice_table::LayerWalk::Read,
+                    )
+                    .is_none(),
                     "the replaced definition must not be registered again (edited at {at:?}, unreadable: {unreadable})"
                 );
                 assert_eq!(
