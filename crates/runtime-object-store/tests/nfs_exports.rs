@@ -16,13 +16,14 @@ limitations under the License.
 
 //! Two NFS exports of one host, read through the store the registry builds.
 //!
-//! Runs only against a live NFS version 3 server, named by `SPICE_NFS_TEST_HOST`, that
-//! exports `/exports/data` with `small.csv` (25 bytes) and `sub/large.csv` (over 4 MB), and
-//! `/exports/other` with `o.csv` (12 bytes). Without the host it reports that it was skipped.
+//! Ignored by default: it needs a live NFS version 3 server, named by `SPICE_NFS_TEST_HOST`,
+//! that exports `/exports/data` and `/exports/other` with the files of [`small`], [`large`]
+//! and [`OTHER`].
 
 #![cfg(feature = "nfs")]
 #![expect(clippy::expect_used, reason = "test helpers")]
 
+use std::fmt::Write;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
@@ -31,91 +32,94 @@ use runtime_object_store::registry::SpiceObjectStoreRegistry;
 use tokio::runtime::Handle;
 use url::Url;
 
+/// `/exports/other/o.csv`
+const OTHER: &str = "id,n\n1,10\n2,\n";
+
+fn rows(last: u32, factor: u32) -> String {
+    let mut csv = String::from("id,amount\n");
+    for id in 1..=last {
+        writeln!(csv, "{id},{}", id * factor).expect("a string takes every row");
+    }
+    csv
+}
+
+/// `/exports/data/small.csv`
+fn small() -> String {
+    rows(3, 10)
+}
+
+/// `/exports/data/sub/large.csv`, over 4 MB, so no server sends it in one answer.
+fn large() -> String {
+    rows(320_000, 2)
+}
+
 fn store(url: &str) -> Arc<dyn ObjectStore> {
     SpiceObjectStoreRegistry::new(Handle::current())
         .build_store(&Url::parse(url).expect("a URL"))
         .expect("a store")
 }
 
-/// Each file below `directory` with the size listed for it, after reading all of it.
-async fn read_all(store: &dyn ObjectStore, directory: &str) -> Vec<(String, u64)> {
+/// Assert that `directory` holds exactly `expected`, by path and content.
+async fn assert_holds(store: &dyn ObjectStore, directory: &str, expected: &[(&str, &str)]) {
     let mut files: Vec<_> = store
         .list(Some(&Path::from(directory)))
         .try_collect()
         .await
         .expect("the directory is listed");
     files.sort_by(|a, b| a.location.cmp(&b.location));
-    let mut read = Vec::new();
-    for file in files {
-        let bytes = store
-            .get(&file.location)
-            .await
-            .expect("the file opens")
-            .bytes()
-            .await
-            .expect("the file is read");
-        assert_eq!(bytes.len() as u64, file.size, "{}", file.location);
-        read.push((file.location.to_string(), file.size));
+    let names: Vec<_> = files.iter().map(|file| file.location.as_ref()).collect();
+    let expected_names: Vec<_> = expected.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, expected_names);
+    for (file, (name, content)) in files.iter().zip(expected) {
+        assert_eq!(file.size, content.len() as u64, "{name}");
+        let read = store.get(&file.location).await.expect("the file opens");
+        let read = read.bytes().await.expect("the file is read");
+        assert_eq!(read.len(), content.len(), "{name}");
+        assert!(read == content.as_bytes(), "{name} has other content");
     }
-    read
+}
+
+async fn list_error(url: &str, directory: &str) -> String {
+    store(url)
+        .list(Some(&Path::from(directory)))
+        .try_collect::<Vec<_>>()
+        .await
+        .expect_err("the directory cannot be listed")
+        .to_string()
 }
 
 #[tokio::test]
+#[ignore = "needs a live NFS server, named by SPICE_NFS_TEST_HOST"]
 async fn one_store_reads_every_export_of_its_host() {
-    let Ok(host) = std::env::var("SPICE_NFS_TEST_HOST") else {
-        eprintln!("skipped: SPICE_NFS_TEST_HOST is not set");
-        return;
-    };
+    let host = std::env::var("SPICE_NFS_TEST_HOST").expect("SPICE_NFS_TEST_HOST names a server");
+    let (small, large) = (small(), large());
+    let sub = [("exports/data/sub/large.csv", large.as_str())];
 
     let nfs = store(&format!("nfs://{host}/exports/data/"));
-    let data = read_all(&nfs, "exports/data").await;
-    let names: Vec<_> = data.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(
-        names,
-        ["exports/data/small.csv", "exports/data/sub/large.csv"]
-    );
-    assert_eq!(data[0].1, 25);
-    assert!(data[1].1 > 4_000_000, "{}", data[1].1);
-
-    assert_eq!(read_all(&nfs, "exports/data/sub").await, data[1..]);
-    assert_eq!(
-        read_all(&nfs, "exports/other").await,
-        [("exports/other/o.csv".to_string(), 12)]
-    );
+    let data = [("exports/data/small.csv", small.as_str()), sub[0]];
+    assert_holds(&nfs, "exports/data", &data).await;
+    assert_holds(&nfs, "exports/data/sub", &sub).await;
+    assert_holds(&nfs, "exports/other", &[("exports/other/o.csv", OTHER)]).await;
 
     // A dataset that names one file asks for it before anything is listed.
     let nfs = store(&format!("nfs://{host}/exports/data/sub/large.csv"));
-    let large = Path::from("exports/data/sub/large.csv");
-    assert_eq!(nfs.head(&large).await.expect("the file").size, data[1].1);
-    let tail = nfs
-        .get_range(&large, data[1].1 - 7..data[1].1)
-        .await
-        .expect("a range");
-    assert_eq!(tail.len(), 7);
+    let file = Path::from("exports/data/sub/large.csv");
+    let size = large.len() as u64;
+    assert_eq!(nfs.head(&file).await.expect("the file").size, size);
+    let range = nfs.get_range(&file, 5..size - 5).await.expect("a range");
+    assert!(range == large.as_bytes()[5..large.len() - 5]);
 
-    let missing = store(&format!("nfs://{host}/nowhere/"))
-        .list(Some(&Path::from("nowhere")))
-        .try_collect::<Vec<_>>()
-        .await
-        .expect_err("no such export")
-        .to_string();
+    let error = list_error(&format!("nfs://{host}/nowhere/"), "nowhere").await;
     assert!(
-        missing.contains("did not allow Spice to mount '/nowhere' or any directory above it"),
-        "{missing}"
+        error.contains("did not allow Spice to mount '/nowhere' or any directory above it"),
+        "{error}"
     );
 }
 
 #[tokio::test]
+#[ignore = "needs no NFS server on this host"]
 async fn an_unreachable_server_is_named() {
-    if std::env::var("SPICE_NFS_TEST_HOST").is_ok() {
-        return;
-    }
-    let error = store("nfs://127.0.0.1/exports/data/")
-        .list(Some(&Path::from("exports/data")))
-        .try_collect::<Vec<_>>()
-        .await
-        .expect_err("no server")
-        .to_string();
+    let error = list_error("nfs://127.0.0.1/exports/data/", "exports/data").await;
     assert!(
         error.contains("cannot connect to the server '127.0.0.1' on port 111"),
         "{error}"
