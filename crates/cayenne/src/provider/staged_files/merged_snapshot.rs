@@ -78,8 +78,11 @@ pub struct MergedSnapshot {
     pub(in crate::provider) snapshot_id: String,
     pub(in crate::provider) input_ids: Vec<String>,
     pub(in crate::provider) cutoff: i64,
-    /// The rows read from the inputs' files: the outputs' and the deleted ones.
-    pub(in crate::provider) rows_read: u64,
+    /// The rows written, counted by the merge and not from the outputs, so that a
+    /// lost output shows.
+    pub(in crate::provider) rows_written: u64,
+    /// The rows read from the inputs' files and left out.
+    pub(in crate::provider) rows_deleted: u64,
     pub(in crate::provider) outputs: Vec<StagedFile>,
     pub(in crate::provider) partition_spec: Vec<PartitionSpecField>,
 }
@@ -97,10 +100,12 @@ struct MergedSnapshotRecord {
     #[prost(int64, tag = "5")]
     cutoff: i64,
     #[prost(uint64, tag = "6")]
-    rows_read: u64,
-    #[prost(message, repeated, tag = "7")]
-    outputs: Vec<StagedFileRecord>,
+    rows_written: u64,
+    #[prost(uint64, tag = "7")]
+    rows_deleted: u64,
     #[prost(message, repeated, tag = "8")]
+    outputs: Vec<StagedFileRecord>,
+    #[prost(message, repeated, tag = "9")]
     partition_spec: Vec<PartitionSpecFieldRecord>,
 }
 
@@ -162,15 +167,6 @@ fn undecodable(table: &str, error: &prost::DecodeError) -> Error {
 }
 
 impl MergedSnapshot {
-    /// The rows its files hold.
-    pub(in crate::provider) fn rows(&self) -> u64 {
-        self.outputs
-            .iter()
-            .filter_map(|file| file.statistics.as_ref())
-            .map(|statistics| u64::try_from(statistics.rows).unwrap_or(0))
-            .sum()
-    }
-
     /// The bytes [`Self::from_bytes`] reads.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -180,7 +176,8 @@ impl MergedSnapshot {
             snapshot_id: self.snapshot_id.clone(),
             input_ids: self.input_ids.clone(),
             cutoff: self.cutoff,
-            rows_read: self.rows_read,
+            rows_written: self.rows_written,
+            rows_deleted: self.rows_deleted,
             outputs: self
                 .outputs
                 .iter()
@@ -211,7 +208,8 @@ impl MergedSnapshot {
             snapshot_id: record.snapshot_id,
             input_ids: record.input_ids,
             cutoff: record.cutoff,
-            rows_read: record.rows_read,
+            rows_written: record.rows_written,
+            rows_deleted: record.rows_deleted,
             outputs: record.outputs.into_iter().map(StagedFile::from).collect(),
             partition_spec: record
                 .partition_spec
@@ -275,10 +273,10 @@ impl CayenneTableProvider {
             }
             rows = rows.saturating_add(u64::try_from(statistics.rows).unwrap_or(u64::MAX));
         }
-        if rows > merged.rows_read {
+        if rows != merged.rows_written {
             return Ok(Err(format!(
-                "its files hold {rows} rows, more than the {} it read",
-                merged.rows_read
+                "its files hold {rows} rows, and it wrote {}",
+                merged.rows_written
             )));
         }
         if let Err(error) = self.check_partition_tags(&merged.partition_spec, &merged.outputs, rows)

@@ -17,8 +17,9 @@ limitations under the License.
 //! A writer and a replica over one store: the replica merges the snapshots the
 //! writer hands it, and both serve the rows a plain map of the same writes holds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use arrow::array::Int64Array;
 use arrow_schema::{DataType, Field, Schema};
@@ -137,6 +138,11 @@ impl Pair {
     /// A keyed table whose writer leaves merges to the instance that asked, and
     /// a replica of it, after `batches` upserts and a delete.
     async fn with_batches(name: &'static str, batches: i64) -> Self {
+        Self::compacting_every(name, batches, 600_000).await
+    }
+
+    /// `interval_ms` is the periodic compactor's, 0 for none.
+    async fn compacting_every(name: &'static str, batches: i64, interval_ms: u64) -> Self {
         let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let catalog = open_catalog(&bucket, Access::Writer).await;
         let data_url = format!(
@@ -161,7 +167,7 @@ impl Pair {
                 vortex_config: VortexConfig {
                     inline_max_rows: 0,
                     inline_max_bytes: 0,
-                    compaction_background_interval_ms: 600_000,
+                    compaction_background_interval_ms: interval_ms,
                     ..VortexConfig::default()
                 },
             })
@@ -308,12 +314,24 @@ async fn a_replicas_merge_commits_beside_the_writes_that_came_meanwhile() {
     assert!(inputs.len() >= 2 && inputs.is_subset(&before), "{inputs:?}");
     let merged = pair.merge(&merge).await;
     assert!(
-        merged.rows_read > merged.rows(),
+        merged.rows_deleted > 0,
         "the merge leaves out superseded rows, so it proves it applies deletes"
     );
     pair.upsert(20, 40, 100).await;
     pair.delete(80, 89).await;
+    let claims_at_release = Arc::new(AtomicUsize::new(usize::MAX));
+    let table = &pair.writer.table;
+    *table.compaction_lock.release_hook.lock() = Some(Box::new({
+        let claims = Arc::clone(&table.protected_merge_claims);
+        let seen = Arc::clone(&claims_at_release);
+        move || seen.store(claims.lock().view().len(), Ordering::SeqCst)
+    }));
     assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    assert_eq!(
+        claims_at_release.load(Ordering::SeqCst),
+        0,
+        "the claim is released before the compaction lock, whose release asks for the next merge"
+    );
     let live = pair.live();
     assert!(live.contains(&merged.snapshot_id) && live.is_disjoint(&inputs));
     pair.assert_rows().await;
@@ -333,15 +351,15 @@ async fn the_writer_merges_what_was_not_returned_in_time() {
     assert!(pair.writer.table.leaves_merge_to_other_instances());
     let merge = pair.hand_out().await;
     let merged = pair.merge(&merge).await;
-    for claimed in pair
+    for assigned in pair
         .writer
         .table
         .handed_out_merges
         .lock()
-        .claimed
+        .assigned
         .values_mut()
     {
-        claimed.expires_at = Instant::now();
+        assigned.expires_at = Instant::now();
     }
     assert!(!pair.writer.table.leaves_merge_to_other_instances());
     assert!(
@@ -365,11 +383,8 @@ async fn the_writer_merges_what_was_not_returned_in_time() {
     pair.assert_rows().await;
     assert_eq!(
         pair.replica_outcomes(),
-        [
-            CompactionOutcome::Expired,
-            CompactionOutcome::Committed,
-            CompactionOutcome::AbortedConcurrentChange,
-        ]
+        [CompactionOutcome::Expired, CompactionOutcome::Committed,],
+        "the late return is counted once, as expired"
     );
 }
 
@@ -391,36 +406,16 @@ async fn an_overwrite_drops_the_merge_it_overtook() {
     pair.assert_rows().await;
 }
 
-/// A merge whose files or rows are not what it declares does not commit, and its
-/// inputs go to the writer.
+/// A merge that is not the one handed out, or whose files or rows are not what
+/// it declares, does not commit, and its inputs go to the writer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_merge_that_does_not_match_its_inputs_or_files_is_refused() {
     let pair = Pair::with_batches("handed_out_invalid", 9).await;
     let before = pair.live();
     let merge = pair.hand_out().await;
     let merged = pair.merge(&merge).await;
-
-    let lost_rows = MergedSnapshot {
-        rows_read: merged.rows_read - 1,
-        ..merged.clone()
-    };
-    let outcome = pair.commit(&lost_rows).await;
-    assert_eq!(
-        refused(&outcome),
-        format!(
-            "it read {} rows, and its snapshots hold {}",
-            merged.rows_read - 1,
-            merged.rows_read
-        )
-    );
-
-    let mut escapes = merged.clone();
-    escapes.outputs[0].name = "../other.vortex".to_string();
-    assert!(refused(&pair.commit(&escapes).await).contains("is not a data file"));
-
-    let mut resized = merged.clone();
-    resized.outputs[0].size += 1;
-    assert!(refused(&pair.commit(&resized).await).contains("bytes in storage"));
+    let read = merged.rows_written + merged.rows_deleted;
+    let handed_out = &pair.writer.table.handed_out_merges;
 
     let data = pair
         .writer
@@ -430,16 +425,188 @@ async fn a_merge_that_does_not_match_its_inputs_or_files_is_refused() {
         .expect("in a store");
     let file = crate::object_child(&data, &merged.outputs[0].name);
     pair.bucket.head(&file).await.expect("the merged file");
+
+    let mut raised = merged.clone();
+    raised.cutoff += 1;
+    let mut other_inputs = merged.clone();
+    other_inputs.input_ids.pop();
+    let mut short = merged.clone();
+    short.rows_deleted -= 1;
+    let mut lost_file = merged.clone();
+    let extra = 5;
+    lost_file.rows_written += extra;
+    lost_file.rows_deleted -= extra;
+    let mut escapes = merged.clone();
+    escapes.outputs[0].name = "../other.vortex".to_string();
+    let mut resized = merged.clone();
+    resized.outputs[0].size += 1;
+    let cases = [
+        (
+            raised,
+            "it is not the merge that was handed out".to_string(),
+        ),
+        (
+            other_inputs,
+            "it is not the merge that was handed out".to_string(),
+        ),
+        (
+            short,
+            format!("it read {} rows, and its snapshots hold {read}", read - 1),
+        ),
+        (
+            lost_file,
+            format!(
+                "its files hold {} rows, and it wrote {}",
+                merged.rows_written,
+                merged.rows_written + extra
+            ),
+        ),
+        (escapes, "is not a data file".to_string()),
+        (resized, "bytes in storage".to_string()),
+    ];
+    for (case, reason) in &cases {
+        // Refusing ends the merge: each case is a return of its own.
+        let cutoff = merge.cutoff;
+        let input_ids = merged.input_ids.clone();
+        let outcome = pair.commit(case).await;
+        assert!(refused(&outcome).contains(reason.as_str()), "{outcome:?}");
+        let mut handed_out = handed_out.lock();
+        assert!(!handed_out.assigned.contains_key(&merged.id));
+        assert!(
+            merged
+                .input_ids
+                .iter()
+                .all(|id| handed_out.writer_merges.contains(id))
+        );
+        handed_out.assigned.insert(
+            merged.id.clone(),
+            Assigned {
+                claim: None,
+                input_ids,
+                cutoff,
+                expires_at: Instant::now(),
+                committing: false,
+            },
+        );
+    }
     pair.bucket
         .delete(&file)
         .await
         .expect("remove the merged file");
     assert!(refused(&pair.commit(&merged).await).ends_with("is not in storage"));
+    assert_eq!(
+        pair.commit(&merged).await,
+        MergeCommitOutcome::Overtaken,
+        "a refused merge is no longer handed out"
+    );
 
     assert_eq!(pair.live(), before, "nothing was committed");
     assert!(!pair.writer.table.leaves_merge_to_other_instances());
     pair.assert_rows().await;
-    assert_eq!(pair.replica_outcomes(), [CompactionOutcome::Failed; 4]);
+    assert_eq!(pair.replica_outcomes(), [CompactionOutcome::Failed]);
+}
+
+/// A return that comes while the first one commits may not be told that the
+/// merge did not commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_return_during_the_commit_of_another_gets_no_definite_answer() {
+    let pair = Pair::with_batches("handed_out_duplicate", 9).await;
+    let merge = pair.hand_out().await;
+    let merged = pair.merge(&merge).await;
+    let table = &pair.writer.table;
+    let whole_table = table.compaction_lock.lock.write().await;
+    let first = tokio::spawn({
+        let table = Arc::clone(table);
+        let merged = merged.clone();
+        async move { table.commit_handed_out_merge(&merged).await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !table.handed_out_merges.lock().assigned[&merged.id].committing {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first return starts committing");
+    let second = tokio::time::timeout(
+        Duration::from_secs(30),
+        table.commit_handed_out_merge(&merged),
+    )
+    .await
+    .expect("answered without waiting for the first");
+    let error = second.expect_err("no definite answer").to_string();
+    assert!(error.contains("it is being committed"), "{error}");
+    drop(whole_table);
+    let first = first.await.expect("join").expect("a definite outcome");
+    assert_eq!(first, MergeCommitOutcome::Committed);
+    assert_eq!(
+        pair.commit(&merged).await,
+        MergeCommitOutcome::AlreadyCommitted
+    );
+    pair.assert_rows().await;
+}
+
+/// Without a periodic compactor or another write, the writer still merges what
+/// an instance took and did not return.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_without_a_timer_takes_a_lost_merge_back() {
+    let pair = Pair::compacting_every("handed_out_no_timer", 9, 0).await;
+    let before = pair.live();
+    let merge = pair.hand_out().await;
+    let table = &pair.writer.table;
+    assert_eq!(
+        table.merge_hand_out_interval(),
+        SHORTEST_INTERVAL,
+        "the interval other instances are given"
+    );
+    // The maintenance that the writes queued ends first: it would take the merge
+    // back too.
+    table
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    table
+        .manifest_rebuild_pending
+        .store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while table.post_write_compaction_state.load(Ordering::SeqCst)
+            != super::super::COALESCED_TASK_IDLE
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the writes' passes end");
+    let soon = Instant::now() + Duration::from_millis(500);
+    for assigned in table.handed_out_merges.lock().assigned.values_mut() {
+        assigned.expires_at = soon;
+    }
+    table.wake_for_handed_out_merges(soon);
+    assert!(before.is_subset(&pair.live()), "nothing merged them before");
+    let inputs: Vec<&String> = merge
+        .inputs
+        .iter()
+        .map(|input| &input.snapshot_id)
+        .collect();
+    assert!(inputs.iter().all(|id| before.contains(*id)));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while inputs.iter().any(|id| pair.live().contains(*id)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the writer merges the snapshots itself");
+    pair.assert_rows().await;
+}
+
+/// A compactor tuned to a short interval still leaves another instance the time
+/// to ask and to merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_interval_leaves_instances_time_to_ask() {
+    let pair = Pair::compacting_every("handed_out_short_interval", 0, 2_000).await;
+    assert_eq!(
+        pair.writer.table.merge_hand_out_interval(),
+        SHORTEST_INTERVAL
+    );
 }
 
 /// The replica reads the head after the hand-out, so it applies a delete the
@@ -521,7 +688,18 @@ async fn a_delete_an_input_was_exempt_from_overtakes_the_merge() {
         "later upserts deleted keys of the oldest input"
     );
     assert!(!deletes.holds_delete_between(newest, newest));
+    assert!(!deletes.holds_delete_between(i64::MAX - 1, i64::MAX));
     merged.cutoff = oldest;
+    for assigned in pair
+        .writer
+        .table
+        .handed_out_merges
+        .lock()
+        .assigned
+        .values_mut()
+    {
+        assigned.cutoff = oldest;
+    }
     assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Overtaken);
     assert_eq!(pair.live(), before);
     pair.assert_rows().await;

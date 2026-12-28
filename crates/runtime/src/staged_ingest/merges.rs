@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use data_accelerator_api::{AcceleratedStore, MergeCommitOutcome, PublishOutcome};
+use datafusion::common::TableReference;
 use rand::seq::SliceRandom;
 use runtime_proto::{TakeMergeReply, TakeMergeRequest, publish_request::Change};
 use tokio::time::Instant;
@@ -35,6 +36,7 @@ use super::{
     staging_store, writer_elsewhere,
 };
 use crate::datafusion::DataFusion;
+use crate::otlp_staging::staged_name;
 
 /// How often this instance asks each writer for files to merge.
 const ASK_EVERY: Duration = Duration::from_secs(5);
@@ -113,10 +115,14 @@ pub(super) async fn commit(
 enum Asked {
     /// The writer had none to hand out, or cannot hand any out.
     Nothing,
-    /// A merge was taken, whatever became of it.
+    /// The writer committed a merge.
     Merged,
+    /// Another change took one of the files of a merge first.
+    Overtaken,
     /// A merge was taken and lost, for this reason.
     Failed(String),
+    /// A merge was run, and whether the writer committed it is not known.
+    Unanswered(String),
     /// The writer did not answer.
     Unreachable(String),
 }
@@ -125,79 +131,79 @@ enum Asked {
 #[derive(Debug, Default)]
 struct Reported {
     unreachable_since: Option<Instant>,
+    /// Since when no merge's return was answered: an answer to an ask does not
+    /// end it.
+    unanswered_since: Option<Instant>,
     warned: bool,
 }
 
 impl Reported {
     /// The cause to report now, if any.
     fn after(&mut self, asked: Asked, now: Instant) -> Option<String> {
-        let cause = match asked {
-            Asked::Nothing => {
-                self.unreachable_since = None;
-                return None;
-            }
+        let (since, cause) = match asked {
             Asked::Merged => {
                 *self = Self::default();
                 return None;
             }
-            Asked::Failed(cause) => cause,
-            Asked::Unreachable(cause) => {
-                let since = *self.unreachable_since.get_or_insert(now);
-                if now.duration_since(since) < REPORT_UNREACHABLE_AFTER {
-                    return None;
-                }
-                cause
+            Asked::Nothing => {
+                self.unreachable_since = None;
+                return None;
             }
+            Asked::Overtaken => {
+                self.unreachable_since = None;
+                self.unanswered_since = None;
+                return None;
+            }
+            Asked::Failed(cause) => (None, cause),
+            Asked::Unanswered(cause) => (Some(*self.unanswered_since.get_or_insert(now)), cause),
+            Asked::Unreachable(cause) => (Some(*self.unreachable_since.get_or_insert(now)), cause),
         };
-        (!std::mem::replace(&mut self.warned, true)).then_some(cause)
+        (since.is_none_or(|since| now.duration_since(since) >= REPORT_UNREACHABLE_AFTER)
+            && !std::mem::replace(&mut self.warned, true))
+        .then_some(cause)
     }
 }
 
 /// Asks the writer of each dataset this instance replicates for files to
 /// merge, and merges them, one merge at a time, for as long as it is polled.
 pub(crate) async fn merge_for_writers(df: Arc<DataFusion>) {
-    let mut reported: HashMap<String, Reported> = HashMap::new();
+    let mut reported: HashMap<TableReference, Reported> = HashMap::new();
+    let mut more = false;
     loop {
-        tokio::time::sleep(ASK_EVERY).await;
-        let mut datasets: Vec<String> = df
-            .accelerated_table_names()
-            .await
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        // Several instances ask in different orders, so they start apart.
-        datasets.shuffle(&mut rand::rng());
-        let mut asked_of = HashSet::new();
-        // A writer with more due answers again at once.
-        while !datasets.is_empty() {
-            let mut more = Vec::new();
-            for dataset in datasets {
-                let Some(writer) = writer_elsewhere(&df, &dataset) else {
-                    continue;
-                };
-                let Ok(store) = staging_store(&df, &dataset, None).await else {
-                    continue;
-                };
-                if !store.merges_on_other_instances() {
-                    continue;
-                }
-                let asked = merge_once(&df, &dataset, store.as_ref()).await;
-                if asked == Asked::Merged {
-                    more.push(dataset.clone());
-                }
-                asked_of.insert(dataset.clone());
-                let report = reported.entry(dataset.clone()).or_default();
-                if let Some(cause) = report.after(asked, Instant::now()) {
-                    tracing::warn!("{}", merge_failed_message(&dataset, &writer, &cause));
-                }
-            }
-            datasets = more;
+        // A writer with more due answers again at once. Every dataset is asked
+        // again with it, so that a busy one leaves none unasked.
+        if !more {
+            tokio::time::sleep(ASK_EVERY).await;
         }
-        reported.retain(|dataset, _| asked_of.contains(dataset));
+        more = false;
+        let mut tables = df.accelerated_table_names().await;
+        // Several instances ask in different orders, so they start apart.
+        tables.shuffle(&mut rand::rng());
+        let mut asked_of = HashSet::new();
+        for table in tables {
+            let dataset = staged_name(&table);
+            let Some(writer) = writer_elsewhere(&df, &dataset) else {
+                continue;
+            };
+            let Ok(store) = staging_store(&df, &dataset, None).await else {
+                continue;
+            };
+            if !store.merges_on_other_instances() {
+                continue;
+            }
+            let asked = merge_once(&df, &dataset, store.as_ref()).await;
+            more |= asked == Asked::Merged;
+            let report = reported.entry(table.clone()).or_default();
+            if let Some(cause) = report.after(asked, Instant::now()) {
+                tracing::warn!("{}", merge_failed_message(&table, &writer, &cause));
+            }
+            asked_of.insert(table);
+        }
+        reported.retain(|table, _| asked_of.contains(table));
     }
 }
 
-fn merge_failed_message(dataset: &str, writer: &str, cause: &str) -> String {
+fn merge_failed_message(dataset: &TableReference, writer: &str, cause: &str) -> String {
     format!(
         "Dataset '{dataset}' (cayenne) could not merge files for instance '{writer}', so that instance merges them itself. Queries and writes are not affected. Cause: {cause}"
     )
@@ -212,12 +218,12 @@ async fn merge_once(df: &DataFusion, dataset: &str, store: &dyn AcceleratedStore
     };
     let merged = match store.run_handed_out_merge(&merge).await {
         Ok(Some(merged)) => merged,
-        Ok(None) => return Asked::Nothing,
+        Ok(None) => return Asked::Overtaken,
         Err(error) => return Asked::Failed(error.to_string()),
     };
     let sent = match find_publisher(df, dataset) {
         Ok(Destination::At { id, endpoint, tls }) => {
-            let change = Change::ReplaceFiles(merged.into());
+            let change = Change::ReplaceFiles(merged);
             send_change_to(dataset, &id, &endpoint, tls, change, None).await
         }
         // This instance became the writer.
@@ -225,14 +231,13 @@ async fn merge_once(df: &DataFusion, dataset: &str, store: &dyn AcceleratedStore
         Err(error) => Err(error),
     };
     match sent.map(|answer| answer.sent) {
-        Ok(Sent::Committed { .. } | Sent::AlreadyCommitted { .. } | Sent::Conflict { .. }) => {
-            Asked::Merged
-        }
+        Ok(Sent::Committed { .. } | Sent::AlreadyCommitted { .. }) => Asked::Merged,
+        Ok(Sent::Conflict { .. }) => Asked::Overtaken,
         Ok(Sent::Refused { reason } | Sent::OutOfOrder { reason, .. }) => Asked::Failed(reason),
         Err(Error::NotSent { cause, .. } | Error::OutcomeUnknown { cause, .. }) => {
-            Asked::Failed(cause)
+            Asked::Unanswered(cause)
         }
-        Err(error) => Asked::Failed(error.to_string()),
+        Err(error) => Asked::Unanswered(error.to_string()),
     }
 }
 
@@ -289,5 +294,28 @@ mod tests {
         );
         assert_eq!(reported.after(Asked::Nothing, at(125)), None);
         assert_eq!(reported.after(failed(), at(126)), None);
+    }
+
+    #[test]
+    fn a_return_that_is_never_answered_is_reported_although_asks_are() {
+        let unanswered = || Asked::Unanswered("reset".to_string());
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut reported = Reported::default();
+        assert_eq!(
+            reported.after(unanswered(), at(0)),
+            None,
+            "one lost answer, as when the writer changes, is no fault"
+        );
+        assert_eq!(reported.after(Asked::Nothing, at(30)), None);
+        assert_eq!(
+            reported.after(unanswered(), at(60)),
+            Some("reset".to_string())
+        );
+        assert_eq!(reported.after(unanswered(), at(90)), None);
+        let mut answered = Reported::default();
+        assert_eq!(answered.after(unanswered(), at(0)), None);
+        assert_eq!(answered.after(Asked::Overtaken, at(30)), None);
+        assert_eq!(answered.after(unanswered(), at(60)), None);
     }
 }

@@ -1398,27 +1398,14 @@ impl PkDeletionSnapshot {
         }
     }
 
-    /// Whether a key's newest delete is above `after` and at or below `through`.
+    /// Whether it may hold a delete above `after` and at or below `through`:
+    /// `false` only when it holds none.
     pub(crate) fn holds_delete_between(&self, after: i64, through: i64) -> bool {
-        if after >= through
-            || self
-                .max_sequence_number()
-                .is_none_or(|newest| newest <= after)
-        {
-            return false;
-        }
-        let within = |entry: super::deletion_index::TombstoneEntry| {
-            entry
-                .delete_sequence()
-                .is_some_and(|sequence| sequence > after && sequence <= through)
-        };
         match self {
             Self::PositionBased => false,
-            Self::Int64Pk { tombstones } => {
-                tombstones.iter_entries().any(|(_, entry)| within(entry))
-            }
+            Self::Int64Pk { tombstones } => tombstones.holds_delete_between(after, through),
             Self::RowConverterBased { tombstones } => {
-                tombstones.iter_entries().any(|(_, entry)| within(entry))
+                tombstones.holds_delete_between(after, through)
             }
         }
     }

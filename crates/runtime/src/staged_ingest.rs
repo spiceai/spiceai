@@ -323,6 +323,9 @@ pub(crate) struct Publisher {
     /// One permit per KiB of declarations waiting for an `admission`
     /// permit, up to [`PUBLISHER_MAX_QUEUED_BYTES`].
     queue: tokio::sync::Semaphore,
+    /// The places of returned merges, which wait for storage and for other
+    /// maintenance: their own, so that no batch waits for them.
+    merge_admission: Arc<tokio::sync::Semaphore>,
 }
 
 impl Publisher {
@@ -332,6 +335,7 @@ impl Publisher {
             df,
             admission,
             queue: tokio::sync::Semaphore::new(PUBLISHER_QUEUE_PERMITS),
+            merge_admission: Arc::new(tokio::sync::Semaphore::new(PUBLISHER_MAX_WAITING_COMMITS)),
         }
     }
 }
@@ -342,7 +346,12 @@ impl PublisherService for Publisher {
         &self,
         request: tonic::Request<PublishRequest>,
     ) -> std::result::Result<tonic::Response<PublishReply>, Status> {
-        handle_commit(&self.df, &self.admission, &self.queue, request.into_inner())
+        let request = request.into_inner();
+        let admission = match &request.change {
+            Some(Change::ReplaceFiles(_)) => &self.merge_admission,
+            _ => &self.admission,
+        };
+        handle_commit(&self.df, admission, &self.queue, request)
             .await
             .map(tonic::Response::new)
     }
@@ -2869,6 +2878,38 @@ pub(crate) mod tests {
                 "Unable to get table: Error during planning: No table named 'ev'"
             )
         );
+    }
+
+    /// Merges that hold every place of theirs keep no batch waiting, nor the
+    /// other way round.
+    #[tokio::test]
+    async fn returned_merges_and_batches_take_no_place_of_each_other() {
+        let df = Arc::new(DataFusion::builder(RuntimeStatus::new()).build());
+        let publisher = Publisher::new(df);
+        let all = u32::try_from(PUBLISHER_MAX_WAITING_COMMITS).expect("a small bound");
+        let merge = || PublishRequest {
+            change: Some(Change::ReplaceFiles(Vec::new())),
+            ..commit_request()
+        };
+        for (held, sent) in [
+            (&publisher.merge_admission, commit_request()),
+            (&publisher.admission, merge()),
+        ] {
+            let _places = Arc::clone(held)
+                .acquire_many_owned(all)
+                .await
+                .expect("every place");
+            let answer = tokio::time::timeout(
+                Duration::from_secs(10),
+                publisher.publish(tonic::Request::new(sent)),
+            )
+            .await
+            .expect("answered without a place of the other kind");
+            assert_eq!(
+                answer.expect_err("no dataset is loaded").message(),
+                "Unable to get table: Error during planning: No table named 'ev'"
+            );
+        }
     }
 
     /// A commit sent to `df` is queued on `runtime`, whose workers `release`
