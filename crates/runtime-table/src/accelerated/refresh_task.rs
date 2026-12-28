@@ -47,8 +47,8 @@ use data_components::poly::PolyTableProvider;
 use data_components::{FieldMetadata, metadata_enriched_table_provider};
 use datafusion::catalog::MemoryCatalogProvider;
 use datafusion::datasource::{DefaultTableSource, TableType};
-use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::{SessionContext, SessionState};
+use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::physical_planner::ExtensionPlanner;
 use datafusion::{
@@ -605,6 +605,7 @@ impl RefreshTaskBuilder {
             data_update_publisher: self.data_update_publisher,
             source_schema_evolution: self.source_schema_evolution,
             last_append_fallback: parking_lot::Mutex::new(None),
+            null_times_reported: AtomicBool::new(false),
             session_state,
             refresh_write,
         }
@@ -711,6 +712,8 @@ pub struct RefreshTask {
     /// The reason the last append refresh read by time instead of following its
     /// source's commits, so the warning repeats only when the reason changes.
     last_append_fallback: parking_lot::Mutex<Option<&'static str>>,
+    /// Whether the warning that appends load no rows with a NULL time was logged.
+    null_times_reported: AtomicBool,
     /// Built once instead of a fresh `SessionContext` per stale entry.
     session_state: Arc<SessionState>,
     /// A replacement must see the previous save before choosing its append window.
@@ -737,17 +740,14 @@ impl std::fmt::Debug for RefreshTask {
     }
 }
 
-/// `update` without the batches whose rows were all dropped: writing one would publish a
+/// `rows` without the batches whose rows were all dropped: appending one would publish a
 /// data file without rows on each refresh that finds nothing new.
-fn without_empty_batches(mut update: StreamingDataUpdate) -> StreamingDataUpdate {
-    let schema = update.data.schema();
-    update.data = Box::pin(RecordBatchStreamAdapter::new(
+fn without_empty_batches(rows: SendableRecordBatchStream) -> SendableRecordBatchStream {
+    let schema = rows.schema();
+    Box::pin(RecordBatchStreamAdapter::new(
         schema,
-        update
-            .data
-            .try_filter(|batch| std::future::ready(batch.num_rows() > 0)),
-    ));
-    update
+        rows.try_filter(|batch| std::future::ready(batch.num_rows() > 0)),
+    ))
 }
 
 /// Which stored rows an append's incoming rows are compared with, by the keep-newest
@@ -1381,6 +1381,11 @@ impl RefreshTask {
         // holding it, and every refresh queued behind it, for ever.
         let source =
             super::source_stall::with_stall_timeout(data_update.data, dataset_name.to_string());
+        // After the timeout, which a batch without rows restarts too.
+        let source = match overwrite {
+            InsertOp::Append => without_empty_batches(source),
+            _ => source,
+        };
         // Fence the commit before deciding whether to keep its rows, so no
         // subscriber can arrive between that decision and the publish.
         let publisher = self
@@ -2027,7 +2032,7 @@ impl RefreshTask {
                     }
                     other => other,
                 };
-                let new_rows = match update {
+                match update {
                     // Ordering versions by time replaces the exact-row dedupe: it is
                     // seeded with the stored keys and times from the same window start.
                     // A refresh that keeps the last arrival still needs the dedupe, or
@@ -2048,11 +2053,6 @@ impl RefreshTask {
                         Err(e) => Err(e),
                     },
                     Err(e) => Err(e),
-                };
-                if stored_from == StoredRowsFrom::None {
-                    new_rows
-                } else {
-                    new_rows.map(without_empty_batches)
                 }
             }
             Err(e) => {
@@ -4896,7 +4896,6 @@ mod tests {
     use data_components::arrow::write::MemTable;
     use datafusion::catalog::Session;
     use datafusion::physical_plan::ExecutionPlan;
-    use datafusion::physical_plan::SendableRecordBatchStream;
     use datafusion::physical_plan::collect;
     use datafusion::physical_plan::memory::MemoryStream;
     use datafusion::prelude::SessionContext;
@@ -6099,9 +6098,15 @@ mod tests {
     /// A source that sends a batch and then goes silent, as a connection the network
     /// stopped carrying does, fails the refresh once the stall timeout passes: retried,
     /// and counted on the attempt. Without the timeout the write waits for ever and
-    /// nothing is counted.
+    /// nothing is counted. So does an append whose batch lost all its rows, as stored
+    /// already, before the source went silent.
     #[tokio::test(start_paused = true)]
     async fn a_source_silent_mid_refresh_fails_retriably() {
+        silent_mid_refresh(3, UpdateType::Overwrite).await;
+        silent_mid_refresh(0, UpdateType::Append).await;
+    }
+
+    async fn silent_mid_refresh(rows: usize, update_type: UpdateType) {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         let accelerator = Arc::new(
             MemTable::try_new(Arc::clone(&schema), vec![vec![]])
@@ -6127,11 +6132,12 @@ mod tests {
             Arc::clone(&schema),
             vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
         )
-        .expect("batch should be created");
+        .expect("batch should be created")
+        .slice(0, rows);
         let sent = futures::stream::iter(vec![Ok(batch)]).chain(futures::stream::pending());
         let update_stream: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), sent));
-        let update = StreamingDataUpdate::new(update_stream, UpdateType::Overwrite);
+        let update = StreamingDataUpdate::new(update_stream, update_type);
 
         let timeout = super::super::source_stall::SOURCE_STALL_TIMEOUT;
         let started = tokio::time::Instant::now();

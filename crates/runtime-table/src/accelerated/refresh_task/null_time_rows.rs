@@ -22,8 +22,11 @@ limitations under the License.
 //! key is not stored: a NULL time is older than any time. The source returns them on every
 //! refresh, so the ones `retention_sql` deletes are left out, or they would show again
 //! after each refresh until the next retention pass.
+//!
+//! Where reading them again would cost or break more than that, an append reads only the
+//! rows after the mark and says so once (see [`RefreshTask::cannot_append_null_times`]).
 
-use super::{AppendMark, RefreshTask, StreamingDataUpdate, accelerator_df};
+use super::{AppendMark, RefreshTask, StreamingDataUpdate, accelerator_df, computed_columns};
 use crate::accelerated::refresh::Refresh;
 use crate::federated::FederatedTable;
 use crate::filter_converter::TimestampFilterConvert;
@@ -42,9 +45,12 @@ use datafusion::prelude::{Expr, SessionContext, ident};
 use datafusion_expr::TableProviderFilterPushDown;
 use datafusion_expr::utils::split_conjunction;
 use futures::StreamExt;
+use runtime_table_partition::provider::PartitionTableProvider;
+use spice_table::LayerWalk;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::runtime::Handle;
-use util::expr::simplify_expr;
+use util::expr::{coerce_and_simplify_exprs, simplify_expr};
 
 /// How many bytes of rows with a NULL time are held before their keys are looked up in
 /// the acceleration. One lookup reads the key columns of every stored row.
@@ -69,22 +75,53 @@ impl RefreshTask {
         }
         let or_null_time =
             converter.convert_high_water_mark_or_null_time(mark.time, mark.partition);
-        if pushed_down_alike(source, &after_mark, &or_null_time) {
-            or_null_time
-        } else {
-            tracing::debug!(
-                "The append refresh of {} {} does not read rows without a time: its source cannot select them together with the rows after a time",
-                self.component_type(),
+        let Some(reason) = self.cannot_append_null_times(source, &after_mark, &or_null_time) else {
+            return or_null_time;
+        };
+        if !self.null_times_reported.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "Dataset '{}' does not load a row that arrives after the first load without a value in its time_column: {reason}. Run a full refresh to load such rows.",
                 self.dataset_name,
             );
-            after_mark
+        }
+        after_mark
+    }
+
+    /// Why this dataset's appends read no rows with a NULL time, if they cannot.
+    fn cannot_append_null_times(
+        &self,
+        source: &Arc<dyn TableProvider>,
+        after_mark: &Expr,
+        or_null_time: &Expr,
+    ) -> Option<&'static str> {
+        // Such a table does not report its key, so the refresh cannot compare versions.
+        let keyed_by_partition = spice_table::find_concrete::<PartitionTableProvider>(
+            self.accelerator.as_ref(),
+            LayerWalk::Write,
+        )
+        .is_some_and(|table| !table.creator().primary_key().is_empty());
+        // The scan computes embeddings and writes the indexes before any row can be left
+        // out, so each refresh would repeat both for every row it reads again, and an
+        // index would take a version the acceleration refuses.
+        let computes = !computed_columns(&source.schema()).is_empty()
+            || spice_table::nodes(source.as_ref(), LayerWalk::Index)
+                .any(|node| !node.indexes().is_empty());
+        if keyed_by_partition {
+            Some("the acceleration has both a primary_key and partition_by")
+        } else if computes {
+            Some("the dataset has embeddings or a search index")
+        } else if pushed_down_alike(source, after_mark, or_null_time) {
+            None
+        } else {
+            Some("the source cannot select them together with the rows after a time")
         }
     }
 
     /// Whether an append loads rows with a NULL time, as the first load does: not when an
     /// explicit `refresh_data_window` leaves them out, not into a time column that takes no
-    /// NULL, and not into a table that keeps the last arrival of a key, where such a row
-    /// would replace a newer one.
+    /// NULL, not into a table that keeps the last arrival of a key, where such a row would
+    /// replace a newer one, and not for a one-off `refresh_sql`, whose columns may differ:
+    /// the next refresh would take the row it wrote for the source's.
     fn appends_null_times(&self, refresh: &Refresh) -> bool {
         let Some(time_column) = refresh.time_column.as_deref() else {
             return false;
@@ -97,7 +134,8 @@ impl RefreshTask {
             .accelerator
             .constraints()
             .is_some_and(|constraints| constraints.iter().next().is_some());
-        (refresh.period.is_none() || refresh.period_keeps_null_time)
+        refresh.override_sql_raw.is_none()
+            && (refresh.period.is_none() || refresh.period_keeps_null_time)
             && schema.field(index).is_nullable()
             && (!has_key || self.keeps_newest(refresh))
     }
@@ -144,11 +182,13 @@ impl RefreshTask {
         delete: &Expr,
         schema: &SchemaRef,
     ) -> Option<Arc<dyn PhysicalExpr>> {
-        DFSchema::try_from(Arc::clone(schema))
-            .and_then(|schema| {
-                SessionContext::new()
-                    .state()
-                    .create_physical_expr(delete.clone(), &schema)
+        // `now()` has a value only once it is simplified.
+        coerce_and_simplify_exprs([delete.clone()], schema)
+            .and_then(|mut delete| {
+                SessionContext::new().state().create_physical_expr(
+                    delete.remove(0),
+                    &DFSchema::try_from(Arc::clone(schema))?,
+                )
             })
             .inspect_err(|e| {
                 tracing::debug!(
@@ -300,7 +340,7 @@ impl StoredKeys {
             self.io_runtime.clone(),
         )
         .await;
-        let stored_name = |column: &str| format!("stored_{column}");
+        let stored_name = |column: &str| format!("__spice_stored_key_{column}");
         let stored = accelerator_df(&self.accelerator, &ctx)?.select(
             self.key
                 .iter()
@@ -328,12 +368,15 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Int32Type, Schema, TimeUnit, TimestampNanosecondType};
     use data_components::arrow::write::MemTable;
     use datafusion::catalog::Session;
-    use datafusion::common::{Constraint, Constraints};
+    use datafusion::common::{Constraint, Constraints, ScalarValue};
     use datafusion::logical_expr::TableType;
     use datafusion::physical_plan::ExecutionPlan;
-    use datafusion::prelude::lit;
+    use datafusion::prelude::{lit, now};
     use futures::TryStreamExt;
     use runtime_component::dataset::acceleration::RefreshMode;
+    use runtime_table_partition::creator::{Error as PartitionCreatorError, PartitionCreator};
+    use runtime_table_partition::{Partition, expression::PartitionedBy};
+    use spice_table::{Index, IndexLayer, SpiceTable};
     use std::time::Duration;
 
     /// `(id, ts, val)`.
@@ -387,13 +430,8 @@ mod tests {
         Refresh::new(RefreshMode::Append).time_column("Ts".to_string())
     }
 
-    /// The batches an append refresh writes.
-    async fn appended_batches(
-        source: Arc<dyn TableProvider>,
-        accelerator: Arc<dyn TableProvider>,
-        refresh: &Refresh,
-    ) -> Vec<RecordBatch> {
-        let task = RefreshTaskBuilder::new(
+    fn task(source: Arc<dyn TableProvider>, accelerator: Arc<dyn TableProvider>) -> RefreshTask {
+        RefreshTaskBuilder::new(
             runtime_status::RuntimeStatus::new(),
             TableReference::bare("null_times"),
             Arc::new(FederatedTable::new_unchecked(source)),
@@ -402,15 +440,7 @@ mod tests {
             Handle::current(),
             Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
-        .build();
-        let Ok(update) = task.time_filtered_append(refresh, None).await else {
-            panic!("the append reads its source");
-        };
-        update
-            .data
-            .try_collect()
-            .await
-            .expect("the append reads its rows")
+        .build()
     }
 
     /// The rows an append refresh writes, in the order it writes them.
@@ -419,8 +449,18 @@ mod tests {
         accelerator: Arc<dyn TableProvider>,
         refresh: &Refresh,
     ) -> Vec<Row> {
-        appended_batches(source, accelerator, refresh)
+        let Ok(update) = task(source, accelerator)
+            .time_filtered_append(refresh, None)
             .await
+        else {
+            panic!("the append reads its source");
+        };
+        let batches: Vec<_> = update
+            .data
+            .try_collect()
+            .await
+            .expect("the append reads its rows");
+        batches
             .iter()
             .flat_map(|batch| {
                 let ids = batch.column(0).as_primitive::<Int32Type>();
@@ -489,13 +529,24 @@ mod tests {
         let rows = [(1, Some(100), 0), (2, None, 0), (3, None, 0)];
         let refresh = append().versions_by_time(Some(VersionsByTime::default()));
         for key in [vec![], vec![0]] {
-            let batches = appended_batches(
-                table(&schema, &rows, &[]).await,
-                table(&schema, &rows, &key).await,
-                &refresh,
-            )
-            .await;
-            assert!(batches.is_empty(), "key {key:?}: {batches:?}");
+            let accelerator = table(&schema, &rows, &key).await;
+            let task = task(table(&schema, &rows, &[]).await, Arc::clone(&accelerator));
+            let Ok(update) = task.time_filtered_append(&refresh, None).await else {
+                panic!("the append reads its source");
+            };
+            task.write_streaming_data_update(None, update, None)
+                .await
+                .expect("the append is written");
+            let ctx = SessionContext::new();
+            let plan = accelerator
+                .scan(&ctx.state(), None, &[], None)
+                .await
+                .expect("the acceleration scans");
+            let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                .await
+                .expect("the acceleration reads");
+            let sizes: Vec<_> = batches.iter().map(RecordBatch::num_rows).collect();
+            assert_eq!(sizes, [3], "key {key:?}");
         }
     }
 
@@ -507,7 +558,11 @@ mod tests {
         let source = [(2, None, 9), (3, None, 0), (4, Some(200), 9)];
         let refresh = append()
             .versions_by_time(Some(VersionsByTime::default()))
-            .retention_delete_expr(Some(ident("val").eq(lit(9))));
+            .retention_delete_expr(Some(
+                ident("val")
+                    .eq(lit(9))
+                    .and(now().gt(lit(ScalarValue::TimestampNanosecond(Some(0), None)))),
+            ));
         for key in [vec![], vec![0]] {
             let mut rows = appended(
                 table(&schema, &source, &[]).await,
@@ -528,6 +583,8 @@ mod tests {
         let source = [(2, None, 0), (3, Some(200), 0)];
         let stored = [(1, Some(100), 0)];
         let window = append().period(Duration::from_secs(1));
+        let mut one_off = append();
+        one_off.override_sql_raw = Some("SELECT * FROM null_times".to_string());
         for (case, accelerated, key, refresh, loads) in [
             ("no window", schema(true), vec![], append(), true),
             ("data window", schema(true), vec![], window.clone(), false),
@@ -538,6 +595,7 @@ mod tests {
                 window.period_keeps_null_time(true),
                 true,
             ),
+            ("one-off SQL", schema(true), vec![], one_off, false),
             ("NOT NULL time", schema(false), vec![], append(), false),
             (
                 "last arrival of a key",
@@ -558,6 +616,133 @@ mod tests {
                 table(&nullable, &source, &[]).await,
                 table(&accelerated, &stored, &key).await,
                 &refresh,
+            )
+            .await;
+            assert_eq!(rows.contains(&(2, None, 0)), loads, "{case}: {rows:?}");
+            assert!(rows.contains(&(3, Some(200), 0)), "{case}: {rows:?}");
+        }
+    }
+
+    #[derive(Debug)]
+    struct AnIndex;
+
+    #[async_trait::async_trait]
+    impl Index for AnIndex {
+        fn name(&self) -> &'static str {
+            "an_index"
+        }
+
+        fn required_columns(&self) -> Vec<String> {
+            vec!["Id".to_string()]
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Makes the partitions of a table with a primary key; one of them is stored.
+    #[derive(Debug)]
+    struct KeyedPartitions {
+        key: Vec<String>,
+        stored: Arc<dyn TableProvider>,
+    }
+
+    #[async_trait::async_trait]
+    impl PartitionCreator for KeyedPartitions {
+        fn dataset_name(&self) -> &'static str {
+            "null_times"
+        }
+
+        fn primary_key(&self) -> &[String] {
+            &self.key
+        }
+
+        async fn create_partition(
+            &self,
+            partition_values: Vec<ScalarValue>,
+        ) -> Result<Partition, PartitionCreatorError> {
+            Ok(Partition {
+                partition_values,
+                table_provider: Arc::clone(&self.stored),
+            })
+        }
+
+        async fn infer_existing_partitions(&self) -> Result<Vec<Partition>, PartitionCreatorError> {
+            Ok(vec![
+                self.create_partition(vec![ScalarValue::Int32(Some(0))])
+                    .await?,
+            ])
+        }
+
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&Expr],
+        ) -> Result<Vec<TableProviderFilterPushDown>, DataFusionError> {
+            Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+        }
+    }
+
+    async fn partitioned(schema: &SchemaRef, rows: &[Row], key: &[&str]) -> Arc<dyn TableProvider> {
+        let creator = KeyedPartitions {
+            key: key.iter().map(ToString::to_string).collect(),
+            stored: table(schema, rows, &[]).await,
+        };
+        let by = vec![PartitionedBy {
+            name: "val".to_string(),
+            expression: ident("val"),
+        }];
+        Arc::new(
+            PartitionTableProvider::new(Arc::new(creator), by, Arc::clone(schema))
+                .await
+                .expect("the partitions make a table"),
+        )
+    }
+
+    /// An append asks for no rows with a NULL time where its scan computes a column or
+    /// writes an index for every row it reads, nor for a partitioned table whose key the
+    /// refresh cannot see.
+    #[tokio::test]
+    async fn null_time_rows_stay_out_where_reading_them_again_does_harm() {
+        let plain = schema(true);
+        let mut embedded = plain.as_ref().clone();
+        arrow_tools::schema::set_computed_columns_meta_for_base_column(
+            &mut embedded,
+            "Id",
+            &["val".to_string()],
+        );
+        let rows = [(2, None, 0), (3, Some(200), 0)];
+        let stored = [(1, Some(100), 0)];
+        let source = table(&plain, &rows, &[]).await;
+        let indexed: Arc<dyn TableProvider> = SpiceTable::over(
+            Arc::new(IndexLayer::with_indexes(vec![Arc::new(AnIndex)])),
+            Arc::clone(&source),
+        );
+        for (case, source, accelerator, loads) in [
+            (
+                "partitions without a key",
+                Arc::clone(&source),
+                partitioned(&plain, &stored, &[]).await,
+                true,
+            ),
+            (
+                "partitions with a key",
+                source,
+                partitioned(&plain, &stored, &["Id"]).await,
+                false,
+            ),
+            ("index", indexed, table(&plain, &stored, &[]).await, false),
+            (
+                "embeddings",
+                table(&Arc::new(embedded), &rows, &[]).await,
+                table(&plain, &stored, &[]).await,
+                false,
+            ),
+        ] {
+            let rows = appended(
+                source,
+                accelerator,
+                &append().versions_by_time(Some(VersionsByTime::default())),
             )
             .await;
             assert_eq!(rows.contains(&(2, None, 0)), loads, "{case}: {rows:?}");
