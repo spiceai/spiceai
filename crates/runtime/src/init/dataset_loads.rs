@@ -65,6 +65,19 @@ pub(crate) struct DatasetLoads {
     /// The spicepod names of the datasets whose definition was rejected before any load
     /// ([`DatasetLoads::reject_definitions`]).
     rejected: parking_lot::Mutex<HashSet<String>>,
+    /// Datasets the Spicepod change being applied loads again or removes, until
+    /// its app is installed ([`DatasetLoads::is_changing`]).
+    changing: parking_lot::Mutex<HashSet<ResolvedTableReference>>,
+}
+
+/// A Spicepod change being applied, from [`DatasetLoads::begin_change`] until its
+/// app is installed or it is given up.
+pub(crate) struct DatasetChange(Arc<DatasetLoads>);
+
+impl Drop for DatasetChange {
+    fn drop(&mut self) {
+        self.0.changing.lock().clear();
+    }
 }
 
 impl Default for DatasetLoads {
@@ -74,6 +87,7 @@ impl Default for DatasetLoads {
             before_startup: parking_lot::Mutex::new(Some(HashSet::new())),
             refused: parking_lot::Mutex::new(HashSet::new()),
             rejected: parking_lot::Mutex::new(HashSet::new()),
+            changing: parking_lot::Mutex::new(HashSet::new()),
         }
     }
 }
@@ -235,6 +249,21 @@ impl DatasetLoads {
             .contains_key(&resolve_table_reference(name.clone()))
     }
 
+    /// Starts applying a Spicepod change. The caller holds the runtime's apply
+    /// lock, and drops this once the change's app is installed.
+    pub(crate) fn begin_change(self: &Arc<Self>) -> DatasetChange {
+        DatasetChange(Arc::clone(self))
+    }
+
+    /// Whether a Spicepod change being applied loads `name` again or removes it.
+    /// Its table may be replaced already, while the installed app still has the
+    /// old definition.
+    pub(crate) fn is_changing(&self, name: &TableReference) -> bool {
+        self.changing
+            .lock()
+            .contains(&resolve_table_reference(name.clone()))
+    }
+
     /// Stops every running load of `name`, and returns once none of them is
     /// attempting or will attempt again. Returns whether a load was running: a
     /// load still retrying never registered the dataset, so the configuration
@@ -245,6 +274,7 @@ impl DatasetLoads {
         if let Some(before_startup) = self.before_startup.lock().as_mut() {
             before_startup.insert(name.clone());
         }
+        self.changing.lock().insert(name.clone());
         let Some((attempt_lock, token)) = self
             .loads
             .lock()

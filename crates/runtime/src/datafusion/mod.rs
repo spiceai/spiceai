@@ -2052,14 +2052,6 @@ impl DataFusion {
         None
     }
 
-    /// Asks for `name` to be reopened, as a change of its writer does.
-    pub(crate) fn request_writer_reload(&self, name: &TableReference) {
-        // Nothing receives it once the runtime shuts down.
-        let _ = self
-            .writer_role_changes
-            .send(WriterRoleChange::Dataset(name.clone()));
-    }
-
     /// Taken once, by the runtime that handles writer-role changes.
     pub(crate) fn take_writer_role_changes(
         &self,
@@ -4554,6 +4546,30 @@ impl DataFusion {
         }
     }
 
+    /// The permit to replace `table`, or `None` if it is no longer the one
+    /// registered. Nothing else replaces or removes it while the permit is held.
+    ///
+    /// Unlike [`Self::generation_lock`], this revokes no bootstrap: one that a
+    /// Spicepod change is loading with is not this caller's to end, and none has
+    /// begun a generation while the permit is free.
+    pub(crate) async fn permit_to_replace(
+        &self,
+        name: &TableReference,
+        table: &TableInstance,
+    ) -> Result<Option<GenerationPermit>> {
+        let permit =
+            self.change_generations
+                .lock(name)
+                .await
+                .context(UnableToDrainChangesSnafu {
+                    dataset_name: name.to_string(),
+                })?;
+        Ok(self
+            .table_instance_is_current(table)
+            .await
+            .then_some(permit))
+    }
+
     async fn generation_lock(&self, name: &TableReference) -> Result<GenerationPermit> {
         self.revoke_accelerator_bootstrap(name);
         self.change_generations
@@ -4695,6 +4711,7 @@ impl DataFusion {
         secrets: Arc<TokioRwLock<Secrets>>,
         bootstrap_status: AcceleratorBootstrap,
         initial_partition_filters: Option<Vec<datafusion_expr::Expr>>,
+        permit: Option<GenerationPermit>,
     ) -> Result<PreparedAcceleratedTable> {
         self.prepare_accelerated_table(
             Arc::new(dataset.clone()),
@@ -4703,7 +4720,7 @@ impl DataFusion {
             secrets,
             bootstrap_status,
             initial_partition_filters,
-            None,
+            permit,
             false,
             None,
         )
