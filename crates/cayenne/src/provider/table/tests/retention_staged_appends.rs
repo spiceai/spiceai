@@ -250,21 +250,14 @@ async fn a_retention_pass_does_not_wait_for_an_update_that_ended_unpublished() {
 }
 
 /// The same update ends unpublished once the pass already waits for it: the pass
-/// ends, and the change stream goes on. With `busy`, other writers always queue
-/// for the write lock.
-async fn the_pass_stops_waiting_for_an_update_that_ends_unpublished(mut table: Table, busy: bool) {
+/// ends, also while another writer keeps the write lock, and the change stream
+/// goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retention_pass_stops_waiting_for_an_update_that_ends_unpublished() {
+    let mut table = Table::seeded("retention_update_ends_in_wait", false, true).await;
     let held = table.hold_maintenance();
-    let mut writers = tokio::task::JoinSet::new();
-    for _ in 0..if busy { 3 } else { 0 } {
-        let provider = Arc::clone(&table.provider);
-        writers.spawn(async move {
-            loop {
-                let _write = provider.write_lock.lock().await;
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        });
-    }
     let staged = table.stage_update(&[1, 4]).await;
+    let writing = Arc::clone(&table.provider.write_lock).lock_owned().await;
     let provider = Arc::clone(&table.provider);
     let pass = table
         .retention_pass_during(async move {
@@ -276,6 +269,7 @@ async fn the_pass_stops_waiting_for_an_update_that_ends_unpublished(mut table: T
         })
         .await;
     assert_eq!(pass, RetentionPass::DeferredTransient);
+    drop(writing);
     let later = table.stage_update(&[2, 3]).await;
     later.finish().await.expect("a later update publishes");
     drop(held);
@@ -288,16 +282,57 @@ async fn the_pass_stops_waiting_for_an_update_that_ends_unpublished(mut table: T
     assert_eq!(table.rows().await, updated(&[1, 2, 3, 4]));
 }
 
+/// An update of an inline row that is rolled back leaves no tombstone pending, so
+/// the pass runs. In the object-native location, where an update commits only as
+/// it publishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_retention_pass_stops_waiting_for_an_update_that_ends_unpublished() {
-    let table = Table::seeded("retention_update_ends_in_wait", false, true).await;
-    the_pass_stops_waiting_for_an_update_that_ends_unpublished(table, false).await;
+async fn a_retention_pass_runs_after_an_update_of_an_inline_row_is_rolled_back() {
+    let mut table = Table::seeded("retention_rolled_back_update", true, true).await;
+    let held = table.hold_maintenance();
+    let staged = table.stage_update(&[1, 4]).await;
+    assert!(
+        table.provider.inline_changes_unpublished(),
+        "premise: the update staged a tombstone of the inline row"
+    );
+    drop(staged);
+    let pass = table.provider.apply_retention_filters().await;
+    assert_eq!(pass.expect("the pass runs"), RetentionPass::Deleted(4));
+    drop(held);
+    table.reopen().await;
+    assert_eq!(table.rows().await, [(2, 60)]);
 }
 
+/// A recovery in this process publishes the tombstones of updates that ended
+/// unpublished, so a pass runs after it, whether the update ends before the
+/// recovery or after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_retention_pass_beside_busy_writers_stops_waiting_for_an_update_that_ends_unpublished() {
-    let table = Table::seeded("retention_update_ends_beside_writers", false, true).await;
-    the_pass_stops_waiting_for_an_update_that_ends_unpublished(table, true).await;
+async fn a_retention_pass_runs_after_a_recovery_publishes_the_tombstone() {
+    for ends_first in [true, false] {
+        let name = "retention_recovered_tombstone";
+        let table = Table::seeded(name, false, true).await;
+        let _held = table.hold_maintenance();
+        let mut staged = Some(table.stage_update(&[1, 4]).await);
+        if ends_first {
+            staged = None;
+        }
+        let writer = table.provider.write_lock().lock().await;
+        table
+            .provider
+            .publish_recovered_protected_snapshots()
+            .await
+            .expect("recover the committed update");
+        drop(writer);
+        drop(staged);
+        assert!(
+            !table.provider.inline_changes_unpublished(),
+            "premise: the recovery published the tombstone"
+        );
+        let pass = table.provider.apply_retention_filters().await;
+        assert!(
+            matches!(pass, Ok(RetentionPass::Deleted(_))),
+            "ends first: {ends_first}, {pass:?}"
+        );
+    }
 }
 
 /// An update that publishes after the pass has deleted its rows, and before the

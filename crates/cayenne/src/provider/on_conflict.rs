@@ -47,6 +47,7 @@ use parking_lot::Mutex as ParkingMutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -62,6 +63,10 @@ pub struct PreparedOnConflictDeletionPublish {
     pub(crate) durable_payload: Option<PreparedOnConflictDurablePayload>,
     pub(crate) cleanup_armed: bool,
     pub(crate) pending_inline_tombstone_owned: bool,
+    /// The table's `abandoned_inline_tombstones` while this value's inline
+    /// tombstone counts as pending: from its staging until the publish or a
+    /// rollback, which clear this before they lower the pending count.
+    pub(crate) abandoned_inline_tombstones: Option<Arc<AtomicU64>>,
     pub(crate) table: CayenneTableProvider,
     pub(crate) publish_as_protected_snapshot: bool,
     pub(crate) target_snapshot_id: String,
@@ -182,6 +187,14 @@ impl PreparedOnConflictDeletionPublish {
     /// deleting staged vectors would be unsafe, but counters and deferred flips
     /// owned by this process must still be restored before the value is dropped.
     pub fn retain_files_for_wal_recovery(&mut self) {
+        self.roll_back_bookkeeping();
+        self.cleanup_armed = false;
+    }
+
+    fn roll_back_bookkeeping(&mut self) {
+        if self.pending_inline_tombstone_owned {
+            self.abandoned_inline_tombstones = None;
+        }
         if let Some(payload) = self.durable_payload.as_mut() {
             self.table.restore_aborted_inline_tombstone_bookkeeping(
                 &mut self.pending_inline_tombstone_owned,
@@ -194,7 +207,6 @@ impl PreparedOnConflictDeletionPublish {
                 &mut no_pending_flips,
             );
         }
-        self.cleanup_armed = false;
     }
 
     /// Disarm abort cleanup when recovery proves that an ambiguously completed
@@ -222,20 +234,14 @@ impl PreparedOnConflictDeletionPublish {
 
 impl Drop for PreparedOnConflictDeletionPublish {
     fn drop(&mut self) {
+        if self.cleanup_armed {
+            self.roll_back_bookkeeping();
+        }
+        if let Some(abandoned) = self.abandoned_inline_tombstones.take() {
+            abandoned.fetch_add(1, Ordering::Release);
+        }
         if !self.cleanup_armed {
             return;
-        }
-        if let Some(payload) = self.durable_payload.as_mut() {
-            self.table.restore_aborted_inline_tombstone_bookkeeping(
-                &mut self.pending_inline_tombstone_owned,
-                &mut payload.pending_durable_flips,
-            );
-        } else {
-            let mut no_pending_flips = Vec::new();
-            self.table.restore_aborted_inline_tombstone_bookkeeping(
-                &mut self.pending_inline_tombstone_owned,
-                &mut no_pending_flips,
-            );
         }
         let paths = self.cleanup_paths();
         if paths.is_empty() {

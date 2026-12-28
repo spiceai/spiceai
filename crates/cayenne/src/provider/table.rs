@@ -4626,6 +4626,12 @@ pub struct CayenneTableProvider {
     /// high and the next inline insert reschedules the checkpoint, by which time
     /// the fast backgrounded finalize has published and decremented this.
     pending_inline_tombstones: Arc<AtomicU64>,
+    /// How many of [`Self::pending_inline_tombstones`] no write will publish: each
+    /// one's upsert ended after its commit and before its publish. Opening the
+    /// table again, or a recovery in this process, publishes them. A recovery
+    /// starts a new count, so an upsert staged before it that ends later is not
+    /// counted.
+    abandoned_inline_tombstones: Arc<ArcSwap<AtomicU64>>,
     /// Serialized bytes held in `cayenne_inlined_delete` for this table.
     ///
     /// Tombstones are written for EVERY superseded PK — including one whose prior
@@ -18607,6 +18613,7 @@ impl CayenneTableProvider {
                 crate::provider::structural_version::StructuralVersion::new(),
             ),
             pending_inline_tombstones: Arc::new(AtomicU64::new(0)),
+            abandoned_inline_tombstones: Arc::new(ArcSwap::default()),
             inlined_tombstone_bytes: Arc::new(AtomicI64::new(
                 inlined_stats.tombstone_metastore_bytes(),
             )),
@@ -21736,6 +21743,7 @@ impl CayenneTableProvider {
             scan_input_version: Arc::clone(&self.scan_input_version),
             structural_version: Arc::clone(&self.structural_version),
             pending_inline_tombstones: Arc::clone(&self.pending_inline_tombstones),
+            abandoned_inline_tombstones: Arc::clone(&self.abandoned_inline_tombstones),
             inlined_tombstone_bytes: Arc::clone(&self.inlined_tombstone_bytes),
             published_inlined_seq: Arc::clone(&self.published_inlined_seq),
             inline_appends_in_flight: Arc::clone(&self.inline_appends_in_flight),
@@ -28426,6 +28434,9 @@ impl CayenneTableProvider {
             durable_payload,
             cleanup_armed: defer_catalog_commit,
             pending_inline_tombstone_owned: defer_catalog_commit && inlined_delete_id.is_some(),
+            abandoned_inline_tombstones: inlined_delete_id
+                .is_some()
+                .then(|| self.abandoned_inline_tombstones.load_full()),
             table: self.clone_for_write(),
             publish_as_protected_snapshot: !defer_catalog_commit,
             target_snapshot_id,
@@ -28698,6 +28709,7 @@ impl CayenneTableProvider {
             // `inlined_locally_published` insert to any scan that loads the new
             // generation with `Acquire`.
             self.bump_inlined_generation();
+            prepared.abandoned_inline_tombstones = None;
             self.release_pending_inline_tombstone();
         }
 
@@ -45920,9 +45932,9 @@ impl CayenneTableProvider {
     /// only the published version of a key, so its tombstone would hide a staged
     /// newer version that no longer matches `retention_sql`.
     ///
-    /// `None` when the pass cannot run until the table is opened again
-    /// ([`Self::inline_tombstone_without_writer`]). The wait keeps new appends out, so
-    /// it ends as soon as that is so, instead of at the drain timeout.
+    /// `None` when an update ended unpublished and left a tombstone pending
+    /// ([`Self::abandoned_inline_tombstones`]). The wait keeps new appends out, so it
+    /// ends as soon as that is so, instead of at the drain timeout.
     ///
     /// # Errors
     ///
@@ -45933,15 +45945,12 @@ impl CayenneTableProvider {
             return Ok(Some(self.write_lock_arc().lock_owned().await));
         }
         let abandoned = async {
-            loop {
-                if self.inline_tombstone_without_writer() {
-                    // An upsert that has not registered holds `write_lock` until its
-                    // tombstone is published.
-                    let _write_guard = self.write_lock.lock().await;
-                    if self.inline_tombstone_without_writer() {
-                        return;
-                    }
-                }
+            while self
+                .abandoned_inline_tombstones
+                .load()
+                .load(Ordering::Acquire)
+                == 0
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
@@ -49313,6 +49322,7 @@ impl CayenneTableProvider {
                 .lock()
                 .extend(recovered_inline_tombstone_ids);
             self.pending_tombstone_deltas.lock().drain_through(u64::MAX);
+            self.abandoned_inline_tombstones.store(Arc::default());
             self.pending_inline_tombstones.store(0, Ordering::Release);
             self.bump_inlined_structural_epoch();
             self.arm_inline_tombstone_reclaim();
@@ -51121,20 +51131,6 @@ impl CayenneTableProvider {
     /// Maintenance that rewrites the inline corpus defers meanwhile.
     pub(crate) fn inline_changes_unpublished(&self) -> bool {
         self.pending_inline_tombstones.load(Ordering::Acquire) > 0 || self.has_held_publishes()
-    }
-
-    /// Whether a staged tombstone is pending that no registered write will publish.
-    /// Read under `write_lock`, no write at all will: its upsert ended after the
-    /// tombstone was committed and before it published. Opening the table again
-    /// publishes both.
-    ///
-    /// A staged append is registered until it has published its tombstone, and from
-    /// before it commits it, or before it drops the `write_lock` it holds across
-    /// both.
-    fn inline_tombstone_without_writer(&self) -> bool {
-        self.pending_inline_tombstones.load(Ordering::Acquire) > 0
-            && !self.has_inflight_staging_appends()
-            && !self.has_held_publishes()
     }
 
     /// [`Self::inline_changes_unpublished`], leaving out the changes of the
