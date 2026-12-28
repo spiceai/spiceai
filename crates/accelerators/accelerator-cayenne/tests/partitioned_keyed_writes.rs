@@ -69,7 +69,7 @@ async fn partitioned_table(
 
 /// [`partitioned_table`] with extra acceleration `params`, returning the error
 /// creating or reopening it reports.
-async fn try_partitioned_table(
+pub(crate) async fn try_partitioned_table(
     ctx: &SessionContext,
     dir: &Path,
     keyed: bool,

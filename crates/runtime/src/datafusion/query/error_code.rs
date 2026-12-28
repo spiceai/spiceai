@@ -71,6 +71,18 @@ impl From<&DataFusionError> for ErrorCode {
             {
                 ErrorCode::QueryPlanningError
             }
+            // A table changed schema while the query was planned.
+            DataFusionError::External(e)
+                if e.downcast_ref::<runtime_datafusion::error::SpiceExternalError>()
+                    .is_some_and(|e| {
+                        matches!(
+                            e,
+                            runtime_datafusion::error::SpiceExternalError::SchemaChangedDuringPlanning { .. }
+                        )
+                    }) =>
+            {
+                ErrorCode::QueryPlanningError
+            }
             DataFusionError::ObjectStore(..)
             | DataFusionError::External(..)
             | DataFusionError::Execution(..) => ErrorCode::QueryExecutionError,
