@@ -1314,3 +1314,85 @@ async fn rebuilt_inner_joins_keep_each_condition_and_its_null_semantics() {
         assert_eq!(answer(&ctx, sql).await, Ok(owned(expected)), "{sql}");
     }
 }
+
+/// spiceai/datafusion#377: the groups of an aggregate that spills come out in the
+/// order that the plan declares, which has no sort for the `ORDER BY` here.
+#[tokio::test]
+async fn a_spilling_aggregate_keeps_the_declared_order_of_its_groups() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ordered.csv");
+    let path = path.display();
+    let ctx = spice_session(|config| config.options_mut().execution.target_partitions = 1);
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "COPY (SELECT 2 - v / 10000 AS a, 9999 - v % 10000 AS k \
+                 FROM generate_series(0, 19999) AS t(v) ORDER BY v) \
+                 TO '{path}' STORED AS CSV OPTIONS ('format.has_header' 'true')"
+            ),
+            &format!(
+                "CREATE EXTERNAL TABLE ordered (a INT, k BIGINT) STORED AS CSV \
+                 WITH ORDER (a DESC) LOCATION '{path}' OPTIONS ('format.has_header' 'true')"
+            ),
+            "SET datafusion.execution.batch_size = 128",
+            "SET datafusion.runtime.memory_limit = '600K'",
+        ],
+    )
+    .await;
+
+    let sql = "SELECT a, count(*) FROM ordered GROUP BY k, a ORDER BY a DESC LIMIT 3";
+    let plan = answer(&ctx, &format!("EXPLAIN ANALYZE {sql}"))
+        .await
+        .expect("explain runs")
+        .join("\n");
+    assert!(
+        plan.contains("spill_count=") && !plan.contains("spill_count=0,"),
+        "the aggregate has to spill to reach the code this guards: {plan}"
+    );
+    assert_eq!(answer(&ctx, sql).await, Ok(owned(&["2,1", "2,1", "2,1"])));
+}
+
+/// apache/datafusion#27597: a key that is unique in a subquery is not taken for the
+/// first column of the query around it, whose `ORDER BY` would lose its other columns.
+#[tokio::test]
+async fn an_outer_order_by_over_a_grouped_limit_keeps_all_its_columns() {
+    let ctx = spice_session(|config| config.options_mut().execution.target_partitions = 1);
+    run_statements(
+        &ctx,
+        &["CREATE TABLE s(k INT) AS VALUES (3), (1), (4), (2), (3)"],
+    )
+    .await;
+    let sql = "SELECT c, k FROM (SELECT k, count(*) AS c FROM s GROUP BY k ORDER BY c LIMIT 10) \
+               ORDER BY c, k";
+    assert_eq!(
+        answer(&ctx, sql).await,
+        Ok(owned(&["1,1", "1,2", "1,4", "2,3"])),
+        "{sql}"
+    );
+}
+
+/// spiceai/datafusion#385: the results cache is keyed by the plan, so two calls of a
+/// table function with different arguments must not have equal plans.
+#[tokio::test]
+async fn calls_of_a_table_function_with_different_arguments_have_different_plans() {
+    let ctx = spice_session(|_| {});
+    for (one, other) in [
+        (
+            "SELECT value FROM LATERAL generate_series(1, 2) AS g",
+            "SELECT value FROM LATERAL generate_series(1, 3) AS g",
+        ),
+        (
+            "SELECT value FROM generate_series(1, 5 - (2 - 1)) AS g",
+            "SELECT value FROM generate_series(1, (5 - 2) - 1) AS g",
+        ),
+    ] {
+        let mut plans = Vec::new();
+        for sql in [one, other, one] {
+            let plan = ctx.sql(sql).await.expect("query plans");
+            plans.push(plan.into_unoptimized_plan());
+        }
+        assert_ne!(plans[0], plans[1], "{one} and {other}");
+        assert_eq!(plans[0], plans[2], "{one} twice");
+    }
+}
