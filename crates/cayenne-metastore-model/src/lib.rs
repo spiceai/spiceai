@@ -101,7 +101,7 @@ impl Kind {
 }
 
 /// Runs that remove a safeguard or an assumption and still hold.
-const RULE_NOT_REQUIRED: [&str; 18] = [
+const RULE_NOT_REQUIRED: [&str; 20] = [
     // The sweep observes every replaced snapshot in one pass, and a snapshot
     // that resolves through S was replaced before S, so it is due no later
     // than S: the cascade never fires. The state keeps it so that a forget
@@ -122,6 +122,8 @@ const RULE_NOT_REQUIRED: [&str; 18] = [
     "read-transaction-minimal-no-overlay-read-keys",
     "read-transaction-widened-no-overlay-read-keys",
     "mem-tier-late-stamp",
+    "mem-tier-no-one-call",
+    "mem-tier-no-insert-records",
     "data-files-retire-prepared-lean-3-retire-ignores-reservation",
     "standby-early-safety",
     "intent-roll-forward-partitioned-without-done-2-exhaust",
@@ -297,7 +299,7 @@ pub fn runs() -> Vec<Run> {
             mode: "mem-tier-seal-delete-only-no-one-call",
             bound: 3,
             seed: None,
-            failure: "recovered reads match the source",
+            failure: "",
         },
         Run {
             name: "mem-tier-no-insert-records",
@@ -305,7 +307,7 @@ pub fn runs() -> Vec<Run> {
             mode: "mem-tier-seal-delete-only-no-insert-records",
             bound: 3,
             seed: None,
-            failure: "recovered reads match the source",
+            failure: "",
         },
         Run {
             name: "mem-tier-no-capture-reservation",

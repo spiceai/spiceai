@@ -170,6 +170,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
@@ -621,23 +622,12 @@ const MIN_CONSECUTIVE_INLIST_REWRITE_VALUES: usize = 4;
 const MAX_PK_SELECTIVE_INLIST_VALUES: usize = 32;
 /// Upper bound on PK `BETWEEN` span (inclusive) for selective scan fan-out control.
 const MAX_PK_SELECTIVE_RANGE_SPAN: i64 = 32;
-/// Maximum tombstone keys pushed into the Vortex scan predicate as `NOT IN`.
-///
-/// Sized so sparse-to-moderate key-delete sets still get Vortex chunk pruning
-/// (fewer rows decoded) without building an unbounded expression tree. Dense
-/// `MoR` exceeds the bound and falls through to the post-decode deletion filter.
-const MAX_VORTEX_KEY_DELETE_PUSHDOWN: usize = 2048;
-
-/// What a scan planned from a scan view is for, which decides whether it
-/// pushes the keys its tombstones hide into its scan filters as
-/// `pk NOT IN (...)` (see `vortex_key_delete_pushdown_filter`) and whether it
-/// stops at a read deadline.
+/// What a scan planned from a scan view is for, which decides how many sorted
+/// runs it may merge and whether it stops at a read deadline.
 #[derive(Debug, Clone)]
 enum ViewScanFor {
-    /// A query. Pushes the hidden keys, so listing and Vortex skip the files
-    /// and chunks they cover, and stops at `read_deadline` when the table
-    /// serves another instance's writes (see
-    /// [`crate::provider::scan::ReadDeadline`]).
+    /// A query. Stops at `read_deadline` when the table serves another
+    /// instance's writes (see [`crate::provider::scan::ReadDeadline`]).
     Query {
         read_deadline: Option<crate::provider::scan::ReadDeadline>,
     },
@@ -647,11 +637,6 @@ enum ViewScanFor {
     /// datalake row in its output would be in the table twice. One that does
     /// not fold the protected snapshots reads the current snapshot alone, and
     /// drops a row there that a key's newer version in one of them replaced.
-    ///
-    /// Leaves every hidden row to the deletion filters: a
-    /// rewrite reads every file anyway, and its filters' `rows_deleted` counts
-    /// are the yield its reclaim records (see [`super::deletion_yield`]): a
-    /// file pruned from the scan would remove rows that no filter counts.
     Rewrite { folds_protected_snapshots: bool },
 }
 
@@ -4015,6 +4000,9 @@ pub struct CayenneTableProvider {
     /// ([`Self::confirm_head`]); `u64::MAX` until it has. Shared across all
     /// clones for the same table.
     loaded_revision: Arc<AtomicU64>,
+    /// The committed state this table last reloaded its caches from, if known. A
+    /// revision does not name one: a buffered change moves it, its commit does not.
+    loaded_state: Arc<ParkingMutex<Option<Weak<DatasetStateReader>>>>,
     /// Lag baseline for a replica opened without a pinned catalog view.
     initial_catalog_revision: u64,
     replica_catalog_view: Arc<ArcSwapOption<ReplicaCatalogView>>,
@@ -12231,11 +12219,17 @@ impl CayenneTableProvider {
     }
 
     /// Apply a prepared append snapshot while the caller holds this table's
-    /// `listing_fence` write guard.
+    /// `listing_fence` write guard. The snapshot is a clone of the current one, so
+    /// the position deletes of the current one's files are keyed at the clones, as
+    /// [`crate::CayenneCatalog::set_current_snapshots_in_txn`] pointed their rows.
     pub(crate) fn publish_append_snapshot_under_held_fence(
         &self,
         prepared: PreparedAppendSnapshotPublish,
     ) {
+        self.retire_position_deletes(
+            &HashSet::new(),
+            Some((&self.get_current_snapshot_id(), &prepared.snapshot_id)),
+        );
         self.update_current_snapshot_id(&prepared.snapshot_id);
         self.listing_table.store(prepared.listing_table);
         self.current_dir_generation.fetch_add(1, Ordering::Relaxed);
@@ -14651,10 +14645,55 @@ impl CayenneTableProvider {
             .collect::<Result<Vec<_>>>()?;
         let search_config = config.search_config();
         let target_rows = search_config.run_target_rows.get();
+        // Files whose run was uploaded as they were staged, and the rest, in file order.
+        let mut early = Vec::new();
+        let mut rest = Vec::new();
+        for (key, observed) in inputs {
+            match observed.content() {
+                crate::full_text_index::ObservedContent::Run {
+                    key: run_key,
+                    upload,
+                    ..
+                } => {
+                    // The run names the file by the key it was written at.
+                    if *run_key != key {
+                        return Err(Error::Internal {
+                            table: table.to_owned(),
+                            message: format!(
+                                "Full-text run of '{run_key}' was built for another key than '{key}'"
+                            ),
+                        });
+                    }
+                    early.push((key, upload.clone()));
+                }
+                crate::full_text_index::ObservedContent::Rows { .. } => rest.push((key, observed)),
+            }
+        }
+        // An early run's upload can be awaited again, so a retried publication reuses it.
+        let (early_keys, early_uploads): (Vec<_>, Vec<_>) = early.into_iter().unzip();
+        let mut records =
+            futures::future::try_join_all(early_uploads)
+                .await
+                .map_err(|message| Error::Internal {
+                    table: table.to_owned(),
+                    message,
+                })?
+                .into_iter()
+                .zip(early_keys)
+                .map(|(record, key)| {
+                    // An early run covers exactly the one file it was built for.
+                    let covers = cayenne_metastore_actions::state::RunCoverage::new([key])
+                        .ok_or_else(|| Error::Internal {
+                            table: table.to_owned(),
+                            message: "A full-text run must cover at least one data file".to_owned(),
+                        })?;
+                    Ok(crate::full_text_index::FullTextRun { record, covers })
+                })
+                .collect::<Result<Vec<_>>>()?;
         // Consecutive files, about `target_rows` rows per group; a file is never split.
         let mut groups: Vec<Vec<(String, Arc<crate::full_text_index::ObservedFile>)>> = Vec::new();
         let mut group_rows = 0_usize;
-        for input in inputs {
+        for input in rest {
             if groups.is_empty() || group_rows >= target_rows {
                 groups.push(Vec::new());
                 group_rows = 0;
@@ -14673,7 +14712,6 @@ impl CayenneTableProvider {
         let encode_and_upload =
             |group: Vec<(String, Arc<crate::full_text_index::ObservedFile>)>| {
                 let pool = Arc::clone(&self.context.runtime_env().memory_pool);
-                let worker_config = Arc::clone(config);
                 let store = Arc::clone(&store);
                 let prefix = url.prefix().clone();
                 let table_id = self.table_id().to_owned();
@@ -14689,7 +14727,7 @@ impl CayenneTableProvider {
                     let (send, receive) = tokio::sync::oneshot::channel();
                     rayon::spawn(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            crate::full_text_index::encode_observed(&worker_config, &group, &pool)
+                            crate::full_text_index::encode_observed(&group, &pool)
                         }))
                         .unwrap_or_else(|_| {
                             Err("Full-text index encoding task panicked".to_owned())
@@ -14730,11 +14768,39 @@ impl CayenneTableProvider {
         let parallelism = cpu_budget::cpu_budget()
             .cayenne_write_concurrency_ceiling()
             .min(search_config.run_max_parallel.get());
-        futures::stream::iter(groups)
+        let grouped: Vec<_> = futures::stream::iter(groups)
             .map(encode_and_upload)
             .buffered(parallelism)
             .try_collect()
-            .await
+            .await?;
+        records.extend(grouped);
+        Ok(records)
+    }
+
+    /// Where a write into `snapshot_id` uploads a large file's run as the file is staged:
+    /// only when the files it writes there keep their names as their final keys (a flat
+    /// table), so the run is the one the publication would build. `None` otherwise.
+    fn early_full_text_runs(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<crate::full_text_index::EarlyRuns>> {
+        if !Self::is_flat(&self.table_metadata.path, snapshot_id) {
+            return Ok(None);
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Ok(None);
+        };
+        let url = ListingTableUrl::parse(Self::snapshot_dir_url(
+            self.data_root(),
+            self.table_id(),
+            snapshot_id,
+        ))?;
+        Ok(Some(crate::full_text_index::EarlyRuns {
+            store: self.context.runtime_env().object_store(&url)?,
+            prefix: url.prefix().clone(),
+            table_id: self.table_id().to_owned(),
+            runtime,
+        }))
     }
 
     pub(super) fn require_object_store(&self) -> Result<&crate::metadata::ObjectStoreConfig> {
@@ -18673,6 +18739,11 @@ impl CayenneTableProvider {
                     .as_ref()
                     .map_or(u64::MAX, |(view, _)| view.followed.revision),
             )),
+            loaded_state: Arc::new(ParkingMutex::new(
+                replica_view
+                    .as_ref()
+                    .map(|(view, _)| Arc::downgrade(&view.reader)),
+            )),
             initial_catalog_revision,
             replica_served_read: Arc::new(ParkingMutex::new(
                 replica_view.as_ref().map(|(_, read)| *read),
@@ -19716,6 +19787,16 @@ impl CayenneTableProvider {
                     observer.file_written(file_path, size, footer, partition, digest, e_tag);
                 }
             }
+
+            fn file_staged(
+                &self,
+                file_path: &object_store::path::Path,
+                footer: &vortex::file::Footer,
+            ) {
+                for observer in &self.0 {
+                    observer.file_staged(file_path, footer);
+                }
+            }
         }
 
         let super::delta_encoding::WritePolicy {
@@ -20116,6 +20197,7 @@ impl CayenneTableProvider {
                 snapshot_id.to_owned(),
                 Arc::clone(&self.uncommitted_files),
                 &self.context.runtime_env().memory_pool,
+                self.early_full_text_runs(snapshot_id)?,
             ));
         }
         let observer = match observers.len() {
@@ -21660,6 +21742,7 @@ impl CayenneTableProvider {
             table_writes: self.table_writes.clone(),
             last_query_ns: Arc::clone(&self.last_query_ns),
             loaded_revision: Arc::clone(&self.loaded_revision),
+            loaded_state: Arc::clone(&self.loaded_state),
             initial_catalog_revision: self.initial_catalog_revision,
             replica_catalog_view: Arc::clone(&self.replica_catalog_view),
             replica_index_load: Arc::clone(&self.replica_index_load),
@@ -27373,12 +27456,11 @@ impl CayenneTableProvider {
     /// index only and never clears the durable delete vector, so a key deleted,
     /// absorbed by an earlier checkpoint, pruned, then re-inserted has a durable
     /// delete-only tombstone but no in-memory entry. Without a reinsert record,
-    /// reopen's `load_deletion_vectors_all` reloads that durable tombstone and the
-    /// sequence-blind key-delete pushdown filter hides the just-flushed row —
-    /// silent data loss. So when the table has ANY durable delete file, record
-    /// EVERY flushed PK (the flush is the latest sequence, so any durable
-    /// `delete_sequence < flush_sequence` becomes visible again; a never-deleted
-    /// PK's record is inert — no matching delete vector). With no durable delete
+    /// reopen's `load_deletion_vectors_all` reloads that durable tombstone as a
+    /// delete no re-insert follows. So when the table has ANY durable delete
+    /// file, record EVERY flushed PK (the record is newer than a durable delete
+    /// from before the flush's sequence; a never-deleted PK's record is inert —
+    /// no matching delete vector). With no durable delete
     /// file there is nothing to reload, so only the PKs a live in-memory
     /// tombstone hides are recorded, and delete-free tables keep the
     /// metadata-only-publish fast path.
@@ -27436,12 +27518,10 @@ impl CayenneTableProvider {
         by_delete_seq
     }
 
-    /// Stamp `insert_seq=flush_sequence` on the live in-memory tombstones that
-    /// still hide a flushed PK, so scans see the flushed rows: otherwise
-    /// listing-time pruning via `vortex_key_delete_pushdown_filter` and the
-    /// runtime `Int64PkDeletionFilterExec` drop them from the new file. The
-    /// durable side is [`Self::flushed_pk_insert_records`], committed with the
-    /// flush before this runs.
+    /// Stamp `insert_seq=flush_sequence` on the live in-memory tombstones of
+    /// flushed PKs that record no later re-insert: the flush wrote the key
+    /// again. The durable side is [`Self::flushed_pk_insert_records`], committed
+    /// with the flush before this runs.
     fn upgrade_flushed_pk_tombstones_in_memory(&self, flushed_pks: &[i64], flush_sequence: i64) {
         let PkDeletionStrategyWithCache::Int64Pk {
             deletion_snapshot, ..
@@ -28056,9 +28136,8 @@ impl CayenneTableProvider {
     ///
     /// - REINSERTED keys (a visible row for the key is in the flushed corpus —
     ///   an upsert supersede, or a delete followed by a re-insert): committed
-    ///   with the reinsert marker (`insert_sequence = snapshot_sequence`), so
-    ///   the flushed row stays visible under `tombstone_visible` and the
-    ///   sequence-blind key-delete pushdown filter.
+    ///   with the reinsert marker (`insert_sequence = snapshot_sequence`): the
+    ///   flush wrote the key again after the delete.
     /// - PURE-DELETE keys (no row in the corpus — absorbed CDC deletes, or
     ///   in-tier rows deleted before the flush): committed DELETE-ONLY. A
     ///   phantom reinsert marker here would flip `tombstone_visible` to true
@@ -48440,8 +48519,8 @@ impl CayenneTableProvider {
     /// Bring this table up to the commits the instance that writes it has
     /// made. A same-location replica reads the dataset head. A copy uses the
     /// revision its follower published. In both cases, reload the table's
-    /// caches when the catalog's revision differs from the one it last loaded:
-    /// after the head moved,
+    /// caches when the catalog's revision or committed state differs from the
+    /// one it last loaded: after the head moved,
     /// after a reload of its own that failed, and after another table on the
     /// same log followed the writer or the log was handed over. Called while
     /// building a scan view, under its build admission, so concurrent queries
@@ -48507,6 +48586,12 @@ impl CayenneTableProvider {
             revision
         });
         let read = ReplicaHeadRead::now();
+        // A change of this table's own that has not published is applied to its
+        // caches when it does, so a state that may hold it is not loaded before:
+        // the first query after the publish finds the state changed. None starts
+        // under the write lock, and one that publishes during the follow counts.
+        let own_unpublished =
+            self.any_scope_has_unpublished_changes() || self.has_inflight_staging_appends();
         let (followed, view) = if self.follows_late_arrival() {
             let native = self
                 .catalog
@@ -48534,7 +48619,17 @@ impl CayenneTableProvider {
             self.follow_head_within_deadline(previous).await?
         };
         let revision = followed.revision;
-        if loaded == revision && !reload_incomplete && !self.lacks_catalog_view() {
+        // The commit of a buffered change keeps the revision, so the state is
+        // compared too. A follow while this table may write returns no state.
+        let holds_state = loaded == revision
+            && (own_unpublished
+                || view.as_ref().is_none_or(|view| {
+                    self.loaded_state
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|state| Weak::ptr_eq(state, &Arc::downgrade(&view.reader)))
+                }));
+        if holds_state && !reload_incomplete && !self.lacks_catalog_view() {
             self.note_replica_current(read);
             return Ok(HeadConfirmation::Current);
         }
@@ -48553,7 +48648,12 @@ impl CayenneTableProvider {
             let runs = load.runs.lock().take();
             self.adopt_followed(Some(&load.target), load.target.followed, runs)
                 .await?;
-            if load.target.followed.revision == revision {
+            if load.target.followed.revision == revision
+                && (own_unpublished
+                    || view
+                        .as_ref()
+                        .is_none_or(|view| Arc::ptr_eq(&load.target.reader, &view.reader)))
+            {
                 self.note_replica_current(read);
                 return Ok(HeadConfirmation::Current);
             }
@@ -48566,7 +48666,10 @@ impl CayenneTableProvider {
 
         // A cancelled or failed catalog reload may have partially updated the
         // caches. Repair them before allowing any scan to use an older view.
+        // A load outlives the write lock. A table that may write again could
+        // write before it ends, so a changed state alone starts none there.
         if !reload_incomplete
+            && (self.only_follows() || self.loaded_revision.load(Ordering::Acquire) != revision)
             && let Some(view) = &view
             && let Some(index) = &self.lookup_index
             && index.follows_persisted_runs()
@@ -48709,6 +48812,7 @@ impl CayenneTableProvider {
             );
         }
         self.loaded_revision.store(revision, Ordering::Release);
+        *self.loaded_state.lock() = view.map(|view| Arc::downgrade(&view.reader));
         self.replica_catalog_reload_incomplete
             .store(false, Ordering::Release);
         Ok(())
@@ -48930,6 +49034,16 @@ impl CayenneTableProvider {
                 .map(|_| view),
             None => None,
         };
+        // A write that committed before this table lost its lease can still
+        // publish, under this lock. The extended view then lacks its change.
+        let _publishes = self.scan_state_lock.write().await;
+        let extended_view = extended_view.filter(|view| {
+            view.generation
+                == self
+                    .inlined_generation
+                    .load(Ordering::Acquire)
+                    .saturating_add(1)
+        });
         // Drop the materialized inline view first, unless it was extended:
         // invalidating also zeroes the counters, which are then set to what the
         // catalog holds, and the bump below publishes them to the next scan.
@@ -48950,8 +49064,14 @@ impl CayenneTableProvider {
             // Stored before the bump. A scan that saw the new generation without
             // this view would extend the old one by sequence, and an entry the
             // writer committed late can lie below the old view's boundary.
+            let removed =
+                view.structural_epoch != self.inlined_structural_epoch.load(Ordering::Acquire);
             self.store_inlined_cache(&Arc::new(view));
-            self.bump_inlined_generation();
+            if removed {
+                self.bump_inlined_structural_epoch();
+            } else {
+                self.bump_inlined_generation();
+            }
         } else {
             self.bump_inlined_structural_epoch();
         }
@@ -48977,8 +49097,9 @@ impl CayenneTableProvider {
     }
 
     /// The inline entries of the state just followed, and that state with the
-    /// inline view of the one followed before it, the added entries decoded into
-    /// it. There is no view when an entry was removed or rewritten, when the
+    /// inline view of the one followed before it: without the entries removed
+    /// since, and with the added and rewritten ones decoded. The view is of the
+    /// next structural epoch when an entry left it. There is no view when the
     /// schema changed, or when the cached view is not of exactly the entries
     /// followed before: the next scan rebuilds it.
     ///
@@ -49014,15 +49135,20 @@ impl CayenneTableProvider {
                     .iter()
                     .all(|entry| entries.contains(&entry.envelope.inlined_id))
         });
-        let (entries, added) = state.inlined_data_since(
-            &self.table_metadata.table_id,
-            held.as_ref().map(|(_, entries)| entries),
-        );
-        let entries = Some(entries);
-        let Some(added) = added else {
-            return Ok((entries, None));
+        let table_id = &self.table_metadata.table_id;
+        let entries = state.inline_entry_digests(table_id);
+        let Some((_, held)) = held else {
+            return Ok((Some(entries), None));
         };
-        let mut view = (*base.view).clone();
+        let added = state.inlined_data_not_in(table_id, &held);
+        let mut view: Vec<_> = base
+            .view
+            .iter()
+            .filter(|entry| entries.both_hold(&held, &entry.envelope.inlined_id))
+            .map(Arc::clone)
+            .collect();
+        let removed = view.len() < base.view.len();
+        let entries = Some(entries);
         if !added.is_empty() {
             self.count_inline_cache_refill(true);
             if let Err(error) = self
@@ -49037,7 +49163,7 @@ impl CayenneTableProvider {
         }
         let view = Self::assemble_inlined_cache(
             base.generation.saturating_add(1),
-            base.structural_epoch,
+            base.structural_epoch.saturating_add(u64::from(removed)),
             base.materialized_through_sequence,
             base.tombstone_delta_seq,
             view,
@@ -54042,7 +54168,8 @@ impl CayenneTableProvider {
     /// dataset wakes to notice the table's teardown, while it waits for the
     /// table to stop writing.
     const WRITER_REFRESH_RECHECK: Duration = Duration::from_secs(30);
-    /// The shortest period between a replica's background view refreshes.
+    /// The shortest period between a replica's background view refreshes, and
+    /// the shortest pause between two of them.
     const REPLICA_VIEW_REFRESH_MIN_PERIOD: Duration = Duration::from_millis(100);
     /// How long after its last round the disk-cache reconciler runs one
     /// without a reload waking it.
@@ -54075,8 +54202,11 @@ impl CayenneTableProvider {
     }
 
     /// Background refresh of a replica's scan view: while queries use the
-    /// table, it confirms the head and rebuilds the view every half lag (every
-    /// [`Self::REPLICA_STRICT_REFRESH_PERIOD`] for a strict replica). A lagging
+    /// table, it confirms the head and rebuilds the view every half lag, counted
+    /// from the start of each round, or [`Self::REPLICA_VIEW_REFRESH_MIN_PERIOD`]
+    /// after a round that took longer than that. A strict replica, and one whose
+    /// last round failed, pauses for the whole period after a round
+    /// ([`Self::REPLICA_STRICT_REFRESH_PERIOD`] for a strict one). A lagging
     /// replica's queries then find a view within their lag and read nothing
     /// themselves; a strict replica's queries still confirm the head, but
     /// usually find it unchanged and the view already built. A table no query
@@ -54087,6 +54217,8 @@ impl CayenneTableProvider {
     /// serves another writer.
     async fn run_replica_view_refresh(weak: std::sync::Weak<Self>) {
         let mut last_idle_confirm: Option<Instant> = None;
+        // When the last round started, if it refreshed a lagging replica's view.
+        let mut last_refresh: Option<Instant> = None;
         loop {
             let (period, writes) = {
                 let Some(provider) = weak.upgrade() else {
@@ -54110,7 +54242,12 @@ impl CayenneTableProvider {
                 }
                 continue;
             }
-            tokio::time::sleep(period).await;
+            let pause = last_refresh.take().map_or(period, |started| {
+                period
+                    .saturating_sub(started.elapsed())
+                    .max(Self::REPLICA_VIEW_REFRESH_MIN_PERIOD)
+            });
+            tokio::time::sleep(pause).await;
             let Some(provider) = weak.upgrade() else {
                 return;
             };
@@ -54162,7 +54299,7 @@ impl CayenneTableProvider {
                 provider
                     .scan_view_confirming_head(ScanViewReuse::WithinLag(period / 2), true, false)
                     .await
-                    .map(|_| ())
+                    .map(|_| last_refresh = Some(now))
                     .map_err(|error| error.to_string())
             };
             if let Err(error) = refreshed {
@@ -57071,8 +57208,7 @@ impl CayenneTableProvider {
         // on a keyed strategy — and ALWAYS for `Int64Pk`, where the flushed
         // PKs additionally feed `flushed_pk_insert_records`: a row
         // re-inserted cleanly (no in-tier tombstone) after an EARLIER
-        // checkpoint's delete-only tombstone would otherwise stay hidden by
-        // the sequence-blind pushdown filter once flushed to a file.
+        // checkpoint's delete-only tombstone has its re-insert recorded too.
         let corpus_keys = if !self.pk_deletion_strategy.is_position_based()
             && (Self::mem_tier_has_tombstones(&snapshot)
                 || matches!(
@@ -57611,13 +57747,10 @@ impl CayenneTableProvider {
                 .await;
                 // Pair every flushed PK with this checkpoint's sequence on any
                 // PRE-EXISTING delete-only tombstone (a re-insert after an
-                // absorbed delete from an earlier checkpoint): the
-                // sequence-blind key-delete pushdown filter treats delete-only
-                // PKs as fully hidden and would prune the just-flushed rows.
-                // Must run AFTER the publish above (its `deletion_snapshot`
-                // store extends the just-published index, not a stale capture)
-                // and BEFORE the listing refresh (the new file must not become
-                // scannable while its PKs are still pushdown-hidden).
+                // absorbed delete from an earlier checkpoint). Must run AFTER
+                // the publish above (its `deletion_snapshot` store extends the
+                // just-published index, not a stale capture) and before
+                // `_fence` is released, which lets scans read the new file.
                 self.upgrade_flushed_pk_tombstones_in_memory(&flushed_pks, sequence_number);
                 self.clear_flushed_mem_tier_state_all_shards(
                     &flushed_counts,
@@ -60256,10 +60389,8 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         capture: &InlineFlushCapture,
     ) -> Result<()> {
-        // After the flush these PKs live in the new file at `sequence_number`.
-        // Any pending tombstone with `insert_seq=None` for one of them would
-        // otherwise make `vortex_key_delete_pushdown_filter` add the PK to its
-        // `pk NOT IN (...)` filter and prune the brand-new file.
+        // After the flush these PKs live in the new file at `sequence_number`,
+        // and a pending tombstone of one of them records that re-insert.
         let flushed_int64_pks = self.flushed_int64_pks(&capture.batches);
         let table_id = self.table_metadata.table_id.clone();
         drop(
@@ -60358,9 +60489,8 @@ impl CayenneTableProvider {
         self.commit_protected_snapshot_with_scan_lock(snapshot_id, sequence_number)
             .await;
         // Pair every PK now in the new file with `sequence_number` on any
-        // pre-existing delete-only tombstone, so listing-time pruning and the
-        // runtime deletion filter stop hiding rows from the just-written file.
-        // Its durable half rode the commit as insert records.
+        // pre-existing delete-only tombstone. Its durable half rode the commit
+        // as insert records.
         self.upgrade_flushed_pk_tombstones_in_memory(&flushed_int64_pks, sequence_number);
         self.clear_flushed_inline_state(capture);
         #[cfg(test)]
@@ -65456,44 +65586,6 @@ impl CayenneTableProvider {
             .iter()
             .any(|expr| pk_selective_in_or_range(expr, pk_name))
     }
-
-    /// Build a Vortex-pushdown tombstone exclusion filter for sparse Int64 PK
-    /// deletes on the main scan path. Rows guaranteed hidden by the deletion
-    /// index are expressed as `pk NOT IN (...)` so Vortex can prune chunks and
-    /// listing can drop non-overlapping files before decode.
-    ///
-    /// The filter reaches every branch of the scan, the cold tier included, and
-    /// a cold file holds the live copy of a key whose newest delete is not newer
-    /// than the file. `newest_cold_sequence` — the highest `max_sequence` among
-    /// the scan's cold files, if it has any — therefore bounds the keys pushed:
-    /// only a key whose newest delete is newer than every cold file is hidden in
-    /// all of them by the cold deletion filter too, so excluding it from every
-    /// branch hides nothing that filter would keep.
-    fn vortex_key_delete_pushdown_filter(
-        &self,
-        deletion_snapshot: &PkDeletionSnapshot,
-        newest_cold_sequence: Option<i64>,
-    ) -> Option<Expr> {
-        let PkDeletionSnapshot::Int64Pk { tombstones } = deletion_snapshot else {
-            return None;
-        };
-        if self.pk_column_indices.len() != 1 {
-            return None;
-        }
-        let pk_name = self
-            .table_metadata
-            .schema
-            .field(self.pk_column_indices[0])
-            .name();
-        super::file_pruning::tombstone_exclusion_filter(
-            pk_name,
-            tombstones,
-            InsertRecordHandling::Apply,
-            None,
-            newest_cold_sequence,
-            MAX_VORTEX_KEY_DELETE_PUSHDOWN,
-        )
-    }
 }
 
 /// A scan built after its table took up a wider schema, projected back to the
@@ -66302,31 +66394,12 @@ impl CayenneTableProvider {
         // row (two `i64` comparisons vs an N-element set probe). See
         // `pk_in_list_vs_range_rewrite` bench.
         let effective_filters = rewritten_scan_filters(filters, retention_keep_filter.as_ref());
-        let mut scan_filters_owned = effective_filters.unwrap_or_else(|| filters.to_vec());
-        let mem_tier_pruning_filters = scan_filters_owned.clone();
-        let (push_tombstones, read_deadline) = match scan_for {
+        let scan_filters_owned = effective_filters.unwrap_or_else(|| filters.to_vec());
+        let scan_filters: &[Expr] = &scan_filters_owned;
+        let (is_query, read_deadline) = match scan_for {
             ViewScanFor::Query { read_deadline } => (true, read_deadline),
             ViewScanFor::Rewrite { .. } => (false, None),
         };
-        if push_tombstones
-            && let Some(tombstone_filter) = self.vortex_key_delete_pushdown_filter(
-                &deletion_snapshot,
-                cold_files.as_ref().and_then(|files| {
-                    files
-                        .iter()
-                        .filter(|f| f.file_size_bytes > 0)
-                        .map(|f| f.max_sequence)
-                        .max()
-                }),
-            )
-        {
-            tracing::trace!(
-                table = %self.table_metadata.table_name,
-                "Injected sparse key-delete tombstone exclusion into Vortex scan filters"
-            );
-            scan_filters_owned.push(tombstone_filter);
-        }
-        let scan_filters: &[Expr] = &scan_filters_owned;
         if retention_keep_filter.is_some() {
             tracing::trace!(
                 table = %self.table_metadata.table_name,
@@ -66339,7 +66412,7 @@ impl CayenneTableProvider {
             // Predicate columns and column-indexed statistics must use the
             // same captured schema, including columns added by live evolution.
             &file_statistics_schema,
-            &mem_tier_pruning_filters,
+            scan_filters,
         )?;
         let inlined_batches = self
             .pruned_inlined_batches_with_removal(
@@ -66436,8 +66509,8 @@ impl CayenneTableProvider {
         {
             SortedScanOrdering::Runs {
                 order,
-                // Only a query pushes tombstones; a rewrite merges more runs.
-                max_partitions: if push_tombstones {
+                // A rewrite merges more runs than a query.
+                max_partitions: if is_query {
                     super::sorted_runs::MIN_QUERY_SORTED_RUNS
                 } else {
                     super::sorted_runs::MAX_REWRITE_SORTED_RUNS
@@ -80473,9 +80546,9 @@ mod tests {
     }
 
     /// Composite-key twin of `mem_tier_reinsert_over_stale_insert_tombstone_stays_visible`.
-    /// Composite keys have no sequence-blind pushdown, so the re-inserted key must
-    /// stay visible through checkpoints, a subset merge, the full rewrite that
-    /// folds protected snapshots into the current snapshot, and a restart.
+    /// The re-inserted key must stay visible through checkpoints, a subset merge,
+    /// the full rewrite that folds protected snapshots into the current snapshot,
+    /// and a restart.
     #[tokio::test]
     async fn composite_mem_tier_reinsert_over_stale_insert_tombstone_stays_visible() {
         use arrow::array::Int64Array;
@@ -119267,6 +119340,7 @@ mod tests {
     mod repeated_keys;
     mod replica_read_deadline;
     mod retired_segment_release;
+    mod rows_written_after_delete;
     mod scan_deletes_across_compaction;
     mod scan_statistics_overtaken_by_delete;
     mod small_file_pass_trigger;

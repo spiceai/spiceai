@@ -24,6 +24,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use crate::catalog_filter::TableSelector;
+use crate::skipped_table::SkippedTable;
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::common::TableReference;
@@ -95,6 +96,8 @@ const CATALOG_DISCOVERY_CONCURRENCY: usize = 10;
 /// A catalog provider for Snowflake that discovers schemas and tables
 /// by querying Snowflake's `INFORMATION_SCHEMA`.
 pub struct SnowflakeCatalogProvider {
+    /// The catalog's name in the Spicepod
+    catalog_name: String,
     /// Snowflake API client for metadata queries
     api: Arc<SnowflakeApi>,
     /// The Snowflake database name to catalog
@@ -118,12 +121,14 @@ impl std::fmt::Debug for SnowflakeCatalogProvider {
 impl SnowflakeCatalogProvider {
     #[must_use]
     pub fn new(
+        catalog_name: String,
         api: Arc<SnowflakeApi>,
         database: String,
         table_creator: Arc<dyn Read>,
         selector: TableSelector,
     ) -> Self {
         Self::new_with_table_creator(
+            catalog_name,
             api,
             database,
             SnowflakeTableCreator::Read(table_creator),
@@ -133,12 +138,14 @@ impl SnowflakeCatalogProvider {
 
     #[must_use]
     pub fn new_read_write(
+        catalog_name: String,
         api: Arc<SnowflakeApi>,
         database: String,
         table_creator: Arc<dyn ReadWrite>,
         selector: TableSelector,
     ) -> Self {
         Self::new_with_table_creator(
+            catalog_name,
             api,
             database,
             SnowflakeTableCreator::ReadWrite(table_creator),
@@ -147,12 +154,14 @@ impl SnowflakeCatalogProvider {
     }
 
     fn new_with_table_creator(
+        catalog_name: String,
         api: Arc<SnowflakeApi>,
         database: String,
         table_creator: SnowflakeTableCreator,
         selector: TableSelector,
     ) -> Self {
         Self {
+            catalog_name,
             api,
             database,
             table_creator,
@@ -173,12 +182,14 @@ impl SnowflakeCatalogProvider {
 
         let results: Vec<(String, Result<Arc<SnowflakeSchemaProvider>>)> =
             stream::iter(schema_names.into_iter().map(|schema_name| {
+                let catalog_name = self.catalog_name.clone();
                 let api = Arc::clone(&self.api);
                 let database = self.database.clone();
                 let table_creator = self.table_creator.clone();
                 let selector = self.selector.clone();
                 async move {
                     let provider = SnowflakeSchemaProvider::new(
+                        catalog_name,
                         api,
                         database,
                         schema_name.clone(),
@@ -291,6 +302,8 @@ impl RefreshableCatalogProvider for SnowflakeCatalogProvider {
 
 /// A schema provider for Snowflake that discovers tables within a schema.
 pub struct SnowflakeSchemaProvider {
+    /// The catalog's name in the Spicepod
+    catalog_name: String,
     /// Snowflake API client for metadata queries
     api: Arc<SnowflakeApi>,
     /// The Snowflake database name
@@ -316,6 +329,7 @@ impl std::fmt::Debug for SnowflakeSchemaProvider {
 
 impl SnowflakeSchemaProvider {
     fn new(
+        catalog_name: String,
         api: Arc<SnowflakeApi>,
         database: String,
         schema_name: String,
@@ -323,6 +337,7 @@ impl SnowflakeSchemaProvider {
         selector: TableSelector,
     ) -> Self {
         Self {
+            catalog_name,
             api,
             database,
             schema_name,
@@ -384,11 +399,15 @@ impl SnowflakeSchemaProvider {
                 }
                 Err(e) => {
                     tracing::warn!(
-                        database = %self.database,
-                        schema = %self.schema_name,
-                        table = %table_name,
-                        error = %e,
-                        "Failed to create table provider for Snowflake table, skipping"
+                        "{}",
+                        SkippedTable {
+                            source: "Snowflake",
+                            catalog: &self.catalog_name,
+                            schema: &self.schema_name,
+                            table: &table_name,
+                            docs_page: "snowflake",
+                        }
+                        .warning(&e.to_string())
                     );
                 }
             }

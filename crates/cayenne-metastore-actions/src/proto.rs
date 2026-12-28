@@ -25,6 +25,13 @@ limitations under the License.
 //!
 //! Protocol rules from the design: no map fields (sorted repeated entries), no
 //! floating point, and a field whose zero differs from "absent" is `optional`.
+//!
+//! From 2.5.0 on, whatever changes what the rows mean, or has to last, is a new
+//! action kind, [`Select`] or encoding value, or head feature, never only a new
+//! field. A build refuses one of those it does not know (an [`InlineEncoding`]
+//! when it reads the rows). It drops an unknown field of the messages below
+//! without an error, and its next checkpoint (inside a [`Prepare`], the one
+//! after its [`Resolve`]) removes the field for good.
 
 /// A reference to an immutable object: its BLAKE3 digest, its length, and its
 /// key under its table's directory, or the object's bytes themselves.
