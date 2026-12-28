@@ -1,5 +1,5 @@
 name: unity-catalog-pages
-duration: 10s
+duration: 75s
 description: >
   A Unity Catalog with more schemas or tables than its server returns at once
   registers all of them. The server pages as the open-source Unity Catalog
@@ -8,6 +8,9 @@ description: >
   with an empty page. A table whose first page of effective permissions is empty
   and names a next page, which the Databricks API permits, is registered when a
   later page grants SELECT, and skipped when none does.
+
+  A refresh reads every page too: it adds a created table and schema, removes
+  dropped ones, and keeps the rest.
 
 sources:
   uc:
@@ -67,6 +70,11 @@ sources:
                 url = urlparse(self.path)
                 query = {name: values[0] for name, values in parse_qs(url.query, keep_blank_values=True).items()}
                 path, token = unquote(url.path), query.get("page_token", "")
+                if path == "/change":
+                    TABLES["s000"] = [name for name in TABLES["s000"] if name != "t100"] + ["t250"]
+                    SCHEMAS[SCHEMAS.index("s100")] = "s101"
+                    TABLES["s101"] = ["created"]
+                    return self.answer(200, b"")
                 if path == API + "schemas":
                     names, following = page(SCHEMAS, token)
                     body = {"schemas": [{"name": name, "catalog_name": "cat"} for name in names], **following}
@@ -135,3 +143,22 @@ steps:
     expect: { rows: [['0']] }
   - query: SELECT count(id) AS n FROM uc.s002.denied
     expect-error: "table 'uc.s002.denied' not found"
+
+  # t100 and s100 are dropped; t250 and s101, both on a last page, are created.
+  - source-exec: { uc: "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/change')\"" }
+  - query: >
+      SELECT table_schema, count(*) AS n, min(table_name) AS first, max(table_name) AS last
+      FROM information_schema.tables
+      WHERE table_catalog = 'uc' AND table_schema <> 'information_schema'
+      GROUP BY table_schema
+    expect:
+      rows:
+        - [s000, '250', t000, t250]
+        - [s001, '100', t000, t099]
+        - [s002, '1', granted, granted]
+        - [s101, '1', created, created]
+    eventually: 120s
+  - query: SELECT count(id) AS n FROM uc.s000.t250
+    expect: { rows: [['0']] }
+  - query: SELECT count(id) AS n FROM uc.s000.t100
+    expect-error: "table 'uc.s000.t100' not found"
