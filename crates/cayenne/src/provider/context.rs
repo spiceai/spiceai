@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use datafusion_execution::{config::SessionConfig, runtime_env::RuntimeEnv};
 use tokio::sync::Semaphore;
-use vortex::file::WriteStrategyBuilder;
+use vortex::layout::LayoutStrategy;
 use vortex_datafusion::{ProjectionPushdown, VortexFormat, VortexTableOptions, WriteShardConfig};
 
 use super::tuning::{self, ActuatorValues, IngestStats, LiveActuators, TuningBounds};
@@ -400,7 +400,7 @@ impl CayenneContext {
     }
 
     /// Build a write-only `VortexFormat` whose session carries a
-    /// [`WriteStrategyBuilder`] override — used by light delta-encoding levels
+    /// [`LayoutStrategy`] override — used by light delta-encoding levels
     /// (see `provider::delta_encoding`). The format mirrors the shared base
     /// format's table options and dataset label; `shard` optionally enables
     /// intra-write sharding exactly like
@@ -412,7 +412,7 @@ impl CayenneContext {
     #[must_use]
     pub(crate) fn write_format_with_strategy(
         &self,
-        strategy: WriteStrategyBuilder,
+        strategy: Arc<dyn LayoutStrategy>,
         shard: Option<WriteShardConfig>,
     ) -> Arc<VortexFormat> {
         let mut options = Self::vortex_table_options(&self.config);
@@ -447,13 +447,14 @@ impl CayenneContext {
         // Write-only format: it never scans, so drop the read-path cache size and
         // avoid building a private `SharedSegmentCache` per promotion.
         options.segment_cache_size_bytes = None;
-        let strategy = super::delta_encoding::write_strategy_for(
+        let strategy = super::delta_encoding::write_strategy_for_columns(
             super::delta_encoding::FULL_LEVEL,
             &self.config.compression_strategy,
             stored_columns,
+            [],
         )
         .unwrap_or_else(|| {
-            super::delta_encoding::full_strategy_builder_for(&self.config.compression_strategy)
+            super::delta_encoding::full_write_strategy(&self.config.compression_strategy)
         });
         let format =
             VortexFormat::new_with_options(super::delta_encoding::write_session(), options)
@@ -1291,7 +1292,7 @@ impl CayenneContext {
         // encoding tier: the BtrBlocks cascade by default, optionally extended
         // with the Zstd string scheme when `cayenne_compression_strategy=zstd`,
         // with string and binary data blocks capped (see
-        // `delta_encoding::full_strategy_builder_for`). Maintenance writes and
+        // `delta_encoding::full_write_strategy`). Maintenance writes and
         // full-level delta writes inherit it; light delta-encoding levels
         // override it per write via `write_format_with_strategy` (see
         // `provider::delta_encoding`).
@@ -1304,7 +1305,7 @@ impl CayenneContext {
                 super::delta_encoding::write_session(),
                 Self::vortex_table_options(config),
             )
-            .with_write_strategy(super::delta_encoding::full_strategy_builder_for(
+            .with_write_strategy(super::delta_encoding::full_write_strategy(
                 &config.compression_strategy,
             )),
         )

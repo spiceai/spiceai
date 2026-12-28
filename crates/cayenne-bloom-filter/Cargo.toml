@@ -1,0 +1,24 @@
+[package]
+name = "cayenne-bloom-filter"
+description = "Persisted Bloom filters over the zones of Cayenne's Vortex columns"
+edition.workspace = true
+homepage.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+twox-hash.workspace = true
+vortex = { workspace = true, features = ["files", "tokio"] }
+
+[dev-dependencies]
+# The reference implementation of the format the filters follow.
+parquet.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

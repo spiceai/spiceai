@@ -294,7 +294,7 @@ async fn file_shipdate_ranges(
         .expect("l_shipdate in schema");
     let mut ranges = Vec::with_capacity(paths.len());
     for path in paths {
-        let session = VortexSession::default();
+        let session = cayenne_bloom_filter::with_filters(VortexSession::default());
         let file = session
             .open_options()
             .open_path(&path)

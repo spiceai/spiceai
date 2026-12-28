@@ -165,6 +165,7 @@ tier = "foundation"
 
 # Per-crate overrides win over rules.
 [override]
+cayenne-bloom-filter = "foundation"
 cayenne-metastore-actions = "foundation"
 cayenne-metastore-model = "foundation"
 cayenne-text-search = "foundation"

@@ -13,6 +13,7 @@ tantivy.workspace = true
 blake3 = { workspace = true }
 object_store_occ = { path = "../object_store_occ" }
 prost.workspace = true
+cayenne-bloom-filter = { path = "../cayenne-bloom-filter" }
 cayenne-metastore-actions = { path = "../cayenne-metastore-actions" }
 cayenne-text-search = { path = "../cayenne-text-search" }
 cpu-budget = { path = "../cpu-budget" }

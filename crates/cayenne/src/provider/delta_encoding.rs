@@ -86,8 +86,9 @@ use vortex_btrblocks::{
 };
 use vortex_session::VortexSession;
 
-/// The session every Cayenne write uses, built once: the default encodings,
-/// compression schemes and editions.
+/// The session every Cayenne read and write of a data file uses, built once: the
+/// default encodings, compression schemes and editions, and the zone filters of
+/// `cayenne_bloom_filter`, without which a file that holds them cannot be scanned.
 ///
 /// A Vortex writer accepts only the encodings of its session's enabled editions,
 /// and fails the write on any other (`Serialized array ID … not permitted by
@@ -99,9 +100,9 @@ use vortex_session::VortexSession;
 /// thread that first touches it, and has none when that thread is outside Tokio, which fails
 /// every later write with `Runtime handle not configured`.
 static WRITE_SESSION: LazyLock<VortexSession> =
-    LazyLock::new(|| VortexSession::default().with_tokio());
+    LazyLock::new(|| cayenne_bloom_filter::with_filters(VortexSession::default().with_tokio()));
 
-/// The session every Cayenne write format uses: the one its write strategies are built from.
+/// The session every Cayenne data file is opened with: the one its write strategies are built from.
 pub(crate) fn write_session() -> VortexSession {
     WRITE_SESSION.clone()
 }
@@ -336,7 +337,13 @@ pub fn write_strategy_for<'a>(
     compression: &CompressionStrategy,
     stored_columns: impl IntoIterator<Item = &'a str>,
 ) -> Option<WriteStrategyBuilder> {
-    write_strategy_for_columns(level, compression, stored_columns, [])
+    let mut columns = stored_columns.into_iter().peekable();
+    let strategy = strategy_builder_for_level(level);
+    if columns.peek().is_none() {
+        return strategy;
+    }
+    let strategy = strategy.unwrap_or_else(|| full_strategy_builder_for(compression));
+    Some(with_stored_json_columns(strategy, columns))
 }
 
 /// [`write_strategy_for`] for a write whose top-level string columns of few
@@ -350,27 +357,29 @@ pub fn write_strategy_for<'a>(
 /// over as an Arrow dictionary (`JsonKeyColumn::table_column_dictionary`). The
 /// other levels keep their own string schemes: below it a level asks for less
 /// work than a dictionary, and above it every level already tries one.
+///
+/// The files' other columns get zone filters where they are worth storing
+/// ([`cayenne_bloom_filter::with_zone_filters`]).
 #[must_use]
-pub fn write_strategy_for_columns<'a>(
+pub(crate) fn write_strategy_for_columns<'a>(
     level: u8,
     compression: &CompressionStrategy,
     stored_columns: impl IntoIterator<Item = &'a str>,
     string_columns: impl IntoIterator<Item = &'a str>,
-) -> Option<WriteStrategyBuilder> {
-    let mut columns = stored_columns
-        .into_iter()
-        .chain(
-            string_columns
-                .into_iter()
-                .filter(|_| level == AUTO_LIGHT_LEVEL),
-        )
-        .peekable();
-    let strategy = strategy_builder_for_level(level);
-    if columns.peek().is_none() {
-        return strategy;
+) -> Option<Arc<dyn LayoutStrategy>> {
+    let mut columns: Vec<&str> = stored_columns.into_iter().collect();
+    if level == AUTO_LIGHT_LEVEL {
+        columns.extend(string_columns);
     }
-    let strategy = strategy.unwrap_or_else(|| full_strategy_builder_for(compression));
-    Some(with_stored_json_columns(strategy, columns))
+    let strategy = write_strategy_for(level, compression, columns.iter().copied())?;
+    Some(cayenne_bloom_filter::with_zone_filters(strategy, columns))
+}
+
+/// The FULL tier's write strategy ([`full_strategy_builder_for`]), with zone filters
+/// for the columns they are worth storing for.
+#[must_use]
+pub(crate) fn full_write_strategy(compression: &CompressionStrategy) -> Arc<dyn LayoutStrategy> {
+    cayenne_bloom_filter::with_zone_filters(full_strategy_builder_for(compression), [])
 }
 
 /// Rows of a write's head [`repeating_string_columns`] reads per column.

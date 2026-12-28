@@ -72,7 +72,6 @@ use vortex::file::MAX_POSTSCRIPT_SIZE;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::file::VortexFile;
-use vortex::file::WriteStrategyBuilder;
 use vortex::io::InstrumentedReadAt;
 use vortex::layout::LayoutStrategy;
 use vortex::metrics::{DefaultMetricsRegistry, Label, MetricsRegistry};
@@ -446,7 +445,8 @@ impl GetExt for VortexFormatFactory {
 }
 
 impl VortexFormatFactory {
-    /// Creates a new instance with a default [`VortexSession`] and default options.
+    /// Creates a new instance with default options and a default [`VortexSession`] that
+    /// also reads the filters Cayenne writes.
     #[expect(
         clippy::new_without_default,
         reason = "FormatFactory defines `default` method, so having `Default` implementation is confusing"
@@ -454,7 +454,7 @@ impl VortexFormatFactory {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            session: VortexSession::default(),
+            session: cayenne_bloom_filter::with_filters(VortexSession::default()),
             options: None,
             cache_name: None,
         }
@@ -937,9 +937,9 @@ impl VortexFormat {
     /// strategy: how columns are compressed and how data blocks are sized. Scans are
     /// unaffected.
     #[must_use]
-    pub fn with_write_strategy(&self, strategy: WriteStrategyBuilder) -> Self {
+    pub fn with_write_strategy(&self, strategy: Arc<dyn LayoutStrategy>) -> Self {
         Self {
-            write_strategy: Some(strategy.build()),
+            write_strategy: Some(strategy),
             ..self.clone()
         }
     }

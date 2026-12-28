@@ -1,0 +1,615 @@
+/*
+Copyright 2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! Files written with zone filters, read back: the rows of every equality and `IN`
+//! filter are those of the source rows, and the zones that hold none are skipped.
+
+#![expect(
+    clippy::expect_used,
+    reason = "a test helper fails the test it is called from"
+)]
+
+use std::collections::BTreeSet;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+
+use cayenne_bloom_filter::{LAYOUT_ID, ZONE_ROWS, with_filters, with_zone_filters};
+use parquet::bloom_filter::Sbbf;
+use vortex::VortexSessionDefault as _;
+use vortex::array::arrays::{
+    ChunkedArray, ConstantArray, PrimitiveArray, StructArray, VarBinViewArray,
+};
+use vortex::array::builders::dict::dict_encode;
+use vortex::array::stream::ArrayStreamExt as _;
+use vortex::array::validity::Validity;
+use vortex::array::{ArrayRef, IntoArray as _, VortexSessionExecute as _};
+use vortex::buffer::ByteBuffer;
+use vortex::dtype::{DType, Nullability};
+use vortex::expr::{Expression, and, eq, get_item, gt, in_list, lit, or, root};
+use vortex::file::{OpenOptionsSessionExt as _, WriteOptionsSessionExt as _, WriteStrategyBuilder};
+use vortex::io::session::RuntimeSessionExt as _;
+use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
+use vortex::layout::{LayoutReaderContext, LayoutReaderRef, LayoutRef};
+use vortex::mask::Mask;
+use vortex::scalar::Scalar;
+use vortex::session::VortexSession;
+
+const ZONES: usize = 6;
+const ROWS: usize = ZONES * ZONE_ROWS - 1_000;
+
+/// Registering the filters twice is registering them once.
+fn session() -> VortexSession {
+    with_filters(with_filters(VortexSession::default().with_tokio()))
+}
+
+/// A number with no order between neighbouring rows, distinct for each.
+fn mix(row: usize) -> u64 {
+    (row as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+fn column(name: &str, rows: usize) -> ArrayRef {
+    let rows = 0..rows;
+    match name {
+        "id" => VarBinViewArray::from_iter_str(rows.map(|row| format!("{:032x}", mix(row))))
+            .into_array(),
+        "sparse_id" => VarBinViewArray::from_iter_nullable_str(
+            rows.map(|row| (row % 3 != 0).then(|| format!("{:016x}", mix(row)))),
+        )
+        .into_array(),
+        "bytes" => {
+            VarBinViewArray::from_iter_bin(rows.map(|row| mix(row).to_be_bytes())).into_array()
+        }
+        "unsigned" => PrimitiveArray::from_iter(rows.map(mix)).into_array(),
+        "signed" => PrimitiveArray::from_option_iter(
+            rows.map(|row| (row % 5 != 0).then(|| mix(row).cast_signed())),
+        )
+        .into_array(),
+        "narrow" => PrimitiveArray::from_iter(rows.map(|row| {
+            i32::from_le_bytes([
+                mix(row).to_le_bytes()[7],
+                mix(row).to_le_bytes()[6],
+                mix(row).to_le_bytes()[5],
+                mix(row).to_le_bytes()[4],
+            ])
+        }))
+        .into_array(),
+        "ordered" => PrimitiveArray::from_iter(rows.map(|row| row as u64)).into_array(),
+        "few" => VarBinViewArray::from_iter_str(rows.map(|row| format!("pod-{}", mix(row) % 500)))
+            .into_array(),
+        "text" => VarBinViewArray::from_iter_str(rows.map(|row| format!("{:0200x}", mix(row))))
+            .into_array(),
+        "float" => {
+            #[expect(clippy::cast_precision_loss, reason = "any float will do")]
+            let values = rows.map(|row| mix(row) as f64);
+            PrimitiveArray::from_iter(values).into_array()
+        }
+        other => panic!("no column '{other}'"),
+    }
+}
+
+/// A file of `rows` rows of `names`, with filters for the columns that call for them.
+async fn file_of(session: &VortexSession, names: &[&str], rows: usize) -> ByteBuffer {
+    let table = StructArray::from_fields(
+        &names
+            .iter()
+            .map(|name| (*name, column(name, rows)))
+            .collect::<Vec<_>>(),
+    )
+    .expect("columns of one length");
+    write(session, table, &[]).await
+}
+
+/// `table` as a file, with filters for its columns but those of `except`.
+async fn write(session: &VortexSession, table: StructArray, except: &[&str]) -> ByteBuffer {
+    let strategy = WriteStrategyBuilder::from_session(session);
+    let mut file = Vec::new();
+    session
+        .write_options()
+        .with_strategy(with_zone_filters(strategy, except.iter().copied()))
+        .write(&mut file, table.into_array().to_array_stream())
+        .await
+        .expect("write the file");
+    ByteBuffer::from(file)
+}
+
+/// The top-level columns of `file` that hold filters.
+fn filtered_columns(session: &VortexSession, file: &ByteBuffer) -> Vec<String> {
+    fn holds_filters(layout: &LayoutRef) -> bool {
+        layout.encoding_id().as_ref() == LAYOUT_ID
+            || layout
+                .children()
+                .expect("children")
+                .iter()
+                .any(holds_filters)
+    }
+    let file = session
+        .open_options()
+        .open_buffer(file.clone())
+        .expect("open");
+    let root = file.footer().layout();
+    let DType::Struct(fields, _) = file.dtype() else {
+        panic!("a file of columns");
+    };
+    fields
+        .names()
+        .iter()
+        .zip(root.children().expect("columns"))
+        .filter(|(_, layout)| holds_filters(layout))
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
+/// The rows of `file` a scan for `filter` returns, by the row number each holds in
+/// `ordered`, and how many zones its pruning leaves.
+async fn scan(
+    session: &VortexSession,
+    file: &ByteBuffer,
+    filter: &Expression,
+) -> (Vec<u64>, usize) {
+    let file = session
+        .open_options()
+        .open_buffer(file.clone())
+        .expect("open");
+    let rows = file
+        .scan()
+        .expect("scan")
+        .with_projection(
+            get_item("ordered", root())
+                .bind(file.dtype())
+                .expect("bind"),
+        )
+        .with_filter(filter.bind(file.dtype()).expect("bind"))
+        .into_array_stream()
+        .expect("stream")
+        .read_all()
+        .await
+        .expect("read")
+        .execute::<PrimitiveArray>(&mut session.create_execution_ctx())
+        .expect("row numbers");
+    let reader = file.layout_reader().expect("reader");
+    let bound = filter.bind(reader.dtype()).expect("bind");
+    let rows_in_file = usize::try_from(reader.row_count()).expect("rows");
+    let left = reader
+        .pruning_evaluation(
+            &(0..reader.row_count()),
+            &bound,
+            Mask::new_true(rows_in_file),
+        )
+        .expect("prune")
+        .await
+        .expect("prune");
+    let zones = (0..rows_in_file)
+        .step_by(ZONE_ROWS)
+        .filter(|&row| left.value(row))
+        .count();
+    (rows.as_slice::<u64>().to_vec(), zones)
+}
+
+const FILTERED: [&str; 6] = ["id", "sparse_id", "bytes", "unsigned", "signed", "narrow"];
+
+/// The first zone with values decides: identifiers and unordered integers and binary values get
+/// filters. An ordered column, one of few values, long text and floats do not, nor
+/// does any column of a file with less than one full zone.
+#[tokio::test]
+async fn filters_are_written_for_the_columns_worth_one() {
+    let session = session();
+    let names = [&FILTERED[..], &["ordered", "few", "text", "float"]].concat();
+    let file = file_of(&session, &names, ROWS).await;
+    assert_eq!(filtered_columns(&session, &file), FILTERED);
+    let small = file_of(&session, &names, ZONE_ROWS - 1).await;
+    assert_eq!(filtered_columns(&session, &small), Vec::<String>::new());
+
+    let table =
+        StructArray::from_fields(&[("id", column("id", ROWS)), ("bytes", column("bytes", ROWS))])
+            .expect("columns of one length");
+    let file = write(&session, table, &["id"]).await;
+    assert_eq!(filtered_columns(&session, &file), ["bytes"]);
+}
+
+/// The value of `row` in a filtered column as Parquet's plain encoding.
+fn plain(name: &str, row: usize) -> Option<Vec<u8>> {
+    let value = mix(row);
+    match name {
+        "id" => Some(format!("{value:032x}").into_bytes()),
+        "sparse_id" => (row % 3 != 0).then(|| format!("{value:016x}").into_bytes()),
+        "bytes" => Some(value.to_be_bytes().to_vec()),
+        "unsigned" => Some(value.to_le_bytes().to_vec()),
+        "signed" => (row % 5 != 0).then(|| value.to_le_bytes().to_vec()),
+        "narrow" => Some(value.to_be_bytes()[..4].to_vec()),
+        other => panic!("column '{other}' is not filtered"),
+    }
+}
+
+/// The filter the `parquet` crate builds of each zone of a column.
+fn parquet_filters(name: &str) -> Vec<Sbbf> {
+    (0..ROWS)
+        .step_by(ZONE_ROWS)
+        .map(|zone| {
+            let mut filter = Sbbf::new(&[0; ZONE_ROWS]);
+            for value in (zone..ROWS.min(zone + ZONE_ROWS)).filter_map(|row| plain(name, row)) {
+                filter.insert(value.as_slice());
+            }
+            filter
+        })
+        .collect()
+}
+
+/// A lookup of a value returns its row, whichever zone holds it, and reads no zone
+/// that the `parquet` crate's filter of the zone excludes. One of an absent value
+/// returns none.
+#[tokio::test]
+async fn an_equality_lookup_skips_the_zones_without_the_value() {
+    let session = session();
+    let names = [&FILTERED[..], &["ordered"]].concat();
+    let file = file_of(&session, &names, ROWS).await;
+    let ctx = &mut session.create_execution_ctx();
+    for name in FILTERED {
+        let values = column(name, ROWS);
+        let filters = parquet_filters(name);
+        let (mut lookups, mut may_hold) = (0, 0);
+        for row in (1..ROWS).step_by(911) {
+            let Some(value) = plain(name, row) else {
+                continue;
+            };
+            let allowed = filters
+                .iter()
+                .filter(|filter| filter.check(value.as_slice()))
+                .count();
+            let expected: Vec<u64> = (0..ROWS)
+                .filter(|&other| plain(name, other).as_ref() == Some(&value))
+                .map(|row| row as u64)
+                .collect();
+            let value = values.execute_scalar(row, ctx).expect("value");
+            let (rows, zones) =
+                scan(&session, &file, &eq(get_item(name, root()), lit(value))).await;
+            assert_eq!(rows, expected, "{name}: row {row}");
+            assert!(
+                (1..=allowed).contains(&zones),
+                "{name}: row {row}: {zones} zones left, {allowed} may hold it"
+            );
+            lookups += 1;
+            may_hold += allowed;
+        }
+        assert!(lookups > 30, "{name}: {lookups} lookups");
+        assert!(
+            may_hold < lookups * ZONES / 2,
+            "{name}: {may_hold} zones may hold {lookups} values"
+        );
+    }
+    let absent = eq(
+        get_item("id", root()),
+        lit(format!("{:032x}", mix(ROWS + 7))),
+    );
+    assert_eq!(scan(&session, &file, &absent).await.0, Vec::<u64>::new());
+}
+
+/// An `IN` list is looked up value by value; a NULL in it matches nothing, and a list
+/// too long to look up returns its rows all the same.
+#[tokio::test]
+async fn an_in_list_skips_the_zones_without_any_of_its_values() {
+    let session = session();
+    let file = file_of(&session, &["id", "ordered"], ROWS).await;
+    // A list's values are nullable only when one of them is NULL, as Cayenne's
+    // conversion of an `IN` list has it.
+    let list = |rows: &[Option<usize>]| {
+        let nullability = Nullability::from(rows.contains(&None));
+        let values = rows.iter().map(|row| match row {
+            Some(row) => Scalar::utf8(format!("{:032x}", mix(*row)), nullability),
+            None => Scalar::null(DType::Utf8(nullability)),
+        });
+        let list = Scalar::list(
+            DType::Utf8(nullability),
+            values.collect::<Vec<_>>(),
+            Nullability::Nullable,
+        );
+        in_list(get_item("id", root()), lit(list))
+    };
+
+    let looked_for = [Some(5), Some(4 * ZONE_ROWS + 9), Some(ROWS + 3)];
+    let allowed = parquet_filters("id")
+        .iter()
+        .filter(|filter| {
+            looked_for
+                .iter()
+                .flatten()
+                .any(|&row| filter.check(format!("{:032x}", mix(row)).as_bytes()))
+        })
+        .count();
+    assert!(allowed < ZONES, "{allowed} zones may hold a value");
+    for looked_for in [&looked_for[..], &[&looked_for[..], &[None]].concat()] {
+        let (rows, zones) = scan(&session, &file, &list(looked_for)).await;
+        assert_eq!(rows, [5, 4 * ZONE_ROWS as u64 + 9]);
+        assert_eq!(zones, allowed, "{looked_for:?}");
+    }
+
+    let many: Vec<usize> = (0..ROWS).step_by(97).collect();
+    let (rows, zones) = scan(
+        &session,
+        &file,
+        &list(&many.iter().copied().map(Some).collect::<Vec<_>>()),
+    )
+    .await;
+    assert_eq!(rows, many.iter().map(|&row| row as u64).collect::<Vec<_>>());
+    assert_eq!(zones, ZONES);
+}
+
+/// A session that does not register the filters fails a scan of a file that holds
+/// them: every reader is upgraded with its writer.
+#[tokio::test]
+async fn a_reader_without_the_filters_refuses_the_file() {
+    let file = file_of(&session(), &["id", "ordered"], ROWS).await;
+    let old = VortexSession::default().with_tokio();
+    let scanned = async {
+        old.open_options()
+            .open_buffer(file)?
+            .scan()?
+            .into_array_stream()?
+            .read_all()
+            .await
+    };
+    let error = scanned.await.expect_err("an unknown layout");
+    assert!(error.to_string().contains(LAYOUT_ID), "{error}");
+}
+
+/// A filter of a column whose values are all NULL after its first zone, and a value
+/// in the last, short zone.
+#[tokio::test]
+async fn empty_and_partial_zones_are_filtered_like_the_rest() {
+    let session = session();
+    let values = PrimitiveArray::from_option_iter(
+        (0..ROWS).map(|row| (row < ZONE_ROWS || row == ROWS - 1).then(|| mix(row).cast_signed())),
+    );
+    let table = StructArray::try_new(
+        ["value", "ordered"].into(),
+        vec![values.into_array(), column("ordered", ROWS)],
+        ROWS,
+        Validity::NonNullable,
+    )
+    .expect("columns");
+    let file = write(&session, table, &[]).await;
+    assert_eq!(filtered_columns(&session, &file), ["value"]);
+    for row in [0, ZONE_ROWS - 1, ROWS - 1] {
+        let lookup = eq(
+            get_item("value", root()),
+            lit(Scalar::primitive(
+                mix(row).cast_signed(),
+                Nullability::Nullable,
+            )),
+        );
+        let (rows, zones) = scan(&session, &file, &lookup).await;
+        assert_eq!((rows, zones), (vec![row as u64], 1), "row {row}");
+    }
+}
+
+fn id(row: usize) -> String {
+    format!("{:032x}", mix(row))
+}
+
+fn id_is(row: usize) -> Expression {
+    eq(get_item("id", root()), lit(id(row)))
+}
+
+/// Whichever chunks and encodings a column arrives in, its filters are of its zones.
+#[tokio::test]
+async fn a_column_of_any_chunks_and_encodings_is_filtered_by_zone() {
+    let session = session();
+    let ctx = &mut session.create_execution_ctx();
+    let ids = column("id", ROWS);
+    let repeated = 3 * ZONE_ROWS - 40..3 * ZONE_ROWS + 60;
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    for (turn, rows) in [1, 7_000, 9_001, 100, 20_000].iter().cycle().enumerate() {
+        let end = ROWS.min(start + rows);
+        for part in [
+            start..end.min(repeated.start),
+            start.max(repeated.start)..end.min(repeated.end),
+            start.max(repeated.end)..end,
+        ] {
+            if part.is_empty() {
+                continue;
+            }
+            let chunk = ids.slice(part.clone()).expect("slice");
+            chunks.push(
+                if part.start >= repeated.start && part.end <= repeated.end {
+                    ConstantArray::new(id(ROWS + 1).as_str(), part.len()).into_array()
+                } else if turn % 2 == 0 {
+                    dict_encode(&chunk, ctx).expect("encode").into_array()
+                } else {
+                    chunk
+                },
+            );
+        }
+        start = end;
+        if start == ROWS {
+            break;
+        }
+    }
+    let ids = ChunkedArray::from_iter(chunks).into_array();
+    let table = StructArray::from_fields(&[("id", ids), ("ordered", column("ordered", ROWS))])
+        .expect("columns of one length");
+    let file = write(&session, table, &[]).await;
+    assert_eq!(filtered_columns(&session, &file), ["id"]);
+
+    for row in (0..ROWS).step_by(1_999).chain([ZONE_ROWS - 1, ZONE_ROWS]) {
+        let (rows, zones) = scan(&session, &file, &id_is(row)).await;
+        assert_eq!(rows, [row as u64]);
+        assert!(zones < ZONES, "row {row}: {zones} zones left");
+    }
+    let (rows, _) = scan(&session, &file, &id_is(ROWS + 1)).await;
+    assert_eq!(rows, repeated.map(|row| row as u64).collect::<Vec<_>>());
+}
+
+/// Zones that hold only NULLs do not decide; an empty string is a value.
+#[tokio::test]
+async fn a_column_is_judged_by_its_first_zone_with_values() {
+    let session = session();
+    let first = 2 * ZONE_ROWS + 10;
+    let table = |nulls: usize, rows: usize| {
+        let ids = VarBinViewArray::from_iter_nullable_str((0..rows).map(|row| match row {
+            _ if row < nulls => None,
+            _ if row == nulls => Some(String::new()),
+            _ => Some(id(row)),
+        }));
+        StructArray::try_new(
+            ["id", "ordered"].into(),
+            vec![ids.into_array(), column("ordered", rows)],
+            rows,
+            Validity::NonNullable,
+        )
+        .expect("columns")
+    };
+    let file = write(&session, table(first, ROWS), &[]).await;
+    assert_eq!(filtered_columns(&session, &file), ["id"]);
+    let empty = eq(get_item("id", root()), lit(""));
+    assert_eq!(scan(&session, &file, &empty).await.0, [first as u64]);
+    let (rows, zones) = scan(&session, &file, &id_is(ROWS - 1)).await;
+    assert_eq!(rows, [ROWS as u64 - 1]);
+    assert!(zones <= ZONES - 2, "{zones} zones left, 2 have no values");
+
+    let mostly_null = write(&session, table(17 * ZONE_ROWS, 20 * ZONE_ROWS), &[]).await;
+    assert_eq!(
+        filtered_columns(&session, &mostly_null),
+        Vec::<String>::new()
+    );
+    let row = 18 * ZONE_ROWS;
+    let (rows, _) = scan(&session, &mostly_null, &id_is(row)).await;
+    assert_eq!(rows, [row as u64]);
+}
+
+/// `AND` and `OR` of lookups of one column, and with what a filter cannot answer.
+#[tokio::test]
+async fn lookups_combine() {
+    let session = session();
+    let file = file_of(&session, &["id", "unsigned", "ordered"], ROWS).await;
+    let (one, other) = (ZONE_ROWS + 3, 4 * ZONE_ROWS + 3);
+    let after = |row: usize| gt(get_item("id", root()), lit(id(row)));
+    let holding = |rows: &[usize]| {
+        parquet_filters("id")
+            .iter()
+            .filter(|filter| rows.iter().any(|&row| filter.check(id(row).as_bytes())))
+            .count()
+    };
+
+    let (rows, zones) = scan(&session, &file, &or(id_is(one), id_is(other))).await;
+    assert_eq!(rows, [one as u64, other as u64]);
+    assert_eq!(zones, holding(&[one, other]));
+
+    let (rows, _) = scan(&session, &file, &and(id_is(one), id_is(other))).await;
+    assert_eq!(rows, Vec::<u64>::new());
+
+    let expected: Vec<u64> = (0..ROWS)
+        .filter(|&row| row == one || id(row) > id(other))
+        .map(|row| row as u64)
+        .collect();
+    let (rows, zones) = scan(&session, &file, &or(id_is(one), after(other))).await;
+    assert_eq!(rows, expected);
+    assert_eq!(zones, ZONES, "a filter cannot answer a range");
+
+    let of_two_columns = and(id_is(one), eq(get_item("unsigned", root()), lit(mix(one))));
+    let (rows, zones) = scan(&session, &file, &of_two_columns).await;
+    assert_eq!(rows, [one as u64]);
+    assert!(zones <= holding(&[one]), "{zones} zones left");
+}
+
+/// Records which segments a reader asks for.
+struct Recorded {
+    source: Arc<dyn SegmentSource>,
+    asked: Mutex<BTreeSet<SegmentId>>,
+}
+
+impl SegmentSource for Recorded {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        self.asked.lock().expect("lock").insert(id);
+        self.source.request(id)
+    }
+}
+
+/// A range filter reads no filters, and a lookup only those of the zones it has rows
+/// left in, whether or not its rows start at a zone.
+#[tokio::test]
+async fn only_the_filters_a_lookup_needs_are_read() {
+    let session = session();
+    let rows = 40 * ZONE_ROWS;
+    let file = session
+        .open_options()
+        .open_buffer(file_of(&session, &["id", "ordered"], rows).await)
+        .expect("open");
+    let column = file.footer().layout().children().expect("columns")[0].clone();
+    let filters = column.children().expect("data and filters")[1].clone();
+    let segments: Vec<SegmentId> = filters
+        .children()
+        .expect("chunks")
+        .iter()
+        .flat_map(|chunk| chunk.segment_ids())
+        .collect();
+    assert_eq!(segments.len(), 2, "32 zones' filters, and 8");
+
+    let prune = async |filter: &Expression, range: Range<usize>, mask: Mask| {
+        let source = Arc::new(Recorded {
+            source: file.segment_source(),
+            asked: Mutex::default(),
+        });
+        let reader: LayoutReaderRef = column
+            .new_reader(
+                "id".into(),
+                Arc::clone(&source) as Arc<dyn SegmentSource>,
+                &session,
+                &LayoutReaderContext::new(),
+            )
+            .expect("reader");
+        let left = reader
+            .pruning_evaluation(
+                &(range.start as u64..range.end as u64),
+                &filter.bind(reader.dtype()).expect("bind"),
+                mask,
+            )
+            .expect("prune")
+            .await
+            .expect("prune");
+        let asked = source.asked.lock().expect("lock").clone();
+        let read: Vec<usize> = (0..segments.len())
+            .filter(|&segment| asked.contains(&segments[segment]))
+            .collect();
+        (left, read)
+    };
+
+    let row = 35 * ZONE_ROWS + 5;
+    let lookup = eq(root(), lit(id(row)));
+    let all = Mask::new_true(rows);
+    let (left, read) = prune(&gt(root(), lit(id(row))), 0..rows, all.clone()).await;
+    assert_eq!((left.true_count(), read), (rows, vec![]), "a range filter");
+
+    let (whole, read) = prune(&lookup, 0..rows, all).await;
+    assert_eq!(read, [0, 1]);
+    assert!(whole.value(row) && whole.true_count() < rows / 4);
+
+    for range in [
+        33 * ZONE_ROWS - 100..36 * ZONE_ROWS + 100,
+        row..row + 1,
+        row - 5..rows - 1,
+    ] {
+        let mask = Mask::new_true(range.len());
+        let (left, read) = prune(&lookup, range.clone(), mask).await;
+        assert_eq!(left, whole.slice(range.clone()), "{range:?}");
+        assert_eq!(read, [1], "{range:?}");
+    }
+
+    // Only the first zone has rows left.
+    let first = Mask::from_indices(rows, [7]);
+    let (left, read) = prune(&lookup, 0..rows, first).await;
+    assert_eq!(left.true_count(), usize::from(whole.value(7)));
+    assert_eq!(read, [0]);
+}

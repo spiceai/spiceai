@@ -112,7 +112,6 @@ use key_index::tiered::{
 use key_index::{KeyEncoder, KeyField};
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, WriteMultipart};
 use parking_lot::Mutex;
-use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::Buffer;
@@ -122,7 +121,6 @@ use vortex_datafusion::{
     VortexAccessPlan, VortexAccessPlanProvider, VortexConjunctEvaluator,
     VortexRuntimeAccessPlanProvider, include_by_index,
 };
-use vortex_session::VortexSession;
 
 /// Runtime index scans accept only small exact build-side key sets, and a
 /// literal lookup at most this many key tuples.
@@ -4675,7 +4673,7 @@ async fn read_back_files(
             }
         }
     }
-    let session = VortexSession::default();
+    let session = crate::provider::delta_encoding::write_session();
     let mut target_fields: Vec<FieldRef> =
         columns.iter().map(|column| column.stored_field()).collect();
     target_fields.push(Arc::new(Field::new(

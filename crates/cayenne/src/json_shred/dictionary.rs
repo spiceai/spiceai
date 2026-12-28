@@ -34,6 +34,7 @@ limitations under the License.
 //! block can cost more than it saves. A layout whose dictionary holds more than
 //! [`MAX_DICTIONARY_VALUES`] values is therefore not counted as one.
 
+use cayenne_bloom_filter::LAYOUT_ID;
 use vortex::file::Footer;
 use vortex::layout::{LayoutChildType, LayoutRef};
 
@@ -43,8 +44,8 @@ const DICTIONARY_LAYOUT: &str = "vortex.dict";
 /// The most values a dictionary layout may hold for a scan to return it as a
 /// dictionary: a quarter of the 8,192-row block a scan reads at a time.
 pub(crate) const MAX_DICTIONARY_VALUES: u64 = 2_048;
-/// Zone maps over a data child: the data is the column's.
-const ZONED_LAYOUTS: [&str; 2] = ["vortex.zoned", "vortex.stats"];
+/// Zone maps and filters over a data child: the data is the column's.
+const ZONED_LAYOUTS: [&str; 3] = ["vortex.zoned", "vortex.stats", LAYOUT_ID];
 const CHUNKED_LAYOUT: &str = "vortex.chunked";
 
 /// Whether the file whose footer is `footer` has a top-level column `column`

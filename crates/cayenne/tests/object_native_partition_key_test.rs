@@ -844,7 +844,7 @@ async fn file_values_in_order(
     use vortex::file::OpenOptionsSessionExt;
     use vortex_session::VortexSession;
 
-    let session = VortexSession::default();
+    let session = cayenne_bloom_filter::with_filters(VortexSession::default());
     let file = session
         .open_options()
         .open_buffer(fixture.data_store.read(path).await?.to_vec())?;

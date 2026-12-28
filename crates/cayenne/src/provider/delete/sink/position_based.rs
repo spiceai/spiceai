@@ -49,7 +49,6 @@ use roaring::RoaringBitmap;
 use std::collections::HashMap;
 
 use std::sync::{Arc, LazyLock};
-use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
 use vortex::layout::layouts::row_idx::row_idx;
@@ -268,7 +267,7 @@ impl CayenneDeletionSink {
                 .get_store(object_store_url.as_ref())?;
 
             // Scan files in parallel with bounded concurrency using buffer_unordered
-            let vortex_session = VortexSession::default();
+            let vortex_session = crate::provider::delta_encoding::write_session();
 
             // Each future owns its file path, session, store and filter.
             let mut scan_futures = Vec::new();
@@ -415,7 +414,7 @@ impl CayenneDeletionSink {
                 .object_store_registry
                 .get_store(object_store_url.as_ref())?;
 
-            let vortex_session = VortexSession::default();
+            let vortex_session = crate::provider::delta_encoding::write_session();
 
             // Each future owns its file path, session and store.
             let mut scan_futures = Vec::new();
@@ -1028,7 +1027,7 @@ impl CayenneDeletionSink {
             "scan_file_for_all_positions requires at least one primary-key column"
         );
         let table_name = &self.table_metadata.table_name;
-        let vortex_session = VortexSession::default();
+        let vortex_session = crate::provider::delta_encoding::write_session();
 
         let vxf = vortex_datafusion::open_object_meta(&vortex_session, object_store, file)
             .await

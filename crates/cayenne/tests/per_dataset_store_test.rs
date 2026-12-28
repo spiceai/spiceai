@@ -122,7 +122,7 @@ async fn a_vortex_listing_table_writes_and_scans_through_a_per_dataset_url() -> 
         .object_store(ObjectStoreUrl::local_filesystem())?;
 
     let format = Arc::new(vortex_datafusion::VortexFormat::new(
-        vortex_session::VortexSession::default(),
+        cayenne_bloom_filter::with_filters(vortex_session::VortexSession::default()),
     ));
     let config = ListingTableConfig::new(ListingTableUrl::parse("cayenne://ds1/t/snap/")?)
         .with_listing_options(ListingOptions::new(format).with_file_extension(".vortex"))

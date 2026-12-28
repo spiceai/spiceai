@@ -73,12 +73,10 @@ use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::physical_plan::{RecordBatchStream, SendableRecordBatchStream};
 use futures::{Stream, StreamExt, TryStreamExt};
 use object_store::{ObjectMeta, ObjectStore};
-use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
 use vortex::dtype::Nullability;
 use vortex::layout::layouts::row_idx::row_idx;
-use vortex_session::VortexSession;
 
 use super::key_conflicts::KeyResolver;
 use super::table::CayenneTableProvider;
@@ -884,7 +882,7 @@ impl PartitionStream for ReadBack {
                 let range_filter = range_filter.clone();
                 async move {
                     let external = |e| datafusion_common::DataFusionError::External(Box::new(e));
-                    let session = VortexSession::default();
+                    let session = crate::provider::delta_encoding::write_session();
                     let vxf = vortex_datafusion::open_object_meta(&session, &this.store, &meta)
                         .await
                         .map_err(external)?;
@@ -1475,7 +1473,7 @@ async fn sample_cut_points(
     slices: u64,
 ) -> Option<Vec<ScalarValue>> {
     use vortex::expr::{get_item, root};
-    let session = VortexSession::default();
+    let session = crate::provider::delta_encoding::write_session();
     let mut sampled: Vec<ArrayRef> = Vec::new();
     for &file in files {
         let rows = *file_rows.get(file as usize)?;

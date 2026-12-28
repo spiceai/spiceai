@@ -1143,7 +1143,7 @@ async fn file_key_ranges(
             .read(&stored.path)
             .await
             .expect("read data file");
-        let session = VortexSession::default();
+        let session = cayenne_bloom_filter::with_filters(VortexSession::default());
         let file = session
             .open_options()
             .open_buffer(bytes.to_vec())
