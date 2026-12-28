@@ -25,6 +25,7 @@ limitations under the License.
 mod disk_cache_lifecycle;
 mod file_create_positions;
 mod lookup_index_catch_up;
+mod partitioned_append_compaction;
 mod partitioned_deletes;
 mod partitioned_keyed_writes;
 mod partitioned_lookup_index;
