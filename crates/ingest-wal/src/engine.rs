@@ -136,6 +136,78 @@ fn claims<'a>(frames: impl Iterator<Item = (usize, Frame<'a>)>, expected: u64) -
         .unwrap_or(0)
 }
 
+/// Gives each file in `orphans`, a segment known only by the record it starts with, its number
+/// among the segments in `valid`, and returns the numbers given. A file that cannot be placed
+/// goes to `unheaded`.
+fn number_by_first_record(
+    valid: &mut BTreeMap<u64, Found>,
+    mut orphans: Vec<(u64, u32)>,
+    unheaded: &mut Vec<u32>,
+) -> Vec<u64> {
+    let headed: BTreeMap<u64, u64> = valid
+        .iter()
+        .map(|(no, found)| (found.first_seq, *no))
+        .collect();
+    orphans.sort_unstable();
+    let mut placed: Vec<(u64, u32)> = Vec::new();
+    for (at, &(first, slot)) in orphans.iter().enumerate() {
+        let repeated = (at > 0 && orphans[at - 1].0 == first)
+            || orphans.get(at + 1).is_some_and(|next| next.0 == first);
+        if repeated || headed.contains_key(&first) {
+            unheaded.push(slot);
+        } else {
+            placed.push((first, slot));
+        }
+    }
+    let last = headed.iter().next_back().map(|(first, no)| (*first, *no));
+    let mut given = Vec::new();
+    // Before a headed segment: downwards from the number below it.
+    let mut below: Option<(u64, u64)> = None;
+    for &(first, slot) in placed.iter().rev() {
+        let Some((_, &follows)) = headed.range(first + 1..).next() else {
+            continue;
+        };
+        let no = match below {
+            Some((of, lowest)) if of == follows => lowest.checked_sub(1),
+            _ => follows.checked_sub(1),
+        };
+        let before = headed.range(..first).next_back().map(|(_, no)| *no);
+        match no {
+            Some(no) if no >= 1 && before.is_none_or(|before| no > before) => {
+                below = Some((follows, no));
+                valid.insert(
+                    no,
+                    Found {
+                        slot,
+                        first_seq: first,
+                        adopted: false,
+                    },
+                );
+                given.push(no);
+            }
+            _ => unheaded.push(slot),
+        }
+    }
+    // After the last headed segment: upwards from the number after it.
+    let mut next = last.map_or(1, |(_, no)| no + 1);
+    for &(first, slot) in &placed {
+        if last.is_some_and(|(last, _)| first < last) {
+            continue;
+        }
+        valid.insert(
+            next,
+            Found {
+                slot,
+                first_seq: first,
+                adopted: false,
+            },
+        );
+        given.push(next);
+        next += 1;
+    }
+    given
+}
+
 /// Whether a file with an unreadable header provably holds only released records. A record is
 /// written to a file only under a header that is already on the device, so a torn header has no
 /// record of its own behind it; a damaged one may. The file's own copy of the log id is tried too,
@@ -264,6 +336,25 @@ impl<S: Storage> Engine<S> {
                 }
             }
         }
+        // A segment whose header cannot be read is known by the frame it starts with: a
+        // segment's first frame, a record or a witness, carries the number that its header gives
+        // as its first. Where no header gives the log's id, the file's own copy of it is tried.
+        let mut orphans: Vec<(u64, u32)> = Vec::new();
+        let mut unknown = Vec::new();
+        for slot in unheaded {
+            read_all(&storage, slot, &mut image)?;
+            let mut own: LogId = [0; 16];
+            own.copy_from_slice(&image[16..32]);
+            let id = log_id.unwrap_or(own);
+            match decode_frame(&image, BLOCK, &id) {
+                Some(frame) => {
+                    log_id = Some(id);
+                    orphans.push((frame.seq, slot));
+                }
+                None => unknown.push(slot),
+            }
+        }
+        let mut unheaded = unknown;
         let log_id = log_id.unwrap_or_else(|| *uuid::Uuid::new_v4().as_bytes());
 
         // A kept copy takes the place of a segment whose file is gone. Its header says so from
@@ -293,6 +384,11 @@ impl<S: Storage> Engine<S> {
                 );
             }
         }
+
+        // Each such segment takes the number that its place among the headed segments leaves it:
+        // the numbers below the segment that follows it, or those after the last. A file that
+        // starts where a headed segment or another such file starts is a copy, and stays unknown.
+        let reheaded = number_by_first_record(&mut valid, orphans, &mut unheaded);
 
         let start = valid
             .iter()
@@ -545,6 +641,21 @@ impl<S: Storage> Engine<S> {
         for slot in discard {
             overwrite(&storage, slot, 0, &image)?;
             free.push(slot);
+        }
+        // A segment known by its records gets its header back before the log goes on from it.
+        for segment in chain
+            .iter()
+            .filter(|segment| reheaded.contains(&segment.no))
+        {
+            let header = SegmentHeader {
+                log_id,
+                segment_no: segment.no,
+                first_seq: segment.first_seq,
+                kind: Kind::Written,
+            };
+            let mut block = [0u8; BLOCK];
+            header.encode(&mut block);
+            overwrite(&storage, segment.slot, 0, &block)?;
         }
 
         let mut engine = Self {

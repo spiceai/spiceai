@@ -490,45 +490,172 @@ fn a_segment_of_a_newer_format_is_refused_and_left_alone() {
     assert_eq!(disk.durable(0), before);
 }
 
-#[test]
-fn a_damaged_header_is_reported_unless_its_records_were_released() {
-    for damaged in [33, 20] {
-        let disk = SimDisk::default();
-        let mut engine = open(&disk, options(4, 2), 1).0.expect("open");
-        assert_eq!(engine.append(&[b"record".as_slice()]).expect("append"), 1);
-        drop(engine);
-        rewrite_header(&disk, 0, |block| block[damaged] ^= 1);
-        let before = disk.durable(0);
-
-        match open(&disk, options(4, 2), 1).0 {
-            Err(Error::Inconsistent { reason, path }) => {
-                assert_eq!(
-                    reason,
-                    "has an unreadable header, and may hold records that are not released"
-                );
-                assert_eq!(path, std::path::PathBuf::from("sim/000000.seg"));
-            }
-            other => panic!("byte {damaged}: expected a report, got {:?}", other.err()),
-        }
-        assert_eq!(
-            disk.durable(0),
-            before,
-            "byte {damaged}: the file is left alone"
-        );
+/// Seven records over three segments, in slots 0 to 2: records 1 to 3, 4 to 6, and 7.
+fn seven_records_in_three_segments() -> (SimDisk, Vec<Vec<u8>>) {
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, options(4, 3), 1).0.expect("open");
+    let sent: Vec<Vec<u8>> = (1..=7).map(|seq| payload(seq, 100)).collect();
+    for record in &sent {
+        assert_eq!(engine.append(&[record.as_slice()]).expect("append"), 1);
     }
+    (disk, sent)
+}
 
+#[test]
+fn a_segment_with_a_damaged_header_is_read_by_its_records_and_gets_its_header_back() {
     let disk = SimDisk::default();
     let mut engine = open(&disk, options(4, 2), 1).0.expect("open");
     assert_eq!(engine.append(&[b"record".as_slice()]).expect("append"), 1);
     drop(engine);
+    let written = disk.durable(0);
     rewrite_header(&disk, 0, |block| block[33] ^= 1);
-    let (engine, records) = open(&disk, options(4, 2), 2);
-    assert_eq!(records, vec![]);
-    assert_eq!(engine.expect("its one record was released").next_seq(), 2);
-    assert!(
-        disk.durable(0).iter().all(|byte| *byte == 0),
-        "the file is wiped for reuse"
+
+    let (engine, records) = open(&disk, options(4, 2), 1);
+    let mut engine = engine.expect("the segment is known by the record it starts with");
+    assert_eq!(records, vec![(1, b"record".to_vec())]);
+    assert_eq!(engine.unreadable(), None);
+    assert_eq!(
+        disk.durable(0)[..BLOCK],
+        written[..BLOCK],
+        "the header is as the log wrote it"
     );
+    assert_eq!(engine.append(&[b"more".as_slice()]).expect("append"), 1);
+    drop(engine);
+
+    let (engine, records) = open(&disk, options(4, 2), 1);
+    assert_eq!(
+        records,
+        vec![(1, b"record".to_vec()), (2, b"more".to_vec())]
+    );
+    assert_eq!(engine.expect("open").next_seq(), 3);
+}
+
+#[test]
+fn a_damaged_header_of_any_segment_leaves_every_record_read() {
+    for damaged in 0..3_u32 {
+        let (disk, sent) = seven_records_in_three_segments();
+        let written = disk.durable(damaged);
+        rewrite_header(&disk, damaged, |block| block[33] ^= 1);
+
+        let (engine, records) = open(&disk, options(4, 3), 1);
+        let mut engine = engine.unwrap_or_else(|error| panic!("slot {damaged}: {error}"));
+        let expected: Records = (1..).zip(sent.iter().cloned()).collect();
+        assert_eq!(records, expected, "slot {damaged}");
+        assert_eq!(engine.next_seq(), 8, "slot {damaged}");
+        assert_eq!(
+            disk.durable(damaged)[..BLOCK],
+            written[..BLOCK],
+            "slot {damaged}: the header is as the log wrote it"
+        );
+        assert_eq!(
+            engine.append(&[b"next".as_slice()]).expect("append"),
+            1,
+            "slot {damaged}"
+        );
+    }
+}
+
+#[test]
+fn a_damaged_header_of_the_segment_a_log_is_read_from_leaves_its_records_read() {
+    let (disk, sent) = seven_records_in_three_segments();
+    rewrite_header(&disk, 1, |block| block[33] ^= 1);
+
+    let (engine, records) = open(&disk, options(4, 3), 5);
+    let expected: Records = (5..).zip(sent[4..].iter().cloned()).collect();
+    assert_eq!(records, expected);
+    assert_eq!(engine.expect("open").next_seq(), 8);
+}
+
+#[test]
+fn a_released_segment_with_a_damaged_header_is_not_taken_for_a_later_one() {
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, options(4, 2), 1).0.expect("open");
+    let sent: Vec<Vec<u8>> = (1..=7).map(|seq| payload(seq, 100)).collect();
+    for record in &sent[..6] {
+        assert_eq!(engine.append(&[record.as_slice()]).expect("append"), 1);
+    }
+    // Records 1 to 3 are stored elsewhere: slot 0 still holds them, and is free for the next
+    // segment. Its header is damaged as a header torn while the next segment starts would be.
+    engine.release_through(3);
+    drop(engine);
+    rewrite_header(&disk, 0, |block| block[33] ^= 1);
+
+    let (engine, records) = open(&disk, options(4, 2), 4);
+    let mut engine = engine.expect("open");
+    let expected: Records = (4..).zip(sent[3..6].iter().cloned()).collect();
+    assert_eq!(records, expected);
+    assert_eq!(engine.next_seq(), 7);
+    assert_eq!(engine.append(&[sent[6].as_slice()]).expect("append"), 1);
+    drop(engine);
+
+    let (engine, records) = open(&disk, options(4, 2), 4);
+    let expected: Records = (4..).zip(sent[3..].iter().cloned()).collect();
+    assert_eq!(records, expected);
+    assert_eq!(engine.expect("open").next_seq(), 8);
+}
+
+/// Logs of two to four segments with some of their records released, for many seeds, and the
+/// header of one file of each damaged: a segment in use, one whose records were released, or one
+/// that was wiped. Every record that was not released is read, and the log goes on at the next.
+#[test]
+fn a_damaged_header_of_any_file_leaves_the_records_that_were_not_released_read() {
+    let count = |len: usize| u64::try_from(len).expect("a small number");
+    for seed in 1..=400_u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let segments = 2 + rng.pick(3);
+        let disk = SimDisk::default();
+        let mut engine = open(&disk, options(4, segments), 1).0.expect("open");
+        let mut sent: Vec<Vec<u8>> = Vec::new();
+        let mut released = 0_u64;
+        for _ in 0..4 + rng.pick(24) {
+            if rng.below(4) == 0 {
+                released += rng.below(count(sent.len()) - released + 1);
+                engine.release_through(released);
+            } else {
+                let record = payload(count(sent.len()) + 1, 60 + rng.pick(200));
+                if engine.append(&[record.as_slice()]).expect("append") == 1 {
+                    sent.push(record);
+                }
+            }
+        }
+        drop(engine);
+        let slots = Storage::slots(&disk).expect("the log's files");
+        let damaged = slots[rng.pick(slots.len())];
+        rewrite_header(&disk, damaged, |block| block[33] ^= 1);
+
+        let from = released + 1;
+        let (engine, records) = open(&disk, options(4, segments), from);
+        let engine = engine.unwrap_or_else(|error| panic!("seed {seed}, slot {damaged}: {error}"));
+        let expected: Records = (from..).zip(sent[at(released)..].iter().cloned()).collect();
+        assert_eq!(records, expected, "seed {seed}, slot {damaged}");
+        assert_eq!(
+            engine.next_seq(),
+            count(sent.len()) + 1,
+            "seed {seed}, slot {damaged}"
+        );
+    }
+}
+
+#[test]
+fn a_damaged_header_that_lost_the_logs_id_is_reported_when_no_other_file_gives_it() {
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, options(4, 2), 1).0.expect("open");
+    assert_eq!(engine.append(&[b"record".as_slice()]).expect("append"), 1);
+    drop(engine);
+    rewrite_header(&disk, 0, |block| block[20] ^= 1);
+    let before = disk.durable(0);
+
+    match open(&disk, options(4, 2), 1).0 {
+        Err(Error::Inconsistent { reason, path }) => {
+            assert_eq!(
+                reason,
+                "has an unreadable header, and may hold records that are not released"
+            );
+            assert_eq!(path, std::path::PathBuf::from("sim/000000.seg"));
+        }
+        other => panic!("expected a report, got {:?}", other.err()),
+    }
+    assert_eq!(disk.durable(0), before, "the file is left alone");
 }
 
 fn idle(engine: &mut Engine<SimDisk>) {
