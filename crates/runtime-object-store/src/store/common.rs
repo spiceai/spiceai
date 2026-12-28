@@ -200,6 +200,65 @@ pub fn build_byte_range(start: u64, end: u64) -> Range<u64> {
     Range { start, end }
 }
 
+/// `directory`, then each directory above it, down to `/`. All are absolute paths.
+#[must_use]
+pub fn directory_and_ancestors(directory: &str) -> Vec<String> {
+    let mut path = directory.trim_matches('/');
+    let mut directories = Vec::new();
+    while !path.is_empty() {
+        directories.push(format!("/{path}"));
+        path = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+    }
+    directories.push("/".to_string());
+    directories
+}
+
+/// The path of `absolute` below `root`, starting with `/`, or `None` when it is elsewhere.
+#[must_use]
+pub fn path_below(root: &str, absolute: &str) -> Option<String> {
+    let rest = absolute.strip_prefix(root.trim_end_matches('/'))?;
+    match rest.trim_end_matches('/') {
+        "" => Some("/".to_string()),
+        below if below.starts_with('/') => Some(below.to_string()),
+        _ => None,
+    }
+}
+
+/// Read `count` bytes from `start`. A server may answer a read with fewer bytes than asked,
+/// so `read_at(offset, count)` is called until all of them have arrived.
+///
+/// # Errors
+///
+/// Returns the error of `read_at`, or one saying the file ended early.
+pub fn read_full(
+    store: &'static str,
+    start: u64,
+    count: u64,
+    mut read_at: impl FnMut(u64, u64) -> object_store::Result<Vec<u8>>,
+) -> object_store::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    loop {
+        let received = data.len() as u64;
+        if received >= count {
+            return Ok(data);
+        }
+        let chunk = read_at(start + received, count - received)?;
+        if chunk.is_empty() {
+            return Err(generic_error(
+                store,
+                format!(
+                    "the file ended after {received} of {count} bytes from offset {start}. It may have changed while it was read"
+                ),
+            ));
+        }
+        if data.is_empty() {
+            data = chunk;
+        } else {
+            data.extend_from_slice(&chunk);
+        }
+    }
+}
+
 /// Create an `ObjectMeta` from basic file information.
 #[must_use]
 pub fn build_object_meta(location: Path, size: u64, last_modified: DateTime<Utc>) -> ObjectMeta {
@@ -278,6 +337,66 @@ mod tests {
         let range = GetRange::Suffix(2000);
         let (start, end, to_read) = resolve_range(Some(&range), 1000);
         assert_eq!((start, end, to_read), (0, 1000, 1000));
+    }
+
+    #[test]
+    fn directories_are_tried_from_the_deepest_up() {
+        assert_eq!(
+            directory_and_ancestors("/exports/data/sales/"),
+            ["/exports/data/sales", "/exports/data", "/exports", "/"]
+        );
+        assert_eq!(directory_and_ancestors("/"), ["/"]);
+        assert_eq!(directory_and_ancestors(""), ["/"]);
+    }
+
+    #[test]
+    fn a_path_is_named_from_the_root_that_holds_it() {
+        for (root, absolute, below) in [
+            (
+                "/exports/data",
+                "/exports/data/sub/a.csv",
+                Some("/sub/a.csv"),
+            ),
+            ("/exports/data", "/exports/data/", Some("/")),
+            ("/exports/data", "/exports/data", Some("/")),
+            ("/", "/exports/data/a.csv", Some("/exports/data/a.csv")),
+            ("/", "/", Some("/")),
+            ("/exports/data", "/exports/data2/a.csv", None),
+            ("/exports/data", "/exports/a.csv", None),
+        ] {
+            assert_eq!(
+                path_below(root, absolute).as_deref(),
+                below,
+                "{absolute} below {root}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_answer_is_read_to_the_end() {
+        let file: Vec<u8> = (0..=255).collect();
+        let answer = |most: u64| {
+            let file = &file;
+            move |offset: u64, count: u64| {
+                let start = usize::try_from(offset).expect("offset").min(file.len());
+                let end = usize::try_from(offset + count.min(most))
+                    .expect("end")
+                    .min(file.len());
+                Ok(file[start..end].to_vec())
+            }
+        };
+        for most in [1, 7, 100, 256] {
+            let read = |start, count| read_full("NFS", start, count, answer(most));
+            assert_eq!(read(0, 256).expect("whole file"), file);
+            assert_eq!(read(10, 101).expect("a range"), file[10..111]);
+            assert_eq!(read(256, 0).expect("nothing"), Vec::<u8>::new());
+            assert!(
+                read(200, 100)
+                    .expect_err("56 bytes are left")
+                    .to_string()
+                    .contains("the file ended after 56 of 100 bytes from offset 200"),
+            );
+        }
     }
 
     #[test]

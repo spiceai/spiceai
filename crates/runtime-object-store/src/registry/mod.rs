@@ -760,9 +760,7 @@ impl SpiceObjectStoreRegistry {
             ));
         };
 
-        // The path is the export path
-        let export_path = url.path().to_string();
-        if export_path.is_empty() || export_path == "/" {
+        if matches!(url.path(), "" | "/") {
             return Err(DataFusionError::Configuration(
                 "No export path provided for NFS".to_string(),
             ));
@@ -785,7 +783,6 @@ impl SpiceObjectStoreRegistry {
 
         Ok(Arc::new(NFSObjectStore::new(
             host.to_string(),
-            export_path,
             client_timeout,
         )) as Arc<dyn ObjectStore>)
     }

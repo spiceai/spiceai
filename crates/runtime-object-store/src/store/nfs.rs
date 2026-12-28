@@ -1,5 +1,5 @@
 /*
-Copyright 2024-2025 The Spice.ai OSS Authors
+Copyright 2024-2026 The Spice.ai OSS Authors
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path as StdPath;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +22,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use dashmap::DashMap;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use libnfs::{EntryType, Nfs};
@@ -31,8 +33,9 @@ use object_store::{
 };
 
 use super::common::{
-    DirEntry, build_byte_range, build_object_meta, generic_error, process_directory_entries,
-    process_directory_entries_shallow, resolve_range,
+    DirEntry, build_byte_range, build_object_meta, directory_and_ancestors, generic_error,
+    path_below, process_directory_entries, process_directory_entries_shallow, read_full,
+    resolve_range,
 };
 
 const STORE_NAME: &str = "NFS";
@@ -43,39 +46,126 @@ fn handle_error<T: Into<Box<dyn std::error::Error + Sync + Send>>>(
     generic_error(STORE_NAME, error)
 }
 
-#[derive(Debug, Clone)]
+/// The portmapper, which every NFS version 3 mount asks first.
+const PORTMAPPER_PORT: u16 = 111;
+const REACHABLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
 struct NFSClientConfig {
     server: String,
-    export_path: String,
     // Note: The libnfs Rust bindings (v0.1.1) do not expose timeout configuration.
     // The underlying C library (libnfs) supports nfs_set_timeout(), but this is not
     // wrapped in the Rust bindings. This field is kept for API consistency and future use.
     timeout: Option<Duration>,
+    /// The export that serves each directory a request named, by absolute path.
+    exports: DashMap<String, String>,
+}
+
+/// A mounted export. Requests to it name paths below the export.
+struct Mount {
+    nfs: Nfs,
+    export: String,
+}
+
+impl Mount {
+    fn path(&self, absolute: &str) -> object_store::Result<String> {
+        path_below(&self.export, absolute).ok_or_else(|| {
+            handle_error(format!(
+                "'{absolute}' is not in the export '{}'",
+                self.export
+            ))
+        })
+    }
 }
 
 impl NFSClientConfig {
-    fn new(server: String, export_path: String, timeout: Option<Duration>) -> Self {
+    fn new(server: String, timeout: Option<Duration>) -> Self {
         Self {
             server,
-            export_path,
             timeout,
+            exports: DashMap::new(),
         }
     }
 
-    fn connect(&self) -> object_store::Result<Nfs> {
+    fn mount(&self, export: &str) -> object_store::Result<Mount> {
+        let nfs = Nfs::new().map_err(handle_error)?;
+        nfs.mount(&self.server, export).map_err(handle_error)?;
+        Ok(Mount {
+            nfs,
+            export: export.to_string(),
+        })
+    }
+
+    /// Mount the export that holds `directory`, an absolute path on the server.
+    ///
+    /// The path does not say where the export ends, so this tries the directory itself and
+    /// then each one above it. Most servers mount any directory of an export; the others
+    /// mount only its root.
+    fn connect(&self, directory: &str) -> object_store::Result<Mount> {
         if let Some(timeout) = self.timeout {
             tracing::debug!(
                 "NFS timeout configured as {:?}, but libnfs Rust bindings do not expose timeout configuration yet",
                 timeout
             );
         }
-        let nfs = Nfs::new().map_err(handle_error)?;
-        nfs.mount(&self.server, &self.export_path)
-            .map_err(handle_error)?;
-        Ok(nfs)
+
+        let known = self.exports.get(directory).map(|e| e.value().clone());
+        if let Some(export) = known {
+            if let Ok(mount) = self.mount(&export) {
+                return Ok(mount);
+            }
+            self.exports.remove(directory);
+        }
+
+        for (tried, export) in directory_and_ancestors(directory).into_iter().enumerate() {
+            if let Ok(mount) = self.mount(&export) {
+                self.exports.insert(directory.to_string(), export);
+                return Ok(mount);
+            }
+            if tried == 0 {
+                // libnfs reports a refused mount and an unreachable server alike.
+                self.ensure_reachable()?;
+            }
+        }
+        Err(handle_error(format!(
+            "the server '{}' did not allow Spice to mount '{directory}' or any directory above it. Check that the server exports the path to this host over NFS version 3",
+            self.server
+        )))
+    }
+
+    fn ensure_reachable(&self) -> object_store::Result<()> {
+        let unreachable = |error: std::io::Error| {
+            handle_error(format!(
+                "cannot connect to the server '{}' on port {PORTMAPPER_PORT}: {error}",
+                self.server
+            ))
+        };
+        let host = self.server.trim_start_matches('[').trim_end_matches(']');
+        let mut last = std::io::Error::other("the name has no address");
+        for address in (host, PORTMAPPER_PORT)
+            .to_socket_addrs()
+            .map_err(unreachable)?
+        {
+            match TcpStream::connect_timeout(&address, REACHABLE_TIMEOUT) {
+                Ok(_) => return Ok(()),
+                Err(error) => last = error,
+            }
+        }
+        Err(unreachable(last))
+    }
+
+    /// Mount the export that a listing of `file`'s directory, or of one above it, used.
+    fn connect_for_file(&self, file: &str) -> object_store::Result<Mount> {
+        let parent = file.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let listed = directory_and_ancestors(parent)
+            .into_iter()
+            .find(|directory| self.exports.contains_key(directory));
+        self.connect(listed.as_deref().unwrap_or(parent))
     }
 }
 
+/// The files of one NFS server. The registry keeps one store per host, so the store finds the
+/// export of each path it is handed.
 #[derive(Debug, Clone)]
 pub struct NFSObjectStore {
     config: Arc<NFSClientConfig>,
@@ -89,23 +179,22 @@ impl std::fmt::Display for NFSObjectStore {
 
 impl NFSObjectStore {
     #[must_use]
-    pub fn new(server: String, export_path: String, timeout: Option<Duration>) -> Self {
+    pub fn new(server: String, timeout: Option<Duration>) -> Self {
         Self {
-            config: Arc::new(NFSClientConfig::new(server, export_path, timeout)),
+            config: Arc::new(NFSClientConfig::new(server, timeout)),
         }
     }
 
     /// List a single directory and return its entries (blocking).
-    fn list_directory_blocking(nfs: &Nfs, dir_path: &str) -> object_store::Result<Vec<DirEntry>> {
-        let path = if dir_path.is_empty() {
-            "/".to_string()
-        } else if dir_path.starts_with('/') {
-            dir_path.to_string()
-        } else {
-            format!("/{dir_path}")
-        };
-
-        let dir = nfs.opendir(StdPath::new(&path)).map_err(handle_error)?;
+    fn list_directory_blocking(
+        mount: &Mount,
+        dir_path: &str,
+    ) -> object_store::Result<Vec<DirEntry>> {
+        let path = mount.path(&format!("/{dir_path}"))?;
+        let dir = mount
+            .nfs
+            .opendir(StdPath::new(&path))
+            .map_err(handle_error)?;
 
         let mut entries = Vec::new();
         for entry_res in dir {
@@ -138,13 +227,13 @@ impl NFSObjectStore {
         let prefix = prefix.unwrap_or_default();
 
         tokio::task::spawn_blocking(move || {
-            let nfs = config.connect()?;
+            let mount = config.connect(&format!("/{prefix}"))?;
             let mut results = Vec::new();
             let mut queue = vec![prefix];
 
             // Process directories sequentially within this blocking task
             while let Some(current_path) = queue.pop() {
-                let entries = Self::list_directory_blocking(&nfs, &current_path)?;
+                let entries = Self::list_directory_blocking(&mount, &current_path)?;
                 let (files, dirs) = process_directory_entries(&current_path, entries);
                 results.extend(files);
                 queue.extend(dirs);
@@ -165,8 +254,8 @@ impl NFSObjectStore {
         let prefix_str = prefix.map_or(String::new(), Path::to_string);
 
         tokio::task::spawn_blocking(move || {
-            let nfs = config.connect()?;
-            let entries = Self::list_directory_blocking(&nfs, &prefix_str)?;
+            let mount = config.connect(&format!("/{prefix_str}"))?;
+            let entries = Self::list_directory_blocking(&mount, &prefix_str)?;
             Ok(process_directory_entries_shallow(&prefix_str, entries))
         })
         .await
@@ -209,15 +298,17 @@ impl ObjectStore for NFSObjectStore {
             let location = location.clone();
             let config = Arc::clone(&config);
             move || -> object_store::Result<(ObjectMeta, u64, u64, Vec<u8>)> {
-                let nfs = config.connect()?;
                 let location_string = format!("/{location}");
+                let mount = config.connect_for_file(&location_string)?;
+                let nfs = &mount.nfs;
+                let path = mount.path(&location_string)?;
 
-                let file_stat = nfs.stat64(StdPath::new(&location_string)).map_err(|e| {
-                    object_store::Error::NotFound {
-                        path: location_string.clone(),
-                        source: e.into(),
-                    }
-                })?;
+                let file_stat =
+                    nfs.stat64(StdPath::new(&path))
+                        .map_err(|e| object_store::Error::NotFound {
+                            path: location_string.clone(),
+                            source: e.into(),
+                        })?;
 
                 let size = file_stat.nfs_size;
                 let last_modified = {
@@ -237,9 +328,11 @@ impl ObjectStore for NFSObjectStore {
                 let (start, end, data_to_read) = resolve_range(options.range.as_ref(), size);
 
                 let file = nfs
-                    .open(StdPath::new(&location_string), OFlag::O_RDONLY)
+                    .open(StdPath::new(&path), OFlag::O_RDONLY)
                     .map_err(handle_error)?;
-                let data = file.pread(data_to_read, start).map_err(handle_error)?;
+                let data = read_full(STORE_NAME, start, data_to_read, |offset, count| {
+                    file.pread(count, offset).map_err(handle_error)
+                })?;
 
                 Ok((object_meta, start, end, data))
             }
@@ -319,23 +412,14 @@ mod tests {
 
     #[test]
     fn test_nfs_object_store_display() {
-        let store = NFSObjectStore::new(
-            "nfs.example.com".to_string(),
-            "/export/data".to_string(),
-            None,
-        );
+        let store = NFSObjectStore::new("nfs.example.com".to_string(), None);
         assert_eq!(format!("{store}"), "NFS");
     }
 
     #[test]
     fn test_nfs_client_config_creation() {
-        let config = NFSClientConfig::new(
-            "server".to_string(),
-            "/export".to_string(),
-            Some(Duration::from_secs(30)),
-        );
+        let config = NFSClientConfig::new("server".to_string(), Some(Duration::from_secs(30)));
         assert_eq!(config.server, "server");
-        assert_eq!(config.export_path, "/export");
     }
 
     #[test]
