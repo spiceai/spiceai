@@ -233,9 +233,9 @@ row here. Its behaviour is covered where the code lives, by
 | Patch | What breaks if it is lost | Loss | Guard |
 |---|---|---|---|
 | Arrow `Map` support (`vortex-arrow`). Upstreamed: `0.86.1` has a native `DType::Map` (vortex-data/vortex#9107, #9111), which replaces the fork's alias and map-entry recursion; the guards stay because they pin the behaviour, not the patch | Every write of a `Map` column fails with `Array encoding not implemented for Arrow data type Map(...)`. The table is created happily first, so it surfaces only on flush | silent | `crates/vortex/src/persistent/mod.rs::map_column_roundtrips_through_a_vortex_file`, and `crates/cayenne/src/schema.rs::vortex_encodes_exactly_the_types_not_listed_as_unsupported` for the whole type list |
-| Tokio one-shot for the spawned-task result channel (`vortex-io/src/runtime/handle.rs`) | Reentrant waker drop on the cancellation path → `SIGSEGV` under ordinary query cancellation | silent (crash) | `crates/cayenne/tests/vortex_task_cancellation.rs` |
-| Tokio one-shot in `vortex-io/src/runtime/single.rs` | The same hazard on the single-runtime path, which Spice does not use: it runs Vortex on Tokio | silent (crash) | **GAP** — the test above spawns on the Tokio runtime only |
-| Tokio one-shot for the segment-read result channel (`vortex-file/src/segments/source.rs`) | The same hazard on `ReadFuture`, polled and then dropped on cancellation | silent (crash) | **GAP** — the test above reads no segment |
+| Tokio one-shot for the spawned-task result channel (`vortex-io/src/runtime/handle.rs`) | Reentrant waker drop on the cancellation path → `SIGSEGV` under ordinary query cancellation, when the channel is the `oneshot` crate's. Upstream 0.93.0 uses `futures::channel::oneshot` instead, which did not crash under the same stress | silent (crash) | `crates/cayenne/tests/vortex_task_cancellation.rs`, which crashes on the `oneshot` crate's channel (0.1.11 and 0.1.13) and passes on upstream 0.93.0's |
+| Tokio one-shot in `vortex-io/src/runtime/single.rs` | Nothing found: the receiver here is only read with `try_recv`, never polled, so it holds no waker to release. Spice does not use the single runtime either: it runs Vortex on Tokio | none found | **GAP** — nothing here runs that runtime, and the test above spawns on the Tokio runtime only |
+| Tokio one-shot for the segment-read result channel (`vortex-file/src/segments/source.rs`) | The same hazard on `ReadFuture`, polled and then dropped on cancellation. As above, upstream 0.93.0's channel did not crash when segment reads were cancelled under load; the `oneshot` crate's did | silent (crash) | **GAP** — the test above reads no segment, and one that cancels segment reads passes without the patch |
 | Fixed-offset timezone resolution in timestamp extension types (`vortex-array/src/extension/datetime/timezone.rs`). Partly upstreamed: 0.93 resolves fixed offsets and refuses an unresolvable zone when the dtype is built; the fork's resolver backs upstream's, so every path accepts the same zones | Panic `failed to find time zone '+00:00'` reading any `timestamptz` column whose offset is numeric rather than named | silent (panic) | `crates/cayenne/tests/fixed_offset_timezone_test.rs::fixed_offset_timezone_column_survives_a_vortex_file_write` |
 | `set_available_parallelism` (`vortex-utils`) | Vortex sizes encode fan-out and scan lookahead from the machine's core count instead of the process's CPU entitlement, so a limited pod over-subscribes ([#12328](https://github.com/spiceai/spiceai/issues/12328)) | silent | `bin/spiced/tests/cpu_budget.rs::spicepod_cores_size_the_runtime_pools` |
 | `DECIMAL` → floating-point cast applies the scale (fork PR #51). Upstreamed: `0.86.1`'s decimal cast (`cast_to_f64`, vortex-data/vortex#8649) applies the scale for a `f64` target; whether an `f32` target does is unconfirmed | Nothing in Spice today: `crates/vortex/src/convert/exprs.rs` keeps a decimal to floating-point cast out of the scan, so DataFusion does the cast. If that changed, decimal columns would read back off by a factor of 10^scale | none (upstream code) | not applicable; `crates/vortex/src/persistent/mod.rs::test_decimal_to_float_cast_applies_scale` checks the query's result for `DOUBLE`, not Vortex's cast |
@@ -1409,10 +1409,12 @@ They are not equal in consequence; this is the order to close them in.
    guard needs a memory measurement around the query. The refusals are guarded.
 
 13. `vortex` one-shot result channels on the single-runtime path and for segment reads, two rows —
-    a cancelled query can crash `spiced`, the hazard `crates/cayenne/tests/vortex_task_cancellation.rs`
-    guards for tasks spawned on Tokio. That test reaches neither: Spice does not use the
-    single runtime, so a guard for it needs the same test on that runtime, and one for segment
-    reads needs reads cancelled after their first poll, under load.
+    with the `oneshot` crate's channel a cancelled query can crash `spiced`, the hazard
+    `crates/cayenne/tests/vortex_task_cancellation.rs` covers for tasks spawned on Tokio. Upstream
+    0.93.0 uses `futures::channel::oneshot`. Cancelling spawned tasks and segment reads after their
+    first poll, under load, reproduced no crash with it, so neither stress tells the patch from
+    upstream. Spice does not use the single runtime. Next: check whether these patches are still
+    needed.
 14. `spark-connect-rs`, two rows. Trusting the operating system's root certificates: losing it
     can fail a TLS connection whose certificate authority only the operating system trusts, as behind
     a proxy with a private one. That a Spark endpoint is dialled over TLS at all is guarded; a guard
