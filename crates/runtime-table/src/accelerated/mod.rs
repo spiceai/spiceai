@@ -3493,13 +3493,26 @@ impl TableLayer for AcceleratedTable {
         // The federation analyzer runs its filter pushdown over the whole plan as
         // soon as *any* table in the statement is federated, which is before
         // decorrelation, so a subquery accepted here is written into this scan's
-        // filters and then fails physical planning. Declining it leaves it above the
+        // filters, where nothing can evaluate it. Declining it leaves it above the
         // scan, which is where decorrelation puts it anyway.
         // Consequence in UseSource mode: such a predicate is absent from the fallback
         // check, so the zero-results decision is made without it.
-        for (filter, result) in filters.iter().zip(&mut results) {
-            if util::expr::cannot_be_evaluated_at_scan(filter) {
-                *result = TableProviderFilterPushDown::Unsupported;
+        // The filters of a caching scan also choose the request it answers for, and
+        // without any it lists the cache: it keeps a predicate on a request column,
+        // and declines none if that would leave it without a filter.
+        let caching = self.refresh_mode == RefreshMode::Caching;
+        let declined: Vec<bool> = filters
+            .iter()
+            .map(|filter| {
+                util::expr::cannot_be_evaluated_at_scan(filter)
+                    && !(caching && caching::names_request_column(filter))
+            })
+            .collect();
+        if !caching || declined.contains(&false) {
+            for (result, declined) in results.iter_mut().zip(declined) {
+                if declined {
+                    *result = TableProviderFilterPushDown::Unsupported;
+                }
             }
         }
         Ok(results)
@@ -5106,6 +5119,42 @@ mod tests {
             TableProviderFilterPushDown::Inexact,
         )
         .await;
+    }
+
+    /// The filters of a caching scan choose the request, and without any it makes none.
+    #[tokio::test]
+    async fn a_caching_scan_keeps_the_predicates_that_can_choose_the_request() {
+        use datafusion::logical_expr::{exists, in_subquery, out_ref_col};
+
+        let subquery = || Arc::new(ids_above_zero("other"));
+        let correlated = |column: &str| {
+            let plan = datafusion::logical_expr::LogicalPlanBuilder::from(ids_above_zero("other"))
+                .filter(out_ref_col(DataType::Int64, column).eq(col("id")))
+                .and_then(datafusion::logical_expr::LogicalPlanBuilder::build)
+                .expect("the plan builds");
+            exists(Arc::new(plan))
+        };
+        let answers = async |filters: &[Expr]| {
+            pushdown_of(
+                RefreshMode::Caching,
+                ZeroResultsAction::ReturnEmpty,
+                &filters.iter().collect::<Vec<_>>(),
+            )
+            .await
+        };
+        let kept = |n| vec![TableProviderFilterPushDown::Inexact; n];
+        let declined = |n| vec![TableProviderFilterPushDown::Unsupported; n];
+
+        let filters = [
+            col("request_path").eq(lit("/items")),
+            in_subquery(col("request_query"), subquery()),
+            col("request_body").eq(lit("")).or(exists(subquery())),
+            correlated("cached.request_headers"),
+            correlated("cached.id"),
+            in_subquery(col("id"), subquery()),
+        ];
+        assert_eq!(answers(&filters).await, [kept(4), declined(2)].concat());
+        assert_eq!(answers(&filters[4..]).await, kept(2));
     }
 
     /// The ids an `on_zero_results: use_source` table returns for `id = wanted` when its
