@@ -1963,7 +1963,8 @@ fn share_of_statistics(statistics: Statistics, read: usize, total: usize) -> Sta
 /// A partition no ready executor has loaded fails the query, unless it is newer
 /// than the last time the whole table was loaded: the query then reads that
 /// complete set, as a single node reads its last refresh while the next one
-/// loads.
+/// loads. A complete set with no partition (discovery listed none) lets no
+/// partition be skipped.
 ///
 /// # Errors
 ///
@@ -2049,7 +2050,7 @@ fn get_partitions_from_store(
                     );
                 }
                 return Err(partitions_unavailable(format!(
-                    "Cannot query {table}: no ready executor has loaded it"
+                    "Cannot query {table}: no ready executor has loaded it; retry the query"
                 )));
             };
             if let Some(node_id) = node_id {
@@ -4145,6 +4146,7 @@ mod tests {
                 .contains("no ready executor serves 1 of its 2 partitions"),
             "unexpected error: {error}"
         );
+        assert!(runtime_datafusion::error::is_partitions_unavailable(&error));
     }
 
     /// Partitions an earlier process of the executor reported loaded do not
