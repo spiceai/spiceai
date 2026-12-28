@@ -18,17 +18,19 @@ limitations under the License.
 //!
 //! [Parquet]: https://github.com/apache/parquet-format/blob/master/BloomFilter.md
 
-use std::num::NonZeroU32;
-
 use twox_hash::XxHash64;
 use vortex::dtype::PType;
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
 use vortex::scalar::Scalar;
 use vortex::{array::match_each_integer_ptype, dtype::DType};
 
+use crate::FILTER_BYTES;
+
 const WORDS: usize = 8;
 /// The bytes of one block.
-pub(crate) const BLOCK_BYTES: usize = WORDS * size_of::<u32>();
+const BLOCK_BYTES: usize = WORDS * size_of::<u32>();
+/// The blocks of one filter.
+const BLOCKS: usize = FILTER_BYTES / BLOCK_BYTES;
 
 type Block = [u32; WORDS];
 
@@ -58,9 +60,17 @@ fn mask(hash: u64) -> Block {
     SALT.map(|salt| 1 << (low.wrapping_mul(salt) >> 27))
 }
 
-/// The block a hash is in, of `blocks`, which fit in a `u32`.
-fn block_index(hash: u64, blocks: usize) -> usize {
-    (((hash >> 32) * blocks as u64) >> 32) as usize
+/// The block a hash is in.
+fn block_index(hash: u64) -> usize {
+    (((hash >> 32) * BLOCKS as u64) >> 32) as usize
+}
+
+/// Whether the block a hash is in holds it.
+fn holds(block: &Block, hash: u64) -> bool {
+    block
+        .iter()
+        .zip(mask(hash))
+        .all(|(word, bit)| word & bit != 0)
 }
 
 /// A filter being built.
@@ -70,56 +80,45 @@ pub(crate) struct Filter {
 }
 
 impl Filter {
-    pub(crate) fn empty(blocks: NonZeroU32) -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
-            blocks: vec![[0; WORDS]; blocks.get() as usize],
+            blocks: vec![[0; WORDS]; BLOCKS],
         }
     }
 
     pub(crate) fn insert_hash(&mut self, hash: u64) {
-        let index = block_index(hash, self.blocks.len());
+        let index = block_index(hash);
         for (word, bit) in self.blocks[index].iter_mut().zip(mask(hash)) {
             *word |= bit;
         }
     }
 
-    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+    pub(crate) fn may_hold(&self, hash: u64) -> bool {
+        holds(&self.blocks[block_index(hash)], hash)
+    }
+
+    /// The filter as it is stored.
+    pub(crate) fn bytes(&self) -> impl Iterator<Item = u8> {
         self.blocks
             .as_flattened()
             .iter()
             .flat_map(|word| word.to_le_bytes())
-            .collect()
     }
 }
 
-/// Whether the stored filter `bytes`, of `blocks` blocks, may hold any of the
-/// values `hashes` are of. `false` is certain; `true` may be wrong. Only the
-/// blocks the hashes are in are read. A filter of no bytes is that of no values.
-pub(crate) fn may_hold_any(bytes: &[u8], blocks: NonZeroU32, hashes: &[u64]) -> VortexResult<bool> {
-    if bytes.is_empty() {
-        return Ok(false);
-    }
-    let blocks = check_size(bytes, blocks)?;
-    Ok(hashes.iter().any(|&hash| {
-        let block = read_block(&blocks[block_index(hash, blocks.len())]);
-        block
-            .iter()
-            .zip(mask(hash))
-            .all(|(word, bit)| word & bit != 0)
-    }))
-}
-
-/// The blocks of a stored filter, which must be `blocks`: a filter cut short would
-/// otherwise answer from the wrong block, and skip rows that match.
-fn check_size(bytes: &[u8], blocks: NonZeroU32) -> VortexResult<&[[u8; BLOCK_BYTES]]> {
-    let (stored, rest) = bytes.as_chunks::<BLOCK_BYTES>();
+/// Whether the stored filter `bytes` may hold any of the values `hashes` are of.
+/// `false` is certain; `true` may be wrong. Only the blocks the hashes are in are read.
+pub(crate) fn may_hold_any(bytes: &[u8], hashes: &[u64]) -> VortexResult<bool> {
+    let (blocks, _) = bytes.as_chunks::<BLOCK_BYTES>();
+    // A filter cut short would answer from the wrong block, and skip rows that match.
     vortex_ensure!(
-        rest.is_empty() && stored.len() == blocks.get() as usize,
-        "a stored Bloom filter has {} bytes, not the {} of {blocks} blocks",
-        bytes.len(),
-        blocks.get() as usize * BLOCK_BYTES
+        bytes.len() == FILTER_BYTES,
+        "a stored Bloom filter has {} bytes, not {FILTER_BYTES}",
+        bytes.len()
     );
-    Ok(stored)
+    Ok(hashes
+        .iter()
+        .any(|&hash| holds(&read_block(&blocks[block_index(hash)]), hash)))
 }
 
 fn read_block(bytes: &[u8; BLOCK_BYTES]) -> Block {
@@ -191,8 +190,6 @@ mod tests {
 
     use super::*;
 
-    const BLOCKS: NonZeroU32 = NonZeroU32::new(256).expect("not zero");
-
     fn hash_of(value: &Scalar) -> u64 {
         hash_scalar(value)
             .expect("a supported type")
@@ -203,8 +200,8 @@ mod tests {
     /// the same values, for each type a filter is written over.
     #[test]
     fn a_filter_is_the_one_parquet_writes() {
-        let mut ours = Filter::empty(BLOCKS);
-        let mut parquets = Sbbf::new(&vec![0; BLOCKS.get() as usize * BLOCK_BYTES]);
+        let mut ours = Filter::empty();
+        let mut parquets = Sbbf::new(&[0; FILTER_BYTES]);
         for i in 0..2_000_i64 {
             let text = format!(
                 "{:032x}",
@@ -220,12 +217,12 @@ mod tests {
         }
         let mut stored = Vec::new();
         parquets.write_bitset(&mut stored).expect("write to memory");
-        assert_eq!(ours.to_bytes(), stored);
+        assert_eq!(ours.bytes().collect::<Vec<_>>(), stored);
 
         let mut absent = 0;
         for i in 0..20_000_i64 {
             let value = format!("value {i}");
-            let holds = may_hold_any(&stored, BLOCKS, &[hash(value.as_bytes())]).expect("size");
+            let holds = may_hold_any(&stored, &[hash(value.as_bytes())]).expect("size");
             assert_eq!(holds, parquets.check(value.as_bytes()), "{value}");
             absent += usize::from(!holds);
         }
@@ -246,9 +243,8 @@ mod tests {
 
     #[test]
     fn a_stored_filter_of_another_size_is_an_error() {
-        assert!(!may_hold_any(&[], BLOCKS, &[1]).expect("no values"));
-        for bytes in [31, 32, 255 * BLOCK_BYTES, 256 * BLOCK_BYTES + 1] {
-            may_hold_any(&vec![u8::MAX; bytes], BLOCKS, &[1]).expect_err("another size");
+        for bytes in [0, 32, FILTER_BYTES - BLOCK_BYTES, FILTER_BYTES + 1] {
+            may_hold_any(&vec![u8::MAX; bytes], &[1]).expect_err("another size");
         }
     }
 }

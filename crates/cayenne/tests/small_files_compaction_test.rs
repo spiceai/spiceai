@@ -2203,7 +2203,7 @@ async fn current_snapshot_file_ids(
         ctx.runtime_env()
             .register_object_store(&url::Url::parse("memory://f/")?, store);
         let format = Arc::new(vortex_datafusion::VortexFormat::new(
-            cayenne_bloom_filter::with_filters(vortex_session::VortexSession::default()),
+            vortex_session::VortexSession::default(),
         ));
         let config = ListingTableConfig::new(ListingTableUrl::parse("memory://f/f/")?)
             .with_listing_options(ListingOptions::new(format).with_file_extension(".vortex"))

@@ -42,6 +42,10 @@ use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{col, lit};
 use datafusion::physical_plan::collect;
 use datafusion::prelude::{Expr, SessionConfig, SessionContext};
+use vortex::VortexSessionDefault as _;
+use vortex::buffer::ByteBuffer;
+use vortex::file::OpenOptionsSessionExt as _;
+use vortex_session::VortexSession;
 
 const TABLE: &str = "traced";
 /// Over seven zones, so that a write split into a few files still fills zones of each.
@@ -144,7 +148,7 @@ async fn holds(table: &Arc<CayenneTableProvider>, model: &BTreeMap<i64, i64>, st
 
 /// How many of the table's stored data files hold filters.
 async fn files_with_filters(fixture: &common::TestFixture, table: &CayenneTableProvider) -> usize {
-    let id = cayenne_bloom_filter::LAYOUT_ID.as_bytes();
+    let session = VortexSession::default();
     let files = fixture
         .data_store
         .list_files(&table.metadata().path)
@@ -153,7 +157,12 @@ async fn files_with_filters(fixture: &common::TestFixture, table: &CayenneTableP
     let mut holding = 0;
     for file in files.iter().filter(|file| file.is_data_file()) {
         let bytes = fixture.data_store.read(&file.path).await.expect("read");
-        holding += usize::from(bytes.windows(id.len()).any(|window| window == id));
+        let file = session
+            .open_options()
+            .open_buffer(ByteBuffer::from(bytes.to_vec()))
+            .expect("open");
+        let filtered = cayenne_bloom_filter::filtered_columns(file.footer()).expect("filters");
+        holding += usize::from(!filtered.is_empty());
     }
     holding
 }

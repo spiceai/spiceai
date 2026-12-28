@@ -27,7 +27,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cayenne_bloom_filter::{LAYOUT_ID, ZONE_ROWS, with_filters, with_zone_filters};
+use cayenne_bloom_filter::{METADATA_KEY, ZONE_ROWS, layout_reader, with_zone_filters};
 use futures::{StreamExt as _, stream};
 use parquet::bloom_filter::Sbbf;
 use vortex::VortexSessionDefault as _;
@@ -41,11 +41,15 @@ use vortex::array::{ArrayRef, IntoArray as _, VortexSessionExecute as _};
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::{DType, Nullability};
 use vortex::expr::{Expression, and, eq, get_item, gt, in_list, lit, or, root};
-use vortex::file::{OpenOptionsSessionExt as _, WriteOptionsSessionExt as _, WriteStrategyBuilder};
+use vortex::file::{
+    OpenOptionsSessionExt as _, VortexFile, VortexWriteOptions, WriteOptionsSessionExt as _,
+    WriteStrategyBuilder,
+};
 use vortex::io::session::RuntimeSessionExt as _;
 use vortex::io::{IoBuf, VortexWrite};
+use vortex::layout::LayoutReaderRef;
+use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
-use vortex::layout::{LayoutReaderContext, LayoutReaderRef, LayoutRef, LayoutStrategy};
 use vortex::mask::Mask;
 use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
@@ -53,9 +57,8 @@ use vortex::session::VortexSession;
 const ZONES: usize = 6;
 const ROWS: usize = ZONES * ZONE_ROWS - 1_000;
 
-/// Registering the filters twice is registering them once.
 fn session() -> VortexSession {
-    with_filters(with_filters(VortexSession::default().with_tokio()))
+    VortexSession::default().with_tokio()
 }
 
 /// A number with no order between neighbouring rows, distinct for each.
@@ -171,44 +174,35 @@ async fn file_of(session: &VortexSession, names: &[&str], rows: usize) -> ByteBu
 
 /// `table` as a file, with filters for its columns but those of `except`.
 async fn write(session: &VortexSession, table: StructArray, except: &[&str]) -> ByteBuffer {
-    let strategy = WriteStrategyBuilder::from_session(session);
+    let filters = with_zone_filters(
+        WriteStrategyBuilder::from_session(session),
+        except.iter().map(|name| (*name, None)),
+    );
+    write_as(filters.configure(session.write_options()), table).await
+}
+
+async fn write_as(options: VortexWriteOptions, table: StructArray) -> ByteBuffer {
     let mut file = Vec::new();
-    session
-        .write_options()
-        .with_strategy(with_zone_filters(
-            strategy,
-            except.iter().map(|name| (*name, None)),
-        ))
+    options
         .write(&mut file, table.into_array().to_array_stream())
         .await
         .expect("write the file");
     ByteBuffer::from(file)
 }
 
-/// The top-level columns of `file` that hold filters.
-fn filtered_columns(session: &VortexSession, file: &ByteBuffer) -> Vec<String> {
-    fn holds_filters(layout: &LayoutRef) -> bool {
-        layout.encoding_id().as_ref() == LAYOUT_ID
-            || layout
-                .children()
-                .expect("children")
-                .iter()
-                .any(holds_filters)
-    }
-    let file = session
+fn open(session: &VortexSession, file: &ByteBuffer) -> VortexFile {
+    session
         .open_options()
         .open_buffer(file.clone())
-        .expect("open");
-    let root = file.footer().layout();
-    let DType::Struct(fields, _) = file.dtype() else {
-        panic!("a file of columns");
-    };
-    fields
-        .names()
+        .expect("open")
+}
+
+/// The top-level columns of `file` that have filters.
+fn filtered_columns(session: &VortexSession, file: &ByteBuffer) -> Vec<String> {
+    cayenne_bloom_filter::filtered_columns(open(session, file).footer())
+        .expect("filters")
         .iter()
-        .zip(root.children().expect("columns"))
-        .filter(|(_, layout)| holds_filters(layout))
-        .map(|(name, _)| name.to_string())
+        .map(ToString::to_string)
         .collect()
 }
 
@@ -219,13 +213,9 @@ async fn scan(
     file: &ByteBuffer,
     filter: &Expression,
 ) -> (Vec<u64>, usize) {
-    let file = session
-        .open_options()
-        .open_buffer(file.clone())
-        .expect("open");
-    let rows = file
-        .scan()
-        .expect("scan")
+    let file = open(session, file);
+    let reader = layout_reader(&file).expect("reader");
+    let rows = ScanBuilder::new(session.clone(), Arc::clone(&reader))
         .with_projection(
             get_item("ordered", root())
                 .bind(file.dtype())
@@ -239,7 +229,6 @@ async fn scan(
         .expect("read")
         .execute::<PrimitiveArray>(&mut session.create_execution_ctx())
         .expect("row numbers");
-    let reader = file.layout_reader().expect("reader");
     let bound = filter.bind(reader.dtype()).expect("bind");
     let rows_in_file = usize::try_from(reader.row_count()).expect("rows");
     let left = reader
@@ -467,22 +456,66 @@ async fn an_in_list_skips_the_zones_without_any_of_its_values() {
     assert_eq!(zones, ZONES);
 }
 
-/// A session that does not register the filters fails a scan of a file that holds
-/// them: every reader is upgraded with its writer.
+/// The columns of a file with filters are stored as those of one without, and a reader
+/// that does not look for the filters reads its rows.
 #[tokio::test]
-async fn a_reader_without_the_filters_refuses_the_file() {
-    let file = file_of(&session(), &["id", "ordered"], ROWS).await;
-    let old = VortexSession::default().with_tokio();
-    let scanned = async {
-        old.open_options()
-            .open_buffer(file)?
-            .scan()?
-            .into_array_stream()?
+async fn a_reader_that_does_not_know_of_the_filters_reads_the_file() {
+    let session = session();
+    let table = |names: &[&str]| {
+        let columns: Vec<_> = names
+            .iter()
+            .map(|name| (*name, column(name, ROWS)))
+            .collect();
+        StructArray::from_fields(&columns).expect("columns of one length")
+    };
+    let names = [&FILTERED[..], &["ordered", "few"]].concat();
+    let with = write(&session, table(&names), &[]).await;
+    assert_eq!(filtered_columns(&session, &with), FILTERED);
+    let options = session
+        .write_options()
+        .with_strategy(WriteStrategyBuilder::from_session(&session).build());
+    let without = write_as(options, table(&names)).await;
+    let (with, without) = (open(&session, &with), open(&session, &without));
+    let layout = |file: &VortexFile| file.footer().layout().display_tree().to_string();
+    assert_eq!(layout(&with), layout(&without));
+
+    let ids = async |file: &VortexFile| {
+        file.scan()
+            .expect("scan")
+            .with_projection(
+                get_item("ordered", root())
+                    .bind(file.dtype())
+                    .expect("bind"),
+            )
+            .with_filter(id_is(ZONE_ROWS + 9).bind(file.dtype()).expect("bind"))
+            .into_array_stream()
+            .expect("stream")
             .read_all()
             .await
+            .expect("read")
+            .execute::<PrimitiveArray>(&mut session.create_execution_ctx())
+            .expect("row numbers")
+            .as_slice::<u64>()
+            .to_vec()
     };
-    let error = scanned.await.expect_err("an unknown layout");
-    assert!(error.to_string().contains(LAYOUT_ID), "{error}");
+    assert_eq!(ids(&with).await, [ZONE_ROWS as u64 + 9]);
+    assert_eq!(ids(&without).await, [ZONE_ROWS as u64 + 9]);
+}
+
+/// A file that says it has filters and does not is an error, not a guess.
+#[tokio::test]
+async fn filters_that_are_not_where_the_footer_says_are_an_error() {
+    let session = session();
+    let table = StructArray::from_fields(&[("id", column("id", ROWS))]).expect("a column");
+    let options = session
+        .write_options()
+        .with_metadata_segment(METADATA_KEY, ByteBuffer::from(vec![1]));
+    let file = open(&session, &write_as(options, table).await);
+    let error = layout_reader(&file).err().expect("no filters");
+    assert!(
+        error.to_string().contains("does not describe its filters"),
+        "{error}"
+    );
 }
 
 /// A filter of a column whose values are all NULL after its first zone, and a value
@@ -635,10 +668,7 @@ impl VortexWrite for Written {
 /// Writes 10 zones of `id`, NULL in all but the last, beside 4 MiB of random bytes a
 /// zone, and returns the file and how much of it was written once the ninth zone was
 /// asked for.
-async fn written_before_the_last_zone(
-    session: &VortexSession,
-    strategy: Arc<dyn LayoutStrategy>,
-) -> (ByteBuffer, usize) {
+async fn written_before_the_last_zone(options: VortexWriteOptions) -> (ByteBuffer, usize) {
     const BODY_BYTES: usize = 512;
     let rows = 10 * ZONE_ROWS;
     let ids = VarBinViewArray::from_iter_nullable_str(
@@ -677,9 +707,7 @@ async fn written_before_the_last_zone(
             batch
         }
     });
-    session
-        .write_options()
-        .with_strategy(strategy)
+    options
         .write(
             file.clone(),
             ArrayStreamAdapter::new(table.dtype().clone(), batches),
@@ -697,9 +725,12 @@ async fn written_before_the_last_zone(
 async fn a_column_not_yet_judged_does_not_hold_back_the_others() {
     let session = session();
     let strategy = WriteStrategyBuilder::from_session(&session);
-    let (_, without) = written_before_the_last_zone(&session, strategy.clone().build()).await;
-    let (file, with) =
-        written_before_the_last_zone(&session, with_zone_filters(strategy, [])).await;
+    let plain = session
+        .write_options()
+        .with_strategy(strategy.clone().build());
+    let (_, without) = written_before_the_last_zone(plain).await;
+    let filtered = with_zone_filters(strategy, []).configure(session.write_options());
+    let (file, with) = written_before_the_last_zone(filtered).await;
     eprintln!("written before the last zone: {with} bytes, {without} without filters");
     assert!(
         without >= 8 * 1024 * 1024,
@@ -744,10 +775,27 @@ async fn lookups_combine() {
     assert_eq!(rows, expected);
     assert_eq!(zones, ZONES, "a filter cannot answer a range");
 
-    let of_two_columns = and(id_is(one), eq(get_item("unsigned", root()), lit(mix(one))));
-    let (rows, zones) = scan(&session, &file, &of_two_columns).await;
+    let number_is = |row: usize| eq(get_item("unsigned", root()), lit(mix(row)));
+    let both = and(id_is(one), number_is(one));
+    let (rows, zones) = scan(&session, &file, &both).await;
     assert_eq!(rows, [one as u64]);
     assert!(zones <= holding(&[one]), "{zones} zones left");
+
+    let numbers = parquet_filters("unsigned");
+    let expected = parquet_filters("id")
+        .iter()
+        .zip(&numbers)
+        .filter(|(ids, numbers)| {
+            ids.check(id(one).as_bytes()) || numbers.check(mix(other).to_le_bytes().as_slice())
+        })
+        .count();
+    let (rows, zones) = scan(&session, &file, &or(id_is(one), number_is(other))).await;
+    assert_eq!(rows, [one as u64, other as u64]);
+    assert_eq!(zones, expected);
+
+    let unfiltered = eq(get_item("ordered", root()), lit(other as u64));
+    let (rows, _) = scan(&session, &file, &or(id_is(one), unfiltered)).await;
+    assert_eq!(rows, [one as u64, other as u64]);
 }
 
 /// Records which segments a reader asks for.
@@ -769,34 +817,25 @@ impl SegmentSource for Recorded {
 async fn only_the_filters_a_lookup_needs_are_read() {
     let session = session();
     let rows = 40 * ZONE_ROWS;
-    let file = session
-        .open_options()
-        .open_buffer(file_of(&session, &["id", "ordered"], rows).await)
-        .expect("open");
-    let column = &file.footer().layout().children().expect("columns")[0];
-    let filters = &column.children().expect("data and filters")[1];
-    let segments: Vec<SegmentId> = filters
-        .children()
-        .expect("chunks")
+    let file = open(&session, &file_of(&session, &["id", "ordered"], rows).await);
+    // Two segments of filters for each of the two columns, and the end.
+    let after = file.footer().segment_map().len() - 5;
+    let lengths = file.footer().segment_map()[after..]
         .iter()
-        .flat_map(|chunk| chunk.segment_ids())
-        .collect();
-    assert_eq!(segments.len(), 2, "32 zones' filters, and 8");
+        .map(|segment| segment.length)
+        .collect::<Vec<_>>();
+    assert_eq!(lengths, [32 * 8_192, 8 * 8_192, 0, 0, 1]);
+    let segments = [after, after + 1].map(|id| SegmentId::from(u32::try_from(id).expect("small")));
 
     let open = || {
         let source = Arc::new(Recorded {
             source: file.segment_source(),
             asked: Mutex::default(),
         });
-        let reader: LayoutReaderRef = column
-            .new_reader(
-                "id".into(),
-                Arc::clone(&source) as Arc<dyn SegmentSource>,
-                &session,
-                &LayoutReaderContext::new(),
-            )
-            .expect("reader");
-        (source, reader)
+        let file = file
+            .clone()
+            .with_segment_source(Arc::clone(&source) as Arc<dyn SegmentSource>);
+        (source, layout_reader(&file).expect("reader"))
     };
     let prune_by = async |(source, reader): &(Arc<Recorded>, LayoutReaderRef),
                           filter: &Expression,
@@ -823,9 +862,14 @@ async fn only_the_filters_a_lookup_needs_are_read() {
     };
 
     let row = 35 * ZONE_ROWS + 5;
-    let lookup = eq(root(), lit(id(row)));
+    let lookup = id_is(row);
     let all = Mask::new_true(rows);
-    let (left, read) = prune(&gt(root(), lit(id(row))), 0..rows, all.clone()).await;
+    let (left, read) = prune(
+        &gt(get_item("id", root()), lit(id(row))),
+        0..rows,
+        all.clone(),
+    )
+    .await;
     assert_eq!((left.true_count(), read), (rows, vec![]), "a range filter");
 
     let (whole, read) = prune(&lookup, 0..rows, all).await;
@@ -851,7 +895,7 @@ async fn only_the_filters_a_lookup_needs_are_read() {
 
     // A scan prunes split by split: a lookup reads a filter for the first of them.
     let reader = open();
-    for lookup in [&lookup, &eq(root(), lit(id(9)))] {
+    for lookup in [&lookup, &id_is(9)] {
         let whole = prune(lookup, 0..rows, Mask::new_true(rows)).await.0;
         for zone in 0..40 {
             let split = zone * ZONE_ROWS..(zone + 1) * ZONE_ROWS;

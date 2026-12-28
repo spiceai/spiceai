@@ -62,10 +62,15 @@ fn footer_memory_size(footer: &Footer) -> usize {
         .as_struct_fields_opt()
         .map_or(1, StructFields::nfields);
     let segments = footer.segment_map().len();
+    // A column without filters has empty segments in their place, which no layout owns.
+    let stored = footer
+        .segment_map()
+        .iter()
+        .filter(|segment| segment.length > 0);
     FOOTER_BASE_BYTES
         .saturating_add(footer.approx_byte_size().unwrap_or_default())
         .saturating_add(columns.saturating_mul(FOOTER_BYTES_PER_COLUMN))
-        .saturating_add(segments.saturating_mul(FOOTER_BYTES_PER_SEGMENT))
+        .saturating_add(stored.count().saturating_mul(FOOTER_BYTES_PER_SEGMENT))
         // The footer holds its segment table twice: as parsed, and with the metadata segments
         // appended, precomputed so a cached footer opens a file without copying the table.
         .saturating_add(segments.saturating_mul(size_of::<SegmentSpec>()))
@@ -143,7 +148,7 @@ pub fn synthetic_object_meta(location: Path, size: u64) -> ObjectMeta {
 /// An open without a cached footer serves the complete segments covered by its
 /// initial tail read from that read. With no segment cache to keep them, a later
 /// open given only the footer would read them again, so keep the uncached open
-/// when the tail supplies row data; zone maps and filters alone do not prevent
+/// when the tail supplies row data; zone-map statistics alone do not prevent
 /// caching. Unrecognized segments are treated as data, and metadata that cannot
 /// be inspected leaves the footer uncached.
 /// The Vortex writer places footer metadata after all data segments, so reads
@@ -175,11 +180,8 @@ pub(super) fn can_cache_footer_after_open(footer: &Footer, file_size: u64) -> bo
             }
         }
 
-        if layout.is::<Zoned>()
-            || layout.is::<LegacyStats>()
-            || layout.encoding_id().as_ref() == cayenne_bloom_filter::LAYOUT_ID
-        {
-            // Only these layouts define slot 1 as zone maps or filters. Other
+        if layout.is::<Zoned>() || layout.is::<LegacyStats>() {
+            // Only these layouts define slot 1 as zone-map statistics. Other
             // auxiliary children can hold row data, such as dictionary values.
             let Ok(Some(data)) = layout.slot(0) else {
                 return false;

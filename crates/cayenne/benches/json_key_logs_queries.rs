@@ -438,8 +438,7 @@ fn column_bytes(dir: &Path) -> std::collections::BTreeMap<String, u64> {
                 .extension()
                 .is_some_and(|extension| extension == "vortex")
             {
-                let session =
-                    cayenne_bloom_filter::with_filters(vortex_session::VortexSession::default());
+                let session = vortex_session::VortexSession::default();
                 let file = session
                     .open_options()
                     .open_buffer(vortex::buffer::ByteBuffer::from(
@@ -573,7 +572,7 @@ async fn column_encodings(
                 continue;
             }
         };
-        let session = cayenne_bloom_filter::with_filters(vortex_session::VortexSession::default());
+        let session = vortex_session::VortexSession::default();
         let file = session
             .open_options()
             .open_buffer(vortex::buffer::ByteBuffer::from(bytes))

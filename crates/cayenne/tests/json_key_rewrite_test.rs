@@ -2629,7 +2629,7 @@ async fn read_vortex_file(path: &Path) -> TestResult<Option<RecordBatch>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let session = cayenne_bloom_filter::with_filters(vortex_session::VortexSession::default());
+    let session = vortex_session::VortexSession::default();
     let file = session
         .open_options()
         .open_buffer(vortex::buffer::ByteBuffer::from(bytes))?;
@@ -2662,7 +2662,7 @@ async fn column_chunks(path: &Path) -> TestResult<BTreeMap<String, Vec<vortex::a
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(error) => return Err(error.into()),
     };
-    let session = cayenne_bloom_filter::with_filters(vortex_session::VortexSession::default());
+    let session = vortex_session::VortexSession::default();
     let file = session
         .open_options()
         .open_buffer(vortex::buffer::ByteBuffer::from(bytes))?;

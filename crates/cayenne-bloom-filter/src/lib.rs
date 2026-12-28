@@ -24,79 +24,45 @@ limitations under the License.
 //!
 //! # Format, version 1
 //!
-//! A column with filters is a layout of the id [`LAYOUT_ID`]. What a file holds
-//! under that id never changes; a different format takes a new id. A reader that does
-//! not register the id cannot open a file that holds it.
+//! A filter is a hint: the columns are stored as in a file without filters, and a
+//! reader that does not know of the filters reads the file as one. What a file holds
+//! under the metadata key [`METADATA_KEY`] never changes; a different format takes a
+//! new key.
 //!
-//! - The layout has two children: the column's own layout, and one non-null binary
-//!   value for each zone, its filter. Its metadata is the rows of a zone and the
-//!   blocks of a filter, each a little-endian `u32`. The last zone may be short.
+//! - The file's segments end with a segment of one byte, or with an empty one if no
+//!   column has filters. Before the byte are, for each top-level column in order, one
+//!   segment for each 32 zones or part of them: the filters of these zones, end to
+//!   end, or no bytes if the column has none. No layout refers to these segments.
 //! - A filter is a split block Bloom filter exactly as [Parquet] defines it: 32-byte
 //!   blocks of eight little-endian 32-bit words, end to end, Parquet's salts, and the
 //!   XXH64 hash with seed 0 of the value's plain encoding.
 //! - A string or binary value is hashed as its bytes, without a length. An
 //!   integer of 32 bits or fewer is widened to 32 bits, by its sign when it is
 //!   signed, and hashed as four little-endian bytes; a 64-bit one as eight.
-//! - NULLs are not in the filter. The filter of a zone without values has no bytes.
+//! - NULLs are not in the filter. The filter of a zone without values is all zeros.
 //!
 //! [Parquet]: https://github.com/apache/parquet-format/blob/master/BloomFilter.md
 
 mod filter;
-mod layout;
 mod lookup;
+mod reader;
 mod strategy;
 mod values;
 
-pub use layout::LAYOUT_ID;
-pub use strategy::{ZONE_ROWS, with_zone_filters};
+pub use reader::{filtered_columns, layout_reader};
+pub use strategy::{FilteredTable, with_zone_filters};
 
-use vortex::editions::{
-    Edition, EditionDeclaration, EditionFamily, EditionId, EditionMember, EditionSessionExt as _,
-};
-use vortex::error::VortexResult;
-use vortex::layout::session::LayoutSessionExt as _;
-use vortex::layout::{LayoutPlugin, LayoutPluginRef};
-use vortex::session::VortexSession;
+/// The metadata key of a file that says whether it has filters, for good (see the
+/// crate's *Format*).
+pub const METADATA_KEY: &str = "spice.bloom_filter.sbbf.v1";
 
-static FAMILY: EditionFamily = EditionFamily {
-    name: "spice",
-    origin: "spice",
-    doc: "Components Spice.ai's Cayenne accelerator writes into its own Vortex files.",
-};
+/// The rows of one zone: those of a zone of Vortex's own statistics.
+pub const ZONE_ROWS: usize = 8_192;
 
-const EDITION: EditionId = EditionId::new("spice", 2026, 12, 0);
+/// The bytes of a filter, one for each row of a zone. A filter of a zone of distinct
+/// values then holds about 1 in 30 absent ones.
+const FILTER_BYTES: usize = ZONE_ROWS;
 
-static DECLARATION: EditionDeclaration = EditionDeclaration {
-    edition: Edition {
-        id: EDITION,
-        immutable: true,
-        min_library_version: None,
-    },
-    added: &[EditionMember::layout(&LAYOUT_ID)],
-};
-
-/// `session`, one of Vortex's default ones, able to write and read the filters and to
-/// skip zones by them.
-///
-/// Every session that opens a Cayenne data file is one of these: any other fails to
-/// open a file that holds filters. A session can be given more than once.
-#[must_use]
-pub fn with_filters(session: VortexSession) -> VortexSession {
-    let registered = register(&session);
-    // A session that did not take the edition fails every write of a filter.
-    debug_assert!(registered.is_ok(), "{registered:?}");
-    session
-}
-
-fn register(session: &VortexSession) -> VortexResult<()> {
-    session.layouts().register(LayoutPluginRef::new_ref(
-        &layout::Filtered as &dyn LayoutPlugin,
-    ));
-    if session.editions().find_family(FAMILY.name).is_none() {
-        session.editions().declare_family(&FAMILY)?;
-    }
-    if session.editions().find(&EDITION).is_none() {
-        session.register_edition(&DECLARATION)?;
-    }
-    session.enable_edition(EDITION)
-}
+/// How many zones' filters one segment holds, and a lookup reads at a time: 256 KiB.
+const SEGMENT_ZONES: u64 = 32;
+const _: () = assert!(SEGMENT_ZONES == u32::BITS as u64);

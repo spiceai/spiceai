@@ -68,6 +68,7 @@ use std::sync::{Arc, LazyLock};
 
 use arrow::array::{ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::DataType;
+use cayenne_bloom_filter::FilteredTable;
 
 use vortex::VortexSessionDefault;
 use vortex::array::arrays::{VarBin, VarBinView};
@@ -86,9 +87,8 @@ use vortex_btrblocks::{
 };
 use vortex_session::VortexSession;
 
-/// The session every Cayenne read and write of a data file uses, built once: the
-/// default encodings, compression schemes and editions, and the zone filters of
-/// `cayenne_bloom_filter`, without which a file that holds them cannot be scanned.
+/// The session every Cayenne write uses, built once: the default encodings,
+/// compression schemes and editions.
 ///
 /// A Vortex writer accepts only the encodings of its session's enabled editions,
 /// and fails the write on any other (`Serialized array ID … not permitted by
@@ -100,9 +100,9 @@ use vortex_session::VortexSession;
 /// thread that first touches it, and has none when that thread is outside Tokio, which fails
 /// every later write with `Runtime handle not configured`.
 static WRITE_SESSION: LazyLock<VortexSession> =
-    LazyLock::new(|| cayenne_bloom_filter::with_filters(VortexSession::default().with_tokio()));
+    LazyLock::new(|| VortexSession::default().with_tokio());
 
-/// The session every Cayenne data file is opened with: the one its write strategies are built from.
+/// The session every Cayenne write format uses: the one its write strategies are built from.
 pub(crate) fn write_session() -> VortexSession {
     WRITE_SESSION.clone()
 }
@@ -366,7 +366,7 @@ pub(crate) fn write_strategy_for_columns<'a>(
     compression: &CompressionStrategy,
     stored_columns: impl IntoIterator<Item = &'a str>,
     string_columns: impl IntoIterator<Item = &'a str>,
-) -> Option<Arc<dyn LayoutStrategy>> {
+) -> Option<FilteredTable> {
     let stored = stored_columns.into_iter().map(|column| (column, None));
     let strings = string_columns
         .into_iter()
@@ -380,7 +380,7 @@ pub(crate) fn write_strategy_for_columns<'a>(
 /// The FULL tier's write strategy ([`full_strategy_builder_for`]), with zone filters
 /// for the columns they are worth storing for.
 #[must_use]
-pub(crate) fn full_write_strategy(compression: &CompressionStrategy) -> Arc<dyn LayoutStrategy> {
+pub(crate) fn full_write_strategy(compression: &CompressionStrategy) -> FilteredTable {
     cayenne_bloom_filter::with_zone_filters(full_strategy_builder_for(compression), [])
 }
 

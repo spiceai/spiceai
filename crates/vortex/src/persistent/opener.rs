@@ -955,7 +955,7 @@ pub(super) fn shared_layout_reader(
                 Ok(reader)
             } else {
                 tracing::trace!("creating layout reader for {}", occupied_entry.key());
-                let reader = vxf.layout_reader().map_err(|e| {
+                let reader = cayenne_bloom_filter::layout_reader(vxf).map_err(|e| {
                     DataFusionError::Execution(format!("Failed to create layout reader: {e}"))
                 })?;
                 occupied_entry.insert(Arc::downgrade(&reader));
@@ -964,7 +964,7 @@ pub(super) fn shared_layout_reader(
         }
         Entry::Vacant(vacant_entry) => {
             tracing::trace!("creating layout reader for {}", vacant_entry.key());
-            let reader = vxf.layout_reader().map_err(|e| {
+            let reader = cayenne_bloom_filter::layout_reader(vxf).map_err(|e| {
                 DataFusionError::Execution(format!("Failed to create layout reader: {e}"))
             })?;
             vacant_entry.insert(Arc::downgrade(&reader));

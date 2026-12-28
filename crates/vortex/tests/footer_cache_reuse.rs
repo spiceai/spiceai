@@ -22,7 +22,6 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cayenne_bloom_filter::{with_filters, with_zone_filters};
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::provider::DefaultTableFactory;
@@ -42,10 +41,12 @@ use url::Url;
 use vortex::VortexSessionDefault;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::arrow::ArrowSessionExt;
-use vortex::file::{EOF_SIZE, MAX_POSTSCRIPT_SIZE, WriteOptionsSessionExt, WriteStrategyBuilder};
+use vortex::file::{
+    EOF_SIZE, MAX_POSTSCRIPT_SIZE, OpenOptionsSessionExt, VortexWriteOptions,
+    WriteOptionsSessionExt, WriteStrategyBuilder,
+};
 use vortex::io::VortexWrite;
 use vortex::io::object_store::ObjectStoreWrite;
-use vortex::layout::LayoutStrategy;
 use vortex::session::VortexSession;
 use vortex_datafusion::VortexFormatFactory;
 
@@ -141,18 +142,14 @@ impl ObjectStore for RecordingStore {
     }
 }
 
-fn default_strategy() -> WriteStrategyBuilder {
-    WriteStrategyBuilder::from_session(&VortexSession::default())
-}
-
 pub(super) async fn write_file(
     store: &Arc<dyn ObjectStore>,
     name: &str,
     ids: &[i64],
     values: &[i64],
 ) -> u64 {
-    let strategy = default_strategy().build();
-    write_file_with(store, name, ids, values, strategy).await
+    let options = VortexSession::default().write_options();
+    write_file_with(store, name, ids, values, options).await
 }
 
 async fn write_file_with(
@@ -160,9 +157,9 @@ async fn write_file_with(
     name: &str,
     ids: &[i64],
     values: &[i64],
-    strategy: Arc<dyn LayoutStrategy>,
+    options: VortexWriteOptions,
 ) -> u64 {
-    let session = with_filters(VortexSession::default());
+    let session = VortexSession::default();
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("v", DataType::Int64, false),
@@ -185,9 +182,7 @@ async fn write_file_with(
     let mut writer = ObjectStoreWrite::new(Arc::clone(store), &path)
         .await
         .expect("open vortex file for writing");
-    session
-        .write_options()
-        .with_strategy(strategy)
+    options
         .write(&mut writer, stream)
         .await
         .expect("write vortex file");
@@ -254,17 +249,17 @@ async fn assert_exact_rows(ctx: &SessionContext, ids: &[i64], values: &[i64]) {
 }
 
 async fn setup(ids: &[i64], values: &[i64]) -> (Arc<RecordingStore>, SessionContext, u64) {
-    setup_with(ids, values, default_strategy().build()).await
+    setup_with(ids, values, VortexSession::default().write_options()).await
 }
 
 async fn setup_with(
     ids: &[i64],
     values: &[i64],
-    strategy: Arc<dyn LayoutStrategy>,
+    options: VortexWriteOptions,
 ) -> (Arc<RecordingStore>, SessionContext, u64) {
     let recording = Arc::new(RecordingStore::new());
     let store = Arc::clone(&recording) as Arc<dyn ObjectStore>;
-    let size = write_file_with(&store, "data/part-000.vortex", ids, values, strategy).await;
+    let size = write_file_with(&store, "data/part-000.vortex", ids, values, options).await;
 
     // The ordinary factory has no segment cache unless one is requested.
     let factory = Arc::new(VortexFormatFactory::new());
@@ -414,20 +409,9 @@ async fn small_file_scans_keep_one_full_file_read() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn large_file_second_scan_reuses_the_footer() {
-    let plain = second_scan_reuses_the_footer(default_strategy().build()).await;
-    // The filters of `v` are after its rows, in the initial read.
-    let filtered = second_scan_reuses_the_footer(with_zone_filters(default_strategy(), [])).await;
-    assert!(
-        filtered >= plain + 4 * 8_192,
-        "a filter for each of the four zones of `v`: {filtered} bytes, {plain} without"
-    );
-}
-
-/// Returns the size of the file scanned.
-async fn second_scan_reuses_the_footer(strategy: Arc<dyn LayoutStrategy>) -> u64 {
     let ids = (0..32_768).collect::<Vec<i64>>();
     let values = random_values(32_768, 0);
-    let (recording, ctx, size) = setup_with(&ids, &values, strategy).await;
+    let (recording, ctx, size) = setup(&ids, &values).await;
     assert!(size > INITIAL_READ_SIZE, "fixture exceeds the initial read");
     let expected = (
         i64::try_from(values.len()).expect("row count fits i64"),
@@ -465,7 +449,58 @@ async fn second_scan_reuses_the_footer(strategy: Arc<dyn LayoutStrategy>) -> u64
         "second scan reuses the footer: {second:?}"
     );
     assert_exact_rows(&ctx, &ids, &values).await;
-    size
+}
+
+/// A query for a value that no row has, and that no filter wrongly holds, reads no rows
+/// from a file with filters, and all of the column's from one without.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_reads_the_filters_in_place_of_the_rows() {
+    const ABSENT: i64 = 1 << 39;
+    let ids = (0..65_536).collect::<Vec<i64>>();
+    let values = random_values(65_536, 0);
+    assert!(!values.contains(&ABSENT), "no row has the value");
+    let last = values[65_535];
+    let session = VortexSession::default();
+    let filters =
+        cayenne_bloom_filter::with_zone_filters(WriteStrategyBuilder::from_session(&session), []);
+    for (options, filtered) in [
+        (session.write_options(), false),
+        (filters.configure(session.write_options()), true),
+    ] {
+        let (recording, ctx, _) = setup_with(&ids, &values, options).await;
+        let path = Path::from("data/part-000.vortex");
+        let stored = recording.get(&path).await.expect("get the file");
+        let file = session
+            .open_options()
+            .open_buffer(stored.bytes().await.expect("read the file").to_vec())
+            .expect("open the file");
+        let column = &file.footer().layout().children().expect("columns")[1];
+        let of_column = column.children().expect("rows and zone map")[0].segment_ids();
+        let segment = usize::try_from(*of_column[0]).expect("small");
+        let rows = file.footer().segment_map()[segment].byte_range();
+
+        let count = async |value: i64| {
+            recording.clear_gets();
+            let query = format!("SELECT count(*) FROM t WHERE v = {value}");
+            let batches = ctx.sql(&query).await.expect("plan").collect().await;
+            let batches = batches.expect("count");
+            let count = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("a count")
+                .value(0);
+            let read_rows = recording.gets().iter().any(|(_, range)| match range {
+                GetRange::Bounded(range) => range.start < rows.end && rows.start < range.end,
+                GetRange::Offset(_) | GetRange::Suffix(_) => true,
+            });
+            (count, read_rows)
+        };
+        // The first query also reads the footer.
+        assert_eq!(count(last).await.0, 1, "filtered: {filtered}");
+        assert_eq!(count(last).await, (1, true), "filtered: {filtered}");
+        assert_eq!(count(ABSENT).await, (0, !filtered), "filtered: {filtered}");
+    }
 }
 
 fn random_values(rows: u64, seed: u64) -> Vec<i64> {

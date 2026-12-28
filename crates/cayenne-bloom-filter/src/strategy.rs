@@ -17,50 +17,31 @@ limitations under the License.
 //! Writing filters for the columns whose values are worth one.
 
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::{StreamExt as _, stream};
 use parking_lot::Mutex;
-use vortex::array::arrays::VarBinViewArray;
-use vortex::array::stream::ArrayStreamAdapter;
 use vortex::array::{
-    ArrayRef, Canonical, ExecutionCtx, IntoArray as _, VortexSessionExecute as _,
-    match_each_integer_ptype,
+    ArrayRef, Canonical, ExecutionCtx, VortexSessionExecute as _, match_each_integer_ptype,
 };
+use vortex::buffer::ByteBuffer;
 use vortex::dtype::{DType, FieldName, FieldPath};
 use vortex::error::{VortexError, VortexResult, vortex_ensure};
-use vortex::file::WriteStrategyBuilder;
+use vortex::file::{VortexWriteOptions, WriteStrategyBuilder};
 use vortex::io::session::RuntimeSessionExt as _;
-use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
-use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
 use vortex::layout::segments::SegmentSinkRef;
 use vortex::layout::sequence::{
-    SendableSequentialStream, SequenceId, SequencePointer, SequentialArrayStreamExt as _,
-    SequentialStreamAdapter, SequentialStreamExt as _,
+    SendableSequentialStream, SequenceId, SequencePointer, SequentialStreamAdapter,
+    SequentialStreamExt as _,
 };
-use vortex::layout::{
-    BufferedBytesReservation, LayoutParts, LayoutRef, LayoutStrategy, LayoutWriterContext,
-    layout_children,
-};
+use vortex::layout::{BufferedBytesReservation, LayoutRef, LayoutStrategy, LayoutWriterContext};
 use vortex::session::VortexSession;
 
-use crate::filter::{Filter, PlainInteger, hash, is_integer, is_supported, may_hold_any};
-use crate::layout::{FILTERS, Filtered, SEGMENT_ZONES, Sizes};
+use crate::filter::{Filter, PlainInteger, hash, is_integer, is_supported};
 use crate::values::{for_each_hash, for_each_value, valid_rows};
-
-/// The rows of one zone: those of a zone of Vortex's own statistics.
-pub const ZONE_ROWS: usize = 8_192;
-
-/// One byte for each row of a zone. A filter of a zone of distinct values then holds
-/// about 1 in 30 absent ones.
-const SIZES: Sizes = Sizes {
-    zone_rows: NonZeroU32::new(8_192).expect("not zero"),
-    blocks: NonZeroU32::new(256).expect("not zero"),
-};
-const _: () = assert!(SIZES.zone_rows.get() as usize == ZONE_ROWS);
+use crate::{FILTER_BYTES, METADATA_KEY, SEGMENT_ZONES, ZONE_ROWS};
 
 /// How many zones' filters are computed at a time, ahead of the column's writer.
 const CONCURRENT_ZONES: usize = 4;
@@ -93,7 +74,7 @@ const OUT_OF_ORDER: usize = 16;
 /// `table`, a file's write strategy, with a filter for each zone of the top-level
 /// string, binary and integer columns they are worth storing for: the first zone with
 /// values is full, its values are short and in no order, and most other zones do not
-/// hold them. Every other column is written as `table` writes it.
+/// hold them. Every column is stored as `table` stores it.
 ///
 /// `own` names the columns `table` has a writer of their own for: with that writer, for
 /// one that can have filters, or `None`, for one that cannot.
@@ -101,21 +82,44 @@ const OUT_OF_ORDER: usize = 16;
 pub fn with_zone_filters<'a>(
     table: WriteStrategyBuilder,
     own: impl IntoIterator<Item = (&'a str, Option<Arc<dyn LayoutStrategy>>)>,
-) -> Arc<dyn LayoutStrategy> {
-    Arc::new(FilteredTable {
-        column: filtered_column(table.clone().build()),
+) -> FilteredTable {
+    FilteredTable(Arc::new(TableWriter {
+        column: table.clone().build(),
         own: own
             .into_iter()
-            .map(|(name, writer)| (FieldName::from(name), writer.map(filtered_column)))
+            .map(|(name, writer)| (FieldName::from(name), writer))
             .collect(),
         table,
-    })
+    }))
 }
 
+/// How to write a file with filters.
+#[derive(Clone)]
+pub struct FilteredTable(Arc<TableWriter>);
+
+impl FilteredTable {
+    /// `options`, writing a file this way. A reader finds the filters by what this adds
+    /// to the file's metadata.
+    #[must_use]
+    pub fn configure(&self, options: VortexWriteOptions) -> VortexWriteOptions {
+        // For a person reading the file: readers decide on the key alone.
+        let described = format!("{FILTER_BYTES} bytes for each {ZONE_ROWS} rows");
+        options
+            .with_strategy(Arc::clone(&self.0) as Arc<dyn LayoutStrategy>)
+            .with_metadata_segment(METADATA_KEY, ByteBuffer::from(described.into_bytes()))
+    }
+}
+
+/// A segment of filters, counted as buffered until it is written.
+type Segment = (ByteBuffer, BufferedBytesReservation);
+
+/// The filters of a file's columns, by the columns' numbers.
+type FileFilters = Arc<Mutex<HashMap<usize, Vec<Segment>>>>;
+
 /// Writes a file whose columns are known only when its rows arrive.
-struct FilteredTable {
+struct TableWriter {
     table: WriteStrategyBuilder,
-    /// The writer of a column that can have filters and is not in `own`.
+    /// The writer of a column that is not in `own`.
     column: Arc<dyn LayoutStrategy>,
     /// Those of the columns `table` has a writer of their own for, if they can have
     /// filters.
@@ -123,39 +127,96 @@ struct FilteredTable {
 }
 
 #[async_trait]
-impl LayoutStrategy for FilteredTable {
+impl LayoutStrategy for TableWriter {
     async fn write_stream(
         &self,
         ctx: LayoutWriterContext,
         segment_sink: SegmentSinkRef,
         stream: SendableSequentialStream,
-        eof: SequencePointer,
+        mut eof: SequencePointer,
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
         let mut table = self.table.clone();
+        let filters = FileFilters::default();
+        let mut columns = 0;
         if let DType::Struct(fields, _) = stream.dtype() {
-            for (name, dtype) in fields.names().iter().zip(fields.fields()) {
+            columns = fields.nfields();
+            for (number, (name, dtype)) in fields.names().iter().zip(fields.fields()).enumerate() {
                 let writer = match self.own.get(name) {
                     Some(own) => own.as_ref(),
                     None => Some(&self.column),
                 };
                 if let Some(writer) = writer.filter(|_| is_supported(&dtype)) {
-                    table = table
-                        .with_field_writer(FieldPath::from_name(name.clone()), Arc::clone(writer));
+                    let writer = filtered_column(Arc::clone(writer), number, Arc::clone(&filters));
+                    table = table.with_field_writer(FieldPath::from_name(name.clone()), writer);
                 }
             }
         }
-        table
+        let rows = table
             .build()
-            .write_stream(ctx, segment_sink, stream, eof, session)
-            .await
+            .write_stream(
+                ctx,
+                Arc::clone(&segment_sink),
+                stream,
+                eof.split_off(),
+                session,
+            )
+            .await?;
+        let filters = std::mem::take(&mut *filters.lock());
+        write_filters(filters, columns, rows.row_count(), &segment_sink, eof).await?;
+        Ok(rows)
     }
 }
 
-/// `column`, a column's writer, with a filter for each zone when they are worth storing.
-fn filtered_column(column: Arc<dyn LayoutStrategy>) -> Arc<dyn LayoutStrategy> {
+/// Write the filters of a file of `columns` columns and `row_count` rows after its rows
+/// (see the crate's *Format*).
+async fn write_filters(
+    mut filters: HashMap<usize, Vec<Segment>>,
+    columns: usize,
+    row_count: u64,
+    segment_sink: &SegmentSinkRef,
+    mut eof: SequencePointer,
+) -> VortexResult<()> {
+    if filters.is_empty() {
+        segment_sink.write(eof.advance(), Vec::new()).await?;
+        return Ok(());
+    }
+    let for_each = usize::try_from(row_count.div_ceil(ZONE_ROWS as u64 * SEGMENT_ZONES))?;
+    for column in 0..columns {
+        let Some(segments) = filters.remove(&column) else {
+            for _ in 0..for_each {
+                segment_sink.write(eof.advance(), Vec::new()).await?;
+            }
+            continue;
+        };
+        // A reader finds the filter of a zone by its place.
+        vortex_ensure!(
+            segments.len() == for_each,
+            "a column of {row_count} rows has {} segments of Bloom filters, not {for_each}",
+            segments.len()
+        );
+        for (segment, _buffered) in segments {
+            segment_sink.write(eof.advance(), vec![segment]).await?;
+        }
+    }
+    let end = ByteBuffer::from(vec![1]);
+    segment_sink.write(eof.advance(), vec![end]).await?;
+    Ok(())
+}
+
+/// `column`, the writer of the column of number `number`, which adds the filters of its
+/// zones to `filters` when they are worth storing.
+fn filtered_column(
+    column: Arc<dyn LayoutStrategy>,
+    number: usize,
+    filters: FileFilters,
+) -> Arc<dyn LayoutStrategy> {
     Arc::new(RepartitionStrategy::new(
-        FilterWhenWorthIt { column },
+        FilterWhenWorthIt {
+            column,
+            number,
+            filters,
+        },
         RepartitionWriterOptions {
             block_size_minimum: 0,
             block_len_multiple: ZONE_ROWS,
@@ -168,6 +229,8 @@ fn filtered_column(column: Arc<dyn LayoutStrategy>) -> Arc<dyn LayoutStrategy> {
 /// Writes a column whose chunks are its zones.
 struct FilterWhenWorthIt {
     column: Arc<dyn LayoutStrategy>,
+    number: usize,
+    filters: FileFilters,
 }
 
 #[async_trait]
@@ -214,7 +277,7 @@ impl LayoutStrategy for FilterWhenWorthIt {
             SequentialStreamAdapter::new(dtype, stream::iter(judged).chain(stream)).sendable();
         if let Shows::Candidate(candidate) = shows {
             let filters = Segments::new(ctx.clone(), by_zone, candidate);
-            write_filtered(
+            let (rows, filters) = write_filtered(
                 &self.column,
                 filters,
                 ctx,
@@ -223,7 +286,11 @@ impl LayoutStrategy for FilterWhenWorthIt {
                 eof,
                 session,
             )
-            .await
+            .await?;
+            if let Some(filters) = filters {
+                self.filters.lock().insert(self.number, filters);
+            }
+            Ok(rows)
         } else {
             self.column
                 .write_stream(ctx, segment_sink, stream, eof, session)
@@ -232,17 +299,17 @@ impl LayoutStrategy for FilterWhenWorthIt {
     }
 }
 
-/// Write `stream`, whose chunks are a column's zones, by `column`, and after it the
-/// filter of each zone, if they turn out to be worth storing.
+/// Write `stream`, whose chunks are a column's zones, by `column`, and return the
+/// filters of the zones, if they turn out to be worth storing.
 async fn write_filtered(
     column: &Arc<dyn LayoutStrategy>,
     filters: Segments,
     ctx: LayoutWriterContext,
     segment_sink: SegmentSinkRef,
     stream: SendableSequentialStream,
-    mut eof: SequencePointer,
+    eof: SequencePointer,
     session: &VortexSession,
-) -> VortexResult<LayoutRef> {
+) -> VortexResult<(LayoutRef, Option<Vec<Segment>>)> {
     let dtype = stream.dtype().clone();
     let filters = Arc::new(Mutex::new(filters));
     let (computed, compute) = (Arc::clone(&filters), session.clone());
@@ -254,7 +321,7 @@ async fn write_filtered(
             compute.handle().spawn_cpu(move || {
                 let (id, zone) = item?;
                 let filter = if filters.lock().dropped {
-                    Vec::new()
+                    None
                 } else {
                     filter_of(&zone, &mut session.create_execution_ctx())?
                 };
@@ -274,41 +341,15 @@ async fn write_filtered(
             computed.lock().push(filter)?;
             Ok((id, zone))
         });
-    let data = column
-        .write_stream(
-            ctx.clone(),
-            Arc::clone(&segment_sink),
-            SequentialStreamAdapter::new(dtype.clone(), zones).sendable(),
-            eof.split_off(),
-            session,
-        )
+    let stream = SequentialStreamAdapter::new(dtype, zones).sendable();
+    let rows = column
+        .write_stream(ctx, segment_sink, stream, eof, session)
         .await?;
-
-    let Some(segments) = filters.lock().finish()? else {
-        return Ok(data);
-    };
-    let filters = ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())
-        .write_stream(
-            ctx,
-            segment_sink,
-            ArrayStreamAdapter::new(FILTERS, stream::iter(segments.map(Ok)))
-                .sequenced(eof.split_off()),
-            eof,
-            session,
-        )
-        .await?;
-    Ok(LayoutParts::new(
-        Filtered,
-        dtype,
-        data.row_count(),
-        Vec::new(),
-        layout_children(vec![data, filters]),
-        SIZES,
-    )
-    .into_layout())
+    let filters = filters.lock().finish()?;
+    Ok((rows, filters))
 }
 
-/// The filters of a column until its data is written, a byte for each row, in the
+/// The filters of a column until its rows are written, a byte for each row, in the
 /// segments they are stored in.
 struct Segments {
     ctx: LayoutWriterContext,
@@ -317,8 +358,9 @@ struct Segments {
     candidate: Option<(usize, Candidate)>,
     /// Whether the filters turned out not to be worth storing.
     dropped: bool,
-    full: Vec<(ArrayRef, BufferedBytesReservation)>,
-    last: Vec<Vec<u8>>,
+    full: Vec<Segment>,
+    /// The filter of each zone since, or `None` for a zone without values.
+    last: Vec<Option<Filter>>,
 }
 
 impl Segments {
@@ -332,7 +374,7 @@ impl Segments {
         }
     }
 
-    fn push(&mut self, filter: Vec<u8>) -> VortexResult<()> {
+    fn push(&mut self, filter: Option<Filter>) -> VortexResult<()> {
         if self.dropped {
             return Ok(());
         }
@@ -346,42 +388,40 @@ impl Segments {
     fn end_segment(&mut self) -> VortexResult<()> {
         let filters = std::mem::take(&mut self.last);
         if let Some((by_zone, candidate)) = self.candidate.take()
-            && !candidate.is_worth_filtering(by_zone, &filters)?
+            && !candidate.is_worth_filtering(by_zone, &filters)
         {
             self.dropped = true;
             return Ok(());
         }
-        let bytes: usize = filters.iter().map(Vec::len).sum();
-        let segment = VarBinViewArray::from_iter_bin(filters).into_array();
-        self.full
-            .push((segment, self.ctx.reserve_buffered_bytes(bytes as u64)));
+        let mut segment = Vec::with_capacity(filters.len() * FILTER_BYTES);
+        for filter in &filters {
+            match filter {
+                Some(filter) => segment.extend(filter.bytes()),
+                None => segment.resize(segment.len() + FILTER_BYTES, 0),
+            }
+        }
+        let buffered = self.ctx.reserve_buffered_bytes(segment.len() as u64);
+        self.full.push((ByteBuffer::from(segment), buffered));
         Ok(())
     }
 
-    /// Each segment, counted as buffered until it is taken, or `None` when the filters
-    /// are not worth storing.
-    fn finish(&mut self) -> VortexResult<Option<impl Iterator<Item = ArrayRef> + Send + use<>>> {
+    /// Each segment, or `None` when the filters are not worth storing.
+    fn finish(&mut self) -> VortexResult<Option<Vec<Segment>>> {
         if !self.last.is_empty() {
             self.end_segment()?;
         }
-        Ok((!self.dropped).then(|| {
-            std::mem::take(&mut self.full)
-                .into_iter()
-                .map(|(segment, _)| segment)
-        }))
+        Ok((!self.dropped).then(|| std::mem::take(&mut self.full)))
     }
 }
 
-/// The stored filter of `zone`: no bytes when it has no values.
-fn filter_of(zone: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<u8>> {
+/// The filter of `zone`, or `None` when it has no values.
+fn filter_of(zone: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<Filter>> {
     let mut filter = None;
     let values = zone.clone().execute::<Canonical>(ctx)?;
     for_each_hash(&values, ctx, |hash| {
-        filter
-            .get_or_insert_with(|| Filter::empty(SIZES.blocks))
-            .insert_hash(hash);
+        filter.get_or_insert_with(Filter::empty).insert_hash(hash);
     })?;
-    Ok(filter.map_or_else(Vec::new, |filter| filter.to_bytes()))
+    Ok(filter)
 }
 
 /// What a zone shows of its column.
@@ -456,22 +496,24 @@ struct Candidate {
 impl Candidate {
     /// Whether most of the zones `filters` are of, other than the one this is of, do
     /// not hold its values: a lookup then skips them. A lone zone decides by its halves.
-    fn is_worth_filtering(&self, by_zone: usize, filters: &[Vec<u8>]) -> VortexResult<bool> {
+    fn is_worth_filtering(&self, by_zone: usize, filters: &[Option<Filter>]) -> bool {
         let (mut looked_for, mut held) = (0, 0);
         for (zone, filter) in filters.iter().enumerate() {
-            if zone == by_zone || filter.is_empty() {
+            let Some(filter) = filter.as_ref().filter(|_| zone != by_zone) else {
                 continue;
-            }
-            for &value in &self.sample {
-                looked_for += 1;
-                held += usize::from(may_hold_any(filter, SIZES.blocks, &[value])?);
-            }
+            };
+            looked_for += self.sample.len();
+            held += self
+                .sample
+                .iter()
+                .filter(|&&hash| filter.may_hold(hash))
+                .count();
         }
-        Ok(if looked_for == 0 {
+        if looked_for == 0 {
             self.turns_over
         } else {
             held * 2 < looked_for
-        })
+        }
     }
 }
 

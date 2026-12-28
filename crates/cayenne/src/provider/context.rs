@@ -18,9 +18,9 @@ limitations under the License.
 
 use std::sync::Arc;
 
+use cayenne_bloom_filter::FilteredTable;
 use datafusion_execution::{config::SessionConfig, runtime_env::RuntimeEnv};
 use tokio::sync::Semaphore;
-use vortex::layout::LayoutStrategy;
 use vortex_datafusion::{ProjectionPushdown, VortexFormat, VortexTableOptions, WriteShardConfig};
 
 use super::tuning::{self, ActuatorValues, IngestStats, LiveActuators, TuningBounds};
@@ -400,7 +400,7 @@ impl CayenneContext {
     }
 
     /// Build a write-only `VortexFormat` whose session carries a
-    /// [`LayoutStrategy`] override — used by light delta-encoding levels
+    /// [`FilteredTable`] override — used by light delta-encoding levels
     /// (see `provider::delta_encoding`). The format mirrors the shared base
     /// format's table options and dataset label; `shard` optionally enables
     /// intra-write sharding exactly like
@@ -412,7 +412,7 @@ impl CayenneContext {
     #[must_use]
     pub(crate) fn write_format_with_strategy(
         &self,
-        strategy: Arc<dyn LayoutStrategy>,
+        strategy: FilteredTable,
         shard: Option<WriteShardConfig>,
     ) -> Arc<VortexFormat> {
         let mut options = Self::vortex_table_options(&self.config);

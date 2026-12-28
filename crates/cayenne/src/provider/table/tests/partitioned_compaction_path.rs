@@ -275,9 +275,11 @@ impl Table {
     /// Column `v` of the file `name`, in the order the file holds its rows.
     async fn values_in_file_order(&self, name: &str) -> Vec<i64> {
         use futures::StreamExt;
+        use vortex::VortexSessionDefault;
         use vortex::array::VortexSessionExecute;
         use vortex::arrow::ArrowSessionExt;
         use vortex::file::OpenOptionsSessionExt;
+        use vortex_session::VortexSession;
 
         let prefix = ObjectStorePath::from(self.data_prefix.as_str());
         let mut found = Vec::new();
@@ -298,7 +300,7 @@ impl Table {
             .bytes()
             .await
             .expect("the data file's bytes");
-        let session = crate::provider::delta_encoding::write_session();
+        let session = VortexSession::default();
         let file = session
             .open_options()
             .open_buffer(bytes.to_vec())

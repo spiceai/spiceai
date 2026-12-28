@@ -1020,7 +1020,7 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
         .bytes()
         .await
         .expect("Vortex bytes");
-    let session = cayenne_bloom_filter::with_filters(VortexSession::default());
+    let session = VortexSession::default();
     let vortex_file = session
         .open_options()
         .open_buffer(data.to_vec())
