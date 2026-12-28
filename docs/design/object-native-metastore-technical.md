@@ -637,6 +637,19 @@ same way; see
   index load, it keeps that version's deadline. A read error after that is
   reported as the query having outlived its files
   ([Data files: retirement and orphans](#data-files-retirement-and-orphans)).
+- **A native text search reads what a scan of its view reads.** The view
+  captures the full-text runs and the manifest row counts of its files
+  together with the files, under the same fence and from the same catalog
+  state, so a run unregistered or a file replaced after the capture changes
+  nothing the search reads. The search reads every run and data file through
+  a store that starts no read past the view's read deadline, the deadline a
+  scan has, and a later head read keeps a view only while the head names its
+  runs as well as its files (model: `text-search-reads`). Taking the runs
+  from the head when the search reads leaves a captured file with no run
+  (model: `text-search-reads-runs-at-read`). Reading past the deadline reads
+  a deleted object (model: `text-search-reads-no-deadline`), and so does a
+  deadline that a head read extends when only the files match (model:
+  `text-search-reads-confirm-ignores-runs`).
 - **Cost.** An unchanged head costs one GET with no body. Readers outnumber
   writers, which is why a poll is one GET. Every system surveyed (SlateDB, Lance,
   Delta Lake, Iceberg) polls; writers never hint.
