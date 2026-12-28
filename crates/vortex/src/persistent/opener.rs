@@ -575,8 +575,8 @@ impl FileOpener for VortexOpener {
                     }
                     followed = dynamic_filters
                         .iter()
-                        .flat_map(|dynamic_filter| {
-                            live_filter::conjuncts(&expr_convertor, dynamic_filter, &this_file_schema)
+                        .filter_map(|dynamic_filter| {
+                            live_filter::first_key_bound(&expr_convertor, dynamic_filter, &this_file_schema)
                         })
                         .collect();
                     match make_vortex_predicate(expr_convertor.as_ref(), &pushed) {
@@ -1194,9 +1194,17 @@ pub(super) fn implied_single_column_bound(expr: &PhysicalExprRef) -> Option<Phys
     if alternatives.len() < 2 {
         return None;
     }
-    let column = split_conjunction(alternatives[0])
-        .into_iter()
-        .find_map(only_column_of)?;
+    // The strict comparison on the leading key can follow the tie
+    // cases. A single-column alternative determines the only possible
+    // common key, even if a tie compares the secondary column first.
+    let column = alternatives
+        .iter()
+        .find_map(|part| only_column_of(part))
+        .or_else(|| {
+            split_conjunction(alternatives[0])
+                .into_iter()
+                .find_map(only_column_of)
+        })?;
     let mut bound: Vec<PhysicalExprRef> = Vec::new();
     let mut narrows = false;
     for alternative in alternatives {
@@ -1224,7 +1232,7 @@ pub(super) fn implied_single_column_bound(expr: &PhysicalExprRef) -> Option<Phys
 }
 
 /// The column `expr` reads, when it reads exactly one.
-fn only_column_of(expr: &PhysicalExprRef) -> Option<df_expr::Column> {
+pub(super) fn only_column_of(expr: &PhysicalExprRef) -> Option<df_expr::Column> {
     let mut columns = collect_columns(expr).into_iter();
     match (columns.next(), columns.next()) {
         (Some(column), None) => Some(column),
@@ -3264,14 +3272,10 @@ mod tests {
 
         use crate::VortexSource;
 
+        // The leading sort key is the second column of the file.
         let batch = record_batch!(
             (
-                "d",
-                Int64,
-                vec![Some(1), Some(9), Some(5), Some(5), Some(7), Some(5)]
-            ),
-            (
-                "t",
+                "TieKey",
                 Utf8,
                 vec![
                     Some("a"),
@@ -3279,7 +3283,23 @@ mod tests {
                     Some("c"),
                     Some("x"),
                     Some("d"),
-                    Some("k")
+                    Some("k"),
+                    Some("z"),
+                    None
+                ]
+            ),
+            (
+                "SortKey",
+                Int64,
+                vec![
+                    Some(1),
+                    Some(9),
+                    Some(5),
+                    Some(5),
+                    Some(7),
+                    Some(5),
+                    None,
+                    Some(5)
                 ]
             )
         )
@@ -3292,8 +3312,8 @@ mod tests {
 
         let top_k = Arc::new(df_expr::DynamicFilterPhysicalExpr::new(
             vec![
-                Arc::new(df_expr::Column::new("d", 0)) as PhysicalExprRef,
-                Arc::new(df_expr::Column::new("t", 1)) as PhysicalExprRef,
+                Arc::new(df_expr::Column::new("SortKey", 1)) as PhysicalExprRef,
+                Arc::new(df_expr::Column::new("TieKey", 0)) as PhysicalExprRef,
             ],
             Arc::new(df_expr::Literal::new(ScalarValue::Boolean(Some(true)))),
         ));
@@ -3316,27 +3336,159 @@ mod tests {
                 .build();
         let opened = source
             .create_file_opener(Arc::clone(&object_store), &config, 0)?
-            .open(file)?
+            .open(file.clone())?
             .await?;
 
-        // `ORDER BY d DESC, t LIMIT k` with the threshold (5, "m").
-        let tied = col("d").eq(df_lit(5_i64));
+        // `ORDER BY "SortKey" DESC NULLS FIRST, "TieKey" NULLS LAST LIMIT k` with the threshold (5, "m").
+        let tied = col(r#""SortKey""#).eq(df_lit(5_i64));
         top_k.update(logical2physical(
-            &col("d")
-                .is_null()
-                .or(col("d").gt(df_lit(5_i64)))
-                .or(tied.and(col("t").lt(df_lit("m")))),
+            &col(r#""TieKey""#)
+                .lt(df_lit("m"))
+                .and(tied)
+                .or(col(r#""SortKey""#).is_null())
+                .or(col(r#""SortKey""#).gt(df_lit(5_i64))),
             &schema,
         ))?;
 
         let batches = opened.try_collect::<Vec<_>>().await?;
         let read = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
+        // At scan time the leading bound retains all ties, even (5, "x"). Only
+        // the row below the bound is eliminated. The sort still decides the ties.
+        let candidates = record_batch!(
+            (
+                "TieKey",
+                Utf8,
+                vec![
+                    Some("b"),
+                    Some("c"),
+                    Some("x"),
+                    Some("d"),
+                    Some("k"),
+                    Some("z"),
+                    None
+                ]
+            ),
+            (
+                "SortKey",
+                Int64,
+                vec![Some(9), Some(5), Some(5), Some(7), Some(5), None, Some(5)]
+            )
+        )
+        .expect("candidate rows should build");
+        assert_eq!(read, candidates);
+
+        // With the same threshold already known at open, the scan can apply
+        // the entire predicate, including the comparison on the second key.
+        let opened = source
+            .create_file_opener(Arc::clone(&object_store), &config, 0)?
+            .open(file)?
+            .await?;
+        let batches = opened.try_collect::<Vec<_>>().await?;
+        let read = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
         let expected = record_batch!(
-            ("d", Int64, vec![Some(9), Some(5), Some(7), Some(5)]),
-            ("t", Utf8, vec![Some("b"), Some("c"), Some("d"), Some("k")])
+            (
+                "TieKey",
+                Utf8,
+                vec![Some("b"), Some("c"), Some("d"), Some("k"), Some("z")]
+            ),
+            (
+                "SortKey",
+                Int64,
+                vec![Some(9), Some(5), Some(7), Some(5), None]
+            )
         )
         .expect("expected rows should build");
         assert_eq!(read, expected);
+        Ok(())
+    }
+
+    /// A threshold set between batches may leave a contiguous prefix of
+    /// already scheduled rows. Later splits must keep the exact matching tail.
+    #[tokio::test]
+    async fn a_late_threshold_filters_later_splits_and_counts_only_matches_toward_a_limit()
+    -> anyhow::Result<()> {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int32Type;
+
+        const ROWS: i32 = 16 * 8192;
+        const MID: i32 = ROWS / 2;
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "/path/multiple_splits.vortex";
+        let size = write_chunked_ascending(Arc::clone(&store), path, 16, 8192).await?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("p", DataType::Utf8, false),
+        ]));
+        for (limit, ordered, concurrency) in
+            [(None, true, 1), (Some(5), true, 1), (Some(5), false, 4)]
+        {
+            let filter = Arc::new(df_expr::DynamicFilterPhysicalExpr::new(
+                vec![
+                    Arc::new(df_expr::Column::new("a", 0)) as PhysicalExprRef,
+                    Arc::new(df_expr::Column::new("p", 1)) as PhysicalExprRef,
+                ],
+                Arc::new(df_expr::Literal::new(ScalarValue::Boolean(Some(true)))),
+            ));
+            // At open the two-key threshold excludes row 0 because its
+            // payload starts with "0". All later payloads sort after "!".
+            if limit.is_none() {
+                filter.update(logical2physical(
+                    &col("a")
+                        .gt(lit(0_i32))
+                        .or(col("a").eq(lit(0_i32)).and(col("p").lt(lit("!")))),
+                    &schema,
+                ))?;
+            }
+            let mut opener = make_opener(
+                Arc::clone(&store),
+                TableSchema::from(Arc::clone(&schema)),
+                Some(Arc::clone(&filter) as PhysicalExprRef),
+            );
+            opener.projection = ProjectionExprs::from_indices(&[0, 1], &schema);
+            opener.has_output_ordering = ordered;
+            opener.scan_concurrency = Some(concurrency);
+            opener.limit = limit;
+            let mut stream = opener
+                .open(PartitionedFile::new(path.to_string(), size))?
+                .await?;
+            let mut rows = Vec::new();
+            if limit.is_none() {
+                let batch = stream.try_next().await?.expect("first split");
+                rows.extend_from_slice(batch.column(0).as_primitive::<Int32Type>().values());
+                assert_eq!(rows.first(), Some(&1));
+                filter.update(logical2physical(&col("a").gt_eq(lit(MID)), &schema))?;
+                while rows.last().is_some_and(|&row| row < MID) {
+                    let batch = stream.try_next().await?.expect("middle split");
+                    rows.extend_from_slice(batch.column(0).as_primitive::<Int32Type>().values());
+                }
+            }
+            filter.update(logical2physical(&col("a").gt(lit(ROWS - 6)), &schema))?;
+            while let Some(batch) = stream.try_next().await? {
+                rows.extend_from_slice(batch.column(0).as_primitive::<Int32Type>().values());
+            }
+            if !ordered {
+                rows.sort_unstable();
+            }
+            let tail = rows.partition_point(|&row| row < ROWS - 5);
+            if limit.is_some() {
+                assert_eq!(tail, 0);
+            } else {
+                // Readahead may finish a contiguous prefix at each old
+                // threshold. Each update must skip a gap before the next.
+                let mid = rows.partition_point(|&row| row < MID);
+                let first_end = 1 + i32::try_from(mid)?;
+                let middle_end = MID + i32::try_from(tail - mid)?;
+                assert!(first_end < MID, "no split followed the first update");
+                assert!(middle_end < ROWS - 5, "no split followed the second update");
+                assert!(rows[..mid].iter().copied().eq(1..first_end));
+                assert_eq!(rows[mid], MID);
+                assert!(rows[mid..tail].iter().copied().eq(MID..middle_end));
+            }
+            assert_eq!(
+                &rows[tail..],
+                &[ROWS - 5, ROWS - 4, ROWS - 3, ROWS - 2, ROWS - 1]
+            );
+        }
         Ok(())
     }
 
