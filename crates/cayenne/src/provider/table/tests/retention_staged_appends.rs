@@ -249,6 +249,36 @@ async fn a_retention_pass_does_not_wait_for_an_update_that_ended_unpublished() {
     assert_eq!(table.rows().await, updated(&[1, 2, 3, 4]));
 }
 
+/// The same update ends unpublished once the pass already waits for it: the pass
+/// ends, and the change stream goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retention_pass_stops_waiting_for_an_update_that_ends_unpublished() {
+    let mut table = Table::seeded("retention_update_ends_in_wait", false, true).await;
+    let held = table.hold_maintenance();
+    let staged = table.stage_update(&[1, 4]).await;
+    let provider = Arc::clone(&table.provider);
+    let pass = table
+        .retention_pass_during(async move {
+            assert!(
+                provider.append_admission_held_exclusively(),
+                "the pass waits for the update"
+            );
+            drop(staged);
+        })
+        .await;
+    assert_eq!(pass, RetentionPass::DeferredTransient);
+    let later = table.stage_update(&[2, 3]).await;
+    later.finish().await.expect("a later update publishes");
+    drop(held);
+    table.reopen().await;
+    table
+        .provider
+        .apply_retention_filters()
+        .await
+        .expect("the pass runs again after a reopen");
+    assert_eq!(table.rows().await, updated(&[1, 2, 3, 4]));
+}
+
 /// An update that publishes after the pass has deleted its rows, and before the
 /// pass ends, still hides the versions it replaces.
 async fn an_update_during_the_end_of_a_pass_replaces_its_rows(mut table: Table) {

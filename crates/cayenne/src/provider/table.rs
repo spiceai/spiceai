@@ -45920,16 +45920,27 @@ impl CayenneTableProvider {
     /// only the published version of a key, so its tombstone would hide a staged
     /// newer version that no longer matches `retention_sql`.
     ///
+    /// `None` when the pass cannot run until the table is opened again
+    /// ([`Self::inline_tombstone_abandoned`]). The wait keeps new appends out, so it
+    /// ends as soon as that is so, instead of at the drain timeout.
+    ///
     /// # Errors
     ///
     /// Returns an error when those appends have not committed within the drain
     /// timeout.
-    async fn lock_write_for_retention(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-        if self.key_tombstones_wait_for_staged_appends() {
-            self.lock_write_after_staged_appends("the retention pass")
-                .await
-        } else {
-            Ok(self.write_lock_arc().lock_owned().await)
+    async fn lock_write_for_retention(&self) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+        if !self.key_tombstones_wait_for_staged_appends() {
+            return Ok(Some(self.write_lock_arc().lock_owned().await));
+        }
+        let abandoned = async {
+            while !self.inline_tombstone_abandoned() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = abandoned => Ok(None),
+            guard = self.lock_write_after_staged_appends("the retention pass") => guard.map(Some),
         }
     }
 
@@ -45977,16 +45988,6 @@ impl CayenneTableProvider {
         // count is a relaxed atomic, so the common case of nothing inlined costs a load
         // and never queues for the exclusive lock the sink is about to take.
         if self.cached_inlined_row_count() > 0 {
-            // Nothing below can run until the table is opened again, and a wait for that
-            // tombstone would hold the change stream back until it timed out.
-            if self.inline_tombstone_abandoned() {
-                maintenance_metrics::track_maintenance(
-                    table_name,
-                    MaintenanceOp::Retention,
-                    MaintenanceOutcome::DeclinedWriteInFlight,
-                );
-                return Ok(RetentionPass::DeferredTransient);
-            }
             let guard = self
                 .lock_write_for_retention()
                 .await
@@ -46015,7 +46016,8 @@ impl CayenneTableProvider {
             // Deferring costs only latency: the in-flight finalize publishes within
             // milliseconds, and re-arming brings the loop back on the next debounce.
             let shadow_present = self.mem_tier_shadow_present.load(Ordering::Acquire);
-            if self.inline_changes_unpublished()
+            if guard.is_none()
+                || self.inline_changes_unpublished()
                 || shadow_present
                 || self.has_inflight_staging_appends()
             {
@@ -46116,10 +46118,18 @@ impl CayenneTableProvider {
         // own because this hold is it. In memory-resident mode the checkpoint returns
         // immediately — there the tier is the permanent store, with no durable tier to
         // checkpoint into — and the mem-tier arm below reaches it under this same hold.
-        let write_guard = self
+        let Some(write_guard) = self
             .lock_write_for_retention()
             .await
-            .map_err(|err| retention_failed(Box::new(err)))?;
+            .map_err(|err| retention_failed(Box::new(err)))?
+        else {
+            maintenance_metrics::track_maintenance(
+                table_name,
+                MaintenanceOp::Retention,
+                MaintenanceOutcome::DeclinedWriteInFlight,
+            );
+            return Ok(RetentionPass::DeferredTransient);
+        };
         self.checkpoint_mem_tier_for_delete()
             .await
             .map_err(|err| retention_failed(Box::new(err)))?;
@@ -51107,12 +51117,18 @@ impl CayenneTableProvider {
 
     /// Whether a staged tombstone is pending that no write will publish: its
     /// upsert ended after the tombstone was committed and before it published.
-    /// Opening the table again publishes both. A staged append is registered
-    /// before it commits a tombstone and until it has published it.
+    /// Opening the table again publishes both.
+    ///
+    /// A staged append is registered until it has published its tombstone, and from
+    /// before it commits it, or before it drops the `write_lock` it holds across
+    /// both. So the registrations are read again once `write_lock` was free.
     fn inline_tombstone_abandoned(&self) -> bool {
-        self.pending_inline_tombstones.load(Ordering::Acquire) > 0
-            && !self.has_inflight_staging_appends()
-            && !self.has_held_publishes()
+        let unowned = || {
+            self.pending_inline_tombstones.load(Ordering::Acquire) > 0
+                && !self.has_inflight_staging_appends()
+                && !self.has_held_publishes()
+        };
+        unowned() && self.write_lock.try_lock().is_ok() && unowned()
     }
 
     /// [`Self::inline_changes_unpublished`], leaving out the changes of the
