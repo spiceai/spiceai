@@ -907,7 +907,7 @@ impl AppendQueue {
     /// the wait is over. A holder that gets a deadline waits for it or for
     /// [`Self::changed`], whichever is first, and asks again.
     pub(crate) fn fill_deadline(&self) -> Option<tokio::time::Instant> {
-        let (measured, full) = {
+        let (measured, enough) = {
             let pending = self.pending.lock();
             let (mut measured, mut rows, mut bytes) = (0_usize, 0_usize, 0_usize);
             let mut partition = GroupPartition::default();
@@ -919,13 +919,13 @@ impl AppendQueue {
                     partition.add(append.rows, append_measured);
                 }
             }
-            let full = rows >= partition.max_rows() || bytes >= SMALL_GROUP_MAX_BYTES;
-            (measured, full)
+            let enough = rows >= partition.max_rows() || bytes >= SMALL_GROUP_MAX_BYTES;
+            (measured, enough)
         };
         let mut fill = self.fill.lock();
         let last = fill.last.as_mut()?;
         let deadline = last.deadline?;
-        let filled = measured >= last.queued.saturating_add(last.answered) || full;
+        let filled = measured >= last.queued.saturating_add(last.answered) || enough;
         if !filled && tokio::time::Instant::now() < deadline {
             return Some(deadline);
         }
@@ -2531,7 +2531,7 @@ mod tests {
         }
         let last = queued.last().expect("the last append");
         let mut groups = Vec::new();
-        while let Some(group) = claim(&queue, last).await {
+        while let Some(group) = claim(queue, last).await {
             groups.push((group.rows, group.members.len()));
         }
         groups
