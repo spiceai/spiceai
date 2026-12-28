@@ -45921,8 +45921,8 @@ impl CayenneTableProvider {
     /// newer version that no longer matches `retention_sql`.
     ///
     /// `None` when the pass cannot run until the table is opened again
-    /// ([`Self::inline_tombstone_abandoned`]). The wait keeps new appends out, so it
-    /// ends as soon as that is so, instead of at the drain timeout.
+    /// ([`Self::inline_tombstone_without_writer`]). The wait keeps new appends out, so
+    /// it ends as soon as that is so, instead of at the drain timeout.
     ///
     /// # Errors
     ///
@@ -45933,7 +45933,15 @@ impl CayenneTableProvider {
             return Ok(Some(self.write_lock_arc().lock_owned().await));
         }
         let abandoned = async {
-            while !self.inline_tombstone_abandoned() {
+            loop {
+                if self.inline_tombstone_without_writer() {
+                    // An upsert that has not registered holds `write_lock` until its
+                    // tombstone is published.
+                    let _write_guard = self.write_lock.lock().await;
+                    if self.inline_tombstone_without_writer() {
+                        return;
+                    }
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
@@ -51115,20 +51123,18 @@ impl CayenneTableProvider {
         self.pending_inline_tombstones.load(Ordering::Acquire) > 0 || self.has_held_publishes()
     }
 
-    /// Whether a staged tombstone is pending that no write will publish: its
-    /// upsert ended after the tombstone was committed and before it published.
-    /// Opening the table again publishes both.
+    /// Whether a staged tombstone is pending that no registered write will publish.
+    /// Read under `write_lock`, no write at all will: its upsert ended after the
+    /// tombstone was committed and before it published. Opening the table again
+    /// publishes both.
     ///
     /// A staged append is registered until it has published its tombstone, and from
     /// before it commits it, or before it drops the `write_lock` it holds across
-    /// both. So the registrations are read again once `write_lock` was free.
-    fn inline_tombstone_abandoned(&self) -> bool {
-        let unowned = || {
-            self.pending_inline_tombstones.load(Ordering::Acquire) > 0
-                && !self.has_inflight_staging_appends()
-                && !self.has_held_publishes()
-        };
-        unowned() && self.write_lock.try_lock().is_ok() && unowned()
+    /// both.
+    fn inline_tombstone_without_writer(&self) -> bool {
+        self.pending_inline_tombstones.load(Ordering::Acquire) > 0
+            && !self.has_inflight_staging_appends()
+            && !self.has_held_publishes()
     }
 
     /// [`Self::inline_changes_unpublished`], leaving out the changes of the

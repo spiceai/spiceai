@@ -250,11 +250,20 @@ async fn a_retention_pass_does_not_wait_for_an_update_that_ended_unpublished() {
 }
 
 /// The same update ends unpublished once the pass already waits for it: the pass
-/// ends, and the change stream goes on.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_retention_pass_stops_waiting_for_an_update_that_ends_unpublished() {
-    let mut table = Table::seeded("retention_update_ends_in_wait", false, true).await;
+/// ends, and the change stream goes on. With `busy`, other writers always queue
+/// for the write lock.
+async fn the_pass_stops_waiting_for_an_update_that_ends_unpublished(mut table: Table, busy: bool) {
     let held = table.hold_maintenance();
+    let mut writers = tokio::task::JoinSet::new();
+    for _ in 0..if busy { 3 } else { 0 } {
+        let provider = Arc::clone(&table.provider);
+        writers.spawn(async move {
+            loop {
+                let _write = provider.write_lock.lock().await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+    }
     let staged = table.stage_update(&[1, 4]).await;
     let provider = Arc::clone(&table.provider);
     let pass = table
@@ -277,6 +286,18 @@ async fn a_retention_pass_stops_waiting_for_an_update_that_ends_unpublished() {
         .await
         .expect("the pass runs again after a reopen");
     assert_eq!(table.rows().await, updated(&[1, 2, 3, 4]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retention_pass_stops_waiting_for_an_update_that_ends_unpublished() {
+    let table = Table::seeded("retention_update_ends_in_wait", false, true).await;
+    the_pass_stops_waiting_for_an_update_that_ends_unpublished(table, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retention_pass_beside_busy_writers_stops_waiting_for_an_update_that_ends_unpublished() {
+    let table = Table::seeded("retention_update_ends_beside_writers", false, true).await;
+    the_pass_stops_waiting_for_an_update_that_ends_unpublished(table, true).await;
 }
 
 /// An update that publishes after the pass has deleted its rows, and before the
