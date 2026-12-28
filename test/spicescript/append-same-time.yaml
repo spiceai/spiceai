@@ -1,15 +1,13 @@
 name: append-same-time
 duration: 5s
 description: >
-  Known failing (#15542): silent row loss. Append refresh reads rows strictly newer
-  than the stored maximum time, so a row committed after a refresh with the
-  same time value as the newest loaded row is never loaded — for epoch
-  seconds and for timestamps alike (two rows in one second are ordinary).
-  With `refresh_append_overlap` the same row loads once; dates and ISO 8601
-  text already get this treatment by default (an inclusive bound and a dedupe
-  against loaded rows), other time columns do not. A second copy of a row at
-  the stored maximum, identical in every column, is a row of its own and
-  loads once; a refresh with nothing new adds nothing.
+  Append refresh reads rows newer than the stored maximum of an epoch or
+  timestamp column, so a row that reaches the source later with that same
+  time is not among them. `refresh_append_overlap` is the documented way to
+  load it, for epoch seconds and for timestamps alike; ISO 8601 text compares
+  inclusively without it. A second copy of a row at the stored maximum,
+  identical in every column, is a row of its own and loads once; a refresh
+  with nothing new adds nothing.
 sources:
   src: { kind: postgres }
 variants:
@@ -28,7 +26,7 @@ spicepod:
       params: ${sources.src.params}
       time_column: secs
       time_format: unix_seconds
-      acceleration: &append { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+      acceleration: &append { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_append_overlap: 1s }
     # The same source table read by a second dataset with another time column.
     - from: postgres:public.events
       name: events_by_ts

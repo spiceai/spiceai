@@ -120,6 +120,7 @@ pub mod changes;
 #[cfg(test)]
 mod deletion;
 mod latest_by_time;
+mod null_time_rows;
 mod published_append;
 mod slow_refresh;
 mod source_schema;
@@ -1649,6 +1650,10 @@ impl RefreshTask {
         .await;
 
         let refresh = refresh.clone();
+        let source = match source {
+            Some(source) => source,
+            None => self.source_provider().await,
+        };
         let mut filters = vec![];
         if let Some(converter) = filter_converter.as_ref() {
             if let Some(mark) = mark {
@@ -1657,7 +1662,7 @@ impl RefreshTask {
                 // to midnight, and let `except_existing_records_from` drop the
                 // already-loaded rows it brings back (#12492). The partition column
                 // is bounded by a stored row's partition value, never by the mark.
-                filters.push(converter.convert_high_water_mark(mark.time, mark.partition));
+                filters.push(self.append_filter(&refresh, converter, mark, &source));
             } else if let Some(period) = refresh.period {
                 // The window's start says nothing about the partition its oldest
                 // rows are in. A row already stored at or before the start does.
@@ -1681,10 +1686,6 @@ impl RefreshTask {
         }
 
         let update_type = Self::update_type_for(refresh.mode);
-        let source = match source {
-            Some(source) => source,
-            None => self.source_provider().await,
-        };
         self.get_data_update(filters, &refresh, update_type, source)
             .await
     }
@@ -2004,10 +2005,16 @@ impl RefreshTask {
                     other => other,
                 };
 
-                match self
+                let update = match self
                     .get_full_or_incremental_append_update_from(refresh, mark, source)
                     .await
                 {
+                    Ok(update) if mark.is_some() => {
+                        Ok(self.drop_null_time_rows_with_stored_key(refresh, update))
+                    }
+                    other => other,
+                };
+                match update {
                     // Ordering versions by time replaces the exact-row dedupe: it is
                     // seeded with the stored keys and times from the same window start.
                     // A refresh that keeps the last arrival still needs the dedupe, or

@@ -1,0 +1,73 @@
+name: append-null-time
+duration: 12s
+description: >
+  A row with a NULL time that reaches the source after the first load is
+  loaded by the next append refresh, though no comparison with the stored
+  maximum of the time column selects it (regression test for #15542). Without
+  a primary key each copy of the row loads once; with one it loads only when
+  its key is not stored, because a NULL time is older than any time. A refresh
+  with nothing new adds nothing. PostgreSQL answers each check.
+sources:
+  src: { kind: postgres }
+variants:
+  as-written: federated
+  # The spicepod as written, with the prototype object-native Cayenne metastore.
+  object-native: object-native
+  duckdb: { datasets: { events: { acceleration: { engine: duckdb } }, keyed: { acceleration: { engine: duckdb, on_conflict: { id: upsert } } } } }
+  sqlite: { datasets: { events: { acceleration: { engine: sqlite } }, keyed: { acceleration: { engine: sqlite, on_conflict: { id: upsert } } } } }
+  arrow: { datasets: { events: { acceleration: { engine: arrow, mode: memory } }, keyed: { acceleration: { engine: arrow, mode: memory, on_conflict: { id: upsert } } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: append-null-time
+  datasets:
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    - from: postgres:public.keyed
+      name: keyed
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, primary_key: id }
+defaults:
+  expect: { oracle: src }
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE events (id int NOT NULL, ts timestamptz, val text);
+        INSERT INTO events VALUES (1, '2031-05-01 10:00Z', 'a'), (2, NULL, 'a');
+        CREATE TABLE keyed (id int NOT NULL, ts timestamptz, val text);
+        INSERT INTO keyed VALUES (1, '2031-05-01 10:00Z', 'a'), (2, NULL, 'a'), (3, '2031-05-01 09:00Z', 'a');
+        CREATE VIEW newest AS SELECT DISTINCT ON (id) id, ts, val FROM keyed ORDER BY id, ts DESC NULLS LAST;
+  - start: {}
+  - query: SELECT * FROM events
+  - query: SELECT * FROM keyed
+    oracle-sql: SELECT * FROM newest
+  # Two late rows with no time, one of them a copy of a stored row, and a row with a time.
+  - source-exec: { src: "INSERT INTO events VALUES (3, NULL, 'b'), (2, NULL, 'a'), (4, '2031-05-01 11:00Z', 'b')" }
+  # Late versions with no time of two stored keys and of a new one.
+  - source-exec: { src: "INSERT INTO keyed VALUES (1, NULL, 'late'), (3, NULL, 'late'), (4, NULL, 'b'), (5, '2031-05-01 11:00Z', 'b')" }
+  - refresh: events
+  - refresh: keyed
+  - query: SELECT * FROM events
+  - query: SELECT * FROM keyed
+    oracle-sql: SELECT * FROM newest
+  # Nothing new at the source.
+  - refresh: events
+  - refresh: keyed
+  - query: SELECT * FROM events
+  - query: SELECT * FROM keyed
+    oracle-sql: SELECT * FROM newest
+  # A key that was loaded with no time gets one.
+  - source-exec: { src: "UPDATE keyed SET ts = '2031-05-01 12:00Z', val = 'c' WHERE id = 4" }
+  - refresh: keyed
+  - query: SELECT * FROM keyed
+    oracle-sql: SELECT * FROM newest
+  - refresh: keyed
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM keyed
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM newest
