@@ -130,16 +130,25 @@ mod tests {
     use vortex::array::stream::ArrayStreamAdapter;
     use vortex::arrow::ArrowSessionExt;
     use vortex::buffer::ByteBufferMut;
-    use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
+    use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder};
 
     use super::{dictionary_columns, returned_as_dictionary, stores_dictionary};
     use crate::metadata::DictionaryColumn;
-    use vortex::layout::LayoutChildType;
+    use vortex::layout::{LayoutChildType, LayoutStrategy};
 
     /// The footer of a file holding `batch`, written by the default strategy,
     /// whose dictionary layout encodes columns whose values repeat.
     async fn footer_of(batch: RecordBatch) -> vortex::file::Footer {
         let session = vortex_session::VortexSession::default();
+        let strategy = WriteStrategyBuilder::from_session(&session).build();
+        footer_written_by(batch, strategy).await
+    }
+
+    async fn footer_written_by(
+        batch: RecordBatch,
+        strategy: Arc<dyn LayoutStrategy>,
+    ) -> vortex::file::Footer {
+        let session = cayenne_bloom_filter::with_filters(vortex_session::VortexSession::default());
         let schema = batch.schema();
         let arrow = session.arrow();
         let dtype = arrow.from_arrow_schema(&schema).expect("schema converts");
@@ -149,6 +158,7 @@ mod tests {
         let mut file = ByteBufferMut::empty();
         session
             .write_options()
+            .with_strategy(strategy)
             .write(&mut file, stream)
             .await
             .expect("write the file");
@@ -218,6 +228,35 @@ mod tests {
             large.display_tree().to_string().contains("vortex.dict"),
             "precondition: the writer stores the large column as a dictionary layout: {}",
             large.display_tree()
+        );
+    }
+
+    /// A dictionary with filters over it is a dictionary of the same values.
+    #[tokio::test]
+    async fn a_footer_tells_a_dictionary_column_with_filters() {
+        let ids: StringArray = (0..40_000_u64)
+            .map(|row| {
+                let id = (row / 30 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                Some(format!("{id:032x}"))
+            })
+            .collect();
+        let schema = Schema::new(vec![Field::new("id", DataType::Utf8, true)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(ids)]).expect("batch");
+        let table = WriteStrategyBuilder::from_session(&vortex_session::VortexSession::default());
+        let strategy = cayenne_bloom_filter::with_zone_filters(table, []);
+        let footer = footer_written_by(batch, strategy).await;
+        let tree = footer.layout().display_tree().to_string();
+        assert!(
+            tree.contains(super::LAYOUT_ID) && tree.contains(super::DICTIONARY_LAYOUT),
+            "precondition: a dictionary with filters: {tree}"
+        );
+        assert!(stores_dictionary(&footer, "id"));
+        assert_eq!(
+            dictionary_columns(&footer),
+            [DictionaryColumn {
+                name: "id".to_string(),
+                max_values: 1_334,
+            }]
         );
     }
 

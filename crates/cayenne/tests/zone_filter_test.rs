@@ -218,7 +218,8 @@ async fn a_keyed_table_of_unordered_ids_keeps_its_rows() {
 /// column whose values repeat has a writer of its own, and as they are compacted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_id_that_many_rows_share_has_filters() {
-    const TRACE_ROWS: i64 = 20;
+    // At most 2,048 ids to a file: a scan then returns the column as a dictionary.
+    const TRACE_ROWS: i64 = 30;
     let fixture = common::TestFixture::new(common::BackendType::Sqlite)
         .await
         .expect("fixture");
@@ -254,6 +255,12 @@ async fn an_id_that_many_rows_share_has_filters() {
             numbers(&table, &format!("trace_id = '{}'", trace_id(traces))).await,
             Vec::<i64>::new(),
             "{step}: an absent trace"
+        );
+        let by_trace = format!("SELECT count(*) AS c FROM {TABLE} GROUP BY trace_id");
+        assert_eq!(
+            int64_column(&query(&table, TABLE, &by_trace).await),
+            vec![TRACE_ROWS; usize::try_from(traces).expect("traces")],
+            "{step}: the rows of each trace"
         );
         if step == "append" {
             assert!(table.force_full_compaction().await.expect("compact"));

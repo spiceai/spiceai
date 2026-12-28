@@ -52,6 +52,9 @@ pub const LAYOUT_ID: &str = "spice.bloom_filter.sbbf.v1";
 pub(crate) const SEGMENT_ZONES: u64 = 32;
 const _: () = assert!(SEGMENT_ZONES == u32::BITS as u64);
 
+/// The most lookups of a column whose answers are kept at a time. A scan has one.
+const KEPT_LOOKUPS: usize = 64;
+
 /// The filters' type: one binary value for each zone.
 pub(crate) const FILTERS: DType = DType::Binary(Nullability::NonNullable);
 
@@ -205,8 +208,11 @@ impl Filters {
                 zones |= 1 << zone;
             }
         }
-        self.answers
-            .lock()
+        let mut answers = self.answers.lock();
+        if answers.len() == KEPT_LOOKUPS && !answers.contains_key(lookup) {
+            answers.clear();
+        }
+        answers
             .entry(lookup.clone())
             .or_default()
             .insert(segment, zones);
