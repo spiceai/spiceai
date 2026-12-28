@@ -189,6 +189,19 @@ fn staged_files(table: &CayenneTableProvider) -> usize {
         .count()
 }
 
+/// Every file under `dir`.
+fn files_under(dir: &std::path::Path) -> HashSet<std::path::PathBuf> {
+    let mut files = HashSet::new();
+    for entry in std::fs::read_dir(dir).expect("read dir").flatten() {
+        if entry.path().is_dir() {
+            files.extend(files_under(&entry.path()));
+        } else {
+            files.insert(entry.path());
+        }
+    }
+    files
+}
+
 /// Two tables written in one transaction, one with a primary key: a stop before
 /// its commit leaves the rows of neither, and one between its commit and the move
 /// of its files leaves both tables'.
@@ -259,8 +272,8 @@ async fn a_rolled_back_transaction_leaves_nothing() {
 
 /// The metastore refuses a COMMIT whose files are staged and whose staging WAL is
 /// written, while a checkpoint of each table waits for the commit's locks: the
-/// rollback ends and leaves no row and no file, the checkpoints then run, and the
-/// next transaction commits.
+/// rollback ends and leaves no row and no file, the checkpoints run only once its
+/// files are gone, and the next transaction commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_commit_leaves_nothing_and_lets_waiting_checkpoints_run() {
     const NAMES: [&str; 2] = ["refused", "refused_keyed"];
@@ -299,6 +312,8 @@ async fn a_refused_commit_leaves_nothing_and_lets_waiting_checkpoints_run() {
                 keyless.table_id()
             ))
             .expect("refuse the files of the table without a primary key");
+        let data = dir.path().join("data");
+        let before = files_under(&data);
         let txn = staged(&[keyless, keyed], &[10]).await;
         // The commit takes this fence after its locks and its staging WAL.
         let fence = keyless.lock_listing_fence_write_owned().await;
@@ -315,11 +330,22 @@ async fn a_refused_commit_leaves_nothing_and_lets_waiting_checkpoints_run() {
         })
         .await
         .expect("the commit writes its staging WAL");
+        let written: Vec<_> = files_under(&data).difference(&before).cloned().collect();
+        assert_eq!(
+            written.len(),
+            3,
+            "fixture: a data file of each table and a staging WAL: {written:?}"
+        );
         let checkpoints: Vec<_> = tables
             .iter()
             .map(|table| {
                 let table = table.clone_for_write_operations();
-                tokio::spawn(async move { table.checkpoint_mem_tier().await })
+                let written = written.clone();
+                tokio::spawn(async move {
+                    let moved = table.checkpoint_mem_tier().await.expect("checkpoint");
+                    let left = written.iter().filter(|file| file.exists()).count();
+                    (moved, left)
+                })
             })
             .collect();
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -335,17 +361,20 @@ async fn a_refused_commit_leaves_nothing_and_lets_waiting_checkpoints_run() {
             .expect("join the commit")
             .expect_err("the metastore refuses the commit");
         assert!(refused.to_string().contains("refused here"), "{refused}");
-        let mut moved = Vec::new();
+        let mut found = Vec::new();
         for checkpoint in checkpoints {
-            moved.push(
+            found.push(
                 tokio::time::timeout(LIMIT, checkpoint)
                     .await
                     .expect("the checkpoint runs")
-                    .expect("join the checkpoint")
-                    .expect("checkpoint"),
+                    .expect("join the checkpoint"),
             );
         }
-        assert_eq!(moved, [0, 1], "rows the checkpoints moved to files");
+        assert_eq!(
+            found,
+            [(0, 0), (1, 0)],
+            "rows each checkpoint moved to files, and files of the refused commit it met"
+        );
         assert_eq!(staged_files(keyless), 0);
         for (table, expected) in tables.iter().zip([vec![1], vec![1, 2]]) {
             assert_eq!(scan_sorted_ids(table).await, expected);
