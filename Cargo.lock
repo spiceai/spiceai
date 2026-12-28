@@ -3758,6 +3758,7 @@ version = "2.5.0-unstable"
 dependencies = [
  "async-trait",
  "futures",
+ "parking_lot",
  "parquet",
  "tokio",
  "twox-hash",

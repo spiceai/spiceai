@@ -20,17 +20,15 @@ use std::any::Any;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::ops::{BitAnd as _, Range};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use futures::future::{BoxFuture, Shared};
-use futures::{FutureExt as _, TryFutureExt as _};
 use vortex::array::arrays::VarBinViewArray;
 use vortex::array::{
-    ArrayRef, DeserializeMetadata, MaskFuture, SerializeMetadata, VortexSessionExecute as _,
+    DeserializeMetadata, MaskFuture, SerializeMetadata, VortexSessionExecute as _,
 };
 use vortex::buffer::BitBufferMut;
 use vortex::dtype::{DType, FieldMask, Nullability};
-use vortex::error::{SharedVortexResult, VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex::error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex::expr::{BoundExpression, root};
 use vortex::layout::plan::physical::PlanRef;
 use vortex::layout::segments::SegmentSource;
@@ -49,7 +47,7 @@ use crate::lookup::Lookup;
 pub const LAYOUT_ID: &str = "spice.bloom_filter.sbbf.v1";
 
 /// How many zones' filters one segment holds, and a lookup reads at a time: 256 KiB.
-pub(crate) const SEGMENT_ZONES: usize = 32;
+pub(crate) const SEGMENT_ZONES: u64 = 32;
 
 /// The filters' type: one binary value for each zone.
 pub(crate) const FILTERS: DType = DType::Binary(Nullability::NonNullable);
@@ -152,15 +150,10 @@ impl VTable for Filtered {
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
         let filters_name = format!("{name}.filters").into();
-        let zones = usize::try_from(layout.children().child_row_count(1))?;
         Ok(Arc::new(FilteredReader {
             data: child(layout, 0)?.new_reader(name, Arc::clone(&segments), session, ctx)?,
             filters: Filters {
                 reader: child(layout, 1)?.new_reader(filters_name, segments, session, ctx)?,
-                loaded: (0..zones.div_ceil(SEGMENT_ZONES))
-                    .map(|_| OnceLock::new())
-                    .collect(),
-                zones,
                 sizes: *layout.data(),
                 session: session.clone(),
             }
@@ -179,41 +172,27 @@ fn child(layout: &Layout<Filtered>, slot: usize) -> VortexResult<LayoutRef> {
         .ok_or_else(|| vortex_err!("a column with Bloom filters has no child {slot}"))
 }
 
-type Loaded = Shared<BoxFuture<'static, SharedVortexResult<VarBinViewArray>>>;
-
-/// The filters of a column, loaded [`SEGMENT_ZONES`] at a time when a lookup first
-/// needs one of them.
+/// The filters of a column. Their reader shares a segment between the lookups that
+/// use it at the same time, and holds none after.
 struct Filters {
     reader: LayoutReaderRef,
-    loaded: Box<[OnceLock<Loaded>]>,
-    zones: usize,
     sizes: Sizes,
     session: VortexSession,
 }
 
 impl Filters {
-    /// The filters `segment * SEGMENT_ZONES..`, up to [`SEGMENT_ZONES`] of them.
-    fn load(&self, segment: usize) -> VortexResult<Loaded> {
-        let slot = &self.loaded[segment];
-        if let Some(loaded) = slot.get() {
-            return Ok(loaded.clone());
-        }
+    /// The filters of the zones of segment `segment`.
+    async fn load(&self, segment: u64) -> VortexResult<VarBinViewArray> {
         let first = segment * SEGMENT_ZONES;
-        let zones = first..self.zones.min(first + SEGMENT_ZONES);
-        let read = self.reader.projection_evaluation(
-            &(zones.start as u64..zones.end as u64),
-            &root().bind(self.reader.dtype())?,
-            MaskFuture::new_true(zones.len()),
-        )?;
-        let session = self.session.clone();
-        let loaded = async move {
-            read.await?
-                .execute::<VarBinViewArray>(&mut session.create_execution_ctx())
-        }
-        .map_err(Arc::new)
-        .boxed()
-        .shared();
-        Ok(slot.get_or_init(|| loaded).clone())
+        let zones = first..self.reader.row_count().min(first + SEGMENT_ZONES);
+        self.reader
+            .projection_evaluation(
+                &zones,
+                &root().bind(self.reader.dtype())?,
+                MaskFuture::new_true(usize::try_from(zones.end - zones.start)?),
+            )?
+            .await?
+            .execute::<VarBinViewArray>(&mut self.session.create_execution_ctx())
     }
 
     /// `mask`, over the rows `rows` of the column, without the zones that hold no row
@@ -221,6 +200,7 @@ impl Filters {
     async fn exclude(&self, lookup: &Lookup, rows: Range<u64>, mask: Mask) -> VortexResult<Mask> {
         let zone_rows = u64::from(self.sizes.zone_rows.get());
         let mut left = BitBufferMut::with_capacity(mask.len());
+        let mut loaded = None;
         let mut start = rows.start;
         while start < rows.end {
             let zone = start / zone_rows;
@@ -228,9 +208,13 @@ impl Filters {
             let in_mask = usize::try_from(start - rows.start)?..usize::try_from(end - rows.start)?;
             let mut keep = !mask.slice(in_mask.clone()).all_false();
             if keep {
-                let zone = usize::try_from(zone)?;
-                let filters = self.load(zone / SEGMENT_ZONES)?.await?;
-                let filter = filters.bytes_at(zone % SEGMENT_ZONES);
+                let segment = zone / SEGMENT_ZONES;
+                let filters = match loaded.take() {
+                    Some((of, filters)) if of == segment => filters,
+                    _ => self.load(segment).await?,
+                };
+                let filter = filters.bytes_at(usize::try_from(zone % SEGMENT_ZONES)?);
+                loaded = Some((segment, filters));
                 keep = lookup.may_match(&filter, self.sizes.blocks)?;
             }
             left.append_n(keep, in_mask.len());

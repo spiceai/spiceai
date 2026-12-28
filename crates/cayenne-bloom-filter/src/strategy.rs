@@ -42,7 +42,8 @@ use vortex::layout::sequence::{
     SequentialStreamAdapter, SequentialStreamExt as _,
 };
 use vortex::layout::{
-    LayoutParts, LayoutRef, LayoutStrategy, LayoutWriterContext, layout_children,
+    BufferedBytesReservation, LayoutParts, LayoutRef, LayoutStrategy, LayoutWriterContext,
+    layout_children,
 };
 use vortex::session::VortexSession;
 
@@ -209,7 +210,7 @@ async fn write_filtered(
     session: &VortexSession,
 ) -> VortexResult<LayoutRef> {
     let dtype = stream.dtype().clone();
-    let filters = Arc::new(Mutex::new(Vec::new()));
+    let filters = Arc::new(Mutex::new(Segments::new(ctx.clone())));
     let (computed, compute) = (Arc::clone(&filters), session.clone());
     let mut ended = false;
     let zones = stream
@@ -244,16 +245,13 @@ async fn write_filtered(
         )
         .await?;
 
-    let filters = std::mem::take(&mut *filters.lock());
-    let segments: Vec<_> = filters
-        .chunks(SEGMENT_ZONES)
-        .map(|filters| Ok(VarBinViewArray::from_iter_bin(filters).into_array()))
-        .collect();
+    let segments = filters.lock().finish();
     let filters = ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())
         .write_stream(
             ctx,
             segment_sink,
-            ArrayStreamAdapter::new(FILTERS, stream::iter(segments)).sequenced(eof.split_off()),
+            ArrayStreamAdapter::new(FILTERS, stream::iter(segments.map(Ok)))
+                .sequenced(eof.split_off()),
             eof,
             session,
         )
@@ -267,6 +265,49 @@ async fn write_filtered(
         SIZES,
     )
     .into_layout())
+}
+
+/// The filters of a column until its data is written, a byte for each row, in the
+/// segments they are stored in.
+struct Segments {
+    ctx: LayoutWriterContext,
+    full: Vec<(ArrayRef, BufferedBytesReservation)>,
+    last: Vec<Vec<u8>>,
+}
+
+impl Segments {
+    fn new(ctx: LayoutWriterContext) -> Self {
+        Self {
+            ctx,
+            full: Vec::new(),
+            last: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, filter: Vec<u8>) {
+        self.last.push(filter);
+        if self.last.len() as u64 == SEGMENT_ZONES {
+            self.end_segment();
+        }
+    }
+
+    fn end_segment(&mut self) {
+        let filters = std::mem::take(&mut self.last);
+        let bytes: usize = filters.iter().map(Vec::len).sum();
+        let segment = VarBinViewArray::from_iter_bin(filters).into_array();
+        self.full
+            .push((segment, self.ctx.reserve_buffered_bytes(bytes as u64)));
+    }
+
+    /// Each segment, counted as buffered until it is taken.
+    fn finish(&mut self) -> impl Iterator<Item = ArrayRef> + Send + use<> {
+        if !self.last.is_empty() {
+            self.end_segment();
+        }
+        std::mem::take(&mut self.full)
+            .into_iter()
+            .map(|(segment, _)| segment)
+    }
 }
 
 /// The stored filter of `zone`: no bytes when it has no values.

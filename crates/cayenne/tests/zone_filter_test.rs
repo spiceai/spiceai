@@ -144,7 +144,7 @@ async fn holds(table: &Arc<CayenneTableProvider>, model: &BTreeMap<i64, i64>, st
 
 /// How many of the table's stored data files hold filters.
 async fn files_with_filters(fixture: &common::TestFixture, table: &CayenneTableProvider) -> usize {
-    let id = cayenne_bloom_filter::FILTER_ID.as_bytes();
+    let id = cayenne_bloom_filter::LAYOUT_ID.as_bytes();
     let files = fixture
         .data_store
         .list_files(&table.metadata().path)
