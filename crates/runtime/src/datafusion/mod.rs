@@ -2052,6 +2052,14 @@ impl DataFusion {
         None
     }
 
+    /// Asks for `name` to be reopened, as a change of its writer does.
+    pub(crate) fn request_writer_reload(&self, name: &TableReference) {
+        // Nothing receives it once the runtime shuts down.
+        let _ = self
+            .writer_role_changes
+            .send(WriterRoleChange::Dataset(name.clone()));
+    }
+
     /// Taken once, by the runtime that handles writer-role changes.
     pub(crate) fn take_writer_role_changes(
         &self,
