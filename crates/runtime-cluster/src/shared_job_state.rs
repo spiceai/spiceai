@@ -2283,7 +2283,7 @@ mod tests {
                 match (header[3], number(&header[5..])) {
                     // SETTINGS, of which 4 is SETTINGS_INITIAL_WINDOW_SIZE.
                     (4, 0) if stream.is_none() => {
-                        let settings = payload.chunks_exact(6);
+                        let settings = payload.as_chunks::<6>().0.iter();
                         let mut window = settings.filter(|setting| setting[..2] == [0, 4]);
                         stream = window.next().map(|setting| number(&setting[2..]));
                     }
@@ -2316,7 +2316,10 @@ mod tests {
             {
                 let (port, sent) = relay(serve_shuffle_files(), u64::MAX, Arc::default()).await;
                 let rows = read_shuffle_file(&path, Some(3), port, DataType::Utf8, config).await;
-                assert_eq!(rows.expect("the file is read"), [written.clone()]);
+                assert_eq!(
+                    rows.expect("the file is read"),
+                    std::slice::from_ref(&written)
+                );
                 let windows = receive_windows(&sent.lock());
                 assert_eq!(windows, (Some(stream), Some(connection)));
             }
