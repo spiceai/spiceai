@@ -817,6 +817,12 @@ async fn a_merge_records_the_files_it_wrote_back_only_once_its_commit_lands() {
             !provider.returned_files.lock().any_sits_out(),
             "{case}: precondition: no file sits out before the pass"
         );
+        let name_of = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+        let before: HashSet<String> = live_files(&provider)
+            .await
+            .iter()
+            .map(|(path, _)| name_of(path))
+            .collect();
         // Armed once the pass has encoded, so the faults meet the commit of its
         // record and no earlier write of the pass.
         let seen = Arc::new(AtomicUsize::new(usize::MAX));
@@ -847,8 +853,9 @@ async fn a_merge_records_the_files_it_wrote_back_only_once_its_commit_lands() {
             let bucket = Arc::clone(&bucket);
             let data_url = data_url.clone();
             let deleted = deleted.clone();
-            let reached = Arc::new(AtomicBool::new(false));
+            let reached = Arc::new(AtomicUsize::new(usize::MAX));
             let hook_reached = Arc::clone(&reached);
+            let hook_store = Arc::clone(&store);
             *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
                 Box::pin(async move {
                     let other = Keyless::builder(&bucket, &data_url, catalog, &other_ctx)
@@ -868,7 +875,7 @@ async fn a_merge_records_the_files_it_wrote_back_only_once_its_commit_lands() {
                     datafusion::physical_plan::collect(plan, other_ctx.task_ctx())
                         .await
                         .expect("the second writer's delete commits");
-                    hook_reached.store(true, Ordering::Release);
+                    hook_reached.store(hook_store.log().len(), Ordering::Release);
                 })
             }));
             reached
@@ -876,22 +883,51 @@ async fn a_merge_records_the_files_it_wrote_back_only_once_its_commit_lands() {
         let outcome = provider.compact_current_snapshot_small_files().await;
         let seen = seen.load(Ordering::Acquire);
         assert_ne!(seen, usize::MAX, "{case}: the pass reached its commit");
-        if let Some(reached) = &overtaken {
-            assert!(
-                reached.load(Ordering::Acquire),
-                "{case}: the second writer deleted before the record was buffered"
-            );
-        }
-        let first_head_write = store.log()[seen..]
+        // The pass's own send of its record's head: the first after the encode,
+        // or, when another writer committed first, the first after that commit.
+        let after = match &overtaken {
+            Some(reached) => {
+                let reached = reached.load(Ordering::Acquire);
+                assert_ne!(
+                    reached,
+                    usize::MAX,
+                    "{case}: the second writer deleted before the record was buffered"
+                );
+                reached
+            }
+            None => seen,
+        };
+        let pass_head_write = store.log()[after..]
             .iter()
             .find(|applied| applied.op == Op::Cas && is_head(&applied.path))
             .map(|applied| applied.result.is_ok());
-        let sits_out = provider.returned_files.lock().any_sits_out();
+        // A table that cannot tell whether its record landed lists nothing until
+        // it reloads; its files are not its outputs.
+        let live: HashSet<String> = if case == "unresolved" {
+            before.clone()
+        } else {
+            live_files(&provider)
+                .await
+                .iter()
+                .map(|(path, _)| name_of(path))
+                .collect()
+        };
+        let outputs: Vec<&String> = live.difference(&before).collect();
+        let (any_sits_out, outputs_sit_out, inputs_sit_out) = {
+            let returned = provider.returned_files.lock();
+            (
+                returned.any_sits_out(),
+                !outputs.is_empty() && outputs.iter().all(|name| returned.sits_out(name)),
+                before.iter().any(|name| returned.sits_out(name)),
+            )
+        };
         assert_eq!(
             (
                 outcome.as_ref().ok().copied(),
-                first_head_write,
-                sits_out,
+                pass_head_write,
+                any_sits_out,
+                outputs_sit_out,
+                inputs_sit_out,
                 // A table that cannot tell whether its record landed refuses work
                 // until it reloads; one that lost to another writer keeps working,
                 // and one whose merge landed serves every row once.
@@ -906,14 +942,15 @@ async fn a_merge_records_the_files_it_wrote_back_only_once_its_commit_lands() {
             ),
             (
                 outcome_expected,
-                // The overtaken record's head is refused by the catalog before any
-                // send; the second writer's own head write comes first.
-                Some(true),
+                // The catalog refuses an overtaken record before it sends a head.
+                (case != "overtaken").then_some(true),
                 records,
+                records,
+                false,
                 true
             ),
-            "{case}: the pass ({outcome:?}), the first head write after the encode, \
-             files the merge wrote back sit out, the table's state"
+            "{case}: the pass ({outcome:?}), its record's head write, any file sits \
+             out, every output it wrote sits out, an input sits out, the table's state"
         );
         store.clear_rules();
     }
