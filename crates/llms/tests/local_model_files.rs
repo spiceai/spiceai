@@ -486,3 +486,68 @@ async fn a_panic_in_the_loader_is_a_load_error() {
     let error = error.to_string();
     assert!(error.contains("the model loader stopped: "), "{error}");
 }
+
+/// A model of `hidden` by `hidden` layers and a `vocab` of tokens, with weights of the size its
+/// `config.json` declares. The weights are a hole in a sparse file, so they take no disk.
+fn write_oversized(dir: &ModelDir, hidden: usize, vocab: usize) {
+    let path = dir.path("config.json");
+    let config = std::fs::read_to_string(&path).expect("reads the config");
+    let mut config: serde_json::Value = serde_json::from_str(&config).expect("the config parses");
+    config["hidden_size"] = json!(hidden);
+    config["intermediate_size"] = json!(2 * hidden);
+    config["vocab_size"] = json!(vocab);
+    std::fs::write(&path, config.to_string()).expect("writes the config");
+
+    let scaled = |dimension: usize| match dimension {
+        VOCAB => vocab,
+        FEED_FORWARD => 2 * hidden,
+        EMBD => hidden,
+        other => panic!("no scale for {other}"),
+    };
+    let mut header = serde_json::Map::new();
+    let mut end = 0;
+    for (name, shape) in tensors() {
+        let shape: Vec<usize> = shape.into_iter().map(scaled).collect();
+        let start = end;
+        end += 4 * shape.iter().product::<usize>();
+        header.insert(
+            name,
+            json!({"dtype": "F32", "shape": shape, "data_offsets": [start, end]}),
+        );
+    }
+    let header = serde_json::to_vec(&header).expect("the header serializes");
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(header);
+    let length = bytes.len() + end;
+    let weights = dir.path("model.safetensors");
+    std::fs::write(&weights, bytes).expect("writes the header");
+    std::fs::File::options()
+        .write(true)
+        .open(&weights)
+        .and_then(|file| file.set_len(length as u64))
+        .expect("extends the weights");
+}
+
+/// On the CPU the engine words a model whose layers do not fit differently from one whose
+/// embeddings alone do not, and with the `metal` feature it has one wording for both. None is a
+/// bug in Spice to report.
+#[tokio::test]
+async fn a_model_larger_than_memory_says_what_to_do() {
+    const LAYERS_OF_5_TIB: (usize, usize) = (1 << 18, VOCAB);
+    const EMBEDDINGS_OF_8_TIB: (usize, usize) = (1 << 10, 1 << 30);
+    for (hidden, vocab) in [LAYERS_OF_5_TIB, EMBEDDINGS_OF_8_TIB] {
+        let dir = ModelDir::new();
+        write_oversized(&dir, hidden, vocab);
+
+        let error = dir.load_error("model.safetensors").await;
+
+        assert_eq!(
+            error.to_string(),
+            "The model needs more memory than is available. Free memory, run Spice on a machine with more, or use a smaller model, such as a GGUF quantization of this one. See: https://spiceai.org/docs/components/models"
+        );
+        assert!(
+            !error.is_configuration_error(),
+            "memory can be freed, so the load is retried"
+        );
+    }
+}
