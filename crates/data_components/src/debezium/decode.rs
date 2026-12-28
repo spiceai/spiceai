@@ -48,6 +48,15 @@ pub enum Error {
     #[snafu(display("{source}"))]
     Convert { source: super::arrow::Error },
 
+    /// A create, update or snapshot read that names no row. The acceleration cannot store it, and a
+    /// change it cannot store ends the dataset's change stream.
+    #[snafu(display(
+        "column '{column}' is a primary key column, but a change event carries no value for it in `after`. \
+        A change is applied by its primary key, so send every primary key column in `after`. \
+        See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+    ))]
+    KeyNotCarried { column: String },
+
     #[snafu(display("{message}"))]
     Invalid { message: String },
 }
@@ -176,6 +185,21 @@ pub fn change_events_to_batch(
     let batch = vector_to_change_batch(table_schema, primary_keys, &refs, None)
         .context(ConvertSnafu)?
         .with_source_commit_ts_ms(source_commit_ts_ms);
+    // The conversion checks the key of a delete.
+    for event in events {
+        if matches!(event.payload.op, Op::Create | Op::Update | Op::Read) {
+            for column in primary_keys {
+                ensure!(
+                    event
+                        .payload
+                        .after
+                        .get(column)
+                        .is_some_and(|key| !key.is_null()),
+                    KeyNotCarriedSnafu { column }
+                );
+            }
+        }
+    }
     Ok(batch)
 }
 
@@ -264,6 +288,29 @@ mod tests {
                 ),
                 "{body:?}"
             );
+        }
+    }
+
+    /// A change that names no row is refused with its request, before it reaches the dataset.
+    #[test]
+    fn a_row_without_its_key_is_refused() {
+        for op in ["c", "u", "r"] {
+            for after in [r#"{"id":null,"name":"a"}"#, r#"{"name":"a"}"#, "null"] {
+                let body = format!(
+                    r#"[{{"before":null,"after":{{"id":1,"name":"a"}},"op":"c","ts_ms":1,"source":{{}}}},{{"before":null,"after":{after},"op":"{op}","ts_ms":2,"source":{{}}}}]"#
+                );
+                let err = json_body_to_change_batch(
+                    &table_schema(),
+                    &["id".to_string()],
+                    body.as_bytes(),
+                )
+                .expect_err("a row without its key");
+                assert_eq!(
+                    err.to_string(),
+                    "column 'id' is a primary key column, but a change event carries no value for it in `after`. A change is applied by its primary key, so send every primary key column in `after`. See: https://spiceai.org/docs/features/cdc/debezium-ingest",
+                    "{body}"
+                );
+            }
         }
     }
 

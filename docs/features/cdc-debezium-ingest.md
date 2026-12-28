@@ -111,6 +111,8 @@ A value is stored only when it has a JSON type its declared column is read from.
 
 A JSON `null`, or a column the event does not carry, is stored as `NULL`. A column declared `nullable: false` accepts neither.
 
+A create, update or snapshot read must carry a value for every primary key column in `after`; one that does not is refused.
+
 A delete (`op: d`) is applied by its primary key, so each key column of `before` must carry a value its column is read from. A delete whose `before` leaves a key column out, or carries `null` for it, is refused. The rest of `before` is read too, as the row of any other event is: a value its column cannot hold, or a missing column declared `nullable: false`, refuses the delete, and the row stays. A delete never goes by its key alone: an image the dataset cannot read may be the image of another table, as when a source has changed its columns or its primary key since the dataset was declared, and the key columns of such an image can name a row the source did not delete. Debezium fills the other columns of `before` with placeholders under PostgreSQL's default replica identity, and with the deleted row's values under `REPLICA IDENTITY FULL`, so a dataset that declares each column with the type the source sends reads every delete. An update (`op: u`) is applied from `after`, and the values of its `before` are not checked against the columns.
 
 A change event with a value its column cannot hold is refused with `400`, and nothing from the request is stored, including the other events of a batch. The message names the dataset, the column, the declared type and the kind of value received, never the value:
@@ -124,7 +126,7 @@ Failed to decode CDC body for dataset 'orders': column 'amount' is declared `Flo
 | Mode | How |
 |------|-----|
 | Confluent wire format | Body starts with magic `0` + 4-byte schema id; set `schema_registry_url` on the dataset |
-| Raw Avro | Body is a single Avro datum; set `avro_schema` param or `X-Avro-Schema` header |
+| Raw Avro | Body is a single Avro datum, and one with bytes after it is refused; set `avro_schema` param or `X-Avro-Schema` header |
 
 An Avro value is stored by the rules of the table above, as the JSON value of the same type. An Avro `float` or `double` that is NaN or infinite is stored as that value in a `float32` or `float64` column, and is refused for a column of any other type. Avro has a float for those values, so a `float32` or `float64` column refuses the Avro strings `NaN`, `Infinity` and `-Infinity`, and Avro bytes, as it refuses every other string.
 
@@ -163,7 +165,7 @@ debezium.source.database.hostname=oracle
 debezium.source.include.schema.changes=false
 ```
 
-For Avro, set the serializer to Avro and either configure Schema Registry on the Spice dataset or convert to JSON in the sink.
+The sink sends text, so it cannot push Avro. Push Avro from a program of your own, for example one that uses the Embedded Engine.
 
 A ready-to-copy config lives under [`examples/cdc-debezium-ingest/`](../../examples/cdc-debezium-ingest/).
 

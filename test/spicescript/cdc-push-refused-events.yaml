@@ -1,0 +1,199 @@
+name: cdc-push-refused-events
+duration: 3s
+description: >
+  An event pushed to `POST /v1/datasets/{name}/cdc` that cannot be stored never stops the dataset from taking the
+  next one. A create, update or snapshot read whose primary key is null or left out gets `400`, and nothing from
+  its request is stored. So does an Avro body with bytes after its one event, which used to be acknowledged with
+  the second event dropped. A message event (`op: m`, from PostgreSQL's `pg_logical_emit_message`) changes no row,
+  so a request that holds only message events gets `200` with `applied: 0`, as JSON, an array, newline-delimited
+  JSON and Avro: Debezium posts each one alone, and stops after five refusals. A row is pushed after each case.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cdc-push-refused-events
+  datasets:
+  - from: cdc:orders
+    name: orders
+    columns:
+    - { name: id, type: bigint }
+    - { name: note, type: text }
+    acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+defaults:
+  compare-variants: false
+  query-timeout: 20s
+  ready-timeout: 60s
+steps:
+- start: {}
+- http: &push
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 1, "note": "row 1"}, "op": "c", "ts_ms": 1, "source": {}}'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+# Message events: alone, in an array, as newline-delimited JSON, and with a row.
+- http:
+    <<: *push
+    body: '{"op": "m", "ts_ms": 2, "source": {"connector": "postgresql"}, "message": {"transactional": false, "prefix": "p", "content": "YQ=="}}'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 0 }
+- http:
+    <<: *push
+    body: '[{"op": "m", "ts_ms": 2, "source": {"connector": "postgresql"}}, {"op": "m", "ts_ms": 2, "source": {"connector": "postgresql"}}]'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 0 }
+- http:
+    <<: *push
+    body: "{\"op\": \"m\", \"ts_ms\": 2, \"source\": {\"connector\": \"postgresql\"}}\n{\"op\": \"m\", \"ts_ms\": 2, \"source\": {\"connector\": \"postgresql\"}}"
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 0 }
+- http:
+    <<: *push
+    body: '[{"op": "m", "ts_ms": 2, "source": {"connector": "postgresql"}}, {"before": null, "after": {"id": 2, "note": "row 2"}, "op": "c", "ts_ms": 1, "source": {}}]'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+# As Avro: null `before`, null `after`, and `op`, a string of one byte.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers:
+      content-type: application/avro
+      x-avro-schema: '{"type": "record", "name": "Envelope", "fields": [{"name": "before", "type": ["null", {"type": "record", "name": "Value", "fields": [{"name": "id", "type": "long"}, {"name": "note", "type": "string"}]}]}, {"name": "after", "type": ["null", "Value"]}, {"name": "op", "type": "string"}]}'
+    body: "\0\0\x02m"
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 0 }
+- http:
+    <<: *push
+    body: '{"before": null, "after": {"id": 3, "note": "row 3"}, "op": "c", "ts_ms": 1, "source": {}}'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+# No event at all.
+- http:
+    <<: *push
+    body: '[]'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': Empty CDC ingest body. Send one or more Debezium change events as a JSON object, a JSON array, or newline-delimited JSON"
+# A change without its key, alone and beside a row that must not be stored without it.
+- http:
+    <<: *push
+    body: '{"before": null, "after": {"id": null, "note": "no key"}, "op": "c", "ts_ms": 1, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'id' is a primary key column, but a change event carries no value for it in `after`. A change is applied by its primary key, so send every primary key column in `after`. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- http:
+    <<: *push
+    body: '{"before": null, "after": {"id": 4, "note": "row 4"}, "op": "c", "ts_ms": 1, "source": {}}'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+- http:
+    <<: *push
+    body: '{"before": null, "after": {"note": "no key"}, "op": "u", "ts_ms": 1, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'id' is a primary key column, but a change event carries no value for it in `after`. A change is applied by its primary key, so send every primary key column in `after`. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- http:
+    <<: *push
+    body: '{"before": null, "after": null, "op": "r", "ts_ms": 1, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'id' is a primary key column, but a change event carries no value for it in `after`. A change is applied by its primary key, so send every primary key column in `after`. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- http:
+    <<: *push
+    body: '[{"before": null, "after": {"id": 90, "note": "beside it"}, "op": "c", "ts_ms": 1, "source": {}}, {"before": null, "after": {"note": "no key"}, "op": "c", "ts_ms": 1, "source": {}}]'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'id' is a primary key column, but a change event carries no value for it in `after`. A change is applied by its primary key, so send every primary key column in `after`. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- http:
+    <<: *push
+    body: '{"before": null, "after": {"id": 5, "note": "row 5"}, "op": "c", "ts_ms": 1, "source": {}}'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+# Two Avro events in one body.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers:
+      content-type: application/avro
+      x-avro-schema: '{"type": "record", "name": "Envelope", "fields": [{"name": "before", "type": ["null", {"type": "record", "name": "Value", "fields": [{"name": "id", "type": "long"}, {"name": "note", "type": "string"}]}]}, {"name": "after", "type": ["null", "Value"]}, {"name": "op", "type": "string"}]}'
+    body: "\0\x02\x0a\x02a\x02c\0\x02\x0c\x02b\x02c"
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': Failed to decode Avro datum: 7 bytes follow the change event. Send one change event in each request, encoded with the schema given for it. For details, visit: https://spiceai.org/docs/features/cdc/debezium-ingest"
+# One Avro event.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers:
+      content-type: application/avro
+      x-avro-schema: '{"type": "record", "name": "Envelope", "fields": [{"name": "before", "type": ["null", {"type": "record", "name": "Value", "fields": [{"name": "id", "type": "long"}, {"name": "note", "type": "string"}]}]}, {"name": "after", "type": ["null", "Value"]}, {"name": "op", "type": "string"}]}'
+    body: "\0\x02\x0c\x02b\x02c"
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+- http:
+    <<: *push
+    body: '{"before": null, "after": {"id": 7, "note": "row 7"}, "op": "c", "ts_ms": 1, "source": {}}'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+- query: SELECT id, note FROM orders ORDER BY id
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['1', row 1]
+    - ['2', row 2]
+    - ['3', row 3]
+    - ['4', row 4]
+    - ['5', row 5]
+    - ['6', b]
+    - ['7', row 7]
+  eventually: 30s
+- query: SELECT id, note FROM orders ORDER BY id
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['1', row 1]
+    - ['2', row 2]
+    - ['3', row 3]
+    - ['4', row 4]
+    - ['5', row 5]
+    - ['6', b]
+    - ['7', row 7]
+  consistently: 3s
+- assert-log:
+    lacks: ["panicked"]

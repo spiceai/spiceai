@@ -77,6 +77,12 @@ pub enum Error {
     ))]
     DecodeLimit { datum_bytes: usize, limit: usize },
 
+    /// The decoder reads one change event, so what follows it would be dropped.
+    #[snafu(display(
+        "Failed to decode Avro datum: {extra_bytes} bytes follow the change event. Send one change event in each request, encoded with the schema given for it. For details, visit: https://spiceai.org/docs/features/cdc/debezium-ingest"
+    ))]
+    TrailingBytes { extra_bytes: usize },
+
     #[snafu(display("Failed to fetch schema id {schema_id} from registry {url}: {message}"))]
     RegistryFetch {
         url: String,
@@ -204,9 +210,10 @@ async fn parse_avro_change_events_for(
     };
 
     let limit = decode_budget(datum.len());
+    let mut unread = datum;
     let value =
-        decode_with_max_allocation(schema.as_ref(), &mut std::io::Cursor::new(datum), limit)
-            .map_err(|e| match e.details() {
+        decode_with_max_allocation(schema.as_ref(), &mut unread, limit).map_err(|e| {
+            match e.details() {
                 Details::MemoryAllocation { .. } => Error::DecodeLimit {
                     datum_bytes: datum.len(),
                     limit,
@@ -214,7 +221,14 @@ async fn parse_avro_change_events_for(
                 _ => Error::DecodeDatum {
                     source: Box::new(e),
                 },
-            })?;
+            }
+        })?;
+    ensure!(
+        unread.is_empty(),
+        TrailingBytesSnafu {
+            extra_bytes: unread.len()
+        }
+    );
     let event = avro_value_to_change_event(&value, table)?;
     Ok(vec![event])
 }
@@ -777,6 +791,15 @@ mod tests {
             .await
             .expect("a message event decodes");
         assert_eq!(batch.record.num_rows(), 0);
+
+        // A second event after it is refused, not acknowledged and dropped.
+        let err = avro_body_to_change_batch(&table, &["id".to_string()], b"\x02m\x02m", &options)
+            .await
+            .expect_err("a body holds one event");
+        assert_eq!(
+            err.to_string(),
+            "Failed to decode Avro datum: 2 bytes follow the change event. Send one change event in each request, encoded with the schema given for it. For details, visit: https://spiceai.org/docs/features/cdc/debezium-ingest"
+        );
     }
 
     #[tokio::test]
