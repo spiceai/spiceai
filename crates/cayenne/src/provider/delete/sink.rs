@@ -535,9 +535,14 @@ fn without_cutoff_values(
 ///   nanoseconds, and the instant an ISO 8601 text names
 ///   (`instant_comparison`, `convert_timestamp_expr`,
 ///   `iso8601_instant_comparison`);
-/// - `regexp_replace` of such an operand, whose other arguments are literals:
-///   the rewrite of a compact ISO 8601 text to the spelling a cast reads
-///   (`iso8601_extended_spelling`).
+/// - `DataFusion`'s `regexp_replace` of such an operand, whose other arguments
+///   are literals: the rewrite of a compact ISO 8601 text to the spelling a
+///   cast reads (`iso8601_extended_spelling`). The function is known by its
+///   implementation, the one object every call of
+///   `datafusion::functions::regex::regexp_replace()` shares and the writer
+///   puts in the filter, and never by its name: a function registered under
+///   that name has another implementation, and can be one value for the
+///   whole batch.
 ///
 /// Each of these is one value for each row, so with no row to ask it is an
 /// array of no value. No other form is taken for one of them, whatever it
@@ -551,7 +556,12 @@ fn is_the_time_column_as_a_period_reads_it(operand: &Expr, time_column: &str) ->
         Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) => {
             is_the_time_column_as_a_period_reads_it(expr, time_column)
         }
-        Expr::ScalarFunction(function) if function.name() == "regexp_replace" => {
+        Expr::ScalarFunction(function)
+            if Arc::ptr_eq(
+                function.func.inner(),
+                datafusion::functions::regex::regexp_replace().inner(),
+            ) =>
+        {
             let mut arguments = function.args.iter();
             arguments
                 .next()
@@ -5150,6 +5160,67 @@ mod tests {
             );
         }
         assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    }
+
+    /// The rewrite of an ISO 8601 text is `DataFusion`'s own `regexp_replace`,
+    /// and no function is taken for it by its name. A function registered
+    /// under that name can be one value for the whole batch: its comparison
+    /// then has an answer with no row to ask, and a literal beside it stays in
+    /// the shape with its value.
+    ///
+    /// The function here is `'x'` whatever the rows are. Compared with `'x'`
+    /// it is TRUE, the `OR` asks nothing more, and the filter answers.
+    /// Compared with `'y'` it is FALSE, the other side of the `OR` is asked,
+    /// and its cast of `'x'` to a number fails. The two filters differ in that
+    /// text alone, and are not of one shape.
+    #[test]
+    fn a_function_named_as_the_rewrite_of_a_text_is_not_taken_for_it() {
+        use datafusion::functions::regex::expr_fn::regexp_replace;
+        use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("EventTime", DataType::Utf8, true),
+        ]));
+        let time = || Expr::Column(datafusion_common::Column::from_name("EventTime"));
+        let named_as_the_rewrite = create_udf(
+            "regexp_replace",
+            vec![DataType::Utf8, DataType::Utf8, DataType::Utf8],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(|_| {
+                Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
+                    "x".to_string(),
+                ))))
+            }),
+        );
+        let one_value = || named_as_the_rewrite.call(vec![time(), lit("a"), lit("b")]);
+        let compared_with = |text: &str| {
+            one_value()
+                .eq(lit(text))
+                .or(cast(one_value(), DataType::Int64).gt(lit(0_i64)))
+        };
+        let (answers, fails) = (compared_with("x"), compared_with("y"));
+        assert_eq!(answer_for_no_row(&schema, &answers), Ok(()));
+        assert_eq!(
+            answer_for_no_row(&schema, &fails),
+            Err(
+                "Arrow error: Cast error: Cannot cast string 'x' to value of Int64 type"
+                    .to_string()
+            )
+        );
+        assert!(
+            !of_one_shape(&schema, "EventTime", &answers, &fails),
+            "`{answers}` answers and `{fails}` fails with no row to ask, and they are of one shape"
+        );
+
+        // The function a filter of a period applies keeps its one shape.
+        let rewritten =
+            |text: &str| regexp_replace(time(), lit("a"), lit("b"), None).gt_eq(lit(text));
+        assert!(
+            of_one_shape(&schema, "EventTime", &rewritten("2020"), &rewritten("2021")),
+            "a cutoff beside the rewrite of the time column"
+        );
     }
 
     /// The filters a table with a period writes at two times are of one shape
