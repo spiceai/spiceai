@@ -815,11 +815,20 @@ async fn azure(
         ));
     }
 
+    let Some(endpoint) = params.endpoint.as_deref().filter(|e| !e.trim().is_empty()) else {
+        return Err(EmbedError::FailedToInstantiateEmbeddingModel {
+            source: format!(
+                "Azure embedding model '{model_name}' needs `endpoint`, the endpoint of its Azure OpenAI resource, such as https://my-resource.openai.azure.com. See: https://spiceai.org/docs/components/embeddings/azure"
+            )
+            .into(),
+        });
+    };
+
     Ok(Arc::new(
         OpenaiEmbed::new(
             llms::openai::new_azure_client(
                 model_name,
-                params.endpoint.as_deref(),
+                Some(endpoint),
                 params.api_version.as_deref(),
                 params.deployment_name.as_deref(),
                 entra_token,
