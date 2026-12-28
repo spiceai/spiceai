@@ -16123,8 +16123,7 @@ impl CayenneTableProvider {
         let headers = self.context.full_text_index().run_headers();
         let text_search = self
             .full_text_write()
-            .map(|write| write.search_config().text_search)
-            .unwrap_or_default();
+            .map_or_default(|write| write.search_config().text_search);
         let mut covered = Vec::with_capacity(runs.len());
         for (index_key, run_name, size_bytes) in runs {
             let run = cayenne_text_search::query::RunObject {
@@ -35062,8 +35061,7 @@ impl CayenneTableProvider {
         let headers = self.context.full_text_index().run_headers();
         let text_search = self
             .full_text_write()
-            .map(|write| write.search_config().text_search)
-            .unwrap_or_default();
+            .map_or_default(|write| write.search_config().text_search);
         let mut found: Vec<(
             &str,
             &str,
