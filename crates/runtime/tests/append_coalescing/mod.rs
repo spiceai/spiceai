@@ -1126,8 +1126,8 @@ async fn only_a_backlog_the_size_of_a_data_file_is_written_as_one_group() {
     rt.shutdown().await;
 }
 
-/// A group of a keyed dataset past what the accelerator stores inline for one
-/// write replaces the stored copy of each key it holds, and an append queued
+/// A group of a partitioned keyed dataset past what the accelerator stores inline
+/// for one write, and a smaller one of a dataset that is not partitioned, replaces the stored copy of each key it holds, and an append queued
 /// behind it that sends some of its keys again is written after it: the
 /// last-queued copy of every key is stored once.
 #[cfg(not(windows))]
@@ -1147,8 +1147,9 @@ async fn a_full_keyed_group_keeps_the_last_copy_of_each_key() {
     .await;
     // Stored first: every third key.
     let seed: Rows = (0..24_000).map(|id| (id * 3, 0)).collect();
-    // 72,000 rows of keys no other of these appends holds: 64,000 fill a group,
-    // and the last 8,000 start the next. The tenth append repeats keys of both.
+    // 72,000 rows of keys no other of these appends holds: 64,000 fill a group of
+    // the partitioned dataset and 32,000 one of the other, and the last 8,000 start
+    // the next. The tenth append repeats keys of the first and the last.
     let mut appends: Vec<Rows> = (0..9)
         .map(|append| rows_of((append * ROWS_EACH)..=((append + 1) * ROWS_EACH - 1), 1))
         .collect();
@@ -1157,7 +1158,7 @@ async fn a_full_keyed_group_keeps_the_last_copy_of_each_key() {
     assert_eq!(expected.len(), 72_100);
     assert_eq!(expected.iter().filter(|row| row.1 == 2).count(), 300);
     assert_eq!(expected.iter().filter(|row| row.1 == 0).count(), 0);
-    for name in ["replaced", "replaced_whole"] {
+    for (name, groups, stored_as_files) in [("replaced", 3, true), ("replaced_whole", 4, false)] {
         let table = TableReference::bare(name);
         append(&rt, &table, &seed).await.expect("seed");
         let files_before = data_files_under(dir.path());
@@ -1167,11 +1168,11 @@ async fn a_full_keyed_group_keeps_the_last_copy_of_each_key() {
         }
         assert_eq!(
             rt.datafusion().append_queue_counts(&table),
-            (0, 3, 10),
-            "{name}: eight appends fill a group, and the last two share a key"
+            (0, groups, 10),
+            "{name}: full groups of the first eight appends, and the last two share a key"
         );
         assert!(
-            data_files_under(dir.path()) > files_before,
+            !stored_as_files || data_files_under(dir.path()) > files_before,
             "{name}: a group past what one write keeps inline is stored as data files"
         );
         let counted = run_query(&rt, &format!("SELECT count(*) FROM {name}"))

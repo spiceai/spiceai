@@ -112,7 +112,7 @@ const KEY_OVERHEAD: usize = std::mem::size_of::<Box<[u8]>>() + 1;
 /// writes to a file.
 const SMALL_GROUP_MAX_ROWS: usize = 32_768;
 
-/// The most rows one group of a dataset with a key writes.
+/// The most rows one group of a partitioned dataset with a key writes.
 ///
 /// Past what the accelerator keeps inline for one write, a group is stored as
 /// data files, so its rows are written once rather than inline and then again by
@@ -121,8 +121,11 @@ const SMALL_GROUP_MAX_ROWS: usize = 32_768;
 /// larger groups, or a wait for a larger backlog, make some appends wait for much
 /// longer than others.
 ///
-/// Only rows of [`KEYED_GROUP_MAX_PARTITIONS`] fill it: any other group of a
-/// dataset with a key writes a small group's rows.
+/// Only rows of [`KEYED_GROUP_MAX_PARTITIONS`] fill it. Any other group of a
+/// dataset with a key writes a small group's rows, and so does one of a dataset
+/// that is not partitioned: its accelerator splits a write to data files by key
+/// among its encoders, which leaves several small files where the flush of a
+/// small group leaves one.
 const KEYED_GROUP_MAX_ROWS: usize = 65_536;
 
 /// The most partitions whose rows a group past [`SMALL_GROUP_MAX_ROWS`] holds,
@@ -1028,8 +1031,9 @@ impl AppendQueue {
     /// The group takes appends from the head while they go to the head's
     /// provider with the head's schema, share no key value with an append already
     /// taken, and fit the group's bounds. With a key those are
-    /// [`KEYED_GROUP_MAX_ROWS`], or a small group's rows once the group is in more
-    /// than [`KEYED_GROUP_MAX_PARTITIONS`], and a small group's bytes. Without one
+    /// [`KEYED_GROUP_MAX_ROWS`], or a small group's rows when the dataset is not
+    /// partitioned or the group is in more than [`KEYED_GROUP_MAX_PARTITIONS`],
+    /// and a small group's bytes. Without one
     /// they are a large group's when the appends it could take are a backlog the
     /// size of a data file ([`LARGE_GROUP_MIN_ROWS`]), and a small group's
     /// otherwise. It always takes the head, and it may stop before `queued`, which
@@ -1251,7 +1255,7 @@ impl<'a> GroupPartitions<'a> {
 
     /// The most rows a group of the appends added writes, unless it is large.
     fn max_rows(&self) -> usize {
-        if self.0.is_some() {
+        if self.0.as_ref().is_some_and(|held| !held.is_empty()) {
             KEYED_GROUP_MAX_ROWS
         } else {
             SMALL_GROUP_MAX_ROWS
@@ -2533,7 +2537,7 @@ mod tests {
                 &append,
                 MeasuredAppend {
                     keys,
-                    partitions: keyed.then(Vec::new),
+                    partitions: keyed.then(|| vec![Box::from([0])]),
                     bytes,
                 },
             );
@@ -2654,7 +2658,7 @@ mod tests {
     }
 
     /// Queue `count` appends keyed by `id` to a table partitioned by
-    /// `partition_by`, the `first` with the ids from 8,192 times it, and each
+    /// `partition_by`, or not partitioned when it is empty, the `first` with the ids from 8,192 times it, and each
     /// with the 8,192 ids after the one before it.
     async fn enqueue_partitioned(
         queue: &Arc<AppendQueue>,
@@ -2664,11 +2668,13 @@ mod tests {
         count: i64,
     ) -> Vec<QueuedAppend> {
         const ROWS: i64 = 8_192;
-        let partition = runtime_table_partition::expression::partition_by_expressions(
-            &[spicepod::partitioning::PartitionedBy {
+        let partition_by =
+            (!partition_by.is_empty()).then(|| spicepod::partitioning::PartitionedBy {
                 name: "key".to_string(),
                 expression: partition_by.to_string(),
-            }],
+            });
+        let partition = runtime_table_partition::expression::partition_by_expressions(
+            partition_by.as_slice(),
             &datafusion::prelude::SessionContext::new(),
             &datafusion::common::DFSchema::try_from(schema()).expect("schema"),
         )
@@ -2697,11 +2703,12 @@ mod tests {
         queued
     }
 
-    /// A keyed group passes a small group's rows only with rows of two partitions
-    /// or fewer.
+    /// A keyed group passes a small group's rows only with rows of one partition or
+    /// two.
     #[tokio::test]
     async fn a_keyed_group_of_many_partitions_takes_a_small_groups_rows() {
         for (partition_by, expected, why) in [
+            ("", vec![4, 4, 1], "not partitioned"),
             ("id / 1000000", vec![8, 1], "one partition"),
             (
                 "id / 40960",
@@ -2744,6 +2751,7 @@ mod tests {
         for (partition_by, full, why) in [
             ("id / 1000000", 8, "one partition: 65,536 rows"),
             ("id / 100", 4, "many partitions: 32,768 rows"),
+            ("", 4, "not partitioned: 32,768 rows"),
         ] {
             let (queue, table) = queue_after_a_trial(2 * MS, 20 * MS).await;
             let now = tokio::time::Instant::now();
@@ -2790,7 +2798,7 @@ mod tests {
     #[tokio::test]
     async fn a_full_keyed_group_stops_before_a_key_it_holds() {
         const MEMBER_ROWS: i64 = 8_192;
-        const REPEATS_THE_FIRST_KEY: i64 = 7;
+        const REPEATS_THE_FIRST_KEY: i64 = 3;
         let queue = Arc::new(AppendQueue::default());
         let table = provider();
         let mut queued = Vec::new();
@@ -2811,7 +2819,7 @@ mod tests {
         }
         assert_eq!(
             groups,
-            vec![(0, 7), (REPEATS_THE_FIRST_KEY, 2)],
+            vec![(0, 3), (REPEATS_THE_FIRST_KEY, 4), (7, 2)],
             "each group's first append and how many it holds"
         );
     }
