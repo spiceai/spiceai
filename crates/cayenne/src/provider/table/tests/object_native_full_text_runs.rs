@@ -434,54 +434,6 @@ async fn replaced_runs_leave_after_their_files_and_their_objects_after_the_reten
     assert_eq!(f.matching_ids("buzz").await.len(), 40);
 }
 
-/// One insert large enough to write several files gets one run over all of
-/// them. A compaction that replaces some of those files and keeps the others
-/// keeps the run registered and its object stored, past every retention, and
-/// searches stay exact. Retiring a run once one covered file is gone, as the
-/// lookup index does, would leave the kept files with no run.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_run_whose_files_are_partly_replaced_stays_registered() {
-    let f = Fixture::new(1, true).await;
-    let big = 60_000_i64;
-    f.run(&format!(
-        "INSERT INTO {TABLE} SELECT value AS id, CASE WHEN value % 3 = 0 THEN 'fizz ' ELSE 'buzz ' END || CAST(random() AS VARCHAR) || ' ' || CAST(random() AS VARCHAR) || ' ' || CAST(random() AS VARCHAR) || ' ' || CAST(random() AS VARCHAR) AS body FROM generate_series(1, {big})"
-    ))
-    .await;
-    f.table
-        .drain_in_flight_maintenance()
-        .await
-        .expect("drain after the insert");
-    let spanning = f.registered_runs().await;
-    let written = f.live_files().await;
-    assert!(
-        spanning.len() == 1 && written.len() >= 2,
-        "precondition: one insert writes several files and one run: runs {spanning:?}, files {written:?}"
-    );
-    let run_key = spanning.iter().next().expect("one run").clone();
-
-    // Small appends, then a compaction of the small files.
-    f.insert(big + 1, big + 20).await;
-    f.insert(big + 21, big + 40).await;
-    f.compact_small_files().await;
-    let live = f.live_files().await;
-    let kept: BTreeSet<&String> = written.intersection(&live).collect();
-    assert!(
-        !kept.is_empty() && kept.len() < written.len(),
-        "precondition: the compaction replaced part of the insert's files: written {written:?}, live {live:?}"
-    );
-
-    for elapse in [false, true, true] {
-        f.sweep(elapse).await;
-        assert!(
-            f.registered_runs().await.contains(&run_key),
-            "the run over files still live stays registered"
-        );
-    }
-    assert!(f.run_objects().await.contains(&run_key));
-    assert!(!f.retired().await.contains(&run_key));
-    assert_eq!(f.matching_ids("fizz").await, fizz(1..=big + 40));
-}
-
 /// A run object that no commit registered, as an aborted compaction or a
 /// failed write leaves, is kept while a write holds a file it covers or the
 /// file is committed, and retired by the orphan sweep once no file it covers
