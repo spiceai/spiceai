@@ -1398,7 +1398,7 @@ mod bootstrap_generation_tests {
             owner: Some(Arc::new(BootstrapOwner {
                 state: ParkingMutex::new(BootstrapOwnerState {
                     generation: Some(generation),
-                    revoked: false,
+                    ..BootstrapOwnerState::default()
                 }),
                 claim: false,
             })),
@@ -3642,6 +3642,22 @@ impl DataFusion {
         // table is installed.
         let slot = entry.lock().await;
         slot.as_ref().map(|pending| pending.stores)
+    }
+
+    /// Whether `table` has loaded and is registered by its first write or query.
+    pub(crate) async fn awaits_first_use(&self, table: &TableReference) -> bool {
+        let resolved = resolve_table_reference(table.clone());
+        self.pending_sink_tables
+            .read()
+            .await
+            .keys()
+            .any(|name| resolve_table_reference(name.clone()) == resolved)
+            || self
+                .deferred_tables
+                .read()
+                .await
+                .values()
+                .any(|deferred| resolve_table_reference(deferred.dataset.name.clone()) == resolved)
     }
 
     /// With `signal`, a parked sink that does not store it is refused before anything is

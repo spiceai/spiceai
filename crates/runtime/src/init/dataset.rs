@@ -2419,6 +2419,10 @@ impl Runtime {
                 kept.insert(name, again);
                 continue;
             }
+            // Loading it again could delete what a first write stores meanwhile.
+            if served.is_none() && this.df.awaits_first_use(&name).await {
+                continue;
+            }
             // A reload left nothing registered and nothing loading it, so it is loaded as
             // an added one is.
             if served.is_none()
@@ -4157,6 +4161,10 @@ impl Runtime {
                         tracing::error!(
                             "Unable to unload dataset {ds_name}: {err}\nReport a bug to request support: https://github.com/spiceai/spiceai/issues"
                         );
+                        if !self.df.table_exists(&ds_name) {
+                            self.status
+                                .update_dataset(&ds_name, status::ComponentStatus::Disabled);
+                        }
                         continue;
                     }
                 };
@@ -10466,29 +10474,73 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             runtime.status.mark_shutdown();
         }
 
-        /// The table a reopening was put off for can be gone by the time it is tried again.
-        #[tokio::test]
-        async fn a_dataset_whose_table_a_given_up_edit_removed_is_loaded_again() {
-            let (runtime, _reopening) = serving_orders().await;
+        /// A runtime in which the reopening of `orders` was put off, its table still
+        /// registered, because a Spicepod change to it had begun.
+        async fn put_off_by_an_edit() -> (
+            Arc<crate::Runtime>,
+            tokio::sync::mpsc::UnboundedSender<WriterRoleChange>,
+            crate::init::dataset_loads::DatasetChange,
+        ) {
+            let (runtime, _reopening) = serving_orders_and(&["customers"]).await;
+            let customers = TableReference::bare("customers");
+            expect_rows_in(&runtime, "customers").await;
             let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
             tokio::spawn(crate::Runtime::reload_on_writer_changes(
                 Arc::downgrade(&runtime),
                 requests,
             ));
             let served = runtime.df.capture_table_instance(&orders()).await;
+            let other = runtime.df.capture_table_instance(&customers).await;
             let applying = runtime.dataset_loads.begin_change();
             runtime.dataset_loads.supersede(&orders()).await;
-            changes
-                .send(WriterRoleChange::Dataset(orders()))
-                .expect("the reload loop runs");
-            for _ in 0..3 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                pass_a_retry().await;
+            // Handled in this order.
+            for name in [orders(), customers] {
+                changes
+                    .send(WriterRoleChange::Dataset(name))
+                    .expect("the reload loop runs");
             }
-            assert!(
-                runtime.df.table_instance_is_current(&served).await,
-                "premise: the reopening must be put off"
-            );
+            let put_off =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    !runtime.df.table_instance_is_current(&other).await
+                })
+                .await;
+            assert!(put_off, "premise: orders must be put off");
+            assert!(runtime.df.table_instance_is_current(&served).await);
+            (runtime, changes, applying)
+        }
+
+        /// A sink has no table until its first write, and is loaded all the same.
+        #[tokio::test]
+        async fn a_dataset_edited_into_a_sink_is_not_loaded_again_before_its_first_write() {
+            let (runtime, _changes, applying) = put_off_by_an_edit().await;
+            let accelerator = count_initializations(&runtime).await;
+            let mut app = App::clone(&app_with_orders("sink", None));
+            app.datasets[0].access = spicepod::component::access::AccessMode::ReadWrite;
+            assert!(Arc::clone(&runtime).apply_app(Arc::new(app)).await);
+            drop(applying);
+            let parked =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    runtime.df.awaits_first_use(&orders()).await
+                        && !runtime.dataset_loads.is_active(&orders())
+                })
+                .await;
+            assert!(parked, "premise: {:?}", status_of_orders(&runtime));
+            assert!(!runtime.df.table_exists(&orders()));
+
+            let initialized = accelerator.init_calls();
+            for _ in 0..3 {
+                pass_a_retry().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(accelerator.init_calls(), initialized);
+            assert!(runtime.df.awaits_first_use(&orders()).await);
+            runtime.status.mark_shutdown();
+        }
+
+        /// The table a reopening was put off for can be gone by the time it is tried again.
+        #[tokio::test]
+        async fn a_dataset_whose_table_a_given_up_edit_removed_is_loaded_again() {
+            let (runtime, _changes, applying) = put_off_by_an_edit().await;
             unregister_orders(&runtime).await;
             drop(applying);
             let loaded =
@@ -10548,6 +10600,10 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 .expect("the reload loop does not panic");
             assert!(!runtime.df.table_exists(&orders()));
             assert!(!runtime.dataset_loads.is_active(&orders()));
+            assert_eq!(
+                status_of_orders(&runtime),
+                Some(status::ComponentStatus::Disabled)
+            );
             runtime.status.mark_shutdown();
         }
 
