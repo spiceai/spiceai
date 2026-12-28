@@ -282,13 +282,13 @@ async fn a_refused_commit_leaves_nothing_and_lets_waiting_checkpoints_run() {
             insert_batch(table, rows(&[1])).await;
         }
         let ctx = SessionContext::new();
-        keyed
+        let change = keyed
             .write_cdc_append_stream(stream(&[2]), &ctx.task_ctx())
             .await
-            .expect("a change in the mem tier");
+            .expect("write a change");
         assert!(
-            !keyed.mem_tier.is_empty(),
-            "fixture: there is a row to move"
+            change.in_memory_epoch().is_some(),
+            "fixture: the mem tier has a row to move"
         );
 
         let metastore = rusqlite::Connection::open(database(dir.path())).expect("open");
