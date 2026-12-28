@@ -75,6 +75,9 @@ pub(crate) struct DatasetLoads {
     /// Datasets whose definition the Spicepod change being applied replaces, once its
     /// app is installed ([`DatasetLoads::replaced`]).
     replaced: parking_lot::Mutex<HashSet<ResolvedTableReference>>,
+    /// How many of those have been installed for each dataset
+    /// ([`DatasetLoads::replacements`]).
+    replacements: parking_lot::Mutex<HashMap<ResolvedTableReference, u64>>,
 }
 
 /// A Spicepod change being applied, from [`DatasetLoads::begin_change`] until its
@@ -86,6 +89,7 @@ impl DatasetChange {
     pub(crate) fn installed(self) {
         for name in self.0.replaced.lock().drain() {
             self.0.standing.lock().remove(&name);
+            *self.0.replacements.lock().entry(name).or_default() += 1;
         }
     }
 }
@@ -107,6 +111,7 @@ impl Default for DatasetLoads {
             changing: parking_lot::Mutex::new(HashSet::new()),
             standing: parking_lot::Mutex::new(HashMap::new()),
             replaced: parking_lot::Mutex::new(HashSet::new()),
+            replacements: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 }
@@ -291,6 +296,16 @@ impl DatasetLoads {
             .insert(resolve_table_reference(name.clone()));
     }
 
+    /// How many installed Spicepod changes have replaced the definition of `name` or
+    /// removed it.
+    pub(crate) fn replacements(&self, name: &TableReference) -> u64 {
+        self.replacements
+            .lock()
+            .get(&resolve_table_reference(name.clone()))
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// The app with the definition that stands for `name`, if the installed one was
     /// refused ([`Self::stands`]).
     pub(crate) fn standing(&self, name: &TableReference) -> Option<Arc<App>> {
@@ -405,11 +420,13 @@ mod tests {
         drop(given_up);
         loads.begin_change().installed();
         assert_eq!(standing().as_deref(), Some("first"));
+        assert_eq!(loads.replacements(&name), 0);
 
         let change = loads.begin_change();
         loads.replaced(&name);
         change.installed();
         assert_eq!(standing(), None);
+        assert_eq!(loads.replacements(&name), 1);
     }
     use std::{future::Future, time::Duration};
 

@@ -1032,7 +1032,7 @@ pub(super) mod tests {
             self
         }
 
-        fn fail_next_init(&self) {
+        pub(in crate::init) fn fail_next_init(&self) {
             self.remaining_init_failures.store(1, Ordering::SeqCst);
         }
 
