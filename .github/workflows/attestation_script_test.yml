@@ -28,8 +28,11 @@ on:
       - '.github/scripts/test_pr_evidence.mjs'
       - '.github/scripts/bot_pr_evidence.sh'
       - '.github/workflows/testoperator_run_bench.yml'
+      - '.github/workflows/testoperator_run_bench_aws.yml'
       - '.github/workflows/testoperator_run_cluster_bench.yml'
+      - '.github/workflows/testoperator_run_cluster_bench_aws.yml'
       - '.github/workflows/testoperator_run_schema.yml'
+      - '.github/workflows/testoperator_run_schema_aws.yml'
   push:
     branches:
       - trunk
@@ -47,8 +50,11 @@ on:
       - '.github/scripts/test_pr_evidence.mjs'
       - '.github/scripts/bot_pr_evidence.sh'
       - '.github/workflows/testoperator_run_bench.yml'
+      - '.github/workflows/testoperator_run_bench_aws.yml'
       - '.github/workflows/testoperator_run_cluster_bench.yml'
+      - '.github/workflows/testoperator_run_cluster_bench_aws.yml'
       - '.github/workflows/testoperator_run_schema.yml'
+      - '.github/workflows/testoperator_run_schema_aws.yml'
   workflow_dispatch:
 
 concurrency:

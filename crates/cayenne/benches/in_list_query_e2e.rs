@@ -26,9 +26,8 @@ limitations under the License.
 //! `list_contains` kernel without a cap: `DataFusion` sinks the predicate into
 //! the Cayenne Vortex scan (no `FilterExec` survives, asserted below), and the
 //! scan then evaluates it per batch. Hash-join dynamic filters are capped at 150
-//! distinct values and declined by the opener, and the key-delete tombstone
-//! filter reaches only listing-time file pruning — so this is what a kernel
-//! change is actually worth to a query.
+//! distinct values and declined by the opener — so this is what a kernel change
+//! is actually worth to a query.
 //!
 //! Three key types are swept because each reaches the kernel differently: `i64`
 //! keys the set on the value, `utf8` on the element bytes, and `f64` on the
@@ -78,8 +77,8 @@ const ROWS: usize = 1_048_576;
 /// where a per-file cost is paid more than once.
 const ROWS_PER_INSERT: usize = 262_144;
 
-/// 150 is `DataFusion`'s hash-join `InList` cap and 2048 Cayenne's tombstone
-/// cap; neither bounds a user's `IN` list, so the sweep runs past both.
+/// 150 is `DataFusion`'s hash-join `InList` cap; it does not bound a user's `IN`
+/// list, so the sweep runs past it.
 const LIST_LENS: &[usize] = &[1, 32, 150, 512, 2048, 8192, 32_768];
 
 /// The `utf8`/`f64` arms stop here rather than running the full sweep. Every

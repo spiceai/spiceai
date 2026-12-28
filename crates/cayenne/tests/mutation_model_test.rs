@@ -623,6 +623,194 @@ async fn test_exhaustive_int64_batch_sequences_impl(fixture: TestFixture) -> Tes
 
 test_on_data_store!(test_exhaustive_int64_batch_sequences_impl);
 
+/// The entries and stored bytes a table counts for its write buffer, checked
+/// against its catalog's own statistics for them. No maintenance pass may be
+/// running: a flush between the two reads would move one and not the other.
+async fn assert_inline_stored_count(
+    catalog: &Arc<dyn MetadataCatalog>,
+    table: &CayenneTableProvider,
+    when: &str,
+) -> TestResult<(i64, i64)> {
+    let stats = catalog.get_inlined_data_stats(table.table_id()).await?;
+    assert_eq!(
+        table.counted_inline_entries_and_stored_bytes(),
+        (stats.entry_count, stats.ipc_bytes),
+        "the table counts the entries and stored bytes its catalog holds, {when}"
+    );
+    Ok((stats.entry_count, stats.ipc_bytes))
+}
+
+/// `table` with its post-write maintenance held: until the returned guard
+/// drops no pass starts, so no pass sets the table's count of its write buffer
+/// from the catalog, and the count is what the table's writes moved it to.
+async fn hold_maintenance(table: &CayenneTableProvider) -> TestResult<impl Drop + use<>> {
+    table.drain_in_flight_maintenance().await?;
+    Ok(table
+        .hold_post_write_maintenance()
+        .expect("no maintenance pass is scheduled once maintenance has drained"))
+}
+
+/// How the steps of [`test_inline_stored_count_matches_catalog_impl`] moved the
+/// write buffers they wrote: the entries before and after a step, and which
+/// way the stored bytes went. The test requires the moves that show its
+/// histories add, replace and remove entries.
+#[derive(Default)]
+struct StoredCountMoves {
+    before: (i64, i64),
+    seen: std::collections::BTreeSet<(i64, i64, std::cmp::Ordering)>,
+}
+
+impl StoredCountMoves {
+    fn new_table(&mut self) {
+        self.before = (0, 0);
+    }
+
+    fn step(&mut self, counted: (i64, i64)) {
+        let before = std::mem::replace(&mut self.before, counted);
+        self.seen
+            .insert((before.0, counted.0, counted.1.cmp(&before.1)));
+    }
+}
+
+/// A table counts its write buffer's entries and the bytes of their stored
+/// payloads between its reads of the catalog, to bound the buffer without a
+/// round trip. Over every three-step history of single-row upserts and deletes
+/// under two keys and a delete of everything, and every two-step history of
+/// two-row upserts of the same two keys, single-key deletes and a delete of
+/// everything, the count equals the catalog's own statistics after each step,
+/// and a reopened table starts from them. Maintenance is held throughout, so
+/// the count is compared as the writes alone moved it.
+async fn test_inline_stored_count_matches_catalog_impl(fixture: TestFixture) -> TestResult<()> {
+    use std::cmp::Ordering::{Greater, Less};
+    let catalog: Arc<dyn MetadataCatalog> =
+        Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
+    let mut moves = StoredCountMoves::default();
+
+    let sequences = enumerate_sequences(&composite_single_row_ops(), 3);
+    for (sequence_index, sequence) in sequences.iter().enumerate() {
+        let table_name = format!("inline_stored_count_composite_{sequence_index}");
+        let (table, _ctx, schema) = setup_composite_upsert_table(&fixture, &table_name).await?;
+        let no_pass = hold_maintenance(&table).await?;
+        moves.new_table();
+        for (step_index, op) in sequence.iter().enumerate() {
+            apply_composite_mutation(&table, &schema, op).await?;
+            let when = format!("sequence {sequence_index} ({sequence:?}), step {step_index}");
+            moves.step(assert_inline_stored_count(&catalog, &table, &when).await?);
+        }
+        drop(no_pass);
+        table.drain_in_flight_maintenance().await?;
+        let reopened = fixture
+            .data_store
+            .open(
+                Arc::clone(&catalog),
+                SessionContext::new().runtime_env(),
+                &table_name,
+            )
+            .await?;
+        reopened.drain_in_flight_maintenance().await?;
+        let when = format!("sequence {sequence_index} ({sequence:?}), reopened");
+        assert_inline_stored_count(&catalog, &reopened, &when).await?;
+    }
+
+    let sequences = enumerate_sequences(&int64_batch_ops(), 2);
+    for (sequence_index, sequence) in sequences.iter().enumerate() {
+        let table_name = format!("inline_stored_count_{sequence_index}");
+        let (table, _ctx, schema) = setup_int64_upsert_table(&fixture, &table_name).await?;
+        let no_pass = hold_maintenance(&table).await?;
+        moves.new_table();
+        for (step_index, op) in sequence.iter().enumerate() {
+            apply_int64_batch_mutation(&table, &schema, op).await?;
+            let when = format!("sequence {sequence_index} ({sequence:?}), step {step_index}");
+            moves.step(assert_inline_stored_count(&catalog, &table, &when).await?);
+        }
+        drop(no_pass);
+    }
+    for (required, what) in [
+        ((0, 1, Greater), "an append to an empty write buffer"),
+        ((1, 2, Greater), "an append beside another entry"),
+        ((2, 1, Less), "one of two entries removed"),
+        ((1, 0, Less), "the only entry removed"),
+        ((2, 0, Less), "both entries removed"),
+    ] {
+        assert!(
+            moves.seen.contains(&required),
+            "some step is {what}; the steps moved (entries before, entries after, stored bytes): {:?}",
+            moves.seen
+        );
+    }
+
+    // An entry rewritten in place. A wide batch is one entry; a single-row
+    // batch under a new key adds an entry and nothing else, which measures
+    // such an entry; the same row under a key the wide entry holds adds an
+    // entry of that size and rewrites the wide entry without the replaced
+    // row. The rewrite stores a raw stream: smaller than the entry it
+    // replaces where that was stored raw, and larger where it was stored
+    // compressed, as an object-native table stores an entry from 64 KiB up.
+    let (wide, _ctx, wide_schema) =
+        setup_composite_upsert_table(&fixture, "inline_stored_count_wide").await?;
+    let region = |row: i64| format!("region-{row:04}-{}", "x".repeat(96));
+    let single_row = |row: i64| -> TestResult<RecordBatch> {
+        Ok(RecordBatch::try_new(
+            Arc::clone(&wide_schema),
+            vec![
+                Arc::new(StringArray::from(vec![region(row)])),
+                Arc::new(Int64Array::from(vec![row])),
+                Arc::new(Int64Array::from(vec![8_i64])),
+            ],
+        )?)
+    };
+    let no_pass = hold_maintenance(&wide).await?;
+    let batch = RecordBatch::try_new(
+        Arc::clone(&wide_schema),
+        vec![
+            Arc::new(StringArray::from(
+                (0..1_000).map(region).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from((0..1_000_i64).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from(vec![7_i64; 1_000])),
+        ],
+    )?;
+    insert_batch(&wide, batch).await?;
+    let appended = assert_inline_stored_count(&catalog, &wide, "a wide entry appended").await?;
+    assert_eq!(
+        appended.0, 1,
+        "the wide batch is one entry of the write buffer"
+    );
+    // The entry's stream is over 100 KiB, so under 64 KiB it is stored compressed.
+    let compressed = appended.1 < 64 * 1024;
+    if matches!(fixture.backend_type, common::BackendType::ObjectNative) {
+        assert!(
+            compressed,
+            "an object-native table stores an entry of this size compressed, so its rewrite grows the stored bytes: {appended:?}"
+        );
+    }
+
+    insert_batch(&wide, single_row(5_000)?).await?;
+    let beside = assert_inline_stored_count(&catalog, &wide, "a row under a new key").await?;
+    insert_batch(&wide, single_row(500)?).await?;
+    let rewritten =
+        assert_inline_stored_count(&catalog, &wide, "a row under a key of the wide entry").await?;
+    assert_eq!(
+        (beside.0, rewritten.0),
+        (2, 3),
+        "each single-row batch is an entry of its own"
+    );
+    let (entry, with_rewrite) = (beside.1 - appended.1, rewritten.1 - beside.1);
+    assert_ne!(
+        with_rewrite, entry,
+        "the upsert rewrote the wide entry: its step moved the stored bytes by more or less than its own entry"
+    );
+    assert_eq!(
+        with_rewrite > entry,
+        compressed,
+        "the rewritten entry is a raw stream, larger than a compressed entry and smaller than a raw one: {appended:?}, {beside:?}, {rewritten:?}"
+    );
+    drop(no_pass);
+    Ok(())
+}
+
+test_on_data_store!(test_inline_stored_count_matches_catalog_impl);
+
 async fn test_exhaustive_composite_single_row_sequences_impl(
     fixture: TestFixture,
 ) -> TestResult<()> {

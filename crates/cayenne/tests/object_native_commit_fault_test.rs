@@ -2260,7 +2260,7 @@ mod data_path {
         ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
             .expect("register");
         Placed {
-            data_url,
+            data_url: table.table_path_str().to_string(),
             ctx,
             table,
         }

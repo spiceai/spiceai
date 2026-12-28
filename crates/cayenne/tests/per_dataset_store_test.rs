@@ -248,18 +248,17 @@ async fn datasets_in_a_shared_bucket_reach_only_their_own_store() -> TestResult 
 
     let in_a = keys(&store_a).await?;
     let in_b = keys(&store_b).await?;
+    let [orders_data, events_data] =
+        [&tables[0], &tables[1]].map(|table| common::data_prefix_in("s3://bucket", table) + "/");
+    assert_ne!(orders_data, events_data);
     assert!(
         in_a.iter().any(|key| key.ends_with(".vortex"))
-            && in_a
-                .iter()
-                .all(|key| key.starts_with("state/cayenne/v1/datasets/orders/data/")),
+            && in_a.iter().all(|key| key.starts_with(&orders_data)),
         "the orders store holds only orders' data: {in_a:?}"
     );
     assert!(
         in_b.iter().any(|key| key.ends_with(".vortex"))
-            && in_b
-                .iter()
-                .all(|key| key.starts_with("state/cayenne/v1/datasets/events/data/")),
+            && in_b.iter().all(|key| key.starts_with(&events_data)),
         "the events store holds only events' data: {in_b:?}"
     );
     assert_eq!(
