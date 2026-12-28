@@ -46,9 +46,11 @@ fn handle_error<T: Into<Box<dyn std::error::Error + Sync + Send>>>(
     generic_error(STORE_NAME, error)
 }
 
-/// The portmapper, which every NFS version 3 mount asks first.
+const NFS_PORT: u16 = 2049;
+/// The portmapper, which an NFS version 3 mount asks first. libnfs then tries version 4, which
+/// does not need it.
 const PORTMAPPER_PORT: u16 = 111;
-const REACHABLE_TIMEOUT: Duration = Duration::from_secs(10);
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 struct NFSClientConfig {
@@ -117,10 +119,9 @@ impl NFSClientConfig {
             self.exports.remove(directory);
         }
 
-        // libnfs reports a refused mount and an unreachable server alike, so tell them apart here.
         self.ensure_reachable()?;
         // Not every server lists its exports, so the list only decides what is tried first.
-        let listed: Vec<_> = libnfs::exports(&self.server)
+        let listed: Vec<_> = libnfs::exports(&self.server, ANSWER_TIMEOUT)
             .unwrap_or_default()
             .iter()
             .map(|export| export.to_string_lossy().into_owned())
@@ -132,27 +133,28 @@ impl NFSClientConfig {
             }
         }
         Err(handle_error(format!(
-            "the server '{}' did not allow Spice to mount '{directory}' or any directory above it. Check that the server exports the path to this host over NFS version 3",
+            "the server '{}' did not allow Spice to mount '{directory}' or any directory above it. Check that the server exports the path to this host",
             self.server
         )))
     }
 
+    /// libnfs reports a refused mount and an unreachable server alike, and waits long for the
+    /// second, so check first that the server accepts a connection.
     fn ensure_reachable(&self) -> object_store::Result<()> {
         let unreachable = |error: std::io::Error| {
             handle_error(format!(
-                "cannot connect to the server '{}' on port {PORTMAPPER_PORT}: {error}",
+                "cannot connect to the server '{}' on port {NFS_PORT} or {PORTMAPPER_PORT}: {error}",
                 self.server
             ))
         };
         let host = self.server.trim_start_matches('[').trim_end_matches(']');
         let mut last = std::io::Error::other("the name has no address");
-        for address in (host, PORTMAPPER_PORT)
-            .to_socket_addrs()
-            .map_err(unreachable)?
-        {
-            match TcpStream::connect_timeout(&address, REACHABLE_TIMEOUT) {
-                Ok(_) => return Ok(()),
-                Err(error) => last = error,
+        for port in [NFS_PORT, PORTMAPPER_PORT] {
+            for address in (host, port).to_socket_addrs().map_err(unreachable)? {
+                match TcpStream::connect_timeout(&address, ANSWER_TIMEOUT) {
+                    Ok(_) => return Ok(()),
+                    Err(error) => last = error,
+                }
             }
         }
         Err(unreachable(last))

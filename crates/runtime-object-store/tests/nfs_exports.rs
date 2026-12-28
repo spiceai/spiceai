@@ -128,7 +128,7 @@ async fn one_store_reads_every_export_of_its_host() {
 async fn an_unreachable_server_is_named() {
     let error = list_error("nfs://127.0.0.1/exports/data/", "exports/data").await;
     assert!(
-        error.contains("cannot connect to the server '127.0.0.1' on port 111"),
+        error.contains("cannot connect to the server '127.0.0.1' on port 2049 or 111"),
         "{error}"
     );
 }
