@@ -29,6 +29,7 @@ use datafusion::{
     prelude::Expr,
 };
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::oracle::{
@@ -54,6 +55,16 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    #[snafu(display(
+        "Failed to connect to the Oracle server within 30 seconds. Check that the server is running and that the connection parameters are correct. For details, visit: https://spiceai.org/docs/components/data-connectors/oracle. Cause: {reason}"
+    ))]
+    ConnectionTimedOut { reason: String },
+
+    #[snafu(display(
+        "No connection to the Oracle server was available within 30 seconds. The server may have stopped answering, or running queries may hold all of the connections. For details, visit: https://spiceai.org/docs/components/data-connectors/oracle"
+    ))]
+    NoConnectionAvailable,
+
     #[snafu(display("Failed to initialize Oracle client: {source}"))]
     OracleInitError { source: oracle::Error },
 
@@ -65,6 +76,11 @@ pub enum Error {
 
     #[snafu(display("Failed to retrieve schema: table '{table}' does not exist"))]
     SchemaRetrievalTableNotFound { table: String },
+
+    #[snafu(display(
+        "Failed to retrieve schema: Spice supports none of the column types of table '{table}' ({data_types}). For the supported types, visit: https://spiceai.org/docs/components/data-connectors/oracle#types"
+    ))]
+    NoSupportedColumns { table: String, data_types: String },
 
     #[snafu(display("Failed to retrieve schema for '{table}': catalogs are not supported"))]
     SchemaRetrievalCatalogsUnsupported { table: String },
@@ -143,7 +159,8 @@ impl OracleTableProvider {
             Some(schema_name) => (
                 "SELECT COLUMN_NAME, DATA_TYPE, DATA_PRECISION, DATA_SCALE \
                     FROM ALL_TAB_COLUMNS \
-                    WHERE TABLE_NAME = :1 AND OWNER = :2"
+                    WHERE TABLE_NAME = :1 AND OWNER = :2 \
+                    ORDER BY COLUMN_ID"
                     .to_string(),
                 vec![table_name.to_string(), schema_name.to_string()],
             ),
@@ -152,7 +169,8 @@ impl OracleTableProvider {
             None => (
                 "SELECT COLUMN_NAME, DATA_TYPE, DATA_PRECISION, DATA_SCALE \
                     FROM ALL_TAB_COLUMNS \
-                    WHERE TABLE_NAME = :1 AND OWNER = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')"
+                    WHERE TABLE_NAME = :1 AND OWNER = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') \
+                    ORDER BY COLUMN_ID"
                     .to_string(),
                 vec![table_name.to_string()],
             ),
@@ -167,7 +185,7 @@ impl OracleTableProvider {
         let pooled = conn.get_owned().await?;
         let table_display = table.to_string();
 
-        let fields = tokio::task::spawn_blocking(move || -> Result<Vec<Field>> {
+        let (fields, unsupported_types) = tokio::task::spawn_blocking(move || -> Result<_> {
             let params: Vec<&dyn oracle::sql_type::ToSql> = params
                 .iter()
                 .map(|s| s as &dyn oracle::sql_type::ToSql)
@@ -178,6 +196,7 @@ impl OracleTableProvider {
                 .context(QuerySnafu)?;
 
             let mut fields = Vec::new();
+            let mut unsupported_types = BTreeSet::new();
 
             for row_result in query_res {
                 let row = row_result.context(QuerySnafu)?;
@@ -193,26 +212,39 @@ impl OracleTableProvider {
                     tracing::warn!(
                         "Column '{column_name}' of dataset {table_display} has unsupported data type '{data_type}' and will be ignored"
                     );
+                    unsupported_types.insert(data_type);
                     continue;
                 };
 
                 fields.push(Field::new(column_name, arrow_data_type, true));
             }
 
-            Ok(fields)
+            Ok((fields, unsupported_types))
         })
         .await
         .context(TaskJoinSnafu)??;
 
         if fields.is_empty() {
-            return Err(Error::SchemaRetrievalTableNotFound {
-                table: table.to_string(),
-            });
+            return Err(no_columns(table, unsupported_types));
         }
 
         tracing::trace!("Retrieved dataset {table} schema: {fields:?}");
 
         Ok(Arc::new(Schema::new(fields)))
+    }
+}
+
+/// A table without a usable column: one Oracle does not list, or one whose types are all
+/// unsupported.
+fn no_columns(table: &TableReference, unsupported_types: BTreeSet<String>) -> Error {
+    if unsupported_types.is_empty() {
+        return Error::SchemaRetrievalTableNotFound {
+            table: table.to_string(),
+        };
+    }
+    Error::NoSupportedColumns {
+        table: table.to_string(),
+        data_types: Vec::from_iter(unsupported_types).join(", "),
     }
 }
 

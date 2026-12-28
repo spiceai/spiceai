@@ -27,6 +27,7 @@ use crate::utils::{
     register_test_connectors, runtime_ready_check, test_request_context, verify_env_secret_exists,
 };
 
+mod catalog;
 pub mod common;
 
 use super::*;

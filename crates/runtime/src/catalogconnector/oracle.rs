@@ -44,10 +44,19 @@ const DEFAULT_WALLET_PATH: &str = ".oracle";
 
 #[derive(Debug, Snafu)]
 pub enum Error {
-    #[snafu(display("Missing required parameter: '{parameter}'. Specify a value."))]
+    #[snafu(display(
+        "Missing required parameter: `{parameter}`. Specify a value. For details, visit: https://spiceai.org/docs/components/catalogs/oracle#params"
+    ))]
     MissingParameter { parameter: String },
 
-    #[snafu(display("Invalid port value: {port}"))]
+    #[snafu(display(
+        "Missing required parameter: `oracle_host`. Set it, or set `oracle_connection_string` instead. For details, visit: https://spiceai.org/docs/components/catalogs/oracle#params"
+    ))]
+    MissingHost,
+
+    #[snafu(display(
+        "Invalid value '{port}' for `oracle_port`. Specify a port number from 1 to 65535. For details, visit: https://spiceai.org/docs/components/catalogs/oracle#params"
+    ))]
     FailedToParsePort { port: String },
 
     #[snafu(display("Failed to create Oracle wallet directory: {path}. {source}"))]
@@ -121,10 +130,7 @@ impl OracleCatalog {
             ));
         }
 
-        let host = params
-            .get("host")
-            .expose()
-            .ok_or_else(|p| MissingParameterSnafu { parameter: p.0 }.build())?;
+        let host = params.get("host").expose().ok().context(MissingHostSnafu)?;
 
         let mut builder = OracleDirectConnectionParamsBuilder::new(host, username, password);
 
@@ -304,7 +310,9 @@ mod tests {
         );
         assert_eq!(
             err.to_string(),
-            format!("Missing required parameter: '{expected}'. Specify a value.")
+            format!(
+                "Missing required parameter: `{expected}`. Specify a value. For details, visit: https://spiceai.org/docs/components/catalogs/oracle#params"
+            )
         );
     }
 
@@ -323,7 +331,12 @@ mod tests {
     #[test]
     fn test_build_connection_params_missing_host() {
         let params = make_params(vec![("username", "admin"), ("password", "pass")]);
-        expect_missing_parameter(&params, "oracle_host");
+        assert_eq!(
+            OracleCatalog::build_connection_params(&params)
+                .expect_err("a catalog without a host or a connection string should be rejected")
+                .to_string(),
+            "Missing required parameter: `oracle_host`. Set it, or set `oracle_connection_string` instead. For details, visit: https://spiceai.org/docs/components/catalogs/oracle#params"
+        );
     }
 
     #[test]
@@ -340,6 +353,9 @@ mod tests {
             matches!(&err, Error::FailedToParsePort { port } if port == "not_a_number"),
             "expected FailedToParsePort for 'not_a_number', got {err:?}"
         );
-        assert_eq!(err.to_string(), "Invalid port value: not_a_number");
+        assert_eq!(
+            err.to_string(),
+            "Invalid value 'not_a_number' for `oracle_port`. Specify a port number from 1 to 65535. For details, visit: https://spiceai.org/docs/components/catalogs/oracle#params"
+        );
     }
 }
