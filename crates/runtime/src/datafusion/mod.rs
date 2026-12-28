@@ -1392,6 +1392,7 @@ mod bootstrap_generation_tests {
                     generation: Some(generation),
                     revoked: false,
                 }),
+                claim: false,
             })),
             unowned: BootstrapStatus::None,
         }

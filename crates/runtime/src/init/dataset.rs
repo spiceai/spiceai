@@ -2433,7 +2433,8 @@ impl Runtime {
             if !dataset.is_accelerated() && !edited {
                 continue;
             }
-            let app = loaded_from.filter(|_| !edited).unwrap_or(app);
+            // Still the old one after an edit, until a table of the edit's replaces it.
+            let app = loaded_from.unwrap_or(app);
             // A dataset the reload could not reopen is loaded again as an added
             // one is, retrying, rather than wait for another change of writer
             // that may never come.
