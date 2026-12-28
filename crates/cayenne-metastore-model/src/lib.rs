@@ -139,12 +139,11 @@ const RULE_NOT_REQUIRED: [&str; 20] = [
 ];
 
 /// Runs that check a property stronger than the design guarantees, and fail it.
-const STRONGER_PROPERTIES: [&str; 5] = [
+const STRONGER_PROPERTIES: [&str; 4] = [
     "replicas-readers-adoption-all-present",
     "replicated-copy-adoption-all-present",
     "replicated-copy-every-final-head",
     "retention-deadline-all-present",
-    "compaction-handout-work-no-claims",
 ];
 
 /// Runs that model the current code and reproduce a known defect in it.
@@ -3175,62 +3174,97 @@ fn concurrent_maintenance_runs() -> Vec<Run> {
             1,
             "I9 position delete exact target",
         ),
-        ("compaction-handout", "compaction-handout", "base", 4, ""),
+        ("compaction-handout", "compaction-handout", "base", 5, ""),
+        (
+            "compaction-handout-reached",
+            "compaction-handout",
+            "reached",
+            2,
+            "",
+        ),
+        (
+            "compaction-handout-keyed-reached",
+            "compaction-handout",
+            "keyed-reached",
+            2,
+            "",
+        ),
         (
             "compaction-handout-no-claims",
             "compaction-handout",
             "no-claims",
-            4,
+            5,
             "",
         ),
         (
             "compaction-handout-work",
             "compaction-handout",
             "work",
-            4,
+            5,
             "",
         ),
         (
             "compaction-handout-work-no-claims",
             "compaction-handout",
             "work-no-claims",
-            4,
+            5,
             "no swap loses its inputs to another without a fault",
         ),
         (
             "compaction-handout-no-input-guard",
             "compaction-handout",
             "no-input-guard",
-            4,
+            5,
             "the visible rows equal the serial history's",
         ),
         (
             "compaction-handout-no-applied-deletes-guard",
             "compaction-handout",
             "no-applied-deletes-guard",
-            4,
+            5,
             "the visible rows equal the serial history's",
         ),
         (
             "compaction-handout-sweep-ignores-hold",
             "compaction-handout",
             "sweep-ignores-hold",
-            4,
+            5,
             "every live file's object exists",
         ),
         (
-            "compaction-handout-delete-on-no-answer",
+            "compaction-handout-holds-retired-output",
             "compaction-handout",
-            "delete-on-no-answer",
-            4,
+            "holds-retired-output",
+            5,
             "every live file's object exists",
         ),
         (
-            "compaction-handout-resend-refused",
+            "compaction-handout-sweep-deletes-directly",
             "compaction-handout",
-            "resend-refused",
-            4,
+            "sweep-deletes-directly",
+            5,
             "every live file's object exists",
+        ),
+        (
+            "compaction-handout-delete-on-refusal",
+            "compaction-handout",
+            "delete-on-refusal",
+            5,
+            "every live file's object exists",
+        ),
+        (
+            "compaction-handout-keyed",
+            "compaction-handout",
+            "keyed",
+            5,
+            "",
+        ),
+        (
+            "compaction-handout-keyed-reads-buffered",
+            "compaction-handout",
+            "keyed-reads-buffered",
+            5,
+            "the visible rows equal the serial history's",
         ),
         ("replace-in-place", "replace-in-place", "base", 1, ""),
         (
@@ -4670,7 +4704,12 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
         && *expectation == Expectation::Sometimes;
     let standby_required = matches!(
         run.family,
-        "standby" | "object-names" | "reads" | "data-files" | "unknown-outcome"
+        "compaction-handout"
+            | "standby"
+            | "object-names"
+            | "reads"
+            | "data-files"
+            | "unknown-outcome"
     ) && run.failure.is_empty()
         && *expectation == Expectation::Sometimes;
     let promotion_required = run.family == "cold-promotion"

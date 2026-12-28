@@ -744,21 +744,28 @@ Findings and limits:
 ## Compactions handed out by the publisher
 
 `compaction-handout` checks a proposal the engine does not implement: the
-publisher hands files to two workers, claims them in its own memory, and commits
-the swaps they send back under the `ReplaceFiles` guards. `bound` is the number
-of disturbances on one path, chosen from an append, a position delete, a full
-rewrite, a claim's expiry, a worker's crash, a takeover and second sends.
+publisher hands files of the current snapshot to other instances, claims them in
+its own memory, and commits the swaps they send back under the `ReplaceFiles`
+guards. It has four files at the start, two workers and two hand-outs. `bound` is
+the number of disturbances on one path: at most one append, one full rewrite, one
+expiry, one crash and one takeover, two deletes, and one second send per
+hand-out. It checks safety only: no run shows that a backlog drains. It has no
+merges of protected snapshots and no bake.
 
-| Run | Removes | Fails |
+| Run | Changes | Fails |
 |---|---|---|
-| `compaction-handout-no-claims` | The claims | Nothing: the guards alone keep the rows |
-| `compaction-handout-work` | Nothing; adds that no swap loses its inputs to another without a fault | Nothing |
-| `compaction-handout-work-no-claims` | The claims, with that property | That property: two workers merge the same files and one merge is wasted |
-| `compaction-handout-no-input-guard` | The commit's check that every input is live | A row is visible twice, or comes back |
-| `compaction-handout-no-applied-deletes-guard` | The commit's check of the deletion vectors the output applied | A deleted row comes back |
-| `compaction-handout-sweep-ignores-hold` | The orphan sweep's respect for a received swap's output | A live file's object is gone |
-| `compaction-handout-delete-on-no-answer` | A worker keeping its output while the outcome is unknown | A live file's object is gone |
-| `compaction-handout-resend-refused` | Answering a swap that already landed as committed | A live file's object is gone |
+| `compaction-handout-keyed` | Deletes name keys and are buffered before they commit | Nothing |
+| `compaction-handout-reached`, `compaction-handout-keyed-reached` | Record what each path went through; every witness must be reached | Nothing |
+| `compaction-handout-no-claims` | No claims | Nothing: the guards alone keep the rows |
+| `compaction-handout-work` | Adds that no swap loses its inputs to another without a fault | Nothing |
+| `compaction-handout-work-no-claims` | The same, without claims | That property: two workers merge the same files |
+| `compaction-handout-no-input-guard` | The commit does not check that every input is live | A row is visible twice, or comes back |
+| `compaction-handout-no-applied-deletes-guard` | The commit does not compare the deletion vectors the output applied | A deleted row comes back |
+| `compaction-handout-sweep-ignores-hold` | The orphan sweep retires a received swap's output | A live file's object is gone |
+| `compaction-handout-holds-retired-output` | The publisher takes a swap whose output the sweep already retired | A live file's object is gone |
+| `compaction-handout-sweep-deletes-directly` | The orphan sweep deletes with no record in the log | A live file's object is gone |
+| `compaction-handout-delete-on-refusal` | A worker deletes its output when a swap is refused | A live file's object is gone |
+| `compaction-handout-keyed-reads-buffered` | A worker applies a delete that is not committed | A row is lost when the delete is dropped |
 
 ## Checkpoint packs
 
