@@ -775,12 +775,14 @@ async fn an_append_dropped_while_queued_is_never_written() {
 /// A partitioned dataset in the object-native metastore is one table whose
 /// files each hold one key, so its appends are written together like an
 /// unpartitioned dataset's. Appends that share a key keep the last-queued copy
-/// of it, as the same appends written one after another do, though the key's
-/// row moves to another partition: here every append writes its own `value`,
-/// the partition key.
+/// of it, as the same appends written one after another do. In `tagged` the
+/// key's row moves to another partition: every append writes its own `value`,
+/// the partition key. In `ranged` it stays in its partition, a range of `id`, as
+/// a range of an epoch column is.
 #[cfg(not(windows))]
 #[tokio::test]
 async fn appends_to_a_partitioned_one_table_dataset_are_written_together() {
+    const RANGE_OF_ID: &str = "id / 100";
     let _tracing = init_tracing(Some("integration=debug,info"));
     let dir = tempfile::tempdir().expect("temp dir");
     register_test_connectors().await;
@@ -789,12 +791,12 @@ async fn appends_to_a_partitioned_one_table_dataset_are_written_together() {
         vec![
             make_partitioned_dataset("tagged", dir.path(), true, "value"),
             make_partitioned_dataset("tagged_serial", dir.path(), true, "value"),
+            make_partitioned_dataset("ranged", dir.path(), true, RANGE_OF_ID),
+            make_partitioned_dataset("ranged_serial", dir.path(), true, RANGE_OF_ID),
             make_partitioned_dataset("tagged_unkeyed", dir.path(), false, "value"),
         ],
     )
     .await;
-    let coalesced = TableReference::bare("tagged");
-    let serial = TableReference::bare("tagged_serial");
 
     // As in `later_queued_append_wins_each_key_it_shares_with_an_earlier_one`:
     // the first append is written alone, the other three together.
@@ -805,25 +807,6 @@ async fn appends_to_a_partitioned_one_table_dataset_are_written_together() {
         rows_of(600..=650, 3),
         [rows_of(1..=50, 4), vec![(700, 70), (700, 71)]].concat(),
     ];
-    for table in [&coalesced, &serial] {
-        append(&rt, table, &seed).await.expect("seed");
-    }
-    let (turn, handles) = queue_appends(&rt, &coalesced, appends.clone()).await;
-    for result in release(turn, handles).await {
-        result.expect("queued append");
-    }
-    let (queued, groups, members) = rt.datafusion().append_queue_counts(&coalesced);
-    assert_eq!(
-        (queued, groups, members),
-        (0, 2, 4),
-        "the first append was written alone and the other three together"
-    );
-    // The oracle: the same appends, each written alone, one after another.
-    for rows in &appends {
-        append(&rt, &serial, rows).await.expect("serial append");
-    }
-    let (_, groups, members) = rt.datafusion().append_queue_counts(&serial);
-    assert_eq!(groups, members, "no oracle append shared a write");
     let expected = last_copy_of_each_key(std::iter::once(&seed).chain(&appends));
     assert_eq!(
         expected.len(),
@@ -832,8 +815,33 @@ async fn appends_to_a_partitioned_one_table_dataset_are_written_together() {
     );
     assert_eq!(expected.iter().find(|row| row.0 == 5), Some(&(5, 4)));
     assert_eq!(expected.iter().find(|row| row.0 == 250), Some(&(250, 2)));
-    assert_eq!(stored_rows(&rt, "tagged_serial").await, expected);
-    assert_eq!(stored_rows(&rt, "tagged").await, expected);
+    for (name, serial_name) in [("tagged", "tagged_serial"), ("ranged", "ranged_serial")] {
+        let coalesced = TableReference::bare(name);
+        let serial = TableReference::bare(serial_name);
+        for table in [&coalesced, &serial] {
+            append(&rt, table, &seed).await.expect("seed");
+        }
+        let (turn, handles) = queue_appends(&rt, &coalesced, appends.clone()).await;
+        for result in release(turn, handles).await {
+            result.expect("queued append");
+        }
+        assert_eq!(
+            rt.datafusion().append_queue_counts(&coalesced),
+            (0, 2, 4),
+            "{name}: the first append was written alone and the other three together"
+        );
+        // The oracle: the same appends, each written alone, one after another.
+        for rows in &appends {
+            append(&rt, &serial, rows).await.expect("serial append");
+        }
+        let (_, groups, members) = rt.datafusion().append_queue_counts(&serial);
+        assert_eq!(
+            groups, members,
+            "{serial_name}: no oracle append shared a write"
+        );
+        assert_eq!(stored_rows(&rt, serial_name).await, expected);
+        assert_eq!(stored_rows(&rt, name).await, expected, "{name}");
+    }
     // A filter on the partition key reads the rows of that key.
     let value_two = expected.iter().filter(|row| row.1 == 2).count();
     assert!(
@@ -1113,6 +1121,76 @@ async fn only_a_backlog_the_size_of_a_data_file_is_written_as_one_group() {
             stored_rows(&rt, name).await,
             expected,
             "{name}: every row of every append is stored once"
+        );
+    }
+    rt.shutdown().await;
+}
+
+/// A group of a keyed dataset past what the accelerator stores inline for one
+/// write replaces the stored copy of each key it holds, and an append queued
+/// behind it that sends some of its keys again is written after it: the
+/// last-queued copy of every key is stored once.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_full_keyed_group_keeps_the_last_copy_of_each_key() {
+    const ROWS_EACH: i64 = 8_000;
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    register_test_connectors().await;
+    let rt = start_runtime_with(
+        Some(object_native_runtime(&dir.path().join("state"))),
+        vec![
+            make_partitioned_dataset("replaced", dir.path(), true, "id / 40000"),
+            make_dataset("replaced_whole", dir.path(), true, &[]),
+        ],
+    )
+    .await;
+    // Stored first: every third key.
+    let seed: Rows = (0..24_000).map(|id| (id * 3, 0)).collect();
+    // 72,000 rows of keys no other of these appends holds: 64,000 fill a group,
+    // and the last 8,000 start the next. The tenth append repeats keys of both.
+    let mut appends: Vec<Rows> = (0..9)
+        .map(|append| rows_of((append * ROWS_EACH)..=((append + 1) * ROWS_EACH - 1), 1))
+        .collect();
+    appends.push([rows_of(0..=99, 2), rows_of(71_900..=72_099, 2)].concat());
+    let expected = last_copy_of_each_key(std::iter::once(&seed).chain(&appends));
+    assert_eq!(expected.len(), 72_100);
+    assert_eq!(expected.iter().filter(|row| row.1 == 2).count(), 300);
+    assert_eq!(expected.iter().filter(|row| row.1 == 0).count(), 0);
+    for name in ["replaced", "replaced_whole"] {
+        let table = TableReference::bare(name);
+        append(&rt, &table, &seed).await.expect("seed");
+        let files_before = data_files_under(dir.path());
+        let (turn, handles) = queue_appends(&rt, &table, appends.clone()).await;
+        for result in release(turn, handles).await {
+            result.expect("queued append");
+        }
+        assert_eq!(
+            rt.datafusion().append_queue_counts(&table),
+            (0, 3, 10),
+            "{name}: eight appends fill a group, and the last two share a key"
+        );
+        assert!(
+            data_files_under(dir.path()) > files_before,
+            "{name}: a group past what one write keeps inline is stored as data files"
+        );
+        let counted = run_query(&rt, &format!("SELECT count(*) FROM {name}"))
+            .await
+            .expect("count the rows");
+        assert_eq!(
+            counted[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count column")
+                .values()
+                .to_vec(),
+            vec![72_100],
+            "{name}: the row count leaves out the copies replaced"
+        );
+        assert!(
+            stored_rows(&rt, name).await == expected,
+            "{name}: the last-queued copy of every key is stored once"
         );
     }
     rt.shutdown().await;
@@ -1403,7 +1481,7 @@ async fn appends_to_a_dataset_partitioned_by_any_other_expression_are_written_al
     append(&rt, &table, &seed).await.expect("seed");
     assert!(
         rt.datafusion().hold_append_turn(&table).await.is_none(),
-        "a dataset partitioned by a division writes each append alone"
+        "a dataset partitioned by a division by a column writes each append alone"
     );
 
     let appends = [

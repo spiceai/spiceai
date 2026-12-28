@@ -78,7 +78,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arrow::array::{ArrayRef, RecordBatch};
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow_row::{RowConverter, SortField};
 use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
@@ -109,14 +109,37 @@ const KEY_OVERHEAD: usize = std::mem::size_of::<Box<[u8]>>() + 1;
 ///
 /// A small group is what the accelerator of a dataset whose rows arrive only as
 /// appends keeps inline for one write, to move into data files later, many
-/// writes to a file. Every group of a keyed dataset is small: forming a group
-/// looks up every key of each append in the keys the group already holds, and
-/// adds them, while the queue is locked, and a small group keeps that to a few
-/// milliseconds.
+/// writes to a file.
 const SMALL_GROUP_MAX_ROWS: usize = 32_768;
 
-/// The most bytes one small group writes, as written ([`measure_append`]). A
-/// keyed group's keys are counted in them.
+/// The most rows one group of a dataset with a key writes.
+///
+/// Past what the accelerator keeps inline for one write, a group is stored as
+/// data files, so its rows are written once rather than inline and then again by
+/// the flush. A group no larger than this keeps every write about as long as the
+/// last while appends queue: an append waits for the whole write it is in, so
+/// larger groups, or a wait for a larger backlog, make some appends wait for much
+/// longer than others.
+///
+/// Only rows of [`KEYED_GROUP_MAX_PARTITIONS`] fill it: any other group of a
+/// dataset with a key writes a small group's rows.
+const KEYED_GROUP_MAX_ROWS: usize = 65_536;
+
+/// The most partitions whose rows a group past [`SMALL_GROUP_MAX_ROWS`] holds,
+/// for a dataset with a key: rows arriving now span two as one hour ends and the
+/// next begins. Each partition of a group stored as data files is a file of its
+/// own, so rows spread over more of them, as a backfill's are, would leave many
+/// small files for queries to open and compaction to merge.
+const KEYED_GROUP_MAX_PARTITIONS: usize = 2;
+
+/// The most bytes an encoded partition is kept in to be counted. Partitions are
+/// compared with the queue locked, so an append in one with a longer key, which
+/// only a long string column makes, counts as in more than
+/// [`KEYED_GROUP_MAX_PARTITIONS`].
+const PARTITION_MAX_BYTES: usize = 64;
+
+/// The most bytes one small group, or one group of a dataset with a key, writes,
+/// as written ([`measure_append`]). A keyed group's keys are counted in them.
 const SMALL_GROUP_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// The queued rows from which a dataset with no key writes a large group.
@@ -290,8 +313,9 @@ pub(crate) enum RowKeys {
     /// too large to share a write, or holds rows the accelerator refuses (see
     /// [`measure_append`]), which in a group would fail every member.
     Alone,
-    /// The encoded key of each row.
-    Keyed(HashSet<Box<[u8]>>),
+    /// The encoded key of each row, shared with the job that compares them with
+    /// other appends' ([`AppendQueue::plan`]).
+    Keyed(MemberKeys),
 }
 
 /// An append's keys with its size as written ([`column_bytes`]), which bounds
@@ -299,6 +323,10 @@ pub(crate) enum RowKeys {
 #[derive(Debug)]
 pub(crate) struct MeasuredAppend {
     pub(crate) keys: RowKeys,
+    /// The encoded partitions its rows are in, for a dataset with a key: `None`
+    /// when they are more than [`KEYED_GROUP_MAX_PARTITIONS`] or were not
+    /// counted, and none for a dataset that is not partitioned.
+    pub(crate) partitions: Option<Vec<Box<[u8]>>>,
     pub(crate) bytes: usize,
 }
 
@@ -620,12 +648,12 @@ impl QueuedAppend {
     /// of an outcome its write never sent.
     ///
     /// The append takes the dataset's turn when it comes free, lets the group
-    /// at the head of the queue fill ([`AppendQueue::fill_deadline`]), claims
-    /// it, and hands it with the turn to `write`, which writes the group on a
-    /// task of its own, tells the queue and the members the outcome
-    /// ([`AppendQueue::written`], [`GroupCompletion::complete`]) and releases
-    /// the turn. It does so for each group ahead of its own, until a group
-    /// holds this append.
+    /// at the head of the queue fill ([`AppendQueue::fill_deadline`]), plans and
+    /// claims it ([`AppendQueue::plan`], [`AppendQueue::claim`]), and hands it
+    /// with the turn to `write`, which writes the group on a task of its own,
+    /// tells the queue and the members the outcome ([`AppendQueue::written`],
+    /// [`GroupCompletion::complete`]) and releases the turn. It does so for each
+    /// group ahead of its own, until a group holds this append.
     pub(crate) async fn until_written<W>(
         &mut self,
         mut write: W,
@@ -664,19 +692,21 @@ impl QueuedAppend {
                             () = tokio::time::sleep_until(deadline) => {}
                         }
                     }
-                    // Registered before the claim, so a measurement that lands
+                    // Registered before the plan, so a measurement that lands
                     // between the two still wakes this turn.
                     let changed = queue.changed();
                     tokio::pin!(changed);
                     changed.as_mut().enable();
+                    let plan = queue.plan(self).await;
                     // Claiming the group and handing it to its write happen
                     // with no `.await` between them, so a cancelled caller
                     // cannot leave claimed rows unwritten.
-                    match queue.claim(self) {
+                    match plan.and_then(|plan| queue.claim(&plan)) {
                         Some(group) => write(group, held),
                         // The append at the head is still being measured, and
-                        // nothing may be written before it: hold the turn until
-                        // it is measured or withdrawn, then claim again.
+                        // nothing may be written before it, or every append
+                        // planned was withdrawn: hold the turn until an append
+                        // is measured or withdrawn, then plan again.
                         None if queue.is_queued(self) => {
                             changed.await;
                             turn = Some(held);
@@ -876,26 +906,30 @@ impl AppendQueue {
     /// Until when the holder of the turn waits before it claims a group, for
     /// the group to fill, or `None` to claim now: when the last write asked for
     /// no wait ([`Self::written`]), when the appends it waited for are queued
-    /// and measured, when the queued appends already fill a small group, or
-    /// when the wait is over. A holder that gets a deadline waits for it or for
+    /// and measured, when the queued appends already fill a group that is not
+    /// large ([`GroupPartitions::max_rows`], [`SMALL_GROUP_MAX_BYTES`]), or when
+    /// the wait is over. A holder that gets a deadline waits for it or for
     /// [`Self::changed`], whichever is first, and asks again.
     pub(crate) fn fill_deadline(&self) -> Option<tokio::time::Instant> {
-        let (measured, rows) = {
+        let (measured, full) = {
             let pending = self.pending.lock();
-            let (mut measured, mut rows) = (0_usize, 0_usize);
+            let (mut measured, mut rows, mut bytes) = (0_usize, 0_usize, 0_usize);
+            let mut partitions = GroupPartitions::default();
             for append in &pending.appends {
-                if append.measured.is_some() {
+                if let Some(append_measured) = &append.measured {
                     measured += 1;
                     rows = rows.saturating_add(append.rows);
+                    bytes = bytes.saturating_add(append_measured.bytes);
+                    partitions.add(append_measured);
                 }
             }
-            (measured, rows)
+            let full = rows >= partitions.max_rows() || bytes >= SMALL_GROUP_MAX_BYTES;
+            (measured, full)
         };
         let mut fill = self.fill.lock();
         let last = fill.last.as_mut()?;
         let deadline = last.deadline?;
-        let filled =
-            measured >= last.queued.saturating_add(last.answered) || rows >= SMALL_GROUP_MAX_ROWS;
+        let filled = measured >= last.queued.saturating_add(last.answered) || full;
         if !filled && tokio::time::Instant::now() < deadline {
             return Some(deadline);
         }
@@ -985,107 +1019,134 @@ impl AppendQueue {
         self.changed.notified()
     }
 
-    /// Claim the group at the head of the queue for an append that holds the
-    /// dataset's turn while `queued` is still waiting, or `None` when a group has
-    /// already claimed `queued`.
+    /// Choose the group at the head of the queue, for an append that holds the
+    /// dataset's turn while `queued` waits: the appends [`Self::claim`] then
+    /// takes. `None` when a group has already claimed `queued`, or while the
+    /// head is still being measured, which `queued` still being queued
+    /// ([`Self::is_queued`]) tells apart.
     ///
     /// The group takes appends from the head while they go to the head's
     /// provider with the head's schema, share no key value with an append already
-    /// taken, and fit the group's bounds. Those are a large group's when the
-    /// head has no key and the appends it could take are a backlog the size of
-    /// a data file ([`LARGE_GROUP_MIN_ROWS`]), and a small group's otherwise.
-    /// It always takes the head, and it may
-    /// stop before `queued`, which then waits for a later group. It takes
-    /// nothing while the head is still being measured, and stops before a
-    /// member that is, so appends are written in the order they were queued:
-    /// `None` with `queued` still queued ([`Self::is_queued`]) means the head
-    /// is still being measured.
-    pub(crate) fn claim(&self, queued: &QueuedAppend) -> Option<AppendGroup> {
-        let taken = {
-            let mut pending = self.pending.lock();
-            if !pending.appends.iter().any(|append| append.id == queued.id) {
-                return None;
-            }
-            let MeasuredAppend {
-                keys: mut group_keys,
-                mut bytes,
-            } = pending
-                .appends
-                .front_mut()
-                .and_then(|head| head.measured.take())?;
-            let head = pending.appends.pop_front()?;
-            let mut rows = head.rows;
-            let provider = Arc::clone(&head.provider);
-            let schema = Arc::clone(&head.schema);
-            // Whether the appends this group could take are a backlog the size
-            // of a data file. The count stops once they are.
-            let file_sized = |rows: usize, bytes: usize| {
-                rows >= LARGE_GROUP_MIN_ROWS || bytes >= LARGE_GROUP_MIN_BYTES
-            };
-            let large = matches!(group_keys, RowKeys::Unkeyed) && {
-                let (mut backlog_rows, mut backlog_bytes) = (rows, bytes);
-                for next in &pending.appends {
-                    if file_sized(backlog_rows, backlog_bytes) {
-                        break;
-                    }
-                    let Some(next_measured) = next.measured.as_ref() else {
-                        break;
-                    };
-                    let joins = matches!(next_measured.keys, RowKeys::Unkeyed)
-                        && same_provider(&provider, &next.provider)
-                        && (Arc::ptr_eq(&schema, &next.schema) || schema == next.schema);
-                    if !joins {
-                        break;
-                    }
-                    backlog_rows = backlog_rows.saturating_add(next.rows);
-                    backlog_bytes = backlog_bytes.saturating_add(next_measured.bytes);
-                }
-                file_sized(backlog_rows, backlog_bytes)
-            };
-            let (max_rows, max_bytes) = if large {
-                (LARGE_GROUP_MAX_ROWS, self.large_group_max_bytes)
-            } else {
-                (SMALL_GROUP_MAX_ROWS, SMALL_GROUP_MAX_BYTES)
-            };
-            let mut taken = vec![head];
-            while let Some(next) = pending.appends.front() {
-                let Some(next_measured) = next.measured.as_ref() else {
-                    break;
-                };
-                let fits = rows.saturating_add(next.rows) <= max_rows
-                    && bytes.saturating_add(next_measured.bytes) <= max_bytes;
-                let same_table = same_provider(&provider, &next.provider)
-                    && (Arc::ptr_eq(&schema, &next.schema) || schema == next.schema);
-                let disjoint = match (&group_keys, &next_measured.keys) {
-                    (RowKeys::Keyed(group), RowKeys::Keyed(keys)) => {
-                        keys.iter().all(|key| !group.contains(key))
-                    }
-                    (RowKeys::Unkeyed, RowKeys::Unkeyed) => true,
-                    // An append written alone shares a group with none, and one
-                    // table's other appends are all keyed or all not.
-                    _ => false,
-                };
-                if !fits || !same_table || !disjoint {
-                    break;
-                }
-                let Some(mut next) = pending.appends.pop_front() else {
-                    break;
-                };
-                rows = rows.saturating_add(next.rows);
-                if let Some(MeasuredAppend {
-                    keys,
-                    bytes: next_bytes,
-                }) = next.measured.take()
-                {
-                    bytes = bytes.saturating_add(next_bytes);
-                    if let (RowKeys::Keyed(group), RowKeys::Keyed(keys)) = (&mut group_keys, keys) {
-                        group.extend(keys);
-                    }
-                }
-                taken.push(next);
-            }
-            taken
+    /// taken, and fit the group's bounds. With a key those are
+    /// [`KEYED_GROUP_MAX_ROWS`], or a small group's rows once the group is in more
+    /// than [`KEYED_GROUP_MAX_PARTITIONS`], and a small group's bytes. Without one
+    /// they are a large group's when the appends it could take are a backlog the
+    /// size of a data file ([`LARGE_GROUP_MIN_ROWS`]), and a small group's
+    /// otherwise. It always takes the head, and it may stop before `queued`, which
+    /// then waits for a later group. It stops before an append still being
+    /// measured, so appends are written in the order they were queued.
+    ///
+    /// Keys are compared on the CPU pool with the queue unlocked, because that
+    /// takes milliseconds and appends keep queueing meanwhile. Only the holder of
+    /// the turn claims appends, so a planned append leaves the queue before the
+    /// claim only when it is withdrawn.
+    pub(crate) async fn plan(&self, queued: &QueuedAppend) -> Option<GroupPlan> {
+        let (mut ids, keys) = self.candidates(queued)?;
+        if keys.len() > 1 {
+            // A job that failed leaves the head alone, which shares no key.
+            ids.truncate(
+                on_cpu_pool(move || members_sharing_no_key(&keys))
+                    .await
+                    .unwrap_or(1),
+            );
+        }
+        Some(GroupPlan(ids))
+    }
+
+    /// The appends the group at the head of the queue may take, before their
+    /// keys are compared: their ids and, for a dataset with a key, their keys,
+    /// in queue order. `None` as for [`Self::plan`].
+    fn candidates(&self, queued: &QueuedAppend) -> Option<(Vec<u64>, Vec<MemberKeys>)> {
+        let pending = self.pending.lock();
+        if !pending.appends.iter().any(|append| append.id == queued.id) {
+            return None;
+        }
+        let head = pending.appends.front()?;
+        let head_measured = head.measured.as_ref()?;
+        // The measured appends that may share a write with the head, from it on.
+        let joinable = || {
+            pending.appends.iter().map_while(|next| {
+                let measured = next.measured.as_ref()?;
+                let joins = next.id == head.id
+                    || matches!(
+                        (&head_measured.keys, &measured.keys),
+                        (RowKeys::Keyed(_), RowKeys::Keyed(_))
+                            | (RowKeys::Unkeyed, RowKeys::Unkeyed)
+                    ) && same_provider(&head.provider, &next.provider)
+                        && (Arc::ptr_eq(&head.schema, &next.schema) || head.schema == next.schema);
+                joins.then_some((next, measured))
+            })
         };
+        // Whether they are a backlog the size of a data file. The count stops
+        // once they are.
+        let file_sized = || {
+            let (mut rows, mut bytes) = (0_usize, 0_usize);
+            joinable().any(|(next, measured)| {
+                rows = rows.saturating_add(next.rows);
+                bytes = bytes.saturating_add(measured.bytes);
+                rows >= LARGE_GROUP_MIN_ROWS || bytes >= LARGE_GROUP_MIN_BYTES
+            })
+        };
+        let large = matches!(head_measured.keys, RowKeys::Unkeyed) && file_sized();
+        let max_bytes = if large {
+            self.large_group_max_bytes
+        } else {
+            SMALL_GROUP_MAX_BYTES
+        };
+        let (mut rows, mut bytes) = (0_usize, 0_usize);
+        let mut ids = Vec::new();
+        let mut keys = Vec::new();
+        let mut partitions = GroupPartitions::default();
+        for (next, measured) in joinable() {
+            rows = rows.saturating_add(next.rows);
+            bytes = bytes.saturating_add(measured.bytes);
+            partitions.add(measured);
+            let max_rows = if large {
+                LARGE_GROUP_MAX_ROWS
+            } else {
+                partitions.max_rows()
+            };
+            if !ids.is_empty() && (rows > max_rows || bytes > max_bytes) {
+                break;
+            }
+            ids.push(next.id);
+            if let RowKeys::Keyed(member) = &measured.keys {
+                keys.push(Arc::clone(member));
+            }
+        }
+        Some((ids, keys))
+    }
+
+    /// Claim the appends of `plan` still queued, for the append that planned it
+    /// and still holds the dataset's turn, or `None` when all were withdrawn.
+    pub(crate) fn claim(&self, plan: &GroupPlan) -> Option<AppendGroup> {
+        let mut taken = Vec::new();
+        let mut keys = Vec::new();
+        {
+            let mut pending = self.pending.lock();
+            for id in &plan.0 {
+                // Appends stay in the order planned, less those withdrawn.
+                let Some(mut append) = pending.appends.pop_front_if(|append| append.id == *id)
+                else {
+                    continue;
+                };
+                if let Some(MeasuredAppend {
+                    keys: RowKeys::Keyed(member),
+                    ..
+                }) = append.measured.take()
+                {
+                    keys.push(member);
+                }
+                taken.push(append);
+            }
+        }
+        if taken.is_empty() {
+            return None;
+        }
+        if !keys.is_empty() {
+            // Freeing the keys takes a call for each.
+            rayon::spawn(move || drop(keys));
+        }
 
         self.groups.fetch_add(1, Ordering::Relaxed);
         self.members
@@ -1157,6 +1218,76 @@ impl AppendQueue {
     }
 }
 
+/// The encoded keys of one append's rows.
+type MemberKeys = Arc<HashSet<Box<[u8]>>>;
+
+/// The ids of the appends in the group [`AppendQueue::plan`] chose, in queue
+/// order.
+pub(crate) struct GroupPlan(Vec<u64>);
+
+/// The partitions of the appends added so far, or `None` once those are more
+/// than [`KEYED_GROUP_MAX_PARTITIONS`] or were not counted for one of them, as
+/// they are not for a dataset with no key.
+struct GroupPartitions<'a>(Option<HashSet<&'a [u8]>>);
+
+impl Default for GroupPartitions<'_> {
+    fn default() -> Self {
+        Self(Some(HashSet::new()))
+    }
+}
+
+impl<'a> GroupPartitions<'a> {
+    fn add(&mut self, append: &'a MeasuredAppend) {
+        self.0 = self
+            .0
+            .take()
+            .zip(append.partitions.as_ref())
+            .map(|(mut held, more)| {
+                held.extend(more.iter().map(|partition| &**partition));
+                held
+            })
+            .filter(|held| held.len() <= KEYED_GROUP_MAX_PARTITIONS);
+    }
+
+    /// The most rows a group of the appends added writes, unless it is large.
+    fn max_rows(&self) -> usize {
+        if self.0.is_some() {
+            KEYED_GROUP_MAX_ROWS
+        } else {
+            SMALL_GROUP_MAX_ROWS
+        }
+    }
+}
+
+/// How many of `members`, from the first, share no key with one before them.
+/// The first shares none, so it is at least one.
+fn members_sharing_no_key(members: &[MemberKeys]) -> usize {
+    let mut held: HashSet<&[u8]> =
+        HashSet::with_capacity(members.iter().map(|keys| keys.len()).sum());
+    for (position, keys) in members.iter().enumerate() {
+        // Each append's own keys are distinct, so one already held is another's.
+        if !keys.iter().all(|key| held.insert(key)) {
+            return position.max(1);
+        }
+    }
+    members.len()
+}
+
+/// `work`'s result, run on the CPU pool, or `None` when it panicked. It does not
+/// run once the caller is gone.
+async fn on_cpu_pool<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (send, receive) = oneshot::channel();
+    rayon::spawn(move || {
+        if send.is_closed() {
+            return;
+        }
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        // The receiver is gone only when the caller was cancelled.
+        let _ = send.send(done.ok());
+    });
+    receive.await.ok().flatten()
+}
+
 /// Whether two handles name the same provider.
 fn same_provider(a: &Arc<dyn TableProvider>, b: &Arc<dyn TableProvider>) -> bool {
     std::ptr::eq(Arc::as_ptr(a).cast::<()>(), Arc::as_ptr(b).cast::<()>())
@@ -1180,6 +1311,7 @@ pub(crate) fn measure_append(
 ) -> MeasuredAppend {
     let alone = || MeasuredAppend {
         keys: RowKeys::Alone,
+        partitions: None,
         bytes: usize::MAX,
     };
     let rows: usize = data.iter().map(RecordBatch::num_rows).sum();
@@ -1196,12 +1328,14 @@ pub(crate) fn measure_append(
         bytes = bytes.saturating_add(size);
         written.push(batch);
     }
-    let (keys, key_bytes) = member_keys(grouping, &written, MEMBER_MAX_BYTES.saturating_sub(bytes))
-        .unwrap_or((RowKeys::Alone, 0));
-    MeasuredAppend {
-        keys,
-        bytes: bytes.saturating_add(key_bytes),
-    }
+    let mut measured = member_keys(grouping, &written, MEMBER_MAX_BYTES.saturating_sub(bytes))
+        .unwrap_or(MeasuredAppend {
+            keys: RowKeys::Alone,
+            partitions: None,
+            bytes: 0,
+        });
+    measured.bytes = measured.bytes.saturating_add(bytes);
+    measured
 }
 
 /// The encoded value of `grouping.key` in each row of `data`, to keep appends
@@ -1211,7 +1345,7 @@ pub(crate) fn measure_append(
 /// its share of a group: a batch does not convert to `table`, the schema the
 /// accelerator converts every batch it writes to ([`as_written`]); a column of
 /// `grouping.non_null` is missing or holds a null, which the accelerator
-/// refuses; the partition key fails on a row ([`computes_partition_key`]); or a
+/// refuses; the partition key fails on a row ([`partition_values`]); or a
 /// key column is dictionary-encoded, whose values encoding the key copies once
 /// per row, past what [`column_bytes`] counts; or its keys pass `budget`. The
 /// keys are read from the rows as written, with the bytes the queue keeps for
@@ -1222,12 +1356,21 @@ fn member_keys(
     grouping: &AppendGrouping,
     data: &[RecordBatch],
     budget: usize,
-) -> Option<(RowKeys, usize)> {
+) -> Option<MeasuredAppend> {
+    let unkeyed = MeasuredAppend {
+        keys: RowKeys::Unkeyed,
+        partitions: None,
+        bytes: 0,
+    };
     let Some(schema) = data.first().map(RecordBatch::schema) else {
         return Some(if grouping.key.is_empty() {
-            (RowKeys::Unkeyed, 0)
+            unkeyed
         } else {
-            (RowKeys::Keyed(HashSet::new()), 0)
+            MeasuredAppend {
+                keys: RowKeys::Keyed(Arc::default()),
+                partitions: Some(Vec::new()),
+                bytes: 0,
+            }
         });
     };
     let schema = &schema;
@@ -1246,11 +1389,9 @@ fn member_keys(
     }) {
         return None;
     }
-    if !computes_partition_key(&grouping.partition_key, schema, data) {
-        return None;
-    }
+    let partition_values = partition_values(&grouping.partition_key, schema, data)?;
     if grouping.key.is_empty() {
-        return Some((RowKeys::Unkeyed, 0));
+        return Some(unkeyed);
     }
     let indices = grouping
         .key
@@ -1299,7 +1440,57 @@ fn member_keys(
             start += len;
         }
     }
-    Some((RowKeys::Keyed(keys), budget.saturating_sub(left)))
+    Some(MeasuredAppend {
+        keys: RowKeys::Keyed(Arc::new(keys)),
+        partitions: few_partitions(&partition_values),
+        bytes: budget.saturating_sub(left),
+    })
+}
+
+/// The distinct rows of `batches`, each batch's partition key columns, encoded,
+/// or `None` when they are more than [`KEYED_GROUP_MAX_PARTITIONS`], one is
+/// longer than [`PARTITION_MAX_BYTES`], or they hold a dictionary, which
+/// encoding would copy once per row. Counting stops at the first such row, so an
+/// append of many partitions costs one chunk.
+fn few_partitions(batches: &[Vec<ArrayRef>]) -> Option<Vec<Box<[u8]>>> {
+    let mut found: Vec<Box<[u8]>> = Vec::new();
+    let Some(first) = batches.first().filter(|columns| !columns.is_empty()) else {
+        return Some(found);
+    };
+    if first
+        .iter()
+        .any(|column| matches!(column.data_type(), DataType::Dictionary(_, _)))
+    {
+        return None;
+    }
+    let converter = RowConverter::new(
+        first
+            .iter()
+            .map(|column| SortField::new(column.data_type().clone()))
+            .collect(),
+    )
+    .ok()?;
+    for columns in batches {
+        let len = columns.first().map_or(0, |column| column.len());
+        for start in (0..len).step_by(KEY_CHUNK_ROWS) {
+            let chunk: Vec<ArrayRef> = columns
+                .iter()
+                .map(|column| column.slice(start, KEY_CHUNK_ROWS.min(len - start)))
+                .collect();
+            for row in &converter.convert_columns(&chunk).ok()? {
+                if found.iter().any(|partition| **partition == *row.as_ref()) {
+                    continue;
+                }
+                if found.len() == KEYED_GROUP_MAX_PARTITIONS
+                    || row.as_ref().len() > PARTITION_MAX_BYTES
+                {
+                    return None;
+                }
+                found.push(row.as_ref().into());
+            }
+        }
+    }
+    Some(found)
 }
 
 /// The bytes a column brings to a group, as the accelerator writes them: its
@@ -1587,15 +1778,17 @@ fn same_layout_family(a: &arrow::datatypes::DataType, b: &arrow::datatypes::Data
 /// the append joins it: a key whose value for a row is no larger than a fixed
 /// width or the row's own value, so computing it on the caller is cheap and
 /// bounded. That is a column, `date_trunc` with a literal unit over a
-/// timestamp, or `bucket` with a literal count, of such a key. Any other
-/// expression, such as one whose output can grow past its input or whose result
-/// depends on its input's type rather than its value, is not computed there.
+/// timestamp, `bucket` with a literal count, or an integer divided by a positive
+/// integer constant, as an epoch column divided into hours is, of such a key.
+/// Any other expression, such as one whose output can grow past its input or
+/// whose result depends on its input's type rather than its value, is not
+/// computed there.
 pub(crate) fn partition_key_is_bounded(
     expr: &datafusion::logical_expr::Expr,
     schema: &datafusion::common::DFSchema,
 ) -> bool {
     use datafusion::common::ScalarValue;
-    use datafusion::logical_expr::{Expr, ExprSchemable};
+    use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, Operator};
     match expr {
         Expr::Column(_) => true,
         Expr::Alias(alias) => partition_key_is_bounded(&alias.expr, schema),
@@ -1618,45 +1811,66 @@ pub(crate) fn partition_key_is_bounded(
             }
             _ => false,
         },
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            *op == Operator::Divide
+                && left
+                    .get_type(schema)
+                    .is_ok_and(|data_type| data_type.is_integer())
+                && is_positive_integer_constant(right)
+                && partition_key_is_bounded(left, schema)
+        }
         _ => false,
     }
 }
 
-/// Whether every expression of `partition_key` computes a value for every row
-/// of `data`, as the accelerator does for each row it writes: planned over
-/// `schema`, the columns it writes, with the default execution properties, as
-/// the write plans them. One that cannot be planned over them counts as
-/// failing. True when there is no partition key.
-fn computes_partition_key(
+/// Whether `expr` is an integer literal above zero. A `partition_by` constant
+/// cast to a type is one by now: its expression is simplified when it is parsed.
+fn is_positive_integer_constant(expr: &datafusion::logical_expr::Expr) -> bool {
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::Expr;
+    matches!(expr, Expr::Literal(value, _)
+        if value.data_type().is_integer()
+            && !value.is_null()
+            && ScalarValue::new_zero(&value.data_type()).is_ok_and(|zero| *value > zero))
+}
+
+/// The columns each batch of `data` has for `partition_key`, or `None` when one
+/// of its expressions fails on a row, as it would for the accelerator, which
+/// computes them for each row it writes: planned over `schema`, the columns it
+/// writes, with the default execution properties, as the write plans them. One
+/// that cannot be planned over them counts as failing. Without a partition key,
+/// no columns.
+fn partition_values(
     partition_key: &[datafusion::logical_expr::Expr],
     schema: &SchemaRef,
     data: &[RecordBatch],
-) -> bool {
+) -> Option<Vec<Vec<ArrayRef>>> {
     if partition_key.is_empty() {
-        return true;
+        return Some(Vec::new());
     }
-    let Ok(df_schema) = datafusion::common::DFSchema::try_from(Arc::clone(schema)) else {
-        return false;
-    };
+    let df_schema = datafusion::common::DFSchema::try_from(Arc::clone(schema)).ok()?;
     let props = datafusion::execution::context::ExecutionProps::new();
     let planning =
         datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext::default();
-    let Ok(exprs) = partition_key
+    let exprs = partition_key
         .iter()
         .map(|expr| {
             datafusion::physical_expr::create_physical_expr(expr, &df_schema, &props, &planning)
         })
         .collect::<Result<Vec<_>, _>>()
-    else {
-        return false;
-    };
-    data.iter().all(|batch| {
-        exprs.iter().all(|expr| {
-            expr.evaluate(batch)
-                .and_then(|value| value.into_array(batch.num_rows()))
-                .is_ok()
+        .ok()?;
+    data.iter()
+        .map(|batch| {
+            exprs
+                .iter()
+                .map(|expr| {
+                    expr.evaluate(batch)
+                        .and_then(|value| value.into_array(batch.num_rows()))
+                        .ok()
+                })
+                .collect()
         })
-    })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1672,8 +1886,8 @@ mod tests {
     use datafusion::error::DataFusionError;
 
     use super::{
-        AppendQueue, FreeTurn, InsertFailure, InsertStage, MeasuredAppend, QueuedAppend, RowKeys,
-        large_group_max_bytes, measure_append,
+        AppendGroup, AppendQueue, FreeTurn, InsertFailure, InsertStage, MeasuredAppend,
+        QueuedAppend, RowKeys, large_group_max_bytes, measure_append,
     };
     use crate::accelerated::AppendGrouping;
 
@@ -1703,6 +1917,7 @@ mod tests {
             ),
             Field::new("s", DataType::Utf8, true),
             Field::new("v", DataType::Int64, true),
+            Field::new("TimeUnixNano", DataType::UInt64, false),
         ]))
         .expect("schema");
         let bounded = |sql: &str| {
@@ -1724,11 +1939,19 @@ mod tests {
             "date_trunc('day', at)",
             "bucket(16, s)",
             "bucket(8, date_trunc('day', ts))",
+            "v / 3600000000000",
+            "\"TimeUnixNano\" / CAST(3600000000000 AS BIGINT UNSIGNED)",
+            "bucket(8, v / 24)",
         ] {
             assert!(bounded(sql), "'{sql}' is computed before an append joins");
         }
         for sql in [
             "1000 / v",
+            "v / v",
+            "v / 0",
+            "v / -1",
+            "CAST(s AS BIGINT) / 24",
+            "v * 24",
             "CAST(s AS BIGINT)",
             "repeat(s, 65536)",
             "upper(s)",
@@ -2271,11 +2494,19 @@ mod tests {
         );
     }
 
-    /// Queue `members` appends of `rows` rows and `bytes` bytes each, with no
-    /// key, and return the rows and appends of each group claimed until none
-    /// is left.
+    /// Claim the group at the head of `queue` for `queued`, as the holder of the
+    /// turn does.
+    async fn claim(queue: &AppendQueue, queued: &QueuedAppend) -> Option<AppendGroup> {
+        let plan = queue.plan(queued).await?;
+        queue.claim(&plan)
+    }
+
+    /// Queue `members` appends of `rows` rows and `bytes` bytes each, with a key
+    /// no other holds when `keyed` and no key otherwise, and return the rows and
+    /// appends of each group claimed until none is left.
     async fn groups_of(
         queue: &Arc<AppendQueue>,
+        keyed: bool,
         members: usize,
         rows: usize,
         bytes: usize,
@@ -2284,7 +2515,13 @@ mod tests {
         let member_rows: Vec<(Option<i64>, i64)> = (0..rows).map(|_| (None, 1)).collect();
         let data = Arc::new(vec![batch(&member_rows)]);
         let mut queued = Vec::with_capacity(members);
-        for _ in 0..members {
+        for member in 0..members {
+            let keys = if keyed {
+                let key: Box<[u8]> = member.to_be_bytes().into();
+                RowKeys::Keyed(Arc::new(std::iter::once(key).collect()))
+            } else {
+                RowKeys::Unkeyed
+            };
             let append = queue.reserve(
                 TableReference::bare("t"),
                 Arc::clone(&table),
@@ -2295,7 +2532,8 @@ mod tests {
             queue.fill(
                 &append,
                 MeasuredAppend {
-                    keys: RowKeys::Unkeyed,
+                    keys,
+                    partitions: keyed.then(Vec::new),
                     bytes,
                 },
             );
@@ -2303,7 +2541,7 @@ mod tests {
         }
         let last = queued.last().expect("the last append");
         let mut groups = Vec::new();
-        while let Some(group) = queue.claim(last) {
+        while let Some(group) = claim(&queue, last).await {
             groups.push((group.rows, group.members.len()));
         }
         groups
@@ -2351,7 +2589,7 @@ mod tests {
         ] {
             let queue = Arc::new(AppendQueue::for_host_memory(SIXTEEN_GIB));
             assert_eq!(
-                groups_of(&queue, members, MEMBER_ROWS, bytes).await,
+                groups_of(&queue, false, members, MEMBER_ROWS, bytes).await,
                 expected,
                 "{why}"
             );
@@ -2365,112 +2603,244 @@ mod tests {
         const MEMBER_ROWS: usize = 8_192;
         const MEMBERS_IN_A_FULL_GROUP: usize = 1_048_576 / MEMBER_ROWS;
         let queue = Arc::new(AppendQueue::default());
-        let table = provider();
-        let rows: Vec<(Option<i64>, i64)> = (0..MEMBER_ROWS).map(|_| (None, 1)).collect();
-        let data = Arc::new(vec![batch(&rows)]);
-        let mut queued = Vec::with_capacity(MEMBERS_IN_A_FULL_GROUP + 1);
-        for _ in 0..=MEMBERS_IN_A_FULL_GROUP {
+        assert_eq!(
+            groups_of(&queue, false, MEMBERS_IN_A_FULL_GROUP + 1, MEMBER_ROWS, 1).await,
+            vec![(1_048_576, MEMBERS_IN_A_FULL_GROUP), (MEMBER_ROWS, 1)],
+        );
+    }
+
+    /// A group of a keyed dataset takes queued appends up to 65,536 rows and 64
+    /// MiB as written, however large the backlog and the host's memory: an
+    /// append waits for the whole write it is in, so even writes keep the
+    /// longest wait short.
+    #[tokio::test]
+    async fn a_keyed_group_takes_appends_up_to_its_own_bounds() {
+        const MEMBER_ROWS: usize = 8_192;
+        const MIB: usize = 1024 * 1024;
+        const SIXTEEN_GIB: u64 = 16 * 1024 * 1024 * 1024;
+        for (members, bytes, expected, why) in [
+            (
+                9,
+                1,
+                vec![(65_536, 8), (8_192, 1)],
+                "one append past the row bound",
+            ),
+            (
+                33,
+                1,
+                vec![
+                    (65_536, 8),
+                    (65_536, 8),
+                    (65_536, 8),
+                    (65_536, 8),
+                    (8_192, 1),
+                ],
+                "a backlog past the size of a data file",
+            ),
+            (
+                7,
+                12 * MIB,
+                vec![(40_960, 5), (16_384, 2)],
+                "60 MiB fit the byte bound and 72 MiB do not",
+            ),
+        ] {
+            let queue = Arc::new(AppendQueue::for_host_memory(SIXTEEN_GIB));
+            assert_eq!(
+                groups_of(&queue, true, members, MEMBER_ROWS, bytes).await,
+                expected,
+                "{why}"
+            );
+        }
+    }
+
+    /// Queue `count` appends keyed by `id` to a table partitioned by
+    /// `partition_by`, the `first` with the ids from 8,192 times it, and each
+    /// with the 8,192 ids after the one before it.
+    async fn enqueue_partitioned(
+        queue: &Arc<AppendQueue>,
+        table: &Arc<dyn TableProvider>,
+        partition_by: &str,
+        first: i64,
+        count: i64,
+    ) -> Vec<QueuedAppend> {
+        const ROWS: i64 = 8_192;
+        let partition = runtime_table_partition::expression::partition_by_expressions(
+            &[spicepod::partitioning::PartitionedBy {
+                name: "key".to_string(),
+                expression: partition_by.to_string(),
+            }],
+            &datafusion::prelude::SessionContext::new(),
+            &datafusion::common::DFSchema::try_from(schema()).expect("schema"),
+        )
+        .expect("a partition expression");
+        let grouping = AppendGrouping {
+            partition_key: partition.into_iter().map(|by| by.expression).collect(),
+            ..grouping(&["id"], &["id"])
+        };
+        let mut queued = Vec::new();
+        for append in first..first + count {
+            let rows: Vec<(Option<i64>, i64)> = (append * ROWS..(append + 1) * ROWS)
+                .map(|id| (Some(id), append))
+                .collect();
+            let data = vec![batch(&rows)];
+            let measured = measure_append(&grouping, &schema(), &data);
+            let append = queue.reserve(
+                TableReference::bare("t"),
+                Arc::clone(table),
+                schema(),
+                Arc::new(data),
+                Arc::new(tokio::sync::RwLock::new(())).read_owned().await,
+            );
+            queue.fill(&append, measured);
+            queued.push(append);
+        }
+        queued
+    }
+
+    /// A keyed group passes a small group's rows only with rows of two partitions
+    /// or fewer.
+    #[tokio::test]
+    async fn a_keyed_group_of_many_partitions_takes_a_small_groups_rows() {
+        for (partition_by, expected, why) in [
+            ("id / 1000000", vec![8, 1], "one partition"),
+            (
+                "id / 40960",
+                vec![8, 1],
+                "two partitions, five appends in the first",
+            ),
+            (
+                "id / 24576",
+                vec![6, 3],
+                "the seventh append is the first in a third partition",
+            ),
+            ("id / 8192", vec![4, 4, 1], "a partition for each append"),
+            (
+                "id / 100",
+                vec![4, 4, 1],
+                "82 partitions or more in each append",
+            ),
+            (
+                "lpad(CAST(id / 1000000 AS VARCHAR), 65, '0')",
+                vec![4, 4, 1],
+                "one partition, with too long a key to compare",
+            ),
+        ] {
+            let queue = Arc::new(AppendQueue::default());
+            let queued = enqueue_partitioned(&queue, &provider(), partition_by, 0, 9).await;
+            let last = queued.last().expect("the last append");
+            let mut groups = Vec::new();
+            while let Some(group) = claim(&queue, last).await {
+                groups.push(group.members.len());
+            }
+            assert_eq!(groups, expected, "{partition_by}: {why}");
+        }
+    }
+
+    /// The wait for callers ends when the queued appends fill the group they
+    /// make: a small group's rows, or a keyed group's when they are in few
+    /// partitions.
+    #[tokio::test(start_paused = true)]
+    async fn a_keyed_group_is_waited_for_until_it_is_full() {
+        for (partition_by, full, why) in [
+            ("id / 1000000", 8, "one partition: 65,536 rows"),
+            ("id / 100", 4, "many partitions: 32,768 rows"),
+        ] {
+            let (queue, table) = queue_after_a_trial(2 * MS, 20 * MS).await;
+            let now = tokio::time::Instant::now();
+            queue.written(16, 20 * MS);
+            let mut queued = enqueue_partitioned(&queue, &table, partition_by, 0, full - 1).await;
+            assert_eq!(
+                queue.fill_deadline(),
+                Some(now + 4 * MS),
+                "{why}: one append short"
+            );
+            queued.extend(enqueue_partitioned(&queue, &table, partition_by, full - 1, 1).await);
+            assert_eq!(queue.fill_deadline(), None, "{why}: full");
+        }
+
+        let (queue, table) = queue_after_a_trial(2 * MS, 20 * MS).await;
+        let now = tokio::time::Instant::now();
+        queue.written(16, 20 * MS);
+        let mut queued = Vec::new();
+        for id in 0..8 {
+            assert_eq!(
+                queue.fill_deadline(),
+                Some(now + 4 * MS),
+                "{id} appends of 8 MiB"
+            );
+            let data = vec![batch(&[(Some(id), 0)])];
+            let mut measured = measure_append(&grouping(&["id"], &["id"]), &schema(), &data);
             let append = queue.reserve(
                 TableReference::bare("t"),
                 Arc::clone(&table),
                 schema(),
-                Arc::clone(&data),
+                Arc::new(data),
                 Arc::new(tokio::sync::RwLock::new(())).read_owned().await,
             );
-            queue.fill(
-                &append,
-                MeasuredAppend {
-                    keys: RowKeys::Unkeyed,
-                    bytes: 1,
-                },
-            );
+            measured.bytes = 8 * 1024 * 1024;
+            queue.fill(&append, measured);
             queued.push(append);
         }
-        let last = queued.last().expect("the last append");
-        let group = queue.claim(last).expect("the last append is queued");
-        assert_eq!(
-            (group.rows, group.members.len()),
-            (1_048_576, MEMBERS_IN_A_FULL_GROUP),
-            "a group holds as many appends as fit its row bound"
-        );
-        let group = queue.claim(last).expect("the last append is still queued");
-        assert_eq!(
-            (group.rows, group.members.len()),
-            (MEMBER_ROWS, 1),
-            "the append past the bound is written next"
-        );
+        assert_eq!(queue.fill_deadline(), None, "64 MiB fill any keyed group");
     }
 
-    /// A group of a keyed dataset takes queued appends up to 32,768 rows: every
-    /// key of a member is looked up in the group's keys while the queue is
-    /// locked, so a keyed group stays at the size that takes a few milliseconds.
+    /// A group of a keyed dataset holds no key twice, however far apart the
+    /// appends that share it: it stops before the second, which starts the next
+    /// group.
     #[tokio::test]
-    async fn a_keyed_group_takes_appends_up_to_its_own_row_bound() {
+    async fn a_full_keyed_group_stops_before_a_key_it_holds() {
         const MEMBER_ROWS: i64 = 8_192;
+        const REPEATS_THE_FIRST_KEY: i64 = 7;
         let queue = Arc::new(AppendQueue::default());
         let table = provider();
-        let mut queued = Vec::with_capacity(5);
-        for member in 0..5_i64 {
-            let rows: Vec<(Option<i64>, i64)> = (0..MEMBER_ROWS)
+        let mut queued = Vec::new();
+        for member in 0..9_i64 {
+            let mut rows: Vec<(Option<i64>, i64)> = (0..MEMBER_ROWS)
                 .map(|row| (Some(member * MEMBER_ROWS + row), member))
                 .collect();
+            if member == REPEATS_THE_FIRST_KEY {
+                rows[8_191].0 = Some(0);
+            }
             queued.push(enqueue(&queue, &table, &rows).await);
         }
         let last = queued.last().expect("the last append");
-        let group = queue.claim(last).expect("the last append is queued");
+        let mut groups = Vec::new();
+        while let Some(group) = claim(&queue, last).await {
+            let values = values(&group.batches);
+            groups.push((values[0], group.members.len()));
+        }
         assert_eq!(
-            (group.rows, group.members.len()),
-            (32_768, 4),
-            "a keyed group holds as many appends as fit 32,768 rows"
-        );
-        let group = queue.claim(last).expect("the last append is still queued");
-        assert_eq!(
-            (group.rows, group.members.len()),
-            (8_192, 1),
-            "the append past the bound is written next"
+            groups,
+            vec![(0, 7), (REPEATS_THE_FIRST_KEY, 2)],
+            "each group's first append and how many it holds"
         );
     }
 
-    /// A group of a keyed dataset takes queued appends up to 64 MiB as written:
-    /// its keys are counted in those bytes, and hashed while the queue is locked.
+    /// Appends queued or withdrawn between a group's plan and its claim: the
+    /// group holds those planned and still queued, in order, and none queued
+    /// since, whose keys were not compared.
     #[tokio::test]
-    async fn a_keyed_group_takes_appends_up_to_its_own_byte_bound() {
-        const MEMBER_BYTES: usize = 8 * 1024 * 1024;
+    async fn a_claim_takes_only_planned_appends_still_queued() {
         let queue = Arc::new(AppendQueue::default());
         let table = provider();
-        let mut queued = Vec::with_capacity(9);
-        for member in 0..9_i64 {
-            let data = Arc::new(vec![batch(&[(Some(member), member)])]);
-            let append = queue.reserve(
-                TableReference::bare("t"),
-                Arc::clone(&table),
-                schema(),
-                data,
-                Arc::new(tokio::sync::RwLock::new(())).read_owned().await,
-            );
-            let key: Box<[u8]> = member.to_be_bytes().into();
-            queue.fill(
-                &append,
-                MeasuredAppend {
-                    keys: RowKeys::Keyed(std::iter::once(key).collect()),
-                    bytes: MEMBER_BYTES,
-                },
-            );
-            queued.push(append);
-        }
-        let last = queued.last().expect("the last append");
-        let group = queue.claim(last).expect("the last append is queued");
-        assert_eq!(
-            group.members.len(),
-            8,
-            "a keyed group holds as many 8 MiB appends as fit 64 MiB"
+        let first = enqueue(&queue, &table, &[(Some(1), 10)]).await;
+        let second = enqueue(&queue, &table, &[(Some(2), 20)]).await;
+        let third = enqueue(&queue, &table, &[(Some(3), 30)]).await;
+        let plan = queue.plan(&third).await.expect("third is queued");
+        let fourth = enqueue(&queue, &table, &[(Some(3), 31)]).await;
+        drop(second);
+        let group = queue.claim(&plan).expect("two planned appends are queued");
+        assert_eq!(values(&group.batches), vec![10, 30]);
+        assert!(!queue.is_queued(&first) && !queue.is_queued(&third));
+
+        let plan = queue.plan(&fourth).await.expect("fourth is queued");
+        drop(fourth);
+        let fifth = enqueue(&queue, &table, &[(Some(5), 50)]).await;
+        assert!(
+            queue.claim(&plan).is_none(),
+            "every planned append was withdrawn"
         );
-        let group = queue.claim(last).expect("the last append is still queued");
-        assert_eq!(
-            group.members.len(),
-            1,
-            "the append past the bound is written next"
-        );
+        assert!(queue.is_queued(&fifth), "none queued since is claimed");
     }
 
     /// A large group takes queued appends up to the bytes its queue's host
@@ -2491,7 +2861,7 @@ mod tests {
             (4 * GIB, 8, 8, "64 MiB, twice"),
         ] {
             let queue = Arc::new(AppendQueue::for_host_memory(total_memory));
-            let groups = groups_of(&queue, 33, 1, 8 * MIB).await;
+            let groups = groups_of(&queue, false, 33, 1, 8 * MIB).await;
             assert_eq!(
                 (groups[0].1, groups[1].1),
                 (first, second),
@@ -2514,14 +2884,14 @@ mod tests {
         let third = enqueue(&queue, &table, &[(Some(2), 21)]).await;
         let fourth = enqueue(&queue, &table, &[(Some(4), 40)]).await;
 
-        let group = queue.claim(&second).expect("second is queued");
+        let group = claim(&queue, &second).await.expect("second is queued");
         assert_eq!(values(&group.batches), vec![10, 20, 30]);
         assert_eq!(group.members.len(), 2);
-        assert!(queue.claim(&first).is_none(), "first was claimed");
+        assert!(claim(&queue, &first).await.is_none(), "first was claimed");
 
-        let group = queue.claim(&fourth).expect("fourth is queued");
+        let group = claim(&queue, &fourth).await.expect("fourth is queued");
         assert_eq!(values(&group.batches), vec![21, 40]);
-        assert!(queue.claim(&third).is_none(), "third was claimed");
+        assert!(claim(&queue, &third).await.is_none(), "third was claimed");
         assert_eq!(queue.claimed(), (2, 4));
     }
 
@@ -2531,7 +2901,7 @@ mod tests {
         let (one, other) = (provider(), provider());
         let first = enqueue(&queue, &one, &[(Some(1), 10)]).await;
         let _second = enqueue(&queue, &other, &[(Some(2), 20)]).await;
-        let group = queue.claim(&first).expect("first is queued");
+        let group = claim(&queue, &first).await.expect("first is queued");
         assert_eq!(values(&group.batches), vec![10]);
         assert_eq!(queue.queued(), 1);
     }
@@ -2544,7 +2914,7 @@ mod tests {
         let dropped = enqueue(&queue, &table, &[(Some(2), 20)]).await;
         drop(dropped);
         assert_eq!(queue.queued(), 1);
-        let group = queue.claim(&kept).expect("kept is queued");
+        let group = claim(&queue, &kept).await.expect("kept is queued");
         assert_eq!(values(&group.batches), vec![10]);
     }
 
@@ -2554,7 +2924,7 @@ mod tests {
         let table = provider();
         let mut first = enqueue(&queue, &table, &[(Some(1), 10)]).await;
         let mut second = enqueue(&queue, &table, &[(Some(2), 20)]).await;
-        let group = queue.claim(&first).expect("first is queued");
+        let group = claim(&queue, &first).await.expect("first is queued");
         group.completion.complete(&Err(InsertFailure::new(
             InsertStage::Execute,
             DataFusionError::Execution("disk full".to_string()),
@@ -2588,19 +2958,21 @@ mod tests {
             panic!("a newcomer must not be written ahead of an append queued before it");
         };
         let newer = enqueue(&queue, &table, &[(Some(1), 20)]).await;
-        let group = queue.claim(&newer).expect("the newcomer is queued");
+        let group = claim(&queue, &newer).await.expect("the newcomer is queued");
         assert_eq!(
             values(&group.batches),
             vec![10],
             "the older append is written first"
         );
-        let group = queue.claim(&newer).expect("the newcomer is still queued");
+        let group = claim(&queue, &newer)
+            .await
+            .expect("the newcomer is still queued");
         assert_eq!(
             values(&group.batches),
             vec![20],
             "then the newer copy of key 1"
         );
-        assert!(queue.claim(&older).is_none());
+        assert!(claim(&queue, &older).await.is_none());
         drop(turn);
     }
 
@@ -2625,13 +2997,13 @@ mod tests {
         queue.fill(&alone, measured);
         let third = enqueue(&queue, &table, &[(Some(3), 30)]).await;
 
-        let group = queue.claim(&third).expect("third is queued");
+        let group = claim(&queue, &third).await.expect("third is queued");
         assert_eq!(values(&group.batches), vec![10]);
-        assert!(queue.claim(&first).is_none());
-        let group = queue.claim(&third).expect("third is still queued");
+        assert!(claim(&queue, &first).await.is_none());
+        let group = claim(&queue, &third).await.expect("third is still queued");
         assert_eq!(values(&group.batches), vec![20], "written by itself");
-        assert!(queue.claim(&alone).is_none());
-        let group = queue.claim(&third).expect("third is still queued");
+        assert!(claim(&queue, &alone).await.is_none());
+        let group = claim(&queue, &third).await.expect("third is still queued");
         assert_eq!(values(&group.batches), vec![30]);
     }
 
@@ -2663,14 +3035,14 @@ mod tests {
         let second = reserve(&second_rows).await;
         let third = enqueue(&queue, &table, &[(Some(3), 30)]).await;
 
-        let group = queue.claim(&first).expect("first is queued");
+        let group = claim(&queue, &first).await.expect("first is queued");
         assert_eq!(
             values(&group.batches),
             vec![10],
             "a group stops before an append still being measured"
         );
         assert!(
-            queue.claim(&third).is_none() && queue.is_queued(&third),
+            claim(&queue, &third).await.is_none() && queue.is_queued(&third),
             "nothing is claimed while the head is being measured"
         );
         let changed = queue.changed();
@@ -2683,7 +3055,7 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), changed)
             .await
             .expect("measuring the head wakes a waiting turn");
-        let group = queue.claim(&third).expect("third is queued");
+        let group = claim(&queue, &third).await.expect("third is queued");
         assert_eq!(
             values(&group.batches),
             vec![20, 30],
@@ -2693,7 +3065,7 @@ mod tests {
         let fourth_rows = Arc::new(vec![batch(&[(Some(4), 40)])]);
         let fourth = reserve(&fourth_rows).await;
         let fifth = enqueue(&queue, &table, &[(Some(5), 50)]).await;
-        assert!(queue.claim(&fifth).is_none() && queue.is_queued(&fifth));
+        assert!(claim(&queue, &fifth).await.is_none() && queue.is_queued(&fifth));
         let changed = queue.changed();
         tokio::pin!(changed);
         changed.as_mut().enable();
@@ -2701,7 +3073,7 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), changed)
             .await
             .expect("withdrawing the head wakes a waiting turn");
-        let group = queue.claim(&fifth).expect("fifth is queued");
+        let group = claim(&queue, &fifth).await.expect("fifth is queued");
         assert_eq!(
             values(&group.batches),
             vec![50],
@@ -2756,6 +3128,7 @@ mod tests {
             &append,
             MeasuredAppend {
                 keys: RowKeys::Unkeyed,
+                partitions: None,
                 bytes: rows * 16,
             },
         );
@@ -2849,11 +3222,12 @@ mod tests {
             &last,
             MeasuredAppend {
                 keys: RowKeys::Unkeyed,
+                partitions: None,
                 bytes: 16,
             },
         );
         assert_eq!(queue.fill_deadline(), None, "all seven are queued");
-        let group = queue.claim(&last).expect("the group");
+        let group = claim(&queue, &last).await.expect("the group");
         assert_eq!(group.members.len(), 7);
     }
 
