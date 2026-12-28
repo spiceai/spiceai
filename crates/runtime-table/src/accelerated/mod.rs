@@ -49,7 +49,7 @@ use runtime_component::dataset::acceleration::{RefreshMode, RefreshOnStartup, Ze
 use runtime_component::dataset::{ReadyState, TimeFormat};
 use runtime_datafusion::error::{SpiceExternalError, format_datafusion_error};
 use runtime_datafusion::execution_plan::fallback_on_zero_results::{
-    FallbackAsyncTableProvider, FallbackKeepFilters,
+    FallbackAsyncTableProvider, FallbackFilters, FallbackKeepFilters,
 };
 use runtime_datafusion::execution_plan::{
     TableScanParams, fallback_on_zero_results::FallbackOnZeroResultsScanExec,
@@ -2314,13 +2314,20 @@ impl AcceleratedTable {
                 // would also block those hits on a deferred source.
                 let federated_schema = self.federated.schema();
                 let keep_spec = self.fallback_retention_keep.clone();
-                let fallback_keep_filters: FallbackKeepFilters =
-                    Arc::new(move || match &keep_spec {
-                        Some(keep) => keep
-                            .keep_filters(&federated_schema)
-                            .map_err(|e| DataFusionError::Plan(e.to_string())),
-                        None => Ok(Vec::new()),
-                    });
+                let fallback_keep_filters: FallbackKeepFilters = Arc::new(move || {
+                    let Some(keep) = &keep_spec else {
+                        return Ok(FallbackFilters::default());
+                    };
+                    let now = std::time::SystemTime::now();
+                    let filters = |normalize| {
+                        keep.keep_filters_at(&federated_schema, now, normalize)
+                            .map_err(|e| DataFusionError::Plan(e.to_string()))
+                    };
+                    Ok(FallbackFilters {
+                        source: filters(false)?,
+                        residual: filters(true)?,
+                    })
+                });
                 Arc::new(FallbackOnZeroResultsScanExec::new(
                     self.dataset_name.clone(),
                     input,
