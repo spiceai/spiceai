@@ -1161,7 +1161,9 @@ impl CayenneAccelerator {
                 return Ok(false);
             }
             let location = object_native_location(source)?;
-            if shared_location_replica(source, &location, caches_locally(source))
+            // A cluster node on a `file://` location runs no check of it.
+            let unchecked = caches_locally(source) || self.clustered_on_local_location(source);
+            if shared_location_replica(source, &location, unchecked)
                 .await?
                 .is_some()
             {

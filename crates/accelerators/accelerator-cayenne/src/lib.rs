@@ -9574,6 +9574,14 @@ mod tests {
     /// A file-mode dataset that sets `partition_by`, with `runtime.params.cayenne_vnext`
     /// set to `flag` and `runtime.state.location` set to `location`.
     fn partitioned_source(flag: &str, location: Option<&str>) -> TestAccelerationSource {
+        partitioned_source_in(flag, location, None)
+    }
+
+    fn partitioned_source_in(
+        flag: &str,
+        location: Option<&str>,
+        metadata_dir: Option<&str>,
+    ) -> TestAccelerationSource {
         let mut app = AppBuilder::new("test-app")
             .with_runtime_params(
                 [(CAYENNE_VNEXT_PARAM.to_string(), flag.to_string())]
@@ -9594,6 +9602,10 @@ mod tests {
                     name: "bucket".to_string(),
                     expression: "bucket(4, id)".to_string(),
                 }],
+                params: metadata_dir
+                    .map(|dir| ("cayenne_metadata_dir".to_string(), dir.to_string()))
+                    .into_iter()
+                    .collect(),
                 ..Default::default()
             })
     }
@@ -9649,13 +9661,23 @@ mod tests {
     /// A `file://` state location, set or the default, can be a different disk on
     /// each node of a cluster, so its executors do not share a partitioned dataset
     /// there: each node keeps it on SQLite, in a child table per key, while an
-    /// instance outside a cluster keeps it in the object-native metastore.
+    /// instance outside a cluster keeps it in the object-native metastore. A node
+    /// whose metastore directory shows it opened the object-native catalog before
+    /// decides the same without waiting for a state-location check it never runs.
     #[tokio::test]
     async fn a_cluster_on_a_local_state_location_keeps_partitioned_datasets_on_sqlite() {
         let metadata = tempfile::tempdir().expect("metadata directory");
         let metadata = metadata.path().to_str().expect("UTF-8 path");
-        for location in [Some("file:///var/spice/state/"), None] {
-            let source = partitioned_source("enabled", location);
+        let opened = tempfile::tempdir().expect("metastore directory");
+        std::fs::create_dir(opened.path().join("object_native")).expect("object-native marker");
+        let opened = opened.path().to_str().expect("UTF-8 path");
+        for (location, metadata_dir) in [
+            (Some("file:///var/spice/state/"), None),
+            (None, None),
+            (Some("file:///var/spice/state/"), Some(opened)),
+            (None, Some(opened)),
+        ] {
+            let source = partitioned_source_in("enabled", location, metadata_dir);
             for role in [
                 runtime_component::ClusterRole::Executor,
                 runtime_component::ClusterRole::Scheduler,
@@ -9670,7 +9692,7 @@ mod tests {
                         .await
                         .expect("a cluster node keeps it on SQLite"),
                     crate::metastore::Metastore::Sqlite,
-                    "{role:?} at {location:?}"
+                    "{role:?} at {location:?}, metastore directory {metadata_dir:?}"
                 );
             }
         }
