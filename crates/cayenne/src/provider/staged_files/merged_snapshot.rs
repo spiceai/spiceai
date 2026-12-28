@@ -36,6 +36,8 @@ const FORMAT: u32 = 1;
 pub struct HandedOutMerge {
     #[prost(uint32, tag = "1")]
     format: u32,
+    /// The merged snapshot's id. The writer chooses it, so that no two merges
+    /// can return files under one id.
     #[prost(string, tag = "2")]
     pub(in crate::provider) id: String,
     #[prost(message, repeated, tag = "3")]
@@ -74,8 +76,6 @@ pub struct MergeInputFile {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergedSnapshot {
     pub(in crate::provider) id: String,
-    /// The new snapshot's id.
-    pub(in crate::provider) snapshot_id: String,
     pub(in crate::provider) input_ids: Vec<String>,
     pub(in crate::provider) cutoff: i64,
     /// The rows written, counted by the merge and not from the outputs, so that a
@@ -93,19 +93,17 @@ struct MergedSnapshotRecord {
     format: u32,
     #[prost(string, tag = "2")]
     id: String,
-    #[prost(string, tag = "3")]
-    snapshot_id: String,
-    #[prost(string, repeated, tag = "4")]
+    #[prost(string, repeated, tag = "3")]
     input_ids: Vec<String>,
-    #[prost(int64, tag = "5")]
+    #[prost(int64, tag = "4")]
     cutoff: i64,
-    #[prost(uint64, tag = "6")]
+    #[prost(uint64, tag = "5")]
     rows_written: u64,
-    #[prost(uint64, tag = "7")]
+    #[prost(uint64, tag = "6")]
     rows_deleted: u64,
-    #[prost(message, repeated, tag = "8")]
+    #[prost(message, repeated, tag = "7")]
     outputs: Vec<StagedFileRecord>,
-    #[prost(message, repeated, tag = "9")]
+    #[prost(message, repeated, tag = "8")]
     partition_spec: Vec<PartitionSpecFieldRecord>,
 }
 
@@ -173,7 +171,6 @@ impl MergedSnapshot {
         MergedSnapshotRecord {
             format: FORMAT,
             id: self.id.clone(),
-            snapshot_id: self.snapshot_id.clone(),
             input_ids: self.input_ids.clone(),
             cutoff: self.cutoff,
             rows_written: self.rows_written,
@@ -205,7 +202,6 @@ impl MergedSnapshot {
         check_format(table, record.format)?;
         Ok(Self {
             id: record.id,
-            snapshot_id: record.snapshot_id,
             input_ids: record.input_ids,
             cutoff: record.cutoff,
             rows_written: record.rows_written,
@@ -287,7 +283,7 @@ impl CayenneTableProvider {
         // From here on this process's orphan sweep keeps the files.
         for file in &merged.outputs {
             uncommitted.note(
-                &merged.snapshot_id,
+                &merged.id,
                 &file.name,
                 file.size,
                 WrittenFileRecord {
@@ -300,7 +296,7 @@ impl CayenneTableProvider {
         }
         let held = HeldMerge {
             files: uncommitted,
-            snapshot_id: &merged.snapshot_id,
+            snapshot_id: &merged.id,
         };
         let missing = |reason: String| {
             HandedOutMergeSnafu {

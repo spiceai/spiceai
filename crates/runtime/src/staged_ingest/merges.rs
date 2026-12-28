@@ -208,7 +208,7 @@ pub(crate) async fn merge_for_writers(df: Arc<DataFusion>) {
 
 fn merge_failed_message(dataset: &TableReference, writer: &str, cause: &str) -> String {
     format!(
-        "Dataset '{dataset}' (cayenne) could not merge files for instance '{writer}', so that instance merges them itself. Queries and writes are not affected. Cause: {cause}"
+        "Dataset '{dataset}' (cayenne) could not merge files for instance '{writer}', so that instance merges the files it did not get back. Queries and writes are not affected. Cause: {cause}"
     )
 }
 

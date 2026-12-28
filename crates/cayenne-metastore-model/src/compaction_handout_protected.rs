@@ -18,8 +18,8 @@
 //!   but below every delete still in its memory. While one is there, only runs
 //!   whose watermark is at or below the cutoff are handed out. With none, a run
 //!   above it is too: an insert of a key with no live row records no delete.
-//! - A commit can leave a buffered delete behind, but not one that an insert of
-//!   the same key it carries came after.
+//! - A commit can leave a buffered delete or upsert behind and carry later writes
+//!   of other keys.
 //! - The worker captures the runs and the committed tombstones at a head no
 //!   older than the hand-out. Its output holds the rows no captured tombstone
 //!   hides, each run judged by its own watermark.
@@ -27,7 +27,8 @@
 //!   times. The publisher buffers it when its inputs are live in the state with
 //!   everything buffered applied. The output's watermark is the cutoff.
 //! - The bake's prune drops the tombstones at or below a sequence when every
-//!   live run either has a watermark at or above it or starts above it. It is a
+//!   live run either has a watermark at or above it or starts above it, and none in
+//!   the publisher's memory is at or below it. It is a
 //!   step of its own, so it covers a prune by any pass, and it drops them from
 //!   the head, so it also covers the sweep of deletion vectors.
 //! - Everything buffered can be lost: a commit that fails, or a takeover.
@@ -90,6 +91,8 @@ struct Job {
     output: Option<Run>,
     /// Whether a buffered copy of its swap was lost.
     lost: bool,
+    /// Whether an input's watermark was above the cutoff.
+    above_cutoff: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -112,7 +115,7 @@ struct Seen {
     landed_after_loss: bool,
     refused_for_buffered: bool,
     capped_cutoff: bool,
-    input_above_cutoff: bool,
+    landed_above_cutoff: bool,
     pruned_beside_merged: bool,
 }
 
@@ -120,6 +123,9 @@ struct Seen {
 pub(crate) struct State {
     runs: Vec<Run>,
     tombstones: Vec<Tombstone>,
+    /// The newest delete pruned: no cutoff goes below it but for a delete that
+    /// is still in memory.
+    pruned: u8,
     /// `reads-older-head`: the tombstones before the newest commit.
     older: Vec<Tombstone>,
     /// What the publisher has not committed, in the order it was applied.
@@ -244,7 +250,7 @@ impl Protocol {
 
     fn cutoff(&self, s: &State) -> u8 {
         let newest = s.tombstones.iter().map(|(_, sequence)| *sequence).max();
-        let newest = newest.unwrap_or(0);
+        let newest = newest.unwrap_or(0).max(s.pruned);
         if self.has("cutoff-ignores-memory") {
             return newest;
         }
@@ -338,6 +344,7 @@ impl Protocol {
                             .any(|(key, _)| hidden(&next.tombstones, output, *key));
                     }
                     next.seen.landed_after_loss |= job.lost;
+                    next.seen.landed_above_cutoff |= job.above_cutoff;
                 }
             }
         }
@@ -348,9 +355,10 @@ impl Protocol {
 
     fn may_prune(&self, s: &State, through: u8) -> bool {
         self.has("prunes-unchecked")
-            || s.runs
-                .iter()
-                .all(|run| run.watermark >= through || run.min_sequence > through)
+            || (through <= self.cutoff(s)
+                && s.runs
+                    .iter()
+                    .all(|run| run.watermark >= through || run.min_sequence > through))
     }
 
     /// Give states that differ in nothing the protocol can observe one form.
@@ -365,6 +373,7 @@ impl Protocol {
             state.seen = Seen::default();
             for job in &mut state.jobs {
                 job.lost = false;
+                job.above_cutoff = false;
             }
         }
         if !self.has("reads-older-head") {
@@ -419,6 +428,7 @@ impl Protocol {
                     run(output, visit);
                 }
             }
+            visit(&mut state.pruned);
             state.runs.iter_mut().for_each(|r| run(r, visit));
             state.jobs.iter_mut().for_each(|j| job(j, visit));
             let State {
@@ -461,6 +471,7 @@ impl Protocol {
             | Change::Insert(_, sequence) => Some(*sequence),
             Change::Swap(_) => None,
         });
+        let runs = runs.chain([s.pruned]);
         let used = runs.chain(rows).chain(marks).chain(jobs).chain(buffered);
         used.max().unwrap_or(0) + 1
     }
@@ -483,6 +494,7 @@ impl Model for Protocol {
                 })
                 .collect(),
             tombstones: rows.clone(),
+            pruned: 0,
             older: Vec::new(),
             buffered: Vec::new(),
             jobs: Vec::new(),
@@ -538,13 +550,22 @@ impl Model for Protocol {
             }
             if s.buffered.len() > 1 {
                 for (i, change) in s.buffered.iter().enumerate() {
-                    // An insert stands on the delete of its key before it.
-                    let left_alone = |key: u8| {
-                        !s.buffered[i..].iter().any(
-                            |later| matches!(later, Change::Insert(inserted, _) if *inserted == key),
+                    // A key's changes commit in order, but for a delete that a
+                    // later upsert of the key repeats.
+                    let overtakes = |later: &Change| match (change, later) {
+                        (
+                            Change::Delete(key, _) | Change::Upsert(key, _),
+                            Change::Insert(other, _),
                         )
+                        | (
+                            Change::Upsert(key, _),
+                            Change::Delete(other, _) | Change::Upsert(other, _),
+                        ) => key == other,
+                        _ => false,
                     };
-                    if matches!(change, Change::Delete(key, _) if left_alone(*key)) {
+                    if matches!(change, Change::Delete(..) | Change::Upsert(..))
+                        && !s.buffered[i + 1..].iter().any(overtakes)
+                    {
                         actions.push(Action::CommitAllBut(i));
                     }
                 }
@@ -578,7 +599,7 @@ impl Model for Protocol {
             Action::HandOut(first, second) => {
                 let cutoff = self.cutoff(s);
                 next.handouts += 1;
-                next.seen.input_above_cutoff |= s
+                let above_cutoff = s
                     .runs
                     .iter()
                     .any(|run| [first, second].contains(&run.id) && run.watermark > cutoff);
@@ -588,6 +609,7 @@ impl Model for Protocol {
                     cutoff,
                     output: None,
                     lost: false,
+                    above_cutoff,
                 });
             }
             Action::Capture(i) => self.capture(s, &mut next.jobs[i]),
@@ -604,6 +626,7 @@ impl Model for Protocol {
             Action::Prune(through) => {
                 next.seen.pruned_beside_merged |= s.runs.iter().any(|run| run.rows.len() > 1);
                 next.tombstones.retain(|(_, sequence)| *sequence > through);
+                next.pruned = next.pruned.max(through);
             }
         }
         self.normalize(&mut next);
@@ -621,7 +644,7 @@ impl Model for Protocol {
             Action::Capture(i) => format!("the worker of job {i} captures and merges its inputs"),
             Action::Receive(i) => format!("the publisher receives the swap of job {i}"),
             Action::Commit => "everything buffered commits".into(),
-            Action::CommitAllBut(i) => format!("everything buffered but delete {i} commits"),
+            Action::CommitAllBut(i) => format!("everything buffered but write {i} commits"),
             Action::LoseBuffered => "everything buffered is lost".into(),
             Action::Prune(through) => format!("the deletes through {through} are pruned"),
         }
@@ -658,8 +681,8 @@ impl Model for Protocol {
                     s.seen.capped_cutoff
                 }),
                 Property::sometimes(
-                    "an input's watermark is above the cutoff",
-                    |_, s: &State| s.seen.input_above_cutoff,
+                    "a swap lands whose input's watermark is above the cutoff",
+                    |_, s: &State| s.seen.landed_above_cutoff,
                 ),
                 Property::sometimes("deletes are pruned beside a merged run", |_, s: &State| {
                     s.seen.pruned_beside_merged

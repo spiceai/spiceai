@@ -62,8 +62,7 @@ pub enum MergeCommitOutcome {
     Committed,
     /// An earlier call committed it.
     AlreadyCommitted,
-    /// Not committed: another change took one of its inputs since, or this
-    /// writer did not hand it out.
+    /// Not committed: another change took one of its inputs since.
     Overtaken,
     /// Not committed, for what it is; sending it again does not commit it.
     Refused {
@@ -74,7 +73,7 @@ pub enum MergeCommitOutcome {
     NotWriter,
 }
 
-/// A merge the writer handed out, kept until it was answered or lost an input.
+/// A merge the writer handed out, by the id its output snapshot gets, kept until it was answered or lost an input.
 struct Assigned {
     /// Gone once the merge ran out of time: its inputs are the writer's to merge,
     /// and a late return commits only if the writer has not merged them yet.
@@ -493,7 +492,7 @@ impl CayenneTableProvider {
             .flat_map(|input| &input.files)
             .map(|file| file.size)
             .sum();
-        let snapshot_id = uuid::Uuid::now_v7().to_string();
+        let snapshot_id = &merge.id;
         let rewrite = self
             .rewrite_protected_snapshots(
                 &inputs,
@@ -501,12 +500,12 @@ impl CayenneTableProvider {
                 &deletion_snapshot,
                 input_bytes,
                 false,
-                &snapshot_id,
+                snapshot_id,
             )
             .await;
         let outputs: Vec<StagedFile> = self
             .uncommitted_files
-            .files(&snapshot_id)
+            .files(snapshot_id)
             .into_iter()
             .map(|(name, size)| {
                 let record = self
@@ -522,7 +521,7 @@ impl CayenneTableProvider {
                 }
             })
             .collect();
-        self.uncommitted_files.forget(&snapshot_id);
+        self.uncommitted_files.forget(snapshot_id);
         maintenance_metrics::track_compaction_duration(
             self.table_name(),
             CompactionKind::ProtectedSubset,
@@ -545,7 +544,6 @@ impl CayenneTableProvider {
         );
         Ok(Some(MergedSnapshot {
             id: merge.id.clone(),
-            snapshot_id,
             input_ids: inputs.into_iter().map(|(id, _)| id).collect(),
             cutoff: merge.cutoff,
             rows_written: rows,
@@ -622,6 +620,16 @@ impl CayenneTableProvider {
         &self,
         merged: &MergedSnapshot,
     ) -> Result<MergeCommitOutcome> {
+        let outcome = self.commit_returned_merge(merged).await;
+        // The writer merges the inputs of a merge that failed, and no write or
+        // timer may come that has it do so.
+        if matches!(outcome, Ok(MergeCommitOutcome::Refused { .. }) | Err(_)) {
+            self.schedule_post_write_compaction();
+        }
+        outcome
+    }
+
+    async fn commit_returned_merge(&self, merged: &MergedSnapshot) -> Result<MergeCommitOutcome> {
         let _running = MaintenanceTickRunning::enter(&self.maintenance_ticks_running);
         if !self.maintenance_still_admitted() || !self.table_writes.allows() {
             return Ok(MergeCommitOutcome::NotWriter);
@@ -632,7 +640,15 @@ impl CayenneTableProvider {
         }
         // Before the wait for the lock, so that its time does not run out there.
         let Some(committing) = self.begin_committing(merged)? else {
-            return Ok(MergeCommitOutcome::Overtaken);
+            // The record goes after the merge is published.
+            ensure!(
+                self.committed_merged_snapshot(merged),
+                HandedOutMergeSnafu {
+                    table: self.table_name(),
+                    reason: "its writer has no record of it, so whether it committed is not known",
+                }
+            );
+            return Ok(MergeCommitOutcome::AlreadyCommitted);
         };
         // Shared, as a local merge holds it: a bake or full rewrite replaces the
         // protected set as a whole.
@@ -663,13 +679,11 @@ impl CayenneTableProvider {
     }
 
     fn committed_merged_snapshot(&self, merged: &MergedSnapshot) -> bool {
-        self.protected_snapshots
-            .load()
-            .contains_key(&merged.snapshot_id)
+        self.protected_snapshots.load().contains_key(&merged.id)
     }
 
     /// Marks `merged` as being committed. `None` when this writer has no record
-    /// of handing it out: another instance was the writer, or its inputs are gone.
+    /// of it: another instance handed it out, or it was answered already.
     fn begin_committing<'a>(
         &'a self,
         merged: &'a MergedSnapshot,
@@ -753,7 +767,7 @@ impl CayenneTableProvider {
             return Ok(MergeCommitOutcome::Overtaken);
         };
         let manifest = self
-            .uniform_snapshot_manifest_rows(&merged.snapshot_id, range.0, range.1)
+            .uniform_snapshot_manifest_rows(&merged.id, range.0, range.1)
             .await
             .map_err(|source| Error::Catalog { source })?;
         if self.deletes_overtook(merged).await? {
@@ -831,7 +845,7 @@ impl CayenneTableProvider {
                     .swap_protected_snapshots(
                         table_id,
                         &merged.input_ids,
-                        &merged.snapshot_id,
+                        &merged.id,
                         merged.cutoff,
                         Some(SnapshotManifest {
                             files: manifest,
@@ -857,7 +871,7 @@ impl CayenneTableProvider {
                 })
                 .await;
                 match committed {
-                    Ok(sequences) if sequences.contains_key(&merged.snapshot_id) => true,
+                    Ok(sequences) if sequences.contains_key(&merged.id) => true,
                     Ok(_) => {
                         guard.disarm();
                         return Err(Error::Catalog { source: error });
@@ -881,7 +895,7 @@ impl CayenneTableProvider {
             if self.get_current_snapshot_id() == snapshot_at_capture {
                 self.publish_merged_protected_snapshot(
                     &merged.input_ids,
-                    &merged.snapshot_id,
+                    &merged.id,
                     merged.cutoff,
                 );
             }

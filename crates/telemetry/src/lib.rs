@@ -2217,7 +2217,7 @@ pub mod cayenne {
                 operational_meter()
                     .u64_counter("cayenne_compaction_outcome_total")
                     .with_description(
-                        "Cayenne compaction passes by kind and outcome. `outcome` is `committed`, `no_op` (ran, nothing to merge), `aborted_concurrent_change` (merged, then a concurrent change invalidated the inputs at commit — work paid and discarded), `failed`, `expired` (another instance took the merge and did not return it in time), or a `declined_<reason>` naming why the pass never ran. `ran_on` is the instance that merged the files, `writer` or `replica`; the writer counts both.",
+                        "Cayenne compaction passes by kind and outcome. `outcome` is `committed`, `no_op` (ran, nothing to merge), `aborted_concurrent_change` (merged, then a concurrent change invalidated the inputs at commit — work paid and discarded), `failed`, `expired` (another instance took the merge and did not return it in time; it is also counted as `committed` if it commits late), or a `declined_<reason>` naming why the pass never ran. `ran_on` is the instance that merged the files, `writer` or `replica`; the writer counts both.",
                     )
                     .with_unit("passes")
                     .build()

@@ -2738,10 +2738,12 @@ lose the head: its swap rides in the writer's next record.
 
 1. **Ask.** Each replica asks each dataset's writer for a merge every 5 seconds
    (`TakeMerge` on the internal `PublisherService`), and runs one at a time. It
-   asks every writer again after each merge that commits.
+   asks every writer again after each merge that commits, and none while it
+   merges.
 2. **Hand out.** The writer chooses inputs as for a merge of its own, claims
    them in memory, commits what it holds buffered, and then answers with the
-   inputs, their files and deletion thresholds, and the merge's *cutoff*: the
+   inputs, their files and deletion thresholds, the id of the merged snapshot,
+   and the merge's *cutoff*: the
    newest delete it saw, below any delete still only in its memory.
 3. **Merge.** The replica reads the head after the answer arrived, so its state
    holds every delete up to the cutoff. It merges the inputs only if it holds
@@ -2773,8 +2775,9 @@ those snapshots itself, as it does a merge that no replica takes within one
 interval, and one it refused. A late result still commits if the writer has not
 merged its inputs yet. The record is lost with the writer: its successor hands
 out anew and takes no merge the old writer handed out, whose files the orphan
-sweep removes. A return that comes while an earlier one of the same merge
-commits gets an error, not a refusal, since the first may still commit.
+sweep removes. A return the writer has no record of, or that comes while an
+earlier one of the same merge commits, gets an error, not a refusal, since the
+merge may have committed or may yet.
 
 Returned merges have places of their own in the writer's queue of commits, so
 merges that wait for storage never keep a staged batch waiting.

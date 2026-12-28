@@ -272,6 +272,21 @@ impl Pair {
         assert_eq!(opened.rows(self.name).await, expected, "a new instance");
     }
 
+    /// Waits until the writer merged the inputs of `merge`.
+    async fn assert_leaves(&self, merge: &HandedOutMerge) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while merge
+                .inputs
+                .iter()
+                .any(|input| self.live().contains(&input.snapshot_id))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the writer merges the snapshots itself");
+    }
+
     fn live(&self) -> BTreeSet<String> {
         self.writer
             .table
@@ -338,7 +353,7 @@ async fn a_replicas_merge_commits_beside_the_writes_that_came_meanwhile() {
         "the claim is released before the compaction lock, whose release asks for the next merge"
     );
     let live = pair.live();
-    assert!(live.contains(&merged.snapshot_id) && live.is_disjoint(&inputs));
+    assert!(live.contains(&merged.id) && live.is_disjoint(&inputs));
     pair.assert_rows().await;
     assert_eq!(
         pair.commit(&merged).await,
@@ -422,10 +437,20 @@ async fn a_merge_that_does_not_match_its_inputs_or_files_is_refused() {
     let read = merged.rows_written + merged.rows_deleted;
     let handed_out = &pair.writer.table.handed_out_merges;
 
+    // The writer's own pass, which each refusal asks for, does not run.
+    let table = &pair.writer.table;
+    table
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    table
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::SeqCst);
+
     let data = pair
         .writer
         .table
-        .data_files_prefix(&merged.snapshot_id)
+        .data_files_prefix(&merged.id)
         .expect("a data prefix")
         .expect("in a store");
     let file = crate::object_child(&data, &merged.outputs[0].name);
@@ -499,11 +524,9 @@ async fn a_merge_that_does_not_match_its_inputs_or_files_is_refused() {
         .await
         .expect("remove the merged file");
     assert!(refused(&pair.commit(&merged).await).ends_with("is not in storage"));
-    assert_eq!(
-        pair.commit(&merged).await,
-        MergeCommitOutcome::Overtaken,
-        "a refused merge is no longer handed out"
-    );
+    let forgotten = pair.writer.table.commit_handed_out_merge(&merged).await;
+    let error = forgotten.expect_err("no definite answer").to_string();
+    assert!(error.contains("has no record of it"), "{error}");
 
     assert_eq!(pair.live(), before, "nothing was committed");
     assert!(!pair.writer.table.leaves_merge_to_other_instances());
@@ -588,6 +611,24 @@ async fn a_return_whose_commit_stops_leaves_the_merge_to_the_writer() {
     pair.assert_rows().await;
 }
 
+/// Refused after its time ran out, a merge still goes to the writer when no
+/// timer or write runs a pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_return_has_the_writer_merge_its_inputs() {
+    let pair = Pair::compacting_every("handed_out_refused_idle", 9, 0).await;
+    let merge = pair.hand_out().await;
+    let mut merged = pair.merge(&merge).await;
+    let table = &pair.writer.table;
+    table
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    merged.rows_deleted -= 1;
+    refused(&pair.commit(&merged).await);
+    pair.assert_leaves(&merge).await;
+    pair.assert_rows().await;
+}
+
 /// Without a periodic compactor or another write, the writer still merges what
 /// an instance took and did not return.
 #[tokio::test(flavor = "multi_thread")]
@@ -625,19 +666,7 @@ async fn a_writer_without_a_timer_takes_a_lost_merge_back() {
     }
     table.wake_for_handed_out_merges(soon);
     assert!(before.is_subset(&pair.live()), "nothing merged them before");
-    let inputs: Vec<&String> = merge
-        .inputs
-        .iter()
-        .map(|input| &input.snapshot_id)
-        .collect();
-    assert!(inputs.iter().all(|id| before.contains(*id)));
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while inputs.iter().any(|id| pair.live().contains(*id)) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the writer merges the snapshots itself");
+    pair.assert_leaves(&merge).await;
     pair.assert_rows().await;
 }
 

@@ -175,7 +175,7 @@ steps:
   - source-exec: { lake: proxy-disable }
     only: b
   - assert-log:
-      contains: "Dataset 'orders' \\(cayenne\\) could not merge files for instance '[^']+', so that instance merges them itself\\. Queries and writes are not affected\\. Cause: "
+      contains: "Dataset 'orders' \\(cayenne\\) could not merge files for instance '[^']+', so that instance merges the files it did not get back\\. Queries and writes are not affected\\. Cause: "
     eventually: 60s
     only: b
   - stop-background: { id: churn_warn }
