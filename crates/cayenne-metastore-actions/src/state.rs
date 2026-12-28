@@ -54,8 +54,9 @@ use snafu::{Snafu, ensure};
 
 use crate::data_files::DataFiles;
 use crate::proto::{
-    Action, ColdEntry, DvEntry, FileEntry, InlineDeletes, InlineDeletesEncoding, ObjRef,
-    PartitionField, Record, ReplaceFiles, Select, action::Kind,
+    Action, ColdEntry, DELETION_OBJECT_FORMAT, DvEntry, FileEntry, INLINE_DELETION_FORMAT,
+    InlineDeletes, InlineDeletesEncoding, ObjRef, PartitionField, Record, ReplaceFiles, Select,
+    action::Kind,
 };
 
 /// Why a record could not be applied: a guard failed or an action referred to
@@ -94,6 +95,15 @@ pub enum ApplyError {
         action: &'static str,
         table_id: String,
         select: i32,
+    },
+    #[snafu(display(
+        "action {action} on table {table_id} adds deletion vector {path} in the unknown format '{format}'"
+    ))]
+    UnknownDeletionFormat {
+        action: &'static str,
+        table_id: String,
+        path: String,
+        format: String,
     },
 }
 
@@ -1733,6 +1743,20 @@ impl DatasetState {
                             ),
                         }
                     );
+                    let known_format = if inline {
+                        INLINE_DELETION_FORMAT
+                    } else {
+                        DELETION_OBJECT_FORMAT
+                    };
+                    ensure!(
+                        file.format == known_format,
+                        UnknownDeletionFormatSnafu {
+                            action: name,
+                            table_id: a.table_id.clone(),
+                            path: file.path.clone(),
+                            format: file.format.clone(),
+                        }
+                    );
                     // Unique by path: an identical re-add is a no-op that keeps
                     // the first id; a different one is refused.
                     if let Some(existing) =
@@ -2610,6 +2634,7 @@ mod tests {
             files: vec![DvEntry {
                 id: id.into(),
                 path: format!("data/{snapshot}/deletions/{id}.arrow"),
+                format: DELETION_OBJECT_FORMAT.into(),
                 seq: 1,
                 ..DvEntry::default()
             }],
@@ -3086,6 +3111,7 @@ mod tests {
                     files: vec![DvEntry {
                         id: "d1".into(),
                         path: "data/s/deletions/d1.arrow".into(),
+                        format: DELETION_OBJECT_FORMAT.into(),
                         seq: 1,
                         size: 42,
                         ..DvEntry::default()
@@ -3573,6 +3599,7 @@ mod tests {
             vec![DvEntry {
                 id: id.into(),
                 path: format!("inline:{id}"),
+                format: INLINE_DELETION_FORMAT.into(),
                 seq: 1,
                 count: 1,
                 inline: Some(InlineDeletes {
@@ -4045,6 +4072,7 @@ mod tests {
             files: vec![DvEntry {
                 id: id.into(),
                 path: format!("data/deletions/{id}.arrow"),
+                format: DELETION_OBJECT_FORMAT.into(),
                 source: Some(format!("store/data/{source}")),
                 seq: 1,
                 ..DvEntry::default()
