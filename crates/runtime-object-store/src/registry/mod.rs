@@ -781,10 +781,7 @@ impl SpiceObjectStoreRegistry {
                 ))
             })?;
 
-        Ok(Arc::new(NFSObjectStore::new(
-            host.to_string(),
-            client_timeout,
-        )) as Arc<dyn ObjectStore>)
+        Ok(Arc::new(NFSObjectStore::new(host.to_string(), client_timeout)) as Arc<dyn ObjectStore>)
     }
 
     // Splitting up this function wouldn't make much sense as it's all used to create the ObjectStore
