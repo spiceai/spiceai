@@ -17,11 +17,13 @@ limitations under the License.
 //! The layout a column with filters is stored as, and its reader.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::ops::{BitAnd as _, Range};
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::array::{
     DeserializeMetadata, MaskFuture, SerializeMetadata, VortexSessionExecute as _,
@@ -48,6 +50,7 @@ pub const LAYOUT_ID: &str = "spice.bloom_filter.sbbf.v1";
 
 /// How many zones' filters one segment holds, and a lookup reads at a time: 256 KiB.
 pub(crate) const SEGMENT_ZONES: u64 = 32;
+const _: () = assert!(SEGMENT_ZONES == u32::BITS as u64);
 
 /// The filters' type: one binary value for each zone.
 pub(crate) const FILTERS: DType = DType::Binary(Nullability::NonNullable);
@@ -156,6 +159,7 @@ impl VTable for Filtered {
                 reader: child(layout, 1)?.new_reader(filters_name, segments, session, ctx)?,
                 sizes: *layout.data(),
                 session: session.clone(),
+                answers: Mutex::default(),
             }
             .into(),
         }))
@@ -173,14 +177,42 @@ fn child(layout: &Layout<Filtered>, slot: usize) -> VortexResult<LayoutRef> {
 }
 
 /// The filters of a column. Their reader shares a segment between the lookups that
-/// use it at the same time, and holds none after.
+/// use it at the same time, and holds none after: what a lookup found is kept for the
+/// other splits of its scan instead.
 struct Filters {
     reader: LayoutReaderRef,
     sizes: Sizes,
     session: VortexSession,
+    /// For each lookup, by segment, which of its zones may match: the first is the
+    /// lowest bit.
+    answers: Mutex<HashMap<Lookup, HashMap<u64, u32>>>,
 }
 
 impl Filters {
+    /// Which zones of segment `segment` may hold a row `lookup` is true of, the first
+    /// in the lowest bit.
+    async fn answer(&self, lookup: &Lookup, segment: u64) -> VortexResult<u32> {
+        let known = |answers: &HashMap<Lookup, HashMap<u64, u32>>| {
+            answers.get(lookup)?.get(&segment).copied()
+        };
+        if let Some(zones) = known(&self.answers.lock()) {
+            return Ok(zones);
+        }
+        let filters = self.load(segment).await?;
+        let mut zones = 0;
+        for zone in 0..filters.len() {
+            if lookup.may_match(&filters.bytes_at(zone), self.sizes.blocks)? {
+                zones |= 1 << zone;
+            }
+        }
+        self.answers
+            .lock()
+            .entry(lookup.clone())
+            .or_default()
+            .insert(segment, zones);
+        Ok(zones)
+    }
+
     /// The filters of the zones of segment `segment`.
     async fn load(&self, segment: u64) -> VortexResult<VarBinViewArray> {
         let first = segment * SEGMENT_ZONES;
@@ -200,7 +232,7 @@ impl Filters {
     async fn exclude(&self, lookup: &Lookup, rows: Range<u64>, mask: Mask) -> VortexResult<Mask> {
         let zone_rows = u64::from(self.sizes.zone_rows.get());
         let mut left = BitBufferMut::with_capacity(mask.len());
-        let mut loaded = None;
+        let mut answered = None;
         let mut start = rows.start;
         while start < rows.end {
             let zone = start / zone_rows;
@@ -209,13 +241,12 @@ impl Filters {
             let mut keep = !mask.slice(in_mask.clone()).all_false();
             if keep {
                 let segment = zone / SEGMENT_ZONES;
-                let filters = match loaded.take() {
-                    Some((of, filters)) if of == segment => filters,
-                    _ => self.load(segment).await?,
+                let zones = match answered {
+                    Some((of, zones)) if of == segment => zones,
+                    _ => self.answer(lookup, segment).await?,
                 };
-                let filter = filters.bytes_at(usize::try_from(zone % SEGMENT_ZONES)?);
-                loaded = Some((segment, filters));
-                keep = lookup.may_match(&filter, self.sizes.blocks)?;
+                answered = Some((segment, zones));
+                keep = zones & (1 << (zone % SEGMENT_ZONES)) != 0;
             }
             left.append_n(keep, in_mask.len());
             start = end;

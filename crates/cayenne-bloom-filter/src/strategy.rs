@@ -38,7 +38,7 @@ use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
 use vortex::layout::segments::SegmentSinkRef;
 use vortex::layout::sequence::{
-    SendableSequentialStream, SequencePointer, SequentialArrayStreamExt as _,
+    SendableSequentialStream, SequenceId, SequencePointer, SequentialArrayStreamExt as _,
     SequentialStreamAdapter, SequentialStreamExt as _,
 };
 use vortex::layout::{
@@ -168,6 +168,9 @@ impl LayoutStrategy for FilterWhenWorthIt {
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
         let mut judged = Vec::new();
+        // The place of the last zone judged, which stands for all of them: a segment is
+        // written once no earlier place is held.
+        let mut place = None;
         let mut worth_it = None;
         while worth_it.is_none()
             && judged.len() < JUDGED_ZONES
@@ -185,8 +188,15 @@ impl LayoutStrategy for FilterWhenWorthIt {
             } else {
                 Some(false)
             };
-            judged.push(Ok((id, zone)));
+            judged.push((ctx.reserve_buffered_bytes(zone.nbytes()), zone));
+            place = Some(id);
         }
+        let judged = place.into_iter().flat_map(move |place: SequenceId| {
+            let mut places = place.descend();
+            std::mem::take(&mut judged)
+                .into_iter()
+                .map(move |(_, zone)| Ok((places.advance(), zone)))
+        });
         let stream =
             SequentialStreamAdapter::new(dtype, stream::iter(judged).chain(stream)).sendable();
         if worth_it == Some(true) {

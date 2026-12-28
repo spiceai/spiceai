@@ -18,7 +18,7 @@ vortex = { workspace = true, features = ["files", "tokio"] }
 [dev-dependencies]
 # The reference implementation of the format the filters follow.
 parquet.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

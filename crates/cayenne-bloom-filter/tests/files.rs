@@ -22,18 +22,19 @@ limitations under the License.
     reason = "a test helper fails the test it is called from"
 )]
 
-use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cayenne_bloom_filter::{LAYOUT_ID, ZONE_ROWS, with_filters, with_zone_filters};
+use futures::{StreamExt as _, stream};
 use parquet::bloom_filter::Sbbf;
 use vortex::VortexSessionDefault as _;
 use vortex::array::arrays::{
     ChunkedArray, ConstantArray, PrimitiveArray, StructArray, VarBinViewArray,
 };
 use vortex::array::builders::dict::dict_encode;
-use vortex::array::stream::ArrayStreamExt as _;
+use vortex::array::stream::{ArrayStreamAdapter, ArrayStreamExt as _};
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, IntoArray as _, VortexSessionExecute as _};
 use vortex::buffer::ByteBuffer;
@@ -41,8 +42,9 @@ use vortex::dtype::{DType, Nullability};
 use vortex::expr::{Expression, and, eq, get_item, gt, in_list, lit, or, root};
 use vortex::file::{OpenOptionsSessionExt as _, WriteOptionsSessionExt as _, WriteStrategyBuilder};
 use vortex::io::session::RuntimeSessionExt as _;
+use vortex::io::{IoBuf, VortexWrite};
 use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
-use vortex::layout::{LayoutReaderContext, LayoutReaderRef, LayoutRef};
+use vortex::layout::{LayoutReaderContext, LayoutReaderRef, LayoutRef, LayoutStrategy};
 use vortex::mask::Mask;
 use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
@@ -489,6 +491,111 @@ async fn a_column_is_judged_by_its_first_zone_with_values() {
     assert_eq!(rows, [row as u64]);
 }
 
+/// A file that can be looked at while it is written.
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl VortexWrite for Written {
+    async fn write_all<B: IoBuf>(&mut self, buffer: B) -> std::io::Result<B> {
+        self.0
+            .lock()
+            .expect("lock")
+            .extend_from_slice(buffer.as_slice());
+        Ok(buffer)
+    }
+
+    async fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    async fn shutdown(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes 10 zones of `id`, NULL in all but the last, beside 4 MiB of random bytes a
+/// zone, and returns the file and how much of it was written once the ninth zone was
+/// asked for.
+async fn written_before_the_last_zone(
+    session: &VortexSession,
+    strategy: Arc<dyn LayoutStrategy>,
+) -> (ByteBuffer, usize) {
+    const BODY_BYTES: usize = 512;
+    let rows = 10 * ZONE_ROWS;
+    let ids = VarBinViewArray::from_iter_nullable_str(
+        (0..rows).map(|row| (row >= 9 * ZONE_ROWS).then(|| id(row))),
+    );
+    let body = VarBinViewArray::from_iter_bin((0..rows).map(|row| {
+        (0..BODY_BYTES / 8)
+            .flat_map(|word| (mix(row * BODY_BYTES + word) ^ (mix(word) >> 7)).to_le_bytes())
+            .collect::<Vec<_>>()
+    }));
+    let table = StructArray::try_new(
+        ["id", "body", "ordered"].into(),
+        vec![ids.into_array(), body.into_array(), column("ordered", rows)],
+        rows,
+        Validity::NonNullable,
+    )
+    .expect("columns")
+    .into_array();
+    let file = Written::default();
+    let before_the_last = Arc::new(Mutex::new(0));
+    let (source, sink, seen) = (table.clone(), file.clone(), Arc::clone(&before_the_last));
+    let batches = stream::iter(0..10).then(move |zone| {
+        let batch = source.slice(zone * ZONE_ROWS..(zone + 1) * ZONE_ROWS);
+        let (sink, seen) = (sink.clone(), Arc::clone(&seen));
+        async move {
+            // Writing goes on meanwhile, up to a time that a slow machine needs too.
+            let enough = 8 * 1024 * 1024;
+            for _ in 0..if zone == 9 { 10_000 } else { 0 } {
+                let written = sink.0.lock().expect("lock").len();
+                *seen.lock().expect("lock") = written;
+                if written >= enough {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            batch
+        }
+    });
+    session
+        .write_options()
+        .with_strategy(strategy)
+        .write(
+            file.clone(),
+            ArrayStreamAdapter::new(table.dtype().clone(), batches),
+        )
+        .await
+        .expect("write the file");
+    let file = std::mem::take(&mut *file.0.lock().expect("lock"));
+    let before_the_last = *before_the_last.lock().expect("lock");
+    (ByteBuffer::from(file), before_the_last)
+}
+
+/// While a column that starts with NULLs waits for values to be judged by, the rows
+/// before are written: the file does not stay in memory until then.
+#[tokio::test]
+async fn a_column_not_yet_judged_does_not_hold_back_the_others() {
+    let session = session();
+    let strategy = WriteStrategyBuilder::from_session(&session);
+    let (_, without) = written_before_the_last_zone(&session, strategy.clone().build()).await;
+    let (file, with) =
+        written_before_the_last_zone(&session, with_zone_filters(strategy, [])).await;
+    eprintln!("written before the last zone: {with} bytes, {without} without filters");
+    assert!(
+        without >= 8 * 1024 * 1024,
+        "{without} bytes without filters"
+    );
+    assert!(with >= 8 * 1024 * 1024, "{with} bytes with filters");
+    assert_eq!(filtered_columns(&session, &file), ["id"]);
+    for row in [9 * ZONE_ROWS, 10 * ZONE_ROWS - 1] {
+        assert_eq!(
+            scan(&session, &file, &id_is(row)).await,
+            (vec![row as u64], 1)
+        );
+    }
+}
+
 /// `AND` and `OR` of lookups of one column, and with what a filter cannot answer.
 #[tokio::test]
 async fn lookups_combine() {
@@ -527,12 +634,12 @@ async fn lookups_combine() {
 /// Records which segments a reader asks for.
 struct Recorded {
     source: Arc<dyn SegmentSource>,
-    asked: Mutex<BTreeSet<SegmentId>>,
+    asked: Mutex<Vec<SegmentId>>,
 }
 
 impl SegmentSource for Recorded {
     fn request(&self, id: SegmentId) -> SegmentFuture {
-        self.asked.lock().expect("lock").insert(id);
+        self.asked.lock().expect("lock").push(id);
         self.source.request(id)
     }
 }
@@ -557,7 +664,7 @@ async fn only_the_filters_a_lookup_needs_are_read() {
         .collect();
     assert_eq!(segments.len(), 2, "32 zones' filters, and 8");
 
-    let prune = async |filter: &Expression, range: Range<usize>, mask: Mask| {
+    let open = || {
         let source = Arc::new(Recorded {
             source: file.segment_source(),
             asked: Mutex::default(),
@@ -570,6 +677,13 @@ async fn only_the_filters_a_lookup_needs_are_read() {
                 &LayoutReaderContext::new(),
             )
             .expect("reader");
+        (source, reader)
+    };
+    let prune_by = async |(source, reader): &(Arc<Recorded>, LayoutReaderRef),
+                          filter: &Expression,
+                          range: Range<usize>,
+                          mask: Mask| {
+        source.asked.lock().expect("lock").clear();
         let left = reader
             .pruning_evaluation(
                 &(range.start as u64..range.end as u64),
@@ -584,6 +698,9 @@ async fn only_the_filters_a_lookup_needs_are_read() {
             .filter(|&segment| asked.contains(&segments[segment]))
             .collect();
         (left, read)
+    };
+    let prune = async |filter: &Expression, range: Range<usize>, mask: Mask| {
+        prune_by(&open(), filter, range, mask).await
     };
 
     let row = 35 * ZONE_ROWS + 5;
@@ -612,4 +729,22 @@ async fn only_the_filters_a_lookup_needs_are_read() {
     let (left, read) = prune(&lookup, 0..rows, first).await;
     assert_eq!(left.true_count(), usize::from(whole.value(7)));
     assert_eq!(read, [0]);
+
+    // A scan prunes split by split: a lookup reads a filter for the first of them.
+    let reader = open();
+    for lookup in [&lookup, &eq(root(), lit(id(9)))] {
+        let whole = prune(lookup, 0..rows, Mask::new_true(rows)).await.0;
+        for zone in 0..40 {
+            let split = zone * ZONE_ROWS..(zone + 1) * ZONE_ROWS;
+            let mask = Mask::new_true(ZONE_ROWS);
+            let (left, read) = prune_by(&reader, lookup, split.clone(), mask).await;
+            assert_eq!(left, whole.slice(split), "zone {zone}");
+            let first: &[usize] = match zone {
+                0 => &[0],
+                32 => &[1],
+                _ => &[],
+            };
+            assert_eq!(read, first, "zone {zone}");
+        }
+    }
 }

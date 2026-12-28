@@ -34,7 +34,7 @@ use crate::filter::{hash_scalar, is_supported, may_hold_any};
 const MAX_LIST_VALUES: usize = 64;
 
 /// What a zone must hold for an expression to be true of any of its rows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Lookup {
     /// One of the values these are the hashes of.
     AnyOf(Vec<u64>),
