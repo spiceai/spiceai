@@ -2662,6 +2662,33 @@ impl Runtime {
         self.declared_dataset(standing.as_ref().unwrap_or(app), name)
     }
 
+    /// Each dataset the installed `app` names, as [`Self::definition_to_load`] has it.
+    fn definitions_in_force(self: &Arc<Self>, app: &Arc<App>) -> Vec<Arc<Dataset>> {
+        let mut datasets = Arc::clone(self).get_valid_datasets(app, LogErrors(false));
+        datasets.retain(|ds| self.dataset_loads.standing(&ds.name).is_none());
+        // Not from the valid ones: a definition can be refused for being invalid.
+        let mut standing: Vec<(Arc<App>, HashSet<TableReference>)> = Vec::new();
+        for ds in &app.datasets {
+            let Ok(name) = Dataset::parse_table_reference(&ds.name) else {
+                continue;
+            };
+            let Some(app) = self.dataset_loads.standing(&name) else {
+                continue;
+            };
+            if let Some((_, names)) = standing.iter_mut().find(|(of, _)| Arc::ptr_eq(of, &app)) {
+                names.insert(name);
+            } else {
+                standing.push((app, HashSet::from([name])));
+            }
+        }
+        for (app, names) in standing {
+            let mut stand = Arc::clone(self).get_valid_datasets(&app, LogErrors(false));
+            stand.retain(|ds| names.contains(&ds.name));
+            datasets.append(&mut stand);
+        }
+        datasets
+    }
+
     async fn is_installed(&self, app: &Arc<App>) -> bool {
         self.read_app()
             .await
@@ -2695,10 +2722,10 @@ impl Runtime {
     /// registered for it now: each holds the one it was registered with. One that
     /// cannot be moved keeps that table, which serves what its replacement commits.
     ///
-    /// Holds the apply lock, so each is moved as the installed Spicepod defines
-    /// it. One that is loading asks for this again if it registers a table that
-    /// was replaced meanwhile, and one that awaits its first query reads the
-    /// parent then.
+    /// Holds the apply lock, so each is moved as the definition in force has it
+    /// ([`Self::definitions_in_force`]). One that is loading asks for this again if
+    /// it registers a table that was replaced meanwhile, and one that awaits its
+    /// first query reads the parent then.
     async fn move_passthroughs_of(self: Arc<Self>, parent: &TableReference) {
         let _serialize = self.apply_app_lock.lock().await;
         if self.status.is_shutdown() {
@@ -2707,7 +2734,7 @@ impl Runtime {
         let Some(app) = self.read_app().await else {
             return;
         };
-        let mut unmoved = Arc::clone(&self).get_valid_datasets(&app, LogErrors(false));
+        let mut unmoved = self.definitions_in_force(&app);
         unmoved.retain(|ds| reads_its_parents_table(ds));
         let mut parents = VecDeque::from([resolve_table_reference(parent.clone())]);
         while let Some(parent) = parents.pop_front() {
@@ -9667,6 +9694,13 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         async fn serve(
             datasets: impl FnOnce(&Reopening) -> Vec<spicepod::component::dataset::Dataset>,
         ) -> (Arc<crate::Runtime>, Arc<Reopening>) {
+            serve_as(crate::config::Role::Server, datasets).await
+        }
+
+        async fn serve_as(
+            role: crate::config::Role,
+            datasets: impl FnOnce(&Reopening) -> Vec<spicepod::component::dataset::Dataset>,
+        ) -> (Arc<crate::Runtime>, Arc<Reopening>) {
             // The registry is shared by every test of the process.
             static SERVED: AtomicUsize = AtomicUsize::new(0);
             let reopening = Arc::new(Reopening {
@@ -9687,9 +9721,12 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                     app::AppBuilder::with_dataset,
                 )
                 .build();
+            let mut config = crate::config::Config::new();
+            config.cluster.role = Some(role);
             let runtime = Arc::new(
                 crate::Runtime::builder()
                     .with_app(app)
+                    .with_runtime_config(config)
                     .with_datasets_health_monitor()
                     .build()
                     .await,
@@ -11180,6 +11217,101 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             }
             assert!(answered > 0, "premise: queries ran meanwhile");
 
+            runtime.status.mark_shutdown();
+        }
+
+        /// A refused edit leaves a reader on the parent it was loaded over, so a change
+        /// of writer moves it with that parent, not with the one the edit names.
+        #[tokio::test]
+        async fn a_reader_whose_edit_was_refused_follows_the_parent_it_was_loaded_over() {
+            let (runtime, _reopening) = serve_as(crate::config::Role::Sidecar, |reopening| {
+                vec![
+                    accelerated_dataset(&reopening.source_at("any"), "other"),
+                    accelerated_dataset(&reopening.source_at("any"), "orders"),
+                    spicepod_dataset("localpod:other", "reads_other"),
+                    spicepod_dataset("localpod:orders", "accelerated"),
+                    spicepod_dataset("localpod:orders", "invalid"),
+                    spicepod_dataset("localpod:orders", "unedited"),
+                ]
+            })
+            .await;
+            let (changes, first) = writer_changes_of(&runtime, &["unedited"]).await;
+            let other = table_under(&runtime, "other").await;
+            assert!(!Arc::ptr_eq(&first, &other), "two parents");
+
+            let mut edited = runtime.read_app().await.expect("an app").as_ref().clone();
+            for dataset in &mut edited.datasets {
+                match dataset.name.as_str() {
+                    "reads_other" => {
+                        dataset.from = "localpod:orders".to_string();
+                        dataset.vectors = Some(spicepod::vector::VectorStore {
+                            enabled: true,
+                            engine: Some("s3_vectors".to_string()),
+                            ..Default::default()
+                        });
+                    }
+                    "accelerated" => {
+                        dataset.acceleration = Some(spicepod::acceleration::Acceleration {
+                            enabled: true,
+                            engine: Some("cayenne".to_string()),
+                            params: Some(spicepod::param::Params::from_string_map(
+                                [("cayenne_s3_zone_ids".to_string(), "usw2-az1".to_string())]
+                                    .into(),
+                            )),
+                            ..Default::default()
+                        });
+                    }
+                    "invalid" => {
+                        dataset.check_availability_interval = Some("soon".to_string());
+                    }
+                    _ => {}
+                }
+            }
+            Arc::clone(&runtime).apply_app(Arc::new(edited)).await;
+            for (name, table) in [
+                ("reads_other", &other),
+                ("accelerated", &first),
+                ("invalid", &first),
+            ] {
+                assert!(
+                    runtime
+                        .dataset_loads
+                        .standing(&TableReference::bare(name))
+                        .is_some(),
+                    "the edit of {name} must be refused"
+                );
+                assert!(Arc::ptr_eq(table, &table_under(&runtime, name).await));
+            }
+
+            changes
+                .send(WriterRoleChange::Dataset(orders()))
+                .expect("the reload loop runs");
+            assert!(leaves(&runtime, "unedited", &first).await);
+            // Every reader is moved in one pass; let it end.
+            drop(runtime.apply_app_lock.lock().await);
+            let replaced = table_under(&runtime, "orders").await;
+            assert!(!Arc::ptr_eq(&replaced, &first));
+            let mut reads = Vec::new();
+            for name in ["reads_other", "accelerated", "invalid", "unedited"] {
+                let table = table_under(&runtime, name).await;
+                let parent = [
+                    ("other", &other),
+                    ("orders", &replaced),
+                    ("replaced", &first),
+                ]
+                .into_iter()
+                .find(|(_, parent)| Arc::ptr_eq(parent, &table));
+                reads.push((name, parent.map_or("another table", |(parent, _)| parent)));
+            }
+            assert_eq!(
+                reads,
+                [
+                    ("reads_other", "other"),
+                    ("accelerated", "orders"),
+                    ("invalid", "orders"),
+                    ("unedited", "orders"),
+                ]
+            );
             runtime.status.mark_shutdown();
         }
 
