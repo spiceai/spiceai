@@ -1,5 +1,5 @@
 name: cluster-object-native-empty-discovery
-duration: 29s
+duration: 19s
 description: >
   On a cluster of two executors sharing one partitioned Cayenne copy in the
   object-native metastore, the source is emptied while the copy (refreshed
