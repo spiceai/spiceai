@@ -4669,7 +4669,7 @@ impl DataFusion {
         {
             let mut owners = self.bootstrap_owners.lock();
             if let Some(owner) = owners.get(&resolved).and_then(Weak::upgrade) {
-                if !used.is_some_and(|used| std::ptr::eq(used.as_ptr(), Arc::as_ptr(&owner))) {
+                if used.is_none_or(|used| !std::ptr::eq(used.as_ptr(), Arc::as_ptr(&owner))) {
                     return Ok(None);
                 }
                 owner.revoke();
