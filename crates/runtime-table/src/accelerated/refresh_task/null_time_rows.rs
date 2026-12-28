@@ -388,12 +388,12 @@ mod tests {
         Refresh::new(RefreshMode::Append).time_column("Ts".to_string())
     }
 
-    /// The rows an append refresh writes, in the order it writes them.
-    async fn appended(
+    /// The batches an append refresh writes.
+    async fn appended_batches(
         source: Arc<dyn TableProvider>,
         accelerator: Arc<dyn TableProvider>,
         refresh: &Refresh,
-    ) -> Vec<Row> {
+    ) -> Vec<RecordBatch> {
         let task = RefreshTaskBuilder::new(
             runtime_status::RuntimeStatus::new(),
             TableReference::bare("null_times"),
@@ -407,12 +407,21 @@ mod tests {
         let Ok(update) = task.time_filtered_append(refresh, None).await else {
             panic!("the append reads its source");
         };
-        let batches: Vec<RecordBatch> = update
+        update
             .data
             .try_collect()
             .await
-            .expect("the append reads its rows");
-        batches
+            .expect("the append reads its rows")
+    }
+
+    /// The rows an append refresh writes, in the order it writes them.
+    async fn appended(
+        source: Arc<dyn TableProvider>,
+        accelerator: Arc<dyn TableProvider>,
+        refresh: &Refresh,
+    ) -> Vec<Row> {
+        appended_batches(source, accelerator, refresh)
+            .await
             .iter()
             .flat_map(|batch| {
                 let ids = batch.column(0).as_primitive::<Int32Type>();
@@ -471,6 +480,24 @@ mod tests {
         )
         .await;
         assert_eq!(rows, [(5, Some(200), 1), (4, None, 1)]);
+    }
+
+    /// A refresh that finds nothing new writes nothing, not even a batch without rows: a
+    /// data file would hold it.
+    #[tokio::test]
+    async fn stored_null_time_rows_leave_nothing_to_write() {
+        let schema = schema(true);
+        let rows = [(1, Some(100), 0), (2, None, 0), (3, None, 0)];
+        let refresh = append().versions_by_time(Some(VersionsByTime::default()));
+        for key in [vec![], vec![0]] {
+            let batches = appended_batches(
+                table(&schema, &rows, &[]).await,
+                table(&schema, &rows, &key).await,
+                &refresh,
+            )
+            .await;
+            assert!(batches.is_empty(), "key {key:?}: {batches:?}");
+        }
     }
 
     /// A row with a NULL time that `retention_sql` deletes stays out. One with a time loads,

@@ -65,7 +65,7 @@ use datafusion_optimizer_rules::physical_plan::HttpParamsPushdown;
 use datafusion_table_providers::util::retriable_error::{
     check_and_mark_retriable_error, is_retriable_error,
 };
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use opentelemetry::KeyValue;
 use runtime_acceleration::dataupdate::{DataUpdatePublisher, StreamingDataUpdate, UpdateType};
 use runtime_acceleration::{SnapshotPoll, SnapshotPollOutcome};
@@ -735,6 +735,19 @@ impl std::fmt::Debug for RefreshTask {
             .field("resource_monitor", &self.resource_monitor)
             .finish_non_exhaustive()
     }
+}
+
+/// `update` without the batches whose rows were all dropped: writing one would publish a
+/// data file without rows on each refresh that finds nothing new.
+fn without_empty_batches(mut update: StreamingDataUpdate) -> StreamingDataUpdate {
+    let schema = update.data.schema();
+    update.data = Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        update
+            .data
+            .try_filter(|batch| std::future::ready(batch.num_rows() > 0)),
+    ));
+    update
 }
 
 /// Which stored rows an append's incoming rows are compared with, by the keep-newest
@@ -2014,7 +2027,7 @@ impl RefreshTask {
                     }
                     other => other,
                 };
-                match update {
+                let new_rows = match update {
                     // Ordering versions by time replaces the exact-row dedupe: it is
                     // seeded with the stored keys and times from the same window start.
                     // A refresh that keeps the last arrival still needs the dedupe, or
@@ -2035,6 +2048,11 @@ impl RefreshTask {
                         Err(e) => Err(e),
                     },
                     Err(e) => Err(e),
+                };
+                if stored_from == StoredRowsFrom::None {
+                    new_rows
+                } else {
+                    new_rows.map(without_empty_batches)
                 }
             }
             Err(e) => {
