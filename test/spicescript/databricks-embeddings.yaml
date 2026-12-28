@@ -1,13 +1,15 @@
 name: databricks-embeddings
+duration: 15s
 description: >
   A dataset larger than one embedding request loads through a `databricks:`
   model. The serving endpoint refuses more than 150 texts in a request, as
   Databricks does, so 1,000 rows take seven requests, and each row holds the
   vector of its own text although the endpoint answers in reverse order. A
   refresh whose first requests are refused with HTTP 429 waits and succeeds at
-  its first attempt, while a client of `/v1/embeddings` gets the 429. A refusal that does not clear reaches the query after one
-  request, with the endpoint's own message. The model speaks only HTTPS, so
-  `spiced` trusts the test CA through `SSL_CERT_FILE`, which it reads on Linux.
+  its first attempt, while a client of `/v1/embeddings` gets the 429. A refusal
+  that does not clear reaches the query after one request, with the endpoint's
+  own message. The model speaks only HTTPS, so `spiced` trusts the test CA
+  through `SSL_CERT_FILE`, which it reads on Linux.
 
 sources:
   lake: { kind: files }
