@@ -193,9 +193,9 @@ impl PoolSettings {
     ///
     /// # Errors
     ///
-    /// Returns an error when a value is invalid, the port and TLS mode included, when the pool minimum exceeds a maximum the
-    /// user set, or when a setting is given in both the Spicepod and the connection string
-    /// with different values.
+    /// Returns an error when a value is invalid, the port and TLS mode included, when the pool
+    /// minimum exceeds a maximum the user set, or when a setting is given in both the Spicepod
+    /// and the connection string with different values.
     pub fn resolve(params: PoolParams<'_>, defaults: Option<PoolDefaults>) -> Result<Self> {
         if params.connection_string.is_none() {
             parse_tcp_port(params.tcp_port)?;
@@ -614,6 +614,7 @@ mod tests {
             pool_max: Some("20"),
             connection_max_lifetime: Some("10m"),
             connection_string: Some("mysql://user:pass@db.internal/app"),
+            ..PoolParams::default()
         });
         assert_eq!(
             settings,
