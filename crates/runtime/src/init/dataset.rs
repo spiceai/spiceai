@@ -2378,9 +2378,9 @@ impl Runtime {
             let asked_again = retried.is_none();
             let mut unloaded = None;
             if let Some(earlier) = retried.or_else(|| kept.remove(&name)) {
-                if this.still_serves(&name, earlier.served.as_ref()).await
-                    || !this.df.table_exists(&name)
-                {
+                let unregistered =
+                    !this.df.table_exists(&name) && !this.df.awaits_first_use(&name).await;
+                if unregistered || this.still_serves(&name, earlier.served.as_ref()).await {
                     unloaded = earlier.unloaded;
                 } else if !asked_again {
                     // A Spicepod change replaced the table meanwhile.
@@ -2419,13 +2419,11 @@ impl Runtime {
                 kept.insert(name, again);
                 continue;
             }
-            // Loading it again could delete what a first write stores meanwhile.
-            if served.is_none() && this.df.awaits_first_use(&name).await {
-                continue;
-            }
             // A reload left nothing registered and nothing loading it, so it is loaded as
-            // an added one is.
+            // an added one is. One that awaits its first use is loaded: initializing it
+            // could delete what a first write stores meanwhile.
             if served.is_none()
+                && !this.df.awaits_first_use(&name).await
                 && let Some(unloaded) = unloaded
             {
                 // An installed change may have replaced the stored acceleration, which is
@@ -10514,6 +10512,8 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         async fn a_dataset_edited_into_a_sink_is_not_loaded_again_before_its_first_write() {
             let (runtime, _changes, applying) = put_off_by_an_edit().await;
             let accelerator = count_initializations(&runtime).await;
+            // With a table to replace, the edit would register one.
+            unregister_orders(&runtime).await;
             let mut app = App::clone(&app_with_orders("sink", None));
             app.datasets[0].access = spicepod::component::access::AccessMode::ReadWrite;
             assert!(Arc::clone(&runtime).apply_app(Arc::new(app)).await);
@@ -10533,7 +10533,12 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             assert_eq!(accelerator.init_calls(), initialized);
-            assert!(runtime.df.awaits_first_use(&orders()).await);
+            let parked =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    runtime.df.awaits_first_use(&orders()).await
+                })
+                .await;
+            assert!(parked, "{:?}", status_of_orders(&runtime));
             runtime.status.mark_shutdown();
         }
 
