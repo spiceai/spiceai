@@ -48,7 +48,6 @@ use vortex::file::{
 use vortex::io::session::RuntimeSessionExt as _;
 use vortex::io::{IoBuf, VortexWrite};
 use vortex::layout::LayoutReaderRef;
-use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex::mask::Mask;
 use vortex::scalar::Scalar;
@@ -215,7 +214,8 @@ async fn scan(
 ) -> (Vec<u64>, usize) {
     let file = open(session, file);
     let reader = layout_reader(&file).expect("reader");
-    let rows = ScanBuilder::new(session.clone(), Arc::clone(&reader))
+    let rows = cayenne_bloom_filter::scan(&file)
+        .expect("scan")
         .with_projection(
             get_item("ordered", root())
                 .bind(file.dtype())

@@ -49,7 +49,7 @@ mod reader;
 mod strategy;
 mod values;
 
-pub use reader::{filtered_columns, layout_reader};
+pub use reader::{filtered_columns, layout_reader, scan};
 pub use strategy::{FilteredTable, with_zone_filters};
 
 /// The metadata key of a file that says whether it has filters, for good (see the

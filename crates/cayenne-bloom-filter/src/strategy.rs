@@ -338,14 +338,14 @@ async fn write_filtered(
                 zone.len()
             );
             ended = zone.len() < ZONE_ROWS;
-            computed.lock().push(filter)?;
+            computed.lock().push(filter);
             Ok((id, zone))
         });
     let stream = SequentialStreamAdapter::new(dtype, zones).sendable();
     let rows = column
         .write_stream(ctx, segment_sink, stream, eof, session)
         .await?;
-    let filters = filters.lock().finish()?;
+    let filters = filters.lock().finish();
     Ok((rows, filters))
 }
 
@@ -374,24 +374,23 @@ impl Segments {
         }
     }
 
-    fn push(&mut self, filter: Option<Filter>) -> VortexResult<()> {
+    fn push(&mut self, filter: Option<Filter>) {
         if self.dropped {
-            return Ok(());
+            return;
         }
         self.last.push(filter);
         if self.last.len() as u64 == SEGMENT_ZONES {
-            self.end_segment()?;
+            self.end_segment();
         }
-        Ok(())
     }
 
-    fn end_segment(&mut self) -> VortexResult<()> {
+    fn end_segment(&mut self) {
         let filters = std::mem::take(&mut self.last);
         if let Some((by_zone, candidate)) = self.candidate.take()
             && !candidate.is_worth_filtering(by_zone, &filters)
         {
             self.dropped = true;
-            return Ok(());
+            return;
         }
         let mut segment = Vec::with_capacity(filters.len() * FILTER_BYTES);
         for filter in &filters {
@@ -402,15 +401,14 @@ impl Segments {
         }
         let buffered = self.ctx.reserve_buffered_bytes(segment.len() as u64);
         self.full.push((ByteBuffer::from(segment), buffered));
-        Ok(())
     }
 
     /// Each segment, or `None` when the filters are not worth storing.
-    fn finish(&mut self) -> VortexResult<Option<Vec<Segment>>> {
+    fn finish(&mut self) -> Option<Vec<Segment>> {
         if !self.last.is_empty() {
-            self.end_segment()?;
+            self.end_segment();
         }
-        Ok((!self.dropped).then(|| std::mem::take(&mut self.full)))
+        (!self.dropped).then(|| std::mem::take(&mut self.full))
     }
 }
 

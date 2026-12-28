@@ -24,12 +24,13 @@ use std::sync::Arc;
 
 use futures::future::try_join_all;
 use parking_lot::Mutex;
-use vortex::array::MaskFuture;
+use vortex::array::{ArrayRef, MaskFuture};
 use vortex::buffer::{BitBufferMut, ByteBuffer};
 use vortex::dtype::{DType, FieldMask, FieldName};
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
 use vortex::expr::BoundExpression;
 use vortex::file::{Footer, VortexFile};
+use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::segments::{SegmentId, SegmentSource};
 use vortex::layout::{ArrayFuture, LayoutReader, LayoutReaderRef, RowSplits, SplitRange};
 use vortex::mask::Mask;
@@ -59,6 +60,18 @@ pub fn layout_reader(file: &VortexFile) -> VortexResult<LayoutReaderRef> {
             answers: Mutex::default(),
         }),
     }))
+}
+
+/// A scan of `file` that skips the zones its filters exclude, if it has any.
+///
+/// # Errors
+///
+/// As [`layout_reader`].
+pub fn scan(file: &VortexFile) -> VortexResult<ScanBuilder<ArrayRef>> {
+    Ok(ScanBuilder::new(
+        file.session().clone(),
+        layout_reader(file)?,
+    ))
 }
 
 /// The columns the file `footer` is of has filters for, in its order.
