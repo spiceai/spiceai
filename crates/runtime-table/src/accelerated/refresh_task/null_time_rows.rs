@@ -243,7 +243,7 @@ impl NullTimeRows {
     ) -> Result<(RecordBatch, Option<RecordBatch>), DataFusionError> {
         let Some(nulls) = batch
             .column_by_name(&self.time_column)
-            .and_then(|times| times.logical_nulls())
+            .and_then(Array::logical_nulls)
             .filter(|nulls| nulls.null_count() > 0)
         else {
             return Ok((batch, None));
@@ -304,8 +304,7 @@ impl StoredKeys {
         let stored = accelerator_df(&self.accelerator, &ctx)?.select(
             self.key
                 .iter()
-                .map(|column| ident(column).alias(stored_name(column)))
-                .collect::<Vec<_>>(),
+                .map(|column| ident(column).alias(stored_name(column))),
         )?;
         ctx.read_batches(rows)?
             .join_on(
