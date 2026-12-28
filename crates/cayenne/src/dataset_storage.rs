@@ -911,11 +911,27 @@ impl MultipartUpload for CreateOnlyUpload {
 }
 
 /// Whether an instance that does not write the dataset may create the object
-/// at `location`: a data file outside a staging directory, which a writer's
+/// at `location`: a data file outside a staging directory, or a full-text run
+/// over such files (`_fts_index/<index key>/<hash>.fts`), which a writer's
 /// commit can name. Nothing else, a deletion vector included, is written
 /// except by the writer.
 fn creatable_without_writing(location: &Path) -> bool {
     DataFileKind::of(location.as_ref()) == Some(DataFileKind::Data)
+        || is_full_text_run(location.as_ref())
+}
+
+fn is_full_text_run(location: &str) -> bool {
+    let mut segments = location.rsplit('/');
+    match (segments.next(), segments.next(), segments.next()) {
+        (Some(name), Some(index_key), Some(dir)) => {
+            dir == "_fts_index"
+                && crate::full_text_index::owns_index_key(index_key)
+                && std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension == "fts")
+        }
+        _ => false,
+    }
 }
 
 /// A write refused by the storage of a dataset in a replicated copy.
@@ -1425,6 +1441,25 @@ mod tests {
     use super::*;
     use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
+
+    #[test]
+    fn a_standby_creates_data_files_and_full_text_runs_only() {
+        let hash = "ab".repeat(32);
+        for (location, creatable) in [
+            ("d/data/t/a.vortex".to_string(), true),
+            (format!("d/data/t/_fts_index/fts-v1-k/{hash}.fts"), true),
+            (format!("d/data/t/_fts_index/other/{hash}.fts"), false),
+            (format!("d/data/t/{hash}.fts"), false),
+            ("d/data/t/_fts_index/fts-v1-k/a.arrow".to_string(), false),
+            ("d/data/t/deletions/a.arrow".to_string(), false),
+        ] {
+            assert_eq!(
+                creatable_without_writing(&Path::from(location.as_str())),
+                creatable,
+                "{location}"
+            );
+        }
+    }
 
     fn storage(table_path: &str, store: &Arc<dyn ObjectStore>) -> DatasetStorage {
         DatasetStorage::new(

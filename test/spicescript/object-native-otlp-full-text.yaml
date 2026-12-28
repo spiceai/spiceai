@@ -1,0 +1,67 @@
+name: object-native-otlp-full-text
+duration: 15s
+tags: []
+description: >
+  One instance with an object-native state location stores the OTLP/HTTP log
+  exports it takes in a keyless Cayenne file logs dataset that indexes `body`
+  for full-text search. It stages each batch of exports as Vortex data files,
+  builds the full-text index runs over those files when it stages them, and
+  commits the runs with the files. `text_search` then finds every
+  acknowledged record, each once, and so it does after a restart.
+
+sources:
+  state: { kind: files }
+
+variants:
+  spiced: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-otlp-full-text
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      full_text_search:
+        enabled: true
+      columns:
+        - name: timestamp
+        - name: service_name
+        - name: severity_text
+        - name: body
+          full_text_search:
+            enabled: true
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+
+steps:
+  - start: {}
+  # Each record's body is `<variant>/exports/<export>/<record>`, so the term
+  # `exports` is in every acknowledged record and in no other row.
+  - background: { id: exports, otlp-logs: { exports: 3, records: 10 } }
+  - stop-background: exports
+  - query: SELECT count(*) AS n FROM otel_logs
+    expect: { rows: [['30']] }
+    eventually: 30s
+  - assert-log: { contains: "of dataset 'otel_logs' as data files" }
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM text_search(otel_logs, 'exports')
+    expect: { rows: [['30', '30']] }
+    eventually: 30s
+  - background: { id: more, otlp-logs: { exports: 2, records: 5 } }
+  - stop-background: more
+  - query: SELECT count(*) AS n FROM text_search(otel_logs, 'more')
+    expect: { rows: [['10']] }
+    eventually: 30s
+  - restart: {}
+  - query: SELECT count(*) AS n FROM text_search(otel_logs, 'exports OR more')
+    expect: { rows: [['40']] }
+    eventually: 60s
