@@ -106,6 +106,7 @@ pub mod catalog_filter;
 pub mod key_filter;
 pub mod pk_filter_expr;
 pub mod rate_limit;
+pub mod skipped_table;
 
 pub mod cdc;
 pub mod csv_header_projection;
@@ -113,6 +114,7 @@ pub mod delete;
 pub mod http;
 pub mod index_maintenance;
 pub mod object;
+pub mod parquet_bounds;
 pub mod poly;
 pub mod update;
 
