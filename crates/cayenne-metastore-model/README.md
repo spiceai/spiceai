@@ -772,7 +772,8 @@ deletion of a replaced file's object.
 `compaction-handout-protected` checks the merges of protected snapshots the engine
 hands out, whose swaps are buffered and ride on the commit of the publisher's next
 writes. It has three protected snapshots at the start and two hand-outs. `bound` is
-the number of deletes and upserts. A write waits in the publisher's memory and can
+the number of deletes, upserts, and inserts that record no delete because their key
+has no live row. A write waits in the publisher's memory and can
 commit after later ones, everything buffered can be lost once (a failed commit or a
 takeover), and the bake's prune can run at any step. It has no objects, holds, claims
 or answers, which `compaction-handout` has: any two protected snapshots can be handed
@@ -786,7 +787,7 @@ out, and their swap can arrive at any time and any number of times.
 | `compaction-handout-protected-checks-committed` | It checks the inputs in the committed state, without the swaps it has buffered | One record carries two swaps of one input: a row is visible twice |
 | `compaction-handout-protected-cutoff-ignores-memory` | The cutoff can be above a delete that is only in the publisher's memory | The deleted row comes back |
 | `compaction-handout-protected-cutoff-at-landing` | The output's watermark is the newest delete when it lands | A row deleted during the merge comes back |
-| `compaction-handout-protected-hands-out-above-cutoff` | An input's watermark can be above the cutoff | A live row is hidden by its own upsert's tombstone |
+| `compaction-handout-protected-hands-out-above-cutoff` | An input's watermark can be above the cutoff while a delete is in the publisher's memory | A live row is hidden by its own upsert's tombstone |
 | `compaction-handout-protected-reads-older-head` | The worker reads the deletes of a head older than the hand-out | A deleted row comes back |
 | `compaction-handout-protected-prunes-unchecked` | The bake prunes deletes without checking the live snapshots | A deleted row comes back |
 

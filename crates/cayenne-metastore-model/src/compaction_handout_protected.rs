@@ -15,8 +15,11 @@
 //!   publisher buffers it. One commit carries everything buffered, or leaves one
 //!   delete in the publisher's memory for a later commit.
 //! - The publisher hands out two runs and a cutoff: the newest committed delete,
-//!   but below every delete still in its memory. Only runs whose watermark is at
-//!   or below the cutoff are handed out.
+//!   but below every delete still in its memory. While one is there, only runs
+//!   whose watermark is at or below the cutoff are handed out. With none, a run
+//!   above it is too: an insert of a key with no live row records no delete.
+//! - A commit can leave a buffered delete behind, but not one that an insert of
+//!   the same key it carries came after.
 //! - The worker captures the runs and the committed tombstones at a head no
 //!   older than the hand-out. Its output holds the rows no captured tombstone
 //!   hides, each run judged by its own watermark.
@@ -41,7 +44,7 @@
 //! the cutoff below a delete in the publisher's memory. `cutoff-at-landing`
 //! gives the output the newest delete's sequence at its landing as its
 //! watermark. `hands-out-above-cutoff` hands out a run whose watermark is above
-//! the cutoff. `reads-older-head` has the worker read the tombstones of the head
+//! the cutoff while a delete is in the publisher's memory. `reads-older-head` has the worker read the tombstones of the head
 //! before the newest commit. `prunes-unchecked` drops tombstones without
 //! checking the live runs.
 //!
@@ -93,6 +96,8 @@ struct Job {
 enum Change {
     Delete(u8, u8),
     Upsert(u8, u8),
+    /// An upsert of a key with no live row, which may record no delete.
+    Insert(u8, u8),
     Swap(Job),
 }
 
@@ -107,6 +112,7 @@ struct Seen {
     landed_after_loss: bool,
     refused_for_buffered: bool,
     capped_cutoff: bool,
+    input_above_cutoff: bool,
     pruned_beside_merged: bool,
 }
 
@@ -130,6 +136,7 @@ pub(crate) struct State {
 pub(crate) enum Action {
     Delete(u8),
     Upsert(u8),
+    Insert(u8),
     HandOut(u8, u8),
     Capture(usize),
     Receive(usize),
@@ -187,7 +194,7 @@ impl Protocol {
         for change in changes {
             match change {
                 Change::Delete(..) => {}
-                Change::Upsert(key, sequence) => runs.push(Run {
+                Change::Upsert(key, sequence) | Change::Insert(key, sequence) => runs.push(Run {
                     rows: vec![(*key, *sequence)],
                     watermark: *sequence,
                     min_sequence: *sequence,
@@ -212,6 +219,29 @@ impl Protocol {
         used.max().map_or(0, |id| id + 1)
     }
 
+    /// Whether `key` has a live row once everything buffered is applied.
+    fn is_live(s: &State, key: u8) -> bool {
+        let committed = s.expected.iter().filter(|(live, _)| *live == key);
+        let written = committed.map(|(_, sequence)| (*sequence, true));
+        // A delete left behind by a commit can be older than a committed write.
+        let buffered = s.buffered.iter().filter_map(|change| match change {
+            Change::Delete(changed, sequence) if *changed == key => Some((*sequence, false)),
+            Change::Upsert(changed, sequence) | Change::Insert(changed, sequence)
+                if *changed == key =>
+            {
+                Some((*sequence, true))
+            }
+            _ => None,
+        });
+        written.chain(buffered).max().is_some_and(|(_, live)| live)
+    }
+
+    fn has_buffered_delete(s: &State) -> bool {
+        s.buffered
+            .iter()
+            .any(|change| matches!(change, Change::Delete(..) | Change::Upsert(..)))
+    }
+
     fn cutoff(&self, s: &State) -> u8 {
         let newest = s.tombstones.iter().map(|(_, sequence)| *sequence).max();
         let newest = newest.unwrap_or(0);
@@ -222,7 +252,7 @@ impl Protocol {
             .iter()
             .filter_map(|change| match change {
                 Change::Delete(_, sequence) | Change::Upsert(_, sequence) => Some(sequence - 1),
-                Change::Swap(_) => None,
+                Change::Insert(..) | Change::Swap(_) => None,
             })
             .fold(newest, u8::min)
     }
@@ -295,6 +325,7 @@ impl Protocol {
                     set_newest(&mut next.tombstones, *key, *sequence);
                     set_newest(&mut next.expected, *key, *sequence);
                 }
+                Change::Insert(key, sequence) => set_newest(&mut next.expected, *key, *sequence),
                 Change::Swap(job) => {
                     let newest = next.tombstones.iter().map(|(_, sequence)| *sequence).max();
                     if let Some(output) = &mut job.output {
@@ -365,7 +396,7 @@ impl Protocol {
         }
         let buffered = state.buffered.iter_mut().filter_map(|change| match change {
             Change::Swap(job) => Some(job),
-            Change::Delete(..) | Change::Upsert(..) => None,
+            Change::Delete(..) | Change::Upsert(..) | Change::Insert(..) => None,
         });
         for job in state.jobs.iter_mut().chain(buffered) {
             job.inputs.iter_mut().for_each(renamed);
@@ -401,7 +432,9 @@ impl Protocol {
             }
             for change in &mut state.buffered {
                 match change {
-                    Change::Delete(_, sequence) | Change::Upsert(_, sequence) => visit(sequence),
+                    Change::Delete(_, sequence)
+                    | Change::Upsert(_, sequence)
+                    | Change::Insert(_, sequence) => visit(sequence),
                     Change::Swap(swap) => job(swap, visit),
                 }
             }
@@ -423,7 +456,9 @@ impl Protocol {
         let marks = s.tombstones.iter().chain(&s.expected).map(|row| row.1);
         let jobs = s.jobs.iter().map(|job| job.cutoff);
         let buffered = s.buffered.iter().filter_map(|change| match change {
-            Change::Delete(_, sequence) | Change::Upsert(_, sequence) => Some(*sequence),
+            Change::Delete(_, sequence)
+            | Change::Upsert(_, sequence)
+            | Change::Insert(_, sequence) => Some(*sequence),
             Change::Swap(_) => None,
         });
         let used = runs.chain(rows).chain(marks).chain(jobs).chain(buffered);
@@ -466,6 +501,9 @@ impl Model for Protocol {
             for key in 0..RUNS - 1 {
                 actions.push(Action::Delete(key));
                 actions.push(Action::Upsert(key));
+                if !Self::is_live(s, key) {
+                    actions.push(Action::Insert(key));
+                }
             }
         }
         if s.handouts < HANDOUTS {
@@ -473,7 +511,11 @@ impl Model for Protocol {
             let free: Vec<u8> = s
                 .runs
                 .iter()
-                .filter(|run| run.watermark <= cutoff || self.has("hands-out-above-cutoff"))
+                .filter(|run| {
+                    run.watermark <= cutoff
+                        || !Self::has_buffered_delete(s)
+                        || self.has("hands-out-above-cutoff")
+                })
                 .map(|run| run.id)
                 .collect();
             for (i, first) in free.iter().enumerate() {
@@ -496,7 +538,13 @@ impl Model for Protocol {
             }
             if s.buffered.len() > 1 {
                 for (i, change) in s.buffered.iter().enumerate() {
-                    if matches!(change, Change::Delete(..)) {
+                    // An insert stands on the delete of its key before it.
+                    let left_alone = |key: u8| {
+                        !s.buffered[i..].iter().any(
+                            |later| matches!(later, Change::Insert(inserted, _) if *inserted == key),
+                        )
+                    };
+                    if matches!(change, Change::Delete(key, _) if left_alone(*key)) {
                         actions.push(Action::CommitAllBut(i));
                     }
                 }
@@ -522,9 +570,18 @@ impl Model for Protocol {
                 next.buffered
                     .push(Change::Upsert(key, Self::next_sequence(s)));
             }
+            Action::Insert(key) => {
+                next.writes += 1;
+                next.buffered
+                    .push(Change::Insert(key, Self::next_sequence(s)));
+            }
             Action::HandOut(first, second) => {
                 let cutoff = self.cutoff(s);
                 next.handouts += 1;
+                next.seen.input_above_cutoff |= s
+                    .runs
+                    .iter()
+                    .any(|run| [first, second].contains(&run.id) && run.watermark > cutoff);
                 next.seen.capped_cutoff |= s.tombstones.iter().any(|(_, seq)| *seq > cutoff);
                 next.jobs.push(Job {
                     inputs: vec![first, second],
@@ -557,6 +614,7 @@ impl Model for Protocol {
         match action {
             Action::Delete(key) => format!("the publisher buffers a delete of key {key}"),
             Action::Upsert(key) => format!("the publisher buffers an upsert of key {key}"),
+            Action::Insert(key) => format!("the publisher buffers an insert of key {key}"),
             Action::HandOut(first, second) => {
                 format!("the publisher hands runs {first} and {second} out")
             }
@@ -599,6 +657,10 @@ impl Model for Protocol {
                 Property::sometimes("a delete in memory lowers a cutoff", |_, s: &State| {
                     s.seen.capped_cutoff
                 }),
+                Property::sometimes(
+                    "an input's watermark is above the cutoff",
+                    |_, s: &State| s.seen.input_above_cutoff,
+                ),
                 Property::sometimes("deletes are pruned beside a merged run", |_, s: &State| {
                     s.seen.pruned_beside_merged
                 }),
