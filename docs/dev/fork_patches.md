@@ -612,7 +612,7 @@ so the rows below name the contracts, not every commit.
 | Metrics collectors for jobs, stages, tasks, executors and shuffle reads, and `override_metrics_collector` to install them (fork PR #10 and `c0480d22`) | The cluster metrics Spice publishes come from these calls. A re-cut that keeps the traits and drops a call leaves that metric at zero | build; silent (missing metrics) if a call is dropped | compile-guarded by `crates/runtime-cluster/src/metrics_collector.rs` and `crates/runtime/src/cluster/mod.rs` |
 | Partition locations and fetch requests carry the shuffle file's explicit path (merges of upstream's 54.0.0 and 55, which dropped the field) | In-memory, object-store and Vortex shuffle output is found by that path, and Spice refuses a fetch whose path leaves the executor's shuffle directory by reading it | build | compile-guarded by `crates/runtime/src/cluster/composite_flight_service.rs` and `crates/runtime/src/datafusion/query/handle.rs` |
 | A scheduler accepts an executor that sends no operating-system details (merge of upstream's 54.0.0, `c5e6d626`) | Upstream unwraps the field. The Spice executor sends none (`crates/runtime/src/cluster/mod.rs`), so its first poll panics in the scheduler and it never registers | silent (no executor registers) | `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::an_executor_without_operating_system_details_registers` |
-| An executor whose poll fails retries after 100 ms (500 ms if none has succeeded yet), then less and less often up to about 30 seconds, and logs at DEBUG after five failures (fork PR #6) | An executor retries about once a second and logs a warning each time for as long as the scheduler is down | silent (log noise, load) | `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::an_executor_polls_less_often_while_its_scheduler_is_down` for the waits after a poll that succeeded, and `crates/runtime/src/cluster/mod.rs::tests::an_executor_warns_of_only_the_first_five_failed_polls` for the log level; `test_ballista_backoff_config_available` in `crates/runtime-http/tests/tls/mod.rs` tests a backoff from `util`, not the fork's |
+| An executor whose poll fails retries after 100 ms (500 ms if none has succeeded yet), then less and less often up to about 30 seconds, and logs at DEBUG after five failures (fork PR #6) | An executor retries about once a second and logs a warning each time for as long as the scheduler is down | silent (log noise, load) | `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::an_executor_polls_less_often_while_its_scheduler_is_down` for the waits after a poll that succeeded, and `crates/runtime/src/cluster/mod.rs::tests::an_executor_warns_of_only_the_first_five_failed_polls` for the log level; **GAP** for the 500 ms wait before a first poll succeeds; `test_ballista_backoff_config_available` in `crates/runtime-http/tests/tls/mod.rs` tests a backoff from `util`, not the fork's |
 | Pending tasks counted by a background loop every five seconds, with a 100 ms limit on each job's lock (fork PR #13) | The metric stays at zero. Counted after every scheduler event instead, as fork PR #10 first did, its read locks queue against the executors' polls, executors time out and are dropped as lost | silent (missing metric, or a hang) | `crates/runtime-cluster/src/metrics_collector.rs::tests::waiting_tasks_are_counted_in_the_background` |
 | The shuffle reader builds its batch coalescer from the first batch it receives rather than from the declared schema (fork PR #24) | A column planned as one string type and written as another (`LargeUtf8` in the plan, `Utf8` from the CSV reader) panics the reading task with `byte array`, so the query fails | silent (query failure) | `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::a_shuffle_file_can_hold_another_string_type_than_planned` |
 | `ORDER BY … LIMIT` with a limit of up to 1,000 merges in the stage that sorts (`TOPK_FETCH_THRESHOLD`; fork PR #28) | Each such query plans one more stage and one more shuffle | silent (perf) | `crates/runtime-cluster/src/shared_job_state.rs::tests::ballista_fork::a_small_top_k_is_merged_in_the_stage_that_sorts` |
@@ -1308,7 +1308,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**79 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**80 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1365,9 +1365,9 @@ They are not equal in consequence; this is the order to close them in.
 
     The pin also lacks fork PR #30, so a job is announced as completed before its final status is
     saved; Spice polls for that status for up to two seconds.
-9. `datafusion-ballista` shuffle-fetch clients pooled per peer (fork PR #57). Spice does not use the pool
+8. `datafusion-ballista` shuffle-fetch clients pooled per peer (fork PR #57). Spice does not use the pool
     today, so losing it changes nothing until Spice passes an execution engine that has one.
-10. `mistral.rs` GGUF graphs for `qwen4exp`, `deepseek41` and `glm5-next`, and
+9. `mistral.rs` GGUF graphs for `qwen4exp`, `deepseek41` and `glm5-next`, and
    single-node loads plus the ring head's request queue in a `distributed` build —
    two rows. Each fails loudly (a load error or a hang), never with wrong text. A guard needs a GGUF of
    each architecture small enough for CI; today's evidence is those models served
@@ -1395,32 +1395,32 @@ They are not equal in consequence; this is the order to close them in.
    (spiceai/llama.cpp#33) would be an abort with one graph slot if lost, covered by
    the fork's `test-meta-shared-views`; a guard here would need a model split by
    tensor across devices, and Spice's default of two graph slots does not reach it.
-11. `tiberius`'s bound on the memory reserved up front from a declared `IMAGE`,
+10. `tiberius`'s bound on the memory reserved up front from a declared `IMAGE`,
     `TEXT` or `NTEXT` value length, and every value's growth toward its declared
     length, one row in part. Losing either costs memory while the value is held. The
     fork's decode tests guard both; a guard here needs a memory measurement around the query.
 
-12. `clickhouse-rs` 1 MiB reservation and the trim of a loaded column, one row in part. Losing
+11. `clickhouse-rs` 1 MiB reservation and the trim of a loaded column, one row in part. Losing
    them lets a ClickHouse server declare a row count that aborts `spiced` on its allocation. A
    guard needs a memory measurement around the query. The refusals are guarded.
 
-13. `vortex` one-shot result channels on the single-runtime path and for segment reads, two rows —
+12. `vortex` one-shot result channels on the single-runtime path and for segment reads, two rows —
     with the `oneshot` crate's channel a cancelled query can crash `spiced`, the hazard
     `crates/cayenne/tests/vortex_task_cancellation.rs` covers for tasks spawned on Tokio. Upstream
     0.93.0 uses `futures::channel::oneshot`. Cancelling spawned tasks and segment reads after their
     first poll, under load, reproduced no crash with it, so neither stress tells the patch from
     upstream. Spice does not use the single runtime. Next: check whether these patches are still
     needed.
-14. `spark-connect-rs`, two rows. Trusting the operating system's root certificates: losing it
+13. `spark-connect-rs`, two rows. Trusting the operating system's root certificates: losing it
     can fail a TLS connection whose certificate authority only the operating system trusts, as behind
     a proxy with a private one. That a Spark endpoint is dialled over TLS at all is guarded; a guard
     for the roots needs a TLS server whose authority is only in the operating system's store. Sorting
     the proto files before code generation: losing it changes no result, only the bytes of a build.
-15. `datafusion-federation` moving `UNNEST` columns to the remote table's name (PRs #21 and #28), one row:
+14. `datafusion-federation` moving `UNNEST` columns to the remote table's name (PRs #21 and #28), one row:
     a query over a dataset named differently from its source table names a relation the source does not
     have. A guard needs a federated `UNNEST` over such a dataset whose SQL differs without the patch; the
     general rewrite of names already covers an `UNNEST` of a column and of a function's result.
-16. `datafusion-table-providers` connections, schemas and generated SQL, five rows:
+15. `datafusion-table-providers` connections, schemas and generated SQL, five rows:
     - an `UPDATE` or `DELETE` that repeats an expression names a column the table has (PR #151). A dataset
       asks the provider it reads through instead of the writer, so the loss shows only on the writer itself.
     - `pg_sslrootcert` can hold the certificate text (PR #634): the connection fails. A guard needs a
@@ -1434,7 +1434,7 @@ They are not equal in consequence; this is the order to close them in.
 
 **Security.** Queries answer as before; what is lost is protection:
 
-17. `datafusion-ballista` metadata, such as an API key, on the calls of Ballista's own client to a
+16. `datafusion-ballista` metadata, such as an API key, on the calls of Ballista's own client to a
     scheduler (fork PR #3, upstream's now). Spice does not use that client, and its executors dial the
     scheduler without the interceptor, so there is no behaviour of ours to assert on. Losing the TLS
     settings fails the build, and their use by a shuffle fetch is guarded.
@@ -1442,16 +1442,16 @@ They are not equal in consequence; this is the order to close them in.
 **Blocked, not merely undone.** These have been looked at and cannot be closed by
 writing a test; each says what would unblock it:
 
-18. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
+17. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
    that counts registered splits; a guard here needs the same count through the
    scan the opener builds, which the opener does not expose.
-19. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
+18. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
    there is no behaviour of ours to assert on. The same holds for three `datafusion-ballista`
    rows: jobs refused while the scheduler shuts down, which needs Spice to drain its scheduler; the
    in-memory shuffle output removed when a job succeeds, which needs an executor that serves the
    scheduler's calls instead of polling; and the status loop that stops on a closed channel, which
    `poll_loop` keeps open.
-20. The patches only the SQLite accelerator reached, removed in v2.5 (six rows):
+19. The patches only the SQLite accelerator reached, removed in v2.5 (six rows):
    `rusqlite` `bundled-decimal`, the `sea-query` SQLite decimal declared type, and
    `datafusion-table-providers`' `SQLite` row reader (PR #87), interval rewrite (PR #88),
    `Unnest` refusal (PR #105) and nested columns stored as JSON (PR #90). Nothing in this
@@ -1461,7 +1461,7 @@ writing a test; each says what would unblock it:
 **Diagnostics only.** The query is unaffected; what is lost is the ability to see
 how it ran:
 
-21. `datafusion-ballista` distributed `EXPLAIN ANALYZE` (fork PR #34, now
+20. `datafusion-ballista` distributed `EXPLAIN ANALYZE` (fork PR #34, now
    upstream's; `EXPLAIN FORMAT TREE` is not carried) — only the planner of Ballista's own client builds
    it, and Spice does not use that planner, so there is no behaviour of ours to assert on. Plain `EXPLAIN`
    is guarded through the cluster harness.
@@ -1472,7 +1472,7 @@ the scheduled TPC-H/TPC-DS jobs), which already trend these numbers over time an
 will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
-22. `vortex` OnPair `LIKE` on the codes, a sample's winner
+21. `vortex` OnPair `LIKE` on the codes, a sample's winner
     compressed once and a dictionary run's search on the CPU pool;
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
     `mistral.rs` `deepseek41` and `glm5-next` decode kernels (spiceai/mistral.rs#49), which
@@ -1507,8 +1507,10 @@ without becoming a flaky timing test:
     (the `status by path` query of `crates/cayenne/benches/json_key_logs_queries.rs`;
     spiceai/datafusion#325).
 
-23. Four rows not to leave to those suites: a test here could see the loss without timing anything,
+22. Five rows not to leave to those suites: a test here could see the loss without timing anything,
     in a plan, an estimate or a count:
+    - `datafusion-ballista`, one row in part: an executor's wait of 500 ms before a first poll succeeds.
+      The later waits and the log level are guarded; a guard for this one needs the times of the first two polls.
     - `arrow-rs`, one row: the
       column-index and offset-index policies applied one at a time, without which a read can skip fewer
       pages, needs a read that asks for one index on a reader told to preload the other. No Spice path
@@ -1522,7 +1524,7 @@ without becoming a flaky timing test:
 **Unoptimised builds only.** No query answers anything differently; what is lost
 is stack headroom in a debug build (release builds were not measured):
 
-24. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
+23. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
     it keeps the unparser's opt-level-0 frame from growing with #233 and #234, which
     without it push the fork's `roundtrip_statement` past the 2 MiB default test
     thread (it needs 2,112 KiB without the refactor, 1,984 KiB with it). This repo's
