@@ -2098,7 +2098,7 @@ impl Runtime {
             .await?;
         ds = resolved_ds;
         // What revoked it reports the dataset's status.
-        if claim.is_revoked() {
+        if claim.is_revoked_claim() {
             return Err(Error::UnableToCreateAcceleratedTable {
                 dataset: ds.name.clone(),
                 source: Box::new(crate::datafusion::Error::DatasetChanged {
@@ -2188,7 +2188,7 @@ impl Runtime {
 
                 Ok(())
             }
-            Err(err) if claim.is_revoked() => Err(err),
+            Err(err) if claim.is_revoked_claim() => Err(err),
             Err(err) => {
                 let permanent = is_permanent_dataset_failure(&err);
                 if permanent {
@@ -2428,7 +2428,9 @@ impl Runtime {
                 }
                 continue;
             }
-            if !dataset.is_accelerated() {
+            // An edit that turned acceleration off and could not load it still has to
+            // replace the table this reopens.
+            if !dataset.is_accelerated() && !edited {
                 continue;
             }
             let app = loaded_from.filter(|_| !edited).unwrap_or(app);
@@ -2528,15 +2530,28 @@ impl Runtime {
                 };
                 self.status
                     .update_dataset(&ds.name, status::ComponentStatus::Refreshing);
-                let failed = self
-                    .full_reload(
+                let failed = if ds.is_accelerated() {
+                    self.full_reload(
                         ds,
                         connector,
                         claim.clone(),
                         ReloadCause::WriterChanged,
                         recreate,
                     )
-                    .await;
+                    .await
+                } else {
+                    // Only an accelerated table is compared with the claim when it is
+                    // registered, so the load a change supersedes does all of this one.
+                    Arc::clone(self)
+                        .remove_dataset_with_bootstrap(
+                            ds.name.clone(),
+                            None,
+                            CacheInvalidation::Reload,
+                            &claim,
+                        )
+                        .await
+                        .then(|| claim.clone())
+                };
                 let Some(bootstrap) = failed else {
                     // What revoked the claim loads the dataset or removed it, unless
                     // that fails too.
@@ -2799,7 +2814,7 @@ impl Runtime {
                 // that table keeps serving queries, so none fails meanwhile.
                 if !recreate
                     && self.df.table_exists(&ds.name)
-                    && (cause == ReloadCause::WriterChanged
+                    && ((cause == ReloadCause::WriterChanged && ds.is_accelerated())
                         || Self::accelerated_dataset_supports_hot_reload(&ds, &*connector))
                 {
                     tracing::info!("Accelerated Dataset {} updating...", &ds.name);
@@ -9914,7 +9929,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 .await
                 .expect("the runtime is not shutting down")
                 .expect("nothing else is replacing orders");
-            for name in [orders(), customers.clone()] {
+            for name in [orders(), customers] {
                 changes
                     .send(WriterRoleChange::Dataset(name))
                     .expect("the reload loop runs");
@@ -10133,6 +10148,61 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             let loaded =
                 test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
                     if ids(&runtime).await == Ok(vec![1, 2, 3]) {
+                        return true;
+                    }
+                    pass_a_retry().await;
+                    false
+                })
+                .await;
+            assert!(loaded, "{:?}", status_of_orders(&runtime));
+            assert!(edit.reads.load(Ordering::SeqCst) > 0);
+            runtime.status.mark_shutdown();
+        }
+
+        /// An edit that turns acceleration off can fail to load while a reopening of the
+        /// table it is to replace fails too. That table serves until the edit can load.
+        #[tokio::test]
+        async fn an_edit_that_turns_acceleration_off_is_loaded_once_it_can() {
+            let edit = Arc::new(Reopening::default());
+            register_connector_factory(
+                "unaccelerated",
+                Arc::new(ReopeningConnectorFactory {
+                    reopening: Arc::clone(&edit),
+                }),
+            )
+            .await;
+            edit.unreachable.store(true, Ordering::SeqCst);
+            let edited = Edited {
+                at: EditedAt::Source,
+                registered: true,
+                unreadable: true,
+            };
+            let (runtime, reopening) = serving_for(edited).await;
+            let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                Arc::downgrade(&runtime),
+                requests,
+            ));
+            let served = runtime.df.capture_table_instance(&orders()).await;
+            let app = Arc::new(
+                app::AppBuilder::new("writer_change_reload")
+                    .with_dataset(spicepod_dataset("unaccelerated:any", "orders"))
+                    .build(),
+            );
+            apply_while_orders_reopens(&runtime, &reopening, &changes, app, edited).await;
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                pass_a_retry().await;
+            }
+            assert!(runtime.df.table_instance_is_current(&served).await);
+            assert_eq!(ids(&runtime).await, Ok(vec![1, 2, 3]));
+
+            edit.unreachable.store(false, Ordering::SeqCst);
+            let loaded =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    if !runtime.df.table_instance_is_current(&served).await
+                        && ids(&runtime).await == Ok(vec![1, 2, 3])
+                    {
                         return true;
                     }
                     pass_a_retry().await;

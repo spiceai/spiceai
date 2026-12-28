@@ -1168,6 +1168,8 @@ pub struct AcceleratorBootstrap {
 #[derive(Default)]
 struct BootstrapOwner {
     state: ParkingMutex<BootstrapOwnerState>,
+    /// Made by [`DataFusion::claim_for_reload`].
+    claim: bool,
 }
 
 #[derive(Default)]
@@ -1214,6 +1216,12 @@ impl AcceleratorBootstrap {
         self.owner
             .as_ref()
             .is_some_and(|owner| owner.state.lock().revoked)
+    }
+
+    /// [`Self::is_revoked`], for a claim of [`DataFusion::claim_for_reload`]: what
+    /// revoked it reports the dataset's status and load errors.
+    pub(crate) fn is_revoked_claim(&self) -> bool {
+        self.is_revoked() && self.owner.as_ref().is_some_and(|owner| owner.claim)
     }
 
     pub(crate) fn is_bootstrapped(&self) -> bool {
@@ -4447,7 +4455,6 @@ impl DataFusion {
         dataset: Arc<Dataset>,
         accelerator: Arc<dyn dataaccelerator::DataAccelerator>,
     ) -> Result<AcceleratorBootstrap> {
-        let name = dataset.name.to_string();
         accelerator
             .validate_init(dataset.as_ref())
             .await
@@ -4457,7 +4464,7 @@ impl DataFusion {
             .drain_previous()
             .await
             .context(UnableToDrainChangesSnafu {
-                dataset_name: name.clone(),
+                dataset_name: dataset.name.to_string(),
             })?;
         let owner = Arc::new(BootstrapOwner::default());
         self.bootstrap_owners.lock().insert(
@@ -4568,7 +4575,12 @@ impl DataFusion {
         &self,
         name: &TableReference,
     ) -> AcceleratorBootstrap {
-        let owner = Arc::new(BootstrapOwner::default());
+        self.own_bootstrap(name, BootstrapOwner::default())
+    }
+
+    /// Registers `owner` for `name`, or revokes it if there is a live one.
+    fn own_bootstrap(&self, name: &TableReference, owner: BootstrapOwner) -> AcceleratorBootstrap {
+        let owner = Arc::new(owner);
         let mut owners = self.bootstrap_owners.lock();
         let resolved = resolve_table_reference(name.clone());
         if owners.get(&resolved).and_then(Weak::upgrade).is_some() {
@@ -4640,7 +4652,11 @@ impl DataFusion {
             return Ok(None);
         };
         let mut permit = permit.context(drained.clone())?;
-        let claim = self.awaiting_accelerator_reinitialization(name);
+        let owner = BootstrapOwner {
+            claim: true,
+            ..BootstrapOwner::default()
+        };
+        let claim = self.own_bootstrap(name, owner);
         // Asked only now: a change that began before the claim could be revoked is
         // seen by `wanted`, and one that begins after it revokes it.
         if claim.is_revoked() || !wanted.await || claim.is_revoked() {
