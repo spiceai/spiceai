@@ -1311,6 +1311,7 @@ impl Runtime {
                     },
                 ));
             };
+            let _ended = load.attempted().drop_guard();
 
             let mut state = bootstrap_status.lock().await;
             let (bootstrap, replacement_pending) = &mut *state;
@@ -2322,9 +2323,6 @@ impl Runtime {
         // replaces, the watch that asks for the reload among them, so a reload
         // that leaves that table registered is tried again from here.
         let mut kept = KeptTables::new();
-        // The loads this asked for, by the dataset each loads.
-        let mut loads: HashMap<ResolvedTableReference, tokio::task::JoinHandle<()>> =
-            HashMap::new();
         loop {
             let (change, retried) = if let Some(change) = queued.pop_front() {
                 (change, None)
@@ -2332,10 +2330,7 @@ impl Runtime {
                 tokio::select! {
                     change = changes.recv() => match change {
                         Some(change) => (change, None),
-                        None => {
-                            join_all(loads.into_values()).await;
-                            return;
-                        }
+                        None => return,
                     },
                     (name, table) = next_kept_table(&mut kept) => {
                         (WriterRoleChange::Dataset(name), Some(table))
@@ -2394,21 +2389,6 @@ impl Runtime {
             else {
                 continue;
             };
-            // A `localpod` dataset cannot load while the dataset it reads is
-            // unregistered, and that failure is not retried, so neither starts
-            // while the other loads.
-            loads.retain(|_, load| !load.is_finished());
-            if !loads.is_empty()
-                && reads_or_is_read_by(
-                    &dataset,
-                    &Arc::clone(&this).get_valid_datasets(&app, LogErrors(false)),
-                    |name| loads.contains_key(name),
-                )
-            {
-                let at = tokio::time::Instant::now() + SPICEPOD_CHANGE_RETRY;
-                kept.insert(name, (at, served));
-                continue;
-            }
             // A dataset the reload could not reopen is loaded again as an added
             // one is, retrying, rather than wait for another change of writer
             // that may never come.
@@ -2421,11 +2401,19 @@ impl Runtime {
                 )
                 .await
             {
-                // Not awaited here: a Spicepod change can take long to apply.
-                loads.insert(
-                    resolve_table_reference(name.clone()),
-                    tokio::spawn(this.load_again_if_unchanged(dataset, served, load_again)),
-                );
+                if this
+                    .load_again_if_unchanged(dataset, served.as_ref(), load_again)
+                    .await
+                    == LoadedAgain::PutOff
+                {
+                    let served = if this.still_serves(&name, served.as_ref()).await {
+                        served
+                    } else {
+                        None
+                    };
+                    let at = tokio::time::Instant::now() + WRITER_ROLE_RELOAD_RETRY;
+                    kept.insert(name.clone(), (at, served));
+                }
             } else if let Some(served) = served
                 && this.df.table_instance_is_current(&served).await
             {
@@ -2453,84 +2441,78 @@ impl Runtime {
     /// Loads `ds` after a change of writer could not reopen it, unless a Spicepod
     /// change made meanwhile removed it, defined it otherwise, or loaded it itself
     /// (#18466). `served` is the table registered when the reload began.
+    ///
+    /// Returns once the first attempt to load an unregistered dataset has ended, so
+    /// that what reads the dataset is reopened after it. Further attempts run on.
     async fn load_again_if_unchanged(
-        self: Arc<Self>,
+        self: &Arc<Self>,
         ds: Arc<Dataset>,
-        served: Option<TableInstance>,
+        served: Option<&TableInstance>,
         load_again: LoadAgain,
-    ) {
+    ) -> LoadedAgain {
         let (ds, load) = {
             // Held until the load is queued: a change applied before that is
             // seen here, and one applied after it supersedes the load.
-            let _unchanging = self.apply_app_lock.lock().await;
+            let Ok(_unchanging) = self.apply_app_lock.try_lock() else {
+                return LoadedAgain::PutOff;
+            };
             let Some(app) = self.read_app().await else {
-                return;
+                return LoadedAgain::Done;
             };
             let Some(ds) = self
                 .declared_dataset(&app, &ds.name)
                 .filter(|declared| *declared == ds)
             else {
-                return;
+                return LoadedAgain::Done;
             };
-            if self.dataset_loads.is_active(&ds.name) {
-                return;
-            }
             // Another table there took over without a change of the definition.
             // It asks to be reopened itself if it has to be.
-            if !self.still_serves(&ds.name, served.as_ref()).await && self.df.table_exists(&ds.name)
-            {
-                return;
+            if !self.still_serves(&ds.name, served).await && self.df.table_exists(&ds.name) {
+                return LoadedAgain::Done;
+            }
+            // It may have registered `served` already, and register nothing more.
+            if self.dataset_loads.is_active(&ds.name) {
+                return LoadedAgain::PutOff;
             }
             self.status
                 .update_dataset(&ds.name, status::ComponentStatus::Refreshing);
             let load = self.dataset_loads.begin(&ds.name, stored_signal(&ds));
             (ds, load)
         };
-        let bootstrap = match load_again {
-            LoadAgain::Over(bootstrap) => bootstrap,
-            LoadAgain::Anew { initialize } => {
-                // Not under the apply lock: the table's accepted writes may have to
-                // wait for their store, and other datasets' edits should not.
-                if !self.unregister_for(&ds, &load).await {
-                    return;
-                }
-                if initialize {
-                    self.df.awaiting_accelerator_reinitialization(&ds.name)
-                } else {
-                    BootstrapStatus::None.into()
-                }
-            }
-        };
         let load_semaphore = Arc::clone(&self.dataset_load_semaphore);
-        self.load_dataset(ds, bootstrap, load_semaphore, load).await;
-    }
-
-    /// Unregisters `ds` so that `load` can load it anew, trying again until it can.
-    /// Returns `false` if `load` was superseded or the runtime shuts down first.
-    async fn unregister_for(self: &Arc<Self>, ds: &Dataset, load: &DatasetLoad) -> bool {
-        let shutdown_token = self.status.shutdown_token();
-        loop {
-            {
-                let Some(_attempt) = load.start_attempt().await else {
-                    return false;
-                };
-                if Arc::clone(self)
-                    .remove_dataset(
-                        ds.name.clone(),
-                        ds.acceleration.as_ref(),
-                        CacheInvalidation::Reload,
-                    )
-                    .await
-                {
-                    return true;
-                }
+        let initialize = match load_again {
+            LoadAgain::Over(bootstrap) => {
+                tokio::spawn(Arc::clone(self).load_dataset(ds, bootstrap, load_semaphore, load));
+                return LoadedAgain::Done;
             }
-            tokio::select! {
-                () = tokio::time::sleep(WRITER_ROLE_RELOAD_RETRY) => {},
-                () = load.superseded() => return false,
-                () = shutdown_token.cancelled() => return false,
+            LoadAgain::Anew { initialize } => initialize,
+        };
+        {
+            // Not under the apply lock: the table's accepted writes may have to
+            // wait for their store, and other datasets' edits should not.
+            let Some(_attempt) = load.start_attempt().await else {
+                return LoadedAgain::Done;
+            };
+            if !Arc::clone(self)
+                .remove_dataset(
+                    ds.name.clone(),
+                    ds.acceleration.as_ref(),
+                    CacheInvalidation::Reload,
+                )
+                .await
+            {
+                return LoadedAgain::PutOff;
             }
         }
+        let bootstrap = if initialize {
+            self.df.awaiting_accelerator_reinitialization(&ds.name)
+        } else {
+            BootstrapStatus::None.into()
+        };
+        let attempted = load.attempted();
+        tokio::spawn(Arc::clone(self).load_dataset(ds, bootstrap, load_semaphore, load));
+        attempted.cancelled().await;
+        LoadedAgain::Done
     }
 
     async fn is_installed(&self, app: &Arc<App>) -> bool {
@@ -4997,47 +4979,6 @@ fn localpod_parent(ds: &Dataset) -> Option<ResolvedTableReference> {
         .then(|| resolve_table_reference(TableReference::parse_str(ds.path())))
 }
 
-/// Whether `matches` holds for `ds` or for a dataset in `all` that it reads through
-/// `localpod`, directly or not.
-fn reads_any_of(
-    ds: &Dataset,
-    all: &[Arc<Dataset>],
-    matches: impl Fn(&ResolvedTableReference) -> bool,
-) -> bool {
-    let mut name = resolve_table_reference(ds.name.clone());
-    let mut parent = localpod_parent(ds);
-    // Bounded, so a `localpod` cycle ends.
-    for _ in 0..=all.len() {
-        if matches(&name) {
-            return true;
-        }
-        let Some(next) = parent else {
-            return false;
-        };
-        parent = all
-            .iter()
-            .find(|ds| resolve_table_reference(ds.name.clone()) == next)
-            .and_then(|ds| localpod_parent(ds));
-        name = next;
-    }
-    false
-}
-
-/// Whether `matches` holds for `ds`, for a dataset in `all` that it reads through
-/// `localpod`, or for one that reads it.
-fn reads_or_is_read_by(
-    ds: &Dataset,
-    all: &[Arc<Dataset>],
-    matches: impl Fn(&ResolvedTableReference) -> bool,
-) -> bool {
-    let name = resolve_table_reference(ds.name.clone());
-    reads_any_of(ds, all, &matches)
-        || all.iter().any(|other| {
-            matches(&resolve_table_reference(other.name.clone()))
-                && reads_any_of(other, all, |read| *read == name)
-        })
-}
-
 /// Whether `name` is a `localpod` dataset queued in `localpod_by_parent`. A queued dataset
 /// registers nothing until its chain runs, so a `localpod` dataset reading through it must queue
 /// behind it too.
@@ -5126,8 +5067,7 @@ fn with_localpod_dependents(
 /// `None` for a request put off for a Spicepod change while none was registered.
 type KeptTables = HashMap<TableReference, (tokio::time::Instant, Option<TableInstance>)>;
 
-/// How soon a reload put off for a Spicepod change being applied, or for another
-/// load, is tried again.
+/// How soon a reload put off for a Spicepod change being applied is tried again.
 const SPICEPOD_CHANGE_RETRY: Duration = Duration::from_secs(1);
 
 /// The table in `kept` whose time comes first, taken out of it once that time
@@ -5178,6 +5118,15 @@ enum HotReload {
     /// The table it was to replace is no longer the registered one, so it
     /// registered nothing.
     Superseded,
+}
+
+/// Whether a dataset that could not be reopened was loaded again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadedAgain {
+    /// It was, or no longer has to be.
+    Done,
+    /// Something else is changing it, or its table could not be unregistered yet.
+    PutOff,
 }
 
 /// How to load a dataset that a reload could not update.
@@ -9546,7 +9495,12 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                     assert!(edit.await.expect("the edit is applied"));
                 }
             }
-            // The loop ends once it has handled the request, and any load it asked for has ended.
+            // Tries again what it put off for the edit.
+            for _ in 0..3 {
+                pass_a_retry().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // The loop ends once it has handled the request, a first load included.
             drop(changes);
             tokio::time::timeout(Duration::from_secs(60), reopenings)
                 .await

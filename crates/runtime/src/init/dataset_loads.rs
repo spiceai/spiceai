@@ -119,6 +119,8 @@ pub(crate) struct DatasetLoad {
     id: u64,
     attempt_lock: Arc<Mutex<()>>,
     token: CancellationToken,
+    /// Cancelled once the first attempt has ended.
+    attempted: CancellationToken,
     /// An apply kept the previous dataset's registration until this load can
     /// initialize its replacement. Other same-name tables do not qualify.
     pub(crate) retains_registration: bool,
@@ -158,6 +160,7 @@ impl DatasetLoads {
             id,
             attempt_lock: Arc::clone(&entry.attempt_lock),
             token: entry.token.clone(),
+            attempted: CancellationToken::new(),
             retains_registration: false,
         }
     }
@@ -298,6 +301,11 @@ impl DatasetLoad {
         (!self.token.is_cancelled()).then_some(guard)
     }
 
+    /// Cancelled once an attempt of this load, or the load itself, has ended.
+    pub(crate) fn attempted(&self) -> CancellationToken {
+        self.attempted.clone()
+    }
+
     /// Resolves when this load is superseded. The load must then be dropped,
     /// together with any attempt it is running: [`DatasetLoads::supersede`]
     /// waits for that attempt's guard. An attempt whose work cannot be dropped
@@ -314,6 +322,7 @@ impl DatasetLoad {
 
 impl Drop for DatasetLoad {
     fn drop(&mut self) {
+        self.attempted.cancel();
         let mut loads = self.loads.loads.lock();
         if let Some(entry) = loads.get_mut(&self.name) {
             entry.active = entry.active.saturating_sub(1);
