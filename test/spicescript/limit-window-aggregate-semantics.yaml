@@ -92,6 +92,13 @@ steps:
       FROM (SELECT id FROM t UNION ALL SELECT id + 40000 AS id FROM t) ORDER BY r LIMIT 2 OFFSET 1
     expect: { rows: [['80000', '2'], ['80000', '3']] }
 
+  # A window over a window reads as many rows ahead as both frames together.
+  - query: >-
+      SELECT id, max(m) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS r
+      FROM (SELECT id, max(id) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS m FROM few)
+      ORDER BY id LIMIT 1
+    expect: { rows: [['1', '3']] }
+
   # The arm's constant comes first in the order of the running count.
   - query: >-
       SELECT tag, id, x, row_number() OVER (ORDER BY tag, id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn
