@@ -1,5 +1,5 @@
 name: otlp-ingest-wal
-duration: 14s
+duration: 39s
 tags: []
 description: >
   An OTLP dataset whose data is in a local directory
