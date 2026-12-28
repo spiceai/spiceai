@@ -2833,14 +2833,43 @@ mod replica_open_tests {
                 .table_name,
             "orders"
         );
+        assert!(matches!(
+            replica.stored_replica_table(&replica_source, "sink:").await,
+            Ok(data_accelerator_api::StoredReplicaTable::AwaitingInitialLoad {
+                recorded_address: stored_writer,
+                configured_address,
+            }) if stored_writer == recorded_address && configured_address == location.as_str()
+        ));
+        writer
+            .open_checkpoint_sidecar(&writer_source, OpenOption::OpenExisting)
+            .await
+            .expect("writer sidecar")
+            .blob_checkpoint_store(runtime_checkpoint_api::INITIAL_LOAD_TABLE)
+            .expect("initial load record")
+            .upsert("loaded")
+            .await
+            .expect("record the initial load");
+        let stored = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match replica
+                    .stored_replica_table(&replica_source, "sink:")
+                    .await
+                    .expect("read stored schema and primary key")
+                {
+                    data_accelerator_api::StoredReplicaTable::AwaitingInitialLoad { .. } => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    stored => return stored,
+                }
+            }
+        })
+        .await
+        .expect("the copy follows the record");
         let data_accelerator_api::StoredReplicaTable::Present {
             schema,
             primary_key,
             recorded_address: stored_writer,
-        } = replica
-            .stored_replica_table(&replica_source, "sink:")
-            .await
-            .expect("read stored schema and primary key")
+        } = stored
         else {
             panic!("orders is present in the copy");
         };

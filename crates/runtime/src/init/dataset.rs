@@ -98,6 +98,10 @@ use util::{error_spaced, warn_spaced};
 /// bound once per dataset.
 const HOT_RELOAD_INITIAL_REFRESH_TIMEOUT: Duration = Duration::from_mins(5);
 
+/// How often a read replica checks whether a table on its copy has completed its
+/// initial load.
+const REPLICA_INITIAL_LOAD_POLL: Duration = Duration::from_secs(1);
+
 /// What a caller of [`Runtime::invalidate_cached_results_because`] is doing to the
 /// dataset, which decides what the operator is told they will observe when the
 /// invalidation itself fails.
@@ -936,6 +940,18 @@ impl Runtime {
         >,
     ) -> Result<()> {
         use data_accelerator_api::StoredReplicaTable;
+        let mut stored = stored;
+        // Not left to the load's retries, which back off to minutes: the initial load
+        // can take long, and the dataset is ready as soon as it has arrived.
+        while let Ok(StoredReplicaTable::AwaitingInitialLoad {
+            recorded_address,
+            configured_address,
+        }) = stored
+        {
+            self.report_replica_not_arrived(ds, recorded_address, configured_address);
+            tokio::time::sleep(REPLICA_INITIAL_LOAD_POLL).await;
+            stored = self.stored_replica_table(ds).await;
+        }
         match stored.map_err(|source| self.report_replica_load_error(ds, source))? {
             StoredReplicaTable::Present {
                 schema,
@@ -974,25 +990,38 @@ impl Runtime {
             StoredReplicaTable::NotArrived {
                 recorded_address,
                 configured_address,
-            } => {
-                let error = Error::ReplicaTableNotArrived {
-                    dataset: ds.name.clone(),
-                    configured_address,
-                };
-                let message = error.to_string();
-                if self.status.dataset_waiting_for_arrival(&ds.name).is_none() {
-                    tracing::info!("{message}");
-                }
-                self.status
-                    .set_dataset_read_replica(&ds.name, recorded_address, Some(message));
-                if !self.df.table_exists(&ds.name) {
-                    self.status
-                        .update_dataset(&ds.name, status::ComponentStatus::Initializing);
-                }
-                Err(error)
             }
+            | StoredReplicaTable::AwaitingInitialLoad {
+                recorded_address,
+                configured_address,
+            } => Err(self.report_replica_not_arrived(ds, recorded_address, configured_address)),
             StoredReplicaTable::NotReplicated => Ok(()),
         }
+    }
+
+    /// Reports that a copy does not hold `ds` to serve yet, and returns the error to
+    /// retry its load with.
+    fn report_replica_not_arrived(
+        &self,
+        ds: &Dataset,
+        recorded_address: Arc<str>,
+        configured_address: String,
+    ) -> Error {
+        let error = Error::ReplicaTableNotArrived {
+            dataset: ds.name.clone(),
+            configured_address,
+        };
+        let message = error.to_string();
+        if self.status.dataset_waiting_for_arrival(&ds.name).is_none() {
+            tracing::info!("{message}");
+        }
+        self.status
+            .set_dataset_read_replica(&ds.name, recorded_address, Some(message));
+        if !self.df.table_exists(&ds.name) {
+            self.status
+                .update_dataset(&ds.name, status::ComponentStatus::Initializing);
+        }
+        error
     }
 
     async fn try_load_dataset_once(
@@ -3947,6 +3976,10 @@ impl Runtime {
                         | data_accelerator_api::StoredReplicaTable::NotArrived {
                             recorded_address,
                             ..
+                        }
+                        | data_accelerator_api::StoredReplicaTable::AwaitingInitialLoad {
+                            recorded_address,
+                            ..
                         },
                     ) => {
                         status.set_dataset_read_replica(&ds.name, recorded_address, None);
@@ -6044,6 +6077,7 @@ mod tests {
                 ("orders_full", RefreshMode::Full),
                 ("orders_changes", RefreshMode::Changes),
                 ("orders_append", RefreshMode::Append),
+                ("orders_empty", RefreshMode::Full),
                 ("orders_late", RefreshMode::Full),
             ] {
                 let mut dataset = spicepod_dataset("replica_never_connect:orders", name);
@@ -6103,7 +6137,7 @@ mod tests {
             .await;
         let writer_datasets =
             Arc::clone(&writer).get_valid_datasets(&Arc::new(writer_app), LogErrors(false));
-        let store_orders = |dataset: Arc<Dataset>| {
+        let create_orders = |dataset: Arc<Dataset>| {
             let writer = Arc::clone(&writer);
             let schema = Arc::clone(&schema);
             let constraints = constraints.clone();
@@ -6127,6 +6161,11 @@ mod tests {
                     .ctx
                     .register_table(dataset.name.clone(), provider)
                     .expect("register writer table");
+            }
+        };
+        let insert_orders = |dataset: Arc<Dataset>| {
+            let writer = Arc::clone(&writer);
+            async move {
                 writer
                     .df
                     .ctx
@@ -6138,9 +6177,31 @@ mod tests {
                     .expect("commit two rows");
             }
         };
+        // As a writer does once its refresh completes the initial load.
+        let record_initial_load = |dataset: Arc<Dataset>| {
+            let registry = writer.accelerator_engine_registry();
+            async move {
+                crate::dataaccelerator::spice_sys::sidecar_for(
+                    dataset.as_ref(),
+                    registry,
+                    runtime_acceleration::sidecar::OpenOption::CreateIfNotExists,
+                )
+                .await
+                .expect("writer sidecar")
+                .blob_checkpoint_store(runtime_checkpoint_api::INITIAL_LOAD_TABLE)
+                .expect("initial load record")
+                .upsert("loaded")
+                .await
+                .expect("record the initial load");
+            }
+        };
         for dataset in &writer_datasets {
             if dataset.name.table() != "orders_late" {
-                store_orders(Arc::clone(dataset)).await;
+                create_orders(Arc::clone(dataset)).await;
+                if dataset.name.table() != "orders_empty" {
+                    insert_orders(Arc::clone(dataset)).await;
+                }
+                record_initial_load(Arc::clone(dataset)).await;
             }
         }
 
@@ -6215,12 +6276,39 @@ mod tests {
             .iter()
             .find(|dataset| dataset.name == late)
             .expect("writer dataset held back");
-        store_orders(Arc::clone(late_dataset)).await;
+        // Neither the empty table nor its rows are served before the writer has
+        // completed the initial load. A replica takes over what its copy holds in 1 s.
+        for loaded in [false, true] {
+            if loaded {
+                insert_orders(Arc::clone(late_dataset)).await;
+            } else {
+                create_orders(Arc::clone(late_dataset)).await;
+            }
+            let served = test_framework::utils::wait_until_true(Duration::from_secs(4), || async {
+                replica.df.table_exists(&late)
+                    || replica.status.get_dataset_statuses().get(&late)
+                        != Some(&status::ComponentStatus::Initializing)
+            })
+            .await;
+            assert!(
+                !served,
+                "served before the initial load, rows committed: {loaded}, statuses: {:?}",
+                replica.status.get_dataset_statuses()
+            );
+            replica
+                .df
+                .ctx
+                .sql("SELECT count(*) FROM orders_late")
+                .await
+                .expect_err("a query must fail rather than count no rows");
+        }
+        record_initial_load(Arc::clone(late_dataset)).await;
 
         for name in [
             "orders_full",
             "orders_changes",
             "orders_append",
+            "orders_empty",
             "orders_late",
         ] {
             let table_ref = TableReference::bare(name);
@@ -6333,22 +6421,25 @@ mod tests {
                     .to_string()
                     .ends_with(&write_error)
             );
-            let rows = replica
+            let query = replica
                 .df
                 .ctx
                 .sql(&format!(
                     r#"SELECT "OrderId" FROM {name} ORDER BY "OrderId""#
                 ))
                 .await
-                .expect("plan stored query")
-                .collect()
-                .await
-                .expect("query copied rows");
+                .expect("plan stored query");
+            let columns = Arc::new(query.schema().as_arrow().clone());
+            let rows = query.collect().await.expect("query copied rows");
             assert_eq!(
-                arrow::util::pretty::pretty_format_batches(&rows)
+                arrow::util::pretty::pretty_format_batches_with_schema(columns, &rows)
                     .expect("format rows")
                     .to_string(),
-                "+---------+\n| OrderId |\n+---------+\n| 7       |\n| 42      |\n+---------+"
+                if name == "orders_empty" {
+                    "+---------+\n| OrderId |\n+---------+\n+---------+"
+                } else {
+                    "+---------+\n| OrderId |\n+---------+\n| 7       |\n| 42      |\n+---------+"
+                }
             );
         }
         assert_eq!(replica.status.dataset_waiting_for_arrival(&late), None);

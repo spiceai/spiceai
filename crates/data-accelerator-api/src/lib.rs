@@ -579,6 +579,12 @@ pub enum StoredReplicaTable {
         recorded_address: Arc<str>,
         configured_address: String,
     },
+    /// The table has arrived, but its writer had not completed the initial load
+    /// (`INITIAL_LOAD_TABLE`) in the version that has.
+    AwaitingInitialLoad {
+        recorded_address: Arc<str>,
+        configured_address: String,
+    },
     /// The table's Arrow schema and primary key column names, with the writer's address.
     Present {
         schema: SchemaRef,

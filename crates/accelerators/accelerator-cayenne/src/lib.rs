@@ -4864,6 +4864,9 @@ impl DataAccelerator for CayenneAccelerator {
                 });
             }
         };
+        let storage = |error: CheckpointError| StoredReplicaTableError::Storage {
+            source: Box::new(error),
+        };
         let not_arrived = || StoredReplicaTable::NotArrived {
             recorded_address: Arc::clone(&recorded_address),
             configured_address: check.location().to_owned(),
@@ -4919,10 +4922,27 @@ impl DataAccelerator for CayenneAccelerator {
             let columns = key.iter().map(ToString::to_string).collect::<Vec<_>>();
             definition = definition.with_list_setting("primary_key", &columns);
         }
-        match catalog
-            .stored_replica_table(&source.name().to_string(), &definition)
-            .await
-        {
+        let name = source.name().to_string();
+        let mut stored = catalog.stored_replica_table(&name, &definition).await;
+        if stored.is_ok() {
+            let initial_load =
+                native_sidecar::NativeSidecar::new(Arc::clone(&catalog), name.clone())
+                    .blob_checkpoint_store(runtime_checkpoint_api::INITIAL_LOAD_TABLE)
+                    .map_err(storage)?
+                    .get()
+                    .await
+                    .map_err(storage)?;
+            if initial_load.is_none() {
+                return Ok(StoredReplicaTable::AwaitingInitialLoad {
+                    recorded_address,
+                    configured_address: check.location().to_owned(),
+                });
+            }
+            // The version with the record can be newer than the one read above, and have
+            // another schema. The table opens after this, so it holds what the load committed.
+            stored = catalog.stored_replica_table(&name, &definition).await;
+        }
+        match stored {
             Ok(table) => Ok(StoredReplicaTable::Present {
                 schema: table.schema,
                 primary_key: table.primary_key,
