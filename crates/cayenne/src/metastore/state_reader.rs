@@ -907,6 +907,17 @@ fn snapshot_file(table_id: &str, snapshot_id: &str, f: &proto::FileEntry) -> Sna
             }),
         }),
         partition_values: f.partition.as_ref().map(|p| p.values.clone()),
+        layout: f.layout.as_ref().and_then(|layout| {
+            let order = match layout.order() {
+                proto::FileOrder::Unspecified => return None,
+                proto::FileOrder::Sort => crate::metadata::FileOrder::Sort,
+                proto::FileOrder::Hilbert => crate::metadata::FileOrder::Hilbert,
+            };
+            Some(crate::metadata::FileLayout {
+                columns: layout.columns.clone(),
+                order,
+            })
+        }),
         sketch_pending: false,
     }
 }

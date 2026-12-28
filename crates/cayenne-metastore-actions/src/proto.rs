@@ -129,6 +129,34 @@ pub struct FileEntry {
     /// Writers that get no `ETag` leave the file unchecked, as do earlier builds.
     #[prost(string, optional, tag = "10")]
     pub e_tag: Option<String>,
+    /// The order the file's writer wrote its rows in, so compaction keeps it.
+    /// Advisory: a reader never relies on it for the order of a file's rows, so
+    /// a build that does not know the field may skip it. Absent when the writer
+    /// recorded none.
+    #[prost(message, optional, tag = "11")]
+    pub layout: Option<FileLayout>,
+}
+
+/// The order a compaction wrote a data file's rows in.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Message)]
+pub struct FileLayout {
+    /// The columns, in order of precedence for a sort.
+    #[prost(string, repeated, tag = "1")]
+    pub columns: Vec<String>,
+    #[prost(enumeration = "FileOrder", tag = "2")]
+    pub order: i32,
+}
+
+/// How a [`FileLayout`] orders rows by its columns. A reader treats a value it
+/// does not know as no layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum FileOrder {
+    Unspecified = 0,
+    /// Lexicographic by the columns.
+    Sort = 1,
+    /// Along the Hilbert curve over the columns.
+    Hilbert = 2,
 }
 
 /// The values of a data file's partition fields.

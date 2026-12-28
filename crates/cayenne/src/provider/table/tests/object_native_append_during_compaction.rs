@@ -109,6 +109,8 @@ struct Shape {
     picks_two: bool,
     /// Maintains [`count_and_sum_spec`], current once the seed is written.
     aggregate: bool,
+    /// Its sort columns are inferred: its primary key.
+    inferred_sort: bool,
 }
 
 /// `COUNT(*), SUM(v)` over the whole table.
@@ -254,6 +256,10 @@ impl Placed {
             stream_publish_interval_ms: 0,
             ..VortexConfig::default()
         };
+        if shape.inferred_sort {
+            vortex_config.sort_columns = vec!["id".to_string()];
+            vortex_config.sort_columns_origin = crate::metadata::SortColumnsOrigin::Inferred;
+        }
         if shape.picks_two {
             vortex_config.compaction_max_files_per_pick = 2;
         }
@@ -2732,6 +2738,7 @@ async fn datalake_move_with_a_late_write(name: &'static str, late: LateWrite) {
             inline: matches!(late, LateWrite::Inline),
             picks_two: false,
             aggregate: false,
+            inferred_sort: false,
         },
     )
     .await;
@@ -2824,6 +2831,7 @@ async fn a_move_to_the_datalake_lands_over_a_protected_snapshot_it_read() {
             inline: false,
             picks_two: false,
             aggregate: false,
+            inferred_sort: false,
         },
     )
     .await;
@@ -4208,4 +4216,241 @@ async fn a_keyed_pass_in_a_deferred_scope_leaves_the_scopes_change_awaited() {
         (0, 1),
         "(commits before the acknowledgement, commits once it returned)"
     );
+}
+
+/// `n` rows from id `start`, whose `v` descends as `id` ascends.
+fn descending_rows(start: i64, n: i64) -> RecordBatch {
+    let ids: Vec<i64> = (start..start + n).collect();
+    let values: Vec<i64> = ids.iter().map(|id| -id).collect();
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Int64Array::from(values)),
+        ],
+    )
+    .expect("batch")
+}
+
+/// Has `scans` scans filter on `column`.
+fn filter_on(provider: &CayenneTableProvider, column: &str, scans: u64) {
+    for _ in 0..scans {
+        provider.filter_column_observations.record_filters(&[
+            datafusion::prelude::col(column).eq(datafusion::prelude::lit(1_i64))
+        ]);
+    }
+}
+
+fn sorted_by(column: &str) -> FileLayout {
+    FileLayout {
+        columns: vec![column.to_string()],
+        order: FileOrder::Sort,
+    }
+}
+
+/// The layout each file of the current snapshot records, by file name.
+async fn recorded_layouts(provider: &CayenneTableProvider) -> Vec<Option<FileLayout>> {
+    provider
+        .catalog
+        .get_snapshot_files(
+            &provider.table_metadata.table_id,
+            &provider.get_current_snapshot_id(),
+        )
+        .await
+        .expect("read the manifest")
+        .into_iter()
+        .map(|file| file.layout)
+        .collect()
+}
+
+/// The rows as the current snapshot's one file stores them.
+async fn stored_rows(provider: &CayenneTableProvider) -> Vec<(i64, i64)> {
+    assert_eq!(
+        recorded_layouts(provider).await.len(),
+        1,
+        "premise: one file, so one stored order"
+    );
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    ctx.register_table("t", Arc::new(provider.clone_for_write()))
+        .expect("register");
+    let batches = ctx
+        .sql("SELECT id, v FROM t")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("scan");
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let column = |i: usize| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("an Int64 column")
+                    .clone()
+            };
+            let (ids, values) = (column(0), column(1));
+            (0..batch.num_rows()).map(move |row| (ids.value(row), values.value(row)))
+        })
+        .collect()
+}
+
+/// A keyed table with an inferred sort whose queries filter on `v`, laid out by `v` in
+/// place, and the rows it holds.
+async fn laid_out_by_v(name: &'static str) -> (Placed, Vec<(i64, i64)>) {
+    let placed = Placed::seeded_with(
+        name,
+        Shape {
+            inferred_sort: true,
+            ..Shape::default()
+        },
+    )
+    .await;
+    let provider = &placed.provider;
+    insert_batch(provider, descending_rows(300, 100)).await;
+    filter_on(provider, "v", 1);
+    let source = provider.get_current_snapshot_id();
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    let mut rows = rows_in(0..300);
+    rows.extend((300..400).map(|id| (id, -id)));
+    (placed, rows)
+}
+
+fn by_v(rows: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut rows = rows.to_vec();
+    rows.sort_unstable_by_key(|(_, v)| *v);
+    rows
+}
+
+/// A table with an inferred sort takes the layout its queries filter on in place, beside
+/// an append that finishes while the pass encodes (#17176): the pass commits, its files
+/// record the layout, and no row is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inferred_sort_table_is_laid_out_in_place_beside_an_append() {
+    let placed = Placed::seeded_with(
+        "layout_beside_append",
+        Shape {
+            inferred_sort: true,
+            ..Shape::default()
+        },
+    )
+    .await;
+    let provider = &placed.provider;
+    filter_on(provider, "v", 1);
+    let source = provider.get_current_snapshot_id();
+    let committed = small_file_pass(provider, |racer| {
+        Box::pin(async move { insert_batch(&racer, racing_rows()).await })
+    })
+    .await;
+    assert!(committed, "the pass commits beside the finished append");
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    let mut layouts = recorded_layouts(provider).await;
+    layouts.sort_by_key(Option::is_some);
+    assert_eq!(
+        layouts,
+        [None, Some(sorted_by("v"))],
+        "the append's, the pass's"
+    );
+    let expected = rows_in(0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE);
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// The files record the table's layout, so after a restart, before any query, a merge
+/// and a full rewrite both keep it, rather than return to the inferred order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layout_outlives_a_restart() {
+    let (placed, mut rows) = laid_out_by_v("layout_restart").await;
+    assert_eq!(stored_rows(&placed.provider).await, by_v(&rows));
+
+    let reopened = placed.reopen().await;
+    assert_eq!(recorded_layouts(&reopened).await, [Some(sorted_by("v"))]);
+    insert_batch(&reopened, descending_rows(400, 100)).await;
+    insert_batch(&reopened, descending_rows(500, 100)).await;
+    rows.extend((400..600).map(|id| (id, -id)));
+    assert!(small_file_pass(&reopened, |_| Box::pin(async {})).await);
+    assert_eq!(
+        reopened.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    let layouts = recorded_layouts(&reopened).await;
+    assert!(
+        layouts.iter().all(|layout| *layout == Some(sorted_by("v"))),
+        "a merge: {layouts:?}"
+    );
+    assert_eq!(sorted_rows(&reopened).await, rows);
+
+    assert!(reopened.force_full_compaction().await.expect("rewrite"));
+    assert_eq!(recorded_layouts(&reopened).await, [Some(sorted_by("v"))]);
+    assert_eq!(stored_rows(&reopened).await, by_v(&rows), "a full rewrite");
+}
+
+/// After a restart the filter counts start again at zero: a few scans on another column
+/// leave the table's layout, and enough of them replace it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layout_yields_only_to_a_column_filtered_on_often() {
+    let (placed, rows) = laid_out_by_v("layout_replaced").await;
+    let reopened = placed.reopen().await;
+    let current = reopened.get_current_snapshot_id();
+    let due = async || {
+        reopened
+            .in_place_layout_due(&current)
+            .await
+            .expect("read the layout")
+    };
+    filter_on(&reopened, "id", MIN_HITS_TO_REPLACE_LAYOUT - 1);
+    assert_eq!(due().await, None, "too few scans to tell");
+    filter_on(&reopened, "id", 1);
+    assert_eq!(due().await, Some(sorted_by("id")));
+    filter_on(&reopened, "v", MIN_HITS_TO_REPLACE_LAYOUT);
+    assert_eq!(
+        due().await,
+        Some(FileLayout {
+            columns: vec!["id".to_string(), "v".to_string()],
+            order: FileOrder::Hilbert,
+        }),
+        "both columns, filtered on as often"
+    );
+
+    insert_batch(&reopened, descending_rows(400, 100)).await;
+    insert_batch(&reopened, descending_rows(500, 100)).await;
+    assert!(small_file_pass(&reopened, |_| Box::pin(async {})).await);
+    assert_eq!(due().await, None, "the table has the layout");
+    let mut expected = rows;
+    expected.extend((400..600).map(|id| (id, -id)));
+    assert_eq!(sorted_rows(&reopened).await, expected);
+}
+
+/// The table's layout is the one most bytes are in, and covers the table only with half
+/// of all its bytes, those of files that record no layout included.
+#[test]
+fn a_tables_layout_is_the_one_most_bytes_are_in() {
+    let of = |files: &[(Option<&str>, u64)]| {
+        table_layout_of(
+            files
+                .iter()
+                .map(|(column, bytes)| (column.map(sorted_by), *bytes)),
+        )
+    };
+    let layout = |column, covers_table| {
+        Some(TableLayout {
+            layout: sorted_by(column),
+            covers_table,
+        })
+    };
+    assert_eq!(of(&[]), None);
+    assert_eq!(of(&[(None, 10)]), None);
+    assert_eq!(of(&[(Some("a"), 5), (None, 5)]), layout("a", true));
+    assert_eq!(of(&[(Some("a"), 5), (None, 6)]), layout("a", false));
+    assert_eq!(
+        of(&[(Some("a"), 3), (Some("b"), 5), (Some("a"), 3)]),
+        layout("a", true)
+    );
+    assert_eq!(of(&[(Some("b"), 5), (Some("a"), 5)]), layout("a", true));
 }

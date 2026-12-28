@@ -93,9 +93,9 @@ use crate::catalog::{
 use crate::json_shred::{self, JsonKeyColumn, JsonKeyColumnScan, JsonKeyRows, JsonKeyRowsSource};
 use crate::maintained_aggregate::{MaintainedAggregateRegistry, MaintainedAggregateSpec};
 use crate::metadata::{
-    CreateTableOptions, DictionaryColumn, InlinedData, InlinedDataStats, InlinedDelete,
-    PkConflictDetection, RecordedFileStatistics, SnapshotFile, SnapshotFileStatistics,
-    TableMetadata, TableStatistics,
+    CreateTableOptions, DictionaryColumn, FileLayout, FileOrder, InlinedData, InlinedDataStats,
+    InlinedDelete, PkConflictDetection, RecordedFileStatistics, SnapshotFile,
+    SnapshotFileStatistics, TableMetadata, TableStatistics,
 };
 use crate::provider::scan::{
     CayenneAccelerationExec, SnapshotScanRef, round_robin_repartition_if_needed,
@@ -1586,6 +1586,7 @@ pub(crate) struct FileRecordToCommit {
     pub(crate) partition_values: Option<Vec<String>>,
     /// Committed as unsketched ([`WrittenFileRecord::sketch_pending`]).
     pub(crate) sketch_pending: bool,
+    pub(crate) layout: Option<FileLayout>,
 }
 
 /// The listing options a snapshot scan plans with, plus the two session settings
@@ -5080,6 +5081,9 @@ pub struct CayenneTableProvider {
     /// ([`LastSmallFileCompactPath`] as `u8`). Shared across writer clones so
     /// benches/tests can assert subset vs full after any compact entry point.
     last_small_file_compact_path: Arc<AtomicU8>,
+    /// The pace of the in-place passes that lay the whole table out
+    /// ([`Self::in_place_layout_due`]).
+    in_place_layout_pace: Arc<super::pk_deletion_mode::WholeTableReclaimPace>,
     /// Pauses this table's small-file pass after it runs out of memory. Shared
     /// across writer clones.
     compaction_backoff: Arc<super::compaction::CompactionBackoff>,
@@ -9485,6 +9489,41 @@ impl RewriteOrder {
         !matches!(self, Self::Unordered)
     }
 }
+
+/// The layout most of a table's bytes were written in, as its files record it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TableLayout {
+    layout: FileLayout,
+    /// Whether at least half of the table's bytes are in it.
+    covers_table: bool,
+}
+
+/// The layout the most bytes of `files` (each a layout, if its file records one,
+/// and a size) are in; the first in column order on a tie. `None` when no file
+/// records one.
+fn table_layout_of(files: impl Iterator<Item = (Option<FileLayout>, u64)>) -> Option<TableLayout> {
+    let mut total = 0_u64;
+    let mut by_layout: HashMap<FileLayout, u64> = HashMap::new();
+    for (layout, bytes) in files {
+        total = total.saturating_add(bytes);
+        if let Some(layout) = layout {
+            let held = by_layout.entry(layout).or_default();
+            *held = held.saturating_add(bytes);
+        }
+    }
+    let (layout, bytes) = by_layout.into_iter().max_by(|(a, a_bytes), (b, b_bytes)| {
+        a_bytes.cmp(b_bytes).then_with(|| b.columns.cmp(&a.columns))
+    })?;
+    Some(TableLayout {
+        layout,
+        covers_table: bytes >= total.div_ceil(2),
+    })
+}
+
+/// The scans that must filter on a column before it replaces one the table was
+/// laid out by for its queries. Filter counts start at zero in each process, so
+/// without a floor the first query after a restart could re-sort the table.
+const MIN_HITS_TO_REPLACE_LAYOUT: u64 = 64;
 
 /// In-memory bytes of rows each shard of a whole-table replace sorts by its
 /// key at a time (see `WriteShardConfig::run_sort_bytes`): the routing column,
@@ -14530,6 +14569,7 @@ impl CayenneTableProvider {
                 recorded_statistics: record.statistics,
                 partition_values: record.partition_values,
                 sketch_pending: record.sketch_pending,
+                layout: record.layout,
             });
         }
         Ok(rows)
@@ -18968,6 +19008,7 @@ impl CayenneTableProvider {
             small_files_owing_no_pass: Arc::new(AtomicUsize::new(0)),
             subset_pass_shrank: Arc::new(AtomicBool::new(false)),
             subset_delete_collisions: Arc::default(),
+            in_place_layout_pace: Arc::default(),
             last_small_file_compact_path: Arc::new(AtomicU8::new(
                 LastSmallFileCompactPath::None as u8,
             )),
@@ -22083,6 +22124,7 @@ impl CayenneTableProvider {
             small_files_owing_no_pass: Arc::clone(&self.small_files_owing_no_pass),
             subset_pass_shrank: Arc::clone(&self.subset_pass_shrank),
             subset_delete_collisions: Arc::clone(&self.subset_delete_collisions),
+            in_place_layout_pace: Arc::clone(&self.in_place_layout_pace),
             last_small_file_compact_path: Arc::clone(&self.last_small_file_compact_path),
             compaction_backoff: Arc::clone(&self.compaction_backoff),
             current_dir_generation: Arc::clone(&self.current_dir_generation),
@@ -31767,7 +31809,12 @@ impl CayenneTableProvider {
             compaction_trigger_files: cfg.trigger_files,
         });
         let candidate = self.with_position_deleted_files(candidate, pick_from);
-        let candidate = self.pick_within_one_merge(candidate, pick_from);
+        let mut candidate = self.pick_within_one_merge(candidate, pick_from);
+        let layout_due = self.in_place_layout_due(&snapshot_id).await?;
+        if layout_due.is_some() {
+            candidate.paths = files.iter().map(|(path, _)| path.as_str()).collect();
+            candidate.total_bytes = files.iter().map(|(_, size)| *size).sum();
+        }
 
         let total_bytes: u64 = files.iter().map(|(_, sz)| *sz).sum();
         let write_amp_x100 = subset_write_amp_x100(total_bytes, candidate.total_bytes);
@@ -31787,16 +31834,23 @@ impl CayenneTableProvider {
         // protected snapshots to fold into this pass, candidate is a proper
         // subset of current files. Otherwise full rewrite (also folds protected).
         if self.can_subset_rewrite_current_small_files(&candidate, &files) {
-            match self
-                .rewrite_current_snapshot_small_file_subset(
+            let lays_out_table = layout_due.is_some();
+            let started = Instant::now();
+            let rewritten = self
+                .rewrite_small_file_subset_in_layout(
                     &candidate,
                     &files,
                     &snapshot_id,
                     generation_before,
                     credits_seen,
+                    layout_due,
                 )
-                .await
-            {
+                .await;
+            if lays_out_table {
+                self.in_place_layout_pace
+                    .record(started.elapsed(), Instant::now(), false);
+            }
+            match rewritten {
                 Ok(true) => {
                     self.record_small_file_compact_path(LastSmallFileCompactPath::Subset);
                     maintenance_metrics::track_compaction(
@@ -32256,7 +32310,167 @@ impl CayenneTableProvider {
     /// so its subset rewrite orders the rows it merges ([`Self::subset_rewrite_order`]) and
     /// every file stays in order, as each of its full rewrite's files is.
     fn subset_rewrite_breaks_the_table_order(&self) -> bool {
-        self.partition_key.is_none() && self.subset_rewrite_needs_whole_table_layout()
+        self.partition_key.is_none()
+            && self.subset_rewrite_needs_whole_table_layout()
+            && !self.lays_out_in_place()
+    }
+
+    /// The clustering columns of a layout of `columns` from `source`: those of two or more
+    /// observed filter columns that can be clustered. None for any other layout, which is a
+    /// sort by its columns.
+    fn adaptive_curve_indices(&self, source: RewriteKeySource, columns: &[String]) -> Vec<usize> {
+        if columns.len() < 2 || source != RewriteKeySource::ObservedFilters {
+            return Vec::new();
+        }
+        let schema = self.table_schema();
+        columns
+            .iter()
+            .filter_map(|name| {
+                let index = schema.index_of(name.trim()).ok()?;
+                let field = schema.fields().get(index)?;
+                super::clustering::is_clusterable(field.data_type()).then_some(index)
+            })
+            .collect()
+    }
+
+    /// Whether this table's inferred or observed layout is kept by in-place passes: one
+    /// over every file when queries filter on other columns, then merges of small files,
+    /// each in that layout.
+    fn lays_out_in_place(&self) -> bool {
+        self.partition_key.is_none()
+            && !self.context.has_cluster_by()
+            && !self.context.sort_columns_are_authoritative()
+            && self.context.has_sort_columns()
+            && self.subset_commits_in_place_beside_protected_snapshots()
+    }
+
+    /// The layout most of `snapshot_id`'s bytes were written in, of those this table can
+    /// still be written in. The files record it, so it is the same after a restart and
+    /// whichever pass wrote them.
+    async fn table_layout(&self, snapshot_id: &str) -> Result<Option<TableLayout>> {
+        let files = self
+            .catalog
+            .get_snapshot_files(&self.table_metadata.table_id, snapshot_id)
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        Ok(table_layout_of(files.into_iter().map(|file| {
+            (
+                file.layout
+                    .filter(|layout| self.rewrite_order_of(layout).is_some()),
+                u64::try_from(file.file_size_bytes).unwrap_or(0),
+            )
+        })))
+    }
+
+    /// The order that writes rows in `layout`; `None` when the table's schema no longer
+    /// has a column of it, or no longer clusters by one.
+    fn rewrite_order_of(&self, layout: &FileLayout) -> Option<RewriteOrder> {
+        let schema = self.table_schema();
+        let indices: Option<Vec<usize>> = layout
+            .columns
+            .iter()
+            .map(|name| schema.index_of(name).ok())
+            .collect();
+        let indices = indices.filter(|indices| !indices.is_empty())?;
+        match layout.order {
+            FileOrder::Sort => Some(RewriteOrder::Sorted(layout.columns.clone())),
+            FileOrder::Hilbert => (indices.len() > 1
+                && indices.iter().all(|index| {
+                    super::clustering::is_clusterable(schema.field(*index).data_type())
+                }))
+            .then_some(RewriteOrder::Curve(indices)),
+        }
+    }
+
+    /// `order` as the files written in it record it; `None` for rows in no order.
+    fn file_layout_of(&self, order: &RewriteOrder) -> Option<FileLayout> {
+        let schema = self.table_schema();
+        let name = |index: &usize| Some(schema.fields().get(*index)?.name().clone());
+        let (columns, order) = match order {
+            RewriteOrder::Unordered => return None,
+            RewriteOrder::Sorted(columns) => (columns.clone(), FileOrder::Sort),
+            RewriteOrder::Column(index) => (vec![name(index)?], FileOrder::Sort),
+            RewriteOrder::Curve(indices) => (
+                indices.iter().map(name).collect::<Option<Vec<_>>>()?,
+                FileOrder::Hilbert,
+            ),
+        };
+        Some(FileLayout { columns, order })
+    }
+
+    /// The layout by observed filter columns that should replace `current`, the one most of
+    /// the table is in; `None` when `current` should stay.
+    ///
+    /// Only for a column filtered on far more than one `current` has, or, where `current`
+    /// has room for another, at least half as often as its hottest; and past
+    /// [`MIN_HITS_TO_REPLACE_LAYOUT`] unless `current` is the inferred order, a guess.
+    fn observed_layout_replacing(&self, current: Option<&FileLayout>) -> Option<FileLayout> {
+        let wanted = self.effective_rewrite_layout();
+        if wanted.source != RewriteKeySource::ObservedFilters {
+            return None;
+        }
+        if let Some(current) = current {
+            let hits = |column: &String| self.filter_column_observations.hits(column);
+            let hottest = current.columns.iter().map(hits).max().unwrap_or(0);
+            let coldest = current.columns.iter().map(hits).min().unwrap_or(0);
+            let has_room =
+                current.columns.len() < super::predicate_stats::DEFAULT_AUTO_CLUSTER_TOP_K;
+            let least = if current.columns == self.context.inferred_sort_columns() {
+                1
+            } else {
+                MIN_HITS_TO_REPLACE_LAYOUT
+            };
+            let leads = wanted
+                .columns
+                .iter()
+                .filter(|column| !current.columns.contains(column))
+                .map(hits)
+                .any(|new| {
+                    new >= least
+                        && (new > coldest.saturating_mul(2)
+                            || (has_room && new.saturating_mul(2) >= hottest))
+                });
+            if !leads {
+                return None;
+            }
+        }
+        let curve = self.adaptive_curve_indices(wanted.source, &wanted.columns);
+        self.file_layout_of(&RewriteOrder::new(curve, wanted.columns))
+    }
+
+    /// The layout an in-place pass is due to write every file of `snapshot_id` in: one by
+    /// the columns queries filter on, when most of the table is in another or in none.
+    /// Never the inferred order, which is a guess.
+    ///
+    /// Within [`WholeTableReclaimPace`], so that alternating filters cannot keep the table
+    /// rewriting.
+    async fn in_place_layout_due(&self, snapshot_id: &str) -> Result<Option<FileLayout>> {
+        if !self.lays_out_in_place()
+            || !self.covering_pick_is_a_subset()
+            || !self.in_place_layout_pace.due(Instant::now())
+        {
+            return Ok(None);
+        }
+        let table = self.table_layout(snapshot_id).await?;
+        let replacement = self.observed_layout_replacing(table.as_ref().map(|t| &t.layout));
+        Ok(replacement.or_else(|| {
+            table
+                .filter(|table| {
+                    !table.covers_table
+                        && table.layout.columns != self.context.inferred_sort_columns()
+                })
+                .map(|table| table.layout)
+        }))
+    }
+
+    /// The order a pass writes `layout` in where [`Self::lays_out_in_place`]: the inferred
+    /// one when no file records a layout.
+    fn in_place_layout_order(&self, layout: Option<&FileLayout>) -> RewriteOrder {
+        layout
+            .and_then(|layout| self.rewrite_order_of(layout))
+            .unwrap_or_else(|| {
+                RewriteOrder::new(Vec::new(), self.context.inferred_sort_columns().to_vec())
+            })
     }
 
     /// The order the subset rewrite writes the rows it merges in.
@@ -32591,6 +32805,28 @@ impl CayenneTableProvider {
         generation_before: u64,
         credits_seen: usize,
     ) -> Result<bool> {
+        self.rewrite_small_file_subset_in_layout(
+            candidate,
+            files,
+            source_snapshot_id,
+            generation_before,
+            credits_seen,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::rewrite_current_snapshot_small_file_subset`], writing the files in `layout`
+    /// where [`Self::lays_out_in_place`]; `None` keeps the layout the table has.
+    async fn rewrite_small_file_subset_in_layout(
+        &self,
+        candidate: &CompactionCandidate<&str>,
+        files: &[(String, u64)],
+        source_snapshot_id: &str,
+        generation_before: u64,
+        credits_seen: usize,
+        layout: Option<FileLayout>,
+    ) -> Result<bool> {
         let pass_start = Instant::now();
         let write_turnover = self.write_admission.turnover();
         #[cfg(test)]
@@ -32713,7 +32949,18 @@ impl CayenneTableProvider {
         // table's files are sorted runs, so the scan reads each picked run in order
         // where the files attest it, the plan merges them instead of sorting them,
         // and each file this pass writes is a sorted run too.
-        let order = self.subset_rewrite_order();
+        let order = if self.lays_out_in_place() {
+            let layout = match layout {
+                Some(layout) => Some(layout),
+                None => self
+                    .table_layout(source_snapshot_id)
+                    .await?
+                    .map(|table| table.layout),
+            };
+            self.in_place_layout_order(layout.as_ref())
+        } else {
+            self.subset_rewrite_order()
+        };
         let sorted_run_output = self.rewrite_writes_sorted_runs(&order);
         let scan_ordering = match sorted_run_output
             .then(|| self.sorted_file_order(&self.table_schema()))
@@ -32737,7 +32984,9 @@ impl CayenneTableProvider {
         // writer, which keeps the sorted stream in order across the files it rolls. A
         // partitioned table's merge keeps its order under either shape: its write splits rows
         // by key in one sink, which keeps each key's rows in arrival order.
-        let one_writer = append_only || sorted_run_output;
+        let one_writer = append_only
+            || sorted_run_output
+            || (self.partition_key.is_none() && order.is_ordered());
         // One writer encodes about a core's worth of input a second, whatever the pass
         // picked, so a large pick is split into groups of whole files, each merged and
         // encoded on its own writer, side by side, into this pass's snapshot. Each group
@@ -33011,6 +33260,11 @@ impl CayenneTableProvider {
                 return Err(Error::Catalog { source: e });
             }
             self.evict_compaction_output_pages(&new_snapshot_id).await;
+        }
+
+        if let Some(layout) = self.file_layout_of(&order) {
+            self.uncommitted_files
+                .note_layout(&new_snapshot_id, &layout);
         }
 
         // The aggregate states the per-file cache holds for the picked files,
@@ -38872,6 +39126,7 @@ impl CayenneTableProvider {
                 statistics: None,
                 partition_values: None,
                 sketch_pending: false,
+                layout: None,
             }
         };
 
@@ -38900,6 +39155,7 @@ impl CayenneTableProvider {
             recorded_statistics: record.statistics,
             partition_values: record.partition_values,
             sketch_pending: record.sketch_pending,
+            layout: record.layout,
         }
     }
 
@@ -38952,6 +39208,9 @@ impl CayenneTableProvider {
             statistics,
             partition_values,
             sketch_pending: written.sketch_pending,
+            layout: written
+                .layout
+                .or_else(|| existing.and_then(|row| row.layout.clone())),
         }
     }
 
@@ -40108,19 +40367,8 @@ impl CayenneTableProvider {
         //     `Dictionary` and `FixedSizeBinary`, which the curve kernel maps
         //     to the reserved zero key; such a dimension would cost a transpose
         //     and an interleave per row to encode a constant.
-        let rewrite_schema = self.table_schema();
-        let adaptive_curve_indices: Vec<usize> = if explicit_curve_indices.is_empty()
-            && rewrite_sort_columns.len() > 1
-            && rewrite_source == RewriteKeySource::ObservedFilters
-        {
-            rewrite_sort_columns
-                .iter()
-                .filter_map(|n| {
-                    let idx = rewrite_schema.index_of(n.trim()).ok()?;
-                    let field = rewrite_schema.fields().get(idx)?;
-                    super::clustering::is_clusterable(field.data_type()).then_some(idx)
-                })
-                .collect()
+        let adaptive_curve_indices = if explicit_curve_indices.is_empty() {
+            self.adaptive_curve_indices(rewrite_source, &rewrite_sort_columns)
         } else {
             Vec::new()
         };
@@ -40130,6 +40378,24 @@ impl CayenneTableProvider {
             explicit_curve_indices
         };
         let order = RewriteOrder::new(curve_indices, rewrite_sort_columns.clone());
+        // A layout its files record outlives this process's filter counts, so the
+        // rewrite keeps it unless the counts call for another.
+        let kept = if self.lays_out_in_place() {
+            self.table_layout(&self.get_current_snapshot_id())
+                .await?
+                .filter(|table| {
+                    self.observed_layout_replacing(Some(&table.layout))
+                        .is_none()
+                })
+        } else {
+            None
+        };
+        let (order, rewrite_sort_columns) = match kept
+            .and_then(|table| Some((self.rewrite_order_of(&table.layout)?, table.layout.columns)))
+        {
+            Some(kept) => kept,
+            None => (order, rewrite_sort_columns),
+        };
         let rewrite_is_sorted = order.is_ordered();
         match &order {
             RewriteOrder::Column(_) | RewriteOrder::Curve(_) => {
@@ -40462,6 +40728,11 @@ impl CayenneTableProvider {
                 return Err(e);
             }
         };
+
+        if let Some(layout) = self.file_layout_of(&order) {
+            self.uncommitted_files
+                .note_layout(&new_snapshot_id, &layout);
+        }
 
         if total_rows == 0 && !reclaim {
             // An ordinary compaction need not publish empty output. A deletion-index
@@ -63523,6 +63794,7 @@ impl CayenneTableProvider {
                             recorded_statistics: None,
                             partition_values: record.partition_values,
                             sketch_pending: false,
+                            layout: None,
                         });
                     }
                 }
@@ -90490,6 +90762,7 @@ mod tests {
                 recorded_statistics: None,
                 partition_values: None,
                 sketch_pending: false,
+                layout: None,
             })
             .await
             .expect("seed a sentinel manifest row");
@@ -90672,6 +90945,7 @@ mod tests {
                     recorded_statistics: None,
                     partition_values: None,
                     sketch_pending: false,
+                    layout: None,
                 })
                 .await
                 .expect("upsert manifest row");
@@ -90742,6 +91016,7 @@ mod tests {
                     recorded_statistics: None,
                     partition_values: None,
                     sketch_pending: false,
+                    layout: None,
                 })
                 .await
                 .expect("upsert manifest row");
@@ -90948,6 +91223,7 @@ mod tests {
                         recorded_statistics: None,
                         partition_values: None,
                         sketch_pending: false,
+                        layout: None,
                     })
                     .await
                     .expect("pin manifest sequence");
@@ -92286,6 +92562,7 @@ mod tests {
                         recorded_statistics: None,
                         partition_values: None,
                         sketch_pending: false,
+                        layout: None,
                     })
                     .await
                     .expect("pin manifest sequence");
@@ -97915,6 +98192,7 @@ mod tests {
                         recorded_statistics: None,
                         partition_values: None,
                         sketch_pending: false,
+                        layout: None,
                     })
                     .await
                     .expect("re-pin manifest sequence");
@@ -98025,6 +98303,7 @@ mod tests {
                     recorded_statistics: None,
                     partition_values: None,
                     sketch_pending: false,
+                    layout: None,
                 })
                 .await
                 .expect("pin low write-range");
@@ -98892,6 +99171,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
         let all_rows = vec![
             // current snapshot owns one file...
@@ -98945,6 +99225,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
         for row in [
             mk("snapA", "a0.vortex"),

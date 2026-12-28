@@ -257,6 +257,10 @@ mod tests {
                 partition: Some(p::PartitionValues {
                     values: vec!["v1.ts_ns.v31".into()],
                 }),
+                layout: Some(p::FileLayout {
+                    columns: vec!["ts".into(), "Region".into()],
+                    order: p::FileOrder::Hilbert as i32,
+                }),
                 ..Default::default()
             }),
         );

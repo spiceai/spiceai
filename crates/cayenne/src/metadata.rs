@@ -2477,10 +2477,32 @@ pub struct SnapshotFile {
     /// when the file's rows were not split by partition, so a scan must treat
     /// it as holding any partition; always `None` in the SQLite metastore.
     pub partition_values: Option<Vec<String>>,
+    /// The order the file's writer wrote its rows in, for compaction to keep;
+    /// never evidence of that order to a scan. `None` when the writer recorded
+    /// none, and always in the SQLite metastore.
+    pub layout: Option<FileLayout>,
     /// Its rows are in no published NDV sketch yet: its commit adds it to the
     /// table's unsketched files. Set only on a file the commit adds; a row
     /// read back from the metastore never has it.
     pub sketch_pending: bool,
+}
+
+/// The order a compaction wrote a data file's rows in.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FileLayout {
+    /// The columns, in order of precedence for a sort.
+    pub columns: Vec<String>,
+    /// How the columns order the rows.
+    pub order: FileOrder,
+}
+
+/// How a [`FileLayout`] orders rows by its columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileOrder {
+    /// Lexicographic by the columns.
+    Sort,
+    /// Along the Hilbert curve over the columns.
+    Hilbert,
 }
 
 /// A data file's footer statistics as the writer that wrote it computed them.
