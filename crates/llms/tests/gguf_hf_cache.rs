@@ -29,7 +29,7 @@ use llms::chat::hf_files::{Budget, download_model, model_architecture, model_foo
 use llms::chat::{DistributedBackend, DistributedConfig, ReasoningDefault, create_hf_model};
 use llms::hf::HubParams;
 
-const REPO_ID: &str = "spiceai-test/gguf-not-on-the-hub";
+pub(super) const REPO_ID: &str = "spiceai-test/gguf-not-on-the-hub";
 
 const WHY: &str =
     "this test sets the process-wide `HF_HUB_CACHE` and `HF_HUB_OFFLINE` environment variables";
@@ -679,6 +679,36 @@ async fn a_split_model_whose_nodes_each_load_the_weights_does_not_choose_from_a_
     );
 }
 
+#[tokio::test]
+async fn a_split_model_does_not_choose_a_ggml_checkpoint_from_one_cache() {
+    crate::require_process_per_test(WHY);
+    let cache = tempfile::tempdir().expect("creates a cache directory");
+    let snapshot = offline_snapshot(cache.path());
+    write_file(&snapshot, "tiny.ggml");
+    let error = load_split(&[], HubParams::default())
+        .await
+        .err()
+        .expect("cache-only selection");
+    assert!(
+        matches!(&error, llms::chat::Error::SplitModelChoseFromCache { configuration: true, pinned, .. } if pinned == "{path: tiny.ggml}"),
+        "{error}"
+    );
+    let named = download_model(
+        REPO_ID,
+        &["tiny.ggml"],
+        Budget::Split,
+        HubParams::default(),
+        "test",
+    )
+    .await
+    .expect("explicit checkpoint");
+    assert_eq!(named.chosen_from_cache, None);
+    assert_eq!(
+        named.ggml.expect("GGML files").weights,
+        snapshot.join("tiny.ggml")
+    );
+}
+
 /// With the Hub out of reach, the same refusal is retried: a later load can read the Hub's
 /// listing, which every node reads alike.
 #[tokio::test]
@@ -827,7 +857,7 @@ fn write_gguf(snapshot: &Path, path: &str, architecture: &str) {
 ///
 /// Call it only after `require_process_per_test`, which establishes that no other thread
 /// reads or writes the environment.
-fn offline_snapshot(cache: &Path) -> PathBuf {
+pub(super) fn offline_snapshot(cache: &Path) -> PathBuf {
     // `huggingface_hub`'s on-disk layout: `refs/<revision>` holds the commit hash, and the
     // files live under `snapshots/<commit hash>/`.
     let repo_dir = cache.join(format!("models--{}", REPO_ID.replace('/', "--")));

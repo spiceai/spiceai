@@ -474,6 +474,27 @@ impl Domain {
         Ok(true)
     }
 
+    /// Commit `actions`, which unregister the dataset under `entry`, only while
+    /// `names_folder` accepts the value of `entry`, checked against the state the commit applies to:
+    /// a drop that another instance finished must not unregister the dataset created
+    /// since. Returns whether it committed.
+    pub(super) async fn unregister_if_named(
+        &self,
+        entry: &(String, String),
+        names_folder: impl Fn(&[u8]) -> CatalogResult<bool>,
+        actions: Vec<Action>,
+    ) -> CatalogResult<bool> {
+        let mut inner = self.inner.take().await;
+        let named = match inner.reader.state.positions.get(entry) {
+            Some(value) => names_folder(value)?,
+            None => false,
+        };
+        if named {
+            inner.commit(actions).await?;
+        }
+        Ok(named)
+    }
+
     /// The transactions prepared on this log and not yet resolved, with their
     /// footprints.
     pub(super) async fn unresolved(&self) -> Vec<(String, Vec<String>)> {
@@ -1650,12 +1671,7 @@ impl Domain {
             .positions
             .range(start..)
             .take_while(|((source, _), _)| source == key)
-            .map(|((_, name), value)| {
-                let bytes: [u8; 8] = value.as_slice().try_into().map_err(|_| {
-                    invalid(format!("counter '{name}' under '{key}' is not 8 bytes"))
-                })?;
-                Ok((name.clone(), i64::from_be_bytes(bytes)))
-            })
+            .map(|((_, name), value)| Ok((name.clone(), counter_value(key, name, value)?)))
             .collect()
     }
 
@@ -1674,12 +1690,7 @@ impl Domain {
             .state
             .positions
             .get(&(key.to_string(), name.to_string()))
-            .map(|value| {
-                let bytes: [u8; 8] = value.as_slice().try_into().map_err(|_| {
-                    invalid(format!("counter '{name}' under '{key}' is not 8 bytes"))
-                })?;
-                Ok(i64::from_be_bytes(bytes))
-            })
+            .map(|value| counter_value(key, name, value))
             .transpose()
     }
 
@@ -1957,11 +1968,26 @@ impl Domain {
             .await
     }
 
+    /// Create a table on the log of a dataset that exists, or open the one there is.
+    /// A log whose dataset is gone never holds a table again: the drop that removed it
+    /// deletes the log's folder, whichever instance writes the log by then. So this
+    /// returns [`CatalogError::TableNotFound`] for the dataset, checked against the
+    /// state the create commits to.
+    pub(super) async fn create_on_existing_dataset(
+        &self,
+        options: CreateTableOptions,
+    ) -> CatalogResult<String> {
+        let id = uuid::Uuid::now_v7().to_string();
+        let snapshot = uuid::Uuid::now_v7().to_string();
+        self.create_identified(options, id, snapshot, true).await
+    }
+
     pub(crate) async fn create_identified(
         &self,
         mut options: CreateTableOptions,
         id: String,
         snapshot: String,
+        dataset_exists: bool,
     ) -> CatalogResult<String> {
         if !crate::metastore_layout::is_object_native_data_path(&options.base_path) {
             return Err(CatalogError::InvalidOperationNoSource {
@@ -1981,6 +2007,19 @@ impl Domain {
             .any(|table| table.name == options.table_name)
         {
             return inner.reopen_table(&options).await;
+        }
+        if dataset_exists
+            && !self.name.is_empty()
+            && !inner
+                .reader
+                .state
+                .tables
+                .values()
+                .any(|table| table.name == *self.name)
+        {
+            return Err(CatalogError::TableNotFound {
+                table_name: self.name.to_string(),
+            });
         }
         if !crate::is_object_store_path(&options.base_path) && !options.vortex_config.memory_mode {
             let table_root = std::path::PathBuf::from(&options.base_path).join(&id);
@@ -3196,9 +3235,17 @@ fn replica_error(dataset: &str) -> CatalogError {
     }
 }
 
+/// The count that the counter `name` under `key` stores as `value`.
+fn counter_value(key: &str, name: &str, value: &[u8]) -> CatalogResult<i64> {
+    let bytes = value
+        .try_into()
+        .map_err(|_| invalid(format!("counter '{name}' under '{key}' is not 8 bytes")))?;
+    Ok(i64::from_be_bytes(bytes))
+}
+
 /// The actions that move each named counter under `key` up to its given value,
 /// keeping the larger of the stored and given values; none for a counter
-/// already at or past it.
+/// already at or past it. A counter that does not read is refused.
 fn counter_actions(
     state: &DatasetState,
     key: &str,
@@ -3217,8 +3264,8 @@ fn counter_actions(
         let stored = state
             .positions
             .get(&(key.to_string(), name.to_string()))
-            .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
-            .map(i64::from_be_bytes);
+            .map(|value| counter_value(key, name, value))
+            .transpose()?;
         if stored.is_some_and(|stored| stored >= count) {
             continue;
         }
@@ -3947,6 +3994,42 @@ mod tests {
         );
     }
 
+    /// A counter stored at a length this build does not write is refused when it
+    /// is advanced, as when it is read, and stays as it was.
+    #[tokio::test]
+    async fn a_counter_of_unknown_length_is_not_overwritten() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let domain = two_record_batches(&store, usize::MAX, 1024).await;
+        let later = 7_i128.to_be_bytes().to_vec();
+        domain
+            .commit_actions(vec![super::super::position(
+                KEY,
+                "slice",
+                Some(later.clone()),
+            )])
+            .await
+            .expect("store the counter");
+        domain
+            .sidecar_counter(KEY, "slice")
+            .await
+            .expect_err("reading it is refused");
+
+        let advanced = domain
+            .set_sidecar_value_and_counters(
+                KEY,
+                super::ValueChange::Keep,
+                &[("slice".to_string(), 8)],
+            )
+            .await;
+        let reader = domain.read().await.expect("the state");
+        let stored = reader
+            .state
+            .positions
+            .get(&(KEY.to_string(), "slice".to_string()));
+        assert_eq!(stored, Some(&later), "the counter stays as it was");
+        advanced.expect_err("advancing it is refused");
+    }
+
     /// A log whose head can list fewer batches than the default cadence waits
     /// for still checkpoints before its batch index fills.
     #[tokio::test]
@@ -4105,6 +4188,90 @@ mod tests {
             "s3 still replays as written"
         );
         assert_eq!(current(&replayed.state), current(&written.state));
+    }
+
+    /// Reopening a table keeps the stored settings that this build does not know:
+    /// it writes nothing when no setting changes, and one record that still
+    /// holds them when one does.
+    #[tokio::test]
+    async fn reopening_keeps_settings_of_another_version() {
+        use crate::{
+            catalog::MetadataCatalog as _,
+            metadata::{CreateTableOptions, VortexConfig, settings_of_another_version},
+        };
+        use cayenne_metastore_actions::{Action, Kind, proto};
+        let options = |scan: &str| CreateTableOptions {
+            table_name: "orders".to_string(),
+            schema: Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                "id",
+                arrow_schema::DataType::Int64,
+                false,
+            )])),
+            primary_key: vec!["id".to_string()],
+            on_conflict: None,
+            base_path: "s3://bucket/v1/datasets/orders/data".to_string(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                scan_concurrency: scan.parse().expect("a scan concurrency"),
+                cluster_by: vec!["id".to_string()],
+                ..VortexConfig::default()
+            },
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let domain = Domain::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("create the log");
+        let id = domain
+            .create_table(options("off"))
+            .await
+            .expect("create the table");
+        // The stored settings, and how many records have set them.
+        let stored = async || {
+            let replayed = replayed_from(&store).await;
+            let set = replayed
+                .since_floor
+                .iter()
+                .flat_map(|(_, records)| records)
+                .flat_map(|record| &record.actions)
+                .filter(|action| matches!(action.kind, Some(Kind::SetConfig(_))))
+                .count();
+            let settings = replayed.state.tables[&id].vortex_config_json.clone();
+            (settings.expect("stored settings"), set)
+        };
+        let (settings, set) = stored().await;
+        assert_eq!(set, 0);
+        let written = settings_of_another_version::write(&settings);
+        domain
+            .commit_actions(vec![Action::new(Kind::SetConfig(proto::SetConfig {
+                table_id: id.clone(),
+                vortex_config_json: Some(written.clone()),
+                on_conflict_json: None,
+            }))])
+            .await
+            .expect("write another version's settings");
+
+        for _ in 0..2 {
+            domain
+                .create_table(options("off"))
+                .await
+                .expect("reopen the table");
+            assert_eq!(stored().await, (written.clone(), 1), "nothing changed");
+        }
+        domain
+            .create_table(options("3"))
+            .await
+            .expect("reopen the table with a changed setting");
+        let (rewritten, set) = stored().await;
+        assert_eq!(set, 2);
+        settings_of_another_version::assert_kept(&rewritten, "3");
     }
 
     const ROWS_TABLE: &str = "t";

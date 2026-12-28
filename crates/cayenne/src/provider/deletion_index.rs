@@ -552,8 +552,7 @@ where
     }
 
     /// All effective entries, each key once with its fully-fused (all-runs +
-    /// active) value. O(N) into a temp map — used by listing-time consumers that
-    /// scan every entry anyway (e.g. `tombstone_exclusion_filter`).
+    /// active) value. O(N) into a temp map, so not for a scan's planning.
     fn iter_entries(&self) -> impl Iterator<Item = (K, TombstoneEntry)> {
         let mut fused: HashMap<K, TombstoneEntry, S> =
             HashMap::with_capacity_and_hasher(self.entry_count, S::default());
@@ -840,9 +839,8 @@ where
     ///   can — every surviving delete of its key is newer — so it decides no probe
     ///   and is cleared, as the durable insert records at or below a fenced
     ///   rewrite's cutoff are. Kept, such entries would accumulate one per key ever
-    ///   upserted: every scan's tombstone pushdown walks them and the index's
-    ///   memory reservation holds them. An entry left with neither side is dropped
-    ///   entirely.
+    ///   upserted, all held in the index's memory reservation. An entry left with
+    ///   neither side is dropped entirely.
     ///
     /// ## Why a single consolidated base run (no per-run tag surgery)
     ///
