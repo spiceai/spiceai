@@ -62,6 +62,13 @@ fn mix(row: usize) -> u64 {
     (row as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
+/// A number as if drawn at random for each row, which `mix` is not once reduced.
+fn random(row: usize) -> u64 {
+    let mixed = (mix(row) ^ (mix(row) >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^ (mixed >> 31)
+}
+
 fn column(name: &str, rows: usize) -> ArrayRef {
     let rows = 0..rows;
     match name {
@@ -89,8 +96,29 @@ fn column(name: &str, rows: usize) -> ArrayRef {
         }))
         .into_array(),
         "ordered" => PrimitiveArray::from_iter(rows.map(|row| row as u64)).into_array(),
-        "few" => VarBinViewArray::from_iter_str(rows.map(|row| format!("pod-{}", mix(row) % 500)))
-            .into_array(),
+        "few" => {
+            VarBinViewArray::from_iter_str(rows.map(|row| format!("pod-{}", random(row) % 500)))
+                .into_array()
+        }
+        "trace" => VarBinViewArray::from_iter_str(rows.map(|row| id(row / 8))).into_array(),
+        "long_trace" => VarBinViewArray::from_iter_str(rows.map(|row| id(row / 20))).into_array(),
+        "scattered_trace" => {
+            let trace = |row: usize| (row / 400) * 20 + row % 20;
+            VarBinViewArray::from_iter_str(rows.map(|row| id(trace(row)))).into_array()
+        }
+        "user" => PrimitiveArray::from_iter(rows.map(|row| random(row) % 50_000)).into_array(),
+        "pod_of_run" => VarBinViewArray::from_iter_str(
+            rows.map(|row| format!("pod-{}", mix(row / 1_000) % 500)),
+        )
+        .into_array(),
+        "late" => PrimitiveArray::from_iter(
+            rows.map(|row| (row / 8 - if row % 200 == 0 { row / 16 } else { 0 }) as u64),
+        )
+        .into_array(),
+        "document" => {
+            VarBinViewArray::from_iter_str(rows.map(|row| format!("{{\"id\":\"{:x}\"}}", mix(row))))
+                .into_array()
+        }
         "text" => VarBinViewArray::from_iter_str(rows.map(|row| format!("{:0200x}", mix(row))))
             .into_array(),
         "float" => {
@@ -120,7 +148,10 @@ async fn write(session: &VortexSession, table: StructArray, except: &[&str]) -> 
     let mut file = Vec::new();
     session
         .write_options()
-        .with_strategy(with_zone_filters(strategy, except.iter().copied()))
+        .with_strategy(with_zone_filters(
+            strategy,
+            except.iter().map(|name| (*name, None)),
+        ))
         .write(&mut file, table.into_array().to_array_stream())
         .await
         .expect("write the file");
@@ -202,15 +233,30 @@ async fn scan(
 
 const FILTERED: [&str; 6] = ["id", "sparse_id", "bytes", "unsigned", "signed", "narrow"];
 
-/// The first zone with values decides: identifiers and unordered integers and binary values get
-/// filters. An ordered column, one of few values, long text and floats do not, nor
-/// does any column of a file with less than one full zone.
+/// The first zone with values decides: identifiers and unordered integers and binary
+/// values get filters, also when many rows in a row, or here and there, share one. An
+/// ordered column does not, even with a few late values, nor do one of few values, long
+/// text, JSON documents and floats, or any column of a file with less than one full zone.
 #[tokio::test]
 async fn filters_are_written_for_the_columns_worth_one() {
     let session = session();
-    let names = [&FILTERED[..], &["ordered", "few", "text", "float"]].concat();
+    let filtered = [
+        &FILTERED[..],
+        &["trace", "long_trace", "scattered_trace", "user"],
+    ]
+    .concat();
+    let not = [
+        "ordered",
+        "late",
+        "few",
+        "pod_of_run",
+        "document",
+        "text",
+        "float",
+    ];
+    let names = [&filtered[..], &not].concat();
     let file = file_of(&session, &names, ROWS).await;
-    assert_eq!(filtered_columns(&session, &file), FILTERED);
+    assert_eq!(filtered_columns(&session, &file), filtered);
     let small = file_of(&session, &names, ZONE_ROWS - 1).await;
     assert_eq!(filtered_columns(&session, &small), Vec::<String>::new());
 

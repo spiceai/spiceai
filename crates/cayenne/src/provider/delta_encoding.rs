@@ -358,7 +358,7 @@ pub fn write_strategy_for<'a>(
 /// other levels keep their own string schemes: below it a level asks for less
 /// work than a dictionary, and above it every level already tries one.
 ///
-/// The files' other columns get zone filters where they are worth storing
+/// The table's own columns get zone filters where they are worth storing
 /// ([`cayenne_bloom_filter::with_zone_filters`]).
 #[must_use]
 pub(crate) fn write_strategy_for_columns<'a>(
@@ -367,12 +367,14 @@ pub(crate) fn write_strategy_for_columns<'a>(
     stored_columns: impl IntoIterator<Item = &'a str>,
     string_columns: impl IntoIterator<Item = &'a str>,
 ) -> Option<Arc<dyn LayoutStrategy>> {
-    let mut columns: Vec<&str> = stored_columns.into_iter().collect();
-    if level == AUTO_LIGHT_LEVEL {
-        columns.extend(string_columns);
-    }
-    let strategy = write_strategy_for(level, compression, columns.iter().copied())?;
-    Some(cayenne_bloom_filter::with_zone_filters(strategy, columns))
+    let stored = stored_columns.into_iter().map(|column| (column, None));
+    let strings = string_columns
+        .into_iter()
+        .filter(|_| level == AUTO_LIGHT_LEVEL)
+        .map(|column| (column, Some(Arc::clone(&STORED_JSON_COLUMN_STRATEGY))));
+    let own: Vec<_> = stored.chain(strings).collect();
+    let strategy = write_strategy_for(level, compression, own.iter().map(|(column, _)| *column))?;
+    Some(cayenne_bloom_filter::with_zone_filters(strategy, own))
 }
 
 /// The FULL tier's write strategy ([`full_strategy_builder_for`]), with zone filters

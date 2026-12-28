@@ -214,6 +214,54 @@ async fn a_keyed_table_of_unordered_ids_keeps_its_rows() {
     }
 }
 
+/// A trace of many rows is found by its id in files as they are appended, where a string
+/// column whose values repeat has a writer of its own, and as they are compacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_id_that_many_rows_share_has_filters() {
+    const TRACE_ROWS: i64 = 20;
+    let fixture = common::TestFixture::new(common::BackendType::Sqlite)
+        .await
+        .expect("fixture");
+    let spec = TableSpec::new(TABLE, schema(), &[]);
+    let table = open_table(&fixture, Arc::new(RuntimeEnv::default()), spec).await;
+    for part in 0..2 {
+        let keys = part * WRITE_ROWS..(part + 1) * WRITE_ROWS;
+        let batch = RecordBatch::try_new(
+            schema(),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    keys.clone().map(|key| trace_id(key / TRACE_ROWS)),
+                )),
+                Arc::new(UInt64Array::new_null(keys.clone().count())),
+                Arc::new(Int64Array::from_iter_values(keys)),
+            ],
+        )
+        .expect("batch");
+        write(&table, vec![batch], InsertOp::Append).await;
+    }
+    let traces = 2 * WRITE_ROWS / TRACE_ROWS;
+    for step in ["append", "compaction"] {
+        assert!(
+            files_with_filters(&fixture, &table).await > 0,
+            "{step}: the files hold filters"
+        );
+        for trace in (0..traces).step_by(499).chain([traces - 1]) {
+            let rows: Vec<i64> = (trace * TRACE_ROWS..(trace + 1) * TRACE_ROWS).collect();
+            let found = numbers(&table, &format!("trace_id = '{}'", trace_id(trace))).await;
+            assert_eq!(found, rows, "{step}: trace {trace}");
+        }
+        assert_eq!(
+            numbers(&table, &format!("trace_id = '{}'", trace_id(traces))).await,
+            Vec::<i64>::new(),
+            "{step}: an absent trace"
+        );
+        if step == "append" {
+            assert!(table.force_full_compaction().await.expect("compact"));
+            common::reclaim_delayed_deletes(&fixture, &table).await;
+        }
+    }
+}
+
 /// An append-only table: a lookup leaves out the zones without its value, a delete finds
 /// its rows, a compaction writes filters again, and a reopened table builds its lookup
 /// index from the files.

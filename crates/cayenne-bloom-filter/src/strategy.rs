@@ -16,7 +16,7 @@ limitations under the License.
 
 //! Writing filters for the columns whose values are worth one.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -73,31 +73,37 @@ const JUDGED_ZONES: usize = 16;
 const ENOUGH_VALUES: usize = 64;
 
 /// The longest values, on average, a filter is written for. Identifiers and hashes
-/// are looked up by equality; longer text, such as a log message or a document,
-/// is searched.
-const MAX_VALUE_BYTES: usize = 128;
+/// are looked up by equality, up to a SHA-256 in hexadecimal; longer text, such as a
+/// log message, is searched.
+const MAX_VALUE_BYTES: usize = 64;
 
 /// How many rows a column has for each distinct value, in the zone it is judged by,
-/// from which it gets no filter: a dictionary answers a lookup of so few values.
-const FEW_VALUES_REPEATS: usize = 8;
+/// from which it gets no filter: it then has no more values than a filter has blocks,
+/// and is stored in less than its filters would be.
+const FEW_VALUES_REPEATS: usize = 32;
 
-/// One value in how many may be out of order in a column that still counts as
-/// ordered, whose zones' minimum and maximum already tell them apart.
+/// One change of value in how many may go against the others in a column that still
+/// counts as ordered, whose zones' minimum and maximum already tell them apart.
 const OUT_OF_ORDER: usize = 16;
 
 /// `table`, a file's write strategy, with a filter for each zone of the top-level
 /// string, binary and integer columns whose first zone with values shows they are worth
-/// storing: a full zone, of mostly distinct, short values in no order. Every other
-/// column is written as `table` writes it, and so are those named in `except`, the ones `table`
-/// has a writer of their own for.
+/// storing: a full zone, of short values in no order, of which new ones keep coming.
+/// Every other column is written as `table` writes it.
+///
+/// `own` names the columns `table` has a writer of their own for: with that writer, for
+/// one that can have filters, or `None`, for one that cannot.
 #[must_use]
 pub fn with_zone_filters<'a>(
     table: WriteStrategyBuilder,
-    except: impl IntoIterator<Item = &'a str>,
+    own: impl IntoIterator<Item = (&'a str, Option<Arc<dyn LayoutStrategy>>)>,
 ) -> Arc<dyn LayoutStrategy> {
     Arc::new(FilteredTable {
         column: filtered_column(table.clone().build()),
-        except: except.into_iter().map(FieldName::from).collect(),
+        own: own
+            .into_iter()
+            .map(|(name, writer)| (FieldName::from(name), writer.map(filtered_column)))
+            .collect(),
         table,
     })
 }
@@ -105,9 +111,11 @@ pub fn with_zone_filters<'a>(
 /// Writes a file whose columns are known only when its rows arrive.
 struct FilteredTable {
     table: WriteStrategyBuilder,
-    /// The writer of a column that can have filters.
+    /// The writer of a column that can have filters and is not in `own`.
     column: Arc<dyn LayoutStrategy>,
-    except: HashSet<FieldName>,
+    /// Those of the columns `table` has a writer of their own for, if they can have
+    /// filters.
+    own: HashMap<FieldName, Option<Arc<dyn LayoutStrategy>>>,
 }
 
 #[async_trait]
@@ -123,11 +131,13 @@ impl LayoutStrategy for FilteredTable {
         let mut table = self.table.clone();
         if let DType::Struct(fields, _) = stream.dtype() {
             for (name, dtype) in fields.names().iter().zip(fields.fields()) {
-                if is_supported(&dtype) && !self.except.contains(name) {
-                    table = table.with_field_writer(
-                        FieldPath::from_name(name.clone()),
-                        Arc::clone(&self.column),
-                    );
+                let writer = match self.own.get(name) {
+                    Some(own) => own.as_ref(),
+                    None => Some(&self.column),
+                };
+                if let Some(writer) = writer.filter(|_| is_supported(&dtype)) {
+                    table = table
+                        .with_field_writer(FieldPath::from_name(name.clone()), Arc::clone(writer));
                 }
             }
         }
@@ -339,17 +349,19 @@ fn is_worth_filtering(zone: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<O
     match zone.clone().execute::<Canonical>(ctx)? {
         Canonical::VarBinView(array) => {
             let mut last: Option<Vec<u8>> = None;
-            let mut bytes = 0;
+            let (mut bytes, mut documents) = (0, 0);
             for_each_value(&array, ctx, |value| {
                 bytes += value.len();
+                documents += usize::from(matches!(value.first(), Some(b'{' | b'[')));
                 let order = last.as_deref().map(|last| last.cmp(value));
                 seen.add(hash(value), order);
                 let last = last.get_or_insert_default();
                 last.clear();
                 last.extend_from_slice(value);
             })?;
-            let short = bytes <= seen.values * MAX_VALUE_BYTES;
-            Ok(seen.calls_for_filter().map(|calls| calls && short))
+            let values = seen.hashes.len();
+            let looked_up = bytes <= values * MAX_VALUE_BYTES && documents * 2 <= values;
+            Ok(seen.calls_for_filter().map(|calls| calls && looked_up))
         }
         Canonical::Primitive(array) if is_integer(array.ptype()) => {
             let valid = valid_rows(zone, ctx)?;
@@ -371,8 +383,8 @@ fn is_worth_filtering(zone: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<O
 /// What a zone's non-null values are like.
 #[derive(Default)]
 struct Seen {
-    values: usize,
-    distinct: HashSet<u64>,
+    /// The hash of each, in order.
+    hashes: Vec<u64>,
     rises: usize,
     falls: usize,
 }
@@ -380,8 +392,7 @@ struct Seen {
 impl Seen {
     /// Count a value by its hash and how the one before it compares with it.
     fn add(&mut self, hash: u64, order: Option<std::cmp::Ordering>) {
-        self.values += 1;
-        self.distinct.insert(hash);
+        self.hashes.push(hash);
         match order {
             Some(std::cmp::Ordering::Less) => self.rises += 1,
             Some(std::cmp::Ordering::Greater) => self.falls += 1,
@@ -390,9 +401,20 @@ impl Seen {
     }
 
     fn calls_for_filter(&self) -> Option<bool> {
-        (self.values >= ENOUGH_VALUES).then(|| {
-            self.distinct.len() * FEW_VALUES_REPEATS > self.values
-                && self.rises.min(self.falls) * OUT_OF_ORDER > self.values
-        })
+        let values = self.hashes.len();
+        if values < ENOUGH_VALUES {
+            return None;
+        }
+        let ordered = self.rises.min(self.falls) * OUT_OF_ORDER <= self.rises + self.falls;
+        if ordered {
+            return Some(false);
+        }
+        let (first, second) = self.hashes.split_at(values / 2);
+        let first: HashSet<u64> = first.iter().copied().collect();
+        let second: HashSet<u64> = second.iter().copied().collect();
+        let new = second.difference(&first).count();
+        // When three in four of the second half's values are new to it, a value is in
+        // fewer than half of the zones. The same few values, over and over, are in each.
+        Some(new * 4 >= second.len() * 3 && (first.len() + new) * FEW_VALUES_REPEATS > values)
     }
 }
