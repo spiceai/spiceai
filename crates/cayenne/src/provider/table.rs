@@ -12260,7 +12260,7 @@ impl CayenneTableProvider {
             &HashSet::new(),
             Some((&self.get_current_snapshot_id(), &prepared.snapshot_id)),
         );
-        self.update_current_snapshot_id(&prepared.snapshot_id);
+        self.replace_current_snapshot_id(&prepared.snapshot_id, true);
         self.listing_table.store(prepared.listing_table);
         self.current_dir_generation.fetch_add(1, Ordering::Relaxed);
         self.current_sorted_snapshot.store(Arc::new(None));
@@ -48217,6 +48217,7 @@ impl CayenneTableProvider {
     ///
     pub(crate) fn update_current_snapshot_id(&self, new_snapshot_id: &str) {
         self.replace_current_snapshot_id(new_snapshot_id, true);
+        self.reset_small_file_credits();
     }
 
     /// [`Self::update_current_snapshot_id`] for a compaction rewrite, which
@@ -48224,8 +48225,19 @@ impl CayenneTableProvider {
     /// as it is, so an append writing meanwhile commits into the new snapshot.
     fn update_current_snapshot_id_after_rewrite(&self, new_snapshot_id: &str) {
         self.replace_current_snapshot_id(new_snapshot_id, false);
+        self.reset_small_file_credits();
     }
 
+    /// Start the count of files a small-file pass is owed for afresh, for a new
+    /// current snapshot whose files are not those of the one before.
+    fn reset_small_file_credits(&self) {
+        self.new_files_since_last_compaction
+            .store(0, Ordering::Relaxed);
+        self.small_files_owing_no_pass.store(0, Ordering::Release);
+    }
+
+    /// Point this instance at `new_snapshot_id`. The small-file credits stay as
+    /// they are: an append's clone still holds the files they count.
     fn replace_current_snapshot_id(&self, new_snapshot_id: &str, new_lineage: bool) {
         self.spawn_lookup_index_reconcile();
         // [sound output_ordering] Any snapshot-id change invalidates the
@@ -48243,12 +48255,6 @@ impl CayenneTableProvider {
             }
         }
 
-        // Any snapshot rewrite (compaction, sort, etc.) means the "new files
-        // since last compaction" counter should be reset. The next accumulation
-        // phase starts from a clean slate.
-        self.new_files_since_last_compaction
-            .store(0, Ordering::Relaxed);
-        self.small_files_owing_no_pass.store(0, Ordering::Release);
         tracing::debug!(
             "Updated current snapshot ID for table {} to {}",
             self.table_metadata.table_name,
