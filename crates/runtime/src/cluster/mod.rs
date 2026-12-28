@@ -3381,6 +3381,80 @@ mod tests {
         assert!(!cfg.ballista_adaptive_query_planner_enabled());
     }
 
+    /// While its scheduler is down, an executor warns of the first five polls that fail,
+    /// and logs the later ones at DEBUG.
+    #[test]
+    fn an_executor_warns_of_only_the_first_five_failed_polls() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use ballista_core::extension::SessionConfigExt;
+        use ballista_core::serde::BallistaCodec;
+        use ballista_core::serde::protobuf::ExecutorRegistration;
+        use ballista_core::serde::protobuf::scheduler_grpc_client::SchedulerGrpcClient;
+        use ballista_core::serde::scheduler::ExecutorSpecification;
+        use ballista_executor::{executor::Executor, health::ExecutorHealth};
+        use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&polls);
+        let scheduler = tower::service_fn(move |_: http::Request<tonic::body::Body>| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            let down = tonic::Status::unavailable("the scheduler is down");
+            let down = down.into_http::<tonic::body::Body>();
+            std::future::ready(Ok::<_, std::convert::Infallible>(down))
+        });
+        let work_dir = TempDir::new().expect("dir");
+        let executor = Executor::new_basic(
+            ExecutorRegistration {
+                id: "executor-1".to_string(),
+                specification: Some(ExecutorSpecification::default().with_vcores(1).into()),
+                ..Default::default()
+            },
+            &work_dir.path().to_string_lossy(),
+            Arc::new(|_| Ok(Arc::default())),
+            Arc::new(::datafusion::prelude::SessionConfig::new_with_ballista),
+            1,
+        );
+        let poll_loop = ballista_executor::execution_loop::poll_loop(
+            SchedulerGrpcClient::new(scheduler),
+            Arc::new(executor),
+            BallistaCodec::<LogicalPlanNode, PhysicalPlanNode>::default(),
+            None,
+            None,
+            None,
+            ExecutorHealth::new(),
+        );
+
+        // Ballista logs through `log`. This connects `log` to `tracing`.
+        drop(tracing_subscriber::registry().set_default());
+        let lines = crate::tracing_util::lines_emitted_by(tracing::Level::DEBUG, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let ended = tokio::time::timeout(Duration::from_hours(1), poll_loop).await;
+                ended.expect_err("the executor goes on");
+            });
+        });
+        let polls = polls.load(Ordering::Relaxed);
+        assert!(polls > 10, "{polls} polls");
+        let mut failures = lines
+            .iter()
+            .filter(|line| line.contains("poll work loop failed"));
+        for attempt in 1..=polls {
+            let line = failures.next().expect("a line for each failed poll");
+            assert!(line.contains(&format!("(attempt {attempt})")), "{line}");
+            let level = if attempt <= 5 { " WARN " } else { "DEBUG " };
+            assert!(line.contains(level), "{line}");
+        }
+        assert_eq!(failures.next(), None);
+    }
+
     fn create_signed_certificate(
         subject_cn: &str,
         issuer_cn: &str,
