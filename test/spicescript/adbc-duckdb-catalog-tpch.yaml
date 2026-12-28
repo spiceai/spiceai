@@ -1,0 +1,57 @@
+name: adbc-duckdb-catalog-tpch
+duration: 15s
+description: >
+  TPC-H (scale factor 1) through an ADBC catalog, which discovers the tables
+  instead of naming each one as a dataset, answers as DuckDB does over a copy
+  of the rows, for each query in the shared TPC-H query set. The `datasets`
+  variant runs the same queries through the ADBC data connector.
+
+sources:
+  src: { kind: duckdb }
+  # A copy: ADBC opens the source's file read-write, which locks out the CLI.
+  ref: { kind: duckdb }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: adbc-duckdb-catalog-tpch
+
+variants:
+  catalog:
+    spicepod:
+      catalogs:
+        - from: adbc
+          name: tpch
+          include: ['main.*']
+          params: ${sources.src.adbc_params}
+      # The shared queries use bare table names.
+      views:
+        - { name: region, sql: 'SELECT * FROM tpch.main.region' }
+        - { name: nation, sql: 'SELECT * FROM tpch.main.nation' }
+        - { name: supplier, sql: 'SELECT * FROM tpch.main.supplier' }
+        - { name: customer, sql: 'SELECT * FROM tpch.main.customer' }
+        - { name: part, sql: 'SELECT * FROM tpch.main.part' }
+        - { name: partsupp, sql: 'SELECT * FROM tpch.main.partsupp' }
+        - { name: orders, sql: 'SELECT * FROM tpch.main.orders' }
+        - { name: lineitem, sql: 'SELECT * FROM tpch.main.lineitem' }
+  datasets:
+    spicepod:
+      datasets:
+        - { from: 'adbc:region', name: region, params: '${sources.src.adbc_params}' }
+        - { from: 'adbc:nation', name: nation, params: '${sources.src.adbc_params}' }
+        - { from: 'adbc:supplier', name: supplier, params: '${sources.src.adbc_params}' }
+        - { from: 'adbc:customer', name: customer, params: '${sources.src.adbc_params}' }
+        - { from: 'adbc:part', name: part, params: '${sources.src.adbc_params}' }
+        - { from: 'adbc:partsupp', name: partsupp, params: '${sources.src.adbc_params}' }
+        - { from: 'adbc:orders', name: orders, params: '${sources.src.adbc_params}' }
+        - { from: 'adbc:lineitem', name: lineitem, params: '${sources.src.adbc_params}' }
+
+defaults:
+  expect: { oracle: ref }
+
+steps:
+  # The `dbgen` step copies every row through the CLI, which is slow at this scale.
+  - source-exec: { src: &tpch 'INSTALL tpch; LOAD tpch; CALL dbgen(sf = 1)' }
+  - source-exec: { ref: *tpch }
+  - start: {}
+  - corpus: ../../crates/test-framework/src/queries/tpch/q*.sql
