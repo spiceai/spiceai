@@ -330,6 +330,11 @@ pub(crate) fn create_timestamp_filter_converter(
         time_partition_column.cloned(),
         time_partition_format,
     )
+    .map(|converter| {
+        converter.with_iso8601_rewrite(crate::filter_converter::normalize_iso8601(
+            accelerator.as_ref(),
+        ))
+    })
 }
 
 fn log_retention_action(dataset_name: &TableReference, filter_msg: &str) {

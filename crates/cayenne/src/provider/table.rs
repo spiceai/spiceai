@@ -29973,8 +29973,15 @@ impl CayenneTableProvider {
         let df_schema = DFSchema::try_from(arrow_schema.as_ref().clone())?;
         let execution_props = ExecutionProps::new();
 
+        // Forced view reads expose stored Utf8 as Utf8View. Coerce here, after
+        // file pruning, and fold the literal casts against the scan schema.
+        let retention_filter = retention_filter
+            .clone()
+            .rewrite(&mut TypeCoercionRewriter::new(&df_schema))?
+            .data;
+        let retention_filter = util::expr::simplify_expr(retention_filter, &arrow_schema)?;
         let physical_filter = datafusion_physical_expr::create_physical_expr(
-            retention_filter,
+            &retention_filter,
             &df_schema,
             &execution_props,
             &datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext::default(
@@ -41549,7 +41556,7 @@ impl CayenneTableProvider {
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
-        limit: Option<usize>,
+        output_limit: Option<usize>,
         scan_view: Arc<ScanView>,
         max_sorted_runs: usize,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
@@ -41650,6 +41657,10 @@ impl CayenneTableProvider {
         } else {
             None
         };
+
+        // The retention predicate may run above Vortex. Applying a listing or
+        // scan limit before that filter counts expired rows against the limit.
+        let limit = output_limit.filter(|_| retention_keep_filter.is_none());
 
         // Ensure columns referenced by the retention filter are in the projection.
         // Similar to PK column handling: if the user's query doesn't SELECT the time
@@ -42065,13 +42076,14 @@ impl CayenneTableProvider {
         };
 
         let target_partitions = state.config().target_partitions();
-        let mut plan: Arc<dyn ExecutionPlan> = if scan_filters.is_empty() && limit.is_none() {
+        let mut plan: Arc<dyn ExecutionPlan> = if scan_filters.is_empty() && output_limit.is_none()
+        {
             round_robin_repartition_if_needed(Arc::clone(&plan), target_partitions)?.unwrap_or(plan)
         } else {
             plan
         };
 
-        plan = if let Some(limit) = limit {
+        plan = if let Some(limit) = output_limit {
             let local_limit: Arc<dyn ExecutionPlan> = Arc::new(LocalLimitExec::new(plan, limit));
             let single_partition: Arc<dyn ExecutionPlan> =
                 Arc::new(CoalescePartitionsExec::new(local_limit));
@@ -44812,6 +44824,73 @@ mod tests {
             CayenneTableProvider::current_snapshot_floor(&[], false),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn retention_uses_the_read_type_for_text_bounds() {
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        for ty in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let ctx = SessionContext::new();
+            let dir = tempfile::tempdir().expect("temp dir");
+            let root = dir.path().display();
+            let catalog = Arc::new(
+                CayenneCatalog::new(format!("sqlite://{root}/cayenne.db")).expect("catalog"),
+            ) as Arc<dyn MetadataCatalog>;
+            catalog.init().await.expect("init catalog");
+            let times = StringArray::from(vec![
+                Some("2000-01-01T00:00:00Z"),
+                Some("20000101T000000Z"),
+                Some("2100-01-01T00:00:00Z"),
+                Some("21000101T000000Z"),
+                None,
+            ]);
+            let times = arrow::compute::cast(&times, &ty).expect("text array");
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("ts", ty, true),
+            ]));
+            let config = VortexConfig {
+                force_view_read_schema: true,
+                ..VortexConfig::default()
+            };
+            let retention = crate::TimeRetentionFilterBuilder::try_new("ts", 3600, &schema)
+                .expect("retention on the stored schema");
+            let provider = CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+                .with_context(CayenneContext::new(&config, ctx.runtime_env(), "events"))
+                .with_time_retention_filter_builder(retention)
+                .create(CreateTableOptions {
+                    table_name: "events".into(),
+                    schema: Arc::clone(&schema),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: format!("{root}/data"),
+                    partition_column: None,
+                    vortex_config: config,
+                })
+                .await
+                .expect("table");
+            assert_eq!(provider.schema(), viewify_read_schema(&schema));
+            let batch = RecordBatch::try_new(
+                schema,
+                vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])), times],
+            )
+            .expect("batch");
+            insert_batch(&provider, batch).await;
+            let batches = read_all(&ctx, &provider, "events").await;
+            let mut ids = Vec::new();
+            for batch in batches {
+                let id = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id");
+                ids.extend_from_slice(id.values());
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, [3, 4, 5]);
+        }
     }
 
     #[test]

@@ -1607,29 +1607,18 @@ impl RefreshTask {
         .await;
 
         let refresh = refresh.clone();
-        let mut filters = vec![];
-        if let Some(converter) = filter_converter.as_ref() {
-            if let Some(timestamp) = overwrite_timestamp_in_nano {
-                // A high-water mark read back out of the accelerator: compare
-                // inclusively on a day-granular time column, whose values all cast
-                // to midnight, and let `except_existing_records_from` drop the
-                // already-loaded rows it brings back (#12492).
-                filters.push(converter.convert_high_water_mark(timestamp));
-            } else if let Some(period) = refresh.period {
-                filters.push(window_filter(
-                    converter,
-                    get_timestamp(SystemTime::now() - period),
-                    &refresh,
-                ));
-            }
-        }
+        let (filters, local_filter) = refresh_filters(
+            filter_converter.as_ref(),
+            overwrite_timestamp_in_nano,
+            &refresh,
+        );
 
         let update_type = Self::update_type_for(refresh.mode);
         let source = match source {
             Some(source) => source,
             None => self.federated.table_provider().await,
         };
-        self.get_data_update(filters, &refresh, update_type, source)
+        self.get_data_update(filters, local_filter, &refresh, update_type, source)
             .await
     }
 
@@ -1742,7 +1731,7 @@ impl RefreshTask {
                 let replaying = saved.write_may_have_landed()
                     || self.save_pending_cursor(store, &read.cursor).await.is_err();
                 let update = self
-                    .get_data_update(vec![], refresh, UpdateType::Append, read.provider)
+                    .get_data_update(vec![], None, refresh, UpdateType::Append, read.provider)
                     .await?;
                 let from = read
                     .seed
@@ -2642,6 +2631,7 @@ impl RefreshTask {
     async fn get_data_update(
         &self,
         mut filters: Vec<Expr>,
+        local_filter: Option<Expr>,
         refresh: &Refresh,
         update_type: UpdateType,
         federated_provider: Arc<dyn TableProvider>,
@@ -2733,6 +2723,7 @@ impl RefreshTask {
                         provider_for_runtime,
                         sql_for_runtime,
                         filters_for_runtime,
+                        local_filter,
                     )
                     .await
                     .map_err(check_and_mark_retriable_error)?;
@@ -2770,6 +2761,7 @@ impl RefreshTask {
             federated_provider,
             sql_string,
             filters,
+            local_filter,
         )
         .await
         .map_err(check_and_mark_retriable_error);
@@ -2791,6 +2783,11 @@ impl RefreshTask {
     ) -> Option<TimestampFilterConvert> {
         let schema = self.accelerator.schema();
         self.build_high_water_converter(&schema, refresh)
+            .map(|converter| {
+                converter.with_iso8601_rewrite(crate::filter_converter::normalize_iso8601(
+                    self.accelerator.as_ref(),
+                ))
+            })
     }
 
     /// Build a converter for one side of the append high-water comparison.
@@ -3650,12 +3647,46 @@ pub async fn read_first_refresh_batch(
         federated_provider,
         refresh_sql,
         Vec::new(),
+        None,
     )
     .await?;
     if let Some(batch) = data.next().await {
         batch?;
     }
     Ok(())
+}
+
+/// The source may translate filters to SQL with different regex syntax.
+/// Push the same native text comparison used for stored-row deduplication.
+/// Recheck the returned rows locally because compact dates in the same
+/// year sort after an extended cutoff even when they are older.
+fn refresh_filters(
+    converter: Option<&TimestampFilterConvert>,
+    high_water: Option<u128>,
+    refresh: &Refresh,
+) -> (Vec<Expr>, Option<Expr>) {
+    let Some(converter) = converter else {
+        return (vec![], None);
+    };
+    let start = match (high_water, refresh.period) {
+        (Some(mark), _) => mark,
+        (None, Some(period)) => get_timestamp(SystemTime::now() - period),
+        (None, None) => return (vec![], None),
+    };
+    let predicate = |c: &TimestampFilterConvert| {
+        if high_water.is_some() {
+            // Include a day-granular mark so exact-row dedupe can retain
+            // new rows on its last day (#12492).
+            c.convert_high_water_mark(start)
+        } else {
+            window_filter(c, start, refresh)
+        }
+    };
+    let exact = predicate(converter);
+    match converter.lexical_source_filter() {
+        Some(source) => (vec![predicate(&source)], Some(exact)),
+        None => (vec![exact], None),
+    }
 }
 
 /// The `refresh_data_window` load filter: rows newer than `start_in_nanos`.
@@ -3681,6 +3712,51 @@ mod window_filter_tests {
 
     fn converter() -> TimestampFilterConvert {
         TimestampFilterConvert::new("ts".to_string(), TimestampFormat::Timestamp, None, None)
+    }
+
+    #[test]
+    fn sql_sources_receive_only_the_text_bound_for_a_compact_date() {
+        use datafusion::sql::unparser::{
+            Unparser,
+            dialect::{MySqlDialect, PostgreSqlDialect},
+        };
+
+        let refresh = Refresh::new(RefreshMode::Append).time_column("et".to_string());
+        let time = TimestampFilterConvert::new(
+            "et".into(),
+            TimestampFormat::Iso8601(arrow::datatypes::DataType::Utf8),
+            None,
+            None,
+        );
+        // Use the precise watermark so a midday append need not fetch
+        // all of this morning's rows from the source.
+        let (pushed, local) =
+            super::refresh_filters(Some(&time), Some(1_704_110_400_000_000_000), &refresh);
+        let [bound] = pushed.as_slice() else {
+            panic!("expected one source bound, got {pushed:?}");
+        };
+        assert_eq!(
+            Unparser::new(&PostgreSqlDialect {})
+                .expr_to_sql(bound)
+                .expect("Postgres bound")
+                .to_string(),
+            r#"("et" > '2024-01-01T12:00:00.000000000')"#,
+        );
+        assert_eq!(
+            Unparser::new(&MySqlDialect {})
+                .expr_to_sql(bound)
+                .expect("MySQL bound")
+                .to_string(),
+            "(`et` > '2024-01-01T12:00:00.000000000')",
+        );
+        let residual = local
+            .expect("compact dates need the local cutoff")
+            .to_string();
+        assert!(residual.contains("regexp_replace"), "{residual}");
+        assert_eq!(
+            util::timestamp_filter::without_iso8601_rewrite(&residual, &["et"]),
+            r#"et >= Utf8("2024-01-01") AND (et >= Utf8("2024:") OR et >= Utf8("2024-01-02") AND et < Utf8("20240") OR et > Utf8("2024-01-01T12:00:00.000000000"))"#,
+        );
     }
 
     #[test]

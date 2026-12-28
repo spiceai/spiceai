@@ -19,9 +19,22 @@ limitations under the License.
 //!
 //! The core conversion logic lives in [`util::timestamp_filter`].
 
+use datafusion::catalog::TableProvider;
 use runtime_component::dataset::TimeFormat;
+use runtime_table_partition::provider::PartitionTableProvider;
+use spice_table::{LayerWalk, find_concrete};
 pub use util::timestamp_filter::TimestampFilterConvert;
 use util::timestamp_filter::data_type_to_timestamp_format;
+
+/// The Cayenne reader normalizes compact dates. Match it on refresh and
+/// deletion, including when writes are routed through a partitioned table.
+/// Other accelerators can translate both the retention delete and the
+/// comparison with stored rows directly to their own SQL.
+pub(crate) fn normalize_iso8601(accelerator: &dyn TableProvider) -> bool {
+    find_concrete::<cayenne::CayenneTableProvider>(accelerator, LayerWalk::Write).is_some()
+        || find_concrete::<PartitionTableProvider>(accelerator, LayerWalk::Write)
+            .is_some_and(|table| table.creator().accepts_direct_partition_writes())
+}
 
 /// Create a [`TimestampFilterConvert`] from runtime configuration types.
 ///
@@ -136,7 +149,7 @@ mod test {
             Field::new("timestamp", DataType::Utf8, false),
             TimeFormat::UnixSeconds,
             1_620_000_000_000_000_000,
-            r#"timestamp > Utf8("2021-05-03T00:00:00.000000000")"#,
+            r#"timestamp >= Utf8("2021-05-03") AND (timestamp >= Utf8("2021:") OR timestamp >= Utf8("2021-05-04") AND timestamp < Utf8("20210") OR timestamp > Utf8("2021-05-03T00:00:00.000000000"))"#,
         );
     }
 
