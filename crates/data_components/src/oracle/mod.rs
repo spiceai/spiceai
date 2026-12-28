@@ -56,7 +56,7 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Failed to connect to the Oracle server within 30 seconds. Check that the server is running and that the connection parameters are correct. For details, visit: https://spiceai.org/docs/components/data-connectors/oracle. Cause: {reason}"
+        "Failed to connect to the Oracle server within 30 seconds. Check that the server is running and that the connection parameters are correct. For details, visit: https://spiceai.org/docs/components/data-connectors/oracle. The last attempt failed: {reason}"
     ))]
     ConnectionTimedOut { reason: String },
 
