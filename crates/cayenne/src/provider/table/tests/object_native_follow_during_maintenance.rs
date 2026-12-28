@@ -460,11 +460,9 @@ async fn statistics_recorded_during_a_follow_stay_published() {
     assert_eq!(table.rows_in_statistics(), Some(200));
 }
 
-/// The merge advances the catalog revision. If the following query reloads,
-/// stop it after it reads the list of deletes and publish the replacement
-/// batch. An older list must not let the next merge keep both versions.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_lost_merge_reply_does_not_undo_a_keyed_batch_during_follow() {
+/// A keyed table of the ids 1 to 200, whose first merge committed without its
+/// reply: the table learns that it landed, but its revision has moved.
+async fn table_with_a_lost_merge_reply() -> (Arc<Table>, Arc<FaultStore>) {
     let store = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let table = Arc::new(
         Table::create_in(
@@ -494,7 +492,30 @@ async fn a_lost_merge_reply_does_not_undo_a_keyed_batch_during_follow() {
                 && is_head(&entry.path)
                 && entry.result.is_ok())
     );
+    (table, store)
+}
 
+/// Asserts that another instance reads the ids 1 to 200 once each, 1 to 100
+/// with their replaced values.
+async fn assert_replaced_rows_reopen(table: &Table) {
+    let reopened = table.take_over().await;
+    assert_eq!(
+        reopened.count("count(id + 0)").await,
+        200,
+        "after merge and reopen"
+    );
+    let exact = "count(DISTINCT id) FILTER (WHERE id BETWEEN 1 AND 200 \
+                 AND v = id * 10 + CASE WHEN id <= 100 THEN 1 ELSE 0 END)";
+    assert_eq!(reopened.count(exact).await, 200);
+}
+
+/// The merge advances the catalog revision. If the following query reloads,
+/// stop it after it reads the list of deletes and publish the replacement
+/// batch. An older list must not let the next merge keep both versions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_merge_reply_does_not_undo_a_keyed_batch_during_follow() {
+    let (table, _) = table_with_a_lost_merge_reply().await;
+    let provider = &table.provider;
     let held = provider.compaction_lock.write().await;
     let write = table.stage_with_offset(1, 100, 1).await;
     provider.table_writes.hold_until_boot_ns(0);
@@ -516,16 +537,288 @@ async fn a_lost_merge_reply_does_not_undo_a_keyed_batch_during_follow() {
             .await
             .expect("second merge")
     );
-    let reopened = table.take_over().await;
-    assert_eq!(
-        reopened.count("count(id + 0)").await,
-        200,
-        "after merge and reopen"
+    assert_replaced_rows_reopen(&table).await;
+    assert_eq!(during, 200, "during renewal");
+}
+
+/// A query cancelled while it reloads the table leaves the reload incomplete, and
+/// the lease renews. The next query reads the list of deletes, and a batch that
+/// replaces rows commits and publishes before that query has read the rest. The
+/// query starts over, and no merge runs on what it had read: a merge without the
+/// batch's deletes would lose the replaced rows for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_reload_does_not_let_a_merge_undo_a_keyed_batch() {
+    let (table, _) = table_with_a_lost_merge_reply().await;
+    let provider = &table.provider;
+    cancel_a_reload(&table).await;
+
+    // The batch would start a compaction pass, which finishes the reload first.
+    assert!(
+        coalesced_task_try_claim(&provider.post_write_compaction_state),
+        "precondition: no pass runs"
+    );
+    let write = table.stage_with_offset(1, 100, 1).await;
+    let reader = Arc::clone(&table);
+    // One attempt, so that the merge below can start before the next.
+    let attempt = table
+        .start_paused_reload(async move {
+            let provider = &reader.provider;
+            let _guard = provider.write_lock_for_follow(None).await.expect("lock");
+            let _build = provider.scan_view_cache.build_lock.lock().await;
+            provider.confirm_head(None).await.expect("confirm")
+        })
+        .await;
+    assert!(
+        !attempt.reading.is_finished(),
+        "precondition: the batch overlaps the reload"
+    );
+    let (finished, record) = crate::catalog::with_same_record_commits(write.finish()).await;
+    finished.expect("finish the batch");
+    record
+        .commit_pending_for(table.catalog.as_ref(), provider.table_id())
+        .await
+        .expect("commit");
+    record.run().await;
+    assert!(
+        matches!(attempt.finish().await, HeadConfirmation::Retry),
+        "the reload starts over"
+    );
+
+    let merge = || provider.compact_protected_snapshots_subset(usize::MAX);
+    assert!(
+        !merge().await.expect("decline"),
+        "no merge before the table has read its latest state"
+    );
+    assert_eq!(table.count("count(id + 0)").await, 200, "after the reload");
+    assert!(merge().await.expect("merge"), "the merge runs then");
+    assert_eq!(table.count("count(id + 0)").await, 200, "after the merge");
+    assert_replaced_rows_reopen(&table).await;
+}
+
+/// Merges decline while a cancelled reload is incomplete. A table that nobody
+/// queries reads its latest state for its next compaction pass, so its
+/// snapshots are still merged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_pass_finishes_a_cancelled_reload() {
+    let (table, _) = table_with_a_lost_merge_reply().await;
+    let provider = &table.provider;
+    cancel_a_reload(&table).await;
+    crate::provider::compaction::CompactionRunner::run_compaction_trigger(provider)
+        .await
+        .expect("the pass runs");
+    assert!(
+        !provider.reload_incomplete(),
+        "the pass finished the reload"
+    );
+}
+
+/// A full rewrite folds in every protected snapshot and clears their deletes. It
+/// does not start on a table whose reload was cut short. One that has read the
+/// table by then commits: the table's caches still hold all it committed.
+#[rstest::rstest]
+#[case::before_the_rewrite(false)]
+#[case::during_the_rewrite(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewrite_and_a_cancelled_reload_keep_a_keyed_batch(#[case] during: bool) {
+    let (table, _) = table_with_a_lost_merge_reply().await;
+    let provider = &table.provider;
+    assert!(
+        coalesced_task_try_claim(&provider.post_write_compaction_state),
+        "precondition: no pass runs, which would finish the reload"
+    );
+    let cancel_and_replace = {
+        let table = Arc::clone(&table);
+        async move {
+            cancel_a_reload(&table).await;
+            let write = table.stage_with_offset(1, 100, 1).await;
+            let (finished, record) = crate::catalog::with_same_record_commits(write.finish()).await;
+            finished.expect("finish the batch");
+            record
+                .commit_pending_for(table.catalog.as_ref(), table.provider.table_id())
+                .await
+                .expect("commit");
+            record.run().await;
+        }
+    };
+    if during {
+        *provider.test_pre_rewrite_commit_hook.lock() =
+            Some(Box::new(move || Box::pin(cancel_and_replace)));
+    } else {
+        cancel_and_replace.await;
+    }
+    let rewritten = provider.force_full_compaction().await;
+    assert!(
+        provider.reload_incomplete(),
+        "precondition: no reload completed"
+    );
+    if during {
+        assert!(rewritten.expect("rewrite"), "the rewrite commits");
+    } else {
+        assert!(
+            rewritten.is_err(),
+            "the rewrite gets no view: {rewritten:?}"
+        );
+    }
+    assert_replaced_rows_reopen(&table).await;
+    assert_eq!(table.count("count(id + 0)").await, 200);
+}
+
+/// A reload begun during a late renewal still reads when the lease is renewed.
+/// A query then reads the table's own caches beside it, without waiting. They
+/// hold every write the table acknowledged, also one whose reply was lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_beside_a_reload_serves_every_acknowledged_write() {
+    let (table, store) = table_with_a_lost_merge_reply().await;
+    let provider = &table.provider;
+    assert!(
+        coalesced_task_try_claim(&provider.post_write_compaction_state),
+        "precondition: no merge replaces the snapshots"
+    );
+    let is_head = |path: &ObjectStorePath| path.filename() == Some("head");
+    let before = store.log().len();
+    store.arm(Op::Cas, is_head, Fault::DropResponse);
+    table
+        .ctx
+        .sql(&format!(
+            "INSERT INTO {TABLE} SELECT value AS id, value * 10 + 1 AS v \
+             FROM generate_series(1, 100)"
+        ))
+        .await
+        .expect("plan the upsert")
+        .collect()
+        .await
+        .expect("the upsert is acknowledged once it is read back");
+    assert!(
+        store.log()[before..]
+            .iter()
+            .any(|entry| matches!(entry.op, Op::Cas)
+                && is_head(&entry.path)
+                && entry.result.is_ok())
     );
     let exact = "count(DISTINCT id) FILTER (WHERE id BETWEEN 1 AND 200 \
                  AND v = id * 10 + CASE WHEN id <= 100 THEN 1 ELSE 0 END)";
-    assert_eq!(reopened.count(exact).await, 200);
-    assert_eq!(during, 200, "during renewal");
+    assert_eq!(table.count(exact).await, 200, "before the reload");
+
+    provider.table_writes.hold_until_boot_ns(0);
+    let reload = table.start_paused_follow().await;
+    assert!(
+        !reload.reading.is_finished(),
+        "precondition: the reload is under way"
+    );
+    provider.table_writes.hold_until_boot_ns(u64::MAX);
+    for expression in ["count(id + 0)", exact] {
+        let served = tokio::time::timeout(Duration::from_secs(10), table.count(expression))
+            .await
+            .expect("a query of a renewed table does not wait for the reload");
+        assert_eq!(served, 200, "beside the reload: {expression}");
+    }
+    reload.finish().await.expect("follow");
+    assert_eq!(table.count("count(id + 0)").await, 200, "after the reload");
+    assert_eq!(table.count(exact).await, 200, "after the reload");
+    assert_replaced_rows_reopen(&table).await;
+}
+
+/// What becomes of a late writer lease beside a reload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lease {
+    Renewed,
+    EndsDuringTheReload,
+    EndedBeforeTheReload,
+}
+
+/// An append to the current snapshot is buffered in a record that commits while
+/// a query's reload has read the state before it, or waits for the append. The
+/// queries after the commit count the append, also those that may reuse the
+/// view of the query before them.
+#[rstest::rstest]
+#[case::lease_renewed(Lease::Renewed)]
+#[case::lease_ends_during_the_reload(Lease::EndsDuringTheReload)]
+#[case::lease_ended_before_the_reload(Lease::EndedBeforeTheReload)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_that_commits_during_a_reload_stays_counted(#[case] lease: Lease) {
+    let table = Arc::new(Table::create(false).await);
+    table.insert(&[(1, 100), (101, 200)]).await;
+    let provider = &table.provider;
+    provider.set_replica_view_lag(Duration::from_secs(60));
+    let _held = provider.compaction_lock.write().await;
+    let write = table.stage(201, 300).await;
+    let (finished, record) = crate::catalog::with_same_record_commits(write.finish()).await;
+    finished.expect("finish the append");
+    if lease == Lease::EndedBeforeTheReload {
+        provider.table_writes.set(false);
+    } else {
+        provider.table_writes.hold_until_boot_ns(0);
+    }
+    let query = tokio::spawn({
+        let table = Arc::clone(&table);
+        async move { table.start_paused_count().await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    record
+        .commit_pending_for(table.catalog.as_ref(), provider.table_id())
+        .await
+        .expect("commit");
+    record.run().await;
+    match lease {
+        Lease::Renewed => provider.table_writes.hold_until_boot_ns(u64::MAX),
+        Lease::EndsDuringTheReload => provider.table_writes.set(false),
+        Lease::EndedBeforeTheReload => {}
+    }
+    query.await.expect("start the query").finish().await;
+    let counts = (
+        table.count("count(*)").await,
+        table.count("count(id + 0)").await,
+        table.count("count(DISTINCT id)").await,
+    );
+    assert_eq!(counts, (300, 300, 300));
+    let reopened = table.take_over().await;
+    assert_eq!(reopened.count("count(id + 0)").await, 300, "after a reopen");
+}
+
+/// Starts a reload while the writer lease is late, cancels it after it has read
+/// the list of deletes, and renews the lease.
+async fn cancel_a_reload(table: &Table) {
+    let provider = &table.provider;
+    provider.table_writes.hold_until_boot_ns(0);
+    let interrupted = table.start_paused_follow().await;
+    interrupted.reading.abort();
+    assert!(
+        interrupted
+            .reading
+            .await
+            .expect_err("the reload is cancelled")
+            .is_cancelled()
+    );
+    assert!(
+        provider.reload_incomplete(),
+        "precondition: a reload was cut short"
+    );
+    provider.table_writes.hold_until_boot_ns(u64::MAX);
+}
+
+/// Once a retry has confirmed the head, a later one gets the whole time again,
+/// however long the query waited in between.
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_head_ends_the_retry_deadline() {
+    let limit = crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
+    let table = Table::create(false).await;
+    let provider = &table.provider;
+    let _guard = provider.write_lock.lock().await;
+    let _build = provider.scan_view_cache.build_lock.lock().await;
+    let mut retry_by = Some(tokio::time::Instant::now() + limit);
+    for attempt in ["the retry", "the read after the wait"] {
+        assert!(
+            matches!(
+                provider
+                    .confirm_or_retry(None, &mut retry_by)
+                    .await
+                    .expect(attempt),
+                HeadConfirmation::Current
+            ),
+            "{attempt}"
+        );
+        tokio::time::advance(limit).await;
+    }
 }
 
 /// The log of a table whose writes have ended still accepts a commit until the

@@ -620,3 +620,30 @@ async fn a_replacement_flush_during_capture_keeps_the_followed_rows() {
     insert(&next, 21, 30).await;
     assert_eq!(served_ids(&table.ctx).await, (1..=30).collect::<Vec<_>>());
 }
+
+/// After a takeover a deferred publish that has not begun never runs, so a
+/// reload waits only for the one that has, not for a scope that has not sealed.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_unsealed_change_does_not_delay_the_last_publication() {
+    let table = Table::create(false).await;
+    let provider = &table.provider;
+    let running = provider.hold_unpublished(1, UnpublishedKind::Publish);
+    assert!(running.start_publish());
+    let unsealed = provider.hold_unpublished(2, UnpublishedKind::Publish);
+    provider
+        .held_publishes
+        .send_modify(|scopes| scopes.fenced = true);
+    let wait = provider.commits_published();
+    tokio::pin!(wait);
+    assert!(
+        futures::poll!(&mut wait).is_pending(),
+        "a publish that has begun is waited for"
+    );
+    drop(running);
+    assert_eq!(
+        futures::poll!(&mut wait),
+        std::task::Poll::Ready(true),
+        "a deferred publish can no longer start"
+    );
+    assert!(!unsealed.start_publish());
+}

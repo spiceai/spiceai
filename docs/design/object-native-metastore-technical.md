@@ -625,7 +625,10 @@ same way; see
   Once the log becomes a replica, the committed state determines whether
   a deferred inline write took effect. A reload waits for any publication
   already in progress and prevents a later callback from applying the
-  same change again. A confirmation is a conditional GET
+  same change again.
+  The reload reads the state beside the table's caches and replaces them in
+  one step. If a commit of the table ran meanwhile, it starts over. Merges
+  wait while a reload that was cut short is incomplete. A confirmation is a conditional GET
   (`If-None-Match`); a 304 means nothing changed, and a 200 carries the window. A
   node further behind fetches the listed batches it needs, in parallel. The
   writer never polls its own datasets. On a replicated copy, only the

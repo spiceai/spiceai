@@ -118,3 +118,46 @@ async fn a_due_inline_checkpoint_flushes_once_a_sealed_group_publish_publishes()
     );
     assert_eq!(scan_sorted_ids(&provider).await, ids, "every row once");
 }
+
+/// The changes unpublished in a table, each by scope and whether that scope has
+/// sealed.
+fn unpublished(changes: &[(u64, UnpublishedKind, bool)]) -> UnpublishedScopes {
+    let mut scopes = UnpublishedScopes::default();
+    for (scope, kind, sealed) in changes {
+        scopes.add(*scope, kind);
+        if *sealed {
+            scopes.sealed.insert(*scope);
+        }
+    }
+    scopes
+}
+
+#[test]
+fn a_flush_does_not_wait_for_an_append_into_the_current_snapshot() {
+    let sealed = unpublished(&[(1, UnpublishedKind::Appended, true)]);
+    assert!(sealed.blocks_reload(), "a reload waits for it");
+    assert!(!sealed.flush_should_wait());
+}
+
+#[test]
+fn an_unsealed_append_does_not_end_a_flushs_wait_for_a_sealed_publish() {
+    let mut scopes = unpublished(&[
+        (1, UnpublishedKind::Publish, true),
+        (2, UnpublishedKind::Appended, false),
+    ]);
+    assert!(scopes.flush_should_wait());
+    scopes.remove(1, &UnpublishedKind::Publish);
+    assert!(
+        !scopes.flush_should_wait(),
+        "once the sealed scope published"
+    );
+}
+
+#[test]
+fn a_flush_does_not_wait_for_a_scope_that_may_still_write() {
+    let scopes = unpublished(&[
+        (1, UnpublishedKind::Publish, true),
+        (2, UnpublishedKind::Publish, false),
+    ]);
+    assert!(!scopes.flush_should_wait());
+}

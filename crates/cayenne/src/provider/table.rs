@@ -1023,6 +1023,12 @@ impl CayenneCdcWrite {
         // for the scope's owner, nothing may suspend, or a cancelled caller
         // would drop it.
         let record_seq = table.sequence_high_water().await;
+        // Counted from before the files are buffered until the append has
+        // expired the listing, so that no reload puts a state without them in
+        // the place of what the table serves by then.
+        let held = crate::catalog::same_record_scope_id()
+            .map(|scope| table.hold_unpublished(scope, UnpublishedKind::Appended));
+        let held = Arc::new(held);
         let reserved_live_rows_delta = table.reserve_live_rows_delta();
         let publish_start = Instant::now();
         // Aggregates fed now would count rows no scan returns yet.
@@ -1044,6 +1050,7 @@ impl CayenneCdcWrite {
         let run = {
             let table = table.clone_for_write_operations();
             let turn = Arc::clone(&turn);
+            let held = Arc::clone(&held);
             Box::pin(async move {
                 table.expire_listing_after_commit();
                 drop(turn);
@@ -1054,6 +1061,7 @@ impl CayenneCdcWrite {
                     i64::try_from(rows).unwrap_or(i64::MAX),
                     published_live_rows_delta,
                 );
+                drop(held);
             })
         };
         let abandon = Box::new(move || {
@@ -1063,6 +1071,7 @@ impl CayenneCdcWrite {
             table.mark_publication_outcome_unknown();
             table.clear_cached_pk_keyset();
             drop(turn);
+            drop(held);
         });
         if let Some(run) = crate::catalog::publish_after_commit(run, abandon) {
             run.await;
@@ -2220,6 +2229,53 @@ enum PersistedTableStatistics {
     Absent,
     /// The row could not be read, so nothing is known about the table's count.
     Unreadable,
+}
+
+/// A reload of the table under way. Dropped before [`Self::complete`], it leaves
+/// the table marked to read its latest state again before it serves a scan,
+/// also once the lease is renewed. The table's caches are then as they were:
+/// they hold everything the table itself committed, since each of its commits
+/// publishes into them and a reload replaces them only with a state that holds
+/// all of these, but can lack what another table on the log committed.
+struct PendingReload<'a>(Option<&'a AtomicBool>);
+
+impl PendingReload<'_> {
+    fn complete(mut self) {
+        if let Some(incomplete) = self.0.take() {
+            incomplete.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for PendingReload<'_> {
+    fn drop(&mut self) {
+        if let Some(incomplete) = self.0 {
+            incomplete.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// The files and deletes of one catalog state, read beside the table's caches
+/// for [`CayenneTableProvider::install_catalog_reload`].
+struct CatalogReload {
+    deletes: PkDeletionStrategyWithCache,
+    protected: HashMap<String, i64>,
+    metadata: TableMetadata,
+    listing: Arc<ListingTable>,
+    directory: String,
+    /// The change to the wider schema `metadata` stores, described, and the
+    /// index shapes for it.
+    widening: Option<(String, Option<super::lookup_index::KeyShapes>)>,
+}
+
+/// The statistics and inline rows of the state a [`CatalogReload`] was read
+/// from, for [`CayenneTableProvider::install_followed_rows`].
+struct FollowedRows {
+    persisted: PersistedTableStatistics,
+    inlined: InlinedDataStats,
+    sequence: i64,
+    inline_entries: Option<InlineEntryDigests>,
+    extended_view: Option<InlinedCache>,
 }
 
 /// Block size for the in-memory sequence allocator (lever B2). Each metastore
@@ -10662,18 +10718,21 @@ impl CayenneTableProvider {
     /// cannot hold. A replica commits nothing, so it adopts only a widening of
     /// its live schema; any other change to the stored schema leaves it
     /// refusing queries until it reopens the dataset. Called from
-    /// [`Self::confirm_head`], after the reload of the listing.
-    async fn adopt_committed_schema(&self, stored: &SchemaRef) -> Result<()> {
+    /// [`Self::confirm_head`], before building the listing.
+    fn prepare_committed_schema(
+        &self,
+        stored: &SchemaRef,
+    ) -> Result<Option<(String, Option<super::lookup_index::KeyShapes>)>> {
         let current = self.table_schema();
         if stored.as_ref() == current.as_ref() {
-            return Ok(());
+            return Ok(None);
         }
         let constraint_columns = self.constraint_columns();
         let ctx = EvolutionContext {
             constraint_columns: &constraint_columns,
         };
         let change = match classify(&current, stored, &ctx) {
-            SchemaEvolution::Identical => return Ok(()),
+            SchemaEvolution::Identical => return Ok(None),
             SchemaEvolution::Widening(plan) => plan.describe(),
             SchemaEvolution::Incompatible { reason } => {
                 return Err(Error::Catalog {
@@ -10695,24 +10754,7 @@ impl CayenneTableProvider {
                 table: self.table_metadata.table_name.clone(),
                 message,
             })?;
-        {
-            let _fence = self.listing_fence.write().await;
-            let _stats_persistence_guard = self.table_statistics_persistence_lock.lock().await;
-            // The cold manifest and the statistics are read again from the
-            // catalog at the new width by the reload that follows.
-            self.cold_manifest.store(Arc::new(None));
-            self.install_schema_under_held_fence(stored, index_shapes)
-                .await?;
-        }
-        tracing::info!(
-            target: "spiced::acceleration::cayenne",
-            "{}",
-            crate::metastore::object_native::replica_schema_adopted_message(
-                &self.table_metadata.table_name,
-                &change
-            )
-        );
-        Ok(())
+        Ok(Some((change, index_shapes)))
     }
 
     /// Returns the base path for this table's data.
@@ -42564,6 +42606,9 @@ impl CayenneTableProvider {
         // the claims atomically once the inputs are chosen.
         let (candidates, fence_max_delete_seq, deletion_snapshot, snapshot_at_capture, in_flight) = {
             let _fence = self.listing_fence.read().await;
+            if self.reload_incomplete() {
+                return Err(ProtectedMergeDecline::NoCandidates);
+            }
             // Observed before any input is read, so a note made from newer state
             // (a newer floor) survives this plan's retirement.
             let note_before_plan = self.merge_held_back_by_pending_delete.observe();
@@ -43355,6 +43400,12 @@ impl CayenneTableProvider {
             .stage_compaction_full_text_runs(&new_snapshot_id)
             .await?;
         let unpublished = self.hold_until_published();
+        if self.reload_incomplete() {
+            drop(unpublished);
+            self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                .await;
+            return Ok(false);
+        }
         let swapped = match self
             .catalog
             .swap_protected_snapshots(
@@ -43974,6 +44025,9 @@ impl CayenneTableProvider {
             // protected map (resurrection) or pruning the fresh deletion index.
             let snapshot_at_capture = self.get_current_snapshot_id();
             let protected = self.protected_snapshots.load_full();
+            if self.reload_incomplete() {
+                return Ok(false);
+            }
             // Need at least K newest-to-keep + 2 to merge an older prefix.
             if protected.len() < keep_recent + 2 {
                 maintenance_metrics::track_compaction(
@@ -44410,6 +44464,12 @@ impl CayenneTableProvider {
             .stage_compaction_full_text_runs(&new_snapshot_id)
             .await?;
         let unpublished = self.hold_until_published();
+        if self.reload_incomplete() {
+            drop(unpublished);
+            self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                .await;
+            return Ok(false);
+        }
         let swapped = match self
             .catalog
             .swap_protected_snapshots(
@@ -48190,7 +48250,14 @@ impl CayenneTableProvider {
         }
         // Acquire the write lock so no insert/delete is in-flight while we reload state.
         let _write_guard = self.write_lock.lock().await;
-        self.reload_from_catalog().await.map(|_| ())
+        let reload = self.prepare_catalog_reload(false).await?;
+        let _fence = self.listing_fence.write().await;
+        self.install_catalog_reload(reload)?;
+        // Object-native statistics live with the files themselves. A local
+        // catalog also has per-snapshot entries to discard on refresh.
+        self.clear_other_snapshot_statistics(&self.get_current_snapshot_id())
+            .await;
+        Ok(())
     }
 
     /// Whether this table serves another instance's writes: its data is in an
@@ -48317,6 +48384,8 @@ impl CayenneTableProvider {
     /// that order too. On a copy the caller also holds the publication read
     /// lock.
     async fn confirm_head(&self, strict_requested_at: Option<Instant>) -> Result<HeadConfirmation> {
+        // Read before the head: a commit begun after this can be missing from it.
+        let before = self.unpublished_commits.borrow().begun;
         let reload_incomplete = self
             .replica_catalog_reload_incomplete
             .load(Ordering::Acquire);
@@ -48358,7 +48427,7 @@ impl CayenneTableProvider {
         if let Some(load) = ready_for_caller {
             let runs = load.runs.lock().take();
             if !self
-                .adopt_followed(Some(&load.target), load.target.followed, runs)
+                .adopt_followed(Some(&load.target), load.target.followed, runs, before)
                 .await?
             {
                 return Ok(HeadConfirmation::Retry);
@@ -48374,8 +48443,8 @@ impl CayenneTableProvider {
         let read = ReplicaHeadRead::now();
         // Only a live writer may serve its published rows while a change is
         // pending. Count a publish that finishes during the head read too.
-        let before = self.unpublished_commits.borrow().begun;
-        let pending = self.has_unpublished_commits() || self.has_inflight_staging_appends();
+        let publishing = self.has_unpublished_commits();
+        let pending = publishing || self.has_inflight_staging_appends();
         let (followed, view) = if self.follows_late_arrival() {
             let native = self
                 .catalog
@@ -48417,7 +48486,10 @@ impl CayenneTableProvider {
             });
             return Ok(HeadConfirmation::Current);
         }
-        if self.has_unpublished_commits() {
+        if publishing
+            || self.has_unpublished_commits()
+            || self.unpublished_commits.borrow().begun != before
+        {
             return Ok(HeadConfirmation::Retry);
         }
         // A takeover during the capture invalidates an unpinned writer
@@ -48428,7 +48500,7 @@ impl CayenneTableProvider {
         };
         let revision = followed.revision;
         // The commit of a buffered change keeps the revision, so the state is
-        // compared too. A follow while this table may write returns no state.
+        // compared too.
         let holds_state = loaded == revision
             && view.as_ref().is_none_or(|view| {
                 self.loaded_state
@@ -48454,7 +48526,7 @@ impl CayenneTableProvider {
         if let Some(load) = pending {
             let runs = load.runs.lock().take();
             if !self
-                .adopt_followed(Some(&load.target), load.target.followed, runs)
+                .adopt_followed(Some(&load.target), load.target.followed, runs, before)
                 .await?
             {
                 return Ok(HeadConfirmation::Retry);
@@ -48474,12 +48546,10 @@ impl CayenneTableProvider {
             *self.replica_served_read.lock() = Some(load.read);
         }
 
-        // A cancelled or failed catalog reload may have partially updated the
-        // caches. Repair them before allowing any scan to use an older view.
-        // A load outlives the write lock. A table that may write again could
-        // write before it ends, so a changed state alone starts none there.
+        // A load outlives the write lock. Never start one on a table that
+        // can write again: it could install the old head over a newer write.
         if !reload_incomplete
-            && (self.only_follows() || self.loaded_revision.load(Ordering::Acquire) != revision)
+            && self.only_follows()
             && let Some(view) = &view
             && let Some(index) = &self.lookup_index
             && index.follows_persisted_runs()
@@ -48503,7 +48573,10 @@ impl CayenneTableProvider {
                 return Ok(HeadConfirmation::Loading(completion));
             }
         }
-        if !self.adopt_followed(view.as_ref(), followed, None).await? {
+        if !self
+            .adopt_followed(view.as_ref(), followed, None, before)
+            .await?
+        {
             return Ok(HeadConfirmation::Retry);
         }
         self.note_replica_current(read);
@@ -48581,36 +48654,62 @@ impl CayenneTableProvider {
         completion
     }
 
-    /// Reload the table from the followed state. `false` when a commit of this
-    /// table ran beside the reload, which may then hold it in part: the reload
-    /// stays incomplete, and the caller starts it over.
+    /// Reload the table from the followed state in one step: everything is read
+    /// beside the caches, which a scan or a merge can read meanwhile, and then
+    /// put in their place with no wait in between. `false` when the state read
+    /// can lack a commit of this table: one begun after `commits_begun` was
+    /// counted, before `followed` was read, or one that has not published. The
+    /// caches then stay as they were, and the caller starts over. The caller
+    /// holds the write lock.
     async fn adopt_followed(
         &self,
         view: Option<&ReplicaCatalogView>,
         followed: crate::catalog::FollowedCommits,
         runs: Option<super::lookup_index::PreparedFollowedRuns>,
+        commits_begun: u64,
     ) -> Result<bool> {
-        let commits_begun = self.unpublished_commits.borrow().begun;
-        if self.has_unpublished_commits() {
-            return Ok(false);
-        }
-        // A table that may write again changes its caches itself.
-        let kept_view = view.filter(|_| self.only_follows());
-        let _structural_guard = self.structural_version.begin_mutation();
-        // Cancellation or I/O failure can interrupt the reload after a
-        // cache swap. Until a reload completes, don't capture a mixed view.
-        self.replica_catalog_reload_incomplete
-            .store(true, Ordering::Release);
-        self.mark_maintained_aggregates_stale();
-        let reload = async {
-            let metadata = self.reload_from_catalog().await?;
-            self.adopt_committed_schema(&metadata.schema).await?;
-            self.reload_cached_statistics_and_inline_state().await
+        let pending = PendingReload(Some(&self.replica_catalog_reload_incomplete));
+        let read = async {
+            let catalog = self.prepare_catalog_reload(true).await?;
+            let rows = self
+                .prepare_followed_rows(catalog.widening.is_some())
+                .await?;
+            Ok::<_, Error>((catalog, rows))
         };
-        if let Some(view) = view {
-            view.scope(reload).await?;
+        let (catalog, rows) = if let Some(view) = view {
+            view.scope(read).await?
         } else {
-            reload.await?;
+            read.await?
+        };
+
+        // The catalog stores the end of a reserved block, and the allocator is
+        // seeded past it, as opening the table does, so that a write made once
+        // the lease is renewed publishes above the watermark set below. Before
+        // the fence: a block refill holds the allocator while it commits.
+        self.seq_allocator.lock().await.skip_past(rows.sequence);
+        {
+            let _fence = self.listing_fence.write().await;
+            let _statistics = if catalog.widening.is_some() {
+                Some(self.table_statistics_persistence_lock.lock().await)
+            } else {
+                None
+            };
+            // A write that committed before this table lost its lease can
+            // still publish, under this lock.
+            let _publishes = self.scan_state_lock.write().await;
+            // Held until the swap ends, so that no commit begins between the
+            // check and the swap.
+            let commits = self.unpublished_commits.borrow();
+            if commits.begun != commits_begun
+                || commits.running > 0
+                || self.held_publishes.borrow().blocks_reload()
+            {
+                return Ok(false);
+            }
+            let _structural_guard = self.structural_version.begin_mutation();
+            self.mark_maintained_aggregates_stale();
+            self.install_catalog_reload(catalog)?;
+            self.install_followed_rows(rows);
         }
         if let (Some(index), Some(runs)) = (&self.lookup_index, runs) {
             let index = Arc::clone(index);
@@ -48625,9 +48724,8 @@ impl CayenneTableProvider {
                     "Could not publish the followed secondary index; uncovered files can be scanned");
             }
         }
-        if self.unpublished_commits.borrow().begun != commits_begun {
-            return Ok(false);
-        }
+        // A table that may write again changes its caches itself.
+        let kept_view = view.filter(|_| self.only_follows());
         self.replica_catalog_view
             .store(kept_view.map(|view| Arc::new(view.clone())));
         let revision = followed.revision;
@@ -48643,8 +48741,7 @@ impl CayenneTableProvider {
         }
         self.loaded_revision.store(revision, Ordering::Release);
         *self.loaded_state.lock() = view.map(|view| Arc::downgrade(&view.reader));
-        self.replica_catalog_reload_incomplete
-            .store(false, Ordering::Release);
+        pending.complete();
         Ok(true)
     }
 
@@ -48668,7 +48765,11 @@ impl CayenneTableProvider {
         if tokio::time::Instant::now() < end
             && let Ok(result) = tokio::time::timeout_at(end, self.confirm_head(requested_at)).await
         {
-            return result;
+            let confirmed = result?;
+            if !matches!(confirmed, HeadConfirmation::Retry) {
+                *retry_by = None;
+            }
+            return Ok(confirmed);
         }
         Err(self.replica_location_unreachable(format!(
             "reading the dataset's latest state kept starting over for {}, because writes or \
@@ -48743,7 +48844,7 @@ impl CayenneTableProvider {
                 self.held_publishes
                     .send_modify(|scopes| scopes.fenced = true);
             }
-            if self.scope_has_unpublished_changes() {
+            if self.scope_delays_reload() {
                 return Err(Error::Internal {
                     table: self.table_metadata.table_name.clone(),
                     message: "An earlier write to the table has not committed, so the table \
@@ -48841,12 +48942,12 @@ impl CayenneTableProvider {
         let catalog = Arc::clone(&self.catalog);
         let table_id = self.table_metadata.table_id.clone();
         // Another follow of the log can move its state on while this table
-        // reloads and captures. A replica reads both from the state its own
+        // reloads and captures. The table reads both from the state its own
         // follow returned, so that a row is not read once as inlined and once
         // from the file a later commit moved it to.
-        let replica = self.serves_from_writer();
+        let native_state = self.data_in_object_native_location();
         let follow = task::spawn(async move {
-            if replica
+            if native_state
                 && let Some(native) = catalog
                     .as_any()
                     .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>(
@@ -48917,11 +49018,74 @@ impl CayenneTableProvider {
         ))
     }
 
-    /// The table statistics and inline-corpus counters, read again from the
-    /// catalog after another instance changed them.
-    async fn reload_cached_statistics_and_inline_state(&self) -> Result<()> {
+    /// The table statistics and inline-corpus counters of the catalog, without
+    /// changing the table's own. `widening`: they are for a wider schema than
+    /// the table's, which the cached inline view cannot be extended to.
+    async fn prepare_followed_rows(&self, widening: bool) -> Result<FollowedRows> {
         let persisted =
             Self::read_persisted_table_statistics(&self.catalog, &self.table_metadata).await;
+        let (inline_entries, extended_view) = if widening {
+            (None, None)
+        } else {
+            self.follow_inline_entries().await?
+        };
+        #[cfg(test)]
+        {
+            let hook = self.test_followed_inline_entries_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
+        let table_id = &self.table_metadata.table_id;
+        let inlined = self
+            .catalog
+            .get_inlined_data_stats(table_id)
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        let sequence = self
+            .catalog
+            .get_sequence_number(table_id)
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        // The view and the counters must be of one state: another table that
+        // shares this log can have followed it further in between.
+        let extended_view = match extended_view {
+            Some((state, view)) => self
+                .current_native_state()
+                .await?
+                .filter(|now| Arc::ptr_eq(now, &state))
+                .map(|_| view),
+            None => None,
+        };
+        Ok(FollowedRows {
+            persisted,
+            inlined,
+            sequence,
+            inline_entries,
+            extended_view,
+        })
+    }
+
+    #[cfg(test)]
+    async fn reload_cached_statistics_and_inline_state(&self) -> Result<()> {
+        let rows = self.prepare_followed_rows(false).await?;
+        self.seq_allocator.lock().await.skip_past(rows.sequence);
+        let _publishes = self.scan_state_lock.write().await;
+        self.install_followed_rows(rows);
+        Ok(())
+    }
+
+    /// Serve `rows`, after [`Self::install_catalog_reload`] of the same state.
+    /// The caller holds the write lock and the scan-state lock, and has seeded
+    /// the sequence allocator past `rows.sequence`.
+    fn install_followed_rows(&self, rows: FollowedRows) {
+        let FollowedRows {
+            persisted,
+            inlined,
+            sequence,
+            inline_entries,
+            extended_view,
+        } = rows;
         // Only a record read and found not exact settles a distrusted count;
         // one that could not be read says nothing about it.
         let read_not_exact = matches!(
@@ -48954,44 +49118,6 @@ impl CayenneTableProvider {
             }
             cache.count_exact = count_exact && !distrusted;
         }
-        let (inline_entries, extended_view) = self.follow_inline_entries().await?;
-        #[cfg(test)]
-        {
-            let hook = self.test_followed_inline_entries_hook.lock().take();
-            if let Some(hook) = hook {
-                hook().await;
-            }
-        }
-        let table_id = &self.table_metadata.table_id;
-        let inlined = self
-            .catalog
-            .get_inlined_data_stats(table_id)
-            .await
-            .map_err(|source| Error::Catalog { source })?;
-        let sequence = self
-            .catalog
-            .get_sequence_number(table_id)
-            .await
-            .map_err(|source| Error::Catalog { source })?;
-        // `sequence` is the top of the last block a writer reserved, not the
-        // last sequence it published. Seed this table's allocator past it, as
-        // opening the table does, so a write it makes once its writer lease is
-        // renewed publishes above the watermark set below. Only a block refill
-        // holds the allocator across an await.
-        self.seq_allocator.lock().await.skip_past(sequence);
-        // The view and the counters must be of one state: another table that
-        // shares this log can have followed it further in between.
-        let extended_view = match extended_view {
-            Some((state, view)) => self
-                .current_native_state()
-                .await?
-                .filter(|now| Arc::ptr_eq(now, &state))
-                .map(|_| view),
-            None => None,
-        };
-        // A write that committed before this table lost its lease can still
-        // publish, under this lock. The extended view then lacks its change.
-        let _publishes = self.scan_state_lock.write().await;
         if self.held_publishes.borrow().fenced {
             // This reload and the scan it admits use the same committed
             // replica view. A landed change is in it, a refused change
@@ -49039,7 +49165,6 @@ impl CayenneTableProvider {
         }
         *self.followed_inline_entries.lock() =
             inline_entries.map(|entries| (self.table_schema(), entries));
-        Ok(())
     }
 
     /// The state this table's reads see now, when its log is object-native.
@@ -49133,12 +49258,10 @@ impl CayenneTableProvider {
         Ok((entries, Some((state, view))))
     }
 
-    /// Reload deletion vectors, protected snapshots, the current snapshot and the
-    /// listing from the catalog. The caller holds `write_lock`.
-    async fn reload_from_catalog(&self) -> Result<TableMetadata> {
-        // Reload deletion vectors from the catalog (SQLite) — the source of truth.
-        // This picks up any deletions committed by writes that completed after the
-        // source provider was opened.
+    /// Read the table's files and deletes from the catalog without changing the
+    /// table's own, for [`Self::install_catalog_reload`]. `follow_schema`: also
+    /// take a wider schema another instance committed.
+    async fn prepare_catalog_reload(&self, follow_schema: bool) -> Result<CatalogReload> {
         let current_snapshot_id = self.get_current_snapshot_id();
         let fresh_strategy = Self::load_deletion_vectors_all(
             &self.table_metadata.table_id,
@@ -49154,17 +49277,10 @@ impl CayenneTableProvider {
             message: format!("Failed to reload deletion vectors during refresh: {e}"),
         })?;
 
-        self.left_keys().note_unknown();
-        self.pk_deletion_strategy
-            .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
-        self.record_reloaded_tombstones(&fresh_strategy);
-        self.clear_cached_pk_keyset();
-
-        // Reload protected snapshots from the catalog.
         let fresh_protected_snapshots = Self::load_protected_snapshots(
             Arc::clone(&self.catalog),
             &self.table_metadata.table_id,
-            &self.pk_deletion_strategy,
+            &fresh_strategy,
             self.table_metadata.primary_key.is_empty(),
         )
         .await
@@ -49173,10 +49289,6 @@ impl CayenneTableProvider {
             message: format!("Failed to reload protected snapshots during refresh: {e}"),
         })?;
 
-        self.protected_snapshots
-            .store(Arc::new(fresh_protected_snapshots));
-
-        // Reload the current snapshot ID from the catalog.
         let fresh_metadata = self
             .catalog
             .get_table(&self.table_metadata.table_name)
@@ -49185,21 +49297,84 @@ impl CayenneTableProvider {
                 table: self.table_metadata.table_name.clone(),
                 message: format!("Failed to reload table metadata during refresh: {e}"),
             })?;
-        self.update_current_snapshot_id(&fresh_metadata.current_snapshot_id);
-
-        // Rebuild the listing table from the fresh snapshot ID on disk.
-        self.refresh_listing_table().await?;
-
-        tracing::debug!(
-            "Refreshed in-memory state for table {} from catalog",
-            self.table_metadata.table_name
+        let widening = if follow_schema {
+            self.prepare_committed_schema(&fresh_metadata.schema)?
+        } else {
+            None
+        };
+        let schema = if widening.is_some() {
+            Arc::clone(&fresh_metadata.schema)
+        } else {
+            self.table_schema()
+        };
+        let directory = Self::snapshot_dir_url(
+            self.data_root(),
+            &self.table_metadata.table_id,
+            &fresh_metadata.current_snapshot_id,
         );
+        // The access plan must retain the provider's shared delete cache.
+        let listing = Self::create_listing_table(
+            &directory,
+            schema,
+            &self.snapshot_format,
+            &self.pk_deletion_strategy,
+        )?;
+        Ok(CatalogReload {
+            deletes: fresh_strategy,
+            protected: fresh_protected_snapshots,
+            metadata: fresh_metadata,
+            listing,
+            directory,
+            widening,
+        })
+    }
+
+    /// Serve what [`Self::prepare_catalog_reload`] read. The caller holds the
+    /// write lock and the listing fence. Nothing here waits, so no reader can
+    /// find the new deletes with the old files.
+    fn install_catalog_reload(&self, reload: CatalogReload) -> Result<()> {
+        let CatalogReload {
+            deletes,
+            protected,
+            metadata,
+            listing,
+            directory,
+            widening,
+        } = reload;
+        self.pk_deletion_strategy
+            .refresh_from(&deletes, &self.table_metadata.table_name)?;
+        self.left_keys().note_unknown();
+        self.record_reloaded_tombstones(&deletes);
+        self.clear_cached_pk_keyset();
+        self.protected_snapshots.store(Arc::new(protected));
+        self.update_current_snapshot_id(&metadata.current_snapshot_id);
+        if let Some((change, shapes)) = widening {
+            self.cold_manifest.store(Arc::new(None));
+            self.table_schema
+                .store(Arc::new(LiveSchema::new(Arc::clone(&metadata.schema))));
+            if let (Some(state), Some(shapes)) = (&self.lookup_index, shapes) {
+                state.adopt_shapes(shapes);
+            }
+            self.clear_scan_file_statistics_cache();
+            tracing::info!(
+                target: "spiced::acceleration::cayenne",
+                "{}",
+                crate::metastore::object_native::replica_schema_adopted_message(
+                    &self.table_metadata.table_name,
+                    &change
+                )
+            );
+        }
+        self.current_sorted_snapshot.store(Arc::new(None));
+        Self::invalidate_list_files_cache(self.context.runtime_env(), &directory);
+        self.expire_cached_snapshot_listing();
+        self.listing_table.store(listing);
+        self.notify_scan_input_change();
         if let Some(disk_cache) = &self.disk_cache {
             disk_cache.wake.notify_one();
         }
         self.schedule_followed_retirement_release();
-
-        Ok(fresh_metadata)
+        Ok(())
     }
 
     /// Delete rows matching the given primary key values.
@@ -49236,6 +49411,20 @@ impl CayenneTableProvider {
         Err(Error::Unsupported {
             operation: "update_by_primary_key",
         })
+    }
+
+    async fn clear_other_snapshot_statistics(&self, current_snapshot: &str) {
+        if let Err(error) = self
+            .catalog
+            .clear_snapshot_file_statistics_except(&self.table_metadata.table_id, current_snapshot)
+            .await
+        {
+            tracing::debug!(
+                table = %self.table_metadata.table_name,
+                error = %error,
+                "Failed to clear stale per-file snapshot statistics after listing refresh"
+            );
+        }
     }
 
     /// Refresh the underlying `ListingTable` to pick up new files and update statistics.
@@ -49322,20 +49511,9 @@ impl CayenneTableProvider {
 
         self.listing_table.store(new_listing_table);
 
-        if clear_file_statistics
-            && let Err(error) = self
-                .catalog
-                .clear_snapshot_file_statistics_except(
-                    &self.table_metadata.table_id,
-                    &current_snapshot,
-                )
-                .await
-        {
-            tracing::debug!(
-                table = %self.table_metadata.table_name,
-                error = %error,
-                "Failed to clear stale per-file snapshot statistics after listing refresh"
-            );
+        if clear_file_statistics {
+            self.clear_other_snapshot_statistics(&current_snapshot)
+                .await;
         }
 
         tracing::debug!(
@@ -51235,11 +51413,15 @@ impl CayenneTableProvider {
             .await;
     }
 
-    /// Without the write lock, wait for at most `limit` until every scope with
-    /// a change that has not published has sealed.
+    /// Without the write lock, wait for at most `limit` until no scope that has
+    /// not sealed keeps a reload waiting.
     async fn wait_for_unsealed_scopes(&self, limit: Duration) {
         let mut scopes = self.held_publishes.subscribe();
-        let _ = tokio::time::timeout(limit, scopes.wait_for(UnpublishedScopes::all_sealed)).await;
+        let _ = tokio::time::timeout(
+            limit,
+            scopes.wait_for(|scopes| !scopes.blocks_reload() || scopes.blockers_sealed()),
+        )
+        .await;
     }
 
     /// Under the write lock, wait until everything this table has buffered or
@@ -51250,7 +51432,7 @@ impl CayenneTableProvider {
         let mut commits = self.unpublished_commits.subscribe();
         loop {
             if !scopes
-                .wait_for(|scopes| !scopes.blocks_reload() || !scopes.all_sealed())
+                .wait_for(|scopes| !scopes.blocks_reload() || !scopes.blockers_sealed())
                 .await
                 .is_ok_and(|scopes| !scopes.blocks_reload())
             {
@@ -51414,10 +51596,22 @@ impl CayenneTableProvider {
             .is_some_and(|scope| self.held_publishes.borrow().holds(scope))
     }
 
+    /// Whether the current task's same-record scope has a change to this table
+    /// that a reload waits for, so that the task must not wait for the reload.
+    fn scope_delays_reload(&self) -> bool {
+        crate::catalog::same_record_scope_id()
+            .is_some_and(|scope| self.held_publishes.borrow().by_scope.contains_key(&scope))
+    }
+
     /// Whether any same-record scope has a change to this table that is
-    /// buffered and not yet published, so the view readers see lacks it.
+    /// buffered and not yet published, so the inline rows and deletes readers
+    /// see lack it.
     fn any_scope_has_unpublished_changes(&self) -> bool {
-        !self.held_publishes.borrow().by_scope.is_empty()
+        self.held_publishes
+            .borrow()
+            .by_scope
+            .values()
+            .any(ScopeUnpublished::differs_from_readers_view)
     }
 
     /// Mark `scope` as writing nothing more to this table: what it holds
@@ -51441,7 +51635,7 @@ impl CayenneTableProvider {
         let mut scopes = self.held_publishes.subscribe();
         let _ = tokio::time::timeout(
             STAGED_WRITE_DRAIN_TIMEOUT,
-            scopes.wait_for(|scopes| scopes.by_scope.is_empty() || !scopes.all_sealed()),
+            scopes.wait_for(|scopes| !scopes.flush_should_wait()),
         )
         .await;
     }
@@ -54579,9 +54773,32 @@ impl CayenneTableProvider {
             .load(Ordering::Acquire)
     }
 
+    /// Finish a reload that a cancelled query left incomplete. Merges decline
+    /// until one completes, and a table that nobody queries starts none, so its
+    /// protected snapshots would pile up. Closing maintenance ends the wait.
+    async fn finish_incomplete_reload(&self) {
+        if !self.reload_incomplete() {
+            return;
+        }
+        let mut closed = self.maintenance_close.subscribe();
+        let followed = tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => return,
+            followed = self.follow_committed_revision() => followed,
+        };
+        if let Err(error) = followed {
+            tracing::debug!(table = %self.table_metadata.table_name, %error,
+                "Could not read the table's latest state before a compaction pass; the pass ends");
+        }
+    }
+
     /// Why a scan of the table this instance writes got no view once the
     /// instance stopped writing it.
     fn stopped_writing(&self) -> DataFusionError {
+        if self.write_admission.is_replaced() {
+            let table_name = self.table_metadata.table_name.clone();
+            return DataFusionError::External(Box::new(CatalogError::TableReloaded { table_name }));
+        }
         DataFusionError::Execution(
             self.table_writes
                 .refusal_during_write(&self.table_metadata.table_name),
@@ -66999,7 +67216,7 @@ impl CayenneTableProvider {
         let (reuse, confirm_head) = self.prepare_scan(state, filters).await?;
         // The schema this query was planned against. A replica that confirms
         // the head may take up a wider schema the writer committed before the
-        // scan is built (see `adopt_committed_schema`).
+        // scan is built (see `prepare_committed_schema`).
         let planned_schema = self.read_schema();
         // Obtain the scan-view bundle from the demand cache. See
         // [`Self::scan_view_at_current_input`]. The KDI merge + visible mem-tier
@@ -68101,6 +68318,10 @@ pub(crate) enum UnpublishedKind {
     /// it wrote an inline tombstone (counted in `pending_inline_tombstones`
     /// until its publish).
     Staged { staging: String, tombstone: bool },
+    /// An append into the current snapshot. Only a reload waits for it: it
+    /// changes neither inline rows nor deletes, so writes and maintenance need
+    /// not.
+    Appended,
 }
 
 /// What one same-record scope has changed in a table and not yet published.
@@ -68109,11 +68330,24 @@ struct ScopeUnpublished {
     publishes: u64,
     staged: Vec<String>,
     tombstones: u64,
+    appends: u64,
 }
 
 impl ScopeUnpublished {
     fn is_empty(&self) -> bool {
-        self.publishes == 0 && self.staged.is_empty() && self.tombstones == 0
+        !self.differs_from_readers_view() && self.appends == 0
+    }
+
+    /// Whether the writer view holds a change of the scope that readers do not
+    /// see.
+    fn differs_from_readers_view(&self) -> bool {
+        self.publishes > 0 || !self.staged.is_empty() || self.tombstones > 0
+    }
+
+    /// Whether it holds an append, which publishes even after a takeover if its
+    /// record committed.
+    fn has_appends(&self) -> bool {
+        !self.staged.is_empty() || self.appends > 0
     }
 }
 
@@ -68136,7 +68370,7 @@ pub(crate) struct UnpublishedScopes {
 impl UnpublishedScopes {
     fn blocks_reload(&self) -> bool {
         if self.fenced {
-            self.publishing > 0 || self.by_scope.values().any(|scope| !scope.staged.is_empty())
+            self.publishing > 0 || self.by_scope.values().any(ScopeUnpublished::has_appends)
         } else {
             !self.by_scope.is_empty()
         }
@@ -68153,6 +68387,7 @@ impl UnpublishedScopes {
                 own.staged.push(staging.clone());
                 own.tombstones += u64::from(*tombstone);
             }
+            UnpublishedKind::Appended => own.appends += 1,
         }
     }
 
@@ -68174,10 +68409,25 @@ impl UnpublishedScopes {
                 }
                 own.tombstones = own.tombstones.saturating_sub(u64::from(*tombstone));
             }
+            UnpublishedKind::Appended => own.appends = own.appends.saturating_sub(1),
         }
         if own.is_empty() {
             self.by_scope.remove(&scope);
             self.sealed.remove(&scope);
+        }
+    }
+
+    /// Whether every scope a reload waits for ([`Self::blocks_reload`]) writes
+    /// no more, so that it publishes without the write lock. Once fenced, a
+    /// deferred publish that has not begun never runs and one that has begun
+    /// needs no lock, so only a staged append can.
+    fn blockers_sealed(&self) -> bool {
+        if self.fenced {
+            self.by_scope
+                .iter()
+                .all(|(id, scope)| !scope.has_appends() || self.sealed.contains(id))
+        } else {
+            self.all_sealed()
         }
     }
 
@@ -68189,6 +68439,18 @@ impl UnpublishedScopes {
             .all(|scope| self.sealed.contains(scope))
     }
 
+    /// Whether an inline flush, which holds the write lock, waits for changes to
+    /// publish: some scope has one the flush defers for, and each scope that has
+    /// one writes no more. An append into the current snapshot is none.
+    fn flush_should_wait(&self) -> bool {
+        let mut deferring = self
+            .by_scope
+            .iter()
+            .filter(|(_, own)| own.differs_from_readers_view())
+            .peekable();
+        deferring.peek().is_some() && deferring.all(|(scope, _)| self.sealed.contains(scope))
+    }
+
     /// Whether every scope with an inline write not yet published writes no
     /// more.
     fn publishers_sealed(&self) -> bool {
@@ -68198,9 +68460,12 @@ impl UnpublishedScopes {
             .all(|(scope, _)| self.sealed.contains(scope))
     }
 
-    /// Whether `scope` has a change not yet published.
+    /// Whether `scope` has a change not yet published that its later writes read
+    /// from the writer view.
     fn holds(&self, scope: u64) -> bool {
-        self.by_scope.contains_key(&scope)
+        self.by_scope
+            .get(&scope)
+            .is_some_and(ScopeUnpublished::differs_from_readers_view)
     }
 
     /// The inline upserts and key deletes of scopes other than `scope`.
@@ -69068,6 +69333,12 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         let Some(_pass) = super::compaction::try_track_compaction_pass() else {
             return Ok(false);
         };
+        self.finish_incomplete_reload().await;
+        if self.reload_incomplete() {
+            // The bake and the merge would decline, and a full rewrite would fail:
+            // its scan gets no view until a reload completes.
+            return Ok(false);
+        }
         self.count_small_files_found_at_open().await;
         // The held-back notes as this pass found them, before any step below
         // reads what it chooses from. A bake or merge below that holds a snapshot
