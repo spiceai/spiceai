@@ -2010,7 +2010,7 @@ impl RefreshTask {
                     .await
                 {
                     Ok(update) if mark.is_some() => {
-                        Ok(self.drop_null_time_rows_with_stored_key(refresh, update))
+                        Ok(self.drop_known_null_time_rows(refresh, update))
                     }
                     other => other,
                 };

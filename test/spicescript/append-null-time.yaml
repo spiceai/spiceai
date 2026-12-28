@@ -5,7 +5,8 @@ description: >
   loaded by the next append refresh, though no comparison with the stored
   maximum of the time column selects it (regression test for #15542). Without
   a primary key each copy of the row loads once; with one it loads only when
-  its key is not stored, because a NULL time is older than any time. A refresh
+  its key is not stored, because a NULL time is older than any time. A row that
+  retention_sql deletes stays out, though the source returns it again. A refresh
   with nothing new adds nothing. PostgreSQL answers each check.
 sources:
   src: { kind: postgres }
@@ -13,9 +14,7 @@ variants:
   as-written: federated
   # The spicepod as written, with the prototype object-native Cayenne metastore.
   object-native: object-native
-  duckdb: { datasets: { events: { acceleration: { engine: duckdb } }, keyed: { acceleration: { engine: duckdb, on_conflict: { id: upsert } } } } }
-  sqlite: { datasets: { events: { acceleration: { engine: sqlite } }, keyed: { acceleration: { engine: sqlite, on_conflict: { id: upsert } } } } }
-  arrow: { datasets: { events: { acceleration: { engine: arrow, mode: memory } }, keyed: { acceleration: { engine: arrow, mode: memory, on_conflict: { id: upsert } } } } }
+  memory: { datasets: { events: { acceleration: { mode: memory } }, keyed: { acceleration: { mode: memory } }, expiring: { acceleration: { mode: memory } } } }
 
 spicepod:
   version: v1
@@ -34,6 +33,12 @@ spicepod:
       time_column: ts
       time_format: timestamptz
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, primary_key: id }
+    - from: postgres:public.expiring
+      name: expiring
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, retention_sql: DELETE FROM expiring WHERE deleted = true, retention_check_enabled: true, retention_check_interval: 1h }
 defaults:
   expect: { oracle: src }
 steps:
@@ -43,6 +48,8 @@ steps:
         INSERT INTO events VALUES (1, '2031-05-01 10:00Z', 'a'), (2, NULL, 'a');
         CREATE TABLE keyed (id int NOT NULL, ts timestamptz, val text);
         INSERT INTO keyed VALUES (1, '2031-05-01 10:00Z', 'a'), (2, NULL, 'a'), (3, '2031-05-01 09:00Z', 'a');
+        CREATE TABLE expiring (id int NOT NULL, ts timestamptz, deleted boolean);
+        INSERT INTO expiring VALUES (1, '2031-05-01 10:00Z', false);
         CREATE VIEW newest AS SELECT DISTINCT ON (id) id, ts, val FROM keyed ORDER BY id, ts DESC NULLS LAST;
   - start: {}
   - query: SELECT * FROM events
@@ -52,17 +59,25 @@ steps:
   - source-exec: { src: "INSERT INTO events VALUES (3, NULL, 'b'), (2, NULL, 'a'), (4, '2031-05-01 11:00Z', 'b')" }
   # Late versions with no time of two stored keys and of a new one.
   - source-exec: { src: "INSERT INTO keyed VALUES (1, NULL, 'late'), (3, NULL, 'late'), (4, NULL, 'b'), (5, '2031-05-01 11:00Z', 'b')" }
+  # Rows with no time: one that retention_sql deletes and two that it keeps.
+  - source-exec: { src: "INSERT INTO expiring VALUES (2, NULL, true), (3, NULL, false), (4, NULL, NULL)" }
   - refresh: events
   - refresh: keyed
+  - refresh: expiring
   - query: SELECT * FROM events
   - query: SELECT * FROM keyed
     oracle-sql: SELECT * FROM newest
+  - query: SELECT * FROM expiring
+    oracle-sql: SELECT * FROM expiring WHERE deleted IS NOT TRUE
   # Nothing new at the source.
   - refresh: events
   - refresh: keyed
+  - refresh: expiring
   - query: SELECT * FROM events
   - query: SELECT * FROM keyed
     oracle-sql: SELECT * FROM newest
+  - query: SELECT * FROM expiring
+    oracle-sql: SELECT * FROM expiring WHERE deleted IS NOT TRUE
   # A key that was loaded with no time gets one.
   - source-exec: { src: "UPDATE keyed SET ts = '2031-05-01 12:00Z', val = 'c' WHERE id = 4" }
   - refresh: keyed

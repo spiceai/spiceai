@@ -19,7 +19,9 @@ limitations under the License.
 //! No comparison with the high-water mark selects such a row, so an append asks its
 //! source for them besides the rows after the mark. A table without a key drops the ones
 //! it stores already in the exact-row dedupe. A table with a key loads one only when its
-//! key is not stored: a NULL time is older than any time.
+//! key is not stored: a NULL time is older than any time. The source returns them on every
+//! refresh, so the ones `retention_sql` deletes are left out, or they would show again
+//! after each refresh until the next retention pass.
 
 use super::{AppendMark, RefreshTask, StreamingDataUpdate, accelerator_df};
 use crate::accelerated::refresh::Refresh;
@@ -27,13 +29,16 @@ use crate::federated::FederatedTable;
 use crate::filter_converter::TimestampFilterConvert;
 use arrow::array::{Array, BooleanArray, RecordBatch};
 use arrow::compute::{filter_record_batch, not};
+use arrow::datatypes::SchemaRef;
 use async_stream::try_stream;
-use datafusion::common::{Constraint, JoinType, TableReference};
+use datafusion::common::cast::as_boolean_array;
+use datafusion::common::{DFSchema, JoinType, TableReference};
 use datafusion::datasource::TableProvider;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::prelude::{DataFrame, Expr, ident};
+use datafusion::prelude::{Expr, SessionContext, ident};
 use datafusion_expr::TableProviderFilterPushDown;
 use datafusion_expr::utils::split_conjunction;
 use futures::StreamExt;
@@ -77,8 +82,9 @@ impl RefreshTask {
     }
 
     /// Whether an append loads rows with a NULL time, as the first load does: not when an
-    /// explicit `refresh_data_window` leaves them out, and not into a time column that
-    /// takes no NULL, itself or as part of the primary key.
+    /// explicit `refresh_data_window` leaves them out, not into a time column that takes no
+    /// NULL, and not into a table that keeps the last arrival of a key, where such a row
+    /// would replace a newer one.
     fn appends_null_times(&self, refresh: &Refresh) -> bool {
         let Some(time_column) = refresh.time_column.as_deref() else {
             return false;
@@ -87,50 +93,71 @@ impl RefreshTask {
         let Ok(index) = schema.index_of(time_column) else {
             return false;
         };
+        let has_key = self
+            .accelerator
+            .constraints()
+            .is_some_and(|constraints| constraints.iter().next().is_some());
         (refresh.period.is_none() || refresh.period_keeps_null_time)
             && schema.field(index).is_nullable()
-            && !self.accelerator.constraints().is_some_and(|constraints| {
-                constraints.iter().any(|constraint| {
-                    matches!(constraint, Constraint::PrimaryKey(key) if key.contains(&index))
-                })
-            })
+            && (!has_key || self.keeps_newest(refresh))
     }
 
-    /// Drops the rows of `update` that have a NULL time and a key the acceleration already
-    /// stores.
-    pub(super) fn drop_null_time_rows_with_stored_key(
+    /// `update` without the rows with a NULL time that `retention_sql` deletes or whose
+    /// key the acceleration already stores.
+    pub(super) fn drop_known_null_time_rows(
         &self,
         refresh: &Refresh,
         mut update: StreamingDataUpdate,
     ) -> StreamingDataUpdate {
-        let schema = self.accelerator.schema();
-        let keys: Vec<Vec<String>> = self
-            .accelerator
-            .constraints()
-            .into_iter()
-            .flat_map(|constraints| constraints.iter())
-            .map(|constraint| {
-                let (Constraint::PrimaryKey(columns) | Constraint::Unique(columns)) = constraint;
-                columns
-                    .iter()
-                    .map(|&column| schema.field(column).name().clone())
-                    .collect()
-            })
-            .collect();
-        let Some(time_column) = refresh.time_column.clone().filter(|_| !keys.is_empty()) else {
+        let Some(time_column) = refresh
+            .time_column
+            .clone()
+            .filter(|_| self.appends_null_times(refresh))
+        else {
             return update;
         };
-        let stored = StoredKeys {
-            keys,
+        let expired = refresh
+            .retention_delete_expr
+            .as_ref()
+            .and_then(|delete| self.compile_retention(delete, &update.data.schema()));
+        let stored = self.version_ordering(refresh).map(|(key, _)| StoredKeys {
+            key,
             dataset_name: self.dataset_name.clone(),
             accelerator: Arc::clone(&self.accelerator),
             federated: Arc::clone(&self.federated),
             disable_federation: self.disable_federation,
             io_runtime: self.io_runtime.clone(),
-        };
-        update.data =
-            stored.drop_null_time_rows(update.data, time_column, !self.keeps_newest(refresh));
+        });
+        if expired.is_some() || stored.is_some() {
+            update.data = NullTimeRows {
+                time_column,
+                expired,
+                stored,
+            }
+            .drop_known(update.data);
+        }
         update
+    }
+
+    fn compile_retention(
+        &self,
+        delete: &Expr,
+        schema: &SchemaRef,
+    ) -> Option<Arc<dyn PhysicalExpr>> {
+        DFSchema::try_from(Arc::clone(schema))
+            .and_then(|schema| {
+                SessionContext::new()
+                    .state()
+                    .create_physical_expr(delete.clone(), &schema)
+            })
+            .inspect_err(|e| {
+                tracing::debug!(
+                    "The append refresh of {} {} does not apply retention_sql to rows without a time: {e}",
+                    self.component_type(),
+                    self.dataset_name,
+                );
+            })
+            .ok()
     }
 }
 
@@ -161,64 +188,46 @@ fn pushed_down_alike(
     }
 }
 
-/// The keys an acceleration stores, read only once a row with a NULL time arrives.
-struct StoredKeys {
-    /// The columns of each key of the acceleration.
-    keys: Vec<Vec<String>>,
-    dataset_name: TableReference,
-    accelerator: Arc<dyn TableProvider>,
-    federated: Arc<FederatedTable>,
-    disable_federation: bool,
-    io_runtime: Handle,
+/// What an append leaves out of the rows with a NULL time its source returns.
+struct NullTimeRows {
+    time_column: String,
+    /// The condition of `retention_sql`.
+    expired: Option<Arc<dyn PhysicalExpr>>,
+    /// The keys of a table that has one.
+    stored: Option<StoredKeys>,
 }
 
-impl StoredKeys {
-    /// `data` without the rows that have a NULL time and a stored key, those rows after
-    /// the ones that arrived with a time.
-    ///
-    /// `last_row_wins` says that the write keeps the last row of a key rather than its
-    /// newest: the keys of the rows that already passed then count as stored too.
-    fn drop_null_time_rows(
-        self,
-        mut data: SendableRecordBatchStream,
-        time_column: String,
-        last_row_wins: bool,
-    ) -> SendableRecordBatchStream {
+impl NullTimeRows {
+    /// `data` without the rows to leave out. A table with a key gets the rows with a NULL
+    /// time after the ones that arrived with a time.
+    fn drop_known(self, mut data: SendableRecordBatchStream) -> SendableRecordBatchStream {
         let schema = data.schema();
         let stream = try_stream! {
             let mut held = Vec::new();
             let mut held_bytes = 0;
-            let mut passed = Vec::new();
             while let Some(batch) = data.next().await {
-                let batch = batch?;
-                let nulls = batch
-                    .column_by_name(&time_column)
-                    .and_then(|times| times.logical_nulls())
-                    .filter(|nulls| nulls.null_count() > 0);
-                let with_time = match nulls {
-                    None => batch,
-                    Some(nulls) => {
-                        let has_time = BooleanArray::new(nulls.into_inner(), None);
-                        let null_times = filter_record_batch(&batch, &not(&has_time)?)?;
-                        held_bytes += null_times.get_array_memory_size();
-                        held.push(null_times);
-                        filter_record_batch(&batch, &has_time)?
-                    }
-                };
-                if last_row_wins {
-                    passed.push(self.key_columns(&with_time)?);
-                }
+                let (with_time, null_times) = self.split(batch?)?;
                 yield with_time;
+                let Some(null_times) = null_times else {
+                    continue;
+                };
+                let null_times = self.not_expired(null_times)?;
+                let Some(stored) = &self.stored else {
+                    yield null_times;
+                    continue;
+                };
+                held_bytes += null_times.get_array_memory_size();
+                held.push(null_times);
                 if held_bytes >= MAX_HELD_BYTES {
                     held_bytes = 0;
-                    let mut new = self.not_stored(std::mem::take(&mut held), &passed).await?;
+                    let mut new = stored.not_stored(std::mem::take(&mut held)).await?;
                     while let Some(batch) = new.next().await {
                         yield batch?;
                     }
                 }
             }
-            if !held.is_empty() {
-                let mut new = self.not_stored(held, &passed).await?;
+            if let Some(stored) = self.stored.as_ref().filter(|_| !held.is_empty()) {
+                let mut new = stored.not_stored(held).await?;
                 while let Some(batch) = new.next().await {
                     yield batch?;
                 }
@@ -227,25 +236,61 @@ impl StoredKeys {
         Box::pin(RecordBatchStreamAdapter::new(schema, stream))
     }
 
-    /// The columns of `batch` that are part of a key.
-    fn key_columns(&self, batch: &RecordBatch) -> Result<RecordBatch, DataFusionError> {
-        let schema = batch.schema();
-        let mut indices = self
-            .keys
-            .iter()
-            .flatten()
-            .map(|column| schema.index_of(column))
-            .collect::<Result<Vec<_>, _>>()?;
-        indices.sort_unstable();
-        indices.dedup();
-        Ok(batch.project(&indices)?)
+    /// The rows of `batch` with a time, and those without one if there are any.
+    fn split(
+        &self,
+        batch: RecordBatch,
+    ) -> Result<(RecordBatch, Option<RecordBatch>), DataFusionError> {
+        let Some(nulls) = batch
+            .column_by_name(&self.time_column)
+            .and_then(|times| times.logical_nulls())
+            .filter(|nulls| nulls.null_count() > 0)
+        else {
+            return Ok((batch, None));
+        };
+        let has_time = BooleanArray::new(nulls.into_inner(), None);
+        Ok((
+            filter_record_batch(&batch, &has_time)?,
+            Some(filter_record_batch(&batch, &not(&has_time)?)?),
+        ))
     }
 
-    /// The rows of `rows` whose key is neither stored nor in `passed`.
+    /// The rows of `rows` that `retention_sql` keeps: all of them when it cannot be
+    /// evaluated, as a retention pass that fails deletes nothing.
+    fn not_expired(&self, rows: RecordBatch) -> Result<RecordBatch, DataFusionError> {
+        let Some(expired) = &self.expired else {
+            return Ok(rows);
+        };
+        let Ok(expired) = expired
+            .evaluate(&rows)
+            .and_then(|expired| expired.into_array(rows.num_rows()))
+        else {
+            return Ok(rows);
+        };
+        let keep: BooleanArray = as_boolean_array(&expired)?
+            .iter()
+            .map(|expired| Some(expired != Some(true)))
+            .collect();
+        Ok(filter_record_batch(&rows, &keep)?)
+    }
+}
+
+/// The keys an acceleration stores, read only once a row with a NULL time arrives.
+struct StoredKeys {
+    /// The columns of the primary key.
+    key: Vec<String>,
+    dataset_name: TableReference,
+    accelerator: Arc<dyn TableProvider>,
+    federated: Arc<FederatedTable>,
+    disable_federation: bool,
+    io_runtime: Handle,
+}
+
+impl StoredKeys {
+    /// The rows of `rows` whose key is not stored.
     async fn not_stored(
         &self,
         rows: Vec<RecordBatch>,
-        passed: &[RecordBatch],
     ) -> Result<SendableRecordBatchStream, DataFusionError> {
         let ctx = RefreshTask::create_refresh_df_context(
             self.federated.table_provider().await,
@@ -255,50 +300,39 @@ impl StoredKeys {
             self.io_runtime.clone(),
         )
         .await;
-        let mut new = ctx.read_batches(rows)?;
-        for key in &self.keys {
-            new = without_keys_of(new, accelerator_df(&self.accelerator, &ctx)?, key)?;
-            if !passed.is_empty() {
-                new = without_keys_of(new, ctx.read_batches(passed.to_vec())?, key)?;
-            }
-        }
-        new.execute_stream().await
+        let stored_name = |column: &str| format!("stored_{column}");
+        let stored = accelerator_df(&self.accelerator, &ctx)?.select(
+            self.key
+                .iter()
+                .map(|column| ident(column).alias(stored_name(column)))
+                .collect::<Vec<_>>(),
+        )?;
+        ctx.read_batches(rows)?
+            .join_on(
+                stored,
+                JoinType::LeftAnti,
+                self.key
+                    .iter()
+                    .map(|column| ident(column).eq(ident(stored_name(column)))),
+            )?
+            .execute_stream()
+            .await
     }
-}
-
-/// The rows of `rows` whose `key` is not in `other`.
-fn without_keys_of(
-    rows: DataFrame,
-    other: DataFrame,
-    key: &[String],
-) -> Result<DataFrame, DataFusionError> {
-    let other_name = |column: &str| format!("other_{column}");
-    let other = other.select(
-        key.iter()
-            .map(|column| ident(column).alias(other_name(column)))
-            .collect::<Vec<_>>(),
-    )?;
-    rows.join_on(
-        other,
-        JoinType::LeftAnti,
-        key.iter()
-            .map(|column| ident(column).eq(ident(other_name(column)))),
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::RefreshTaskBuilder;
     use super::*;
+    use crate::accelerated::refresh::VersionsByTime;
     use arrow::array::{AsArray, Int32Array, TimestampNanosecondArray};
-    use arrow::datatypes::{
-        DataType, Field, Int32Type, Schema, SchemaRef, TimeUnit, TimestampNanosecondType,
-    };
+    use arrow::datatypes::{DataType, Field, Int32Type, Schema, TimeUnit, TimestampNanosecondType};
     use data_components::arrow::write::MemTable;
     use datafusion::catalog::Session;
-    use datafusion::common::Constraints;
+    use datafusion::common::{Constraint, Constraints};
     use datafusion::logical_expr::TableType;
     use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::prelude::lit;
     use futures::TryStreamExt;
     use runtime_component::dataset::acceleration::RefreshMode;
     use std::time::Duration;
@@ -417,8 +451,8 @@ mod tests {
         assert_eq!(rows, [(2, None, 0), (3, None, 0), (4, Some(200), 0)]);
     }
 
-    /// With a key a row with a NULL time loads only when its key is neither stored, by
-    /// whatever version, nor among the rows with a time the same refresh loads.
+    /// With a key a row with a NULL time loads only when its key is not stored, by
+    /// whatever version, and never in place of a row with a time from the same refresh.
     #[tokio::test]
     async fn a_late_null_time_row_never_replaces_a_stored_key() {
         let schema = schema(true);
@@ -433,10 +467,31 @@ mod tests {
         let rows = appended(
             table(&schema, &source, &[]).await,
             table(&schema, &stored, &[0]).await,
-            &append(),
+            &append().versions_by_time(Some(VersionsByTime::default())),
         )
         .await;
         assert_eq!(rows, [(5, Some(200), 1), (4, None, 1)]);
+    }
+
+    /// A row with a NULL time that `retention_sql` deletes stays out. One with a time loads,
+    /// and the retention pass deletes it.
+    #[tokio::test]
+    async fn a_null_time_row_that_retention_deletes_stays_out() {
+        let schema = schema(true);
+        let source = [(2, None, 9), (3, None, 0), (4, Some(200), 9)];
+        let refresh = append()
+            .versions_by_time(Some(VersionsByTime::default()))
+            .retention_delete_expr(Some(ident("val").eq(lit(9))));
+        for key in [vec![], vec![0]] {
+            let mut rows = appended(
+                table(&schema, &source, &[]).await,
+                table(&schema, &[(1, Some(100), 0)], &key).await,
+                &refresh,
+            )
+            .await;
+            rows.sort_unstable();
+            assert_eq!(rows, [(3, None, 0), (4, Some(200), 9)], "key {key:?}");
+        }
     }
 
     /// Rows with a NULL time stay out where the first load leaves them out, and where the
@@ -458,7 +513,20 @@ mod tests {
                 true,
             ),
             ("NOT NULL time", schema(false), vec![], append(), false),
-            ("time in the key", schema(true), vec![0, 1], append(), false),
+            (
+                "last arrival of a key",
+                schema(true),
+                vec![0],
+                append(),
+                false,
+            ),
+            (
+                "time in the key",
+                schema(true),
+                vec![0, 1],
+                append().versions_by_time(Some(VersionsByTime::default())),
+                false,
+            ),
         ] {
             let rows = appended(
                 table(&nullable, &source, &[]).await,
