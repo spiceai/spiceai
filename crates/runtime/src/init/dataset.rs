@@ -2395,10 +2395,11 @@ impl Runtime {
                 continue;
             };
             // A `localpod` dataset cannot load while the dataset it reads is
-            // unregistered, and that failure is not retried.
+            // unregistered, and that failure is not retried, so neither starts
+            // while the other loads.
             loads.retain(|_, load| !load.is_finished());
             if !loads.is_empty()
-                && reads_any_of(
+                && reads_or_is_read_by(
                     &dataset,
                     &Arc::clone(&this).get_valid_datasets(&app, LogErrors(false)),
                     |name| loads.contains_key(name),
@@ -5020,6 +5021,21 @@ fn reads_any_of(
         name = next;
     }
     false
+}
+
+/// Whether `matches` holds for `ds`, for a dataset in `all` that it reads through
+/// `localpod`, or for one that reads it.
+fn reads_or_is_read_by(
+    ds: &Dataset,
+    all: &[Arc<Dataset>],
+    matches: impl Fn(&ResolvedTableReference) -> bool,
+) -> bool {
+    let name = resolve_table_reference(ds.name.clone());
+    reads_any_of(ds, all, &matches)
+        || all.iter().any(|other| {
+            matches(&resolve_table_reference(other.name.clone()))
+                && reads_any_of(other, all, |read| *read == name)
+        })
 }
 
 /// Whether `name` is a `localpod` dataset queued in `localpod_by_parent`. A queued dataset
@@ -9733,6 +9749,78 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
             expect_orders(&runtime).await;
             expect_rows_in(&runtime, "copy").await;
+            runtime.status.mark_shutdown();
+        }
+
+        /// The same with the `localpod` dataset asked first: the dataset it is about
+        /// to read must stay registered until it has loaded.
+        #[tokio::test]
+        async fn a_dataset_does_not_reopen_while_a_localpod_dataset_that_reads_it_loads() {
+            let (runtime, _reopening) =
+                serving(&[("reopening:any", "orders"), ("localpod:orders", "copy")]).await;
+            let copy = TableReference::bare("copy");
+            expect_rows_in(&runtime, "copy").await;
+            let settled =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    !runtime.dataset_loads.is_active(&orders())
+                        && !runtime.dataset_loads.is_active(&copy)
+                })
+                .await;
+            assert!(settled, "premise: both loads must end");
+            let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                Arc::downgrade(&runtime),
+                requests,
+            ));
+            let app = runtime.read_app().await.expect("an app is installed");
+            let dataset = runtime
+                .declared_dataset(&app, &copy)
+                .expect("the dataset is declared");
+            assert!(
+                Arc::clone(&runtime)
+                    .remove_dataset(
+                        copy.clone(),
+                        dataset.acceleration.as_ref(),
+                        CacheInvalidation::Reload,
+                    )
+                    .await
+            );
+            let served = runtime.df.capture_table_instance(&orders()).await;
+
+            // A load looks its source up only once it has a permit.
+            let permits = Arc::clone(&runtime.dataset_load_semaphore);
+            let held = permits.forget_permits(permits.available_permits());
+            changes
+                .send(WriterRoleChange::Dataset(copy.clone()))
+                .expect("the reload loop runs");
+            let loading =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    runtime.dataset_loads.is_active(&copy)
+                })
+                .await;
+            assert!(loading, "premise: copy must be loading again");
+            changes
+                .send(WriterRoleChange::Dataset(orders()))
+                .expect("the reload loop runs");
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                pass_a_retry().await;
+            }
+            assert!(!runtime.df.table_exists(&copy));
+            assert!(
+                runtime.df.table_instance_is_current(&served).await,
+                "orders must not be replaced while copy is about to read it"
+            );
+            permits.add_permits(held);
+
+            expect_rows_in(&runtime, "copy").await;
+            let reopened =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    !runtime.df.table_instance_is_current(&served).await
+                })
+                .await;
+            assert!(reopened, "orders must reopen once copy has loaded");
+            expect_orders(&runtime).await;
             runtime.status.mark_shutdown();
         }
 
