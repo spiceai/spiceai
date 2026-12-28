@@ -1,5 +1,5 @@
 name: adbc-sqlite-catalog-refresh
-duration: 130s
+duration: 61s
 tags: [long]
 description: >
   An ADBC catalog follows tables added and removed in the database on its own

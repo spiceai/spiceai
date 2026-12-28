@@ -1,5 +1,5 @@
 name: adbc-sqlite-catalog
-duration: 4s
+duration: 6s
 description: >
   An ADBC catalog over SQLite, a database without schemas, lists its tables under
   a schema with an empty name and answers each one with the rows sqlite3 reads:
