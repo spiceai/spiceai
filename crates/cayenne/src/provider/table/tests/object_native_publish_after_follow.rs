@@ -530,3 +530,93 @@ async fn a_write_whose_outcome_stayed_unknown_is_served_once() {
 fn is_head(path: &ObjectStorePath) -> bool {
     path.filename() == Some("head")
 }
+
+/// The outgoing table is asked to read before the old scope's owner can
+/// publish (or learn that the log refused the commit). Only the new head
+/// decides whether those rows exist. Releasing the scope cannot change it.
+#[rstest::rstest]
+#[case::committed(true)]
+#[case::refused(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_settles_a_deferred_inline_write_before_it_publishes(#[case] committed: bool) {
+    let table = Table::create(false).await;
+    insert(&table.ctx, 1, 10).await;
+    let write = table.buffer(11, 20, true).await;
+    if committed {
+        table.commit(&write).await;
+    }
+    table.provider.table_writes.hold_until_boot_ns(0);
+    let (_, next) = table.reopen(true).await;
+    insert(&next, 21, 30).await;
+    let expected: Vec<i64> = (1..=30)
+        .filter(|id| committed || !(11..=20).contains(id))
+        .collect();
+    assert_eq!(served_ids(&table.ctx).await, expected);
+    assert!(table.provider.table_writes.ended());
+    if committed {
+        write.run().await;
+    } else {
+        write
+            .commit_pending_for(table.catalog.as_ref(), table.provider.table_id())
+            .await
+            .expect_err("the old commit cannot land after the takeover");
+        drop(write);
+    }
+    assert_eq!(served_ids(&table.ctx).await, expected);
+    let count = i64::try_from(expected.len()).expect("row count");
+    table.holds_inline(count).await;
+}
+
+async fn served_ids(ctx: &SessionContext) -> Vec<i64> {
+    let batches = ctx
+        .sql("SELECT id FROM logs ORDER BY id")
+        .await
+        .expect("plan the query")
+        .collect()
+        .await
+        .expect("read the rows");
+    let mut result = Vec::new();
+    for batch in batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("ids");
+        result.extend_from_slice(ids.values());
+    }
+    result
+}
+
+/// A table is replaced in the same instance. The shared log moves rows
+/// into a file after the old provider reads the head and before it
+/// captures its scan. Its inline rows and files must use the same view.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_flush_during_capture_keeps_the_followed_rows() {
+    let table = Table::create(false).await;
+    table.provider.set_replica_view_lag(Duration::ZERO);
+    insert(&table.ctx, 1, 10).await;
+    let (replacement, next) = table.reopen(false).await;
+    insert(&next, 11, 20).await;
+    let gate = table.provider.table_writes.clone();
+    assert!(gate.suspend());
+    *table.provider.test_pre_scan_capture_fence_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            gate.set(true);
+            assert_eq!(
+                replacement.checkpoint_inlined_data().await.expect("flush"),
+                20
+            );
+        })
+    }));
+    let expected: Vec<_> = (1..=20).collect();
+    assert_eq!(served_ids(&table.ctx).await, expected);
+    assert!(
+        table
+            .provider
+            .test_pre_scan_capture_fence_hook
+            .lock()
+            .is_none()
+    );
+    insert(&next, 21, 30).await;
+    assert_eq!(served_ids(&table.ctx).await, (1..=30).collect::<Vec<_>>());
+}

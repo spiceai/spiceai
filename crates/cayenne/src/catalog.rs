@@ -880,6 +880,14 @@ impl DataWriteGate {
         AfterSuspension::Resumed
     }
 
+    /// Whether this table never writes again: the instance does not write, or
+    /// only at a newer generation, even while that generation is suspended.
+    pub(crate) fn ended(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        // The phase before the generation, as in `after_suspension`.
+        self.state.phase.load(Ordering::Acquire) == GATE_CLOSED || self.opened_before_takeover()
+    }
+
     /// Whether this table's writes were suspended for a late lease renewal
     /// since its gate was bound, or are refused for one now: a write the gate
     /// stopped meanwhile failed because this instance could not confirm its
@@ -897,6 +905,19 @@ impl DataWriteGate {
     #[must_use]
     pub fn is_suspended(&self) -> bool {
         self.state.phase.load(std::sync::atomic::Ordering::Acquire) == GATE_SUSPENDED
+    }
+
+    /// Whether this instance became the writer again after this table's gate
+    /// was bound: the table refuses every write until it is opened again.
+    #[must_use]
+    pub fn opened_before_takeover(&self) -> bool {
+        self.bound.is_some_and(|bound| {
+            bound
+                != self
+                    .state
+                    .generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+        })
     }
 }
 
@@ -1712,7 +1733,7 @@ pub async fn commit_at_acknowledgement_for(
 /// What [`MetadataCatalog::follow_commits`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FollowedCommits {
-    /// The revision of the committed state, which changes whenever it does.
+    /// The catalog's revision. The commit of a change buffered earlier keeps it.
     pub revision: u64,
     /// When the writer prepared the oldest commit after the caller's
     /// `served_revision`, as Unix milliseconds on the writer's clock; `None`
@@ -1764,6 +1785,23 @@ impl<'a> From<&'a [SnapshotFile]> for SnapshotManifest<'a> {
             lookup_runs: &[],
         }
     }
+}
+
+/// What [`MetadataCatalog::stage_table_statistics`] stored, for the commit that
+/// records the statistics. Empty for a metastore that keeps them in its record.
+#[derive(Default)]
+pub struct StagedTableStatistics {
+    pub(crate) parts: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+/// The statistics record a commit writes with its other changes.
+#[derive(Clone, Copy)]
+pub struct StatisticsCommit<'a> {
+    /// The record.
+    pub record: &'a TableStatistics,
+    /// What was stored for the record beforehand. A part of the record that is
+    /// not among it is stored by the commit.
+    pub staged: Option<&'a StagedTableStatistics>,
 }
 
 /// Trait for metadata catalog operations.
@@ -1846,12 +1884,13 @@ pub trait MetadataCatalog: Send + Sync {
     /// Bring this instance's view of `table_id` up to the commits another
     /// instance made to it: on a replica of an object-native location, one
     /// conditional read of the dataset head, and the records after it when it
-    /// moved. Returns the revision of the committed state afterwards, which
-    /// changes whenever that state does: a table reloads what it caches from
-    /// the catalog when the revision differs from the one it last loaded at,
-    /// so a reload that failed, or another table's follow, is caught up by the
-    /// next call. A metastore this instance alone writes is always current and
-    /// returns a constant.
+    /// moved. Returns the catalog's revision afterwards: a table reloads what
+    /// it caches from the catalog when the revision differs from the one it
+    /// last loaded at, so a reload that failed, or another table's follow, is
+    /// caught up by the next call. The commit of a change buffered earlier does
+    /// not change the revision, so a table also compares the committed state
+    /// where it has one. A metastore this instance alone writes is always
+    /// current and returns a constant.
     ///
     /// No default: a wrapper must forward it, or its replica never sees new
     /// commits.
@@ -2305,9 +2344,13 @@ pub trait MetadataCatalog: Send + Sync {
     /// With [`TombstoneClear::DeleteFiles`], steps 1 and 2 instead delete exactly
     /// the listed delete files and no insert record, and point each relinked
     /// delete file at its new data file path.
+    ///
+    /// `table_statistics` replaces the table's statistics record in the same
+    /// commit, so no stop leaves the new snapshot with the statistics of the rows
+    /// it replaced; `None` leaves the record as it is.
     #[expect(
         clippy::too_many_arguments,
-        reason = "The replacement manifest is optional and independent of the snapshot and sequence guards"
+        reason = "The replacement manifest and statistics are optional and independent of the snapshot and sequence guards"
     )]
     async fn commit_compaction_fenced(
         &self,
@@ -2318,6 +2361,7 @@ pub trait MetadataCatalog: Send + Sync {
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
+        table_statistics: Option<StatisticsCommit<'_>>,
     ) -> CatalogResult<()>;
 
     /// Atomically swap a subset of protected snapshots for a single merged
@@ -2406,6 +2450,16 @@ pub trait MetadataCatalog: Send + Sync {
     /// Replaces existing stats for the given table. The statistics blob contains
     /// a serialized Vortex `FileStatistics` flatbuffer with per-column stats.
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()>;
+
+    /// Store now the parts of `stats` that a commit of them would store outside
+    /// its record, for a caller that then commits while others wait. Pass the
+    /// result to that commit ([`StatisticsCommit::staged`]) and keep it until the
+    /// commit ends: dropping it gives up what no commit named. A wrapper must
+    /// forward this.
+    async fn stage_table_statistics(
+        &self,
+        stats: &TableStatistics,
+    ) -> CatalogResult<StagedTableStatistics>;
 
     /// Get table-level aggregate statistics for a table.
     async fn get_table_statistics(&self, table_id: &str) -> CatalogResult<Option<TableStatistics>>;
@@ -3235,6 +3289,51 @@ mod gate_tests {
         if let Some(hook) = READ_HOOK.with(|hook| hook.borrow_mut().take()) {
             hook();
         }
+    }
+
+    /// A table opened before a change of writer never writes again, also while
+    /// the instance, the writer again, waits for its lease renewal.
+    #[test]
+    fn a_superseded_table_has_ended_through_every_later_phase() {
+        let gate = DataWriteGate::open();
+        let (table, unbound) = (gate.for_table(), gate.clone());
+        assert!(!table.ended(), "the instance writes");
+        assert!(gate.suspend(), "an open gate is suspended");
+        assert!(!table.ended(), "the renewal may still land");
+        gate.set(false);
+        assert!(
+            table.ended() && unbound.ended(),
+            "the instance stopped writing"
+        );
+        gate.set(true);
+        assert!(
+            table.ended() && !unbound.ended(),
+            "a newer generation writes"
+        );
+        assert!(gate.suspend(), "an open gate is suspended");
+        assert!(
+            table.ended() && !unbound.ended(),
+            "and waits for its renewal"
+        );
+    }
+
+    /// Only a takeover after the table opened outdates it: a renewal that lands
+    /// after a suspension lets it write on, and a handover alone leaves it the
+    /// view it serves as a replica.
+    #[test]
+    fn only_a_takeover_outdates_a_table_opened_before_it() {
+        let gate = DataWriteGate::open();
+        let table = gate.for_table();
+        assert!(gate.suspend(), "an open gate is suspended");
+        gate.publish_suspension();
+        gate.set(true);
+        assert!(!table.opened_before_takeover(), "a late renewal");
+        gate.set(false);
+        assert!(!table.opened_before_takeover(), "a handover");
+        gate.set(true);
+        assert!(table.opened_before_takeover(), "a takeover");
+        assert!(!table.allows(), "it refuses every write");
+        assert!(!gate.for_table().opened_before_takeover(), "a new table");
     }
 
     /// A gate that resumed and is suspended again while a reader reads it

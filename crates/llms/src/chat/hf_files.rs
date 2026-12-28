@@ -38,6 +38,7 @@ use std::sync::LazyLock;
 
 use huggingface_hub::{DownloadError, Requester, Snapshot};
 use regex::Regex;
+use spicepod::component::model::is_ggml;
 
 use crate::chat::gguf_files::{self, ListedFile, ListedFrom, Quantization};
 use crate::hf::HubParams;
@@ -51,8 +52,10 @@ pub struct Downloaded {
     /// The snapshot directory the files are in.
     pub dir: PathBuf,
     /// The GGUF files the model loads, as repository paths in load order: the weights, shard 1
-    /// first, then a draft head. Empty for a model mistral.rs loads from safetensors.
+    /// first, then a draft head. Empty for GGML and safetensors.
     pub gguf: Vec<String>,
+    /// The single legacy Llama file, if the model uses GGML.
+    pub ggml: Option<GgmlFiles>,
     /// The quantization chosen among what the Hugging Face cache holds, when `files` named none
     /// and the Hub's listing was not read. `None` when the Hub listed the repository or `files`
     /// named what the model loads.
@@ -90,7 +93,7 @@ pub enum Budget {
 }
 
 /// Downloads the files the model `model_id` (`org/name[:revision]`) loads from, for the model
-/// named `name`: the GGUF files `files` resolve to, or, when `files` names none, the GGUF
+/// named `name`: a GGML checkpoint, the GGUF files `files` resolve to, or, when `files` names none, the GGUF
 /// quantization `budget` chooses or the files mistral.rs loads from a safetensors repository.
 ///
 /// # Errors
@@ -105,7 +108,7 @@ pub async fn download_model(
     name: &str,
 ) -> Result<Downloaded, DownloadError> {
     let snapshot = open(model_id, hub, name).await?;
-    let (gguf, chosen_from_cache) = resolve_gguf(
+    let (gguf, mut chosen_from_cache) = resolve_gguf(
         &snapshot,
         files,
         budget,
@@ -114,11 +117,31 @@ pub async fn download_model(
         Purpose::Load,
     )
     .await?;
-    let paths: Vec<&str> = gguf.iter().map(String::as_str).collect();
-    let dir = download(&snapshot, &paths).await?;
+    let ggml = if gguf.is_empty()
+        && let Some(file) = ggml_file(&snapshot, files)?
+    {
+        if files.is_empty() {
+            chosen_from_cache = snapshot.cache_only_reason().map(|reason| ChosenFromCache {
+                quantization: gguf_files::printable(&file),
+                pinned: gguf_files::files_entries(std::slice::from_ref(&file)),
+                reason,
+                offline: snapshot.is_offline(),
+            });
+        }
+        Some(GgmlFiles::download(&snapshot, &file).await?)
+    } else {
+        None
+    };
+    let dir = if ggml.is_some() {
+        snapshot.dir()
+    } else {
+        let paths: Vec<&str> = gguf.iter().map(String::as_str).collect();
+        download(&snapshot, &paths).await?
+    };
     Ok(Downloaded {
         dir,
         gguf,
+        ggml,
         chosen_from_cache,
     })
 }
@@ -126,8 +149,7 @@ pub async fn download_model(
 /// What a model loads, resolved from the Hub without downloading the weights.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
-    /// The GGUF files the model loads, as [`Downloaded::gguf`]: empty for a model mistral.rs
-    /// loads from safetensors.
+    /// The GGUF files the model loads, as [`Downloaded::gguf`]: empty for GGML and safetensors.
     pub gguf: Vec<String>,
     /// The architecture the first shard's header names; `None` when no header names one.
     pub architecture: Option<String>,
@@ -187,8 +209,7 @@ pub async fn model_architecture(
 /// a cluster's scheduler to place it on the executors' GPUs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Footprint {
-    /// The GGUF files every rank of a split loads ([`Budget::Split`]): empty for a model
-    /// mistral.rs loads from safetensors.
+    /// The GGUF files every rank of a split loads ([`Budget::Split`]): empty for GGML and safetensors.
     pub gguf: Vec<String>,
     /// The size of `gguf` together, by the listing.
     pub bytes: u64,
@@ -316,6 +337,17 @@ async fn resolve_gguf(
     repo: &str,
     purpose: Purpose,
 ) -> Result<(Vec<String>, Option<ChosenFromCache>), DownloadError> {
+    // An explicit GGML selection also excludes GGUF from cluster sizing, even in a
+    // repository that offers both formats. Never substitute the default GGUF.
+    if files.iter().any(|f| is_ggml(Path::new(f))) {
+        if files.len() != 1 {
+            return Err(DownloadError::unusable(
+                snapshot,
+                "a GGML model needs exactly one weights file. Name only that file in `files`",
+            ));
+        }
+        return Ok((Vec::new(), None));
+    }
     let listing: Vec<ListedFile> = snapshot
         .files()
         .map(|file| ListedFile {
@@ -736,6 +768,88 @@ static SAFETENSORS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 });
 static PICKLES: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"pytorch_model-\d{5}-of-\d{5}.((pth)|(pt)|(bin))\b").ok());
+
+/// Legacy checkpoints can carry their own vocabulary, but never a chat template.
+/// Use the assets next to the selected model before repository-wide defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GgmlFiles {
+    pub weights: PathBuf,
+    pub config: Option<PathBuf>,
+    pub tokenizer: Option<PathBuf>,
+    pub template: Option<PathBuf>,
+    pub generation_config: Option<PathBuf>,
+}
+
+impl GgmlFiles {
+    async fn download(snapshot: &Snapshot, file: &str) -> Result<Self, DownloadError> {
+        let parent = file.rsplit_once('/').map(|(dir, _)| dir);
+        let mut paths = vec![file.to_owned()];
+        // Older llama.cpp checkpoints keep numbered parts beside the base file.
+        let prefix = format!("{file}.");
+        paths.extend(
+            snapshot
+                .files()
+                .filter(|f| {
+                    f.path
+                        .strip_prefix(&prefix)
+                        .is_some_and(|suffix| suffix.parse::<u32>().is_ok())
+                })
+                .map(|f| f.path.clone()),
+        );
+        let mut asset = |names: &[&str]| {
+            for dir in [parent, None] {
+                for &name in names {
+                    let path = dir.map_or_else(|| name.to_owned(), |dir| format!("{dir}/{name}"));
+                    if snapshot.file(&path).is_some() {
+                        let local = snapshot.dir().join(&path);
+                        paths.push(path);
+                        return Some(local);
+                    }
+                }
+            }
+            None
+        };
+        let files = Self {
+            weights: snapshot.dir().join(file),
+            config: asset(&["config.json"]),
+            tokenizer: asset(&["tokenizer.json"]),
+            template: asset(&["chat_template.jinja", "tokenizer_config.json"]),
+            generation_config: asset(&["generation_config.json"]),
+        };
+        snapshot
+            .download(&paths.iter().map(String::as_str).collect::<Vec<_>>())
+            .await?;
+        Ok(files)
+    }
+}
+
+/// An exact GGML file wins. With no selection, preserve the preference for a repository's
+/// existing GGUF and safetensors models, and never guess between different GGML weights.
+fn ggml_file(snapshot: &Snapshot, files: &[&str]) -> Result<Option<String>, DownloadError> {
+    if let [file] = files
+        && is_ggml(Path::new(file))
+    {
+        return Ok(Some((*file).to_owned()));
+    }
+    if !files.is_empty() {
+        return Ok(None);
+    }
+    let mut candidates = snapshot.files().filter(|f| is_ggml(Path::new(&f.path)));
+    let Some(first) = candidates.next() else {
+        return Ok(None);
+    };
+    let names: Vec<_> = snapshot.files().map(|f| f.path.as_str()).collect();
+    if weights(&names).is_some() {
+        return Ok(None);
+    }
+    if candidates.next().is_some() {
+        return Err(DownloadError::unusable(
+            snapshot,
+            "several GGML weights are available. Name one `.ggml` file in the model's `files`",
+        ));
+    }
+    Ok(Some(first.path.clone()))
+}
 
 /// Downloads what a model loads from: the GGUF files `gguf` names (every shard, and any MTP
 /// draft head), or, when it names none, the repo's safetensors (or sharded pickle) weights;

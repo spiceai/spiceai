@@ -23,6 +23,10 @@ use crate::metadata::ObjectStoreConfig;
 use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
 use datafusion_table_providers::util::column_reference::ColumnReference;
 use object_store::memory::InMemory;
+use object_store_sim::{
+    Op,
+    fault::{Fault, FaultStore},
+};
 
 const TABLE: &str = "logs";
 
@@ -86,10 +90,41 @@ impl Table {
     }
 
     /// As [`Self::create`]. Without `upsert`, the inserts of a keyed table go
-    /// into its current snapshot. Unless `indexed`, a reload reads the catalog
-    /// as it is at each step.
+    /// into its current snapshot. With `indexed`, a reload also follows
+    /// the persisted lookup index.
     async fn create_with(keyed: bool, upsert: bool, indexed: bool) -> Self {
-        let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        Self::create_with_durability(
+            keyed,
+            upsert,
+            indexed,
+            crate::metadata::CdcDurability::default(),
+        )
+        .await
+    }
+
+    async fn create_with_durability(
+        keyed: bool,
+        upsert: bool,
+        indexed: bool,
+        cdc_durability: crate::metadata::CdcDurability,
+    ) -> Self {
+        Self::create_in(
+            Arc::new(InMemory::new()),
+            keyed,
+            upsert,
+            indexed,
+            cdc_durability,
+        )
+        .await
+    }
+
+    async fn create_in(
+        bucket: Arc<dyn ObjectStore>,
+        keyed: bool,
+        upsert: bool,
+        indexed: bool,
+        cdc_durability: crate::metadata::CdcDurability,
+    ) -> Self {
         let catalog = open_catalog(&bucket).await;
         let data_url = format!(
             "s3://bucket/{}/{}/data",
@@ -107,6 +142,7 @@ impl Table {
                 base_path: data_url.clone(),
                 partition_column: None,
                 vortex_config: VortexConfig {
+                    cdc_durability,
                     inline_max_rows: 0,
                     inline_max_bytes: 0,
                     deletion_mode: crate::metadata::DeletionMode::Key,
@@ -168,6 +204,11 @@ impl Table {
     /// the dataset over, adds the rows 301 to 400 and merges, and this table
     /// follows the head.
     async fn taken_over_and_merged(&self) -> tokio::task::JoinHandle<()> {
+        let _next = self.take_over_and_merge().await;
+        self.start_follow().await
+    }
+
+    async fn take_over_and_merge(&self) -> Self {
         let next = self.take_over().await;
         next.insert(&[(301, 400)]).await;
         let merged = next
@@ -175,7 +216,7 @@ impl Table {
             .compact_protected_snapshots_subset(usize::MAX)
             .await;
         assert!(merged.expect("merge"), "precondition: the merge commits");
-        self.start_follow().await
+        next
     }
 
     /// Run [`Self::taken_over_and_merged`] in the hook of a merge or a bake.
@@ -216,7 +257,12 @@ impl Table {
 
     /// Stage a change-stream batch, up to the commit and the publish.
     async fn stage(&self, first: i64, last: i64) -> CayenneCdcWrite {
-        let (ids, values): (Vec<i64>, Vec<i64>) = (first..=last).map(|id| (id, id * 10)).unzip();
+        self.stage_with_offset(first, last, 0).await
+    }
+
+    async fn stage_with_offset(&self, first: i64, last: i64, offset: i64) -> CayenneCdcWrite {
+        let (ids, values): (Vec<i64>, Vec<i64>) =
+            (first..=last).map(|id| (id, id * 10 + offset)).unzip();
         let batch = RecordBatch::try_new(
             schema(),
             vec![
@@ -412,6 +458,74 @@ async fn statistics_recorded_during_a_follow_stay_published() {
     assert_eq!(table.count("count(id + 0)").await, 200);
     assert_eq!(table.count("count(*)").await, 200);
     assert_eq!(table.rows_in_statistics(), Some(200));
+}
+
+/// The merge advances the catalog revision. If the following query reloads,
+/// stop it after it reads the list of deletes and publish the replacement
+/// batch. An older list must not let the next merge keep both versions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_merge_reply_does_not_undo_a_keyed_batch_during_follow() {
+    let store = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let table = Arc::new(
+        Table::create_in(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            true,
+            true,
+            false,
+            crate::metadata::CdcDurability::File,
+        )
+        .await,
+    );
+    table.insert(&[(1, 100), (101, 200)]).await;
+    let provider = &table.provider;
+    let is_head = |path: &ObjectStorePath| path.filename() == Some("head");
+    let before = store.log().len();
+    store.arm(Op::Cas, is_head, Fault::DropResponse);
+    assert!(
+        provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .expect("first merge")
+    );
+    assert!(
+        store.log()[before..]
+            .iter()
+            .any(|entry| matches!(entry.op, Op::Cas)
+                && is_head(&entry.path)
+                && entry.result.is_ok())
+    );
+
+    let held = provider.compaction_lock.write().await;
+    let write = table.stage_with_offset(1, 100, 1).await;
+    provider.table_writes.hold_until_boot_ns(0);
+    let query = table.start_paused_count().await;
+    provider.table_writes.hold_until_boot_ns(u64::MAX);
+    let (finished, record) = crate::catalog::with_same_record_commits(write.finish()).await;
+    finished.expect("finish the batch");
+    record
+        .commit_pending_for(table.catalog.as_ref(), provider.table_id())
+        .await
+        .expect("commit");
+    record.run().await;
+    let during = query.finish().await;
+    provider.flush_pending_maintenance().await.expect("drain");
+    drop(held);
+    assert!(
+        provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .expect("second merge")
+    );
+    let reopened = table.take_over().await;
+    assert_eq!(
+        reopened.count("count(id + 0)").await,
+        200,
+        "after merge and reopen"
+    );
+    let exact = "count(DISTINCT id) FILTER (WHERE id BETWEEN 1 AND 200 \
+                 AND v = id * 10 + CASE WHEN id <= 100 THEN 1 ELSE 0 END)";
+    assert_eq!(reopened.count(exact).await, 200);
+    assert_eq!(during, 200, "during renewal");
 }
 
 /// The log of a table whose writes have ended still accepts a commit until the
@@ -619,19 +733,32 @@ async fn a_bake_published_after_a_takeover_serves_each_row_once() {
     table.assert_serves_the_catalogs_snapshots().await;
 }
 
+#[rstest::rstest]
+#[case::indexed(true)]
+#[case::files_without_index(false)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_staged_batch_published_after_a_takeover_is_served_once() {
-    let table = Table::create(true).await;
-    table.insert(&[(1, 100), (101, 200)]).await;
+async fn a_staged_batch_published_after_a_takeover_is_served_once(#[case] indexed: bool) {
+    let table = if indexed {
+        Table::create(true).await
+    } else {
+        // A state location uses file durability. Hold publication of the
+        // batch itself, since there is no in-memory tier to checkpoint.
+        Table::create_with_durability(true, true, false, crate::metadata::CdcDurability::File).await
+    };
+    if indexed {
+        table.insert(&[(1, 100), (101, 200)]).await;
+    }
     let held = table.provider.compaction_lock.write().await;
-    let write = table.stage(201, 300).await;
+    let write = table.stage(if indexed { 201 } else { 1 }, 300).await;
+    assert!(write.in_memory_epoch().is_none());
     let before = table.committed_snapshots().await;
     let publishes = table.provider.visibility_lock_arc().lock_owned().await;
     let finishing = tokio::spawn(write.finish());
     while table.committed_snapshots().await == before {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let following = table.taken_over_and_merged().await;
+    let next = table.take_over_and_merge().await;
+    let following = table.start_follow().await;
     drop(publishes);
     finishing
         .await
@@ -639,8 +766,17 @@ async fn a_staged_batch_published_after_a_takeover_is_served_once() {
         .expect("finish the batch");
     following.await.expect("the follow");
     drop(held);
-    assert_eq!(table.count("count(id + 0)").await, 400);
-    table.assert_serves_the_catalogs_snapshots().await;
+    for (who, reader) in [("former writer", &table), ("new writer", &next)] {
+        assert_eq!(reader.count("count(id + 0)").await, 400, "{who}");
+        assert_eq!(
+            reader
+                .count("count(DISTINCT id) FILTER (WHERE id BETWEEN 1 AND 400 AND v = id * 10)")
+                .await,
+            400,
+            "{who}"
+        );
+        reader.assert_serves_the_catalogs_snapshots().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -618,10 +618,14 @@ same way; see
   statement's reads always do, so a write never reads a view older than a
   commit acknowledged before it started. A replica reuses a view only at its
   own current state, so an instance whose writer lease lapsed still serves its
-  own acknowledged writes. Until a head read finds another writer, it reloads
-  nothing from the catalog: every commit is its own, and a reload would race
-  with the publishes of those commits. The reload that follows such a read
-  waits until they have published. A confirmation is a conditional GET
+  own acknowledged writes. During a late renewal a table with a pending
+  write serves its published state if the head still names this writer.
+  Otherwise it checks the committed state as well as its revision, since
+  another provider can commit a buffered write at the same revision.
+  Once the log becomes a replica, the committed state determines whether
+  a deferred inline write took effect. A reload waits for any publication
+  already in progress and prevents a later callback from applying the
+  same change again. A confirmation is a conditional GET
   (`If-None-Match`); a 304 means nothing changed, and a 200 carries the window. A
   node further behind fetches the listed batches it needs, in parallel. The
   writer never polls its own datasets. On a replicated copy, only the
@@ -981,7 +985,9 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   API does not change.
 
 Every guarded operation is actions plus guards in one record: a compaction
-removes its inputs' snapshots and adds its outputs; an overwrite removes every
+removes its inputs' snapshots and adds its outputs, and a full compaction
+replaces the table's statistics with them ([Statistics](#statistics) has the
+one exception); an overwrite removes every
 live file and adds the new ones; on-conflict deletions add deletion vectors and
 files together; a schema change that invalidates statistics sets the schema and
 clears them together.
@@ -1049,8 +1055,8 @@ files in no file group read a reinsert `seq`, and only while the table has no
 file group. A re-inserted row is read from the newer file that holds it, so
 honoring the re-insert over an older file's version of the key would serve both.
 That rule is also why a checkpoint's insert records need not be stamped at the
-checkpoint's own `seq` (`mem-tier-late-stamp` holds within its bounds; leaving
-the insert records out fails: `mem-tier-no-insert-records`). Cross-key cutoffs
+checkpoint's own `seq` (`mem-tier-late-stamp` holds within its bounds, and so
+does `mem-tier-no-insert-records`, which leaves them out). Cross-key cutoffs
 within a table equal commit order: the bake's cutoff, compaction's "clear
 deletes at or below the cutoff", the deletion-vector sweep's floor, file-group
 fences, and the transaction begin token `sequence_high_water()`.
@@ -1680,14 +1686,44 @@ hint (`statistics_to_inexact`).
   its state back, and stops reading files once the table quiesces; the next
   wake tries again. A table whose compaction interval is 0 has no
   background wake, and converges only on its next write or open.
-  A compaction marks none of its own files; a subset compaction records no
-  statistics. A full compaction replaces the
-  statistics: it sketches every row it rewrites, plus the rows of any write
-  that lands during it (inline rows and file groups, read again), and
-  publishes the result, which names every file it read or wrote. If it cannot
-  read those late writes, it merges onto the existing record instead, and
-  it reads them after releasing the listing fence, so writes are not held
-  behind the read. A staged append (dual-write, partitioned) records its rows'
+  A subset compaction records no statistics, and marks none of its own files
+  as sketched. A full compaction replaces the
+  statistics in the record that commits it, so a stop never leaves the new
+  snapshot with the statistics of the rows it replaced: it sketches every row
+  it rewrites, and the record names the compaction's own files. Inline rows that
+  land during it are in memory, and the record holds them too. A write that
+  lands during it with files of its own is not read before the commit, which
+  would delay the commit while more writes land; the commit then merges the
+  rewritten rows onto the existing statistics, whose bounds stay wide but
+  hold every row it rewrote; the write's own rows are in the record already, or
+  its file is unsketched and the next open adds them. That record publishes the merged sketches, however little
+  they moved: the compaction's own files hold the rows of any unsketched file it
+  read, and a stop here would otherwise make the next open read them all
+  again. The compaction reads
+  the late files once it has released the fence and replaces the statistics in
+  a second record; if it cannot read them, the commit's record
+  stands. A checkpoint of the in-memory tier commits its snapshot and
+  statistics before it publishes the snapshot in memory; a compaction that
+  commits between the two counts that snapshot among the writes it keeps. The
+  process drops the queued statistics a commit counted once it has published
+  the snapshot in memory. A compaction cancelled before that leaves the
+  commit's outcome unknown; statistics recorded after it, until the table is
+  loaded again, merge onto the stored record rather than the cached one, and
+  their count is not exact, since the commit may hold the same rows. The NDV
+  sketches are uploaded before the compaction takes the listing fence, from the
+  record as it would be then; a statistics record written after that can change
+  them, and the commit uploads those itself. A
+  compaction that keeps no row, or that an overwrite's count has overtaken,
+  records no statistics. Model: `rewrite-statistics-one-record-3-exhaust`, and
+  its controls `rewrite-statistics-after-commit-3-exhaust` (the statistics
+  always follow the commit),
+  `rewrite-statistics-ignores-late-writes-3-exhaust`,
+  `rewrite-statistics-keeps-captured-deltas-3-exhaust` (statistics queued for
+  the rows it read are still added),
+  `rewrite-statistics-exact-after-cancel-3-exhaust` (a count stays exact
+  when queued statistics are recorded after a cancelled compaction) and
+  `rewrite-statistics-published-only-3-exhaust` (it misses the unpublished
+  checkpoint). A staged append (dual-write, partitioned) records its rows'
   statistics once they are visible, as a direct write does. Carrying sketches
   in memory needs the open at the next start to find the unsketched files, so
   a table outside the object-native location publishes every change. The
@@ -2007,6 +2043,27 @@ the cascade is not required).
   deletes a folder that no name refers to once its marker is older than an
   hour, comparing the marker's store time with the registry head's
   `LastModified`, so no machine's clock is involved.
+- A folder holds one log ever. A create mints the folder it uses, whatever data
+  path its caller gives, because that path may have been read before a drop. So a
+  replica that still follows a dropped log never finds another at its path.
+  Nor does a log take a table again once its dataset is dropped: a create on an
+  opened log commits only while the log's state still holds the dataset. An
+  instance that opened the log before another one dropped it then forgets the log,
+  and opens the dataset's new one or creates it in a new folder. A registered log
+  without its dataset is one whose drop stopped before it unregistered the name:
+  the next create marks the folder and unregisters the name first. An unregistration
+  commits only while the registry still names the folder that was dropped. A
+  dropped folder that the instance dropping it does not delete is deleted by a later
+  open. The `dataset-drop` run drops and creates a dataset on two instances while its
+  log and the registry move between them and drops stop halfway: no deletion removes
+  the dataset, and the registry names the log that holds it. Its controls let a
+  dropped log take the table again (`dataset-drop-takes-a-table-again`: the deletion
+  removes it) and unregister the name whatever folder it names
+  (`dataset-drop-unregisters-any-folder`: the new dataset loses its name). A drop that
+  finds no dataset on the log an instance has open drops the one the registry names,
+  so a load that starts over starts empty; its control
+  (`dataset-drop-misses-the-new-dataset`) reports that there is none. An open that
+  finds a registered log missing unregisters the name under the same check.
 
 **Orphans.**
 
