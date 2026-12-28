@@ -207,6 +207,16 @@
       "group": "other"
     }
   ],
+  "localpod-refused-edit-parent-edit": [
+    {
+      "run": "localpod-refused-edit-parent-edit[refused=invalid]",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM reader #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"4\\\"\", actual: \"\\\"10\\\"\" }",
+      "group": "other"
+    }
+  ],
   "model2vec-embedding-usage": [
     {
       "run": "model2vec-embedding-usage",
