@@ -59,6 +59,10 @@ steps:
     only: writer
   - start: { ready: false }
     only: replica
+  - assert-log:
+      count: { 'State location ''s3://shared/copy'' is a copy of ''s3://shared/writer'', so this instance is a read replica': 1 }
+    eventually: 5s
+    only: replica
   - http: { path: /v1/ready, method: GET }
     expect: { status: 200 }
     eventually: 15s

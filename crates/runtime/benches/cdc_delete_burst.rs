@@ -38,7 +38,6 @@ limitations under the License.
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use arrow::array::{ArrayRef, Int64Array, ListArray, RecordBatch, StringArray, StructArray};
 use arrow::buffer::OffsetBuffer;
@@ -206,7 +205,7 @@ async fn apply_stream(task: &RefreshTask, stream: ChangesStream) {
         stream,
         None,
         None,
-        Arc::new(AtomicBool::new(false)),
+        Arc::new(tokio::sync::watch::Sender::new(false)),
     )
     .await
     .expect("changes stream should apply");

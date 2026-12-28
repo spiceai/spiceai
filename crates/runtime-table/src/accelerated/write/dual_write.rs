@@ -366,7 +366,7 @@ async fn complete_dual_write(
         }
         let committed = staged.commit().await;
         if committed.is_ok() {
-            refresher.set_initial_load_completed(true);
+            refresher.set_written_directly();
         }
         committed
     })

@@ -831,7 +831,7 @@ impl InitialLoadRecord {
     /// Waits for the record of a completed initial load, and stops the task.
     /// Call it once the refresh has stopped, so no load completes afterwards.
     async fn finish(mut self) {
-        let owed = self.refresher.initial_load_completed() && *self.writes.borrow();
+        let owed = self.refresher.loaded() && *self.writes.borrow();
         if owed
             && tokio::time::timeout(INITIAL_LOAD_RECORD_CLOSE_TIMEOUT, &mut self.task)
                 .await
@@ -3629,7 +3629,12 @@ impl TableLayer for AcceleratedTable {
                     .accelerator
                     .insert_into(session, input, overwrite)
                     .await?;
-                self.refresher().set_initial_load_completed(true);
+                if matches!(self.source_rows, SourceRows::None) {
+                    // The writes are all the dataset has to load.
+                    self.refresher().set_initial_load_completed(true);
+                } else {
+                    self.refresher().set_written_directly();
+                }
                 accelerated_insert_plan
             }
             WriteMode::WriteThrough => {

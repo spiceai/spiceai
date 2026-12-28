@@ -972,6 +972,9 @@ pub struct Refresher {
     initial_snapshot: Option<InitialSnapshot>,
 
     initial_load_completed: Arc<watch::Sender<bool>>,
+    /// A client's write to the acceleration was planned or made, so queries are
+    /// answered from it whether or not the initial load has completed.
+    written_directly: AtomicBool,
     disable_federation: bool,
     semaphore: Option<Arc<Semaphore>>,
     /// Records each completed refresh so callers can wait for one. `None` when
@@ -1064,6 +1067,7 @@ impl Refresher {
             refresh_on_startup: RefreshOnStartup::default(),
             synchronize_with: None,
             initial_load_completed: Arc::new(watch::Sender::new(false)),
+            written_directly: AtomicBool::new(false),
             disable_federation: false,
             semaphore: None,
             refresh_completion: None,
@@ -1227,12 +1231,36 @@ impl Refresher {
             .send_replace(initial_load_completed);
     }
 
+    /// Whether queries are answered from the acceleration: its initial load has
+    /// completed, or a client has written to it.
     #[must_use]
     pub fn initial_load_completed(&self) -> bool {
+        self.loaded() || self.written_directly.load(Ordering::Acquire)
+    }
+
+    /// Whether the initial load itself has completed. Only this may be recorded for
+    /// other instances: a direct write says nothing of the source's rows.
+    pub(super) fn loaded(&self) -> bool {
         *self.initial_load_completed.borrow()
     }
 
-    /// Returns once the initial load has completed.
+    pub(super) fn set_written_directly(&self) {
+        self.written_directly.store(true, Ordering::Release);
+    }
+
+    /// Answers queries as `previous` does, for a table that takes over its rows.
+    /// Returns whether it answers them.
+    pub fn continue_from(&self, previous: &Self) -> bool {
+        if previous.written_directly.load(Ordering::Acquire) {
+            self.set_written_directly();
+        }
+        if previous.loaded() {
+            self.set_initial_load_completed(true);
+        }
+        self.initial_load_completed()
+    }
+
+    /// Returns once the initial load itself has completed.
     pub(super) async fn wait_for_initial_load(&self) {
         // The sender lives as long as `self`, so the wait cannot fail.
         let _ = self

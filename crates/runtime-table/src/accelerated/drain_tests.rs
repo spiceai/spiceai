@@ -911,6 +911,14 @@ async fn writer_table(
     answers: usize,
     writes: tokio::sync::watch::Receiver<bool>,
 ) -> (AcceleratedTable, Arc<SlowInitialLoad>) {
+    let (mut builder, initial_load) = writer_table_builder(answers, writes);
+    (builder.build().await.expect("table"), initial_load)
+}
+
+fn writer_table_builder(
+    answers: usize,
+    writes: tokio::sync::watch::Receiver<bool>,
+) -> (Builder, Arc<SlowInitialLoad>) {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
     let empty = || {
         Arc::new(
@@ -932,12 +940,13 @@ async fn writer_table(
         refresh::Refresh::new(super::RefreshMode::Disabled),
         Handle::current(),
     );
+    builder.write_to_accelerator_only();
     builder.shared(super::SharedAcceleration::Writer {
         initial_load: Arc::clone(&initial_load) as _,
         writes,
         reload: Arc::new(|| {}),
     });
-    (builder.build().await.expect("table"), initial_load)
+    (builder, initial_load)
 }
 
 impl SlowInitialLoad {
@@ -965,7 +974,9 @@ async fn a_completed_initial_load_is_recorded_at_once() {
     let completed = tokio::time::Instant::now();
     table.refresher().set_initial_load_completed(true);
     initial_load.write_began().await;
-    assert_eq!(completed.elapsed(), Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(initial_load.recorded().as_deref(), Some("loaded"));
+    assert_eq!(completed.elapsed(), Duration::from_millis(1));
 }
 
 /// A writer that closes just after its initial load still records it, or a
@@ -987,6 +998,18 @@ async fn a_closing_table_finishes_the_record_of_its_initial_load() {
     );
     initial_load.answers.add_permits(1);
     drain.await.expect("the table closes");
+    assert_eq!(initial_load.recorded().as_deref(), Some("loaded"));
+}
+
+/// The load completes and the table closes before the record's task has run.
+#[tokio::test(start_paused = true)]
+async fn a_table_that_closes_as_its_initial_load_completes_still_records_it() {
+    let (_writes, writes) = tokio::sync::watch::channel(true);
+    let (table, initial_load) = writer_table(1, writes).await;
+    table.refresher().set_initial_load_completed(true);
+    let drain = table.begin_changes_drain();
+    assert_eq!(*initial_load.began.borrow(), 0, "the task has not run");
+    drain.wait().await.expect("the table closes");
     assert_eq!(initial_load.recorded().as_deref(), Some("loaded"));
 }
 
@@ -1014,12 +1037,14 @@ async fn a_closing_table_gives_up_on_a_record_that_is_not_answered() {
     let closing = tokio::time::Instant::now();
     table.drain_changes().await.expect("the table closes");
     let took = closing.elapsed();
-    let limit = super::INITIAL_LOAD_RECORD_CLOSE_TIMEOUT;
+    let limit = Duration::from_secs(5);
     assert!(
         (limit..limit + Duration::from_millis(100)).contains(&took),
         "closed after {took:?}"
     );
-    assert_eq!(initial_load.recorded(), None);
+    initial_load.answers.add_permits(1);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(initial_load.recorded(), None, "the write was abandoned");
 }
 
 /// An instance that no longer writes the acceleration records nothing, neither
@@ -1037,4 +1062,121 @@ async fn an_instance_that_lost_writing_does_not_record_an_initial_load() {
     assert_eq!(closing.elapsed(), Duration::ZERO);
     assert_eq!(*initial_load.began.borrow(), 0);
     assert_eq!(initial_load.recorded(), None);
+}
+
+/// Inserts one row straight into the acceleration, and returns the count reported.
+async fn write_directly(table: &AcceleratedTable) -> u64 {
+    use arrow::array::{AsArray, Int64Array, RecordBatch};
+    let ctx = SessionContext::new();
+    let rows = RecordBatch::try_new(
+        TableProvider::schema(&*table.get_accelerator()),
+        vec![Arc::new(Int64Array::from(vec![5000]))],
+    )
+    .expect("batch");
+    let input = ctx
+        .read_batch(rows)
+        .expect("rows")
+        .create_physical_plan()
+        .await
+        .expect("input plan");
+    let accelerator = table.get_accelerator();
+    let insert = spice_table::TableLayer::insert_into(
+        table,
+        &accelerator,
+        &ctx.state(),
+        input,
+        datafusion::logical_expr::dml::InsertOp::Append,
+    )
+    .await
+    .expect("insert plan");
+    let reported = datafusion::physical_plan::collect(insert, ctx.task_ctx())
+        .await
+        .expect("the insert runs");
+    reported[0]
+        .column(0)
+        .as_primitive::<arrow::datatypes::UInt64Type>()
+        .value(0)
+}
+
+/// The ids a query of the table reads.
+async fn served(table: &AcceleratedTable) -> Vec<i64> {
+    use arrow::array::{AsArray, RecordBatch};
+    let ctx = SessionContext::new();
+    let accelerator = table.get_accelerator();
+    let scan =
+        spice_table::TableLayer::scan_plan(table, &accelerator, &ctx.state(), None, &[], None)
+            .await
+            .expect("the table answers queries");
+    datafusion::physical_plan::collect(scan, ctx.task_ctx())
+        .await
+        .expect("the scan runs")
+        .iter()
+        .flat_map(|rows: &RecordBatch| {
+            rows.column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
+/// Rows a client writes are not the source's: the table answers with them, and
+/// replicas still wait for the load itself.
+#[tokio::test(start_paused = true)]
+async fn a_direct_write_is_served_and_not_recorded_as_the_initial_load() {
+    let (_writes, writes) = tokio::sync::watch::channel(true);
+    let (table, initial_load) = writer_table(1, writes).await;
+    assert!(!table.refresher().initial_load_completed());
+    assert_eq!(write_directly(&table).await, 1);
+    assert_eq!(served(&table).await, vec![5000]);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(*initial_load.began.borrow(), 0);
+
+    table.refresher().set_initial_load_completed(true);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(initial_load.recorded().as_deref(), Some("loaded"));
+}
+
+/// The writes to a dataset with no source are its load.
+#[tokio::test(start_paused = true)]
+async fn a_write_to_a_dataset_with_no_source_is_recorded() {
+    let (_writes, writes) = tokio::sync::watch::channel(true);
+    let (mut builder, initial_load) = writer_table_builder(1, writes);
+    builder.source_reads_no_rows();
+    let table = builder.build().await.expect("table");
+    assert_eq!(write_directly(&table).await, 1);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(initial_load.recorded().as_deref(), Some("loaded"));
+}
+
+/// Nor does the table record it as it closes.
+#[tokio::test(start_paused = true)]
+async fn a_table_that_closes_after_only_a_direct_write_records_nothing() {
+    let (_writes, writes) = tokio::sync::watch::channel(true);
+    let (table, initial_load) = writer_table(1, writes).await;
+    assert_eq!(write_directly(&table).await, 1);
+    let closing = tokio::time::Instant::now();
+    table.drain_changes().await.expect("the table closes");
+    assert_eq!(closing.elapsed(), Duration::ZERO);
+    assert_eq!(initial_load.recorded(), None);
+}
+
+/// A table that replaces another after a change of writer serves what that one did,
+/// and records an initial load only if that one had completed it.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_table_records_only_a_completed_initial_load() {
+    for loaded in [true, false] {
+        let (_writes, writes) = tokio::sync::watch::channel(true);
+        let (previous, _) = writer_table(1, writes.clone()).await;
+        let (next, initial_load) = writer_table(1, writes).await;
+        assert!(!next.refresher().continue_from(&previous.refresher()));
+        assert_eq!(write_directly(&previous).await, 1);
+        previous.refresher().set_initial_load_completed(loaded);
+        assert!(next.refresher().continue_from(&previous.refresher()));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(
+            initial_load.recorded().as_deref(),
+            loaded.then_some("loaded")
+        );
+    }
 }

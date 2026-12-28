@@ -6955,7 +6955,7 @@ mod tests {
             let lost =
                 cdc::build_history_unavailable_envelope(&schema).expect("rebuild signal builds");
             let next = make_tracked_envelope(1, Arc::clone(&log), true);
-            let loaded = Arc::new(AtomicBool::new(false));
+            let loaded = Arc::new(watch::Sender::new(false));
             run_changes_stream(
                 &task,
                 make_changes_stream(vec![Ok(lost), Ok(next)]),
@@ -6965,7 +6965,7 @@ mod tests {
             .await
             .expect("the consumer stops without failing the refresh task");
             assert_eq!(log.ids().await, Vec::<i32>::new(), "shutdown: {shutdown}");
-            assert!(!loaded.load(AtomicOrdering::SeqCst), "shutdown: {shutdown}");
+            assert!(!*loaded.borrow(), "shutdown: {shutdown}");
         }
     }
 
@@ -8669,7 +8669,7 @@ mod tests {
                     tokio_stream::wrappers::ReceiverStream::new(source).boxed(),
                     None,
                     Some(completion),
-                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(watch::Sender::new(true)),
                 )
                 .await
             });

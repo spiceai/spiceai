@@ -3222,9 +3222,8 @@ impl Runtime {
             // it resumes. One that has not loaded is not ready until its own
             // load completes, which publishes `Ready`: the flag is set before
             // that status, so reading it after this status cannot lose it.
-            if self.registered_acceleration_loaded(&ds.name).await {
-                refresher.set_initial_load_completed(true);
-            } else {
+            let registered = self.registered_refresher(&ds.name).await;
+            if !registered.is_some_and(|registered| refresher.continue_from(&registered)) {
                 self.status
                     .update_dataset(&ds.name, status::ComponentStatus::Refreshing);
             }
@@ -3299,21 +3298,21 @@ impl Runtime {
         Some(engine.hand_over_to_next_table(ds, &accelerated.get_accelerator()))
     }
 
-    /// Whether the acceleration registered for `dataset` has completed its
-    /// initial load, so its scans are answered rather than refused.
-    async fn registered_acceleration_loaded(&self, dataset: &TableReference) -> bool {
-        let Ok(table) = self
+    /// The refresher of the acceleration registered for `dataset`.
+    async fn registered_refresher(
+        &self,
+        dataset: &TableReference,
+    ) -> Option<Arc<runtime_table::accelerated::refresh::Refresher>> {
+        let table = self
             .df
             .get_accelerated_table_provider(&dataset.to_string())
             .await
-        else {
-            return false;
-        };
+            .ok()?;
         spice_table::find_layer::<runtime_table::accelerated::AcceleratedTable>(
             table.as_ref(),
             spice_table::LayerWalk::Read,
         )
-        .is_some_and(|accelerated| accelerated.refresher().initial_load_completed())
+        .map(|accelerated| accelerated.refresher())
     }
 
     /// Resolve a deferral schema for `ds` without contacting the
