@@ -2148,6 +2148,12 @@ mod tests {
         name.starts_with("cayenne_") && name != CAYENNE_JSON_KEY_REWRITE
     }
 
+    const CAYENNE_PROVEN_CONJUNCT_REMOVAL: &str = "CayenneProvenConjunctRemoval";
+
+    fn is_selectable_cayenne_physical_rule(name: &str) -> bool {
+        name.starts_with("Cayenne") && name != CAYENNE_PROVEN_CONJUNCT_REMOVAL
+    }
+
     use arrow::datatypes::{DataType, Field, Schema};
     use cayenne::logical_optimizer::PROPAGATED_FILTER_ALIAS_PREFIX;
     use cayenne::optimizer_rules::CayenneOptimizerConfig;
@@ -4402,7 +4408,7 @@ mod tests {
             .physical_optimizers()
             .iter()
             .map(|r| r.name())
-            .filter(|name| name.starts_with("Cayenne"))
+            .filter(|name| is_selectable_cayenne_physical_rule(name))
             .collect();
 
         assert_eq!(
@@ -4536,8 +4542,15 @@ mod tests {
             !state
                 .physical_optimizers()
                 .iter()
-                .any(|r| r.name().starts_with("Cayenne")),
+                .any(|r| is_selectable_cayenne_physical_rule(r.name())),
             "No Cayenne physical optimizer rules should be registered when rule selection is none"
+        );
+        assert!(
+            state
+                .physical_optimizers()
+                .iter()
+                .any(|r| r.name() == CAYENNE_PROVEN_CONJUNCT_REMOVAL),
+            "The Cayenne engine installs the proven conjunct removal whatever rules are selected"
         );
     }
 
@@ -5246,7 +5259,7 @@ mod tests {
             .physical_optimizers()
             .iter()
             .map(|rule| rule.name().to_string())
-            .filter(|rule_name| rule_name.starts_with("Cayenne"))
+            .filter(|rule_name| is_selectable_cayenne_physical_rule(rule_name))
             .collect();
 
         (logical_rule_names, physical_rule_names)
