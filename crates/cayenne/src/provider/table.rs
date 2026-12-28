@@ -31,7 +31,9 @@ limitations under the License.
 //! - the **seq-prefix bake** planner and the in-process compaction runner;
 //! - maintained-aggregate state (`maintained_aggregates`) and the per-table memory account.
 
+mod handed_out_merges;
 mod native_fts_demo;
+pub use handed_out_merges::MergeCommitOutcome;
 pub use native_fts_demo::TextQueryHold;
 
 use super::column_stats::{ColumnStatsAccumulator, RowCountUpdate};
@@ -57,6 +59,7 @@ use super::maintenance::{
 };
 use super::maintenance_metrics::{
     self, CompactionKind, CompactionOutcome, CompactionTrigger, MaintenanceOp, MaintenanceOutcome,
+    RanOn,
 };
 use super::manifest::{ManifestSequenceTag, SeqPrefixPlan};
 use super::mutation_writer::AppendMutationWriter;
@@ -5386,6 +5389,8 @@ pub struct CayenneTableProvider {
     /// Runs claimed by in-flight subset merges, which keeps concurrent merges
     /// on disjoint inputs. See [`ProtectedMergeClaims`].
     protected_merge_claims: Arc<ParkingMutex<ProtectedMergeClaims>>,
+    /// The merges other instances run for this table's writer.
+    handed_out_merges: Arc<ParkingMutex<handed_out_merges::HandedOutMerges>>,
     /// Coalescing state of write-driven compaction — one of
     /// [`COALESCED_TASK_IDLE`], [`COALESCED_TASK_RUNNING`],
     /// [`COALESCED_TASK_RUNNING_DIRTY`] — so a high-ingest table does not spawn
@@ -19211,6 +19216,7 @@ impl CayenneTableProvider {
             compaction_lock: Arc::default(),
             cold_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
             protected_merge_claims: Arc::new(ParkingMutex::new(ProtectedMergeClaims::default())),
+            handed_out_merges: Arc::default(),
             post_write_compaction_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
             maintenance_ticks_running: Arc::new(AtomicUsize::new(0)),
             maintenance_runtime: tokio::runtime::Handle::try_current().ok(),
@@ -22348,6 +22354,7 @@ impl CayenneTableProvider {
             compaction_lock: Arc::clone(&self.compaction_lock),
             cold_merge_lock: Arc::clone(&self.cold_merge_lock),
             protected_merge_claims: Arc::clone(&self.protected_merge_claims),
+            handed_out_merges: Arc::clone(&self.handed_out_merges),
             post_write_compaction_state: Arc::clone(&self.post_write_compaction_state),
             maintenance_ticks_running: Arc::clone(&self.maintenance_ticks_running),
             maintenance_runtime: self.maintenance_runtime.clone(),
@@ -33935,13 +33942,12 @@ impl CayenneTableProvider {
 
         self.schedule_old_snapshot_cleanup();
 
-        telemetry::cayenne::track_compaction_duration(
+        maintenance_metrics::track_compaction_duration(
+            &self.table_metadata.table_name,
+            CompactionKind::SubsetCurrent,
+            RanOn::Writer,
             pass_start.elapsed(),
-            &[
-                telemetry::KeyValue::new("table", self.table_metadata.table_name.clone()),
-                telemetry::KeyValue::new("kind", "subset_current"),
-                telemetry::KeyValue::new("result", "completed"),
-            ],
+            true,
         );
         tracing::info!(
             target: "cayenne::compaction",
@@ -34454,13 +34460,12 @@ impl CayenneTableProvider {
         }
         self.schedule_old_snapshot_cleanup();
 
-        telemetry::cayenne::track_compaction_duration(
+        maintenance_metrics::track_compaction_duration(
+            &self.table_metadata.table_name,
+            CompactionKind::SubsetCurrent,
+            RanOn::Writer,
             pass_start.elapsed(),
-            &[
-                telemetry::KeyValue::new("table", self.table_metadata.table_name.clone()),
-                telemetry::KeyValue::new("kind", "subset_current"),
-                telemetry::KeyValue::new("result", "completed"),
-            ],
+            true,
         );
         tracing::info!(
             target: "cayenne::compaction",
@@ -40333,18 +40338,12 @@ impl CayenneTableProvider {
             self.context.set_key_deletion_vector_files(0);
         }
         let table = self.table_metadata.table_name.clone();
-        let result_label = if result.is_ok() {
-            "completed"
-        } else {
-            "failed"
-        };
-        telemetry::cayenne::track_compaction_duration(
+        maintenance_metrics::track_compaction_duration(
+            &self.table_metadata.table_name,
+            CompactionKind::Full,
+            RanOn::Writer,
             pass_start.elapsed(),
-            &[
-                telemetry::KeyValue::new("table", table.clone()),
-                telemetry::KeyValue::new("kind", "full"),
-                telemetry::KeyValue::new("result", result_label),
-            ],
+            result.is_ok(),
         );
         // Only the two outcomes this wrapper can actually distinguish. `Ok(false)`
         // covers materially different exits — an empty source, a protected-set
@@ -42416,18 +42415,12 @@ impl CayenneTableProvider {
         let result = self.promote_warm_to_cold_inner().await;
         if matches!(result, Ok(true) | Err(_)) {
             let table = self.table_metadata.table_name.clone();
-            let result_label = if result.is_ok() {
-                "completed"
-            } else {
-                "failed"
-            };
-            telemetry::cayenne::track_compaction_duration(
+            maintenance_metrics::track_compaction_duration(
+                &self.table_metadata.table_name,
+                CompactionKind::Datalake,
+                RanOn::Writer,
                 pass_start.elapsed(),
-                &[
-                    telemetry::KeyValue::new("table", table.clone()),
-                    telemetry::KeyValue::new("kind", "datalake"),
-                    telemetry::KeyValue::new("result", result_label),
-                ],
+                result.is_ok(),
             );
             maintenance_metrics::track_compaction(
                 table.as_str(),
@@ -43085,12 +43078,11 @@ impl CayenneTableProvider {
         // the shared cross-kind `cayenne_compaction_merged_bytes` metric —
         // "merged bytes" is that family's name for a pass's written output. The
         // datalake-specific vocabulary lives in the trace fields below.
-        telemetry::cayenne::track_compaction_merged_bytes(
+        maintenance_metrics::track_compaction_merged_bytes(
+            &self.table_metadata.table_name,
+            CompactionKind::Datalake,
+            RanOn::Writer,
             written_bytes,
-            &[
-                telemetry::KeyValue::new("table", self.table_metadata.table_name.clone()),
-                telemetry::KeyValue::new("kind", "datalake"),
-            ],
         );
 
         // Trace fields come in three pairs: input (warm_files/warm_bytes),
@@ -43609,18 +43601,12 @@ impl CayenneTableProvider {
         // count matches the merged-bytes count emitted on a committed merge.
         if matches!(result, Ok(true) | Err(_)) {
             let table = self.table_metadata.table_name.clone();
-            let result_label = if result.is_ok() {
-                "completed"
-            } else {
-                "failed"
-            };
-            telemetry::cayenne::track_compaction_duration(
+            maintenance_metrics::track_compaction_duration(
+                &self.table_metadata.table_name,
+                CompactionKind::ProtectedSubset,
+                RanOn::Writer,
                 pass_start.elapsed(),
-                &[
-                    telemetry::KeyValue::new("table", table.clone()),
-                    telemetry::KeyValue::new("kind", "subset"),
-                    telemetry::KeyValue::new("result", result_label),
-                ],
+                result.is_ok(),
             );
             maintenance_metrics::track_compaction(
                 table.as_str(),
@@ -44735,12 +44721,11 @@ impl CayenneTableProvider {
                 total_input_bytes
             }
         };
-        telemetry::cayenne::track_compaction_merged_bytes(
+        maintenance_metrics::track_compaction_merged_bytes(
+            &self.table_metadata.table_name,
+            CompactionKind::ProtectedSubset,
+            RanOn::Writer,
             merged_output_bytes,
-            &[
-                telemetry::KeyValue::new("table", self.table_metadata.table_name.clone()),
-                telemetry::KeyValue::new("kind", "subset"),
-            ],
         );
 
         // The publication is complete in BOTH the catalog and this provider's
@@ -44994,18 +44979,12 @@ impl CayenneTableProvider {
         // `declined_*` outcomes by the body.
         if matches!(result, Ok(true) | Err(_)) {
             let table = self.table_metadata.table_name.clone();
-            let result_label = if result.is_ok() {
-                "completed"
-            } else {
-                "failed"
-            };
-            telemetry::cayenne::track_compaction_duration(
+            maintenance_metrics::track_compaction_duration(
+                &self.table_metadata.table_name,
+                CompactionKind::Bake,
+                RanOn::Writer,
                 pass_start.elapsed(),
-                &[
-                    telemetry::KeyValue::new("table", table.clone()),
-                    telemetry::KeyValue::new("kind", "bake"),
-                    telemetry::KeyValue::new("result", result_label),
-                ],
+                result.is_ok(),
             );
             maintenance_metrics::track_compaction(
                 table.as_str(),
@@ -45870,12 +45849,11 @@ impl CayenneTableProvider {
                     )
                 });
         let written_bytes = merged_output_bytes.saturating_sub(bytes_kept);
-        telemetry::cayenne::track_compaction_merged_bytes(
+        maintenance_metrics::track_compaction_merged_bytes(
+            &self.table_metadata.table_name,
+            CompactionKind::Bake,
+            RanOn::Writer,
             written_bytes,
-            &[
-                telemetry::KeyValue::new("table", self.table_metadata.table_name.clone()),
-                telemetry::KeyValue::new("kind", "bake"),
-            ],
         );
         tracing::debug!(
             target: "cayenne::compaction",
@@ -70402,6 +70380,14 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
             return Ok(baked || compaction_ran);
         }
 
+        if self.leaves_merge_to_other_instances() {
+            tracing::trace!(
+                target: "cayenne::compaction",
+                table = self.table_metadata.table_name.as_str(),
+                "Leaving a protected-snapshot merge to an instance that asks for one"
+            );
+            return Ok(baked || compaction_ran);
+        }
         let leveled = self
             .compact_protected_snapshots_subset(usize::MAX)
             .await

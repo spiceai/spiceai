@@ -204,6 +204,8 @@ limitations under the License.
 //! maintained aggregates, unless the record also holds a batch of files,
 //! whose rows are not fed and leave them stale.
 
+pub(crate) mod merged_snapshot;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1483,6 +1485,81 @@ struct DictionaryColumnRecord {
     max_values: u64,
 }
 
+impl From<StagedFile> for StagedFileRecord {
+    fn from(file: StagedFile) -> Self {
+        Self {
+            name: file.name,
+            size: file.size,
+            e_tag: file.e_tag,
+            statistics: file.statistics.map(|statistics| RecordedStatisticsRecord {
+                rows: statistics.rows,
+                blob: statistics.blob,
+                schema: statistics.schema,
+                dictionary_columns: statistics.dictionary_columns.map(|columns| {
+                    DictionaryColumnsRecord {
+                        columns: columns
+                            .into_iter()
+                            .map(|column| DictionaryColumnRecord {
+                                name: column.name,
+                                max_values: column.max_values,
+                            })
+                            .collect(),
+                    }
+                }),
+            }),
+            partition_values: file
+                .partition_values
+                .map(|values| PartitionValuesRecord { values }),
+        }
+    }
+}
+
+impl From<StagedFileRecord> for StagedFile {
+    fn from(file: StagedFileRecord) -> Self {
+        Self {
+            name: file.name,
+            size: file.size,
+            e_tag: file.e_tag,
+            statistics: file.statistics.map(|statistics| RecordedFileStatistics {
+                rows: statistics.rows,
+                blob: statistics.blob,
+                schema: statistics.schema,
+                dictionary_columns: statistics.dictionary_columns.map(|record| {
+                    record
+                        .columns
+                        .into_iter()
+                        .map(|column| DictionaryColumn {
+                            name: column.name,
+                            max_values: column.max_values,
+                        })
+                        .collect()
+                }),
+            }),
+            partition_values: file.partition_values.map(|record| record.values),
+        }
+    }
+}
+
+impl From<PartitionSpecField> for PartitionSpecFieldRecord {
+    fn from(field: PartitionSpecField) -> Self {
+        Self {
+            name: field.name,
+            expression: field.expression,
+            column: field.column,
+        }
+    }
+}
+
+impl From<PartitionSpecFieldRecord> for PartitionSpecField {
+    fn from(field: PartitionSpecFieldRecord) -> Self {
+        Self {
+            name: field.name,
+            expression: field.expression,
+            column: field.column,
+        }
+    }
+}
+
 impl StagedBatch {
     /// The batch as bytes for the publisher, which reads it back with
     /// [`Self::decode`]. Encoding hands the batch off: the stager no longer
@@ -1504,44 +1581,14 @@ impl StagedBatch {
         StagedBatchRecord {
             format: STAGED_BATCH_FORMAT,
             write_key,
-            files: files
-                .into_iter()
-                .map(|file| StagedFileRecord {
-                    name: file.name,
-                    size: file.size,
-                    e_tag: file.e_tag,
-                    statistics: file.statistics.map(|statistics| RecordedStatisticsRecord {
-                        rows: statistics.rows,
-                        blob: statistics.blob,
-                        schema: statistics.schema,
-                        dictionary_columns: statistics.dictionary_columns.map(|columns| {
-                            DictionaryColumnsRecord {
-                                columns: columns
-                                    .into_iter()
-                                    .map(|column| DictionaryColumnRecord {
-                                        name: column.name,
-                                        max_values: column.max_values,
-                                    })
-                                    .collect(),
-                            }
-                        }),
-                    }),
-                    partition_values: file
-                        .partition_values
-                        .map(|values| PartitionValuesRecord { values }),
-                })
-                .collect(),
+            files: files.into_iter().map(StagedFileRecord::from).collect(),
             rows,
             ndv_sketches,
             slice: id.slice,
             number: id.number,
             partition_spec: partition_spec
                 .into_iter()
-                .map(|field| PartitionSpecFieldRecord {
-                    name: field.name,
-                    expression: field.expression,
-                    column: field.column,
-                })
+                .map(PartitionSpecFieldRecord::from)
                 .collect(),
             written_not_before_ms,
             inline: inline.map(|rows| StagedRowsRecord {
@@ -1581,41 +1628,13 @@ impl StagedBatch {
                 number: record.number,
             },
             write_key: record.write_key,
-            files: record
-                .files
-                .into_iter()
-                .map(|file| StagedFile {
-                    name: file.name,
-                    size: file.size,
-                    e_tag: file.e_tag,
-                    statistics: file.statistics.map(|statistics| RecordedFileStatistics {
-                        rows: statistics.rows,
-                        blob: statistics.blob,
-                        schema: statistics.schema,
-                        dictionary_columns: statistics.dictionary_columns.map(|record| {
-                            record
-                                .columns
-                                .into_iter()
-                                .map(|column| DictionaryColumn {
-                                    name: column.name,
-                                    max_values: column.max_values,
-                                })
-                                .collect()
-                        }),
-                    }),
-                    partition_values: file.partition_values.map(|record| record.values),
-                })
-                .collect(),
+            files: record.files.into_iter().map(StagedFile::from).collect(),
             rows: record.rows,
             ndv_sketches: record.ndv_sketches,
             partition_spec: record
                 .partition_spec
                 .into_iter()
-                .map(|field| PartitionSpecField {
-                    name: field.name,
-                    expression: field.expression,
-                    column: field.column,
-                })
+                .map(PartitionSpecField::from)
                 .collect(),
             written_not_before_ms: record.written_not_before_ms,
             inline: record.inline.map(|rows| StagedRows {
