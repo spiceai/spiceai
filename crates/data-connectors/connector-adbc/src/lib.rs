@@ -20,7 +20,7 @@ use adbc_driver_manager::ManagedDriver;
 use arrow::array::{Array, ArrayRef, LargeStringArray, StringArray};
 use async_trait::async_trait;
 use data_components::adbc_helpers::{
-    await_adbc_initialization, build_db_options, connection_secrets, driver_entrypoint,
+    PoolLimits, await_adbc_initialization, build_db_options, connection_secrets, driver_entrypoint,
     normalize_driver_option_key, scrub_connection_secrets,
 };
 use data_components::{FieldMetadata, metadata_enriched_table_provider};
@@ -64,11 +64,6 @@ pub enum Error {
 
     #[snafu(display("Missing required parameter: adbc_uri"))]
     MissingAdbcUri,
-
-    #[snafu(display(
-        "Invalid value for parameter '{name}': expected a positive integer, got '{value}'"
-    ))]
-    InvalidPoolParameter { name: String, value: String },
 
     #[snafu(display("Invalid value for parameter 'adbc_{name}': expected a non-empty string"))]
     InvalidEmptyParameter { name: String },
@@ -340,38 +335,18 @@ impl AdbcFactory {
             }
         })?;
 
-        let parse_pool_param = |name: &str| -> std::result::Result<Option<u32>, Error> {
-            match params.parameters.get(name).expose().ok() {
-                Some(v) => {
-                    let parsed = v.parse::<u32>().map_err(|_| Error::InvalidPoolParameter {
-                        name: name.to_string(),
-                        value: v.to_string(),
-                    })?;
-                    if parsed == 0 {
-                        return Err(Error::InvalidPoolParameter {
-                            name: name.to_string(),
-                            value: v.to_string(),
-                        });
-                    }
-                    Ok(Some(parsed))
-                }
-                None => Ok(None),
-            }
-        };
-
-        let pool_size = parse_pool_param("connection_pool_size").map_err(|e| {
-            DataConnectorError::InvalidConfigurationSourceOnly {
-                dataconnector: "adbc".to_string(),
-                connector_component: params.component.clone(),
-                source: Box::new(e),
-            }
-        })?;
-        let pool_min_idle = parse_pool_param("connection_pool_min_idle").map_err(|e| {
-            DataConnectorError::InvalidConfigurationSourceOnly {
-                dataconnector: "adbc".to_string(),
-                connector_component: params.component.clone(),
-                source: Box::new(e),
-            }
+        let pool_limits = PoolLimits::parse(
+            params.parameters.get("connection_pool_size").expose().ok(),
+            params
+                .parameters
+                .get("connection_pool_min_idle")
+                .expose()
+                .ok(),
+        )
+        .map_err(|e| DataConnectorError::InvalidConfigurationSourceOnly {
+            dataconnector: "adbc".to_string(),
+            connector_component: params.component.clone(),
+            source: Box::new(e),
         })?;
 
         let component = params.component.clone();
@@ -417,8 +392,8 @@ impl AdbcFactory {
             })?;
 
             let mut pool_builder = AdbcConnectionPoolBuilder::new(db)
-                .with_max_size(pool_size)
-                .with_min_idle(pool_min_idle)
+                .with_max_size(pool_limits.max_size)
+                .with_min_idle(pool_limits.min_idle)
                 .with_join_push_down(JoinPushDown::AllowedFor(join_context));
 
             if let Some(conn_opts) = conn_options {
