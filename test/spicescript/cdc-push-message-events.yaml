@@ -3,8 +3,9 @@ duration: 2s
 description: >
   Debezium posts a message event (`op: m`, from PostgreSQL's `pg_logical_emit_message`) in a request of its
   own. It changes no row, so `POST /v1/datasets/{name}/cdc` answers `200` with `applied: 0` and stores nothing.
-  Debezium Server stops after five refusals of one event, so a `400` here ends change capture. Rows pushed
-  before and after it are stored, alone and in one request with it. A body with no event is still refused.
+  Debezium Server stops after five refusals of one event, so a `400` here ends change capture. An Avro message
+  event does not stop the dataset from taking later pushes. Rows pushed before and after it are stored, alone
+  and in one request with it. A body with no event is still refused.
 spicepod:
   version: v1
   kind: Spicepod
@@ -61,6 +62,18 @@ steps:
     status: 200
     json:
     - { pointer: /applied, equals: 1 }
+# As Avro: null `before` and `after`, then `op`, a string of one byte.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers:
+      content-type: application/avro
+      x-avro-schema: '{"type": "record", "name": "Envelope", "fields": [{"name": "before", "type": ["null", {"type": "record", "name": "Value", "fields": [{"name": "id", "type": "long"}, {"name": "note", "type": "string"}]}]}, {"name": "after", "type": ["null", "Value"]}, {"name": "op", "type": "string"}]}'
+    body: "\0\0\x02m"
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 0 }
 - http:
     <<: *push
     body: '[]'

@@ -238,6 +238,7 @@ pub async fn avro_body_to_change_batch(
                 message: other.to_string(),
             },
         })?;
+    let events = decode::filter_row_events(events);
     decode::change_events_to_batch(table_schema, primary_keys, &events)
 }
 
@@ -759,6 +760,24 @@ mod tests {
     }
     use super::*;
     use apache_avro::{to_avro_datum, types::Record};
+
+    /// A message event changes no row, so none reaches the dataset, which has no such operation.
+    #[tokio::test]
+    async fn a_message_event_has_no_rows() {
+        let options = AvroDecodeOptions {
+            avro_schema_json: Some(
+                r#"{"type": "record", "name": "Envelope", "fields": [{"name": "op", "type": "string"}]}"#
+                    .to_string(),
+            ),
+            ..AvroDecodeOptions::default()
+        };
+        let table: SchemaRef = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        // The string `m`: its length as a zigzag varint, then its byte.
+        let batch = avro_body_to_change_batch(&table, &["id".to_string()], b"\x02m", &options)
+            .await
+            .expect("a message event decodes");
+        assert_eq!(batch.record.num_rows(), 0);
+    }
 
     #[tokio::test]
     async fn decodes_raw_avro_payload() {

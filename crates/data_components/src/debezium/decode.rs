@@ -103,7 +103,7 @@ pub fn parse_json_change_events(body: &[u8]) -> Result<Vec<ChangeEvent>> {
 
     // Prefer a single JSON value (object or array).
     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
-        return events_from_json_value(value);
+        return events_from_json_value(value).map(filter_row_events);
     }
 
     // Fall back to NDJSON.
@@ -136,16 +136,17 @@ fn events_from_json_value(value: serde_json::Value) -> Result<Vec<ChangeEvent>> 
             for item in items {
                 events.push(ChangeEvent::from_json_value(item).context(JsonParseSnafu)?);
             }
-            Ok(filter_row_events(events))
+            Ok(events)
         }
         other => {
             let event = ChangeEvent::from_json_value(other).context(JsonParseSnafu)?;
-            Ok(filter_row_events(vec![event]))
+            Ok(vec![event])
         }
     }
 }
 
-fn filter_row_events(events: Vec<ChangeEvent>) -> Vec<ChangeEvent> {
+/// The events that change a row: all but the message events (`m`).
+pub(super) fn filter_row_events(events: Vec<ChangeEvent>) -> Vec<ChangeEvent> {
     events
         .into_iter()
         .filter(|e| !matches!(e.payload.op, Op::Message))
