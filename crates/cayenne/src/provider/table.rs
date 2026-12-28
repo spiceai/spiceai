@@ -67,7 +67,7 @@ use super::on_conflict::{
     PkKeysetInvalidatingDeletionSink, PreparedInsertStream, PreparedOnConflictDeletionPublish,
     PreparedOnConflictDurablePayload, PreparedProtectedSnapshotUpdate, PreparedShardedInsertStream,
     ProtectedSnapshotScan, RowCountExactnessTaintingDeletionSink, RowKeyDeletionDelta,
-    ShardedApplyBatches, ShardedApplyResult, TombstoneActivation,
+    ShardedApplyBatches, ShardedApplyResult, StagedInlineTombstones, TombstoneActivation,
     pk_deletion_snapshot_for_strategy,
 };
 use super::pk_deletion_mode::{AutoDeletionMode, AutoKeyTableKind, PkDeletionMode, TableStorage};
@@ -4611,11 +4611,14 @@ pub struct CayenneTableProvider {
     /// (single-shard capture is atomic), which memory mode enforces. Shared across
     /// clones.
     structural_version: Arc<crate::provider::structural_version::StructuralVersion>,
-    /// Count of staged inline-conflict tombstones written with `published =
-    /// false` whose owning snapshot has not yet finalized (flipped the flag).
+    /// The staged inline-conflict tombstones written with `published = false`
+    /// whose owning snapshot has not yet finalized (flipped the flag). A recovery
+    /// in this process, which publishes them all, starts new counts; an upsert
+    /// staged before it lowers the counts it was counted in.
     ///
-    /// Incremented in `prepare_on_conflict_deletions_for_staged_snapshot` when a
-    /// tombstone is staged inert, decremented in
+    /// `pending` is incremented in
+    /// `prepare_on_conflict_deletions_for_staged_snapshot` when a tombstone is
+    /// staged inert, decremented in
     /// `publish_prepared_on_conflict_deletions` once it is durably published.
     /// The inline checkpoint (`checkpoint_inlined_data`) DEFERS while this is
     /// non-zero: a checkpoint flushes inline data to a file (NOT applying an
@@ -4625,13 +4628,7 @@ pub struct CayenneTableProvider {
     /// once the replacement publishes. Deferring is safe: the pressure stays
     /// high and the next inline insert reschedules the checkpoint, by which time
     /// the fast backgrounded finalize has published and decremented this.
-    pending_inline_tombstones: Arc<AtomicU64>,
-    /// How many of [`Self::pending_inline_tombstones`] no write will publish: each
-    /// one's upsert ended after its commit and before its publish. Opening the
-    /// table again, or a recovery in this process, publishes them. A recovery
-    /// starts a new count, so an upsert staged before it that ends later is not
-    /// counted.
-    abandoned_inline_tombstones: Arc<ArcSwap<AtomicU64>>,
+    staged_inline_tombstones: Arc<ArcSwap<StagedInlineTombstones>>,
     /// Serialized bytes held in `cayenne_inlined_delete` for this table.
     ///
     /// Tombstones are written for EVERY superseded PK — including one whose prior
@@ -4742,7 +4739,7 @@ pub struct CayenneTableProvider {
     /// epoch bump, so the cache rebuilds and applies it exactly when the
     /// replacement is in the listing.
     ///
-    /// Shared across writer clones (like `pending_inline_tombstones`).
+    /// Shared across writer clones (like `staged_inline_tombstones`).
     inlined_locally_published: Arc<ParkingMutex<HashSet<String>>>,
     /// Active inline tombstones whose replacement rows are not yet published in
     /// memory: a write into a new protected snapshot (a keyed CDC write at
@@ -10962,15 +10959,7 @@ impl CayenneTableProvider {
         &self.table_metadata.table_id
     }
 
-    pub(crate) fn restore_aborted_inline_tombstone_bookkeeping(
-        &self,
-        pending_inline_tombstone_owned: &mut bool,
-        pending_durable_flips: &mut Vec<String>,
-    ) {
-        if *pending_inline_tombstone_owned {
-            self.release_pending_inline_tombstone();
-            *pending_inline_tombstone_owned = false;
-        }
+    pub(crate) fn restore_aborted_tombstone_flips(&self, pending_durable_flips: &mut Vec<String>) {
         if !pending_durable_flips.is_empty() {
             let mut pending = self.pending_durable_tombstone_flips.lock();
             let mut restored = std::mem::take(pending_durable_flips);
@@ -18612,8 +18601,7 @@ impl CayenneTableProvider {
             structural_version: Arc::new(
                 crate::provider::structural_version::StructuralVersion::new(),
             ),
-            pending_inline_tombstones: Arc::new(AtomicU64::new(0)),
-            abandoned_inline_tombstones: Arc::new(ArcSwap::default()),
+            staged_inline_tombstones: Arc::new(ArcSwap::default()),
             inlined_tombstone_bytes: Arc::new(AtomicI64::new(
                 inlined_stats.tombstone_metastore_bytes(),
             )),
@@ -21742,8 +21730,7 @@ impl CayenneTableProvider {
             retired_releases: Arc::clone(&self.retired_releases),
             scan_input_version: Arc::clone(&self.scan_input_version),
             structural_version: Arc::clone(&self.structural_version),
-            pending_inline_tombstones: Arc::clone(&self.pending_inline_tombstones),
-            abandoned_inline_tombstones: Arc::clone(&self.abandoned_inline_tombstones),
+            staged_inline_tombstones: Arc::clone(&self.staged_inline_tombstones),
             inlined_tombstone_bytes: Arc::clone(&self.inlined_tombstone_bytes),
             published_inlined_seq: Arc::clone(&self.published_inlined_seq),
             inline_appends_in_flight: Arc::clone(&self.inline_appends_in_flight),
@@ -28415,13 +28402,15 @@ impl CayenneTableProvider {
         );
 
         // Tombstone bookkeeping that previously lived in `add_inlined_tombstone`:
-        // bump `pending_inline_tombstones` so the inline checkpoint defers for the
-        // staged window, plus the trace/telemetry for the write. Gated on the
+        // count it as pending so the inline checkpoint defers for the staged
+        // window, plus the trace/telemetry for the write. Gated on the
         // returned id (which is `Some` exactly when a tombstone row was written),
         // identical to the pre-fold `if id.is_some()` guard.
+        let mut counted_in = None;
         if let (Some(_), Some((delete_count, ipc_bytes))) = (&inlined_delete_id, tombstone_write) {
-            self.pending_inline_tombstones
-                .fetch_add(1, Ordering::AcqRel);
+            let counts = self.staged_inline_tombstones.load_full();
+            counts.pending.fetch_add(1, Ordering::AcqRel);
+            counted_in = Some(counts);
             self.record_inline_tombstone_written(
                 delete_count,
                 ipc_bytes,
@@ -28433,10 +28422,8 @@ impl CayenneTableProvider {
         Ok(PreparedOnConflictDeletionPublish {
             durable_payload,
             cleanup_armed: defer_catalog_commit,
-            pending_inline_tombstone_owned: defer_catalog_commit && inlined_delete_id.is_some(),
-            abandoned_inline_tombstones: inlined_delete_id
-                .is_some()
-                .then(|| self.abandoned_inline_tombstones.load_full()),
+            pending_inline_tombstone_owned: defer_catalog_commit && counted_in.is_some(),
+            counted_in,
             table: self.clone_for_write(),
             publish_as_protected_snapshot: !defer_catalog_commit,
             target_snapshot_id,
@@ -28670,8 +28657,8 @@ impl CayenneTableProvider {
         //     rebuild (the safety fallback), which still applies the tombstone via
         //     (1). The push happens-before the generation bump's `Release` store,
         //     so a scan observing the new generation also observes the delta.
-        //  4. Decrement `pending_inline_tombstones`. This is SAFE to do now even
-        //     though the durable flip is pending: the inline checkpoint that the
+        //  4. Lower the pending count. This is SAFE to do now even though the
+        //     durable flip is pending: the inline checkpoint that the
         //     counter gates (`checkpoint_inlined_data`) reads visible rows via
         //     `load_inlined_deletion_maps`, which now consults
         //     `inlined_locally_published`, so a checkpoint flush correctly EXCLUDES
@@ -28709,8 +28696,9 @@ impl CayenneTableProvider {
             // `inlined_locally_published` insert to any scan that loads the new
             // generation with `Acquire`.
             self.bump_inlined_generation();
-            prepared.abandoned_inline_tombstones = None;
-            self.release_pending_inline_tombstone();
+            if let Some(counts) = prepared.counted_in.take() {
+                self.release_pending_inline_tombstone(&counts);
+            }
         }
 
         // Threshold = the snapshot's OWN allocated `sequence_number` (reserved in
@@ -29276,8 +29264,8 @@ impl CayenneTableProvider {
             Ordering::Relaxed,
         );
         // Only for a tombstone that is already active. The staged path writes an
-        // unpublished one and has just raised `pending_inline_tombstones`, which
-        // the checkpoint defers on — arming here would spawn a task that can only
+        // unpublished one and has just raised the pending count, which the
+        // checkpoint defers on — arming here would spawn a task that can only
         // defer, so that path arms from `release_pending_inline_tombstone` once
         // its window closes.
         if published {
@@ -29324,20 +29312,16 @@ impl CayenneTableProvider {
     /// Close one staged inline-conflict tombstone's unpublished window, and arm
     /// the reclamation now that a checkpoint would no longer defer on it.
     ///
-    /// Every site that lowers `pending_inline_tombstones` must go through here:
+    /// Every site that lowers a pending count must go through here:
     /// the write-side arm is skipped for a staged tombstone precisely because the
     /// checkpoint defers inside this window, so the release is the seam that has
     /// to re-arm it.
-    fn release_pending_inline_tombstone(&self) {
+    pub(crate) fn release_pending_inline_tombstone(&self, counts: &StagedInlineTombstones) {
         // `fetch_sub` returns the PREVIOUS value, so this arms only on the
         // release that empties the window. An earlier release still leaves a
         // staged tombstone in flight, and a pass spawned then could only defer on
         // it — burning the coalescing slot to do nothing.
-        if self
-            .pending_inline_tombstones
-            .fetch_sub(1, Ordering::AcqRel)
-            == 1
-        {
+        if counts.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.arm_inline_tombstone_reclaim();
         }
     }
@@ -45933,7 +45917,7 @@ impl CayenneTableProvider {
     /// newer version that no longer matches `retention_sql`.
     ///
     /// `None` when an update ended unpublished and left a tombstone pending
-    /// ([`Self::abandoned_inline_tombstones`]). The wait keeps new appends out, so it
+    /// ([`StagedInlineTombstones::abandoned`]). The wait keeps new appends out, so it
     /// ends as soon as that is so, instead of at the drain timeout.
     ///
     /// # Errors
@@ -45946,8 +45930,9 @@ impl CayenneTableProvider {
         }
         let abandoned = async {
             while self
-                .abandoned_inline_tombstones
+                .staged_inline_tombstones
                 .load()
+                .abandoned
                 .load(Ordering::Acquire)
                 == 0
             {
@@ -49322,8 +49307,7 @@ impl CayenneTableProvider {
                 .lock()
                 .extend(recovered_inline_tombstone_ids);
             self.pending_tombstone_deltas.lock().drain_through(u64::MAX);
-            self.abandoned_inline_tombstones.store(Arc::default());
-            self.pending_inline_tombstones.store(0, Ordering::Release);
+            self.staged_inline_tombstones.store(Arc::default());
             self.bump_inlined_structural_epoch();
             self.arm_inline_tombstone_reclaim();
         }
@@ -51080,7 +51064,7 @@ impl CayenneTableProvider {
     /// at once when a scope that may still write holds a change, or a staged
     /// tombstone is unpublished: the flush defers then, as before.
     async fn wait_for_sealed_publishes(&self) {
-        if self.pending_inline_tombstones.load(Ordering::Acquire) > 0 {
+        if self.pending_inline_tombstones() > 0 {
             return;
         }
         let mut scopes = self.held_publishes.subscribe();
@@ -51126,11 +51110,19 @@ impl CayenneTableProvider {
         self.held_publishes.borrow().publishes > 0
     }
 
+    /// How many staged inline tombstones wait for their publish.
+    fn pending_inline_tombstones(&self) -> u64 {
+        self.staged_inline_tombstones
+            .load()
+            .pending
+            .load(Ordering::Acquire)
+    }
+
     /// Whether a change is committed or buffered but not yet published: a staged
     /// write's tombstone, or a write waiting for its record's commit.
     /// Maintenance that rewrites the inline corpus defers meanwhile.
     pub(crate) fn inline_changes_unpublished(&self) -> bool {
-        self.pending_inline_tombstones.load(Ordering::Acquire) > 0 || self.has_held_publishes()
+        self.pending_inline_tombstones() > 0 || self.has_held_publishes()
     }
 
     /// [`Self::inline_changes_unpublished`], leaving out the changes of the
@@ -51140,8 +51132,7 @@ impl CayenneTableProvider {
         let scope = crate::catalog::same_record_scope_id();
         let scopes = self.held_publishes.borrow();
         let own_tombstones = scopes.tombstones_of(scope);
-        self.pending_inline_tombstones.load(Ordering::Acquire) > own_tombstones
-            || scopes.publishes_of_others(scope) > 0
+        self.pending_inline_tombstones() > own_tombstones || scopes.publishes_of_others(scope) > 0
     }
 
     /// Whether an append staged by another scope (or by a write outside every
@@ -60907,7 +60898,7 @@ impl CayenneTableProvider {
         // `write_lock` held, which stops scopes from writing more, does it see
         // them seal and wait for them to publish
         // ([`Self::wait_for_sealed_publishes`]).
-        if self.pending_inline_tombstones.load(Ordering::Acquire) > 0 {
+        if self.pending_inline_tombstones() > 0 {
             return Ok(false);
         }
         if self.inline_tombstone_reclaim_due() || self.inline_stored_count_reads_behind() {
@@ -103518,7 +103509,9 @@ mod tests {
 
         // Stage A of a staged upsert: a tombstone is written but not yet published.
         provider
-            .pending_inline_tombstones
+            .staged_inline_tombstones
+            .load()
+            .pending
             .fetch_add(1, Ordering::Release);
 
         let outcome = provider
@@ -103576,7 +103569,9 @@ mod tests {
 
         // Stage B publishes; the next pass must proceed and delete the matching rows.
         provider
-            .pending_inline_tombstones
+            .staged_inline_tombstones
+            .load()
+            .pending
             .fetch_sub(1, Ordering::Release);
         provider
             .apply_retention_filters()
@@ -117962,7 +117957,7 @@ mod tests {
             "precondition: the upsert staged a snapshot to publish later"
         );
         assert!(
-            provider.pending_inline_tombstones.load(Ordering::Acquire) > 0,
+            provider.pending_inline_tombstones() > 0,
             "precondition: the upsert staged an unpublished tombstone for key 7's inline row"
         );
 

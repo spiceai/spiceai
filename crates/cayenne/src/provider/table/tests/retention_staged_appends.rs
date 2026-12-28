@@ -153,6 +153,16 @@ impl Table {
     }
 }
 
+/// What the partition coordinator does, under `write_lock`, once a commit that
+/// reported an error turns out to have committed.
+async fn recover(provider: &CayenneTableProvider) {
+    let recovered = async {
+        provider.ensure_no_incomplete_write().await?;
+        provider.publish_recovered_protected_snapshots().await
+    };
+    recovered.await.expect("recover the committed update");
+}
+
 /// The rows [`Table::stage_update`] writes for `ids`.
 fn updated(ids: &[i64]) -> Vec<(i64, i64)> {
     ids.iter().map(|id| (*id, id + 60)).collect()
@@ -302,37 +312,71 @@ async fn a_retention_pass_runs_after_an_update_of_an_inline_row_is_rolled_back()
     assert_eq!(table.rows().await, [(2, 60)]);
 }
 
-/// A recovery in this process publishes the tombstones of updates that ended
-/// unpublished, so a pass runs after it, whether the update ends before the
-/// recovery or after it.
+/// A recovery in this process publishes the tombstone of an update, so a pass
+/// runs after it: whether the update ends unpublished before the recovery or after
+/// it, or publishes after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_retention_pass_runs_after_a_recovery_publishes_the_tombstone() {
-    for ends_first in [true, false] {
-        let name = "retention_recovered_tombstone";
-        let table = Table::seeded(name, false, true).await;
-        let _held = table.hold_maintenance();
+    for (ends_first, publishes) in [(true, false), (false, false), (false, true)] {
+        let case = format!("ends first: {ends_first}, publishes: {publishes}");
+        let mut table = Table::seeded("retention_recovered_tombstone", false, true).await;
+        let held = table.hold_maintenance();
         let mut staged = Some(table.stage_update(&[1, 4]).await);
+        assert!(
+            table.provider.inline_changes_unpublished(),
+            "premise: the update staged a tombstone of the inline row"
+        );
         if ends_first {
             staged = None;
         }
         let writer = table.provider.write_lock().lock().await;
-        table
-            .provider
-            .publish_recovered_protected_snapshots()
-            .await
-            .expect("recover the committed update");
+        recover(&table.provider).await;
         drop(writer);
-        drop(staged);
-        assert!(
-            !table.provider.inline_changes_unpublished(),
-            "premise: the recovery published the tombstone"
-        );
-        let pass = table.provider.apply_retention_filters().await;
-        assert!(
-            matches!(pass, Ok(RetentionPass::Deleted(_))),
-            "ends first: {ends_first}, {pass:?}"
-        );
+        match staged {
+            Some(staged) if publishes => {
+                staged.finish().await.expect("the update publishes");
+            }
+            unpublished => drop(unpublished),
+        }
+        assert!(!table.provider.inline_changes_unpublished(), "{case}");
+        let pass = tokio::time::timeout(PASS_TIMEOUT, table.provider.apply_retention_filters())
+            .await
+            .expect("the pass has nothing to wait for")
+            .expect("the pass runs");
+        assert_eq!(pass, RetentionPass::Deleted(2), "{case}");
+        drop(held);
+        table.reopen().await;
+        assert_eq!(table.rows().await, [(1, 61), (2, 60), (4, 64)], "{case}");
     }
+}
+
+/// A recovery replaces the counts while a pass waits for the update in them. The
+/// update then ends unpublished, which the new counts do not hold, so the pass
+/// runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retention_pass_goes_on_after_a_recovery_during_its_wait() {
+    let mut table = Table::seeded("retention_recovery_in_wait", false, true).await;
+    let held = table.hold_maintenance();
+    let staged = table.stage_update(&[1, 4]).await;
+    let provider = Arc::clone(&table.provider);
+    let pass = table
+        .retention_pass_during(async move {
+            let _writer = provider.write_lock().lock().await;
+            assert!(
+                provider.append_admission_held_exclusively(),
+                "the pass waits for the update"
+            );
+            recover(&provider).await;
+            drop(staged);
+            // The pass looks at the counts every 10 ms, and needs the write lock
+            // to run.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        })
+        .await;
+    assert_eq!(pass, RetentionPass::Deleted(2));
+    drop(held);
+    table.reopen().await;
+    assert_eq!(table.rows().await, [(1, 61), (2, 60), (4, 64)]);
 }
 
 /// An update that publishes after the pass has deleted its rows, and before the

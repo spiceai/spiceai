@@ -58,15 +58,25 @@ use super::table::{
     record_cayenne_write_phase,
 };
 
+/// Counts of a table's staged inline tombstones.
+#[derive(Default)]
+pub(crate) struct StagedInlineTombstones {
+    /// Those not yet published.
+    pub(crate) pending: AtomicU64,
+    /// Those of `pending` that no write will publish: each one's upsert ended
+    /// after its commit and before its publish. Opening the table again, or a
+    /// recovery in this process, publishes them.
+    pub(crate) abandoned: AtomicU64,
+}
+
 /// Prepared deletion metadata and process-local visibility state for a staged upsert.
 pub struct PreparedOnConflictDeletionPublish {
     pub(crate) durable_payload: Option<PreparedOnConflictDurablePayload>,
     pub(crate) cleanup_armed: bool,
     pub(crate) pending_inline_tombstone_owned: bool,
-    /// The table's `abandoned_inline_tombstones` while this value's inline
-    /// tombstone counts as pending: from its staging until the publish or a
-    /// rollback, which clear this before they lower the pending count.
-    pub(crate) abandoned_inline_tombstones: Option<Arc<AtomicU64>>,
+    /// The counts that hold this value's inline tombstone as pending, from its
+    /// staging until the publish or a rollback, which lower them.
+    pub(crate) counted_in: Option<Arc<StagedInlineTombstones>>,
     pub(crate) table: CayenneTableProvider,
     pub(crate) publish_as_protected_snapshot: bool,
     pub(crate) target_snapshot_id: String,
@@ -192,20 +202,14 @@ impl PreparedOnConflictDeletionPublish {
     }
 
     fn roll_back_bookkeeping(&mut self) {
-        if self.pending_inline_tombstone_owned {
-            self.abandoned_inline_tombstones = None;
+        if std::mem::take(&mut self.pending_inline_tombstone_owned)
+            && let Some(counts) = self.counted_in.take()
+        {
+            self.table.release_pending_inline_tombstone(&counts);
         }
         if let Some(payload) = self.durable_payload.as_mut() {
-            self.table.restore_aborted_inline_tombstone_bookkeeping(
-                &mut self.pending_inline_tombstone_owned,
-                &mut payload.pending_durable_flips,
-            );
-        } else {
-            let mut no_pending_flips = Vec::new();
-            self.table.restore_aborted_inline_tombstone_bookkeeping(
-                &mut self.pending_inline_tombstone_owned,
-                &mut no_pending_flips,
-            );
+            self.table
+                .restore_aborted_tombstone_flips(&mut payload.pending_durable_flips);
         }
     }
 
@@ -237,8 +241,8 @@ impl Drop for PreparedOnConflictDeletionPublish {
         if self.cleanup_armed {
             self.roll_back_bookkeeping();
         }
-        if let Some(abandoned) = self.abandoned_inline_tombstones.take() {
-            abandoned.fetch_add(1, Ordering::Release);
+        if let Some(counts) = self.counted_in.take() {
+            counts.abandoned.fetch_add(1, Ordering::Release);
         }
         if !self.cleanup_armed {
             return;
