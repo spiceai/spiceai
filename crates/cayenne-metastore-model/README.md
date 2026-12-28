@@ -750,10 +750,11 @@ guards. It has four files at the start, two workers and two hand-outs. `bound` i
 the number of disturbances on one path: at most one append, one full rewrite, one
 expiry, one crash and one takeover, two deletes, and one second send per
 hand-out. It checks safety only: no run shows that a backlog drains. It has no
-merges of protected snapshots and no bake.
+merges of protected snapshots, no bake, and no deletion of a replaced file's object.
 
 | Run | Changes | Fails |
 |---|---|---|
+| `compaction-handout` | Nothing: deletes name a file and a row, and commit at once | Nothing |
 | `compaction-handout-keyed` | Deletes name keys and are buffered before they commit | Nothing |
 | `compaction-handout-reached`, `compaction-handout-keyed-reached` | Record what each path went through; every witness must be reached | Nothing |
 | `compaction-handout-no-claims` | No claims | Nothing: the guards alone keep the rows |
@@ -765,7 +766,7 @@ merges of protected snapshots and no bake.
 | `compaction-handout-holds-retired-output` | The publisher takes a swap whose output the sweep already retired | A live file's object is gone |
 | `compaction-handout-sweep-deletes-directly` | The orphan sweep deletes with no record in the log | A live file's object is gone |
 | `compaction-handout-delete-on-refusal` | A worker deletes its output when a swap is refused | A live file's object is gone |
-| `compaction-handout-keyed-reads-buffered` | A worker applies a delete that is not committed | A row is lost when the delete is dropped |
+| `compaction-handout-keyed-reads-buffered` | A worker applies a delete that is not committed | A row is gone while its delete may still be dropped |
 
 ## Checkpoint packs
 

@@ -59,10 +59,11 @@
 //! former publisher. `delete-on-refusal` lets a worker delete its output when a
 //! swap is refused, also when the refusal answers a copy of a swap about to
 //! land. `keyed-reads-buffered` lets a worker apply a delete that is not
-//! committed.
+//! committed, so its row is gone whether or not the delete ever commits.
 //!
 //! Not modelled: whether the work gets done (no property checks that a backlog
-//! drains or that the writer takes over unclaimed work); a commit of unknown
+//! drains or that the writer takes over unclaimed work); the deletion of a
+//! replaced file's object once its retention ends (`data-files-retire`); a commit of unknown
 //! outcome (`replace-in-place`); a key written again after its delete, and the
 //! bake (`replace-in-place-keyed`); merges of protected snapshots; a schema
 //! change; and a commit by a former publisher, which the head's fence refuses
@@ -377,9 +378,8 @@ impl Protocol {
         }
         // Only the witnesses and the wasted-work property read these.
         if !self.has("reached") {
-            let wasted = state.seen.wasted_without_fault;
             state.seen = Seen {
-                wasted_without_fault: wasted,
+                wasted_without_fault: state.seen.wasted_without_fault && self.has("work"),
                 ..Seen::default()
             };
             state.crashed.clear();

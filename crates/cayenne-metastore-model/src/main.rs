@@ -53,6 +53,8 @@ fn main() -> Result<(), String> {
                 "read-widened-rule2-3",
                 "read-widened-delivery-1",
                 "cold-promotion",
+                "compaction-handout-reached",
+                "compaction-handout-keyed-reached",
                 "read-progress",
                 "read-same-key",
                 "source-positions",
