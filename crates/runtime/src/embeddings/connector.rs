@@ -13,8 +13,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 */
-use crate::changes::Indexes;
-use crate::changes::index_change_envelope;
+use crate::changes::{Indexes, index_change_envelope, scatter_upserts, take_rows};
 use crate::component::ComponentInitialization;
 use crate::component::dataset::DatasetSpec;
 #[cfg(feature = "duckdb")]
@@ -31,6 +30,7 @@ use crate::federated::FederatedTable;
 use crate::model::ENABLE_MODEL_SUPPORT_MESSAGE;
 use crate::model::EmbeddingModelStore;
 use crate::secrets::Secrets;
+use arrow::array::RecordBatch;
 use async_trait::async_trait;
 use data_components::cdc::{
     AccelerationContents, ChangeEnvelope, ChangesStream, StreamError, replace_change_batch_data,
@@ -203,10 +203,43 @@ impl EmbeddingConnector {
         // Offload the synchronous build so a large burst can't stall this worker.
         let (change_committer, batch, is_dataset_ready, history_unavailable) =
             envelope.into_parts_offloaded().await?;
-        let data_batch = batch.data_batch();
 
+        let changes = batch
+            .index_change_set()
+            .map_err(|e| StreamError::Arrow(e.to_string()))?;
+        let rows = changes.upsert_rows();
+        let data = batch.data_batch();
+        let embedded = if rows.is_empty() {
+            // Control rows carry no values to embed, but need the same columns
+            // as upserts when the accelerator coalesces adjacent changes.
+            RecordBatch::new_empty(embedding_table.schema())
+        } else if rows.len() == data.num_rows() {
+            Self::embed_rows(&data, &embedding_table).await?
+        } else {
+            let input = take_rows(&data, rows).map_err(|e| StreamError::Arrow(e.to_string()))?;
+            Self::embed_rows(&input, &embedding_table).await?
+        };
+        let augmented = scatter_upserts(&data, &[embedded], rows)
+            .map_err(|e| StreamError::Arrow(e.to_string()))?;
+        let batch = replace_change_batch_data(&augmented, &batch)
+            .map_err(|e| StreamError::Arrow(e.to_string()))?;
+
+        // `from_parts` rather than `new`, so every envelope flag survives this
+        // wrapper — see the same forwarding in `crate::changes`.
+        Ok(ChangeEnvelope::from_parts(
+            change_committer,
+            batch,
+            is_dataset_ready,
+            history_unavailable,
+        ))
+    }
+
+    async fn embed_rows(
+        input: &RecordBatch,
+        embedding_table: &EmbeddingTable,
+    ) -> Result<RecordBatch, StreamError> {
         let embeddings = compute_additional_embedding_columns(
-            &data_batch,
+            input,
             &embedding_table.embedded_columns,
             Arc::clone(&embedding_table.embedding_models),
         )
@@ -223,21 +256,8 @@ impl EmbeddingConnector {
             );
         }
 
-        let embedded_batch =
-            construct_record_batch(&data_batch, &embedding_table.schema(), &embeddings)
-                .map_err(|e| StreamError::Arrow(e.to_string()))?;
-
-        let new_change_batch = replace_change_batch_data(&embedded_batch, &batch)
-            .map_err(|e| StreamError::Arrow(e.to_string()))?;
-
-        // `from_parts` rather than `new`, so every envelope flag survives this
-        // wrapper — see the same forwarding in `crate::changes`.
-        Ok(ChangeEnvelope::from_parts(
-            change_committer,
-            new_change_batch,
-            is_dataset_ready,
-            history_unavailable,
-        ))
+        construct_record_batch(input, &embedding_table.schema(), &embeddings)
+            .map_err(|e| StreamError::Arrow(e.to_string()))
     }
 }
 
@@ -1006,5 +1026,306 @@ mod tests {
             super::duckdb_vector_engine_without_duckdb_message(),
             "`vectors.engine: duckdb` requires `acceleration.engine: duckdb`, and both are deprecated and will be removed in v2.5. Remove the `vectors` block and use `acceleration.engine: cayenne`, which indexes embedding columns for `vector_search` itself. See: https://spiceai.org/docs/components/data-accelerators/cayenne/migration#migrating-the-duckdb-vector-engine"
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingEmbed {
+        seen: parking_lot::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl llms::embeddings::Embed for RecordingEmbed {
+        async fn embed(
+            &self,
+            input: async_openai::types::embeddings::EmbeddingInput,
+        ) -> llms::embeddings::Result<Arc<Vec<Vec<f32>>>> {
+            let texts = match input {
+                async_openai::types::embeddings::EmbeddingInput::String(s) => vec![s],
+                async_openai::types::embeddings::EmbeddingInput::StringArray(arr) => arr,
+                other => panic!("unexpected embedding input: {other:?}"),
+            };
+            self.seen.lock().extend(texts.iter().cloned());
+            let vectors = texts
+                .iter()
+                .map(|s| {
+                    let len = u16::try_from(s.len()).expect("short test text");
+                    vec![f32::from(len), 1.0]
+                })
+                .collect();
+            Ok(Arc::new(vectors))
+        }
+
+        fn size(&self) -> i32 {
+            2
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingEmbed;
+
+    #[async_trait]
+    impl llms::embeddings::Embed for FailingEmbed {
+        async fn embed(
+            &self,
+            _input: async_openai::types::embeddings::EmbeddingInput,
+        ) -> llms::embeddings::Result<Arc<Vec<Vec<f32>>>> {
+            Err(llms::embeddings::Error::FailedToCreateEmbedding {
+                source: "refused 401".into(),
+            })
+        }
+
+        fn size(&self) -> i32 {
+            2
+        }
+    }
+
+    struct NoopCommitChange;
+
+    #[async_trait]
+    impl data_components::cdc::CommitChange for NoopCommitChange {
+        async fn commit(&self) -> Result<(), data_components::cdc::CommitError> {
+            Ok(())
+        }
+    }
+
+    fn non_nullable_embedding_table(
+        embedder: Arc<dyn llms::embeddings::Embed>,
+    ) -> Arc<EmbeddingTable> {
+        use arrow::array::{Int32Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("content", DataType::Utf8, false),
+            Field::new("n", DataType::Int32, false),
+        ]));
+        let seed = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![0])),
+                Arc::new(StringArray::from(vec!["seed"])),
+                Arc::new(Int32Array::from(vec![7])),
+            ],
+        )
+        .expect("seed batch");
+        let base_table: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(schema, vec![vec![seed]]).expect("memtable"));
+
+        let mut embedded_columns = std::collections::HashMap::new();
+        embedded_columns.insert(
+            "content".to_string(),
+            runtime_search::udtf::EmbeddingColumnConfig {
+                model_name: "test_emb".to_string(),
+                vector_size: 2,
+                in_base_table: false,
+                chunker: None,
+                input_mode: runtime_search::udtf::EmbeddingInputMode::Scalar,
+            },
+        );
+        let mut models = EmbeddingModelStore::new();
+        models.insert("test_emb".to_string(), embedder);
+
+        Arc::new(EmbeddingTable {
+            base_table,
+            embedded_columns,
+            embedding_models: Arc::new(RwLock::new(models)),
+        })
+    }
+
+    type ChangeRow<'a> = (&'a str, Option<i32>, Option<&'a str>, Option<i32>);
+
+    fn cdc_envelope_with_nullable_data(rows: &[ChangeRow<'_>]) -> ChangeEnvelope {
+        use arrow::array::{
+            ArrayRef, Int32Array, StringArray, StructArray,
+            builder::{ListBuilder, StringBuilder},
+        };
+        use arrow::datatypes::{DataType, Field, Schema};
+        use data_components::cdc::{ChangeBatch, changes_schema};
+
+        let data_schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("content", DataType::Utf8, true),
+            Field::new("n", DataType::Int32, true),
+        ]);
+        let wrapper_schema = changes_schema(&data_schema);
+
+        let data = StructArray::from(vec![
+            (
+                Arc::new(Field::new("id", DataType::Int32, true)),
+                Arc::new(Int32Array::from(
+                    rows.iter().map(|(_, id, _, _)| *id).collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("content", DataType::Utf8, true)),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|(_, _, c, _)| *c).collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("n", DataType::Int32, true)),
+                Arc::new(Int32Array::from(
+                    rows.iter().map(|(_, _, _, n)| *n).collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ),
+        ]);
+
+        let mut pk_builder = ListBuilder::new(StringBuilder::new())
+            .with_field(Arc::new(Field::new("item", DataType::Utf8, false)));
+        for _ in rows {
+            pk_builder.values().append_value("id");
+            pk_builder.append(true);
+        }
+
+        let record = RecordBatch::try_new(
+            Arc::new(wrapper_schema),
+            vec![
+                Arc::new(StringArray::from(
+                    rows.iter().map(|(op, _, _, _)| *op).collect::<Vec<_>>(),
+                )),
+                Arc::new(pk_builder.finish()) as ArrayRef,
+                Arc::new(data),
+            ],
+        )
+        .expect("change batch record");
+        let change_batch = ChangeBatch::try_new(record).expect("valid change batch");
+        ChangeEnvelope::new(Box::new(NoopCommitChange), change_batch, true)
+    }
+
+    #[tokio::test]
+    async fn embed_change_envelope_preserves_control_rows_with_null_non_nullable_columns() {
+        use arrow::array::{Array, FixedSizeListArray, Float32Array, Int32Array, StringArray};
+        use data_components::cdc::ChangeOperation;
+
+        let embedder = Arc::new(RecordingEmbed::default());
+        let embedding_table =
+            non_nullable_embedding_table(Arc::clone(&embedder) as Arc<dyn llms::embeddings::Embed>);
+
+        // Mixed batch: a DELETE whose NOT NULL columns are null (PostgreSQL REPLICA IDENTITY
+        // DEFAULT), with an UPDATE and an INSERT beside it.
+        let mixed = cdc_envelope_with_nullable_data(&[
+            ("d", Some(1), None, None),
+            ("u", Some(2), Some("neu"), Some(20)),
+            ("c", Some(4), Some("e"), Some(40)),
+        ]);
+        let mixed_out =
+            EmbeddingConnector::embed_change_envelope(Ok(mixed), Arc::clone(&embedding_table))
+                .await
+                .expect("mixed batch with null non-nullable columns on DELETE must succeed");
+
+        assert_eq!(
+            *embedder.seen.lock(),
+            vec!["neu".to_string(), "e".to_string()],
+            "only upsert rows should be sent to the embedding model"
+        );
+
+        let mixed_batch = mixed_out.change_batch().expect("built mixed change batch");
+        assert_eq!(mixed_batch.record.num_rows(), 3);
+        assert!(matches!(mixed_batch.op(0), ChangeOperation::Delete));
+        assert!(matches!(mixed_batch.op(1), ChangeOperation::Update));
+        assert!(matches!(mixed_batch.op(2), ChangeOperation::Create));
+
+        let mixed_data = mixed_batch.data_batch();
+        let ids = mixed_data
+            .column_by_name("id")
+            .expect("id column")
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("Int32Array");
+        assert_eq!(ids.value(0), 1);
+        assert_eq!(ids.value(1), 2);
+        assert_eq!(ids.value(2), 4);
+
+        let contents = mixed_data
+            .column_by_name("content")
+            .expect("content column")
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        assert!(contents.is_null(0));
+        assert_eq!(contents.value(1), "neu");
+        assert_eq!(contents.value(2), "e");
+
+        let ns = mixed_data
+            .column_by_name("n")
+            .expect("n column")
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("Int32Array");
+        assert!(ns.is_null(0));
+        assert_eq!(ns.value(1), 20);
+        assert_eq!(ns.value(2), 40);
+
+        let vectors = mixed_data
+            .column_by_name("content_embedding")
+            .expect("content_embedding column")
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .expect("FixedSizeListArray");
+        assert!(vectors.is_null(0), "DELETE row must carry a null embedding");
+        let v1 = vectors.value(1);
+        let v1 = v1.as_any().downcast_ref::<Float32Array>().expect("f32");
+        assert_eq!(v1.values(), &[3.0, 1.0]);
+        let v2 = vectors.value(2);
+        let v2 = v2.as_any().downcast_ref::<Float32Array>().expect("f32");
+        assert_eq!(v2.values(), &[1.0, 1.0]);
+
+        // Standalone TRUNCATE and DELETE batches emit matching schemas with null embeddings and
+        // make no embedding calls, so coalescing adjacent batches succeeds.
+        let trunc = cdc_envelope_with_nullable_data(&[("t", None, None, None)]);
+        let trunc_out =
+            EmbeddingConnector::embed_change_envelope(Ok(trunc), Arc::clone(&embedding_table))
+                .await
+                .expect("standalone TRUNCATE must succeed");
+        let del = cdc_envelope_with_nullable_data(&[("d", Some(3), None, None)]);
+        let del_out =
+            EmbeddingConnector::embed_change_envelope(Ok(del), Arc::clone(&embedding_table))
+                .await
+                .expect("standalone DELETE must succeed");
+        assert_eq!(
+            embedder.seen.lock().len(),
+            2,
+            "standalone control rows must not call the embedding model"
+        );
+
+        let all_upsert = cdc_envelope_with_nullable_data(&[("c", Some(5), Some("ok"), Some(50))]);
+        let upsert_out =
+            EmbeddingConnector::embed_change_envelope(Ok(all_upsert), Arc::clone(&embedding_table))
+                .await
+                .expect("all-upsert batch must succeed");
+
+        let trunc_data = trunc_out.change_batch().expect("trunc batch").data_batch();
+        let del_data = del_out.change_batch().expect("del batch").data_batch();
+        let upsert_data = upsert_out
+            .change_batch()
+            .expect("upsert batch")
+            .data_batch();
+        let schema = mixed_data.schema();
+        let concatenated = arrow::compute::concat_batches(
+            &schema,
+            &[trunc_data, mixed_data, del_data, upsert_data],
+        )
+        .expect("control, mixed, and upsert batches must share one concatenable schema");
+        assert_eq!(concatenated.num_rows(), 6);
+    }
+
+    #[tokio::test]
+    async fn embed_change_envelope_returns_arrow_error_when_upsert_embedding_fails() {
+        let embedding_table = non_nullable_embedding_table(
+            Arc::new(FailingEmbed) as Arc<dyn llms::embeddings::Embed>
+        );
+        let envelope = cdc_envelope_with_nullable_data(&[("u", Some(2), Some("fail"), Some(20))]);
+
+        let result = EmbeddingConnector::embed_change_envelope(Ok(envelope), embedding_table).await;
+        match result {
+            Err(StreamError::Arrow(msg)) => {
+                assert!(
+                    msg.contains("refused 401"),
+                    "expected upstream failure message, got: {msg}"
+                );
+            }
+            Ok(_) => panic!("expected Arrow error when embedding fails, got Ok"),
+            Err(other) => panic!("expected StreamError::Arrow, got {other:?}"),
+        }
     }
 }

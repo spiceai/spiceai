@@ -64,6 +64,7 @@ pub async fn get_data(
     table_provider: Arc<dyn TableProvider>,
     sql: Option<String>,
     filters: Vec<Expr>,
+    local_filter: Option<Expr>,
 ) -> Result<SendableRecordBatchStream, DataFusionError> {
     let mut df = match sql {
         None => {
@@ -131,6 +132,18 @@ pub async fn get_data(
         .create_physical_plan()
         .await
         .map_err(find_datafusion_root)?;
+    // Apply the residual after planning so federation and filter pushdown
+    // cannot send DataFusion's regex replacement syntax to a SQL source.
+    let plan = if let Some(filter) = local_filter {
+        let predicate = ctx
+            .state()
+            .create_physical_expr(filter, &plan.schema().try_into()?)?;
+        Arc::new(datafusion::physical_plan::filter::FilterExec::try_new(
+            predicate, plan,
+        )?) as Arc<dyn ExecutionPlan>
+    } else {
+        plan
+    };
     Ok(execute_on_first_poll(plan, task_ctx))
 }
 
@@ -257,9 +270,16 @@ mod tests {
         );
         let mut ctx = SessionContext::new();
 
-        let stream = get_data(&mut ctx, TableReference::bare("docs"), table, None, vec![])
-            .await
-            .expect("plan the refresh scan");
+        let stream = get_data(
+            &mut ctx,
+            TableReference::bare("docs"),
+            table,
+            None,
+            vec![],
+            None,
+        )
+        .await
+        .expect("plan the refresh scan");
         // Executing a multi-partition plan spawns one task per partition. On this
         // single-threaded test runtime they run only once the test yields, so yield before
         // looking: an eagerly executed scan has executed its partitions by then.
@@ -331,6 +351,7 @@ mod tests {
                 Arc::clone(&table),
                 Some(sql.to_string()),
                 vec![],
+                None,
             )
             .await
             .expect("plan the refresh scan");

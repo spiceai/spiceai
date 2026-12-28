@@ -5830,31 +5830,111 @@ mod tests {
             .expect("write footer");
     }
 
-    /// Some writers leave out the null count of a row group without a `NULL`.
+    /// Old `parquet-rs` writers leave out the null count of a row group without a
+    /// `NULL`. From any other writer, a missing count can hide one.
     #[tokio::test]
-    async fn listing_parquet_keeps_the_order_of_a_file_without_null_counts() {
+    async fn listing_parquet_uses_the_order_without_null_counts_only_of_old_writers() {
+        use arrow::array::{ArrayRef, Int64Array};
+
+        for is_old in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("0.parquet");
+            let row_groups = [[1, 2], [2, 3]].map(|values| {
+                let values = Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+                RecordBatch::try_from_iter_with_nullable([("ts", values, true)]).expect("batch")
+            });
+            write_sorted_row_groups(&path, &row_groups, [0]);
+            let mut file = std::fs::read(&path).expect("read file");
+            replace_statistics(&mut file, |group, _| {
+                let first = i64::try_from(group).expect("row group") + 1;
+                let (min, max) = (Some(first), Some(first + 1));
+                Some(ParquetStatistics::int64(min, max, None, None, false))
+            });
+            if is_old {
+                let writer = b"parquet-rs version ";
+                let at = file
+                    .windows(writer.len())
+                    .rposition(|bytes| bytes == writer);
+                let major = at.expect("the writer in the footer") + writer.len();
+                file[major..major + 2].copy_from_slice(b"52");
+            }
+            std::fs::write(&path, file).expect("write file");
+            let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+
+            let sql = "SELECT ts FROM t ORDER BY ts";
+            let plan = pretty_rows(&ctx, &format!("EXPLAIN {sql}")).await;
+            assert_eq!(plan.contains("SortExec"), !is_old, "{plan}");
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), ["1", "2", "2", "3"]);
+        }
+    }
+
+    /// The table reads strings and bytes in larger types than the file has.
+    #[tokio::test]
+    async fn listing_parquet_uses_the_order_of_strings_and_bytes() {
+        use arrow::array::{ArrayRef, BinaryArray, StringArray};
+
+        let values = ["a", "b", "c"];
+        let strings = Arc::new(StringArray::from(values.to_vec())) as ArrayRef;
+        let bytes = Arc::new(BinaryArray::from_iter_values(values)) as ArrayRef;
+        for column in [strings, bytes] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let batch = RecordBatch::try_from_iter_with_nullable([("s", column, true)]);
+            write_sorted_parquet(&dir.path().join("0.parquet"), &batch.expect("batch"));
+            let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+
+            let sql = "SELECT s FROM t ORDER BY s";
+            let plan = pretty_rows(&ctx, &format!("EXPLAIN {sql}")).await;
+            assert!(!plan.contains("SortExec"), "{plan}");
+        }
+    }
+
+    /// The first file ends with a `NULL` that its footer does not count. The order
+    /// of the second file ends before `b`, so the files are compared by `a` alone.
+    #[tokio::test]
+    async fn listing_parquet_sorts_files_with_a_null_that_the_footer_does_not_count() {
         use arrow::array::{ArrayRef, Int64Array};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("0.parquet");
-        let row_groups = [[1, 2], [2, 3]].map(|values| {
-            let values = Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
-            RecordBatch::try_from_iter_with_nullable([("ts", values, true)]).expect("batch")
-        });
-        write_sorted_row_groups(&path, &row_groups, [0]);
-        let mut file = std::fs::read(&path).expect("read file");
-        replace_statistics(&mut file, |group, _| {
-            let first = i64::try_from(group).expect("row group") + 1;
-            let (min, max) = (Some(first), Some(first + 1));
-            Some(ParquetStatistics::int64(min, max, None, None, false))
-        });
-        std::fs::write(&path, file).expect("write file");
+        let files = [
+            ([Some(1), Some(2), None], [Some(9), Some(10), Some(11)]),
+            ([Some(2), Some(3), Some(4)], [Some(1), Some(2), None]),
+        ];
+        for (index, (a, b)) in files.into_iter().enumerate() {
+            let [a, b] =
+                [a, b].map(|values| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef);
+            let columns = [("a", a, true), ("b", b, true)];
+            let batch = RecordBatch::try_from_iter_with_nullable(columns).expect("batch");
+            let path = dir.path().join(format!("{index}.parquet"));
+            write_sorted_parquet(&path, &batch);
+            if index == 0 {
+                let mut file = std::fs::read(&path).expect("read file");
+                replace_statistics(&mut file, |_, _| {
+                    Some(ParquetStatistics::int64(
+                        Some(1),
+                        Some(2),
+                        None,
+                        None,
+                        false,
+                    ))
+                });
+                std::fs::write(&path, file).expect("write file");
+            }
+        }
         let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        ctx.sql("SET datafusion.execution.target_partitions = 1")
+            .await
+            .expect("set target_partitions");
 
-        let sql = "SELECT ts FROM t ORDER BY ts";
-        let plan = pretty_rows(&ctx, &format!("EXPLAIN {sql}")).await;
-        assert!(!plan.contains("SortExec"), "{plan}");
-        assert_eq!(cells(&pretty_rows(&ctx, sql).await), ["1", "2", "2", "3"]);
+        let sql =
+            "SELECT coalesce(a, 99) AS a FROM (SELECT a FROM t ORDER BY a NULLS LAST LIMIT 9)";
+        let rows = pretty_rows(&ctx, sql).await;
+        assert_eq!(cells(&rows), ["1", "2", "2", "3", "4", "99"]);
+        assert_eq!(
+            cells(&pretty_rows(&ctx, "SELECT count(a) FROM t").await),
+            ["5"]
+        );
+        let sql = "SELECT count(*) FROM t WHERE a IS NULL";
+        assert_eq!(cells(&pretty_rows(&ctx, sql).await), ["1"]);
     }
 
     /// Bounds of bytes that are cut within a character are no bounds of a text.
@@ -5970,8 +6050,8 @@ mod tests {
     }
 
     /// Files of old writers have only the deprecated bounds, which compare as
-    /// signed. Those of strings and unsigned integers prune nothing and answer
-    /// no `max`; signed integers and booleans still prune.
+    /// signed. Those of strings, unsigned integers and booleans prune nothing, and
+    /// those of strings and unsigned integers answer no `max`.
     #[tokio::test]
     async fn listing_parquet_does_not_use_deprecated_unsigned_bounds() {
         use arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray, UInt32Array};
@@ -6069,7 +6149,7 @@ mod tests {
                 ("s = 'a'", matched),
                 ("u = 1", matched),
                 ("id = 1", "1"),
-                ("b AND id % 2 = 1", "1"),
+                ("b AND id % 2 = 1", matched),
             ] {
                 let plan = plan_of(&ctx, &format!("SELECT id FROM t WHERE {filter}")).await;
                 let (rows, metric) =
