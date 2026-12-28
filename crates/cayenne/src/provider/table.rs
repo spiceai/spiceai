@@ -32728,7 +32728,7 @@ impl CayenneTableProvider {
         columns
             .iter()
             .filter_map(|name| {
-                let index = schema.index_of(name.trim()).ok()?;
+                let index = schema.index_of(name).ok()?;
                 let field = schema.fields().get(index)?;
                 super::clustering::is_clusterable(field.data_type()).then_some(index)
             })

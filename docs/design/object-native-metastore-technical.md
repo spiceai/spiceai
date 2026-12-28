@@ -1706,12 +1706,13 @@ as in no order.
   where the new layout prunes on all of its columns too, half those of the hottest. A table
   whose files record none takes the filtered columns at once. Filter counts are not stored:
   after a restart they start at zero, and the layout stands until they pass that floor.
-- *It is paced.* A layout is chosen only in a small-file pass that has files to merge.
-  Passes that lay the whole table out take at most a tenth of one process's time, so
-  alternating filters cannot keep the table rewriting. One is also due once less than half
-  of the table's bytes are in its layout, unless that is the inferred order, which only
-  merges bring files into. After one fails, the picker's own choice of files is merged
-  first, so a table too large to sort whole still merges some of its files.
+- *It is paced.* A small-file pass that has files to merge may lay the whole table out
+  instead. Those passes take at most a tenth of a table provider's time, so alternating
+  filters cannot keep the table rewriting. One is also due once less than half of the
+  table's bytes are in its layout, unless that is the inferred order, which only merges
+  bring files into. After one fails, the picker's own choice of files is merged first, so
+  a table too large to sort whole still merges some of its files. A full rewrite, which
+  runs for its own reasons, picks the layout by the same evidence and is not counted.
 - *It does not wait for key deletes.* The pass runs while they are pending and keeps them;
   their own trigger drops them. Otherwise a table with steady upserts would never be laid
   out.
