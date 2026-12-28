@@ -486,8 +486,8 @@ impl CayenneAccelerator {
     }
 
     /// Whether this instance is a node of a cluster whose state location is not
-    /// an object store ([`state_location_is_object_store`]), so that, as before
-    /// clusters ran on the object-native metastore, its datasets stay on `SQLite`
+    /// an object store ([`state_location_is_object_store`]). A `file://` path
+    /// can be a different disk on each node, so its datasets stay on `SQLite`
     /// and each executor keeps its own copy of its partitions.
     pub(super) fn clustered_on_local_location(&self, source: &dyn AccelerationSource) -> bool {
         self.cluster_role.is_some() && !state_location_is_object_store(&source.app())
