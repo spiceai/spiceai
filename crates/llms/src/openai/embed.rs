@@ -152,13 +152,7 @@ impl<C: Config + Sync + Send + Debug + Clone> Embed for OpenaiEmbed<C> {
             .embeddings()
             .create(inner_req)
             .await
-            .map_err(|err| {
-                if is_throttling_error(&err) {
-                    EmbedError::RateLimited { source: err.into() }
-                } else {
-                    EmbedError::FailedToCreateEmbedding { source: err.into() }
-                }
-            })?;
+            .map_err(embedding_error)?;
         drop(permit);
 
         resp.model = outer_model;
@@ -231,6 +225,7 @@ where
     F: Future<Output = Result<Vec<Embedding>, OpenAIError>> + Send,
 {
     let embed_batches = chunk_embedding_input(input, max_batch_size);
+    let batch_inputs: Vec<usize> = embed_batches.iter().map(input_count).collect();
     tracing::trace!("Embedding input split into {} batches", embed_batches.len());
 
     let requests: Vec<CreateEmbeddingRequest> = embed_batches
@@ -262,27 +257,23 @@ where
             let data = send(req.clone()).await.map_err(|err| {
                 if !is_retriable_error(&err) {
                     tracing::debug!("Embedding request failed with a permanent error: {err}");
-                    return RetryError::permanent(EmbedError::FailedToCreateEmbedding {
-                        source: err.into(),
-                    });
+                    return RetryError::permanent(embedding_error(err));
                 }
                 tracing::debug!("Embedding request failed, and is sent again after a wait: {err}");
-                RetryError::transient(if is_throttling_error(&err) {
-                    EmbedError::RateLimited { source: err.into() }
-                } else {
-                    EmbedError::FailedToCreateEmbedding { source: err.into() }
-                })
+                RetryError::transient(embedding_error(err))
             })?;
             drop(permit);
             tracing::trace!("Embedding request completed in {:?}", start.elapsed());
 
             let embeddings = Arc::new(vectors_in_input_order(data).map_err(RetryError::permanent)?);
-            embed
-                .put_cached_embed(
-                    (&req).into(),
-                    CachedEmbeddingResult::Vector(Arc::clone(&embeddings)),
-                )
-                .await;
+            if embeddings.len() == input_count(&req.input) {
+                embed
+                    .put_cached_embed(
+                        (&req).into(),
+                        CachedEmbeddingResult::Vector(Arc::clone(&embeddings)),
+                    )
+                    .await;
+            }
             Ok(embeddings)
         })
         .await
@@ -296,10 +287,39 @@ where
         Ok([single]) => return Ok(single),
         Err(batches) => batches,
     };
+    // Callers check the total, which a vector too few in one request and one too many in another
+    // add up to.
+    for (vectors, inputs) in batches.iter().map(|batch| batch.len()).zip(batch_inputs) {
+        if vectors != inputs {
+            return Err(EmbedError::FailedToCreateEmbedding {
+                source: format!(
+                    "the endpoint returned {vectors} vectors for {inputs} inputs, so they cannot be matched to their texts. Verify that the model's endpoint returns one vector for each input"
+                )
+                .into(),
+            });
+        }
+    }
     // Each batch that is not shared with the cache is moved out of its
     // `Arc` rather than copied vector by vector.
     let combined: Vec<Vec<f32>> = batches.into_iter().flat_map(Arc::unwrap_or_clone).collect();
     Ok(Arc::new(combined))
+}
+
+/// The error of a request that failed with `err`.
+pub(crate) fn embedding_error(err: OpenAIError) -> EmbedError {
+    if is_throttling_error(&err) {
+        EmbedError::RateLimited { source: err.into() }
+    } else {
+        EmbedError::FailedToCreateEmbedding { source: err.into() }
+    }
+}
+
+fn input_count(input: &EmbeddingInput) -> usize {
+    match input {
+        EmbeddingInput::String(_) | EmbeddingInput::IntegerArray(_) => 1,
+        EmbeddingInput::StringArray(texts) => texts.len(),
+        EmbeddingInput::ArrayOfIntegerArray(texts) => texts.len(),
+    }
 }
 
 /// The vectors of one response, in the order of the texts they embed.

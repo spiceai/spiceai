@@ -51,7 +51,7 @@ use crate::{
     chat::{Chat, nsql::SqlGeneration},
     config::{GenericAuthMechanism, HostedModelConfig},
     embeddings::{Embed, FailedToCreateEmbeddingSnafu, HealthCheckSnafu, Result},
-    openai::embed::{default_retry_strategy, embed_in_batches},
+    openai::embed::{default_retry_strategy, embed_in_batches, embedding_error},
 };
 
 /// The path of a serving endpoint's invocations, relative to the client's base URL.
@@ -433,8 +433,7 @@ impl Embed for Databricks {
             .context(FailedToCreateEmbeddingSnafu)?
             .create_byot(req.clone())
             .await
-            .boxed()
-            .context(FailedToCreateEmbeddingSnafu)?;
+            .map_err(embedding_error)?;
 
         let response = std::sync::Arc::new(response);
         self.put_cached_embed(
@@ -587,6 +586,60 @@ mod tests {
             .expect("the endpoint accepts the second request");
         assert_eq!(*vectors, expected);
         assert_eq!(requests(&server).await, 2);
+    }
+
+    /// One request answered with a vector too few and the next with one too many hold as many
+    /// vectors as there are texts, but not each text's own.
+    #[tokio::test]
+    async fn a_request_answered_with_another_number_of_vectors_is_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &wiremock::Request| {
+                let body: Value = request.body_json().expect("a JSON body");
+                let texts = body["input"].as_array().expect("a list of texts").len();
+                let vectors = if texts == 150 { 149 } else { 2 };
+                let data: Vec<Value> = (0..vectors)
+                    .map(|index| json!({"object": "embedding", "index": index, "embedding": [0.1]}))
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "object": "list",
+                    "model": "model",
+                    "data": data,
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                }))
+            })
+            .mount(&server)
+            .await;
+        let (input, _) = numbers(151);
+        let error = model_at(&server)
+            .embed(input)
+            .await
+            .expect_err("the vectors cannot be matched to the texts")
+            .to_string();
+        assert!(
+            error.contains("returned 149 vectors for 150 inputs"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_client_request_is_named_a_rate_limit() {
+        let server = embedding_endpoint(1).await;
+        let error = model_at(&server)
+            .embed_request(CreateEmbeddingRequest {
+                model: "model".to_string(),
+                input: numbers(3).0,
+                encoding_format: None,
+                user: None,
+                dimensions: None,
+            })
+            .await
+            .expect_err("a client's own request is sent once");
+        assert!(
+            matches!(error, crate::embeddings::Error::RateLimited { .. }),
+            "{error:?}"
+        );
+        assert_eq!(requests(&server).await, 1);
     }
 
     #[tokio::test]

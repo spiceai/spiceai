@@ -5,7 +5,7 @@ description: >
   Databricks does, so 1,000 rows take seven requests, and each row holds the
   vector of its own text although the endpoint answers in reverse order. A
   refresh whose first requests are refused with HTTP 429 waits and succeeds at
-  its first attempt. A refusal that does not clear reaches the query after one
+  its first attempt, while a client of `/v1/embeddings` gets the 429. A refusal that does not clear reaches the query after one
   request, with the endpoint's own message. The model speaks only HTTPS, so
   `spiced` trusts the test CA through `SSL_CERT_FILE`, which it reads on Linux.
 
@@ -206,6 +206,13 @@ steps:
     expect: { rows: [['5001', '1000']] }
   - source-query: { workspace: grep -c '^429' /tmp/requests }
     expect: { rows: [['3']] }
+
+  # A client's own request is not sent again: the client is told to wait.
+  - source-exec: { workspace: 'echo x > /tmp/refuse' }
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model":"gte","input":["one","two"]}' }
+    expect: { status: 429, body-contains: Exceeded workspace rate limit for gte }
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model":"gte","input":["one","two"]}' }
+    expect: { status: 200, body-contains: '"prompt_tokens":1' }
 
   - source-exec: { workspace: 'touch /tmp/deny' }
   - query: SELECT embed("Body", 'gte') AS v FROM docs WHERE "Id" = 5001
