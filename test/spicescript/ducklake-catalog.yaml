@@ -157,6 +157,14 @@ steps:
     expect-error: "Failed to create schema 'rw.analytics' (ducklake): schema 'analytics' already exists"
   - query: CREATE SCHEMA IF NOT EXISTS rw.analytics
     expect: { rows: [["Schema 'rw.analytics' already exists"]] }
+  # A clause the lake would not get is refused, and no schema is created.
+  - query: CREATE SCHEMA rw.copied CLONE rw.analytics
+    expect-error: "Failed to create schema 'rw.copied' (ducklake): `CLONE` is not supported in a DuckLake catalog"
+  - query: CREATE SCHEMA rw.copied WITH (location = 's3://elsewhere/')
+    expect-error: "Failed to create schema 'rw.copied' (ducklake): `WITH (...)` is not supported in a DuckLake catalog"
+  - source-query:
+      lake: SELECT count(*) FROM information_schema.schemata WHERE catalog_name = 'lake' AND schema_name = 'copied'
+    expect: { rows: [['0']] }
   - query: CREATE TABLE rw.analytics.events (id INT)
     expect-error: "Failed to create table 'rw.analytics.events' (ducklake): Table 'events' already exists in schema 'analytics'"
   - query: CREATE TABLE rw.analytics."EVENTS" (id INT)

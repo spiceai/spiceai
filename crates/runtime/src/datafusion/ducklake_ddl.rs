@@ -36,7 +36,8 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::sql::sqlparser::ast::{
-    ArrayElemTypeDef, ColumnOption, CreateTable, DataType as SqlType, ExactNumberInfo, TimezoneInfo,
+    ArrayElemTypeDef, ColumnOption, CreateTable, DataType as SqlType, ExactNumberInfo, SchemaName,
+    Statement as SqlStatement, TimezoneInfo,
 };
 use datafusion_ddl::{
     CatalogDdlHandler, CreateSchemaParams, CreateTableParams, DropSchemaParams, DropTableParams,
@@ -82,6 +83,55 @@ pub(super) fn changes_ducklake(plan: &LogicalPlan, catalog_list: &dyn CatalogPro
     catalog_list
         .catalog(catalog.as_deref().unwrap_or(SPICE_DEFAULT_CATALOG))
         .is_some_and(|catalog| ducklake_provider(catalog.as_ref()).is_some())
+}
+
+/// The first clause of a `CREATE SCHEMA` that a `DuckLake` catalog does not run. `DataFusion`
+/// keeps only the name and `IF NOT EXISTS` in the plan, so a `CLONE` would create an empty schema.
+pub(super) fn unsupported_schema_clause(statement: &SqlStatement) -> Option<&'static str> {
+    let SqlStatement::CreateSchema {
+        schema_name,
+        if_not_exists: _,
+        with,
+        options,
+        default_collate_spec,
+        clone,
+    } = statement
+    else {
+        return None;
+    };
+    [
+        (clone.is_some(), "`CLONE`"),
+        (with.is_some(), "`WITH (...)`"),
+        (options.is_some(), "`OPTIONS (...)`"),
+        (default_collate_spec.is_some(), "`DEFAULT COLLATE`"),
+        (
+            !matches!(schema_name, SchemaName::Simple(_)),
+            "`AUTHORIZATION`",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(present, clause)| present.then_some(clause))
+}
+
+/// # Errors
+/// Returns an error naming `clause` if `plan` creates a schema in a `DuckLake` catalog.
+pub(super) fn refuse_schema_clause(
+    plan: &LogicalPlan,
+    clause: &str,
+    catalog_list: &dyn CatalogProviderList,
+) -> DFResult<()> {
+    match plan {
+        LogicalPlan::Ddl(DdlStatement::CreateCatalogSchema(create))
+            if changes_ducklake(plan, catalog_list) =>
+        {
+            Err(DataFusionError::Plan(message(
+                "create",
+                &format!("schema '{}'", create.schema_name),
+                &not_supported(clause),
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Schema metadata set by [`with_declared_columns`]. The handler creates no table without it,

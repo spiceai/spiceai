@@ -333,14 +333,20 @@ pub async fn create_logical_plan_from_statement(
         }
     }
 
-    let create_table = match &statement {
+    let (create_table, schema_clause) = match &statement {
         Statement::Statement(sql_statement) => match sql_statement.as_ref() {
-            SQLStatement::CreateTable(table) => Some(table.clone()),
-            _ => None,
+            SQLStatement::CreateTable(table) => (Some(table.clone()), None),
+            create_schema => (
+                None,
+                super::ducklake_ddl::unsupported_schema_clause(create_schema),
+            ),
         },
-        _ => None,
+        _ => (None, None),
     };
     let plan = plan_retaining_float_spellings(statement, session).await?;
+    if let Some(clause) = schema_clause {
+        super::ducklake_ddl::refuse_schema_clause(&plan, clause, session.catalog_list().as_ref())?;
+    }
     match create_table {
         Some(table) => super::ducklake_ddl::with_declared_columns(
             plan,
