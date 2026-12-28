@@ -8447,6 +8447,15 @@ enum ProtectedMergeSelection {
     },
 }
 
+/// What [`CayenneTableProvider::rewrite_protected_snapshots`] wrote.
+struct ProtectedRewrite {
+    rows: u64,
+    /// Rows of the inputs that the deletions left out.
+    rows_deleted: u64,
+    plan_build_ms: u128,
+    write_ms: u128,
+}
+
 /// The inputs one protected-snapshot merge pass chose
 /// ([`CayenneTableProvider::plan_protected_snapshot_merge`]), with the state
 /// captured alongside them under the listing fence.
@@ -44050,6 +44059,203 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Merges the protected snapshots `inputs`, each with its deletion threshold
+    /// and the files captured for it, into the files of the new snapshot
+    /// `new_snapshot_id`, without the rows `deletion_snapshot` hides. No commit
+    /// names the files yet. On an error the caller discards what was written.
+    async fn rewrite_protected_snapshots(
+        &self,
+        inputs: &[(String, i64)],
+        captures: &[CapturedSnapshotFiles],
+        deletion_snapshot: &PkDeletionSnapshot,
+        total_input_bytes: u64,
+        keeps_positions_serial: bool,
+        new_snapshot_id: &str,
+    ) -> Result<ProtectedRewrite> {
+        // --- Phase 2: rewrite outside the lock. ---
+        // Build a UNION over the selected inputs, applying each input's own
+        // partial deletion filter exactly as the read path does, then stream
+        // the merged rows into a fresh snapshot dir.
+        let started = std::time::Instant::now();
+        let ctx = self.create_compaction_session_context();
+        let state = ctx.state();
+        let pk_indices = self.pk_column_indices.clone();
+
+        let target_partitions_hint = state.config().target_partitions();
+        // The shard count the write will ACTUALLY use, resolved before the bounds
+        // so they are cut for the encoders that exist.
+        //
+        // Splitting on the session's `target_partitions` instead is silently
+        // destructive: the sink keeps the ascending PREFIX of the bounds it is
+        // handed (`take(num_shards - 1)`), so bounds cut for 48 shards handed to 4
+        // writers keep the 1/48, 2/48 and 3/48 quantiles and leave 45/48 of the
+        // rows on the last one. The hint is not the writer count — the unset
+        // default is `DEFAULT_WRITE_CONCURRENCY`, and a table may configure its
+        // own — so on any host with more cores than that default they disagree.
+        let target_size_bytes = self.context.target_file_size_bytes();
+        let (target_partitions, estimated_bytes) = subset_merge_write_shape(
+            keeps_positions_serial,
+            target_partitions_hint,
+            total_input_bytes,
+        );
+        let write_policy = if keeps_positions_serial {
+            super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL
+        } else {
+            super::delta_encoding::WritePolicy::MAINTENANCE
+        };
+        let write_shards = self.snapshot_shard_count(
+            target_partitions,
+            target_size_bytes,
+            estimated_bytes,
+            write_policy.fan_out,
+        );
+
+        let rewrite_inputs: Vec<RewriteInput<'_>> = inputs
+            .iter()
+            .zip(captures)
+            .map(|((snapshot_id, threshold), files)| RewriteInput {
+                snapshot_id,
+                threshold: *threshold,
+                files,
+            })
+            .collect();
+        let read = self
+            .plan_rewrite_read(
+                &state,
+                &rewrite_inputs,
+                RewriteScan::Snapshot,
+                &pk_indices,
+                deletion_snapshot,
+                self.maintenance_write_open_files(write_shards, write_policy),
+            )
+            .await?;
+        // Read once the stream is drained: what the deletion filters removed.
+        let merged_plans = read.plans().to_vec();
+        let order = self.protected_rewrite_order();
+        let (stream, range_bounds) = match read {
+            // A partitioned write cuts no range bounds for its encoders.
+            RewriteRead::KeyGroups(plans) => (
+                self.ordered_key_groups_stream(plans, &order, &state.task_ctx())?,
+                None,
+            ),
+            RewriteRead::Union(plans) => {
+                // Captured before `UnionExec` consumes `plans`: the inputs' own
+                // statistics are a histogram of the key, where the union's merged
+                // statistic is only its outer range. Cutting at equal row mass
+                // instead of equal width is what keeps every encoder fed when the
+                // key is skewed.
+                let input_statistics = merge_input_statistics(&plans);
+                let merged_plan = union_of(plans)?;
+                // Range-partition the merge on its shard key when the inputs can say
+                // where the rows are. This is the rewrite that produces the
+                // long-lived layout, and it is the only write with that view: a
+                // streaming CDC write knows nothing about the keys still to arrive,
+                // so it hashes. Hashing here would spread every key across every
+                // output file and leave a predicate on the key nothing to prune.
+                let range_bounds =
+                    self.merge_range_bounds(&input_statistics, &merged_plan, write_shards);
+                let ordered = self.order_rewrite_plan(merged_plan, &order, &state.task_ctx())?;
+                (
+                    datafusion_physical_plan::execute_stream(ordered, state.task_ctx())?,
+                    range_bounds,
+                )
+            }
+        };
+        let plan_build_ms = started.elapsed().as_millis();
+
+        let is_s3 = self.data_in_store();
+
+        if !is_s3 {
+            let snapshot_dir = self.snapshot_dir_path_for(new_snapshot_id);
+            Self::ensure_snapshot_dir_exists(&snapshot_dir).await?;
+        }
+
+        // Size-aware parallel merge encode (EFF-1 / Pattern 12). Passing the
+        // selected inputs' total bytes lets `snapshot_shard_count` size the
+        // encoder fan-out as floor(bytes / target_file_size), min 1 — a
+        // second shard is earned at >= 2x the target size — capped at the
+        // write concurrency and the process-global encode budget:
+        //
+        // - a merge whose output fits one target file stays exactly ONE
+        //   shard / one output file, so the read fan-out this compaction
+        //   exists to collapse is unchanged for small merges;
+        // - a merge spanning multiple target files was always going to emit
+        //   multiple files; it now encodes them in parallel (PK-hash
+        //   clustered, like the append path) instead of streaming the whole
+        //   tier through one core.
+        //
+        // Two single-writer safety cases are preserved:
+        // - sorted tables: `snapshot_shard_count` returns 1 when
+        //   `has_sort_columns()` — sharding a globally sorted stream would
+        //   scatter its order across files;
+        // - position-delete tables — BOTH families: PK tables whose resolved
+        //   `deletion_mode` is `position` (`serialize_position_deletes`, the
+        //   same predicate this function's writer/visibility guards use
+        //   above) and PK-less tables on the legacy `PositionBased` strategy.
+        //   Their tombstones are file-path scoped and the rewrite's position
+        //   bake-in assumes a single output sequence, so they keep the serial
+        //   single-WRITER shape explicitly (even a serial writer still rolls
+        //   multiple files past the target size — see the
+        //   `subset_merge_write_shape` docs).
+        // `keeps_positions_serial`, the write shape and `write_policy` are
+        // resolved above, where the shard count they produce is needed to cut the
+        // range bounds for the encoders the write will actually create.
+        let write_start = std::time::Instant::now();
+        let write_result = self
+            .write_to_snapshot_range_partitioned(
+                stream,
+                target_size_bytes,
+                new_snapshot_id,
+                target_partitions,
+                // Total bytes of the selected tier inputs — the size estimate
+                // that drives the shard-count floor above. `None` (single
+                // serial writer) for position-delete tables.
+                estimated_bytes,
+                // Compaction re-encodes for the long term: always the full
+                // (Maintenance) encoding cascade, never the cheap delta tier.
+                // A position-delete table's tombstones are file-path scoped and
+                // the position bake-in assumes one output sequence, so this
+                // merge must not fan out however the table is configured. The
+                // partition hint alone cannot say that.
+                //
+                // The SAME value the shard count above was derived from, so the
+                // bounds cannot be cut for a different number of encoders than
+                // this write creates.
+                write_policy,
+                range_bounds.as_deref().map(|bounds| RangePartitioning {
+                    column: None,
+                    bounds,
+                    run_sort_bytes: None,
+                    bounds_estimated: false,
+                }),
+            )
+            .await;
+
+        let (rows, _writer_ops, _stats_acc) = write_result?;
+        let write_ms = write_start.elapsed().as_millis();
+
+        // Sync the new snapshot dir for durability before the catalog commit.
+        if !is_s3 {
+            let snapshot_dir = self.snapshot_dir_path_for(new_snapshot_id);
+            Self::sync_snapshot_dir(&snapshot_dir)
+                .await
+                .map_err(|source| Error::Catalog { source })?;
+            // Page-cache hygiene: the merged output is durable but NOT yet
+            // query-visible (the listing-fence swap below publishes it), so
+            // dropping its just-written pages here races no reader. Stops the
+            // O(table) background compaction from evicting the hot query working
+            // set (scan-under-compaction p99). Linux + local only; best-effort.
+            self.evict_compaction_output_pages(new_snapshot_id).await;
+        }
+
+        Ok(ProtectedRewrite {
+            rows,
+            rows_deleted: merged_plans.iter().map(rows_deleted_by).sum(),
+            plan_build_ms,
+            write_ms,
+        })
+    }
+
     async fn compact_protected_snapshots_subset_inner(
         &self,
         held_write_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -44275,194 +44481,36 @@ impl CayenneTableProvider {
         );
 
         // --- Phase 2: rewrite outside the lock. ---
-        // Build a UNION over the selected inputs, applying each input's own
-        // partial deletion filter exactly as the read path does, then stream
-        // the merged rows into a fresh snapshot dir.
         let phase2_start = std::time::Instant::now();
-        let ctx = self.create_compaction_session_context();
-        let state = ctx.state();
-        let pk_indices = self.pk_column_indices.clone();
-
-        let target_partitions_hint = state.config().target_partitions();
-        // The shard count the write will ACTUALLY use, resolved before the bounds
-        // so they are cut for the encoders that exist.
-        //
-        // Splitting on the session's `target_partitions` instead is silently
-        // destructive: the sink keeps the ascending PREFIX of the bounds it is
-        // handed (`take(num_shards - 1)`), so bounds cut for 48 shards handed to 4
-        // writers keep the 1/48, 2/48 and 3/48 quantiles and leave 45/48 of the
-        // rows on the last one. The hint is not the writer count — the unset
-        // default is `DEFAULT_WRITE_CONCURRENCY`, and a table may configure its
-        // own — so on any host with more cores than that default they disagree.
-        let target_size_bytes = self.context.target_file_size_bytes();
-        let (target_partitions, estimated_bytes) = subset_merge_write_shape(
-            keeps_positions_serial,
-            target_partitions_hint,
-            total_input_bytes,
-        );
-        let write_policy = if keeps_positions_serial {
-            super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL
-        } else {
-            super::delta_encoding::WritePolicy::MAINTENANCE
-        };
-        let write_shards = self.snapshot_shard_count(
-            target_partitions,
-            target_size_bytes,
-            estimated_bytes,
-            write_policy.fan_out,
-        );
-
+        let is_s3 = self.data_in_store();
         let mut captures = Vec::with_capacity(inputs.len());
         for (snapshot_id, _) in &inputs {
             captures.push(self.capture_snapshot_files_under_fence(snapshot_id).await?);
         }
-        let rewrite_inputs: Vec<RewriteInput<'_>> = inputs
-            .iter()
-            .zip(&captures)
-            .map(|((snapshot_id, threshold), files)| RewriteInput {
-                snapshot_id,
-                threshold: *threshold,
-                files,
-            })
-            .collect();
-        let read = self
-            .plan_rewrite_read(
-                &state,
-                &rewrite_inputs,
-                RewriteScan::Snapshot,
-                &pk_indices,
-                &deletion_snapshot,
-                self.maintenance_write_open_files(write_shards, write_policy),
-            )
-            .await?;
-        // Read once the stream is drained: what the deletion filters removed.
-        let merged_plans = read.plans().to_vec();
-        let order = self.protected_rewrite_order();
-        let (stream, range_bounds) = match read {
-            // A partitioned write cuts no range bounds for its encoders.
-            RewriteRead::KeyGroups(plans) => (
-                self.ordered_key_groups_stream(plans, &order, &state.task_ctx())?,
-                None,
-            ),
-            RewriteRead::Union(plans) => {
-                // Captured before `UnionExec` consumes `plans`: the inputs' own
-                // statistics are a histogram of the key, where the union's merged
-                // statistic is only its outer range. Cutting at equal row mass
-                // instead of equal width is what keeps every encoder fed when the
-                // key is skewed.
-                let input_statistics = merge_input_statistics(&plans);
-                let merged_plan = union_of(plans)?;
-                // Range-partition the merge on its shard key when the inputs can say
-                // where the rows are. This is the rewrite that produces the
-                // long-lived layout, and it is the only write with that view: a
-                // streaming CDC write knows nothing about the keys still to arrive,
-                // so it hashes. Hashing here would spread every key across every
-                // output file and leave a predicate on the key nothing to prune.
-                let range_bounds =
-                    self.merge_range_bounds(&input_statistics, &merged_plan, write_shards);
-                let ordered = self.order_rewrite_plan(merged_plan, &order, &state.task_ctx())?;
-                (
-                    datafusion_physical_plan::execute_stream(ordered, state.task_ctx())?,
-                    range_bounds,
-                )
-            }
-        };
-        let plan_build_ms = phase2_start.elapsed().as_millis();
-
         let new_snapshot_id = uuid::Uuid::now_v7().to_string();
-        let is_s3 = self.data_in_store();
-
-        if !is_s3 {
-            let snapshot_dir = self.snapshot_dir_path_for(&new_snapshot_id);
-            Self::ensure_snapshot_dir_exists(&snapshot_dir).await?;
-        }
-
-        // Size-aware parallel merge encode (EFF-1 / Pattern 12). Passing the
-        // selected inputs' total bytes lets `snapshot_shard_count` size the
-        // encoder fan-out as floor(bytes / target_file_size), min 1 — a
-        // second shard is earned at >= 2x the target size — capped at the
-        // write concurrency and the process-global encode budget:
-        //
-        // - a merge whose output fits one target file stays exactly ONE
-        //   shard / one output file, so the read fan-out this compaction
-        //   exists to collapse is unchanged for small merges;
-        // - a merge spanning multiple target files was always going to emit
-        //   multiple files; it now encodes them in parallel (PK-hash
-        //   clustered, like the append path) instead of streaming the whole
-        //   tier through one core.
-        //
-        // Two single-writer safety cases are preserved:
-        // - sorted tables: `snapshot_shard_count` returns 1 when
-        //   `has_sort_columns()` — sharding a globally sorted stream would
-        //   scatter its order across files;
-        // - position-delete tables — BOTH families: PK tables whose resolved
-        //   `deletion_mode` is `position` (`serialize_position_deletes`, the
-        //   same predicate this function's writer/visibility guards use
-        //   above) and PK-less tables on the legacy `PositionBased` strategy.
-        //   Their tombstones are file-path scoped and the rewrite's position
-        //   bake-in assumes a single output sequence, so they keep the serial
-        //   single-WRITER shape explicitly (even a serial writer still rolls
-        //   multiple files past the target size — see the
-        //   `subset_merge_write_shape` docs).
-        // `keeps_positions_serial`, the write shape and `write_policy` are
-        // resolved above, where the shard count they produce is needed to cut the
-        // range bounds for the encoders the write will actually create.
-        let write_start = std::time::Instant::now();
-        let write_result = self
-            .write_to_snapshot_range_partitioned(
-                stream,
-                target_size_bytes,
+        let ProtectedRewrite {
+            rows: total_rows,
+            rows_deleted,
+            plan_build_ms,
+            write_ms,
+        } = match self
+            .rewrite_protected_snapshots(
+                &inputs,
+                &captures,
+                &deletion_snapshot,
+                total_input_bytes,
+                keeps_positions_serial,
                 &new_snapshot_id,
-                target_partitions,
-                // Total bytes of the selected tier inputs — the size estimate
-                // that drives the shard-count floor above. `None` (single
-                // serial writer) for position-delete tables.
-                estimated_bytes,
-                // Compaction re-encodes for the long term: always the full
-                // (Maintenance) encoding cascade, never the cheap delta tier.
-                // A position-delete table's tombstones are file-path scoped and
-                // the position bake-in assumes one output sequence, so this
-                // merge must not fan out however the table is configured. The
-                // partition hint alone cannot say that.
-                //
-                // The SAME value the shard count above was derived from, so the
-                // bounds cannot be cut for a different number of encoders than
-                // this write creates.
-                write_policy,
-                range_bounds.as_deref().map(|bounds| RangePartitioning {
-                    column: None,
-                    bounds,
-                    run_sort_bytes: None,
-                    bounds_estimated: false,
-                }),
             )
-            .await;
-
-        let (total_rows, _writer_ops, _stats_acc) = match write_result {
-            Ok(result) => result,
-            Err(e) => {
+            .await
+        {
+            Ok(rewrite) => rewrite,
+            Err(error) => {
                 self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                     .await;
-                return Err(e);
+                return Err(error);
             }
         };
-        let write_ms = write_start.elapsed().as_millis();
-
-        // Sync the new snapshot dir for durability before the catalog commit.
-        if !is_s3 {
-            let snapshot_dir = self.snapshot_dir_path_for(&new_snapshot_id);
-            if let Err(e) = Self::sync_snapshot_dir(&snapshot_dir).await {
-                self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
-                    .await;
-                return Err(Error::Catalog { source: e });
-            }
-            // Page-cache hygiene: the merged output is durable but NOT yet
-            // query-visible (the listing-fence swap below publishes it), so
-            // dropping its just-written pages here races no reader. Stops the
-            // O(table) background compaction from evicting the hot query working
-            // set (scan-under-compaction p99). Linux + local only; best-effort.
-            self.evict_compaction_output_pages(&new_snapshot_id).await;
-        }
 
         let old_ids: Vec<String> = inputs.iter().map(|(id, _)| id.clone()).collect();
 
@@ -44618,7 +44666,7 @@ impl CayenneTableProvider {
         // once the merge is published: an overwrite that discarded it above removed
         // the rows and the tombstones together.
         self.reclaim_yield_inputs
-            .record_rows_removed_before_reclaim(merged_plans.iter().map(rows_deleted_by).sum());
+            .record_rows_removed_before_reclaim(rows_deleted);
 
         // The merged-away inputs are now unreferenced by the catalog: RETIRE
         // them for event-anchored deferred deletion and sweep whatever earlier
