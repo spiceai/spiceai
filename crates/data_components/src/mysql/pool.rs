@@ -787,13 +787,18 @@ mod tests {
             assert_eq!(parse_tcp_port(value), Ok(port), "{value:?}");
         }
         // The connection string replaces the port, so an unused value is not checked.
-        assert!(
+        let by_url = PoolParams {
+            connection_string: Some("mysql://user:pass@db.internal:3307/app?pool_max=7"),
+            ..PoolParams::default()
+        };
+        let settings = resolve(by_url).expect("a valid connection string");
+        assert_eq!(settings.size, Some(sized(1, 7)));
+        assert_eq!(
             resolve(PoolParams {
                 tcp_port: Some("33o6"),
-                connection_string: Some("mysql://user:pass@db.internal:3307/app"),
-                ..PoolParams::default()
-            })
-            .is_ok()
+                ..by_url
+            }),
+            Ok(settings)
         );
     }
 
@@ -813,13 +818,14 @@ mod tests {
                 )
             );
             for sslmode in ["required", "preferred", "disabled", "Disabled"] {
-                assert!(
+                assert_eq!(
                     resolve(PoolParams {
                         sslmode: Some(sslmode),
                         connection_string,
                         ..PoolParams::default()
                     })
-                    .is_ok(),
+                    .map(|settings| settings.size),
+                    Ok(Some(sized(1, 5))),
                     "{sslmode}"
                 );
             }
