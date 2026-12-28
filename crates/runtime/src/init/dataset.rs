@@ -2487,20 +2487,15 @@ impl Runtime {
                 bootstrap,
                 recreate,
             } => {
-                let shutdown_token = self.status.shutdown_token();
-                let reloaded = {
-                    // Not under the apply lock: the table's accepted writes may have
-                    // to wait for their store, and a source may not answer. An edit
-                    // of this dataset ends the attempt instead of waiting for it.
-                    let Some(_attempt) = load.start_attempt().await else {
-                        return LoadedAgain::Done;
-                    };
-                    tokio::select! {
-                        reloaded = self.full_reload(&ds, connector, bootstrap, recreate) => reloaded,
-                        () = shutdown_token.cancelled() => return LoadedAgain::Done,
-                        () = load.superseded() => return LoadedAgain::Done,
-                    }
+                // Not under the apply lock: the table's accepted writes may have to
+                // wait for their store, and other datasets' edits should not. An edit
+                // of this one waits for the attempt: ending it part-way could leave
+                // no table if the edit is then refused or dropped.
+                let Some(attempt) = load.start_attempt().await else {
+                    return LoadedAgain::PutOff;
                 };
+                let reloaded = self.full_reload(&ds, connector, bootstrap, recreate).await;
+                drop(attempt);
                 let Some(bootstrap) = reloaded else {
                     return if served.is_some() && self.still_serves(&ds.name, served).await {
                         LoadedAgain::PutOff
@@ -2508,6 +2503,10 @@ impl Runtime {
                         LoadedAgain::Done
                     };
                 };
+                // Its further attempts would not run.
+                if load.is_superseded() {
+                    return LoadedAgain::PutOff;
+                }
                 bootstrap
             }
         };
@@ -9733,6 +9732,55 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
             expect_orders(&runtime).await;
             expect_rows_in(&runtime, "copy").await;
+            runtime.status.mark_shutdown();
+        }
+
+        /// A Spicepod change waits for the full reload it finds running. One that is
+        /// dropped then loads nothing itself, so the reload must still finish.
+        #[tokio::test]
+        async fn a_full_reload_finishes_when_the_change_waiting_for_it_is_dropped() {
+            let (runtime, reopening) = serving_orders().await;
+            let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                Arc::downgrade(&runtime),
+                requests,
+            ));
+            let app = runtime.read_app().await.expect("an app is installed");
+            let dataset = runtime
+                .declared_dataset(&app, &orders())
+                .expect("orders is declared");
+            assert!(
+                Arc::clone(&runtime)
+                    .remove_dataset(
+                        orders(),
+                        dataset.acceleration.as_ref(),
+                        CacheInvalidation::Reload,
+                    )
+                    .await
+            );
+            let source = reopening.source.lock().await;
+            let reads = reopening.reads.load(Ordering::SeqCst);
+            changes
+                .send(WriterRoleChange::Dataset(orders()))
+                .expect("the reload loop runs");
+            let loading =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    reopening.reads.load(Ordering::SeqCst) > reads
+                })
+                .await;
+            assert!(loading, "premise: orders must be loading again");
+
+            let applying = runtime.dataset_loads.begin_change();
+            let waited = tokio::time::timeout(
+                Duration::from_millis(500),
+                runtime.dataset_loads.supersede(&orders()),
+            )
+            .await;
+            assert!(waited.is_err(), "the change must wait for the full reload");
+            drop(applying);
+            drop(source);
+
+            expect_orders(&runtime).await;
             runtime.status.mark_shutdown();
         }
 
