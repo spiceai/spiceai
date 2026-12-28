@@ -25,7 +25,7 @@ use crate::provider::partition_key::PartitionKey;
 use crate::provider::sorted_runs::{MAX_REWRITE_SORTED_RUNS, SortedScanOrdering};
 use crate::provider::staged_files::replaced_files::ReplacedFiles;
 use crate::provider::uncommitted_files::FinalKeyWriteGuard;
-use crate::provider::{Error, Result, StagedAppendUnsupportedSnafu, StagedFile};
+use crate::provider::{Error, Result, StagedAppendUnsupportedSnafu, StagedBatch, StagedFile};
 
 /// Files this instance merged, with the swap that declares them. The
 /// instance's cleanup of files no commit names leaves them alone until this is
@@ -43,7 +43,113 @@ impl MergedFiles {
     }
 }
 
+/// How many files of the target size an instance remembers committed files
+/// for. It forgets the oldest beyond that, and the writer's compaction takes
+/// them.
+const REMEMBERED_TARGETS: u64 = 4;
+
+/// The committed data files an instance staged and has not merged, oldest
+/// first. Kept in memory only: an instance that restarts merges none of the
+/// files it staged before, and the writer's compaction takes them.
+#[derive(Debug, Default)]
+pub(super) struct OwnCommittedFiles {
+    files: parking_lot::Mutex<std::collections::VecDeque<(String, u64)>>,
+}
+
+impl OwnCommittedFiles {
+    /// Remember `files`, each a name with its size, except a file that
+    /// already holds `target` bytes; then forget the oldest while the rest
+    /// hold more than [`REMEMBERED_TARGETS`] times `target`.
+    pub(super) fn remember(&self, files: impl IntoIterator<Item = (String, u64)>, target: u64) {
+        let mut remembered = self.files.lock();
+        remembered.extend(files.into_iter().filter(|(_, size)| *size < target));
+        let most = target.saturating_mul(REMEMBERED_TARGETS);
+        let mut bytes: u64 = remembered.iter().map(|(_, size)| *size).sum();
+        while bytes > most
+            && let Some((_, size)) = remembered.pop_front()
+        {
+            bytes -= size;
+        }
+    }
+
+    /// Take the oldest files that together hold `target` bytes, or none
+    /// while all of them hold less. A file taken is not remembered again,
+    /// whatever its merge comes to.
+    pub(super) fn take(&self, target: u64) -> Option<Vec<(String, u64)>> {
+        if target == 0 {
+            return None;
+        }
+        let mut remembered = self.files.lock();
+        let mut bytes = 0_u64;
+        let last = remembered.iter().position(|(_, size)| {
+            bytes = bytes.saturating_add(*size);
+            bytes >= target
+        })?;
+        Some(remembered.drain(..=last).collect())
+    }
+}
+
 impl CayenneTableProvider {
+    /// Remember the files of the staged batch `batch`, which the dataset's
+    /// writer answered that it committed, for
+    /// [`Self::merge_remembered_files`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `batch` is not an encoded staged batch.
+    pub fn remember_committed_staged_batch(&self, batch: &[u8]) -> Result<()> {
+        let batch = StagedBatch::decode(batch)?;
+        self.own_committed_files.remember(
+            batch.files.into_iter().map(|file| (file.name, file.size)),
+            self.merge_target_bytes(),
+        );
+        Ok(())
+    }
+
+    /// Merge the oldest remembered files once they hold one file of the
+    /// target size ([`Self::merge_committed_files`]), and return the swap
+    /// that declares the merge. The files are forgotten as their merge
+    /// starts, so a merge that fails, or whose swap the writer does not
+    /// commit, is not tried again: the writer's compaction takes its files,
+    /// and the next call merges the files after them.
+    ///
+    /// Returns `None` while the remembered files hold less, on the dataset's
+    /// writer and for a dataset that keeps an index of its rows, and when
+    /// [`Self::merge_committed_files`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`Self::merge_committed_files`].
+    pub async fn merge_remembered_files(&self) -> Result<Option<MergedFiles>> {
+        self.merge_remembered_files_holding(self.merge_target_bytes())
+            .await
+    }
+
+    /// [`Self::merge_remembered_files`] for files that hold `target` bytes.
+    pub(super) async fn merge_remembered_files_holding(
+        &self,
+        target: u64,
+    ) -> Result<Option<MergedFiles>> {
+        if !self.merges_committed_files() {
+            return Ok(None);
+        }
+        let Some(files) = self.own_committed_files.take(target) else {
+            return Ok(None);
+        };
+        self.merge_committed_files(&files).await
+    }
+
+    /// Whether this instance merges the files it staged: it does not write
+    /// the dataset, whose writer compacts them itself, and the dataset keeps
+    /// no index of its rows, which only the writer's compaction writes.
+    fn merges_committed_files(&self) -> bool {
+        !self.writes_dataset() && self.full_text_write.is_none() && self.lookup_index.is_none()
+    }
+
+    fn merge_target_bytes(&self) -> u64 {
+        u64::try_from(self.target_file_size_bytes()).unwrap_or(u64::MAX)
+    }
+
     /// Merge the committed data files `inputs`, each a name with its size,
     /// into files of the target size at final keys, and return the swap that
     /// declares them. A dataset with a sort order gets its rows in that

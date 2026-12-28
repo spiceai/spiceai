@@ -5232,6 +5232,9 @@ pub struct CayenneTableProvider {
     /// in snapshot directories and no commit names yet (see
     /// [`super::uncommitted_files`]). Shared by every clone.
     uncommitted_files: Arc<super::uncommitted_files::UncommittedFiles>,
+    /// The committed files this instance staged and has not merged. Shared by
+    /// every clone.
+    own_committed_files: Arc<merge_committed::OwnCommittedFiles>,
     /// Whether this instance may still write: it admits each write
     /// ([`Self::admit_write`]) until a provider opened over its pins takes the
     /// table over (see [`super::hand_over`]). Shared by every clone, as is the
@@ -19163,6 +19166,7 @@ impl CayenneTableProvider {
             bake_held_back_by_pending_delete: Arc::new(HeldBackNote::default()),
             mem_tier_clears: Arc::new(AtomicU64::new(0)),
             uncommitted_files,
+            own_committed_files: Arc::default(),
             orphan_age_floor_ms: Arc::new(AtomicU64::new(
                 u64::try_from(super::orphan_sweep::ORPHAN_AGE_FLOOR.as_millis())
                     .unwrap_or(u64::MAX),
@@ -22303,6 +22307,7 @@ impl CayenneTableProvider {
             bake_held_back_by_pending_delete: Arc::clone(&self.bake_held_back_by_pending_delete),
             mem_tier_clears: Arc::clone(&self.mem_tier_clears),
             uncommitted_files: Arc::clone(&self.uncommitted_files),
+            own_committed_files: Arc::clone(&self.own_committed_files),
             write_admission: Arc::clone(&self.write_admission),
             hand_over: Arc::clone(&self.hand_over),
             orphan_age_floor_ms: Arc::clone(&self.orphan_age_floor_ms),
