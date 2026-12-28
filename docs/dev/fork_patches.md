@@ -156,12 +156,7 @@ takes from crates.io. Their tests stay where they were, in
 `crates/runtime-udfs-api/tests/json_semantics.rs`, and now guard the release rather
 than a pin.
 
-`delta-kernel-rs` is no longer a fork either. Its `spiceai-0.27` branch carried no Spice patch —
-the two from earlier lines are upstream: file skipping on a timestamp column by its max
-statistics (delta-io/delta-kernel-rs#2249, since `0.21.0`) and the Azure handling of the Parquet
-reader, now in `delta_kernel_default_engine` — and the workspace takes `0.30.1` from crates.io.
-`crates/runtime/tests/delta_lake/mod.rs::query_delta_lake_with_timestamp_pruning` checks the file
-skipping against the release; it runs in `integration.yml`, not in the sign-off gate.
+`delta-kernel-rs` is no longer a fork either: its patches are upstream, and the workspace takes `0.30.1` from crates.io.
 
 ---
 
@@ -859,11 +854,8 @@ first words of their rows; the rows hold the detail and the guards.
 
 **Every ADBC source**
 
-- `adbc_core`, `adbc_driver_manager` and `adbc_ffi` come from crates.io since the move to Arrow 60, so
-  the `arrow-adbc` fork has no section here. Its lock-free statement cancel is upstream since ADBC 25
-  ([apache/arrow-adbc#4858](https://github.com/apache/arrow-adbc/pull/4858)), and the guard of the
-  "Cancel an abandoned ADBC query" row still covers it. Its other patch narrowed the arrow requirement
-  to one major; the published crates allow `>=58, <61`, and `Cargo.lock` holds only Arrow 60.
+- `adbc_core`, `adbc_driver_manager` and `adbc_ffi` come from crates.io since the move to Arrow 60: the `arrow-adbc`
+  fork's cancel fix is upstream ([apache/arrow-adbc#4858](https://github.com/apache/arrow-adbc/pull/4858)), so it has no section here.
 - [table-providers](#datafusion-federation-and-datafusion-table-providers):
   - "Cancel an abandoned ADBC query"
   - "Blocking driver calls, pool checkouts and connection checks"
