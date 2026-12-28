@@ -1,0 +1,117 @@
+name: adbc-sqlite-catalog
+duration: 4s
+description: >
+  An ADBC catalog over SQLite, a database without schemas, lists its tables under
+  a schema with an empty name and answers each one with the rows sqlite3 reads:
+  mixed-case and spaced names, a reserved word, a view, filters, aggregates and
+  joins, with federation on and off. A catalog whose connection pool cannot be
+  built says which setting is wrong, once, and the other catalogs keep serving.
+
+sources:
+  src: { kind: sqlite }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: adbc-sqlite-catalog
+  catalogs:
+    - from: adbc
+      name: lite
+      exclude: ['*.secret']
+      params: ${sources.src.adbc_params}
+    - from: adbc
+      name: local
+      include: ['*.items', '*.readings']
+      params:
+        $merge: ${sources.src.adbc_params}
+        query_federation: disabled
+    - from: adbc
+      name: idle_above_size
+      params:
+        $merge: ${sources.src.adbc_params}
+        connection_pool_size: '2'
+        connection_pool_min_idle: '3'
+    - from: adbc
+      name: no_connections
+      params:
+        $merge: ${sources.src.adbc_params}
+        connection_pool_size: '0'
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE readings (id INTEGER, item_id INTEGER, value DOUBLE, note TEXT);
+        INSERT INTO readings VALUES (1, 1, 1.25, 'café'), (2, 1, -2.5, '東京'), (3, 2, NULL, NULL), (4, 2, 0.5, '');
+        CREATE TABLE items (id INTEGER, name TEXT);
+        INSERT INTO items VALUES (1, 'alpha'), (2, 'βeta');
+        CREATE TABLE "Mixed Case" ("Id" INTEGER, "order" TEXT);
+        INSERT INTO "Mixed Case" VALUES (7, 'seven'), (8, NULL);
+        CREATE TABLE "select" (id INTEGER);
+        INSERT INTO "select" VALUES (5);
+        CREATE VIEW named AS SELECT r.id, i.name FROM readings r JOIN items i ON r.item_id = i.id;
+        CREATE TABLE secret (id INTEGER);
+        INSERT INTO secret VALUES (99);
+  - source-query: { src: SELECT * FROM readings }
+    expect:
+      rows: &readings
+        - [1, 1, '1.25', café]
+        - [2, 1, '-2.5', 東京]
+        - [3, 2, null, null]
+        - [4, 2, '0.5', '']
+  - source-query: { src: SELECT id FROM readings WHERE value > 0 }
+    expect: { rows: &positive [[1], [4]] }
+  - source-query: { src: 'SELECT i.name, count(*) AS n, count(r.note) AS notes, sum(r.value) AS total FROM readings r JOIN items i ON r.item_id = i.id GROUP BY i.name' }
+    expect: { rows: &joined [[alpha, 2, 2, '-1.25'], [βeta, 2, 1, '0.5']] }
+  - source-query: { src: 'SELECT "Id", "order" FROM "Mixed Case"' }
+    expect: { rows: &mixed [[7, seven], [8, null]] }
+  - source-query: { src: 'SELECT id FROM "select"' }
+    expect: { rows: &reserved [[5]] }
+  - source-query: { src: 'SELECT id, name FROM named' }
+    expect: { rows: &named [[1, alpha], [2, alpha], [3, βeta], [4, βeta]] }
+
+  - start: { ready: false }
+  - query: >
+      SELECT table_schema, table_name FROM information_schema.tables
+      WHERE table_catalog = 'lite' AND table_schema <> 'information_schema'
+    expect: { rows: [['', readings], ['', items], ['', Mixed Case], ['', select], ['', named]] }
+    eventually: 30s
+  - query: >
+      SELECT table_name FROM information_schema.tables
+      WHERE table_catalog = 'local' AND table_schema <> 'information_schema'
+    expect: { rows: [[readings], [items]] }
+    eventually: 30s
+  - query: SELECT * FROM lite."".readings
+    expect: { rows: *readings }
+  - query: SELECT id FROM lite."".readings WHERE value > 0
+    expect: { rows: *positive }
+  - query: >
+      SELECT i.name, count(*) AS n, count(r.note) AS notes, sum(r.value) AS total
+      FROM lite."".readings r JOIN lite."".items i ON r.item_id = i.id GROUP BY i.name
+    expect: { rows: *joined }
+  - query: SELECT "Id", "order" FROM lite.""."Mixed Case"
+    expect: { rows: *mixed }
+  - query: SELECT id FROM lite.""."select"
+    expect: { rows: *reserved }
+  - query: SELECT id, name FROM lite."".named
+    expect: { rows: *named }
+  - query: SELECT * FROM lite."".secret
+    expect-error: not found
+  - query: SELECT * FROM local."".readings
+    expect: { rows: *readings }
+  - query: >
+      SELECT i.name, count(*) AS n, count(r.note) AS notes, sum(r.value) AS total
+      FROM local."".readings r JOIN local."".items i ON r.item_id = i.id GROUP BY i.name
+    expect: { rows: *joined }
+
+  # Longer than the first retries of a load that is retried.
+  - assert-log:
+      contains:
+        - "catalog idle_above_size .adbc. with an invalid configuration. Invalid value for parameter 'connection_pool_min_idle': 3 is more than the 2 connections `connection_pool_size` allows"
+        - "catalog no_connections .adbc. with an invalid configuration. Invalid value for parameter 'connection_pool_size': expected a positive integer, got '0'"
+      lacks: [panicked]
+    eventually: 10s
+  - sleep: 5s
+  - assert-log:
+      count:
+        "Failed to initialize catalog connector: .*idle_above_size": 1
+        "Failed to initialize catalog connector: .*no_connections": 1
