@@ -48,6 +48,7 @@ variants:
 
 defaults:
   expect: { oracle: ref }
+  single-node: ADBC opens the DuckDB file read-write, so an executor cannot open it beside the scheduler
 
 steps:
   # The `dbgen` step copies every row through the CLI, which is slow at this scale.
