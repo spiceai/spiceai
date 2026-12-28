@@ -69,12 +69,21 @@ impl RefreshTask {
         mark: AppendMark,
         source: &Arc<dyn TableProvider>,
     ) -> Expr {
-        let after_mark = converter.convert_high_water_mark(mark.time, mark.partition);
+        let text_bound = self.source_text_bound(converter, mark.time);
+        let after_mark = text_bound.iter().cloned().fold(
+            converter.convert_high_water_mark(mark.time, mark.partition),
+            Expr::and,
+        );
         if !self.appends_null_times(refresh) {
             return after_mark;
         }
-        let or_null_time =
-            converter.convert_high_water_mark_or_null_time(mark.time, mark.partition);
+        let or_null_time = text_bound
+            .map(|bound| converter.or_null_time(bound))
+            .into_iter()
+            .fold(
+                converter.convert_high_water_mark_or_null_time(mark.time, mark.partition),
+                Expr::and,
+            );
         let Some(reason) = self.cannot_append_null_times(source, &after_mark, &or_null_time) else {
             return or_null_time;
         };
@@ -364,7 +373,7 @@ mod tests {
     use super::super::RefreshTaskBuilder;
     use super::*;
     use crate::accelerated::refresh::VersionsByTime;
-    use arrow::array::{AsArray, Int32Array, TimestampNanosecondArray};
+    use arrow::array::{AsArray, Int32Array, StringArray, TimestampNanosecondArray};
     use arrow::datatypes::{DataType, Field, Int32Type, Schema, TimeUnit, TimestampNanosecondType};
     use data_components::arrow::write::MemTable;
     use datafusion::catalog::Session;
@@ -373,6 +382,7 @@ mod tests {
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::prelude::{lit, now};
     use futures::TryStreamExt;
+    use runtime_component::dataset::TimeFormat;
     use runtime_component::dataset::acceleration::RefreshMode;
     use runtime_table_partition::creator::{Error as PartitionCreatorError, PartitionCreator};
     use runtime_table_partition::{Partition, expression::PartitionedBy};
@@ -497,6 +507,52 @@ mod tests {
         .await;
         rows.sort_unstable();
         assert_eq!(rows, [(2, None, 0), (3, None, 0), (4, Some(200), 0)]);
+    }
+
+    /// An append on ISO 8601 text bounds its read by the text as well, and a NULL passes
+    /// that bound too.
+    #[tokio::test]
+    async fn a_late_null_time_row_of_a_text_column_loads() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("Id", DataType::Int32, false),
+            Field::new("Ts", DataType::Utf8, true),
+        ]));
+        let table = |rows: &[(i32, Option<&str>)]| {
+            let ids = rows.iter().map(|(id, _)| *id).collect::<Int32Array>();
+            let times = rows.iter().map(|(_, ts)| *ts).collect::<StringArray>();
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(times)])
+                    .expect("the rows make a batch");
+            let table = MemTable::try_new(Arc::clone(&schema), vec![vec![batch]])
+                .expect("the rows make a table");
+            Arc::new(table) as Arc<dyn TableProvider>
+        };
+        let stored = (1, Some("2031-05-01T10:00:00Z"));
+        let source = table(&[stored, (2, None), (3, Some("2031-05-01T11:00:00Z"))]);
+        let refresh = append().time_format(TimeFormat::ISO8601);
+        let Ok(update) = task(source, table(&[stored]))
+            .time_filtered_append(&refresh, None)
+            .await
+        else {
+            panic!("the append reads its source");
+        };
+        let batches: Vec<_> = update
+            .data
+            .try_collect()
+            .await
+            .expect("the append reads its rows");
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [2, 3]);
     }
 
     /// With a key a row with a NULL time loads only when its key is not stored, by

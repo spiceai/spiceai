@@ -924,7 +924,11 @@ pub(super) fn check_scanned_schemas(
                 matches = scan_matches_schema(scan, &raw.schema());
             }
             if !matches {
-                return Err(DataFusionError::Plan(format!("Table '{}' changed schema while planning the query, so no result rows were returned.", scan.table_name)));
+                return Err(DataFusionError::External(
+                    error::SpiceExternalError::schema_changed_during_planning(
+                        scan.table_name.to_string(),
+                    ),
+                ));
             }
         }
         Ok(TreeNodeRecursion::Continue)

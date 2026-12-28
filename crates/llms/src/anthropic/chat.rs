@@ -641,7 +641,8 @@ fn system_message_from_messages(messages: &[ChatCompletionRequestMessage]) -> Op
 /// unset choice and `auto` give the same request, and a tool loop that sets `auto` after its
 /// first round keeps Anthropic's prompt cache, which does not hold across a change of
 /// `tool_choice`. To ask for one tool call at a time without a `tool_choice`, a request that
-/// offers tools gets `auto`. Without tools, there is no tool choice.
+/// offers tools gets `auto`. `none` is sent as `none`, since leaving it out would mean `auto`.
+/// Without tools, neither is sent.
 fn tool_choice_param(
     tool_choice: Option<ChatCompletionToolChoiceOption>,
     parallel_tool_calls: Option<bool>,
@@ -659,7 +660,10 @@ fn tool_choice_param(
             function: FunctionName { name },
             ..
         })) => Some(ToolChoiceParam::tool(name, disable_parallel_tool_use)),
-        // AllowedTools and Custom are not supported; ToolChoiceOptions::None maps to None.
+        Some(ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::None)) => {
+            offers_tools.then(ToolChoiceParam::none)
+        }
+        // AllowedTools and Custom are not supported.
         _ => None,
     }
 }
@@ -943,6 +947,26 @@ mod tests {
             ),
             json!({ "type": "auto", "disable_parallel_tool_use": true })
         );
+    }
+
+    /// `none` forbids tool calls, so it is sent, and without `disable_parallel_tool_use`, which
+    /// Anthropic's `none` does not have.
+    #[test]
+    fn none_is_sent_as_none() {
+        let none = || {
+            Some(ChatCompletionToolChoiceOption::Mode(
+                ToolChoiceOptions::None,
+            ))
+        };
+
+        for parallel_tool_calls in [None, Some(true), Some(false)] {
+            assert_eq!(
+                anthropic_tool_choice(none(), parallel_tool_calls),
+                json!({ "type": "none" }),
+                "parallel_tool_calls: {parallel_tool_calls:?}"
+            );
+        }
+        assert!(tool_choice_param(none(), None, false).is_none());
     }
 
     /// A request without tools gets no tool choice, whatever `parallel_tool_calls` says.

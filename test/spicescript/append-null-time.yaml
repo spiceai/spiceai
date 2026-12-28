@@ -14,7 +14,7 @@ variants:
   as-written: federated
   # The spicepod as written, with the prototype object-native Cayenne metastore.
   object-native: object-native
-  memory: { datasets: { events: { acceleration: { mode: memory } }, keyed: { acceleration: { mode: memory } }, expiring: { acceleration: { mode: memory } } } }
+  memory: { datasets: { events: { acceleration: { mode: memory } }, iso_events: { acceleration: { mode: memory } }, keyed: { acceleration: { mode: memory } }, expiring: { acceleration: { mode: memory } } } }
 
 spicepod:
   version: v1
@@ -26,6 +26,13 @@ spicepod:
       params: ${sources.src.params}
       time_column: ts
       time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    # ISO 8601 text, which the refresh also bounds as text: with a NULL, an offset and a fraction.
+    - from: postgres:public.iso_events
+      name: iso_events
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: iso8601
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
     - from: postgres:public.keyed
       name: keyed
@@ -46,6 +53,8 @@ steps:
       src: |
         CREATE TABLE events (id int NOT NULL, ts timestamptz, val text);
         INSERT INTO events VALUES (1, '2031-05-01 10:00Z', 'a'), (2, NULL, 'a');
+        CREATE TABLE iso_events (id int NOT NULL, ts text, val text);
+        INSERT INTO iso_events VALUES (1, '2031-05-01T10:00:00Z', 'a'), (2, NULL, 'a');
         CREATE TABLE keyed (id int NOT NULL, ts timestamptz, val text);
         INSERT INTO keyed VALUES (1, '2031-05-01 10:00Z', 'a'), (2, NULL, 'a'), (3, '2031-05-01 09:00Z', 'a');
         CREATE TABLE expiring (id int NOT NULL, ts timestamptz, deleted boolean);
@@ -53,27 +62,34 @@ steps:
         CREATE VIEW newest AS SELECT DISTINCT ON (id) id, ts, val FROM keyed ORDER BY id, ts DESC NULLS LAST;
   - start: {}
   - query: SELECT * FROM events
+  - query: SELECT * FROM iso_events
   - query: SELECT * FROM keyed
     oracle-sql: SELECT * FROM newest
   # Two late rows with no time, one of them a copy of a stored row, and a row with a time.
   - source-exec: { src: "INSERT INTO events VALUES (3, NULL, 'b'), (2, NULL, 'a'), (4, '2031-05-01 11:00Z', 'b')" }
+  # Row 4 reads as an earlier text than the stored maximum, and row 6 as a later one than row 5.
+  - source-exec: { src: "INSERT INTO iso_events VALUES (3, NULL, 'b'), (4, '2031-05-01T06:30:00-05:00', 'b'), (5, '2031-05-01T11:00:00.250Z', 'b'), (6, '2031-05-01T12:30:00.5+02:00', 'b')" }
   # Late versions with no time of two stored keys and of a new one.
   - source-exec: { src: "INSERT INTO keyed VALUES (1, NULL, 'late'), (3, NULL, 'late'), (4, NULL, 'b'), (5, '2031-05-01 11:00Z', 'b')" }
   # Rows with no time: one that retention_sql deletes and two that it keeps.
   - source-exec: { src: "INSERT INTO expiring VALUES (2, NULL, true), (3, NULL, false), (4, NULL, NULL)" }
   - refresh: events
+  - refresh: iso_events
   - refresh: keyed
   - refresh: expiring
   - query: SELECT * FROM events
+  - query: SELECT * FROM iso_events
   - query: SELECT * FROM keyed
     oracle-sql: SELECT * FROM newest
   - query: SELECT * FROM expiring
     oracle-sql: SELECT * FROM expiring WHERE deleted IS NOT TRUE
   # Nothing new at the source.
   - refresh: events
+  - refresh: iso_events
   - refresh: keyed
   - refresh: expiring
   - query: SELECT * FROM events
+  - query: SELECT * FROM iso_events
   - query: SELECT * FROM keyed
     oracle-sql: SELECT * FROM newest
   - query: SELECT * FROM expiring
