@@ -18,7 +18,8 @@ limitations under the License.
 //!
 //! Ignored by default: it needs a live NFS version 3 server, named by `SPICE_NFS_TEST_HOST`,
 //! that exports `/exports/data` and `/exports/other` with the files of [`small`], [`large`]
-//! and [`OTHER`].
+//! and [`OTHER`], and `/exports/links` with `target.csv`, a copy of [`OTHER`], and
+//! `sub/link.csv`, a symbolic link to `../target.csv`.
 
 #![cfg(feature = "nfs")]
 #![expect(clippy::expect_used, reason = "test helpers")]
@@ -108,6 +109,12 @@ async fn one_store_reads_every_export_of_its_host() {
     assert_eq!(nfs.head(&file).await.expect("the file").size, size);
     let range = nfs.get_range(&file, 5..size - 5).await.expect("a range");
     assert!(range == large.as_bytes()[5..large.len() - 5]);
+
+    // The link leaves its directory but not the export.
+    let nfs = store(&format!("nfs://{host}/exports/links/sub/link.csv"));
+    let link = Path::from("exports/links/sub/link.csv");
+    let read = nfs.get(&link).await.expect("the link is followed");
+    assert_eq!(read.bytes().await.expect("its target is read"), OTHER);
 
     let error = list_error(&format!("nfs://{host}/nowhere/"), "nowhere").await;
     assert!(

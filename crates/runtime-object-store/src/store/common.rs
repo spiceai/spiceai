@@ -213,6 +213,22 @@ pub fn directory_and_ancestors(directory: &str) -> Vec<String> {
     directories
 }
 
+/// The directories to try to mount to reach `directory`: the exports in `listed` that hold it,
+/// then every other directory above it, each group from the deepest up.
+#[must_use]
+pub fn mount_order(directory: &str, listed: &[String]) -> Vec<String> {
+    let is_listed = |candidate: &String| {
+        listed
+            .iter()
+            .any(|export| export.trim_end_matches('/') == candidate.trim_end_matches('/'))
+    };
+    let (mut order, others): (Vec<_>, Vec<_>) = directory_and_ancestors(directory)
+        .into_iter()
+        .partition(is_listed);
+    order.extend(others);
+    order
+}
+
 /// The path of `absolute` below `root`, starting with `/`, or `None` when it is elsewhere.
 #[must_use]
 pub fn path_below(root: &str, absolute: &str) -> Option<String> {
@@ -347,6 +363,26 @@ mod tests {
         );
         assert_eq!(directory_and_ancestors("/"), ["/"]);
         assert_eq!(directory_and_ancestors(""), ["/"]);
+    }
+
+    #[test]
+    fn a_listed_export_is_mounted_before_a_directory_inside_it() {
+        let order = |listed: &[&str]| {
+            let listed: Vec<_> = listed.iter().map(ToString::to_string).collect();
+            mount_order("/exports/data/sales", &listed)
+        };
+        assert_eq!(
+            order(&["/exports/data/", "/exports/dat", "/exports/data/sales/2024"]),
+            ["/exports/data", "/exports/data/sales", "/exports", "/"]
+        );
+        assert_eq!(
+            order(&["/", "/exports/data"]),
+            ["/exports/data", "/", "/exports/data/sales", "/exports"]
+        );
+        assert_eq!(
+            order(&[]),
+            ["/exports/data/sales", "/exports/data", "/exports", "/"]
+        );
     }
 
     #[test]

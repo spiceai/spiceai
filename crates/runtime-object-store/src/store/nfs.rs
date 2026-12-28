@@ -34,8 +34,8 @@ use object_store::{
 
 use super::common::{
     DirEntry, build_byte_range, build_object_meta, directory_and_ancestors, generic_error,
-    path_below, process_directory_entries, process_directory_entries_shallow, read_full,
-    resolve_range,
+    mount_order, path_below, process_directory_entries, process_directory_entries_shallow,
+    read_full, resolve_range,
 };
 
 const STORE_NAME: &str = "NFS";
@@ -98,9 +98,9 @@ impl NFSClientConfig {
 
     /// Mount the export that holds `directory`, an absolute path on the server.
     ///
-    /// The path does not say where the export ends, so this tries the directory itself and
-    /// then each one above it. Most servers mount any directory of an export; the others
-    /// mount only its root.
+    /// The path does not say where the export ends. A directory inside an export can often be
+    /// mounted too, but libnfs follows a symbolic link only within the mount, so the export
+    /// itself is preferred.
     fn connect(&self, directory: &str) -> object_store::Result<Mount> {
         if let Some(timeout) = self.timeout {
             tracing::debug!(
@@ -117,14 +117,18 @@ impl NFSClientConfig {
             self.exports.remove(directory);
         }
 
-        for (tried, export) in directory_and_ancestors(directory).into_iter().enumerate() {
+        // libnfs reports a refused mount and an unreachable server alike, so tell them apart here.
+        self.ensure_reachable()?;
+        // Not every server lists its exports, so the list only decides what is tried first.
+        let listed: Vec<_> = libnfs::exports(&self.server)
+            .unwrap_or_default()
+            .iter()
+            .map(|export| export.to_string_lossy().into_owned())
+            .collect();
+        for export in mount_order(directory, &listed) {
             if let Ok(mount) = self.mount(&export) {
                 self.exports.insert(directory.to_string(), export);
                 return Ok(mount);
-            }
-            if tried == 0 {
-                // libnfs reports a refused mount and an unreachable server alike.
-                self.ensure_reachable()?;
             }
         }
         Err(handle_error(format!(

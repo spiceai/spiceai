@@ -260,6 +260,38 @@ impl Drop for NfsFile {
     }
 }
 
+/// The directories `server` says it exports.
+///
+/// # Errors
+///
+/// Returns an error if the server cannot be asked, or lists no export. libnfs does not say which.
+pub fn exports(server: &str) -> Result<Vec<PathBuf>> {
+    let server = CString::new(server).context(InvalidPathSnafu)?;
+    // SAFETY: `server` is a NUL-terminated string that outlives the call. The list libnfs
+    // returns, and each name in it, stays valid until `mount_free_export_list`, and every
+    // name is copied before that.
+    unsafe {
+        let list = sys::mount_getexports(server.as_ptr());
+        if list.is_null() {
+            return NfsOperationFailedSnafu {
+                message: "the server returned no list of exports".to_string(),
+            }
+            .fail();
+        }
+        let mut exports = Vec::new();
+        let mut node = list;
+        while let Some(export) = node.as_ref() {
+            if !export.ex_dir.is_null() {
+                let name = CStr::from_ptr(export.ex_dir).to_bytes();
+                exports.push(PathBuf::from(std::ffi::OsStr::from_bytes(name)));
+            }
+            node = export.ex_next;
+        }
+        sys::mount_free_export_list(list);
+        Ok(exports)
+    }
+}
+
 impl Nfs {
     /// Create a new NFS client context.
     ///
