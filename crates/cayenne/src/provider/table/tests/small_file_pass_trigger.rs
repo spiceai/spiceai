@@ -1235,3 +1235,181 @@ async fn a_file_written_back_that_leaves_the_mid_tier_is_offered() {
     assert_eq!(offered(1 << 20), 2);
     assert_eq!(offered(4 << 20), 3);
 }
+
+/// What a keyless table counts once its writes' maintenance has run: `SELECT
+/// count(*)`, which an exact row count answers without a scan, and the row
+/// count the table reports.
+async fn counted_rows(
+    provider: &CayenneTableProvider,
+) -> (i64, Option<datafusion::common::stats::Precision<usize>>) {
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("the writes' maintenance runs");
+    let reported = TableProvider::statistics(provider).map(|statistics| statistics.num_rows);
+    let ctx = SessionContext::new();
+    ctx.register_table("counted", Arc::new(provider.clone_for_write()))
+        .expect("register the table");
+    let batches = ctx
+        .sql("SELECT count(*) AS n FROM counted")
+        .await
+        .expect("plan the count")
+        .collect()
+        .await
+        .expect("count");
+    let counted = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("an Int64 count")
+        .value(0);
+    (counted, reported)
+}
+
+/// The row count `reported`, exact or estimated.
+fn reported_value(reported: Option<datafusion::common::stats::Precision<usize>>) -> Option<i64> {
+    reported
+        .and_then(|rows| rows.get_value().copied())
+        .map(|rows| i64::try_from(rows).expect("fits"))
+}
+
+/// `UPDATE <table> SET v = v + 1 WHERE id < 10` on `provider`, which matches
+/// ten rows and keeps every row.
+async fn increment_first_ten(
+    provider: CayenneTableProvider,
+) -> datafusion::error::Result<Vec<RecordBatch>> {
+    let ctx = SessionContext::new();
+    let plan = provider
+        .update(
+            &ctx.state(),
+            vec![(
+                "v".to_string(),
+                datafusion::prelude::col("v") + datafusion::prelude::lit(1_i64),
+            )],
+            vec![datafusion::prelude::col("id").lt(datafusion::prelude::lit(10_i64))],
+        )
+        .await?;
+    collect(plan, ctx.task_ctx()).await
+}
+
+/// After an UPDATE that keeps every row, `table` holds `committed` rows:
+/// `count(*)` and the reported row count say so now, after a write of one more
+/// batch, and after the table is reopened from the store.
+async fn assert_counts(table: &Keyless, committed: i64) {
+    let (counted, reported) = counted_rows(&table.provider).await;
+    assert_eq!(counted, committed, "count(*) is the committed rows");
+    assert_eq!(
+        reported_value(reported),
+        Some(committed),
+        "the reported row count is the committed rows ({reported:?})"
+    );
+    insert_batch(&table.provider, rows(committed, ROWS_PER_WRITE)).await;
+    let (counted, reported) = counted_rows(&table.provider).await;
+    assert_eq!(
+        counted,
+        committed + ROWS_PER_WRITE,
+        "count(*) after one more write"
+    );
+    assert_eq!(
+        reported_value(reported),
+        Some(committed + ROWS_PER_WRITE),
+        "the reported row count after one more write ({reported:?})"
+    );
+    let reopened = table.reopen().await;
+    let (counted, reported) = counted_rows(&reopened).await;
+    assert_eq!(
+        counted,
+        committed + ROWS_PER_WRITE,
+        "count(*) after a reopen"
+    );
+    assert_eq!(
+        reported_value(reported),
+        Some(counted),
+        "the reported row count after a reopen agrees with count(*) ({reported:?})"
+    );
+}
+
+/// A held UPDATE of a keyless table cancelled after its legs ran and before its
+/// change was handed over committed nothing, so the table counts the rows it
+/// was seeded with: exactly, as it did before the UPDATE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_update_cancelled_before_its_hand_over_counts_no_row() {
+    use crate::provider::update_exec::BEFORE_HELD_COMMIT;
+    let table = Keyless::seeded("held_update_cancel_row_count").await;
+    let seeded = SEEDED_WRITES * ROWS_PER_WRITE;
+    let (counted, reported) = counted_rows(&table.provider).await;
+    assert_eq!(
+        (counted, reported),
+        (
+            seeded,
+            Some(datafusion::common::stats::Precision::Exact(
+                usize::try_from(seeded).expect("fits")
+            ))
+        ),
+        "precondition: the seed, counted exactly"
+    );
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+    let stall = Box::pin(async move {
+        let _ = reached_tx.send(());
+        futures::future::pending::<()>().await;
+    }) as futures::future::BoxFuture<'static, ()>;
+    BEFORE_HELD_COMMIT
+        .lock()
+        .insert(table.name.to_string(), vec![stall]);
+    let update = tokio::spawn(increment_first_ten(table.provider.clone_for_write()));
+    tokio::time::timeout(Duration::from_secs(30), reached_rx)
+        .await
+        .expect("the UPDATE's legs run")
+        .expect("the stall signals before it waits");
+    update.abort();
+    assert!(
+        update
+            .await
+            .expect_err("the UPDATE was cancelled")
+            .is_cancelled(),
+        "the UPDATE ended by its cancellation"
+    );
+    BEFORE_HELD_COMMIT.lock().remove(table.name);
+    let (_, reported) = counted_rows(&table.provider).await;
+    assert_eq!(
+        reported,
+        Some(datafusion::common::stats::Precision::Exact(
+            usize::try_from(seeded).expect("fits")
+        )),
+        "the cancelled UPDATE left the exact count"
+    );
+    assert_counts(&table, seeded).await;
+}
+
+/// A held UPDATE of a keyless table that fails after its legs ran (one of its
+/// replacement rows is lost, so it wrote back fewer rows than it matched)
+/// committed nothing, so the table counts the rows it was seeded with. A
+/// compaction cannot refuse such an UPDATE instead: on a table without a
+/// primary key it waits for the write lock the UPDATE holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_update_that_fails_after_its_legs_counts_no_row() {
+    use crate::provider::update_exec::{REPLACEMENT_FAULTS, ReplacementFault};
+    let table = Keyless::seeded("held_update_failed_row_count").await;
+    let seeded = SEEDED_WRITES * ROWS_PER_WRITE;
+    REPLACEMENT_FAULTS
+        .lock()
+        .insert(table.name.to_string(), ReplacementFault::DropLast);
+    let update = increment_first_ten(table.provider.clone_for_write()).await;
+    REPLACEMENT_FAULTS.lock().remove(table.name);
+    let error = update
+        .expect_err("the UPDATE that lost a replacement fails")
+        .to_string();
+    assert!(
+        error.contains("the UPDATE matched 10 rows but wrote 9 of them back"),
+        "the written check's error: {error}"
+    );
+    let (_, reported) = counted_rows(&table.provider).await;
+    assert_eq!(
+        reported,
+        Some(datafusion::common::stats::Precision::Exact(
+            usize::try_from(seeded).expect("fits")
+        )),
+        "the failed UPDATE left the exact count"
+    );
+    assert_counts(&table, seeded).await;
+}
