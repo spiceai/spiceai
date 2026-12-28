@@ -1,0 +1,145 @@
+name: gcs-object-replaced
+duration: 10s
+description: >
+  A Parquet object on Google Cloud Storage that is overwritten while Spice reads
+  it never gives one result rows of both objects. A federated query that meets
+  the overwrite fails with a precondition error, and the next one reads the new
+  object. A refresh that meets it lists the bucket again and stores only rows of
+  the new object. The server answers as the Cloud Storage XML API does: `If-Match`
+  with another object's ETag gets a 412.
+
+sources:
+  gcs:
+    kind: docker
+    image: docker.io/library/python:3.14-slim
+    ports: [8000]
+    command:
+      - python
+      - -c
+      - |
+        import base64, gzip, hashlib, threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, urlparse
+
+        # Two files with one layout: four row groups of 2,048 rows. `v` is 10 or 11 in the
+        # first and 20 or 21 in the second (DuckDB, COMPRESSION uncompressed).
+        FILES = [gzip.decompress(base64.b64decode(text)) for text in (
+            "H4sIAAAAAAAC/9WTv0oDQRDGv91bw6EISTHLHWyxhVlOCCEnirE7Q8oUwQdQTC5g8B8YkuKqJaXPYmFl5TP4LFapUj"
+            "hRQxpNk0aXHT74Zmd+MLvbPT1LSZEl22EBsI2vtfOtBDJkauQt50tUAgJ2vRXCl+HL4r8WZ8YAy4BAhpBFAOWMA1AZ"
+            "PJRcuJz9W8dlXDtCtJuP+9d572LUvxrcXpIEqaqMxKS6B+29iDuxcTCkYt5sE7tWF7pwLReaKFxOKgqXs9PQ6ie/Uk"
+            "FcW4x5wWAKi34P6JwrCu7pQl3gN9arcFOxMe1NrWhTsQb3It18c9zT1go3X4d7DtxMbox7LK1wM8m4JGnz1bZbdjJ4"
+            "GA3v7+zkoN6opzbpjYc3uW3mx800PRycNPbjzwdTkUCXP/IHwlyFT80DAAA=",
+            "H4sIAAAAAAAC/wtwDDIUZRFVEFXwAVIMDAwiDBAgCqdFZURldEQbFIDybKJsDAzMQNEGBUbGBgGGBgHGoarZQUaGgQ"
+            "GGgcCRgSEARDMJCDAwCDgAMQcDiMXAwcLA4DC4lDNJ6pgySPCmlCZnpyTFFydnpOYmijIxiLKoMkkwlqmqMIg1NDBK"
+            "+kjKqDHIiLJIAhFQWBQoqiBWJVal5qTGISPBAQspCQ5Y2IkxiLFgExcUZJDUAQUzyA6gLUBK7AOzaBxQRxXQTDUOsS"
+            "oGXHbtYVRrYqTYtnMsCNuaGPFYt41J7Q/l1q1hRVj3B591G5jVvjFRbF0XG8K6b0xA6zQ0XIBR6+KkUJZaVJyZn6dQ"
+            "ZqRnoGeooJFUmpmTomCRYm5haGiSammgKQlOMIJMwPQCzMgAhpEhRM0DAAA=",
+        )]
+        ETAGS = ['"%s"' % hashlib.md5(data).hexdigest() for data in FILES]
+        lock, buckets = threading.Lock(), {}
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def answer(self, status, body=b"", headers={}):
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+
+            def do_HEAD(self):
+                self.do_GET()
+
+            def do_GET(self):
+                url = urlparse(self.path)
+                query = parse_qs(url.query)
+                bucket = url.path.split("/")[1]
+                with lock:
+                    state = buckets.setdefault(bucket, {"file": 0, "reads_left": None, "refused": 0})
+                    # `/<bucket>?overwrite-after=N`: the first file again, until N more reads.
+                    if "overwrite-after" in query:
+                        state.update(file=0, reads_left=int(query["overwrite-after"][0]), refused=0)
+                        return self.answer(200)
+                    if "refused" in query:
+                        return self.answer(200, str(state["refused"]).encode())
+                    if "list-type" not in query and self.command == "GET" and state["reads_left"] is not None:
+                        if state["reads_left"] == 0:
+                            state["file"] = 1
+                        else:
+                            state["reads_left"] -= 1
+                    data, etag = FILES[state["file"]], ETAGS[state["file"]]
+                    changed = self.headers.get("If-Match") not in (None, "*", etag)
+                    state["refused"] += changed
+                if "list-type" in query:
+                    return self.answer(200, (
+                        '<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated><Contents>'
+                        "<Key>data/a.parquet</Key><LastModified>2026-12-01T00:00:00.000Z</LastModified>"
+                        f"<ETag>{etag}</ETag><Size>{len(data)}</Size></Contents></ListBucketResult>"
+                    ).encode(), {"Content-Type": "application/xml"})
+                if changed:
+                    return self.answer(412, b"<Error><Code>PreconditionFailed</Code></Error>")
+                headers = {"ETag": etag, "Last-Modified": "Tue, 01 Dec 2026 00:00:00 GMT"}
+                if "Range" not in self.headers:
+                    return self.answer(200, data, headers)
+                first, last = self.headers["Range"].removeprefix("bytes=").split("-")
+                first, last = int(first), min(int(last or len(data) - 1), len(data) - 1)
+                headers["Content-Range"] = f"bytes {first}-{last}/{len(data)}"
+                self.answer(206, data[first : last + 1], headers)
+
+        ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+    ready: python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready?refused')"
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: gcs-object-replaced
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: gs://federated/data/
+      name: federated
+      params: &gcs
+        file_format: parquet
+        allow_http: 'true'
+        gcs_service_account_key: '{"type":"service_account","gcs_base_url":"http://127.0.0.1:${sources.gcs.port.8000}","disable_oauth":true,"client_email":"","private_key":"","private_key_id":""}'
+    - from: gs://accelerated/data/
+      name: accelerated
+      params: *gcs
+      acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+
+steps:
+  - start: {}
+  - query: SELECT v, count(*) AS n FROM federated GROUP BY v
+    expect: &first { rows: [['10', '4096'], ['11', '4096']] }
+  - { query: 'SELECT v, count(*) AS n FROM accelerated GROUP BY v', expect: *first }
+
+  # Spice reads one row group at a time, so an overwrite after one, two or three reads falls
+  # between two row groups.
+  - source-exec: { gcs: "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/federated?overwrite-after=1')\"" }
+  - query: SELECT v, count(*) AS n FROM federated GROUP BY v
+    expect-error: Request precondition failure
+  - query: SELECT v, count(*) AS n FROM federated GROUP BY v
+    expect: &second { rows: [['20', '4096'], ['21', '4096']] }
+  - source-exec: { gcs: "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/federated?overwrite-after=2')\"" }
+  - query: SELECT v, count(*) AS n FROM federated GROUP BY v
+    expect-error: Request precondition failure
+  - query: SELECT v, count(*) AS n FROM federated GROUP BY v
+    expect: *second
+  - source-exec: { gcs: "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/federated?overwrite-after=3')\"" }
+  - query: SELECT v, count(*) AS n FROM federated GROUP BY v
+    expect-error: Request precondition failure
+  - query: SELECT v, count(*) AS n FROM federated GROUP BY v
+    expect: *second
+
+  # The refresh meets the overwrite once, lists again, and stores the new object.
+  - source-exec: { gcs: "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/accelerated?overwrite-after=2')\"" }
+  - refresh: accelerated
+  - { query: 'SELECT v, count(*) AS n FROM accelerated GROUP BY v', expect: *second }
+  - source-query: { gcs: "python -c \"import urllib.request; print(int(urllib.request.urlopen('http://127.0.0.1:8000/accelerated?refused').read()) > 0)\"" }
+    expect: { rows: [['True']] }
