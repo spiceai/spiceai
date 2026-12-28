@@ -325,6 +325,9 @@ pub enum Error {
         source: DataFusionError,
     },
 
+    #[snafu(display("Dataset '{dataset_name}' was changed while it was being loaded"))]
+    DatasetChanged { dataset_name: String },
+
     #[snafu(display("Unable to parse SQL: {}", format_datafusion_error(source)))]
     UnableToParseSql { source: DataFusionError },
 
@@ -1203,6 +1206,14 @@ impl AcceleratorBootstrap {
             let state = owner.state.lock();
             state.revoked || state.generation.is_none()
         })
+    }
+
+    /// A later lifecycle change of the dataset took its storage over, so nothing
+    /// can be registered with this bootstrap.
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.state.lock().revoked)
     }
 
     pub(crate) fn is_bootstrapped(&self) -> bool {
@@ -4453,6 +4464,45 @@ impl DataFusion {
             resolve_table_reference(dataset.name.clone()),
             Arc::downgrade(&owner),
         );
+        self.initialize_accelerator_as(dataset, accelerator, permit, owner)
+            .await
+    }
+
+    /// [`Self::initialize_accelerator`] under `claim` ([`Self::claim_for_reload`]).
+    pub(crate) async fn initialize_claimed_accelerator(
+        &self,
+        dataset: Arc<Dataset>,
+        accelerator: Arc<dyn dataaccelerator::DataAccelerator>,
+        claim: &AcceleratorBootstrap,
+    ) -> Result<AcceleratorBootstrap> {
+        let (Some(owner), Some(lease)) = (claim.owner.clone(), claim.borrow(&dataset.name)?) else {
+            return DatasetChangedSnafu {
+                dataset_name: dataset.name.to_string(),
+            }
+            .fail();
+        };
+        let drained = UnableToDrainChangesSnafu {
+            dataset_name: dataset.name.to_string(),
+        };
+        // Before the check: after a failure the claim must still need initializing.
+        let (_, mut permit) = lease.into_parts().context(drained.clone())?;
+        accelerator
+            .validate_init(dataset.as_ref())
+            .await
+            .context(AcceleratorInitializationSnafu)?;
+        permit.drain_previous().await.context(drained)?;
+        self.initialize_accelerator_as(dataset, accelerator, permit, owner)
+            .await
+    }
+
+    async fn initialize_accelerator_as(
+        &self,
+        dataset: Arc<Dataset>,
+        accelerator: Arc<dyn dataaccelerator::DataAccelerator>,
+        permit: GenerationPermit,
+        owner: Arc<BootstrapOwner>,
+    ) -> Result<AcceleratorBootstrap> {
+        let name = dataset.name.to_string();
         let registry = self.accelerator_engine_registry();
         let initialized = permit
             .construct(&self.io_runtime, async move {
@@ -4568,6 +4618,51 @@ impl DataFusion {
         })?;
         let current = self.table_instance_is_current(table).await;
         Ok(current.then_some(permit))
+    }
+
+    /// Claims `name` for a full reload and drains its table. Returns `None` if
+    /// something else holds or claims the dataset, or `wanted` is false.
+    ///
+    /// A later lifecycle change of the dataset revokes the claim without waiting for
+    /// the reload's source. A table built with a revoked claim is refused by the
+    /// synchronous step that would publish it, so the claim is compared and the table
+    /// registered as one.
+    pub(crate) async fn claim_for_reload(
+        &self,
+        name: &TableReference,
+        wanted: impl Future<Output = bool>,
+    ) -> Result<Option<AcceleratorBootstrap>> {
+        let drained = UnableToDrainChangesSnafu {
+            dataset_name: name.to_string(),
+        };
+        let locked = tokio::time::timeout(REPLACE_PERMIT_WAIT, self.change_generations.lock(name));
+        let Ok(permit) = locked.await else {
+            return Ok(None);
+        };
+        let mut permit = permit.context(drained.clone())?;
+        let claim = self.awaiting_accelerator_reinitialization(name);
+        // Asked only now: a change that began before the claim could be revoked is
+        // seen by `wanted`, and one that begins after it revokes it.
+        if claim.is_revoked() || !wanted.await || claim.is_revoked() {
+            return Ok(None);
+        }
+        permit.drain_previous().await.context(drained.clone())?;
+        let generation = permit
+            .construct(&self.io_runtime, async {
+                Ok(GenerationOwner::new(BootstrapStatus::None, || {
+                    runtime_acceleration::change_sink::Publication::Ready
+                }))
+            })
+            .await
+            .context(drained)?;
+        if let Some(owner) = &claim.owner {
+            let mut state = owner.state.lock();
+            if state.revoked {
+                return Ok(None);
+            }
+            state.generation = Some(generation);
+        }
+        Ok(Some(claim))
     }
 
     async fn generation_lock(&self, name: &TableReference) -> Result<GenerationPermit> {
@@ -4712,7 +4807,7 @@ impl DataFusion {
         secrets: Arc<TokioRwLock<Secrets>>,
         bootstrap_status: AcceleratorBootstrap,
         initial_partition_filters: Option<Vec<datafusion_expr::Expr>>,
-        permit: Option<GenerationPermit>,
+        replaces: Option<&TableInstance>,
     ) -> Result<PreparedAcceleratedTable> {
         self.prepare_accelerated_table(
             Arc::new(dataset.clone()),
@@ -4721,7 +4816,8 @@ impl DataFusion {
             secrets,
             bootstrap_status,
             initial_partition_filters,
-            permit,
+            None,
+            replaces,
             false,
             None,
         )
@@ -4738,10 +4834,13 @@ impl DataFusion {
         bootstrap: AcceleratorBootstrap,
         initial_partition_filters: Option<Vec<datafusion_expr::Expr>>,
         permit: Option<GenerationPermit>,
+        replaces: Option<&TableInstance>,
         registration_hook: bool,
         rebind: Option<SchemaRebind>,
     ) -> Result<PreparedAcceleratedTable> {
-        let bootstrap_lease = bootstrap.borrow(&dataset.name)?;
+        // Not leased meanwhile: the setup can wait for the source, and a lifecycle
+        // change that revokes the bootstrap waits for its lease.
+        drop(bootstrap.borrow(&dataset.name)?);
         let mut setup = self
             .acceleration_setup(&dataset, &source, federated_read_table)
             .await?;
@@ -4750,6 +4849,7 @@ impl DataFusion {
         if let Some(rebind) = &rebind {
             setup.stores = rebind.stores;
         }
+        let bootstrap_lease = bootstrap.borrow(&dataset.name)?;
         let (bootstrap_status, mut permit) = if let Some(lease) = bootstrap_lease {
             if permit.is_some() {
                 return Err(Error::UnableToDrainChanges {
@@ -4767,7 +4867,15 @@ impl DataFusion {
                 bootstrap.unowned,
                 match permit {
                     Some(permit) => permit,
-                    None => self.generation_lock(&dataset.name).await?,
+                    None => match replaces {
+                        Some(table) => self
+                            .permit_to_replace(&dataset.name, table)
+                            .await?
+                            .context(DatasetChangedSnafu {
+                                dataset_name: dataset.name.to_string(),
+                            })?,
+                        None => self.generation_lock(&dataset.name).await?,
+                    },
                 },
             )
         };
@@ -7102,6 +7210,7 @@ impl DataFusion {
                 bootstrap_status,
                 initial_partition_filters,
                 permit,
+                None,
                 true,
                 rebind,
             )

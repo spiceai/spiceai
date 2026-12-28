@@ -255,6 +255,14 @@ impl DatasetLoads {
         DatasetChange(Arc::clone(self))
     }
 
+    /// Notes that the Spicepod change being applied replaces or removes the table of
+    /// `name`, for one that does so before it supersedes the loads of `name`.
+    pub(crate) fn mark_changing(&self, name: &TableReference) {
+        self.changing
+            .lock()
+            .insert(resolve_table_reference(name.clone()));
+    }
+
     /// Whether a Spicepod change being applied loads `name` again or removes it.
     /// Its table may be replaced already, while the installed app still has the
     /// old definition.
