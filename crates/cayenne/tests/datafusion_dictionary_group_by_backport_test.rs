@@ -35,8 +35,10 @@ limitations under the License.
 //!
 //! A key of dictionaries and integer-like primitives packs into one integer
 //! (spiceai/datafusion#325); the fifth test pins that path
-//! and its group numbering, NULLs and partial emission. The next guards the
-//! fork's fix to the column-wise group values' partial emission.
+//! and its group numbering, NULLs and partial emission. The sixth pins, for both
+//! of these group values, that batches over one dictionary share the table from
+//! its values to their groups. The next guards the fork's fix to the column-wise group values'
+//! partial emission.
 //!
 //! The fork keeps a column's statistics through a cast that packs it into a
 //! dictionary (spiceai/datafusion#325); the last test
@@ -457,6 +459,56 @@ fn dictionary_and_integer_group_keys_pack_into_one_integer() -> TestResult {
         &Int64Array::from(vec![Some(404), None, Some(200)]) as &dyn Array
     );
     assert!(group_values.is_empty());
+    Ok(())
+}
+
+/// Batches that share one dictionary share one table from its values to their groups,
+/// which is not built again for each batch.
+///
+/// The memory shows it. A first batch of one row makes a small table of the values it
+/// used, and a long batch over the same dictionary keeps that table, where one over a
+/// copy of the dictionary makes a table with an entry for every value.
+#[test]
+fn batches_that_share_a_dictionary_share_the_groups_of_its_values() -> TestResult {
+    const VALUES: usize = 4096;
+    const ROWS: usize = 8192;
+    let names: Vec<String> = (0..VALUES).map(|value| format!("value {value}")).collect();
+    let names: Vec<Option<&str>> = names.iter().map(|name| Some(name.as_str())).collect();
+    let dictionary: ArrayRef = Arc::new(StringViewArray::from(names.clone()));
+    let copy: ArrayRef = Arc::new(StringViewArray::from(names));
+    let rows = |rows: usize, values: &ArrayRef, columns: usize| -> TestResult<Vec<ArrayRef>> {
+        let keys = UInt32Array::from(vec![7; rows]);
+        let d = DictionaryArray::<UInt32Type>::try_new(keys, Arc::clone(values))?;
+        let mut batch: Vec<ArrayRef> = vec![Arc::new(d)];
+        if columns == 2 {
+            batch.push(Arc::new(Int64Array::from(vec![200; rows])));
+        }
+        Ok(batch)
+    };
+
+    for schema in [
+        view_dictionary_schema(),
+        view_dictionary_and_status_schema(),
+    ] {
+        let columns = schema.fields().len();
+        let size_after = |second: &ArrayRef| -> TestResult<usize> {
+            let mut group_values = new_group_values(Arc::clone(&schema), &GroupClustering::None)?;
+            let mut groups = Vec::new();
+            group_values.intern(&rows(1, &dictionary, columns)?, &mut groups)?;
+            assert_eq!(groups, vec![0]);
+            group_values.intern(&rows(ROWS, second, columns)?, &mut groups)?;
+            assert_eq!(groups, vec![0; ROWS]);
+            assert_eq!(group_values.len(), 1);
+            Ok(group_values.size())
+        };
+        let shared = size_after(&dictionary)?;
+        let copied = size_after(&copy)?;
+        assert!(
+            shared + VALUES <= copied,
+            "{schema:?}: {shared} bytes after two batches over one dictionary, {copied} after \
+             batches over two equal ones"
+        );
+    }
     Ok(())
 }
 
