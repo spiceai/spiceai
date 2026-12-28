@@ -4427,6 +4427,126 @@ async fn a_layout_yields_only_to_a_column_filtered_on_often() {
     assert_eq!(sorted_rows(&reopened).await, expected);
 }
 
+/// Lookups by the primary key keep a table in the inferred order across a restart too: one
+/// stray filter does not re-sort it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_stray_filter_after_a_restart_leaves_a_table_sorted_by_its_key() {
+    let placed = Placed::seeded_with(
+        "layout_by_key",
+        Shape {
+            inferred_sort: true,
+            ..Shape::default()
+        },
+    )
+    .await;
+    filter_on(&placed.provider, "id", MIN_HITS_TO_REPLACE_LAYOUT);
+    assert!(small_file_pass(&placed.provider, |_| Box::pin(async {})).await);
+    let reopened = placed.reopen().await;
+    assert_eq!(recorded_layouts(&reopened).await, [Some(sorted_by("id"))]);
+    filter_on(&reopened, "v", 1);
+    let due = reopened
+        .in_place_layout_due(&reopened.get_current_snapshot_id())
+        .await
+        .expect("read the layout");
+    assert_eq!(due, None);
+}
+
+/// A table with key deletes pending is laid out in place too, beside an upsert and a delete
+/// that finish while the pass encodes: superseded and deleted rows stay gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_with_key_deletes_pending_is_laid_out_in_place() {
+    let placed = Placed::seeded_with(
+        "layout_beside_deletes",
+        Shape {
+            inferred_sort: true,
+            ..Shape::default()
+        },
+    )
+    .await;
+    let provider = &placed.provider;
+    upsert_row(provider, 5, 5_000).await;
+    assert!(provider.has_pending_deletions(), "premise");
+    filter_on(provider, "v", 1);
+    let source = provider.get_current_snapshot_id();
+    let committed = small_file_pass(provider, |racer| {
+        Box::pin(async move { upsert_row(&racer, 6, 6_000).await })
+    })
+    .await;
+    assert!(committed, "the pass commits beside the finished upsert");
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    let layouts = recorded_layouts(provider).await;
+    assert!(
+        layouts.contains(&Some(sorted_by("v"))),
+        "laid out by the filtered column: {layouts:?}"
+    );
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    expected[5].1 = 5_000;
+    expected[6].1 = 6_000;
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// A layout is replaced only by one that prunes on a column it does not: a sort prunes on
+/// its first column, a curve on all of its columns.
+#[test]
+fn a_layout_is_replaced_for_the_columns_it_does_not_prune_on() {
+    let layout = |order, columns: &[&str]| FileLayout {
+        columns: columns.iter().map(ToString::to_string).collect(),
+        order,
+    };
+    let sort = |columns: &[&str]| layout(FileOrder::Sort, columns);
+    let curve = |columns: &[&str]| layout(FileOrder::Hilbert, columns);
+    let leads = |current: &FileLayout, wanted: &FileLayout, a: u64, b: u64| {
+        layout_leads(current, wanted, |column| match column {
+            "a" => a,
+            "b" => b,
+            _ => 0,
+        })
+    };
+    // Filters on the second column of a sort by both, alone and with the first.
+    assert!(leads(&sort(&["a", "b"]), &sort(&["b"]), 0, 64));
+    assert!(leads(&sort(&["a", "b"]), &curve(&["a", "b"]), 64, 64));
+    assert!(!leads(&sort(&["a", "b"]), &sort(&["a"]), 64, 0));
+    assert!(!leads(&sort(&["a", "b"]), &sort(&["b"]), 0, 63));
+    // The columns filtered on include one that cannot be on a curve, so the layout
+    // wanted is the one the table has.
+    assert!(!leads(&sort(&["a"]), &sort(&["a"]), 64, 64));
+    // One that would stop pruning on the current column must be filtered on far more.
+    assert!(!leads(&sort(&["b"]), &sort(&["a"]), 64, 64));
+    assert!(leads(&sort(&["b"]), &sort(&["a"]), 129, 64));
+    // Room for a second column, at least half as hot.
+    assert!(leads(&sort(&["a"]), &curve(&["a", "b"]), 128, 64));
+    assert!(!leads(&sort(&["a"]), &curve(&["a", "b"]), 129, 64));
+    // Already on the curve.
+    assert!(!leads(&curve(&["a", "b"]), &curve(&["b", "a"]), 64, 1_000));
+    assert!(!leads(&curve(&["a", "b"]), &sort(&["b"]), 0, 1_000));
+}
+
+/// After a layout pass fails, ordinary merges go first, twice as many for each failure in a
+/// row, whatever time has passed; one that does not fail starts the count again.
+#[test]
+fn ordinary_merges_run_after_a_failed_layout_pass() {
+    let pace = InPlaceLayoutPace::default();
+    let start = Instant::now();
+    let later = start + Duration::from_secs(3_600);
+    let skipped = || (0..200).take_while(|_| !pace.admits_pass(later)).count();
+    assert_eq!(skipped(), 0);
+    for expected in [1, 2, 4, 8, 16, 32, 64, 64] {
+        pace.record(Duration::from_secs(1), start, true);
+        assert_eq!(skipped(), expected);
+    }
+    pace.record(Duration::from_secs(1), start, false);
+    assert_eq!(skipped(), 0);
+    pace.record(Duration::from_secs(1), start, true);
+    assert_eq!(skipped(), 1);
+    pace.record(Duration::from_secs(1), start, false);
+    assert!(!pace.admits_pass(start + Duration::from_secs(8)), "paced");
+    assert!(pace.admits_pass(start + Duration::from_secs(9)));
+}
+
 /// The table's layout is the one most bytes are in, and covers the table only with half
 /// of all its bytes, those of files that record no layout included.
 #[test]

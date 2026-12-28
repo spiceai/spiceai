@@ -1700,15 +1700,19 @@ as in no order.
   the statistics are in the entry for the same reason. It takes 48 bytes for two
   20-character column names, beside an entry of about 1.1 KB for a table of 10 numeric
   columns, most of it statistics. The files only a replaced snapshot names keep neither.
-- *It changes on evidence.* The inferred order is a guess, so the first filter on another
-  column replaces it. A layout chosen for queries is replaced only by a column with at
-  least 64 filtered scans in this process and more than twice those of the layout's
-  coldest column, or, where the layout has one column, half those of that column. Filter
-  counts are not stored: after a restart they start at zero, and the layout stands until
-  they pass that floor.
+- *It changes on evidence.* A layout prunes on some columns: the first of a sort, all of a
+  curve's. It is replaced only for a column it does not prune on, with at least 64 filtered
+  scans in this process, and more than twice those of the coldest column it prunes on, or,
+  where the new layout prunes on all of its columns too, half those of the hottest. A table
+  whose files record none takes the filtered columns at once. Filter counts are not stored:
+  after a restart they start at zero, and the layout stands until they pass that floor.
 - *It is paced.* Passes that lay the whole table out take at most a tenth of the time, so
   alternating filters cannot keep the table rewriting. One is also due once less than
-  half of the table's bytes are in its layout.
+  half of the table's bytes are in its layout. After one fails, ordinary merges go first,
+  so a table too large to sort in memory still merges its small files.
+- *It does not wait for key deletes.* The pass runs while they are pending and keeps them;
+  their own trigger drops them. Otherwise a table with steady upserts would never be laid
+  out.
 
 **Index runs.** A full-text search reads every run its scan captured and fails
 when a live file has no run covering it, so the record that makes the outputs

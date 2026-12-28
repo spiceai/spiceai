@@ -5125,7 +5125,7 @@ pub struct CayenneTableProvider {
     last_small_file_compact_path: Arc<AtomicU8>,
     /// The pace of the in-place passes that lay the whole table out
     /// ([`Self::in_place_layout_due`]).
-    in_place_layout_pace: Arc<super::pk_deletion_mode::WholeTableReclaimPace>,
+    in_place_layout_pace: Arc<InPlaceLayoutPace>,
     /// Pauses this table's small-file pass after it runs out of memory. Shared
     /// across writer clones.
     compaction_backoff: Arc<super::compaction::CompactionBackoff>,
@@ -9603,6 +9603,84 @@ fn table_layout_of(files: impl Iterator<Item = (Option<FileLayout>, u64)>) -> Op
 /// laid out by for its queries. Filter counts start at zero in each process, so
 /// without a floor the first query after a restart could re-sort the table.
 const MIN_HITS_TO_REPLACE_LAYOUT: u64 = 64;
+
+/// The columns a scan filtering on one of them reads fewer files for in `layout`: the first
+/// of a sort, each of a curve's.
+fn columns_pruned_by(layout: &FileLayout) -> &[String] {
+    match layout.order {
+        FileOrder::Sort => layout.columns.get(..1).unwrap_or(&layout.columns),
+        FileOrder::Hilbert => &layout.columns,
+    }
+}
+
+/// Whether a table laid out in `current` should be laid out in `wanted` instead, given how
+/// many scans filtered on each column (`hits`).
+///
+/// Only for a column `wanted` prunes on and `current` does not, with at least
+/// [`MIN_HITS_TO_REPLACE_LAYOUT`]: one filtered on more than twice as often as the coldest
+/// `current` prunes on, or, where `wanted` still prunes on all of those, at least half as
+/// often as the hottest.
+fn layout_leads(current: &FileLayout, wanted: &FileLayout, hits: impl Fn(&str) -> u64) -> bool {
+    let has = columns_pruned_by(current);
+    let gets = columns_pruned_by(wanted);
+    let hottest = has.iter().map(|column| hits(column)).max().unwrap_or(0);
+    let coldest = has.iter().map(|column| hits(column)).min().unwrap_or(0);
+    let keeps_all = has.iter().all(|column| gets.contains(column));
+    gets.iter()
+        .filter(|column| !has.contains(column))
+        .map(|column| hits(column))
+        .any(|new| {
+            new >= MIN_HITS_TO_REPLACE_LAYOUT
+                && (new > coldest.saturating_mul(2)
+                    || (keeps_all && new.saturating_mul(2) >= hottest))
+        })
+}
+
+/// When an in-place pass may lay the whole table out.
+#[derive(Debug, Default)]
+struct InPlaceLayoutPace {
+    /// A tenth of the time at most, so alternating filters cannot keep the table rewriting.
+    time: super::pk_deletion_mode::WholeTableReclaimPace,
+    failures: parking_lot::Mutex<LayoutFailures>,
+}
+
+#[derive(Debug, Default)]
+struct LayoutFailures {
+    in_a_row: u32,
+    /// The small-file passes left to run as ordinary merges.
+    passes_to_skip: u32,
+}
+
+impl InPlaceLayoutPace {
+    /// The most ordinary passes after a failure, as a power of two.
+    const MAX_SKIP_SHIFT: u32 = 6;
+
+    /// Whether the small-file pass starting at `now` may lay the table out. Called once a
+    /// pass: it counts the pass off those a failure put first.
+    fn admits_pass(&self, now: Instant) -> bool {
+        let mut failures = self.failures.lock();
+        if failures.passes_to_skip > 0 {
+            failures.passes_to_skip -= 1;
+            return false;
+        }
+        drop(failures);
+        self.time.due(now)
+    }
+
+    /// Record a pass that took `busy` and ended at `ended`. After one that failed, small
+    /// files still merge: 1 ordinary pass goes first, then 2, 4 and so on for each more in
+    /// a row, since a table too large to sort in the memory there is fails every time.
+    fn record(&self, busy: Duration, ended: Instant, failed: bool) {
+        self.time.record(busy, ended, false);
+        let mut failures = self.failures.lock();
+        if failed {
+            failures.passes_to_skip = 1 << failures.in_a_row.min(Self::MAX_SKIP_SHIFT);
+            failures.in_a_row = failures.in_a_row.saturating_add(1);
+        } else {
+            *failures = LayoutFailures::default();
+        }
+    }
+}
 
 /// In-memory bytes of rows each shard of a whole-table replace sorts by its
 /// key at a time (see `WriteShardConfig::run_sort_bytes`): the routing column,
@@ -32090,7 +32168,22 @@ impl CayenneTableProvider {
         });
         let candidate = self.with_position_deleted_files(candidate, pick_from);
         let mut candidate = self.pick_within_one_merge(candidate, pick_from);
-        let layout_due = self.in_place_layout_due(&snapshot_id).await?;
+        let layout_due =
+            if self.lays_out_in_place() && self.in_place_layout_pace.admits_pass(Instant::now()) {
+                match self.in_place_layout_due(&snapshot_id).await {
+                    Ok(layout) => layout,
+                    Err(e) => {
+                        maintenance_metrics::track_compaction(
+                            table_name,
+                            CompactionKind::SubsetCurrent,
+                            CompactionOutcome::Failed,
+                        );
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            };
         if layout_due.is_some() {
             candidate.paths = files.iter().map(|(path, _)| path.as_str()).collect();
             candidate.total_bytes = files.iter().map(|(_, size)| *size).sum();
@@ -32113,8 +32206,8 @@ impl CayenneTableProvider {
         // Subset path when it is a real amp win and safe: key-delete, no
         // protected snapshots to fold into this pass, candidate is a proper
         // subset of current files. Otherwise full rewrite (also folds protected).
-        if self.can_subset_rewrite_current_small_files(&candidate, &files) {
-            let lays_out_table = layout_due.is_some();
+        let lays_out_table = layout_due.is_some();
+        if self.takes_subset_rewrite(&candidate, &files, lays_out_table) {
             let started = Instant::now();
             let rewritten = self
                 .rewrite_small_file_subset_in_layout(
@@ -32127,8 +32220,11 @@ impl CayenneTableProvider {
                 )
                 .await;
             if lays_out_table {
-                self.in_place_layout_pace
-                    .record(started.elapsed(), Instant::now(), false);
+                self.in_place_layout_pace.record(
+                    started.elapsed(),
+                    Instant::now(),
+                    rewritten.is_err(),
+                );
             }
             match rewritten {
                 Ok(true) => {
@@ -32530,6 +32626,18 @@ impl CayenneTableProvider {
         candidate: &CompactionCandidate<&str>,
         files: &[(String, u64)],
     ) -> bool {
+        self.takes_subset_rewrite(candidate, files, false)
+    }
+
+    /// [`Self::can_subset_rewrite_current_small_files`], for a pass that lays the whole
+    /// table out if `lays_out_table`: a subset even while key deletes are pending. It keeps
+    /// them, and their own trigger drops them ([`Self::covering_pick_is_a_subset`]).
+    fn takes_subset_rewrite(
+        &self,
+        candidate: &CompactionCandidate<&str>,
+        files: &[(String, u64)],
+        lays_out_table: bool,
+    ) -> bool {
         // A table with no primary key holds only file-scoped position deletes. The
         // rewrite applies those of the files it picks and its commit retires them by id;
         // those of the files it carries stay with them. The commit re-checks the picked
@@ -32551,7 +32659,7 @@ impl CayenneTableProvider {
             protected_snapshots_to_fold,
             candidate.paths.len(),
             files.len(),
-            self.covering_pick_is_a_subset(),
+            lays_out_table || self.covering_pick_is_a_subset(),
         )
     }
 
@@ -32679,58 +32787,26 @@ impl CayenneTableProvider {
     }
 
     /// The layout by observed filter columns that should replace `current`, the one most of
-    /// the table is in; `None` when `current` should stay.
-    ///
-    /// Only for a column filtered on far more than one `current` has, or, where `current`
-    /// has room for another, at least half as often as its hottest; and past
-    /// [`MIN_HITS_TO_REPLACE_LAYOUT`] unless `current` is the inferred order, a guess.
+    /// the table is in ([`layout_leads`]); `None` when `current` should stay.
     fn observed_layout_replacing(&self, current: Option<&FileLayout>) -> Option<FileLayout> {
         let wanted = self.effective_rewrite_layout();
         if wanted.source != RewriteKeySource::ObservedFilters {
             return None;
         }
-        if let Some(current) = current {
-            let hits = |column: &String| self.filter_column_observations.hits(column);
-            let hottest = current.columns.iter().map(hits).max().unwrap_or(0);
-            let coldest = current.columns.iter().map(hits).min().unwrap_or(0);
-            let has_room =
-                current.columns.len() < super::predicate_stats::DEFAULT_AUTO_CLUSTER_TOP_K;
-            let least = if current.columns == self.context.inferred_sort_columns() {
-                1
-            } else {
-                MIN_HITS_TO_REPLACE_LAYOUT
-            };
-            let leads = wanted
-                .columns
-                .iter()
-                .filter(|column| !current.columns.contains(column))
-                .map(hits)
-                .any(|new| {
-                    new >= least
-                        && (new > coldest.saturating_mul(2)
-                            || (has_room && new.saturating_mul(2) >= hottest))
-                });
-            if !leads {
-                return None;
-            }
-        }
         let curve = self.adaptive_curve_indices(wanted.source, &wanted.columns);
-        self.file_layout_of(&RewriteOrder::new(curve, wanted.columns))
+        let wanted = self.file_layout_of(&RewriteOrder::new(curve, wanted.columns))?;
+        let replaces = current.is_none_or(|current| {
+            layout_leads(current, &wanted, |column| {
+                self.filter_column_observations.hits(column)
+            })
+        });
+        replaces.then_some(wanted)
     }
 
     /// The layout an in-place pass is due to write every file of `snapshot_id` in: one by
     /// the columns queries filter on, when most of the table is in another or in none.
     /// Never the inferred order, which is a guess.
-    ///
-    /// Within [`WholeTableReclaimPace`], so that alternating filters cannot keep the table
-    /// rewriting.
     async fn in_place_layout_due(&self, snapshot_id: &str) -> Result<Option<FileLayout>> {
-        if !self.lays_out_in_place()
-            || !self.covering_pick_is_a_subset()
-            || !self.in_place_layout_pace.due(Instant::now())
-        {
-            return Ok(None);
-        }
         let table = self.table_layout(snapshot_id).await?;
         let replacement = self.observed_layout_replacing(table.as_ref().map(|t| &t.layout));
         Ok(replacement.or_else(|| {
