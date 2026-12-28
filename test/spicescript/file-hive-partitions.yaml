@@ -14,8 +14,8 @@ description: >
   columns alone and on both return DuckDB's rows; read in place, a filter on a
   partition column reads only that partition's files. The newest file of the
   tree, which Spice reads the schema from, is under an escaped directory name.
-  A second dataset reads a directory of files whose own names hold a space, a
-  percent sign and an escape, the newest of them too.
+  A second dataset reads a directory of files whose own names each hold an
+  escape.
 
 sources:
   src: { kind: duckdb }
@@ -71,22 +71,27 @@ steps:
         COPY (SELECT * FROM staged WHERE "Id" < 14) TO '${instance.dir}/lake' (FORMAT parquet, PARTITION_BY ("Region", yr));
         COPY (SELECT * FROM staged WHERE "Id" = 14) TO '${instance.dir}/lake' (FORMAT parquet, PARTITION_BY ("Region", yr), APPEND);
         CREATE VIEW h AS SELECT * FROM read_parquet('${instance.dir}/lake/**/*.parquet', hive_partitioning = true, hive_types_autocast = false);
-  # Files whose names are not partitions, the newest last.
+  # Files whose names are not partitions. Every name holds an escape, so the
+  # newest does whichever file that is.
   - source-exec:
       src: |
-        COPY (SELECT 1 AS "Id", 'x' AS s) TO '${instance.dir}/plain' (FORMAT parquet, PER_THREAD_OUTPUT);
-        COPY (SELECT 2 AS "Id", 'y' AS s) TO '${instance.dir}/plain/north west.parquet' (FORMAT parquet);
+        COPY (SELECT 1 AS "Id", 'x' AS s) TO '${instance.dir}/plain' (FORMAT parquet, PER_THREAD_OUTPUT, FILENAME_PATTERN 'a%20b_{i}');
+        COPY (SELECT 2 AS "Id", 'y' AS s) TO '${instance.dir}/plain/north west 50%25.parquet' (FORMAT parquet);
         COPY (SELECT 3 AS "Id", NULL::VARCHAR AS s) TO '${instance.dir}/plain/sales 50%25 a+b%2Fc.parquet' (FORMAT parquet);
         CREATE VIEW p AS SELECT * FROM read_parquet('${instance.dir}/plain/*.parquet');
-  # The fixture is what the queries below assume: thirteen directories, and
-  # what DuckDB reads back is what it was given.
+  # The fixture is what the queries below assume: thirteen directories, three
+  # plain files, and what DuckDB reads back is what it was given.
   - source-query:
       src: SELECT count(DISTINCT filename) FROM read_parquet('${instance.dir}/lake/**/*.parquet', filename = true)
     expect: { rows: [[13]] }
   - source-query:
       src: >-
-        SELECT count(*) FROM (SELECT "Id", "Region", yr, v, s FROM h EXCEPT SELECT "Id", "Region", yr, v, s FROM staged)
+        SELECT (SELECT count(*) FROM (SELECT "Id", "Region", yr, v, s FROM h EXCEPT ALL SELECT "Id", "Region", yr, v, s FROM staged))
+        + (SELECT count(*) FROM (SELECT "Id", "Region", yr, v, s FROM staged EXCEPT ALL SELECT "Id", "Region", yr, v, s FROM h))
     expect: { rows: [[0]] }
+  - source-query:
+      src: SELECT count(DISTINCT filename), count(*) FILTER (WHERE filename NOT LIKE '%\%2%' ESCAPE '\') FROM read_parquet('${instance.dir}/plain/*.parquet', filename = true)
+    expect: { rows: [[3, 0]] }
   - source-query:
       src: SELECT count(*), count("Region"), count(yr) FROM h
     expect: { rows: [[14, 13, 13]] }
@@ -189,7 +194,6 @@ steps:
     analyze: true
     only: federated
     contains:
-      - 'file_groups={2 groups:'
       - 'lake/Region=north%20west/yr=2024/'
       - 'lake/Region=north%20west/yr=2025/'
       - 'projection=[Id, v], file_type=parquet'

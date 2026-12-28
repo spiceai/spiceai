@@ -52,7 +52,9 @@ steps:
         COPY staged TO '${instance.dir}/lake' (FORMAT parquet, PARTITION_BY ("Region", yr));
         CREATE VIEW h AS SELECT * FROM read_parquet('${instance.dir}/lake/**/*.parquet', hive_partitioning = true, hive_types_autocast = false);
   - source-query:
-      src: SELECT count(*) FROM (SELECT * FROM h EXCEPT SELECT * FROM staged)
+      src: >-
+        SELECT (SELECT count(*) FROM (SELECT "Id", "Region", yr FROM h EXCEPT ALL SELECT "Id", "Region", yr FROM staged))
+        + (SELECT count(*) FROM (SELECT "Id", "Region", yr FROM staged EXCEPT ALL SELECT "Id", "Region", yr FROM h))
     expect: { rows: [[0]] }
   - start: {}
   # Without a filter every row is read, under its unescaped value.
