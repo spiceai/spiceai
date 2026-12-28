@@ -1,4 +1,4 @@
-name: gcs-object-replaced
+name: gcs-connector
 duration: 10s
 description: >
   A Parquet object on Google Cloud Storage that is overwritten while Spice reads
@@ -7,6 +7,9 @@ description: >
   object. A refresh that meets it lists the bucket again and stores only rows of
   the new object. The server answers as the Cloud Storage XML API does: `If-Match`
   with another object's ETag gets a 412.
+
+  A dataset that sets its own service account key loads whether or not
+  `GOOGLE_SERVICE_ACCOUNT` names a key file in the environment of `spiced`.
 
 sources:
   gcs:
@@ -95,10 +98,15 @@ sources:
         ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
     ready: python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready?refused')"
 
+variants:
+  plain: {}
+  service-account-in-environment:
+    env: { GOOGLE_SERVICE_ACCOUNT: /nonexistent/service-account.json }
+
 spicepod:
   version: v1
   kind: Spicepod
-  name: gcs-object-replaced
+  name: gcs-connector
   runtime:
     caching: { sql_results: { enabled: false } }
   datasets:
