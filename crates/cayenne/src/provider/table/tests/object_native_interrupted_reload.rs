@@ -55,6 +55,27 @@ fn builder(
     })
 }
 
+fn options(data_url: &str) -> CreateTableOptions {
+    CreateTableOptions {
+        table_name: TABLE.to_string(),
+        schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        primary_key: vec!["id".to_string()],
+        on_conflict: Some(OnConflict::Upsert(
+            datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                "id".to_string(),
+            ]),
+        )),
+        base_path: data_url.to_string(),
+        partition_column: None,
+        vortex_config: VortexConfig {
+            cdc_durability: crate::metadata::CdcDurability::File,
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            compaction_background_interval_ms: 0,
+            ..VortexConfig::default()
+        },
+    }
+}
+
 fn session_of(table: &Arc<CayenneTableProvider>) -> SessionContext {
     let session = SessionContext::new();
     session
@@ -98,6 +119,19 @@ fn ids_in(batches: &[RecordBatch]) -> Vec<i64> {
         .collect()
 }
 
+async fn count(ctx: &SessionContext) -> i64 {
+    let batches = in_time("the count", async {
+        ctx.sql(&format!("SELECT COUNT(*) FROM {TABLE}"))
+            .await
+            .expect("plan the count")
+            .collect()
+            .await
+            .expect("count")
+    })
+    .await;
+    ids_in(&batches)[0]
+}
+
 async fn insert(ctx: &SessionContext, values: &str) {
     in_time("the insert", async {
         ctx.sql(&format!("INSERT INTO {TABLE} VALUES {values}"))
@@ -127,12 +161,16 @@ struct Original {
 }
 
 impl Original {
-    async fn open_replacement(&self) -> Result<CayenneTableProvider> {
+    fn replacement(&self) -> CayenneTableProviderBuilder {
+        builder(&self.bucket, &self.catalog, &self.data_url)
+            .with_snapshot_dir_pins(self.table.snapshot_dir_pins())
+    }
+
+    /// As a reload of the dataset does: it creates the table again.
+    async fn open_replacement(&self) -> CatalogResult<CayenneTableProvider> {
         in_time(
             "opening the replacement",
-            builder(&self.bucket, &self.catalog, &self.data_url)
-                .with_snapshot_dir_pins(self.table.snapshot_dir_pins())
-                .open(TABLE),
+            self.replacement().create(options(&self.data_url)),
         )
         .await
     }
@@ -157,6 +195,14 @@ async fn tables() -> Tables {
     original().await.replaced().await
 }
 
+fn new_data_url(catalog: &ObjectNativeCatalog) -> String {
+    format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder(TABLE)
+    )
+}
+
 /// It has served ids 1 to 5, which wait inline.
 async fn original() -> Original {
     let requests = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
@@ -171,30 +217,9 @@ async fn original() -> Original {
     .expect("open the object-native catalog");
     catalog.init().await.expect("init the catalog");
     let catalog = Arc::new(catalog);
-    let data_url = format!(
-        "s3://bucket/{}/{}/data",
-        catalog.datasets_prefix(),
-        new_dataset_folder(TABLE)
-    );
+    let data_url = new_data_url(&catalog);
     let table = builder(&bucket, &catalog, &data_url)
-        .create(CreateTableOptions {
-            table_name: TABLE.to_string(),
-            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
-            primary_key: vec!["id".to_string()],
-            on_conflict: Some(OnConflict::Upsert(
-                datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
-                    "id".to_string(),
-                ]),
-            )),
-            base_path: data_url.clone(),
-            partition_column: None,
-            vortex_config: VortexConfig {
-                cdc_durability: crate::metadata::CdcDurability::File,
-                deletion_mode: crate::metadata::DeletionMode::Key,
-                compaction_background_interval_ms: 0,
-                ..VortexConfig::default()
-            },
-        })
+        .create(options(&data_url))
         .await
         .expect("create the table");
     table.set_replica_view_lag(Duration::ZERO);
@@ -472,11 +497,8 @@ async fn a_replaced_table_reports_no_replica_lag() {
     assert!(t.table.replica_lag().is_some(), "while late");
 }
 
-/// The table has handed its dataset over, and nothing replaces it: the store fails
-/// the open. A query then fails or serves each row once.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_table_whose_replacement_failed_to_open_serves_again_with_the_store() {
-    let original = original().await;
+/// The store fails the open of the replacement, which has changed nothing.
+async fn failed_to_open(original: &Original) {
     original
         .requests
         .fail_while(Op::Get, |path| path.as_ref().contains("/blobs/"));
@@ -485,11 +507,178 @@ async fn a_table_whose_replacement_failed_to_open_serves_again_with_the_store() 
         .await
         .expect_err("the store fails the open");
     assert!(error.to_string().contains("failed before I/O"), "{error}");
+    let error = in_time(
+        "opening the replacement",
+        original.replacement().open(TABLE),
+    )
+    .await
+    .expect_err("the store fails the open");
+    assert!(error.to_string().contains("failed before I/O"), "{error}");
     assert!(original.table.is_handed_over());
-    match query(&original.session).await {
-        Ok(rows) => assert_eq!(ids_in(&rows), [1, 2, 3, 4, 5], "meanwhile"),
-        Err(error) => assert!(error.to_string().contains("failed before I/O"), "{error}"),
+}
+
+/// The table has handed its dataset over, and nothing replaces it. It serves the
+/// rows it holds while the store fails, and those of the replacement that opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_whose_replacement_failed_to_open_serves_on() {
+    let original = original().await;
+    failed_to_open(&original).await;
+    assert_eq!(ids(&original.session).await, [1, 2, 3, 4, 5], "meanwhile");
+    original.requests.clear_rules();
+    assert_eq!(ids(&original.session).await, [1, 2, 3, 4, 5], "afterwards");
+    let t = original.replaced().await;
+    insert(&t.other_session, "(6)").await;
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6], "inline");
+    assert_eq!(flush(&t.other).await, 6);
+    assert_eq!(ids(&t.session).await, [1, 2, 3, 4, 5, 6], "in a file");
+}
+
+/// What the table wrote before its renewal was late.
+#[derive(Clone, Copy, Debug)]
+enum Wrote {
+    Inline,
+    File,
+    Both,
+}
+
+/// Nothing replaced the table. While its renewal is late, a query's reload is
+/// dropped or fails part way. Then the renewal lands.
+async fn writer_resumed_after_a_late_reload(wrote: Wrote, end: End) -> (Original, Vec<i64>) {
+    let original = original().await;
+    let mut rows = vec![1, 2, 3, 4, 5];
+    if matches!(wrote, Wrote::File | Wrote::Both) {
+        assert_eq!(flush(&original.table).await, 5);
+    }
+    if matches!(wrote, Wrote::Both) {
+        insert(&original.session, "(5), (6)").await;
+        rows.push(6);
+    }
+    assert!(original.table.table_writes.suspend(), "the gate was open");
+    let (reached, at_inline) = tokio::sync::oneshot::channel();
+    *original.table.test_followed_inline_entries_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = reached.send(());
+            assert!(end != End::Fails, "the reload fails here");
+            std::future::pending::<()>().await;
+        })
+    }));
+    let session = original.session.clone();
+    let following = tokio::spawn(async move { query(&session).await });
+    in_time("reaching the inline rows", at_inline)
+        .await
+        .expect("the reload reaches the inline rows");
+    if end == End::FollowerDropped {
+        following.abort();
+    }
+    in_time("the follower", following)
+        .await
+        .expect_err("the reload does not finish");
+    assert!(unfinished(&original.table), "the reload is part way");
+    original.table.table_writes.set(true);
+    assert!(original.table.writes_dataset(), "the renewal landed");
+    (original, rows)
+}
+
+/// The table holds each row once, and goes on writing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_whose_late_reload_ended_part_way_serves_each_row_once() {
+    for wrote in [Wrote::Inline, Wrote::File, Wrote::Both] {
+        for end in [End::FollowerDropped, End::Fails] {
+            let (original, mut rows) = writer_resumed_after_a_late_reload(wrote, end).await;
+            assert_eq!(ids(&original.session).await, rows, "{wrote:?}");
+            insert(&original.session, "(1), (7)").await;
+            rows.push(7);
+            assert_eq!(ids(&original.session).await, rows, "{wrote:?}: inline");
+            flush(&original.table).await;
+            assert_eq!(ids(&original.session).await, rows, "{wrote:?}: in a file");
+        }
+    }
+}
+
+/// The same table, once a replacement of it failed to open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_reload_that_ended_part_way_serves_each_row_once_after_a_failed_open() {
+    for wrote in [Wrote::Inline, Wrote::File, Wrote::Both] {
+        let (original, rows) =
+            writer_resumed_after_a_late_reload(wrote, End::FollowerDropped).await;
+        failed_to_open(&original).await;
+        assert_eq!(ids(&original.session).await, rows, "{wrote:?}: meanwhile");
+        original.requests.clear_rules();
+        assert_eq!(ids(&original.session).await, rows, "{wrote:?}: afterwards");
+    }
+}
+
+/// The replacement has stored new settings and a wider schema when the store fails
+/// its open. The table serves its rows, also those it reads from the catalog again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_whose_replacement_failed_after_it_widened_the_schema_serves_on() {
+    let original = original().await;
+    assert_eq!(flush(&original.table).await, 5);
+    insert(&original.session, "(5), (6)").await;
+    let mut wider = options(&original.data_url);
+    wider.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("added", DataType::Int64, true),
+    ]));
+    wider.vortex_config.schema_evolution = crate::metadata::SchemaEvolutionMode::Widen;
+    wider.vortex_config.sort_columns = vec!["id".to_string()];
+    original
+        .catalog
+        .create_table(wider.clone())
+        .await
+        .expect("store the settings and the schema");
+    let stored = original.catalog.get_table(TABLE).await.expect("the table");
+    assert_eq!(stored.schema.fields().len(), 2);
+    assert_eq!(stored.vortex_config.sort_columns, ["id"]);
+    failed_to_open(&original).await;
+    for from in ["its caches", "the catalog"] {
+        assert_eq!(ids(&original.session).await, [1, 2, 3, 4, 5, 6], "{from}");
+        assert_eq!(count(&original.session).await, 6, "{from}");
+        original.table.rebuild_scan_inputs_on_next_read();
     }
     original.requests.clear_rules();
-    assert_eq!(ids(&original.session).await, [1, 2, 3, 4, 5]);
+    let other = in_time(
+        "opening the replacement",
+        original.replacement().create(wider),
+    )
+    .await
+    .expect("open the replacement");
+    assert_eq!(ids(&session_of(&Arc::new(other))).await, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(
+        ids(&original.session).await,
+        [1, 2, 3, 4, 5, 6],
+        "afterwards"
+    );
+    assert_eq!(count(&original.session).await, 6, "afterwards");
+}
+
+/// The dataset was dropped, so the replacement creates another table, and the
+/// table it takes over from no longer answers from the state it loaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_whose_dataset_was_dropped_is_replaced_before_the_next_is_created() {
+    let original = original().await;
+    assert!(original.catalog.drop_table(TABLE).await.expect("drop"));
+    let data_url = new_data_url(&original.catalog);
+    let folder = data_url
+        .strip_prefix("s3://bucket/")
+        .and_then(|path| path.strip_suffix("/data"))
+        .expect("a folder in the bucket")
+        .to_string();
+    for op in [Op::Create, Op::Cas, Op::Put] {
+        let folder = folder.clone();
+        original
+            .requests
+            .fail_while(op, move |path| path.as_ref().starts_with(&folder));
+    }
+    assert!(!original.table.write_admission.is_replaced(), "before");
+    let error = in_time(
+        "the create",
+        builder(&original.bucket, &original.catalog, &data_url)
+            .with_snapshot_dir_pins(original.table.snapshot_dir_pins())
+            .create(options(&data_url)),
+    )
+    .await
+    .expect_err("the store fails the create");
+    assert!(error.to_string().contains("failed before I/O"), "{error}");
+    assert!(original.table.write_admission.is_replaced());
 }

@@ -6298,9 +6298,14 @@ impl CayenneTableProviderBuilder {
         .await?;
         let catalog = Arc::clone(&taken_over.catalog);
         // A create of a table the catalog holds opens it (a restart creates
-        // every table again); an error reading it counts as a new table, which
-        // only skips the orphan sweep at open.
-        let existed = catalog.get_table(&table_name).await.is_ok();
+        // every table again). One the catalog does not hold is another table than
+        // the one taken over from. An error reading it counts as a new table only
+        // for the orphan sweep at open, which is skipped.
+        let stored = catalog.get_table(&table_name).await;
+        if matches!(stored, Err(CatalogError::TableNotFound { .. })) {
+            taken_over.admission.mark_replaced();
+        }
+        let existed = stored.is_ok();
         let _table_id = catalog.create_table(options).await?;
         let options = CayenneTableProviderOpenOptions {
             retention_filters: self.retention_filters,
@@ -17971,10 +17976,10 @@ impl CayenneTableProvider {
             drain_inline_backlog,
             existed,
         } = options;
-        // `_opening` holds the open's turn over its pins until this returns.
+        // `opening` holds the open's turn over its pins until this returns.
         let TakenOver {
             pins: snapshot_dir_pins,
-            opening: _opening,
+            opening,
             admission: write_admission,
             maintenance_closed,
             maintenance_close,
@@ -18927,6 +18932,7 @@ impl CayenneTableProvider {
             super::lookup_index::PersistedRuns::fence(url.to_string()).await;
         }
 
+        opening.completed();
         Ok(provider)
     }
 
