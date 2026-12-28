@@ -27,6 +27,7 @@ limitations under the License.
 //! Inline and memory-tier rows get persisted runs when a checkpoint writes
 //! their Vortex files.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -37,8 +38,10 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use parking_lot::Mutex;
+use tantivy::tokenizer::{TextAnalyzer, TokenStream};
 
 use crate::provider::uncommitted_files::UncommittedFiles;
+pub use cayenne_text_search::analyzer::Analyzer;
 use cayenne_text_search::query::{RunHeaderCache, TextSearchConfig};
 use cayenne_text_search::{EncodedRun, FileBuilder, FullTextColumn};
 use object_store::path::Path;
@@ -46,13 +49,14 @@ use object_store::path::Path;
 use crate::metadata::IndexRunRecord;
 
 type EmitToken<'a> = dyn FnMut(&str, u64) -> Result<(), String> + 'a;
-type Analyzer = dyn Fn(&str, &mut EmitToken<'_>) -> Result<(), String> + Send + Sync;
+type AnalyzeTerms = dyn Fn(&str, &mut EmitToken<'_>) -> Result<(), String> + Send + Sync;
 
 /// Full-text indexing for one physical column, supplied by the table's caller.
 pub struct FullTextWrite {
     column: String,
     analyzer_id: String,
-    analyze: Arc<Analyzer>,
+    local_analyzer: Option<Analyzer>,
+    analyze: Arc<AnalyzeTerms>,
     search: NativeTextSearchConfig,
 }
 
@@ -213,27 +217,37 @@ impl Default for MultipartUpload {
     }
 }
 
-pub(crate) const SIMPLE_ANALYZER: &str = "tantivy-simple-lowercase-v1";
-
-pub(crate) fn demo_analyzer() -> tantivy::tokenizer::TextAnalyzer {
-    use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer};
-    TextAnalyzer::builder(SimpleTokenizer::default())
-        .filter(LowerCaser)
-        .build()
-}
+const STANDARD_ANALYZER_ID: &str = "tantivy-simple-lowercase-v1";
 
 impl FullTextWrite {
-    /// Index text with the analyzer used by the local native search demo.
+    /// Index text with the default analyzer for native search.
     #[must_use]
     pub fn for_local_search(column: String) -> Self {
-        use tantivy::tokenizer::TokenStream;
+        Self::for_local_search_with_analyzer(column, Analyzer::Standard)
+    }
+
+    /// Index text with a built-in analyzer and store its identity with the runs.
+    #[must_use]
+    pub fn for_local_search_with_analyzer(column: String, analyzer: Analyzer) -> Self {
         thread_local! {
-            // One analyzer per thread: building one per row allocates for every row.
-            static ANALYZER: std::cell::RefCell<tantivy::tokenizer::TextAnalyzer> =
-                std::cell::RefCell::new(demo_analyzer());
+            // Keep each analyzer's token buffers on the thread that indexes the rows.
+            static ENGLISH: RefCell<TextAnalyzer> = RefCell::new(Analyzer::English.build());
+            static STANDARD: RefCell<TextAnalyzer> = RefCell::new(Analyzer::Standard.build());
+            static ASCII: RefCell<TextAnalyzer> = RefCell::new(Analyzer::Ascii.build());
         }
-        Self::new(column, SIMPLE_ANALYZER.to_owned(), |text, emit| {
-            ANALYZER.with_borrow_mut(|analyzer| {
+        let local = match analyzer {
+            Analyzer::English => &ENGLISH,
+            Analyzer::Standard => &STANDARD,
+            Analyzer::Ascii => &ASCII,
+        };
+        // Standard must keep its stored identity so existing runs still match.
+        let analyzer_id = if analyzer == Analyzer::Standard {
+            STANDARD_ANALYZER_ID
+        } else {
+            analyzer.name()
+        };
+        let mut config = Self::new(column, analyzer_id.to_owned(), move |text, emit| {
+            local.with_borrow_mut(|analyzer| {
                 let mut tokens = analyzer.token_stream(text);
                 while tokens.advance() {
                     let token = tokens.token();
@@ -241,7 +255,9 @@ impl FullTextWrite {
                 }
                 Ok(())
             })
-        })
+        });
+        config.local_analyzer = Some(analyzer);
+        config
     }
 
     /// Describe the indexed column and the analyzer used for every row.
@@ -255,6 +271,7 @@ impl FullTextWrite {
     ) -> Self {
         Self {
             column,
+            local_analyzer: (analyzer_id == STANDARD_ANALYZER_ID).then_some(Analyzer::Standard),
             analyzer_id,
             analyze: Arc::new(analyze),
             search: NativeTextSearchConfig::default(),
@@ -270,6 +287,10 @@ impl FullTextWrite {
 
     pub(crate) fn search_config(&self) -> NativeTextSearchConfig {
         self.search
+    }
+
+    pub(crate) fn local_analyzer(&self) -> Option<Analyzer> {
+        self.local_analyzer
     }
 
     pub(crate) fn validate(
