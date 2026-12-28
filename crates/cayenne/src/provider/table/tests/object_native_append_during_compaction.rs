@@ -4628,7 +4628,8 @@ async fn a_held_update_refused_once_publishes_no_snapshot_before_its_commit() {
 /// A held UPDATE whose rows go to a snapshot of their own, cancelled after its
 /// legs ran and before its held change is handed over, leaves no snapshot of
 /// its legs served: the table serves the protected snapshots and rows it had
-/// before the UPDATE without a reload, and the next UPDATE applies once.
+/// before the UPDATE without a reload and in the store, and the next UPDATE
+/// applies once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_update_cancelled_before_its_hand_over_publishes_no_snapshot() {
     use crate::provider::update_exec::BEFORE_HELD_COMMIT;
@@ -4697,13 +4698,34 @@ async fn a_held_update_cancelled_before_its_hand_over_publishes_no_snapshot() {
         seeded,
         "the cancelled UPDATE changed no row"
     );
-    let counts = increment_first_ten(&placed)
+    // The store as a new process opens it, which takes the table over: the
+    // next UPDATE runs there.
+    let reopened = placed.reopen().await;
+    assert_eq!(
+        sorted_rows(&reopened).await,
+        seeded,
+        "nothing of the cancelled UPDATE is in the store"
+    );
+    let before_next = protected_snapshot_ids(&reopened);
+    let ctx = SessionContext::new();
+    let plan = reopened
+        .update(
+            &ctx.state(),
+            vec![(
+                "v".to_string(),
+                datafusion::prelude::col("v") + datafusion::prelude::lit(1_i64),
+            )],
+            vec![datafusion::prelude::col("id").lt(datafusion::prelude::lit(10_i64))],
+        )
         .await
-        .expect("the next UPDATE runs without a reload");
+        .expect("plan the next UPDATE");
+    let counts = collect(plan, ctx.task_ctx())
+        .await
+        .expect("the next UPDATE runs");
     assert_eq!(reported_counts(&counts), vec![10], "the rows it matched");
-    let added: Vec<String> = protected_snapshot_ids(&placed.provider)
+    let added: Vec<String> = protected_snapshot_ids(&reopened)
         .into_iter()
-        .filter(|id| !before.contains(id))
+        .filter(|id| !before_next.contains(id))
         .collect();
     assert_eq!(
         added.len(),
@@ -4714,14 +4736,9 @@ async fn a_held_update_cancelled_before_its_hand_over_publishes_no_snapshot() {
     expected.extend(rows_in(10..SEEDED_WRITES * ROWS_PER_WRITE));
     expected.sort_unstable();
     assert_eq!(
-        sorted_rows(&placed.provider).await,
+        sorted_rows(&reopened).await,
         expected,
         "the next UPDATE applied once"
-    );
-    assert_eq!(
-        sorted_rows(&placed.reopen().await).await,
-        expected,
-        "and only it is in the store"
     );
 }
 

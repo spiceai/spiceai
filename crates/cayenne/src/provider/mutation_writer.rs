@@ -1900,12 +1900,16 @@ impl<'a> AppendMutationWriter<'a> {
             && crate::catalog::commit_left_to_scope_owner();
         // Conflict deletions are visible from when they are applied below, so
         // a held change, whose rows stay hidden until it commits, cannot carry
-        // them: its legs run only on tables without an upsert key.
+        // them: its replacements are written with conflict resolution off
+        // (`CayenneTableProvider::for_update_replacements`).
         if left_to_owner && !on_conflict_deletions.is_empty() {
             self.table.uncommitted_files().forget(new_snapshot_id);
             return Err(super::Error::Internal {
                 table: self.table.table_name().to_string(),
-                message: "a held UPDATE's new rows replaced existing rows on conflict, which it cannot keep hidden until it commits".to_string(),
+                message: format!(
+                    "Failed to update dataset '{}': its new rows replaced existing rows before the UPDATE committed, so nothing was changed. Report this at https://github.com/spiceai/spiceai/issues",
+                    self.table.table_name()
+                ),
             });
         }
         // A refused index upload must precede any durable conflict deletion.
