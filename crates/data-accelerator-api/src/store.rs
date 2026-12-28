@@ -284,6 +284,17 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// so every implementation answers for itself.
     fn ingest_log(&self) -> Option<IngestLogHome>;
 
+    /// Records in the table's location whether its ingest log may hold writes the table has
+    /// not committed, durably before this returns. While it may, a build that keeps no ingest
+    /// log refuses the location, and so does not serve the dataset without those writes. A
+    /// stager records `true` before its log takes a write, and `false` once the log holds
+    /// none. No default, so every implementation answers for itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table keeps no ingest log, or the record is not stored.
+    async fn set_ingest_log_open(&self, open: bool) -> Result<(), BoxError>;
+
     /// The position the dataset has committed for each source its staged
     /// batches named ([`StagedCheckpoint`]); a source no batch has committed
     /// is absent. No default, so every implementation answers for itself.

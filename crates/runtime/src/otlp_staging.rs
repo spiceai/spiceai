@@ -548,6 +548,7 @@ pub(crate) async fn commit_ingest_logs(deadline: tokio::time::Instant) -> Vec<St
         };
         if log.committed_by(deadline).await {
             log.close().await;
+            log.release(&stager.name.get()).await;
             stager.forget_log(log).await;
         } else {
             uncommitted.push(stager.name.get());

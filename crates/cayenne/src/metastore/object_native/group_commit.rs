@@ -233,6 +233,7 @@ impl Inner {
         if !self.pending.iter().any(|buffer| due_for(buffer, table)) {
             return Ok(None);
         }
+        self.follow_head_features();
         let writer = match std::mem::replace(&mut self.head, Head::Lent) {
             Head::Writer(writer) => writer,
             other => {

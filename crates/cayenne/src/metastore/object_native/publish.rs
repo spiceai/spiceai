@@ -405,6 +405,7 @@ impl Inner {
 
     /// [`send_commit`] with this log's own writer.
     async fn send(&mut self, record: &Record) -> Sent {
+        self.follow_head_features();
         let Self {
             head: Head::Writer(writer),
             unconfirmed: Some(unconfirmed),

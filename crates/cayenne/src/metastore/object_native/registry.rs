@@ -1299,6 +1299,31 @@ impl ObjectNativeCatalog {
             .await
     }
 
+    /// List `feature` in the head of the dataset that `key` names (`<group>/<dataset>`), or
+    /// stop listing it, in a commit of its own. A build that does not know a listed feature
+    /// refuses the dataset, so that it does not serve the dataset without the state the feature
+    /// guards; see [`object_store_occ::headlog::KNOWN_FEATURES`].
+    /// # Errors
+    /// Returns an error on an instance that does not write the dataset, for a feature this
+    /// version does not read, and when the commit is not accepted.
+    pub async fn set_head_feature(
+        &self,
+        key: &str,
+        feature: &'static str,
+        listed: bool,
+    ) -> CatalogResult<()> {
+        self.for_key(key)
+            .set_head_feature(key, feature, listed)
+            .await
+    }
+
+    /// The features that the head of the dataset `key` names lists.
+    /// # Errors
+    /// Returns an error on an instance that does not write the dataset.
+    pub async fn head_features(&self, key: &str) -> CatalogResult<Vec<String>> {
+        self.for_key(key).head_features().await
+    }
+
     /// Remove the counters `names` kept under `key` by
     /// [`Self::advance_sidecar_counters`], in one commit (or in the enclosing
     /// deferred record); a name with no counter is skipped.

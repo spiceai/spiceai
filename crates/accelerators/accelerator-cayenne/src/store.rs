@@ -160,6 +160,10 @@ impl AcceleratedStore for CayenneStore {
         })
     }
 
+    async fn set_ingest_log_open(&self, open: bool) -> Result<(), BoxError> {
+        Ok(self.0.set_ingest_log_open(open).await?)
+    }
+
     async fn staged_checkpoints(&self) -> Result<Vec<(String, u64)>, BoxError> {
         Ok(self.0.staged_checkpoints().await?)
     }

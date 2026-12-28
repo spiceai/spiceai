@@ -94,6 +94,20 @@ struct Pending {
     queue: VecDeque<Acknowledged>,
 }
 
+#[derive(Default)]
+struct Appends {
+    /// Exports handed to the log whose acknowledgement is not yet queued for the committer.
+    open: usize,
+    /// Set once the dataset's location records that the log holds no export: an export
+    /// appended after that could be acknowledged where a build without the log opens the
+    /// dataset, so the log takes none, and the next export opens the log again.
+    sealed: bool,
+}
+
+/// What an export is refused with once its log is released ([`IngestLog::release`]); the
+/// exporter sends it again, and it opens the log again.
+const RELEASED: &str = "its ingest log was closed at a clean stop";
+
 pub(super) struct IngestLog {
     log: ingest_wal::Log,
     /// The runtime whose dataset the log's exports are committed to.
@@ -109,6 +123,9 @@ pub(super) struct IngestLog {
     unreadable: Option<UnreadableLog>,
     /// Set once the log closes: its committer starts no batch, and ends when none is open.
     closing: AtomicBool,
+    /// The exports being appended, and whether the log takes no more ([`Self::release`]).
+    appends: parking_lot::Mutex<Appends>,
+    signal: OtlpSignal,
     committer: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     cached_reads: CachedReads,
     /// The record the dataset has committed the log through.
@@ -136,6 +153,20 @@ fn unreadable_log_error(dataset: &str, found: &ingest_wal::Unreadable) -> String
         found.records,
         found.seq,
         found.path.display()
+    )
+}
+
+/// The line for a log opened without the exports of a file that was moved out of it: the
+/// dataset goes on, and those exports are not stored.
+fn moved_out_warning(dataset: &str, signal: OtlpSignal, exports: u64) -> String {
+    let noun = exports_noun(signal);
+    let (noun, held, those, are) = if exports == 1 {
+        (noun.trim_end_matches('s'), "it", "That", "is")
+    } else {
+        (noun, "them", "Those", "are")
+    };
+    format!(
+        "Dataset '{dataset}' (cayenne) continues without {exports} acknowledged OpenTelemetry {noun}: the ingest log file that held {held} was moved out of `ingest-wal`. {those} {noun} {are} not stored; every other acknowledged export is. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     )
 }
 
@@ -204,6 +235,14 @@ const fn logged(signal: OtlpSignal) -> bool {
         signal,
         OtlpSignal::Logs | OtlpSignal::Traces | OtlpSignal::Profiles
     )
+}
+
+/// Whether an instance of a cluster keeps the log that a run outside a cluster left in the
+/// dataset's folder: only one that holds exports the dataset has not committed, or a file
+/// that cannot be read. An instance of a cluster acknowledges an export at its commit, and
+/// opens no log of its own.
+const fn keeps_left_log(uncommitted: usize, unreadable: bool) -> bool {
+    uncommitted > 0 || unreadable
 }
 
 fn encode(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Vec<u8>, ArrowError> {
@@ -303,6 +342,24 @@ pub(super) async fn attach(
     let Some(home) = staged_ingest::ingest_log(df, &dataset, signal).await? else {
         return Ok(None);
     };
+    let clustered = df.cluster_config.effective_role().is_some();
+    if clustered && !tokio::fs::try_exists(&home.dir).await.unwrap_or(true) {
+        return Ok(None);
+    }
+    // Recorded before the log takes an export: from here a build that keeps no ingest log
+    // refuses the dataset's location, and cannot serve the dataset without the log's exports.
+    let record_open = || async {
+        staged_ingest::set_ingest_log_open(df, &dataset, signal, true)
+            .await
+            .map_err(|cause| {
+                format!(
+                    "its ingest log could not be opened: the dataset could not record that it keeps one: {cause}"
+                )
+            })
+    };
+    if !clustered {
+        record_open().await?;
+    }
     let position = staged_ingest::staged_checkpoint(df, &dataset, signal, &home.checkpoint).await?;
     let dir = home.dir;
     let (log, replayed, seen) = tokio::task::spawn_blocking(move || open(&dir, position))
@@ -310,6 +367,20 @@ pub(super) async fn attach(
         .map_err(|error| format!("opening its ingest log stopped: {error}"))??;
     let found = log.unreadable().cloned();
     let readable = replayed.len();
+    if clustered {
+        if !keeps_left_log(readable, found.is_some()) {
+            let _ = tokio::task::spawn_blocking(move || drop(log)).await;
+            if let Err(cause) =
+                staged_ingest::set_ingest_log_open(df, &dataset, signal, false).await
+            {
+                tracing::debug!(
+                    "Dataset '{dataset}' still records that its ingest log may hold exports, though it holds none: {cause}"
+                );
+            }
+            return Ok(None);
+        }
+        record_open().await?;
+    }
     let mut queue = VecDeque::new();
     for (record, schema, batches) in replayed {
         if found.as_ref().is_some_and(|found| record > found.seq) {
@@ -327,11 +398,9 @@ pub(super) async fn attach(
         );
     }
     if log.skipped() > 0 {
-        tracing::debug!(
-            "The ingest log of dataset '{}' was opened without {} acknowledged OpenTelemetry {} of a file that was moved out of it",
-            stager.name,
-            log.skipped(),
-            exports_noun(signal)
+        tracing::warn!(
+            "{}",
+            moved_out_warning(&stager.name.to_string(), signal, log.skipped())
         );
     }
     let through = queue.back().map_or(position, |last| last.record);
@@ -353,6 +422,8 @@ pub(super) async fn attach(
         refusing: parking_lot::Mutex::new(None),
         unreadable,
         closing: AtomicBool::new(false),
+        appends: parking_lot::Mutex::default(),
+        signal,
         committer: tokio::sync::Mutex::new(None),
         cached_reads: CachedReads::default(),
         committed: watch::Sender::new(position),
@@ -533,10 +604,18 @@ impl IngestLog {
         // In a task of its own: an exporter that goes away once its export is on the device
         // must not keep the export from the committer, which takes the records in order.
         let appended = runtime.spawn(async move {
-            let acks: Vec<_> = records
-                .into_iter()
-                .map(|(payload, batches)| (log.log.append(payload), batches))
-                .collect();
+            let acks: Vec<_> = {
+                let mut appends = log.appends.lock();
+                if appends.sealed {
+                    return Err(RELEASED.to_string());
+                }
+                appends.open += 1;
+                records
+                    .into_iter()
+                    .map(|(payload, batches)| (log.log.append(payload), batches))
+                    .collect()
+            };
+            let mut stored = Ok(true);
             for (ack, batches) in acks {
                 match ack.wait().await {
                     Ok(record) => {
@@ -546,11 +625,13 @@ impl IngestLog {
                     Err(error) => {
                         let cause = format!("its ingest log could not be written: {error}");
                         log.refuse(&cause);
-                        return Err(cause);
+                        stored = Err(cause);
+                        break;
                     }
                 }
             }
-            Ok(true)
+            log.appends.lock().open -= 1;
+            stored
         });
         appended
             .await
@@ -588,6 +669,46 @@ impl IngestLog {
         let mut committer = self.committer.lock().await;
         if let Some(running) = committer.take() {
             let _ = running.await;
+        }
+    }
+
+    /// Takes no more exports once the log holds none the dataset has not committed, and
+    /// returns whether it did. A log with an export still being appended, one not committed,
+    /// or a file that cannot be read stays as it is.
+    fn seal_if_committed(&self) -> bool {
+        if self.unreadable.is_some() {
+            return false;
+        }
+        let mut appends = self.appends.lock();
+        if appends.open > 0 {
+            return false;
+        }
+        let committed = {
+            let pending = self.pending.lock();
+            pending.early.is_empty() && *self.committed.borrow() >= pending.next.saturating_sub(1)
+        };
+        appends.sealed = committed;
+        committed
+    }
+
+    /// After [`Self::close`] at a clean stop: once the log holds no export `dataset` has not
+    /// committed, records in the dataset's location that it holds none, so that a build
+    /// without the log opens the dataset. Otherwise the location goes on recording that the
+    /// log may hold exports, as it does when this cannot be recorded: the next start of this
+    /// version commits them and records it at its own stop.
+    pub(super) async fn release(&self, dataset: &str) {
+        if !self.seal_if_committed() {
+            return;
+        }
+        let Some(df) = self.df.upgrade() else {
+            return;
+        };
+        if let Err(cause) =
+            staged_ingest::set_ingest_log_open(&df, dataset, self.signal, false).await
+        {
+            tracing::debug!(
+                "Dataset '{dataset}' still records that its ingest log may hold exports, though it holds none: {cause}"
+            );
         }
     }
 
@@ -1211,11 +1332,56 @@ mod tests {
             refusing: parking_lot::Mutex::new(None),
             unreadable: None,
             closing: AtomicBool::new(false),
+            appends: parking_lot::Mutex::default(),
+            signal: OtlpSignal::Logs,
             committer: tokio::sync::Mutex::new(None),
             cached_reads: CachedReads::default(),
             committed: watch::Sender::new(0),
         };
         (log, held)
+    }
+
+    #[test]
+    fn the_warning_for_a_moved_out_file_names_the_dataset_the_exports_and_what_is_kept() {
+        assert_eq!(
+            moved_out_warning("otel_logs", OtlpSignal::Logs, 3),
+            "Dataset 'otel_logs' (cayenne) continues without 3 acknowledged OpenTelemetry log exports: the ingest log file that held them was moved out of `ingest-wal`. Those log exports are not stored; every other acknowledged export is. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+        assert_eq!(
+            moved_out_warning("spans", OtlpSignal::Traces, 1),
+            "Dataset 'spans' (cayenne) continues without 1 acknowledged OpenTelemetry trace export: the ingest log file that held it was moved out of `ingest-wal`. That trace export is not stored; every other acknowledged export is. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    /// A log takes no export once it is found to hold none that is not committed, and one
+    /// with an export not committed stays open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_log_is_sealed_only_once_every_export_it_took_is_committed() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (wal, _, _) = open(dir.path(), 0).expect("open the log");
+        let (log, _held) = ingest_log(wal);
+        let log = Arc::new(log);
+        let schema = schema();
+        let runtime = tokio::runtime::Handle::current();
+
+        assert!(
+            log.append(&runtime, vec![batch(&schema, 0..3)])
+                .await
+                .expect("append an export")
+        );
+        assert!(!log.seal_if_committed(), "its export is not committed");
+        assert!(
+            log.append(&runtime, vec![batch(&schema, 3..6)])
+                .await
+                .expect("a log that is not sealed takes an export")
+        );
+
+        log.committed.send_replace(2);
+        assert!(log.seal_if_committed(), "both exports are committed");
+        assert_eq!(
+            log.append(&runtime, vec![batch(&schema, 6..9)]).await,
+            Err(RELEASED.to_string())
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

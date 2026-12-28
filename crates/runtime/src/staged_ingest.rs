@@ -950,6 +950,32 @@ pub(crate) async fn ingest_log(
     }
 }
 
+/// Records in `dataset`'s location whether its ingest log may hold exports the dataset has
+/// not committed ([`AcceleratedStore::set_ingest_log_open`]).
+///
+/// # Errors
+///
+/// Returns why it was not recorded.
+pub(crate) async fn set_ingest_log_open(
+    df: &DataFusion,
+    dataset: &str,
+    signal: OtlpSignal,
+    open: bool,
+) -> std::result::Result<(), String> {
+    let store = match staging_store(df, dataset, Some(signal)).await {
+        Ok(store) => store,
+        Err(
+            StoreLookup::NotLoaded(cause)
+            | StoreLookup::Unsupported(cause)
+            | StoreLookup::Replaced(cause),
+        ) => return Err(cause),
+    };
+    store
+        .set_ingest_log_open(open)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// The position `dataset` has committed for the source `name` of its staged
 /// batches ([`AcceleratedStore::staged_checkpoints`]): `0` before any.
 ///

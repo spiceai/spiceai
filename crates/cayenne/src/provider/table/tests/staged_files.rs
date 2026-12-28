@@ -12614,3 +12614,94 @@ async fn a_scan_is_refused_when_held_rows_were_released_past_what_the_table_publ
         "{error}"
     );
 }
+
+/// The features that the heads of the catalog's logs list, read from the objects the store
+/// holds: what any build reads before it opens a dataset.
+async fn listed_head_features(disk: &OnDisk) -> Vec<String> {
+    use futures::TryStreamExt;
+    let objects: Vec<_> = disk
+        .catalog
+        .list(None)
+        .try_collect()
+        .await
+        .expect("list the catalog's objects");
+    let mut features = Vec::new();
+    for object in objects {
+        if object.location.filename() != Some("head") {
+            continue;
+        }
+        let bytes = disk
+            .catalog
+            .get(&object.location)
+            .await
+            .expect("read a head")
+            .bytes()
+            .await
+            .expect("a head's bytes");
+        let head = <object_store_occ::headlog::Head as prost::Message>::decode(bytes)
+            .expect("decode a head");
+        features.extend(head.features);
+    }
+    features.sort();
+    features
+}
+
+/// From when a stager records that the dataset's ingest log may hold writes until it records
+/// that the log holds none, the head of the dataset's log lists the feature `ingest-log`,
+/// which a build without the log refuses: across the dataset's commits and a table opened
+/// again. The dataset's rows are read the same throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_dataset_head_lists_the_ingest_log_while_it_may_hold_writes() {
+    const NAME: &str = "ingest_log_open";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(NAME, &ctx, VortexConfig::default()).await;
+    let provider = &disk.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    assert_eq!(
+        listed_head_features(&disk).await,
+        Vec::<String>::new(),
+        "precondition: a dataset whose log was never opened lists no feature"
+    );
+    assert!(
+        !provider.ingest_log_open().await.expect("read the head"),
+        "precondition: the dataset records no open log"
+    );
+
+    provider
+        .set_ingest_log_open(true)
+        .await
+        .expect("record the open log");
+    assert_eq!(listed_head_features(&disk).await, vec!["ingest-log"]);
+    assert!(provider.ingest_log_open().await.expect("read the head"));
+
+    // Asked again, and across a commit of the dataset's own, the head lists it once.
+    provider
+        .set_ingest_log_open(true)
+        .await
+        .expect("record the open log again");
+    insert_batch(provider, id_value_batch(schema(), &[2], &[20])).await;
+    assert_eq!(listed_head_features(&disk).await, vec!["ingest-log"]);
+
+    let reopened = disk.reopen(&ctx).await;
+    assert_eq!(
+        listed_head_features(&disk).await,
+        vec!["ingest-log"],
+        "a table opened again keeps what the dataset recorded"
+    );
+    insert_batch(&reopened, id_value_batch(schema(), &[3], &[30])).await;
+    assert_eq!(listed_head_features(&disk).await, vec!["ingest-log"]);
+    assert!(reopened.ingest_log_open().await.expect("read the head"));
+
+    reopened
+        .set_ingest_log_open(false)
+        .await
+        .expect("record that the log holds none");
+    assert_eq!(listed_head_features(&disk).await, Vec::<String>::new());
+    assert!(!reopened.ingest_log_open().await.expect("read the head"));
+    insert_batch(&reopened, id_value_batch(schema(), &[4], &[40])).await;
+    assert_eq!(listed_head_features(&disk).await, Vec::<String>::new());
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, NAME).await,
+        rows_of([1, 2, 3, 4])
+    );
+}

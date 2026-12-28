@@ -244,6 +244,8 @@ const STAGED_SLICE_ACTIVITY_KEY: &str = "spice_sys_staged_slice_activity";
 /// its checkpoints ([`StagedCheckpoint`]): the furthest position committed
 /// for each name, one counter per name.
 const STAGED_CHECKPOINTS_KEY: &str = "spice_sys_staged_checkpoints";
+/// The bookkeeping key whose counter a change of the features the dataset's head lists moves.
+const HEAD_FEATURES_KEY: &str = "spice_sys_head_features";
 
 /// The directory of a dataset's ingest write-ahead log, in the dataset's
 /// folder ([`CayenneTableProvider::ingest_log_dir`]).
@@ -4176,6 +4178,41 @@ impl CayenneTableProvider {
         }
         let held = self.held_rows()?;
         Some((self.ingest_log_place()?, Arc::clone(held.rows())))
+    }
+
+    /// Record in the dataset's location whether its ingest log may hold writes the dataset has
+    /// not committed, durably before this returns. While it may, the head of the dataset's log
+    /// lists the feature [`object_store_occ::headlog::INGEST_LOG`], and a build that keeps no
+    /// ingest log refuses the location: it does not serve the dataset without those writes. A
+    /// stager records `true` before its log takes a write, and `false` once the log holds none.
+    /// # Errors
+    /// Returns an error when the table's metastore lists no features, on an instance that does
+    /// not write the dataset, and when the commit is not accepted.
+    pub async fn set_ingest_log_open(&self, open: bool) -> Result<()> {
+        self.native_catalog()?
+            .set_head_feature(
+                &format!("{HEAD_FEATURES_KEY}/{}", self.table_name()),
+                object_store_occ::headlog::INGEST_LOG,
+                open,
+            )
+            .await
+            .map_err(|source| Error::Catalog { source })
+    }
+
+    /// Whether the dataset's location records that its ingest log may hold writes the dataset
+    /// has not committed ([`Self::set_ingest_log_open`]).
+    /// # Errors
+    /// Returns an error when the table's metastore lists no features, and on an instance that
+    /// does not write the dataset or whose writer is committing.
+    pub async fn ingest_log_open(&self) -> Result<bool> {
+        let features = self
+            .native_catalog()?
+            .head_features(&format!("{HEAD_FEATURES_KEY}/{}", self.table_name()))
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        Ok(features
+            .iter()
+            .any(|feature| feature == object_store_occ::headlog::INGEST_LOG))
     }
 
     /// Refuse a table whose appends cannot be staged on one instance and

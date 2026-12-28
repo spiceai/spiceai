@@ -1025,3 +1025,84 @@ async fn an_unreadable_ingest_log_file_that_is_put_right_loses_no_export()
     rt.shutdown().await;
     Ok(())
 }
+
+/// How many logs under `state` there are, and how many of their heads list the feature
+/// `ingest-log`, read from the files: what a build reads before it opens a dataset.
+fn heads_listing_the_ingest_log(state: &Path) -> (usize, usize) {
+    use prost::Message;
+    let (mut heads, mut listing) = (0, 0);
+    let mut pending = vec![state.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next)
+            .expect("list a directory")
+            .flatten()
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.file_name().is_some_and(|name| name == "head") {
+                let bytes = std::fs::read(&path).expect("read a head");
+                let head = object_store_occ::headlog::Head::decode(bytes.as_slice())
+                    .expect("decode a head");
+                heads += 1;
+                if head
+                    .features
+                    .iter()
+                    .any(|feature| feature == object_store_occ::headlog::INGEST_LOG)
+                {
+                    listing += 1;
+                }
+            }
+        }
+    }
+    (heads, listing)
+}
+
+/// The head of a dataset's log lists the feature `ingest-log` from before the dataset's ingest
+/// log acknowledges an export until a clean stop has committed that log. A build without the
+/// ingest log refuses a head that lists it, so it opens the dataset only when the log holds no
+/// export the dataset has not committed: after a clean stop, and not as a kill leaves it.
+#[tokio::test]
+async fn the_location_lists_the_ingest_log_until_a_clean_stop() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let mut rng = StdRng::seed_from_u64(0x5eed_4001);
+    let temp_dir = tempfile::tempdir()?;
+    let state = temp_dir.path().join("state");
+    register_test_connectors().await;
+
+    let rt = start_runtime_with_ingest_log(&state).await;
+    let first = seeded_export(&mut rng, 1_700_000_000_000_000_000, 20);
+    export(&rt, first.clone()).await?;
+    // The files as a kill would leave them now.
+    let (heads, listing) = heads_listing_the_ingest_log(&state);
+    assert!(heads >= 1, "the state holds a log's head");
+    assert_eq!(
+        listing, 1,
+        "the dataset's head lists the log once it took an export"
+    );
+    assert_eq!(stored_rows(&rt).await?, sorted(expected_rows(&first)));
+    rt.shutdown().await;
+    drop(rt);
+    assert_eq!(
+        heads_listing_the_ingest_log(&state),
+        (heads, 0),
+        "a clean stop commits the log and stops listing it"
+    );
+
+    let rt = start_runtime_with_ingest_log(&state).await;
+    assert_eq!(stored_rows(&rt).await?, sorted(expected_rows(&first)));
+    let second = seeded_export(&mut rng, 1_800_000_000_000_000_000, 20);
+    export(&rt, second.clone()).await?;
+    assert_eq!(heads_listing_the_ingest_log(&state), (heads, 1));
+    let both = sorted(
+        expected_rows(&first)
+            .into_iter()
+            .chain(expected_rows(&second))
+            .collect(),
+    );
+    assert_eq!(stored_rows(&rt).await?, both);
+    rt.shutdown().await;
+    drop(rt);
+    assert_eq!(heads_listing_the_ingest_log(&state), (heads, 0));
+    Ok(())
+}
