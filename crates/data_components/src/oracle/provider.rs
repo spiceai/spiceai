@@ -296,10 +296,8 @@ impl OracleSchemaProvider {
         let schema_name = self.schema_name.clone();
 
         let names = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
-            // `ALL_TABLES` also lists the storage of nested tables and of index-organized tables,
-            // which Oracle does not let a query read.
+            // Query both tables and views from the schema
             let query = "SELECT TABLE_NAME FROM ALL_TABLES WHERE OWNER = :1 \
-                         AND NESTED = 'NO' AND (IOT_TYPE IS NULL OR IOT_TYPE = 'IOT') \
                          UNION \
                          SELECT VIEW_NAME AS TABLE_NAME FROM ALL_VIEWS WHERE OWNER = :1 \
                          ORDER BY TABLE_NAME";

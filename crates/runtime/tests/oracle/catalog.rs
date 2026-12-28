@@ -134,7 +134,7 @@ fn create_users_and_tables(port: u16) -> Result<(), anyhow::Error> {
             "CREATE TABLE CATALOG_A.SECRET (ID NUMBER(9))",
             "CREATE TABLE CATALOG_A.TMP_LOAD (ID NUMBER(9))",
             "CREATE TABLE CATALOG_A.PERIODS (YM INTERVAL YEAR TO MONTH, DS INTERVAL DAY TO SECOND)",
-            // Oracle keeps part of each of these two in a table of its own, which no query can read.
+            // Oracle keeps part of each of these two in a table of its own, which the catalog must not list.
             "CREATE TABLE CATALOG_A.INDEXED (ID NUMBER(9) PRIMARY KEY, V VARCHAR2(4000)) \
              ORGANIZATION INDEX PCTTHRESHOLD 10 OVERFLOW",
             "INSERT INTO CATALOG_A.INDEXED VALUES (1, 'x')",
