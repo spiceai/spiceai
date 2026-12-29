@@ -17,7 +17,7 @@ limitations under the License.
 //! `text_search` and `text_match` over a Cayenne table's native full-text index runs,
 //! reading the rows an ordinary scan of the table reads.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray, Float64Array, RecordBatch, RecordBatchOptions};
@@ -71,6 +71,67 @@ use crate::provider::file_pruning::{build_listing_pruning_predicate, should_prun
 use crate::provider::on_conflict::PkDeletionSnapshot;
 use crate::provider::scan::ReadDeadline;
 
+/// Where a test holds every native text query: after it captured its scan
+/// view, before it reads the manifest rows and index runs for that view. See
+/// [`CayenneTableProvider::hold_text_queries_after_view`].
+#[derive(Debug)]
+pub(crate) struct TextQueryGate {
+    gate: Arc<tokio::sync::RwLock<()>>,
+    /// How many text queries have reached the gate.
+    entered: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for TextQueryGate {
+    fn default() -> Self {
+        Self {
+            gate: Arc::new(tokio::sync::RwLock::new(())),
+            entered: tokio::sync::watch::Sender::new(0),
+        }
+    }
+}
+
+impl TextQueryGate {
+    /// Record that a text query reached the gate, then wait while a test
+    /// holds it.
+    async fn pass(&self) {
+        self.entered.send_modify(|entered| *entered += 1);
+        drop(self.gate.read().await);
+    }
+
+    pub(crate) async fn hold(&self) -> TextQueryHold {
+        let mut entered = self.entered.subscribe();
+        let start = *entered.borrow_and_update();
+        TextQueryHold {
+            _guard: Arc::clone(&self.gate).write_owned().await,
+            entered,
+            start,
+        }
+    }
+}
+
+/// Holds every native text query of a table after it captured its scan view,
+/// until dropped.
+pub struct TextQueryHold {
+    _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    entered: tokio::sync::watch::Receiver<u64>,
+    start: u64,
+}
+
+impl TextQueryHold {
+    /// Wait until a text query has reached the gate since the hold was taken.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table was dropped first.
+    pub async fn wait_until_reached(
+        &mut self,
+    ) -> std::result::Result<(), tokio::sync::watch::error::RecvError> {
+        let start = self.start;
+        self.entered.wait_for(|entered| *entered > start).await?;
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct NativeTextQuery {
     table: Arc<CayenneTableProvider>,
@@ -121,84 +182,12 @@ impl LocalTextQuery {
     }
 }
 
-/// One full-text run of a scan view's native index.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CapturedRun {
-    name: String,
-    size_bytes: u64,
-}
-
-/// The runs of a [`CapturedTextIndex`], by name, compared by content.
-pub(super) type TextRunsKey = Arc<[CapturedRun]>;
-
-/// The native full-text runs and the manifest row counts of a scan view's
-/// files, captured with those files under the same fence and from the same
-/// catalog state. Only a scan view's capture makes one, so a search reads no
-/// run or row count other than its view's.
-pub(super) struct CapturedTextIndex {
-    runs: TextRunsKey,
-    /// Each file's physical row count, by the name its manifest row gives it.
-    row_counts: HashMap<String, i64>,
-}
-
-impl CapturedTextIndex {
-    pub(super) fn runs_key(&self) -> TextRunsKey {
-        Arc::clone(&self.runs)
-    }
-}
-
 impl CayenneTableProvider {
     /// The column configured with the local native search analyzer.
     #[must_use]
     pub fn local_text_search_column(&self) -> Option<&str> {
-        Some(self.native_text_index()?.column().name)
-    }
-
-    fn native_text_index(&self) -> Option<&crate::full_text_index::FullTextWrite> {
-        self.full_text_write
-            .as_deref()
-            .filter(|index| index.column().analyzer == SIMPLE_ANALYZER)
-    }
-
-    /// The native text index of the current snapshot `current_snapshot_id` and
-    /// of the `protected` snapshots, for a scan view. The caller holds
-    /// `listing_fence.read()` and, on a replica, reads in the scope of the
-    /// catalog state it follows, as for the files of those snapshots.
-    pub(super) async fn capture_text_index(
-        &self,
-        current_snapshot_id: &str,
-        protected: &HashMap<String, i64>,
-    ) -> Result<Option<Arc<CapturedTextIndex>>> {
-        let Some(index) = self.native_text_index() else {
-            return Ok(None);
-        };
-        let Some(catalog) = self
-            .catalog()
-            .as_any()
-            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
-        else {
-            return Ok(None);
-        };
-        let mut snapshot_ids = Vec::with_capacity(protected.len() + 1);
-        snapshot_ids.push(current_snapshot_id);
-        snapshot_ids.extend(protected.keys().map(String::as_str));
-        let captured = catalog
-            .local_text_snapshot(self.table_id(), &snapshot_ids, &index.column().index_key())
-            .await
-            .map_err(external)?;
-        let mut runs: Vec<CapturedRun> = captured
-            .runs
-            .into_iter()
-            .map(|run| CapturedRun {
-                name: run.run_name,
-                size_bytes: run.size_bytes,
-            })
-            .collect();
-        runs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        Ok(Some(Arc::new(CapturedTextIndex {
-            runs: runs.into(),
-            row_counts: captured.row_counts,
-        })))
+        let config = self.full_text_write.as_ref()?.column();
+        (config.analyzer == SIMPLE_ANALYZER).then_some(config.name)
     }
 
     /// Plan a search of the local demo index.
@@ -234,9 +223,13 @@ impl CayenneTableProvider {
         text: &str,
         query: LocalTextQuery,
     ) -> Result<Arc<dyn TableProvider>> {
-        let index = self.native_text_index().ok_or_else(|| {
-            DataFusionError::Plan("This table has no native text index".to_owned())
-        })?;
+        let index = self
+            .full_text_write
+            .as_ref()
+            .filter(|index| index.column().analyzer == SIMPLE_ANALYZER)
+            .ok_or_else(|| {
+                DataFusionError::Plan("This table has no native text index".to_owned())
+            })?;
         let column = index.column();
         let schema = self.table_schema();
         let schema = if query.include_score() {
@@ -279,21 +272,24 @@ struct LiveFile {
 }
 
 impl NativeTextQuery {
-    /// The files of `view`, by the name the index runs and the manifest give
-    /// them, with the rows of each that a scan hides. Leaves out a file whose
-    /// every row is past the retention period.
+    /// The files a scan of the table reads now, by the name the index runs and
+    /// the manifest give them, with the rows of each that a scan hides. Leaves
+    /// out a file whose every row is past the retention period.
     ///
-    /// They are the files an ordinary scan of the view plans from: the
+    /// They come from the same scan view an ordinary scan plans from: the
     /// current snapshot and every protected snapshot, captured together with
-    /// their position deletes, the key tombstones and `text`, and pinned by
-    /// the view.
+    /// their position deletes and the key tombstones, and pinned by the view.
+    /// Also returns the table's index runs, as the listings read them with
+    /// these files' manifest rows (see [`super::ManifestCapture`]).
     async fn live_files(
         &self,
         state: &dyn Session,
         view: &super::ScanView,
-        text: &CapturedTextIndex,
         store: &Arc<dyn ObjectStore>,
-    ) -> Result<BTreeMap<String, LiveFile>> {
+    ) -> Result<(
+        BTreeMap<String, LiveFile>,
+        Vec<crate::metadata::IndexRunRecord>,
+    )> {
         let table = &self.table;
         let raw = &view.raw;
         let root = table
@@ -324,7 +320,13 @@ impl NativeTextQuery {
             ));
         }
         let statistics = self.file_statistics(state, store, &captured).await;
-        let row_counts = &text.row_counts;
+
+        // Row counts and index runs come from what the listing read with each
+        // file, never from a second read by snapshot id: a compaction committed
+        // in place changes the files under the same id after this view.
+        let mut runs: Vec<crate::metadata::IndexRunRecord> = Vec::new();
+        let mut run_names: HashSet<(String, String)> = HashSet::new();
+        let mut run_sets: Vec<&Arc<[crate::metadata::IndexRunRecord]>> = Vec::new();
 
         let expiry = RowExpiry::of(table)?;
         let mut live = BTreeMap::new();
@@ -332,10 +334,22 @@ impl NativeTextQuery {
             for file in files.files.iter() {
                 let location = &file.object_meta.location;
                 let name = relative_name(&root, location)?;
-                let row_count = row_counts.get(&name).ok_or_else(|| {
-                    invalid("Native text search found a data file its manifest does not name")
-                })?;
-                let row_count = u64::try_from(*row_count).map_err(external)?;
+                let capture = file
+                    .extensions
+                    .get::<super::ManifestCapture>()
+                    .ok_or_else(|| {
+                        invalid("Native text search found a data file its manifest does not name")
+                    })?;
+                let captured_runs = &capture.index_runs;
+                if !run_sets.iter().any(|seen| Arc::ptr_eq(seen, captured_runs)) {
+                    run_sets.push(captured_runs);
+                    for run in captured_runs.iter() {
+                        if run_names.insert((run.index_key.clone(), run.run_name.clone())) {
+                            runs.push(run.clone());
+                        }
+                    }
+                }
+                let row_count = u64::try_from(capture.row_count).map_err(external)?;
                 let expired = match &expiry {
                     Some(expiry) => expiry.expired_rows(table, store, file, row_count).await?,
                     None => ExpiredRows::Some(Vec::new()),
@@ -378,7 +392,7 @@ impl NativeTextQuery {
                 }
             }
         }
-        Ok(live)
+        Ok((live, runs))
     }
 
     /// Column statistics for the captured files that carry none, as an ordinary scan gets
@@ -486,10 +500,20 @@ impl NativeTextQuery {
     /// [`DataFiles::store`], which starts no read past the view's read deadline.
     async fn prepare(&self, state: &dyn Session) -> Result<Prepared> {
         let table = &self.table;
+        if table
+            .catalog()
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+            .is_none()
+        {
+            return Err(invalid(
+                "Native text search needs the object-native catalog",
+            ));
+        }
         let store_config = table.require_object_store().map_err(external)?;
         let url = ListingTableUrl::parse(store_config.url.as_str())?.object_store();
-        // The view pins the files it captured until it is dropped, after the hits are read
-        // back.
+        // The view pins the files it captured until it is dropped, after the
+        // hits are read back.
         let (reuse, confirm_head) = table.prepare_scan(state, &[]).await?;
         let view = table
             .scan_view_for_query(state, reuse, confirm_head)
@@ -497,6 +521,7 @@ impl NativeTextQuery {
         if table.data_in_object_native_location() {
             table.ensure_publication_outcome_known().map_err(external)?;
         }
+        table.text_query_gate.pass().await;
         let read_deadline = table.query_read_deadline();
         #[cfg(test)]
         {
@@ -538,22 +563,17 @@ impl NativeTextQuery {
         view: &super::ScanView,
         store: &Arc<dyn ObjectStore>,
     ) -> Result<(BTreeMap<String, LiveFile>, Vec<RunObject>)> {
-        let text = view
-            .raw
-            .text_index
-            .as_deref()
-            .ok_or_else(|| invalid("Native text search needs the object-native catalog"))?;
-        let live = self.live_files(state, view, text, store).await?;
+        let (live, runs) = self.live_files(state, view, store).await?;
         let root = self
             .table
             .data_files_prefix(&view.raw.current_snapshot_id)
             .map_err(external)?
             .ok_or_else(|| invalid("Native text search needs object-native file storage"))?;
-        let runs = text
-            .runs
-            .iter()
+        let runs = runs
+            .into_iter()
+            .filter(|run| run.index_key == self.index_key)
             .map(|run| RunObject {
-                path: object_path(&root, &self.index_key, &run.name),
+                path: object_path(&root, &run.index_key, &run.run_name),
                 size_bytes: run.size_bytes,
             })
             .collect();

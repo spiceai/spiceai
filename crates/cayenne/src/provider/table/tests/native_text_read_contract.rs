@@ -219,7 +219,6 @@ async fn a_text_search_reads_the_runs_its_view_captured() {
 #[tokio::test]
 async fn a_text_search_stays_exact_across_a_compaction_after_its_capture() {
     let (_bucket, _data_url, ctx, table) = writer().await;
-    let before = table.get_current_snapshot_id();
     let held = Arc::clone(&table);
     after_text_view(&table, move || {
         Box::pin(async move {
@@ -233,10 +232,11 @@ async fn a_text_search_stays_exact_across_a_compaction_after_its_capture() {
     let ids = red_ids(&ctx, &table)
         .await
         .expect("a search across a compaction");
-    assert_ne!(
-        table.get_current_snapshot_id(),
-        before,
-        "precondition: the compaction replaced the snapshot the search captured"
+    // A table with no primary key compacts in place, under the same snapshot
+    // id, so the new run of its output shows that the compaction committed.
+    assert!(
+        text_runs(&table).await.len() > APPENDS.len(),
+        "precondition: the compaction registered the run of its output"
     );
     assert_eq!(ids, RED);
     assert_eq!(
