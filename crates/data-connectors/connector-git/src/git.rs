@@ -1166,20 +1166,14 @@ impl GitClient {
                             &[
                                 "+refs/heads/*:refs/remotes/origin/*",
                                 "+refs/tags/*:refs/tags/*",
-                                // For the objects of a `HEAD` that is on no branch. It writes no
-                                // reference: libgit2 reads it as a tag or branch named `HEAD` when
-                                // the remote has one.
-                                "HEAD",
+                                // A pattern, because libgit2 reads a plain `HEAD` as a tag or
+                                // branch of that name when the remote has one.
+                                &format!("+HEAD*:{FETCHED_HEAD}*"),
                             ],
                             Some(&mut fetch_options),
                             None,
                         )
                         .map_err(|source| classify_remote_error(source, &repo_url))?;
-                    let advertised = remote.list().context(GitSnafu)?;
-                    if let Some(head) = advertised.iter().find(|head| head.name() == "HEAD") {
-                        repo.reference(FETCHED_HEAD, head.oid(), true, "fetch")
-                            .context(GitSnafu)?;
-                    }
                 }
 
                 repo
@@ -3884,7 +3878,10 @@ mod tests {
         );
         // A tag or branch of that name is not the remote's `HEAD`.
         repo.set_head("refs/heads/main").expect("attach HEAD");
-        for name in ["refs/tags/HEAD", "refs/heads/HEAD"] {
+        for (name, file) in [
+            ("refs/tags/HEAD", "after_tag.txt"),
+            ("refs/heads/HEAD", "after_branch.txt"),
+        ] {
             repo.reference(name, next, true, "test")
                 .expect("write the reference");
             assert_eq!(
@@ -3892,6 +3889,15 @@ mod tests {
                 ["main.txt"],
                 "{name}"
             );
+            // Nor when `HEAD` is on no branch, at a commit the clone does not have.
+            let detached = commit_files(&repo, &[(file.as_bytes(), b"")]);
+            repo.set_head_detached(detached).expect("detach HEAD");
+            assert_eq!(
+                load_paths(&remote, &clone).await.expect("fetch"),
+                [file],
+                "{name}"
+            );
+            repo.set_head("refs/heads/main").expect("attach HEAD");
         }
         // The branches keep their own commits.
         for (name, file) in [("main", "main.txt"), ("next", "next.txt")] {
