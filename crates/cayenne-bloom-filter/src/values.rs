@@ -43,10 +43,10 @@ pub(crate) fn for_each_hash(
 }
 
 /// Each non-null value of `array`, in order.
-pub(crate) fn for_each_value(
-    array: &VarBinViewArray,
+pub(crate) fn for_each_value<'a>(
+    array: &'a VarBinViewArray,
     ctx: &mut ExecutionCtx,
-    mut each: impl FnMut(&[u8]),
+    mut each: impl FnMut(&'a [u8]),
 ) -> VortexResult<()> {
     let valid = valid_rows(&array.clone().into_array(), ctx)?;
     let buffers: Vec<_> = array

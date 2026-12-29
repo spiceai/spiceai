@@ -16,7 +16,7 @@ limitations under the License.
 
 //! Writing filters for the columns whose values are worth one.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -39,7 +39,7 @@ use vortex::layout::sequence::{
 use vortex::layout::{BufferedBytesReservation, LayoutRef, LayoutStrategy, LayoutWriterContext};
 use vortex::session::VortexSession;
 
-use crate::filter::{Filter, PlainInteger, hash, is_integer, is_supported};
+use crate::filter::{Filter, is_integer, is_supported};
 use crate::values::{for_each_hash, for_each_value, valid_rows};
 use crate::{FILTER_BYTES, METADATA_KEY, SEGMENT_ZONES, ZONE_ROWS};
 
@@ -445,49 +445,52 @@ enum Shows {
 }
 
 fn shown_by(zone: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Shows> {
-    let mut seen = Seen::default();
-    match zone.clone().execute::<Canonical>(ctx)? {
+    let values = zone.clone().execute::<Canonical>(ctx)?;
+    let mut order = Order::default();
+    // How many distinct values the column needs, if it can get filters at all.
+    let enough = match &values {
         Canonical::VarBinView(array) => {
             let is_text = matches!(array.dtype(), DType::Utf8(_));
-            let mut last: Option<Vec<u8>> = None;
+            let mut last: Option<&[u8]> = None;
             let (mut bytes, mut documents) = (0, 0);
-            for_each_value(&array, ctx, |value| {
+            for_each_value(array, ctx, |value| {
                 bytes += value.len();
                 documents += usize::from(is_text && starts_json(value));
-                let order = last.as_deref().map(|last| last.cmp(value));
-                seen.add(hash(value), order);
-                let last = last.get_or_insert_default();
-                last.clear();
-                last.extend_from_slice(value);
+                order.add(last.map(|last| last.cmp(value)));
+                last = Some(value);
             })?;
-            let values = seen.hashes.len();
-            let looked_up = bytes <= values * MAX_VALUE_BYTES && documents * 2 <= values;
-            Ok(match seen.shows(values / FEW_VALUES_REPEATS + 1) {
-                Shows::Candidate(_) if !looked_up => Shows::NoUse,
-                shows => shows,
-            })
+            let looked_up =
+                bytes <= order.values * MAX_VALUE_BYTES && documents * 2 <= order.values;
+            looked_up.then_some(order.values / FEW_VALUES_REPEATS + 1)
         }
         Canonical::Primitive(array) if is_integer(array.ptype()) => {
             let valid = valid_rows(zone, ctx)?;
-            let mut leading = HashSet::new();
+            let mut leading = [false; 1 << u8::BITS];
             match_each_integer_ptype!(array.ptype(), |T| {
                 let mut last: Option<T> = None;
                 for (row, value) in array.as_slice::<T>().iter().enumerate() {
                     if valid.value(row) {
-                        seen.add(PlainInteger::hash(*value), last.map(|last| last.cmp(value)));
-                        leading.insert(value.to_be_bytes()[0]);
+                        order.add(last.map(|last| last.cmp(value)));
+                        leading[usize::from(value.to_be_bytes()[0])] = true;
                         last = Some(*value);
                     }
                 }
             });
-            let enough = (zone.len() * INTEGER_BYTES).div_ceil(array.ptype().byte_width());
-            Ok(match seen.shows(enough) {
-                Shows::Candidate(_) if leading.len() < LEADING_BYTES => Shows::NoUse,
-                shows => shows,
-            })
+            let leading = leading.into_iter().filter(|&found| found).count();
+            (leading >= LEADING_BYTES)
+                .then(|| (zone.len() * INTEGER_BYTES).div_ceil(array.ptype().byte_width()))
         }
-        _ => Ok(Shows::NoUse),
+        _ => return Ok(Shows::NoUse),
+    };
+    if order.values < ENOUGH_VALUES {
+        return Ok(Shows::TooLittle);
     }
+    let Some(enough) = enough.filter(|_| !order.is_ordered()) else {
+        return Ok(Shows::NoUse);
+    };
+    let mut hashes = Vec::with_capacity(order.values);
+    for_each_hash(&values, ctx, |hash| hashes.push(hash))?;
+    Ok(Candidate::of(&hashes, enough).map_or(Shows::NoUse, Shows::Candidate))
 }
 
 /// Whether `value` starts as a JSON object or an array of strings, objects or arrays
@@ -510,6 +513,30 @@ struct Candidate {
 }
 
 impl Candidate {
+    /// What a zone whose values have `hashes`, in order, shows of a column that needs
+    /// `enough` distinct ones to get filters.
+    fn of(hashes: &[u64], enough: usize) -> Option<Self> {
+        let distinct = |hashes: &[u64]| {
+            let mut distinct = hashes.to_vec();
+            distinct.sort_unstable();
+            distinct.dedup();
+            distinct
+        };
+        let (first, second) = hashes.split_at(hashes.len() / 2);
+        // Each value once: the one that stands for "none" may be in most rows.
+        let (first, second) = (distinct(first), distinct(second));
+        let distinct = distinct(&[&first[..], &second].concat());
+        let new = distinct.len() - first.len();
+        if distinct.len() < enough {
+            return None;
+        }
+        let step = distinct.len().div_ceil(SAMPLED_VALUES);
+        Some(Self {
+            sample: distinct.into_iter().step_by(step).collect(),
+            turns_over: new * 4 >= second.len() * 3,
+        })
+    }
+
     /// Whether most of the zones `filters` are of, other than the one this is of, do
     /// not hold its values: a lookup then skips them. A lone zone decides by its halves.
     fn is_worth_filtering(&self, by_zone: usize, filters: &[Option<Filter>]) -> bool {
@@ -533,19 +560,18 @@ impl Candidate {
     }
 }
 
-/// What a zone's non-null values are like.
+/// How a zone's non-null values follow each other.
 #[derive(Default)]
-struct Seen {
-    /// The hash of each, in order.
-    hashes: Vec<u64>,
+struct Order {
+    values: usize,
     rises: usize,
     falls: usize,
 }
 
-impl Seen {
-    /// Count a value by its hash and how the one before it compares with it.
-    fn add(&mut self, hash: u64, order: Option<std::cmp::Ordering>) {
-        self.hashes.push(hash);
+impl Order {
+    /// Count a value by how the one before it compares with it.
+    fn add(&mut self, order: Option<std::cmp::Ordering>) {
+        self.values += 1;
         match order {
             Some(std::cmp::Ordering::Less) => self.rises += 1,
             Some(std::cmp::Ordering::Greater) => self.falls += 1,
@@ -553,30 +579,7 @@ impl Seen {
         }
     }
 
-    /// What they show, for a column that needs `enough` distinct ones to get filters.
-    fn shows(&self, enough: usize) -> Shows {
-        let values = self.hashes.len();
-        if values < ENOUGH_VALUES {
-            return Shows::TooLittle;
-        }
-        let ordered = self.rises.min(self.falls) * OUT_OF_ORDER <= self.rises + self.falls;
-        if ordered {
-            return Shows::NoUse;
-        }
-        let (first, second) = self.hashes.split_at(values / 2);
-        let first: HashSet<u64> = first.iter().copied().collect();
-        let second: HashSet<u64> = second.iter().copied().collect();
-        let new = second.difference(&first).count();
-        // Each value once: the one that stands for "none" may be in most rows.
-        let mut distinct: Vec<u64> = first.union(&second).copied().collect();
-        if distinct.len() < enough {
-            return Shows::NoUse;
-        }
-        distinct.sort_unstable();
-        let step = distinct.len().div_ceil(SAMPLED_VALUES);
-        Shows::Candidate(Candidate {
-            sample: distinct.into_iter().step_by(step).collect(),
-            turns_over: new * 4 >= second.len() * 3,
-        })
+    fn is_ordered(&self) -> bool {
+        self.rises.min(self.falls) * OUT_OF_ORDER <= self.rises + self.falls
     }
 }

@@ -305,6 +305,13 @@ async fn filters_are_written_for_the_columns_worth_one() {
     let small = file_of(&session, &names, ZONE_ROWS - 1).await;
     assert_eq!(filtered_columns(&session, &small), Vec::<String>::new());
 
+    // One zone shows only whether its second half has other values than its first. That
+    // of "busy_trace" has mostly the same ones.
+    let lone = file_of(&session, &names, ZONE_ROWS).await;
+    let mut turned_over = filtered.clone();
+    turned_over.retain(|&name| name != "busy_trace");
+    assert_eq!(filtered_columns(&session, &lone), turned_over);
+
     let table =
         StructArray::from_fields(&[("id", column("id", ROWS)), ("bytes", column("bytes", ROWS))])
             .expect("columns of one length");
