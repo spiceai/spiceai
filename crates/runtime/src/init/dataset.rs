@@ -2899,7 +2899,8 @@ impl Runtime {
     async fn retain_after_failed_correction(&self, name: &TableReference, cause: ReloadCause) {
         if cause == ReloadCause::Configuration
             && let Some(app) = self.dataset_loads.standing(name)
-            && (self.df.table_exists(name) || self.df.awaits_first_use(name).await)
+            // First use publishes the table before removing its pending entry.
+            && (self.df.awaits_first_use(name).await || self.df.table_exists(name))
         {
             self.dataset_loads
                 .stands(name, &app, self.dataset_loads.is_refused(name));
@@ -3843,7 +3844,12 @@ impl Runtime {
             .filter_map(|ds| Dataset::parse_table_reference(&ds.name).ok())
             .collect::<Vec<_>>();
         let mut still_loading = HashSet::new();
-        for name in edits.iter().map(|ds| &ds.name).chain(&removed_datasets) {
+        // Cancelling a parent's retry can wake its entire load chain.
+        // Stop a reader being removed before releasing that chain.
+        for name in removed_datasets
+            .iter()
+            .chain(edits.iter().map(|ds| &ds.name))
+        {
             if self.dataset_loads.supersede(name).await {
                 still_loading.insert(name.clone());
             }
@@ -3881,7 +3887,7 @@ impl Runtime {
                 // needs the background load path.
                 if let Some(previous) = self.standing_dataset(app, &name) {
                     existing_datasets.insert(name.clone(), previous);
-                    if !self.df.table_exists(&name) && !self.df.awaits_first_use(&name).await {
+                    if !self.df.awaits_first_use(&name).await && !self.df.table_exists(&name) {
                         still_loading.insert(name.clone());
                     }
                 } else {
@@ -3974,7 +3980,6 @@ impl Runtime {
             // table serving if the new connector cannot be built.
             if retained.contains(&ds.name) || !init_results.contains_key(&ds.name) {
                 let waiting = if let Some(parent) = localpod_parent(ds)
-                    && self.status.dataset_read_replica(&ds.name).is_none()
                     && !uses_embedding_model(ds, &changed_embeddings)
                     && let Some(previous) = previous_tables.get(&parent)
                     && self.df.table_instance_is_current(previous).await
@@ -3984,7 +3989,10 @@ impl Runtime {
                     {
                         continue;
                     }
-                    Some((parent, previous.clone()))
+                    self.status
+                        .dataset_read_replica(&ds.name)
+                        .is_none()
+                        .then(|| (parent, previous.clone()))
                 } else {
                     None
                 };
@@ -4382,9 +4390,15 @@ impl Runtime {
             let name = ds.name.clone();
             let attempted = {
                 let _done = done.map(CancellationToken::drop_guard);
+                // A removed or replaced reader cannot give its old
+                // registration to descendants queued by the same chain.
+                if matches!(registration, LocalpodRegistration::AwaitParent(_))
+                    && load.is_superseded()
+                {
+                    return;
+                }
                 if let LocalpodRegistration::AwaitParent(previous) = registration
-                    && (load.is_superseded()
-                        || !self.df.table_exists(&TableReference::parse_str(ds.path()))
+                    && (!self.df.table_exists(&TableReference::parse_str(ds.path()))
                         || self.df.table_instance_is_current(&previous).await)
                 {
                     // A cancelled parent swap leaves this reader in place.
