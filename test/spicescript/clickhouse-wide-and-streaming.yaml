@@ -1,5 +1,5 @@
 name: clickhouse-wide-and-streaming
-duration: 15s
+duration: 17s
 description: >
   A ClickHouse table of 1,000 columns loads with all of them, and every value comes
   back under its own column, federated and accelerated, as ClickHouse reads it. A
