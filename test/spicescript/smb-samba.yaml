@@ -167,6 +167,26 @@ steps:
   - query: *orders
     expect: *orders_rows
 
+  # A share that is gone is an error, not an empty folder: a refresh keeps its rows.
+  - source-exec:
+      nas: |
+        sed -i 's/^\[data\]$/[moved]/' /srv/smb.conf
+        smbcontrol --configfile=/srv/smb.conf smbd reload-config
+        for p in $(smbstatus --configfile=/srv/smb.conf -p -f | awk '$1 ~ /^[0-9]+$/ { print $1 }' | sort -u); do kill $p; done
+  - query: *orders
+    expect-error: the server has no share of that name
+  - refresh: orders_loaded
+    expect-error: true
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM orders_loaded
+    expect: *orders_rows
+  - source-exec:
+      nas: |
+        sed -i 's/^\[moved\]$/[data]/' /srv/smb.conf
+        smbcontrol --configfile=/srv/smb.conf smbd reload-config
+  - query: *orders
+    eventually: 15s
+    expect: *orders_rows
+
   - assert-log:
       contains:
         - 'dataset no_share .*127\.0\.0\.1/nowhere.* the server has no share of that name'

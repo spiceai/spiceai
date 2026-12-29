@@ -519,14 +519,12 @@ impl SmbClient {
                 "tree connect failed: '{share}': 0x{:08X}",
                 resp_hdr.status
             );
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "tree connect to '{share}' failed: {}0x{:08X}",
-                    refusal(resp_hdr.status),
-                    resp_hdr.status
-                ),
-            ));
+            // Not `NotFound`: the store reads that as an empty folder.
+            return Err(io::Error::other(format!(
+                "tree connect to '{share}' failed: {}0x{:08X}",
+                refusal(resp_hdr.status),
+                resp_hdr.status
+            )));
         }
 
         tracing::debug!(
@@ -2223,6 +2221,55 @@ mod tests {
         assert!(
             server.await.expect("mock server task"),
             "the server must see the connection close"
+        );
+    }
+
+    /// The store above reads "not found" as an empty folder, so a share that is gone or
+    /// refused must not say so: a refresh would replace good rows with none.
+    #[tokio::test]
+    async fn a_listing_fails_when_the_share_is_gone_after_a_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("mock server addr").port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("mock server: accept");
+            let key = mock_login(&mut stream, false).await;
+            answer_tree_connect(&mut stream, &key, TEST_TREE_ID).await;
+            drop(stream);
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("mock server: accept");
+                let key = mock_login(&mut stream, false).await;
+                let req = read_frame(&mut stream).await;
+                let hdr = Header::decode(&req).expect("mock server: tree connect header");
+                // STATUS_BAD_NETWORK_NAME
+                let mut resp = build_response(&hdr, 0xC000_00CC, TEST_SESSION_ID, &[0u8; 16]);
+                sign_message(&mut resp, &key);
+                write_frame(&mut stream, &resp).await;
+            }
+        });
+        let config = SmbConfig {
+            server: "127.0.0.1".to_string(),
+            port,
+            username: TEST_USERNAME.to_string(),
+            password: TEST_PASSWORD.to_string(),
+            domain: TEST_DOMAIN.to_string(),
+            workstation: "TESTWS".to_string(),
+            max_io_size: 0,
+            read_timeout: Some(Duration::from_secs(5)),
+        };
+        let pool = crate::SmbPool::connect(config, 1).await.expect("log in");
+        let share = crate::ShareSession::connect(pool, "data")
+            .await
+            .expect("tree connect");
+
+        let err = share
+            .list_directory("sales")
+            .await
+            .expect_err("the share is gone");
+        server.abort();
+        assert_eq!(err.kind(), io::ErrorKind::Other, "{err}");
+        assert_eq!(
+            err.to_string(),
+            "tree connect to 'data' failed: the server has no share of that name; 0xC00000CC"
         );
     }
 
