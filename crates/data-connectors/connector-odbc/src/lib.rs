@@ -37,7 +37,7 @@ use data_connector_api::{
 use datafusion::datasource::TableProvider;
 use datafusion::sql::unparser::dialect::{
     CustomDialect, CustomDialectBuilder, DateFieldExtractStyle, DefaultDialect, Dialect,
-    IntervalStyle, MySqlDialect, PostgreSqlDialect, SqliteDialect,
+    IntervalStyle, MySqlDialect, SqliteDialect,
 };
 use datafusion_table_providers::util::supported_functions::FunctionSupport;
 use runtime_component::dataset::DatasetSpec;
@@ -189,7 +189,7 @@ impl From<ODBCProfile> for Option<Arc<dyn Dialect + Send + Sync>> {
     fn from(val: ODBCProfile) -> Self {
         match val {
             ODBCProfile::MySql => Some(Arc::new(MySqlDialect {})),
-            ODBCProfile::PostgreSql => Some(Arc::new(PostgreSqlDialect {})),
+            ODBCProfile::PostgreSql => Some(runtime_datafusion::dialect::new_postgres_dialect()),
             ODBCProfile::Sqlite => Some(Arc::new(SqliteDialect {})),
             ODBCProfile::Databricks => Some(Arc::new(databricks_dialect())),
             ODBCProfile::Athena => Some(Arc::new(athena_dialect())),
@@ -204,7 +204,7 @@ impl TryFrom<SQLDialectParam> for Option<Arc<dyn Dialect + Send + Sync>> {
     fn try_from(val: SQLDialectParam) -> Result<Self> {
         match val.0.as_str() {
             "mysql" => Ok(Some(Arc::new(MySqlDialect {}))),
-            "postgresql" => Ok(Some(Arc::new(PostgreSqlDialect {}))),
+            "postgresql" => Ok(Some(runtime_datafusion::dialect::new_postgres_dialect())),
             "sqlite" => Ok(Some(Arc::new(SqliteDialect {}))),
             "databricks" => Ok(Some(Arc::new(databricks_dialect()))),
             "athena" => Ok(Some(Arc::new(athena_dialect()))),
