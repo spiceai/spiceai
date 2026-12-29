@@ -1,5 +1,5 @@
 name: cosmosdb-emulator
-duration: 30s
+duration: 66s
 description: >
   A `cosmosdb:` dataset on Microsoft's Cosmos DB emulator answers as PostgreSQL
   does over the same rows, federated (filters pushed down) and accelerated:
