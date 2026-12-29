@@ -237,7 +237,8 @@ pub(crate) fn collect_all_indexes(
         .collect()
 }
 
-/// Whether a successful refresh changed the accelerator's contents.
+/// How a refresh that did not fail ended, and whether it changed the accelerator's
+/// contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshOutcome {
     /// The refresh may have written to or reloaded the accelerator.
@@ -245,6 +246,20 @@ pub enum RefreshOutcome {
     /// The accelerator already matched the source, so nothing was written:
     /// the source reported unchanged data, or no newer snapshot was available.
     UpToDate,
+    /// The refresh failed while the runtime was shutting down. It may have written
+    /// to the accelerator, but it must not be recorded or acknowledged as a load.
+    Interrupted,
+}
+
+impl RefreshOutcome {
+    /// Whether the accelerator holds everything the refresh was to load.
+    #[must_use]
+    pub fn completed(self) -> bool {
+        match self {
+            Self::Refreshed | Self::UpToDate => true,
+            Self::Interrupted => false,
+        }
+    }
 }
 
 pub struct RefreshTaskBuilder {
@@ -604,6 +619,7 @@ impl RefreshTaskBuilder {
             data_update_publisher: self.data_update_publisher,
             source_schema_evolution: self.source_schema_evolution,
             last_append_fallback: parking_lot::Mutex::new(None),
+            leaves_out_source_text_bound: AtomicBool::new(false),
             session_state,
             refresh_write,
         }
@@ -710,6 +726,11 @@ pub struct RefreshTask {
     /// The reason the last append refresh read by time instead of following its
     /// source's commits, so the warning repeats only when the reason changes.
     last_append_fallback: parking_lot::Mutex<Option<&'static str>>,
+    /// Set by a failed attempt: refreshes no longer send their source
+    /// [`TimestampFilterConvert::source_text_bound`], which only spares it rows and
+    /// which it can refuse (`PostgreSQL` has no `LIKE` for a column with a
+    /// nondeterministic collation).
+    leaves_out_source_text_bound: AtomicBool,
     /// Built once instead of a fresh `SessionContext` per stale entry.
     session_state: Arc<SessionState>,
     /// A replacement must see the previous save before choosing its append window.
@@ -911,6 +932,7 @@ impl RefreshTask {
             match self.run_once(&refresh).await {
                 Ok(outcome) => Ok(outcome),
                 Err(retry_err) => {
+                    self.leave_out_source_text_bound(&refresh);
                     if !self.runtime_status.is_shutdown()
                         && let Some(error) = attempt_refresh_error(&retry_err)
                     {
@@ -1142,9 +1164,8 @@ impl RefreshTask {
             Err(e) => {
                 // During runtime shutdown, refresh tasks are canceled resulting in acceleration error.
                 // This is expected and should not be logged as an error.
-                // Report `Refreshed` so a canceled refresh never keeps cached results.
                 if self.runtime_status.is_shutdown() {
-                    return Ok(RefreshOutcome::Refreshed);
+                    return Ok(RefreshOutcome::Interrupted);
                 }
                 self.log_refresh_error(
                     inner_err_from_retry_ref(&e),
@@ -1187,9 +1208,8 @@ impl RefreshTask {
         {
             // During runtime shutdown, refresh tasks are canceled resulting in acceleration error.
             // This is expected and should not be logged as an error.
-            // Report `Refreshed` so a canceled refresh never keeps cached results.
             if self.runtime_status.is_shutdown() {
-                return Ok(RefreshOutcome::Refreshed);
+                return Ok(RefreshOutcome::Interrupted);
             }
             tracing::warn!(
                 "Failed to load data for {} {}: {}",
@@ -1658,6 +1678,7 @@ impl RefreshTask {
                 // already-loaded rows it brings back (#12492). The partition column
                 // is bounded by a stored row's partition value, never by the mark.
                 filters.push(converter.convert_high_water_mark(mark.time, mark.partition));
+                filters.extend(self.source_text_bound(converter, mark.time));
             } else if let Some(period) = refresh.period {
                 // The window's start says nothing about the partition its oldest
                 // rows are in. A row already stored at or before the start does.
@@ -1677,6 +1698,10 @@ impl RefreshTask {
                         PartitionMark::Unbounded
                     });
                 filters.push(window_filter(converter, start, partition, &refresh));
+                filters.extend(
+                    self.source_text_bound(converter, start)
+                        .map(|bound| window_or_null_time(bound, &refresh)),
+                );
             }
         }
 
@@ -1687,6 +1712,36 @@ impl RefreshTask {
         };
         self.get_data_update(filters, &refresh, update_type, source)
             .await
+    }
+
+    /// Called for every failed attempt: the error does not tell a source that refuses
+    /// the bound from one that is unreachable.
+    fn leave_out_source_text_bound(&self, refresh: &Refresh) {
+        let sends_bound = self
+            .get_filter_converter(refresh)
+            .is_some_and(|converter| converter.source_text_bound(0).is_some());
+        if sends_bound
+            && !self
+                .leaves_out_source_text_bound
+                .swap(true, Ordering::Relaxed)
+        {
+            tracing::info!(
+                "After a failed refresh, {} {} reads its source again from the day before the last loaded time on. A restart tries the narrower filter again.",
+                self.component_type(),
+                self.dataset_name,
+            );
+        }
+    }
+
+    fn source_text_bound(
+        &self,
+        converter: &TimestampFilterConvert,
+        from_in_nanos: i128,
+    ) -> Option<Expr> {
+        if self.leaves_out_source_text_bound.load(Ordering::Relaxed) {
+            return None;
+        }
+        converter.source_text_bound(from_in_nanos)
     }
 
     async fn get_incremental_append_update(
@@ -3862,16 +3917,22 @@ pub async fn read_first_refresh_batch(
 /// The `refresh_data_window` load filter: rows newer than `start_in_nanos`.
 ///
 /// The partition column is bounded by `partition`, a stored row's value, and not at
-/// all without one (see [`TimestampFilterConvert::convert_window_start`]). When the
-/// window stands in for `retention_period`, rows with a NULL `time_column` are kept
-/// as well, matching retention, which never deletes them.
+/// all without one (see [`TimestampFilterConvert::convert_window_start`]).
 fn window_filter(
     converter: &TimestampFilterConvert,
     start_in_nanos: i128,
     partition: PartitionMark,
     refresh: &Refresh,
 ) -> Expr {
-    let window = converter.convert_window_start(start_in_nanos, partition);
+    window_or_null_time(
+        converter.convert_window_start(start_in_nanos, partition),
+        refresh,
+    )
+}
+
+/// When the window stands in for `retention_period`, rows with a NULL `time_column` are
+/// kept as well, matching retention, which never deletes them.
+fn window_or_null_time(window: Expr, refresh: &Refresh) -> Expr {
     match (&refresh.time_column, refresh.period_keeps_null_time) {
         (Some(time_column), true) => window.or(ident(time_column).is_null()),
         _ => window,
@@ -6966,6 +7027,112 @@ mod tests {
             ids_after_refresh(owing.for_run()).await,
             (1..=12).collect::<Vec<_>>()
         );
+    }
+
+    /// A source whose engine has no `LIKE` for the time column; `sent` records for each
+    /// scan whether it was asked for one.
+    #[derive(Debug)]
+    struct RefusesLike {
+        rows: Arc<dyn TableProvider>,
+        sent: parking_lot::Mutex<Vec<bool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TableProvider for RefusesLike {
+        fn schema(&self) -> SchemaRef {
+            self.rows.schema()
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&Expr],
+        ) -> datafusion::error::Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>>
+        {
+            Ok(vec![
+                datafusion::logical_expr::TableProviderFilterPushDown::Inexact;
+                filters.len()
+            ])
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            let has_like = filters
+                .iter()
+                .any(|filter| filter.to_string().contains(" LIKE "));
+            self.sent.lock().push(has_like);
+            if has_like {
+                return Err(DataFusionError::Execution(
+                    "nondeterministic collations are not supported for LIKE".to_string(),
+                ));
+            }
+            self.rows.scan(state, projection, filters, limit).await
+        }
+    }
+
+    /// An append on an ISO 8601 text column loads every new row from a source that
+    /// refuses `LIKE`, and stops asking for it.
+    #[tokio::test(start_paused = true)]
+    async fn an_append_from_a_source_without_like_loads_its_rows() {
+        let rows = |ids: std::ops::RangeInclusive<i64>| {
+            RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(Int64Array::from_iter_values(ids.clone())) as ArrayRef,
+                ),
+                (
+                    "ts",
+                    Arc::new(StringArray::from_iter_values(
+                        ids.map(|id| format!("2026-01-02T03:04:{id:02}Z")),
+                    )) as ArrayRef,
+                ),
+            ])
+            .expect("rows")
+        };
+        let source_rows = event_memory(rows(1..=1));
+        let source = Arc::new(RefusesLike {
+            rows: Arc::clone(&source_rows),
+            sent: parking_lot::Mutex::default(),
+        });
+        let stored = event_memory(rows(1..=1));
+        let task = event_task(&(Arc::clone(&source) as Arc<dyn TableProvider>), &stored);
+        for id in 2..=5 {
+            append_rows(&source_rows, rows(id..=id)).await;
+            task.run(
+                Refresh::new(RefreshMode::Append)
+                    .time_column("ts".to_string())
+                    .time_format(TimeFormat::ISO8601)
+                    .with_retry(true, Some(1)),
+            )
+            .await
+            .expect("the append succeeds");
+        }
+
+        let ctx = SessionContext::new();
+        let plan = stored
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect("scan");
+        let mut ids: Vec<i64> = collect(plan, ctx.task_ctx())
+            .await
+            .expect("collect")
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch.column(0).as_any().downcast_ref::<Int64Array>();
+                ids.expect("Int64").values().to_vec()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=5).collect::<Vec<_>>());
+        assert_eq!(*source.sent.lock(), [true, false, false, false, false]);
     }
 
     /// Tests that `max_timestamp_df` returns the maximum value for integer time columns
