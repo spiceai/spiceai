@@ -19,7 +19,13 @@ runs:
       working-directory: test/tpc-bench
       env:
         DBGEN_SCALE: ${{ inputs.scale-factor }}
-      run: make tpch-fleet-gen
+      run: |
+        # make expands the scale into a shell command, and the workflow's dispatcher chooses it.
+        if ! [[ "$DBGEN_SCALE" =~ ^[0-9]+$ ]]; then
+          echo "::error::scale-factor must be a whole number, got '$DBGEN_SCALE'."
+          exit 1
+        fi
+        make tpch-fleet-gen
 
     # Host port 19000, as 9000 is MinIO's.
     - name: Start ClickHouse container
