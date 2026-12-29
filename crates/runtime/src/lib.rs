@@ -2767,6 +2767,7 @@ impl Runtime {
         // committed before its acceleration closes, so a clean stop leaves the log empty;
         // what is not committed when the wait ends is replayed at the next start.
         let uncommitted = otlp_staging::commit_ingest_logs(
+            &self.df,
             tokio::time::Instant::now() + shutdown_timeout.saturating_sub(start_time.elapsed()),
         )
         .await;

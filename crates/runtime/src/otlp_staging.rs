@@ -464,9 +464,10 @@ pub(crate) async fn replay_ingest_log(
     df: &Arc<DataFusion>,
     table: &TableReference,
 ) -> Result<(), String> {
-    let Ok(provider) = df.get_accelerated_table_provider(&staged_name(table)).await else {
-        return Ok(());
-    };
+    let provider = df
+        .get_accelerated_table_provider(&staged_name(table))
+        .await
+        .map_err(|error| error.to_string())?;
     let Some(store) = crate::otlp_datasets::connector_store(&provider) else {
         return Ok(());
     };
@@ -534,24 +535,29 @@ pub(crate) async fn close_ingest_log(df: &DataFusion, table: &TableReference) {
     }
 }
 
-/// Waits until every dataset of this process that keeps an ingest log has committed the
+/// Waits until every dataset of this runtime that keeps an ingest log has committed the
 /// exports it acknowledged, or until `deadline`, and closes the logs that are committed.
 /// Called at shutdown once no export arrives, so that a clean stop leaves every log empty and
 /// its directory free. Returns the datasets whose logs still hold acknowledged exports then:
 /// those are replayed at the next start.
-pub(crate) async fn commit_ingest_logs(deadline: tokio::time::Instant) -> Vec<String> {
+pub(crate) async fn commit_ingest_logs(
+    df: &DataFusion,
+    deadline: tokio::time::Instant,
+) -> Vec<String> {
     let stagers: Vec<Arc<Stager>> = STAGERS.lock().values().map(Arc::clone).collect();
     let mut uncommitted = Vec::new();
     for stager in stagers {
         let log = match &*stager.log.read().await {
-            LogState::Attached(log) => Arc::clone(log),
-            LogState::Unknown | LogState::None { .. } | LogState::Failed { .. } => continue,
+            LogState::Attached(log) if log.commits_to(df) => Arc::clone(log),
+            _ => continue,
         };
         if log.committed_by(deadline).await {
             log.close().await;
             log.release(&stager.name.get()).await;
             stager.forget_log(log).await;
         } else {
+            log.start_close();
+            stager.forget_log(log).await;
             uncommitted.push(stager.name.get());
         }
     }
@@ -836,9 +842,14 @@ pub(crate) async fn store_export(
         if let Some(error) = log.unreadable() {
             return Err(Status::unavailable(error));
         }
-        let stored = log.store(df, &dataset, batches).await;
-        drop(place);
-        return stored.map_err(not_stored);
+        // A cluster may replay a previous standalone writer's log. New
+        // exports still take the ordinary commit-and-wait path below.
+        if df.cluster_config.effective_role().is_none() {
+            // Cache invalidation parses its input as SQL, including quoted names.
+            let stored = log.store(df, &stager.name.get(), batches).await;
+            drop(place);
+            return stored.map_err(not_stored);
+        }
     }
     let rows = batches.iter().map(RecordBatch::num_rows).sum();
     let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();

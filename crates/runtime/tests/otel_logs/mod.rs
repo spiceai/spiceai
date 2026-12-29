@@ -960,6 +960,15 @@ async fn an_open_ingest_log_observes_the_table_write_gate() -> Result<(), anyhow
 /// after readiness includes every export acknowledged before the restart.
 #[tokio::test]
 async fn ready_waits_for_ingest_log_replay() -> Result<(), anyhow::Error> {
+    check_replay_readiness(false).await
+}
+
+#[tokio::test]
+async fn ready_waits_for_ingest_log_replay_after_lock_timeout() -> Result<(), anyhow::Error> {
+    check_replay_readiness(true).await
+}
+
+async fn check_replay_readiness(hold_past_timeout: bool) -> Result<(), anyhow::Error> {
     let _tracing = init_tracing(Some("integration=debug,info"));
     let log = unreadable_log(0x5eed_3004).await?;
     log.flip_changed_byte();
@@ -981,7 +990,7 @@ async fn ready_waits_for_ingest_log_replay() -> Result<(), anyhow::Error> {
         )
         .ok_or_else(|| anyhow::anyhow!("no accelerated logs table"))?;
         // Wait for the refresh itself, so slow scheduling cannot hide an
-        // early Ready. Release the lock within the log's two-second wait.
+        // early Ready. Exercise both a normal open and a failed first open.
         let refresh = table.refresher();
         let completion = refresh
             .refresh_completion()
@@ -992,6 +1001,26 @@ async fn ready_waits_for_ingest_log_replay() -> Result<(), anyhow::Error> {
             runtime_table::accelerated::RefreshCompletionOutcome::Answered
         );
         assert!(refresh.initial_load_completed());
+        if hold_past_timeout {
+            // Require an actual failed open. No export arrives to prompt a
+            // second attempt when we release the lock.
+            let status = rt.status();
+            let name = datafusion::common::TableReference::bare(TABLE);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    assert!(!status.is_ready() && !status.is_ready_allowing_unhealthy());
+                    if let Some(failure) = status.get_dataset_status(&name)
+                        && failure
+                            .error_message()
+                            .is_some_and(|message| message.contains("is open as a log already"))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+        }
         let early = rt.status().is_ready() || rt.status().is_ready_allowing_unhealthy();
         let before = if early {
             Some(stored_rows(&rt).await?.len())

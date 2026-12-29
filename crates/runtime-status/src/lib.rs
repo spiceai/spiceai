@@ -146,7 +146,8 @@ struct DatasetReadyHold {
 }
 
 /// Defers the first `Ready` while an installed dataset replays its writes.
-/// Dropping an unfinished registration discards its deferred status.
+/// An unfinished registration leaves its hold in place until the retry or
+/// replacement takes over, including for a refresh that finishes late.
 #[must_use]
 pub struct DatasetRecovery<'a> {
     status: &'a RuntimeStatus,
@@ -175,7 +176,10 @@ impl Drop for DatasetRecovery<'_> {
         if !Arc::ptr_eq(owner, &self.owner) {
             return;
         }
-        let publish = self.finished && *pending;
+        if !self.finished {
+            return;
+        }
+        let publish = *pending;
         hold.recovering.remove(self.table);
         if publish {
             if let Some(pending) = &mut hold.warmup {
@@ -674,12 +678,27 @@ impl RuntimeStatus {
         }
     }
 
+    /// A new registration without an ingest log supersedes any failed
+    /// recovery for this name. Never publish the previous table's refresh.
+    pub fn clear_dataset_recovery(&self, dataset: &TableReference) {
+        self.dataset_ready_hold
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recovering
+            .remove(dataset);
+    }
+
     pub fn update_dataset(&self, dataset: &TableReference, status: ComponentStatus) {
         let mut hold = self
             .dataset_ready_hold
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, ready)) = hold.recovering.get_mut(dataset) {
+        if matches!(
+            status,
+            ComponentStatus::Disabled | ComponentStatus::ShuttingDown
+        ) {
+            hold.recovering.remove(dataset);
+        } else if let Some((_, ready)) = hold.recovering.get_mut(dataset) {
             *ready = status == ComponentStatus::Ready;
             if *ready {
                 return;
@@ -2290,6 +2309,14 @@ mod tests {
             Some(ComponentStatus::Refreshing)
         );
         assert!(!status.is_ready());
+        // The failed installation can still finish a refresh before its
+        // replacement starts recovery.
+        status.update_dataset(&logs, ComponentStatus::Ready);
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::Refreshing)
+        );
+        assert!(!status.is_ready());
         let retried = status.begin_dataset_recovery(&logs);
         status.update_dataset(&logs, ComponentStatus::Ready);
         status.update_dataset(&logs, ComponentStatus::Refreshing);
@@ -2301,6 +2328,25 @@ mod tests {
         assert!(!status.is_ready());
         status.update_dataset(&logs, ComponentStatus::Ready);
         assert!(status.is_ready());
+    }
+
+    #[test]
+    fn a_replacement_without_a_log_discards_the_failed_tables_refresh() {
+        let status = RuntimeStatus::new();
+        let table = TableReference::bare("logs");
+        status.update_dataset(&table, ComponentStatus::Refreshing);
+        drop(status.begin_dataset_recovery(&table));
+        status.update_dataset(&table, ComponentStatus::Ready);
+        status.clear_dataset_recovery(&table);
+        assert_eq!(
+            status.get_dataset_status(&table),
+            Some(ComponentStatus::Refreshing)
+        );
+        status.update_dataset(&table, ComponentStatus::Ready);
+        assert_eq!(
+            status.get_dataset_status(&table),
+            Some(ComponentStatus::Ready)
+        );
     }
 
     #[test]

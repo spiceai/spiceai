@@ -253,6 +253,15 @@ pub(crate) struct HeldCovered {
 }
 
 impl HeldCovered {
+    /// A follower reads one committed catalog version. The corresponding
+    /// checkpoint covers exactly its prefix, without any local in-flight files.
+    pub(crate) fn committed(through: u64) -> Self {
+        Self {
+            through,
+            listed: Vec::new(),
+        }
+    }
+
     /// Whether the view holds the write at `position`.
     pub(crate) fn covers(&self, position: u64) -> bool {
         position <= self.through

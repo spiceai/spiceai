@@ -12674,6 +12674,31 @@ fn ids_read(scans: &ScansBeforePublish) -> Vec<Vec<i64>> {
         .collect()
 }
 
+/// A late lease renewal prevents new admission. It cannot withdraw rows
+/// that the receiver has already synced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_rows_remain_readable_while_the_writer_gate_is_suspended() {
+    const NAME: &str = "held_while_suspended";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(NAME, &ctx, VortexConfig::default()).await;
+    let provider = &disk.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let (_, held) = provider.ingest_log().expect("local log");
+    held.hold(1, held_write(&[2, 3]));
+    let gate = provider.write_gate();
+    assert!(gate.suspend());
+    assert!(provider.ensure_writes_allowed().is_err());
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([1, 2, 3])
+    );
+    gate.set(true);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([1, 2, 3])
+    );
+}
+
 /// Rows a stager acknowledged and holds for the dataset are read beside the
 /// table's rows, each row once: before their batch commits, between its
 /// commit and its publish whether the batch holds data files or carries its

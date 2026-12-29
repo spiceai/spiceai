@@ -2427,7 +2427,6 @@ impl DataFusion {
         // A file-backed OTLP dataset can still have acknowledged records in
         // its log at that point. Publish readiness only after replay.
         let recovery = (matches!(&table, Table::Accelerated { .. })
-            && dataset_access_mode.allows_write()
             && dataset.is_file_accelerated()
             && crate::dataconnector::sink::stores_of(&dataset)
                 .is_some_and(|store| crate::otlp_staging::logged(store.signal)))
@@ -2435,6 +2434,11 @@ impl DataFusion {
             self.runtime_status
                 .begin_dataset_recovery(&dataset_table_ref)
         });
+
+        if recovery.is_none() {
+            self.runtime_status
+                .clear_dataset_recovery(&dataset_table_ref);
+        }
 
         let is_ready = match table {
             Table::Accelerated {
@@ -2458,7 +2462,9 @@ impl DataFusion {
                             false,
                         )
                         .await?;
-                    self.replay_ingest_log(&dataset_table_ref).await;
+                    if recovery.is_some() {
+                        self.replay_ingest_log(&dataset_table_ref).await?;
+                    }
                     notifier
                 } else if crate::dataconnector::sink::registers_from_acceleration(
                     dataset.acceleration.as_ref(),
@@ -2483,7 +2489,9 @@ impl DataFusion {
                     // `refresh_mode` resolves to `disabled` (its default) starts no refresh
                     // and so never leaves `Refreshing`. The exports it acknowledged and had
                     // not committed when it stopped are read from its ingest log first.
-                    self.replay_ingest_log(&dataset_table_ref).await;
+                    if recovery.is_some() {
+                        self.replay_ingest_log(&dataset_table_ref).await?;
+                    }
                     self.runtime_status
                         .update_dataset(&dataset_table_ref, status::ComponentStatus::Ready);
                     notifier
@@ -2751,13 +2759,23 @@ impl DataFusion {
 
     /// Replays the ingest log of `table`, when it is an OTLP dataset that keeps one
     /// ([`crate::otlp_staging::replay_ingest_log`]).
-    async fn replay_ingest_log(&self, table: &TableReference) {
-        let Some(df) = self.datafusion_ref.get().and_then(std::sync::Weak::upgrade) else {
-            return;
-        };
-        if let Err(cause) = crate::otlp_staging::replay_ingest_log(&df, table).await {
-            tracing::debug!("The ingest log of dataset '{table}' is not replayed: {cause}");
-        }
+    async fn replay_ingest_log(&self, table: &TableReference) -> Result<()> {
+        // Registration retries transient failures. An unsuccessful attempt must
+        // drop its readiness guard unfinished, even if the refresh is complete.
+        let df = self
+            .datafusion_ref
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| Error::UnableToRegisterTableToDataFusion {
+                source: DataFusionError::Execution(format!(
+                    "Cannot replay the ingest log of dataset '{table}' without its runtime"
+                )),
+            })?;
+        crate::otlp_staging::replay_ingest_log(&df, table)
+            .await
+            .map_err(|cause| Error::UnableToRegisterTableToDataFusion {
+                source: DataFusionError::Execution(cause),
+            })
     }
 
     pub fn mark_dataset_writable(&self, dataset_name: &TableReference) -> Result<()> {

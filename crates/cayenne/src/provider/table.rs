@@ -55024,9 +55024,27 @@ impl CayenneTableProvider {
         // directory alone does not exclude files added there by a later checkpoint.
         let current_snapshot_id = self.get_current_snapshot_id();
         let warm_files = self.capture_warm_files(&current_snapshot_id).await?;
-        let held_covered = self.held_rows().map_or_else(Default::default, |held| {
-            held.covered(|file| warm_files.lists(file))
-        });
+        let held_covered = match self.held_rows() {
+            None => Default::default(),
+            Some(held) => {
+                if let Some(view) = self.replica_catalog_view.load_full() {
+                    // A former writer can still hold a synced export. Its local
+                    // publication state cannot tell whether the new writer has
+                    // committed it. Read the checkpoint from the same version
+                    // as this listing, even if the shared catalog has moved on.
+                    let through = view
+                        .scope(self.staged_checkpoints())
+                        .await
+                        .map_err(|error| DataFusionError::External(Box::new(error)))?
+                        .into_iter()
+                        .find(|(name, _)| name == super::held_rows::INGEST_LOG_CHECKPOINT)
+                        .map_or(0, |(_, position)| position);
+                    super::held_rows::HeldCovered::committed(through)
+                } else {
+                    held.covered(|file| warm_files.lists(file))
+                }
+            }
+        };
         // Read after the listing: a write that adds files withdraws the claim
         // before the catalog names them (`withdraw_file_set_claims_before_files_added`).
         let sorted_snapshot_claim = self.current_sorted_snapshot.load_full().as_deref()
@@ -68524,9 +68542,9 @@ impl CayenneTableProvider {
             )
         });
         let held = match held {
-            // A table that serves another instance's writes reads what that
-            // instance committed.
-            Some((released, writes)) if !confirm_head => {
+            // A receiver can lose its lease after admitting an export.
+            // Until the followed version covers it, it is still readable here.
+            Some((released, writes)) if !confirm_head || !writes.is_empty() => {
                 let covered = &scan_view.raw.held_covered;
                 if !covered.covers_through(released) {
                     // Another table of the dataset released writes this

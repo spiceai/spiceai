@@ -346,20 +346,6 @@ pub(super) async fn attach(
     if clustered && !tokio::fs::try_exists(&home.dir).await.unwrap_or(true) {
         return Ok(None);
     }
-    // Recorded before the log takes an export: from here a build that keeps no ingest log
-    // refuses the dataset's location, and cannot serve the dataset without the log's exports.
-    let record_open = || async {
-        staged_ingest::set_ingest_log_open(df, &dataset, signal, true)
-            .await
-            .map_err(|cause| {
-                format!(
-                    "its ingest log could not be opened: the dataset could not record that it keeps one: {cause}"
-                )
-            })
-    };
-    if !clustered {
-        record_open().await?;
-    }
     let position = staged_ingest::staged_checkpoint(df, &dataset, signal, &home.checkpoint).await?;
     let dir = home.dir;
     let (log, replayed, seen) = tokio::task::spawn_blocking(move || open(&dir, position))
@@ -367,19 +353,33 @@ pub(super) async fn attach(
         .map_err(|error| format!("opening its ingest log stopped: {error}"))??;
     let found = log.unreadable().cloned();
     let readable = replayed.len();
-    if clustered {
-        if !keeps_left_log(readable, found.is_some()) {
-            let _ = tokio::task::spawn_blocking(move || drop(log)).await;
-            if let Err(cause) =
-                staged_ingest::set_ingest_log_open(df, &dataset, signal, false).await
-            {
-                tracing::debug!(
-                    "Dataset '{dataset}' still records that its ingest log may hold exports, though it holds none: {cause}"
-                );
-            }
-            return Ok(None);
+    // Change the compatibility marker only while holding the directory.
+    // Otherwise the preceding owner can clear it after we set it, or we
+    // could clear it after a successor has already started accepting writes.
+    if clustered && !keeps_left_log(readable, found.is_some()) {
+        if let Err(cause) = staged_ingest::set_ingest_log_open(df, &dataset, signal, false).await {
+            tracing::debug!(
+                "Dataset '{dataset}' still records that its ingest log may hold exports, though it holds none: {cause}"
+            );
         }
-        record_open().await?;
+        let _ = tokio::task::spawn_blocking(move || drop(log)).await;
+        return Ok(None);
+    }
+    staged_ingest::set_ingest_log_open(df, &dataset, signal, true)
+        .await
+        .map_err(|cause| {
+            format!(
+                "its ingest log could not be opened: the dataset could not record that it keeps one: {cause}"
+            )
+        })?;
+    // A previous owner could have published a final batch while we waited
+    // for its lock. Reopen at the new position before exposing any rows.
+    let current = staged_ingest::staged_checkpoint(df, &dataset, signal, &home.checkpoint).await?;
+    if current != position {
+        let _ = tokio::task::spawn_blocking(move || drop(log)).await;
+        return Err(format!(
+            "its ingest log checkpoint changed from {position} to {current} while opening"
+        ));
     }
     let mut queue = VecDeque::new();
     for (record, schema, batches) in replayed {
@@ -583,9 +583,10 @@ impl IngestLog {
         self.cached_reads
             .forget_with(|| staged_ingest::forget_cached_reads(df, dataset))
             .await;
-        // A lease can expire during a sync or cache invalidation. Keep any
-        // durable records for replay, but only the writer may acknowledge them.
-        self.held.ensure_writes_allowed()
+        // Admission checked this writer's gate. The directory lock covers
+        // sync and replay handoff. A later lease change cannot undo the sync,
+        // and asking for a resend would store the same rows a second time.
+        Ok(())
     }
 
     /// [`Self::store`], up to the acknowledgement: `false` for an export of no rows, which
@@ -669,12 +670,20 @@ impl IngestLog {
     /// Ends the log's committer: it starts no batch, and this returns once the batches it has
     /// open are answered. The exports that are not committed then stay in the log.
     pub(super) async fn close(&self) {
-        self.closing.store(true, Ordering::Release);
-        self.changed.notify_waiters();
+        self.start_close();
         let mut committer = self.committer.lock().await;
         if let Some(running) = committer.take() {
             let _ = running.await;
         }
+    }
+
+    /// Stop admission even when the shutdown budget leaves no time to join.
+    pub(super) fn start_close(&self) {
+        self.closing.store(true, Ordering::Release);
+        // No new commits will make room. An append waiting for space holds
+        // the log and its directory lock until the writer answers it.
+        self.log.stop();
+        self.changed.notify_waiters();
     }
 
     /// Takes no more exports once the log holds none the dataset has not committed, and
@@ -878,6 +887,14 @@ fn committed_before_cause(position: u64, stored: &Result<u64, String>) -> String
             "its writer answered that it had committed, and reading how far the dataset has committed its ingest log failed: {error}"
         ),
     }
+}
+
+/// On a staging failure the failed batch follows the sends still in flight.
+/// On a send failure it precedes them. Restore log order before taking a new
+/// batch: its last record becomes the checkpoint for every row in that batch.
+fn prepare_retry(exports: &mut Vec<Acknowledged>, committed: u64) {
+    exports.retain(|export| export.record > committed);
+    exports.sort_unstable_by_key(|export| export.record);
 }
 
 fn retry_pause(failures: u32) -> Duration {
@@ -1214,7 +1231,7 @@ impl Committer {
         if committed > self.position {
             self.committed_through(committed);
         }
-        exports.retain(|export| export.record > committed);
+        prepare_retry(&mut exports, committed);
         self.taken = committed;
         {
             let mut pending = self.log.pending.lock();
@@ -1348,6 +1365,75 @@ mod tests {
             committed: watch::Sender::new(0),
         };
         (log, held)
+    }
+
+    #[derive(Debug)]
+    struct LeaseEndsAtSync {
+        rows: Arc<Held>,
+        expired: AtomicBool,
+    }
+
+    impl HeldRows for LeaseEndsAtSync {
+        fn ensure_writes_allowed(&self) -> Result<(), String> {
+            if self.expired.load(Ordering::Acquire) {
+                Err("writer lease expired".to_string())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn hold(&self, position: u64, rows: Vec<RecordBatch>) {
+            self.rows.hold(position, rows);
+            self.expired.store(true, Ordering::Release);
+        }
+
+        fn release_through(&self, position: u64) {
+            self.rows.release_through(position);
+        }
+
+        fn log_attached(&self) {}
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_export_synced_before_lease_expiry_is_acknowledged_once() {
+        let dir = tempfile::tempdir().expect("a directory for the ingest log");
+        let (wal, _, _) = open(dir.path(), 0).expect("open the ingest log");
+        let (mut log, held) = ingest_log(wal);
+        let lease = Arc::new(LeaseEndsAtSync {
+            rows: Arc::clone(&held),
+            expired: AtomicBool::new(false),
+        });
+        log.held = lease.clone();
+        let log = Arc::new(log);
+        let df = Arc::new(
+            DataFusion::builder(
+                crate::status::RuntimeStatus::new(),
+                Arc::new(crate::dataaccelerator::AcceleratorEngineRegistry::default()),
+                tokio::runtime::Handle::current(),
+            )
+            .build(),
+        );
+        let schema = schema();
+        let rows = batch(&schema, 0..20);
+
+        log.store(&df, "otel_logs", vec![rows])
+            .await
+            .expect("the synced export is acknowledged");
+        assert!(lease.expired.load(Ordering::Acquire));
+        assert_eq!(*held.0.lock(), vec![(1, (0..20).collect())]);
+        assert_eq!(
+            log.append(
+                &tokio::runtime::Handle::current(),
+                vec![batch(&schema, 20..40)]
+            )
+            .await,
+            Err("writer lease expired".to_string()),
+            "a new export must be refused after the lease expires"
+        );
+        drop(log);
+        let (_, replayed, _) = open(dir.path(), 0).expect("reopen the synced log");
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(ids(&replayed[0].2), (0..20).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1609,6 +1695,31 @@ mod tests {
                 "one row of {size} bytes is more than the 16 bytes a record of its ingest log holds"
             )
         );
+    }
+
+    #[test]
+    fn a_retry_cannot_checkpoint_past_an_earlier_send() {
+        let schema = schema();
+        for records in [[3, 1, 2, 4], [1, 2, 3, 4]] {
+            for committed in 0..=4 {
+                let mut exports: Vec<_> = records
+                    .into_iter()
+                    .map(|record| export(record, &schema, 1))
+                    .collect();
+                prepare_retry(&mut exports, committed);
+                let mut queue = VecDeque::from(exports);
+                // Force each batch to end after one record, so a reordered
+                // suffix cannot hide behind a correct final checkpoint.
+                for entry in &mut queue {
+                    entry.bytes = FLUSH_BYTES;
+                }
+                for expected in committed + 1..=4 {
+                    assert_eq!(front_batch(&queue), (1, 1, FLUSH_BYTES));
+                    assert_eq!(queue.pop_front().expect("retry").record, expected);
+                }
+                assert!(queue.is_empty());
+            }
+        }
     }
 
     #[test]
