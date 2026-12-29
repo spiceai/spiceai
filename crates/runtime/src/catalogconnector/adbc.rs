@@ -29,9 +29,10 @@ use crate::{
 };
 use adbc_core::options::AdbcVersion;
 use adbc_core::{Driver as _, LOAD_FLAG_DEFAULT};
-use adbc_driver_manager::{ManagedDatabase, ManagedDriver};
+use adbc_driver_manager::ManagedDriver;
 use async_trait::async_trait;
 use data_components::RefreshableCatalogProvider;
+use data_components::adbc_database::AdbcDatabase;
 use data_components::adbc_helpers::{
     BIGQUERY_SKIP_QUERY_RESULT_TABLES, DUCKDB_DRIVER, PoolLimits, PoolLimitsError,
     build_db_options, connection_secrets, dialect_for_driver, driver_entrypoint,
@@ -175,6 +176,10 @@ impl AdbcCatalog {
 impl CatalogConnector for AdbcCatalog {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn writes_unsupported(&self, catalog: &Catalog) -> Option<String> {
+        Some(super::connector_only_reads(catalog))
     }
 
     fn parameters(&self) -> Option<&Parameters> {
@@ -334,7 +339,7 @@ fn source_table_reference(schema_name: &str, table_name: &str) -> TableReference
 const CATALOG_DISCOVERY_CONCURRENCY: usize = 10;
 
 /// Creates an ADBC connection pool from connector parameters.
-async fn create_pool(params: &ConnectorParams) -> Result<(String, Arc<ADBCPool<ManagedDatabase>>)> {
+async fn create_pool(params: &ConnectorParams) -> Result<(String, Arc<ADBCPool<AdbcDatabase>>)> {
     let driver_name = params
         .parameters
         .get("driver")
@@ -408,7 +413,7 @@ async fn create_pool(params: &ConnectorParams) -> Result<(String, Arc<ADBCPool<M
             })?;
         }
 
-        let pool = AdbcConnectionPoolBuilder::new(db)
+        let pool = AdbcConnectionPoolBuilder::new(AdbcDatabase::new(db, &driver_name))
             .with_max_size(pool_limits.max_size)
             .with_min_idle(pool_limits.min_idle)
             .build()
@@ -435,8 +440,8 @@ async fn create_pool(params: &ConnectorParams) -> Result<(String, Arc<ADBCPool<M
 /// `include` can reach. A `BigQuery` driver must leave out the tables of cached
 /// query results; see [`skip_bigquery_query_result_tables`].
 struct AdbcCatalogProvider {
-    pool: Arc<ADBCPool<ManagedDatabase>>,
-    table_factory: AdbcTableFactory<ManagedDatabase>,
+    pool: Arc<ADBCPool<AdbcDatabase>>,
+    table_factory: AdbcTableFactory<AdbcDatabase>,
     schemas: RwLock<HashMap<String, Arc<AdbcSchemaProvider>>>,
     selector: TableSelector,
     driver_name: String,
@@ -452,8 +457,8 @@ impl std::fmt::Debug for AdbcCatalogProvider {
 
 impl AdbcCatalogProvider {
     fn new(
-        pool: Arc<ADBCPool<ManagedDatabase>>,
-        table_factory: AdbcTableFactory<ManagedDatabase>,
+        pool: Arc<ADBCPool<AdbcDatabase>>,
+        table_factory: AdbcTableFactory<AdbcDatabase>,
         selector: TableSelector,
         driver_name: String,
         catalog_name: String,

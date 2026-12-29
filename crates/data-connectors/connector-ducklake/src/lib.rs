@@ -58,7 +58,7 @@ pub enum Error {
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 pub struct DuckLake {
-    duckdb_factory: Option<AdbcTableFactory<adbc_driver_manager::ManagedDatabase>>,
+    duckdb_factory: Option<AdbcTableFactory<data_components::adbc_database::AdbcDatabase>>,
     pool: Arc<DuckLakePool>,
 }
 
@@ -132,7 +132,7 @@ fn create_ducklake_factory(
     automatic_migration: bool,
     params: &ConnectorParams,
 ) -> AnyErrorResult<(
-    AdbcTableFactory<adbc_driver_manager::ManagedDatabase>,
+    AdbcTableFactory<data_components::adbc_database::AdbcDatabase>,
     Arc<DuckLakePool>,
 )> {
     let s3_params = DuckLakeS3Params {

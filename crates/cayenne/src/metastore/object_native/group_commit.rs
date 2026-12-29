@@ -158,6 +158,23 @@ enum Waited {
     Waiting { due: bool },
 }
 
+/// What a flush waits for, and when it begins a commit itself.
+#[derive(Clone, Copy)]
+pub(super) enum Flush {
+    /// Every change due, begun at once.
+    All,
+    /// Every change due, begun at once, except those of another scope that is
+    /// letting them join a commit ([`Self::Joining`]): what the caller
+    /// acknowledges does not depend on them. A commit the flush does begin
+    /// carries them, and what it waits for never commits without the changes
+    /// it was applied on top of.
+    Acknowledged,
+    /// Every change due. The changes of the current deferred scope may join a
+    /// commit another flush begins until the given time, and only then does
+    /// this one begin its own.
+    Joining(tokio::time::Instant),
+}
+
 fn due_for(buffer: &Pending, table: Option<&str>) -> bool {
     table.is_none_or(|table| buffer.tables.contains(table) || buffer.tables.contains(""))
 }
@@ -178,6 +195,27 @@ impl Inner {
             ids.extend(flight.ids.iter().copied());
         }
         ids
+    }
+
+    /// Note that the changes `ids` may join a commit another flush begins until
+    /// `until`, and forget the ones whose outcome is known.
+    fn let_join(&mut self, ids: Vec<u64>, until: tokio::time::Instant) {
+        let outcomes = &self.outcomes;
+        self.joining.retain(|id, _| outcomes.outcome(*id).is_none());
+        self.joining.extend(ids.into_iter().map(|id| (id, until)));
+    }
+
+    /// Whether change `id` is left to its own scope to commit: it may still
+    /// join a commit, or one in flight carries it. Past its time and still
+    /// buffered, its scope may have been cancelled, so any flush commits it.
+    fn left_to_its_scope(&self, id: u64) -> bool {
+        self.joining.get(&id).is_some_and(|until| {
+            tokio::time::Instant::now() < *until
+                || self
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|flight| flight.ids.contains(&id))
+        })
     }
 
     /// Where the changes `ids` stand. A change with no outcome that is
@@ -327,10 +365,20 @@ impl Inner {
 }
 
 impl Domain {
+    #[cfg(test)]
+    pub(super) async fn test_joining(&self) -> bool {
+        let inner = self.inner.take().await;
+        inner
+            .joining
+            .keys()
+            .any(|id| inner.outcomes.outcome(*id).is_none())
+    }
+
     /// Commit the changes due for `table` (every change when `None`), joining
     /// the commit in flight or the next one instead of committing alone.
-    /// Returns once every change that was due when it was called committed.
-    pub(super) async fn group_flush(&self, table: Option<&str>) -> CatalogResult<()> {
+    /// Returns once every change it waits for, of those due when it was called,
+    /// committed ([`Flush`]).
+    pub(super) async fn group_flush(&self, table: Option<&str>, flush: Flush) -> CatalogResult<()> {
         let mut watched: Option<BTreeSet<u64>> = None;
         loop {
             let mut inner = self.inner.take_for_flush().await;
@@ -342,8 +390,14 @@ impl Domain {
             // changes were dropped is refused, as [`Inner::flush`] refuses it.
             Inner::ensure_scope_kept()?;
             let ids = watched.get_or_insert_with(|| {
+                let own = crate::catalog::scope_changes_due(&changed, table);
                 let mut ids = inner.due_ids(table);
-                ids.extend(crate::catalog::scope_changes_due(&changed, table));
+                match flush {
+                    Flush::All => {}
+                    Flush::Acknowledged => ids.retain(|id| !inner.left_to_its_scope(*id)),
+                    Flush::Joining(until) => inner.let_join(own.clone(), until),
+                }
+                ids.extend(own);
                 ids
             });
             let due = match inner.waited(ids) {
@@ -359,6 +413,14 @@ impl Domain {
             if inner.in_flight.is_some() || !due {
                 drop(inner);
                 notified.await;
+                continue;
+            }
+            if let Flush::Joining(begin_at) = flush
+                && tokio::time::Instant::now() < begin_at
+            {
+                drop(inner);
+                // Woken by an outcome or the time; either way the loop looks again.
+                let _ = tokio::time::timeout_at(begin_at, notified).await;
                 continue;
             }
             let flight = match inner.begin_flight(table) {
