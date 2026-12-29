@@ -1704,6 +1704,13 @@ pub struct TableInstance {
     provider: Option<Weak<dyn TableProvider>>,
 }
 
+impl TableInstance {
+    /// Whether a table was registered under the name when it was captured.
+    pub(crate) fn was_registered(&self) -> bool {
+        self.provider.is_some()
+    }
+}
+
 /// The identity of a registered accelerated view and when it can run its cron.
 pub(crate) struct ViewRegistration {
     pub(crate) instance: TableInstance,
@@ -7886,10 +7893,52 @@ impl DataFusion {
             return TableAlreadyExistsSnafu.fail();
         }
 
-        let federated_table_provider = federated_read_table.table_provider().await;
+        let read_provider = federated_read_table.table_provider().await;
+        let source_table_provider =
+            Self::federated_provider(dataset, &source, read_provider).await?;
 
+        self.register_metadata_table(dataset, Arc::clone(&source))
+            .await?;
+
+        self.ctx
+            .register_table(dataset.name.clone(), source_table_provider)
+            .map_err(find_datafusion_root)
+            .context(UnableToRegisterTableToDataFusionSnafu)?;
+
+        Ok(())
+    }
+
+    /// Register `read_provider` for `dataset` in place of `instance`, so that no
+    /// query finds the dataset missing. Returns `false`, and changes nothing, once
+    /// `instance` is no longer the table registered for it.
+    pub(crate) async fn replace_federated_table(
+        &self,
+        instance: &TableInstance,
+        dataset: &Dataset,
+        source: &Arc<dyn DataConnector>,
+        read_provider: Arc<dyn TableProvider>,
+    ) -> Result<bool> {
+        let provider = Self::federated_provider(dataset, source, read_provider).await?;
+        let _permit = self.change_generations.lock(&dataset.name).await.context(
+            UnableToDrainChangesSnafu {
+                dataset_name: dataset.name.to_string(),
+            },
+        )?;
+        if !instance.was_registered() || !self.table_instance_is_current(instance).await {
+            return Ok(false);
+        }
+        self.replace_table(&dataset.name, provider)?;
+        Ok(true)
+    }
+
+    /// The table a dataset without an acceleration is served from.
+    async fn federated_provider(
+        dataset: &Dataset,
+        source: &Arc<dyn DataConnector>,
+        read_provider: Arc<dyn TableProvider>,
+    ) -> Result<Arc<dyn TableProvider>> {
         let source_table_provider: Arc<dyn TableProvider> = match dataset.access() {
-            AccessMode::Read => federated_table_provider,
+            AccessMode::Read => read_provider,
             AccessMode::ReadWrite | AccessMode::ReadWriteCreate => source
                 .read_write_provider(&RuntimeConnectorContext::for_dataset(dataset), dataset)
                 .await
@@ -7902,21 +7951,11 @@ impl DataFusion {
                 .context(UnableToResolveTableProviderSnafu)?,
         };
 
-        self.register_metadata_table(dataset, Arc::clone(&source))
-            .await?;
-
-        let source_table_provider = table_provider_with_spicepod_metadata(
+        Ok(table_provider_with_spicepod_metadata(
             source_table_provider,
             &dataset.metadata,
             &dataset.columns,
-        );
-
-        self.ctx
-            .register_table(dataset.name.clone(), source_table_provider)
-            .map_err(find_datafusion_root)
-            .context(UnableToRegisterTableToDataFusionSnafu)?;
-
-        Ok(())
+        ))
     }
 
     /// Register a metadata table to the `DataFusion` context if supported by the underlying data connector.
@@ -9272,6 +9311,7 @@ async fn measure_append_with(
         Ok(Ok(measured)) => measured,
         Ok(Err(_)) | Err(_) => append_coalescer::MeasuredAppend {
             keys: append_coalescer::RowKeys::Alone,
+            partition: None,
             bytes: usize::MAX,
         },
     }

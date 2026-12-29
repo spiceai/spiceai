@@ -385,8 +385,8 @@ impl CayenneTransaction {
             match stage.prepare_commit().await {
                 Ok(pc) => prepared.push(pc),
                 Err(e) => {
-                    drop(commit_locks);
                     rollback_prepared(prepared).await;
+                    drop(commit_locks);
                     for remaining in staged_iter {
                         let _ = remaining.rollback().await;
                     }
@@ -406,8 +406,8 @@ impl CayenneTransaction {
                 shared_catalog.as_ref(),
             )
         }) {
-            drop(commit_locks);
             rollback_prepared(prepared).await;
+            drop(commit_locks);
             return Err(Error::Internal {
                 table: "<transaction>".to_string(),
                 message: "multi-table transaction spans more than one metastore database"
@@ -433,8 +433,10 @@ impl CayenneTransaction {
             Err(FusedFailure::Uncommitted(e)) => {
                 drop(fence_guards);
                 drop(visibility_guards);
-                drop(commit_locks);
+                // Under the commit locks, so that no later write can commit
+                // beside a staging WAL that never did.
                 rollback_prepared(prepared).await;
+                drop(commit_locks);
                 return Err(e);
             }
             // The catalog may reference the staged files: keep them.
@@ -455,7 +457,7 @@ impl CayenneTransaction {
         for pc in prepared {
             let table_id = pc.table_id().to_string();
             let rows = pc.row_count();
-            if let Err(e) = pc.finish() {
+            if let Err(e) = pc.finish().await {
                 tracing::warn!(
                     "transaction: in-memory publish for table '{table_id}' failed after durable \
                      commit (reopen will reconcile): {e}"
@@ -557,6 +559,15 @@ async fn commit_fused(
                 );
                 tokio::time::sleep(retry_backoff_delay(attempt)).await;
             }
+            // Refused before anything was written: a compaction replaced the
+            // snapshot the transaction's files were to join.
+            Err(crate::catalog::CatalogError::SnapshotReplaced { table_id, .. }) => {
+                let table = prepared
+                    .iter()
+                    .find(|pc| pc.table_id() == table_id)
+                    .map_or(table_id, |pc| pc.provider().table_name().to_string());
+                return Err(FusedFailure::Uncommitted(Error::WriteConflict { table }));
+            }
             Err(e) => return resolve_failed_fused_commit(catalog, prepared, Error::from(e)).await,
         }
     }
@@ -565,9 +576,9 @@ async fn commit_fused(
     }))
 }
 
-/// A COMMIT that reports a failure may still have committed. Every table's
-/// staged snapshot sequence commits with the rest of the shared transaction,
-/// so they are read back before anything is discarded: all present, the
+/// A COMMIT that reports a failure may still have committed. What makes each
+/// table's staged rows live commits with the rest of the shared transaction,
+/// so it is read back before anything is discarded: all present, the
 /// transaction stands; none, it never happened; otherwise the staged files are
 /// kept and each table refuses writes until it is reloaded.
 async fn resolve_failed_fused_commit(
@@ -578,21 +589,9 @@ async fn resolve_failed_fused_commit(
     let mut committed = 0;
     let mut unreadable = None;
     for pc in prepared.iter() {
-        // A table in the object-native location reads its state back in the
-        // background after a commit whose outcome is unknown: wait for that.
-        let read_back = if pc.data_in_object_native_location() {
-            super::append_commit::snapshot_sequence_once_readable(
-                catalog,
-                pc.table_id(),
-                pc.snapshot_id(),
-            )
-            .await
-        } else {
-            super::append_commit::snapshot_sequence(catalog, pc.table_id(), pc.snapshot_id()).await
-        };
-        match read_back {
-            Ok(Some(sequence)) if sequence == pc.snapshot_sequence() => committed += 1,
-            Ok(_) => {}
+        match pc.landed(catalog).await {
+            Ok(true) => committed += 1,
+            Ok(false) => {}
             Err(read_error) => {
                 unreadable = Some(read_error);
                 break;
