@@ -23,6 +23,7 @@ use arrow::array::{
     Array, ArrayRef, AsArray, Decimal128Array, Int32Array, Int64Array, PrimitiveArray, RecordBatch,
     StringArray, StructArray, Time64NanosecondArray, TimestampNanosecondArray,
 };
+use arrow::buffer::NullBuffer;
 use arrow::datatypes::{
     ArrowPrimitiveType, DataType, Field, Int8Type, Int16Type, Int32Type, Int64Type, Schema,
     SchemaRef, TimeUnit,
@@ -438,9 +439,10 @@ pub fn snowflake_schema_cast(record_batch: &RecordBatch) -> Result<RecordBatch, 
 ///
 /// `scale` is the column's fractional-second precision (0..=9). It is only
 /// consulted for the primitive `Int64` wire encoding (scale <= 7), where the
-/// value is in units of `10^-scale` seconds. The `struct{epoch, fraction}`
-/// encoding (scale 8-9) already carries whole seconds plus a nanosecond
-/// fraction, so it is scale-independent and ignores the parameter.
+/// value is in units of `10^-scale` seconds, and for `struct{epoch, timezone}`,
+/// which carries a `TIMESTAMP_TZ` of scale <= 3 the same way. The
+/// `struct{epoch, fraction}` and `struct{epoch, fraction, timezone}` encodings
+/// already carry whole seconds plus a nanosecond fraction, so they ignore it.
 fn cast_sf_timestamp_to_arrow_timestamp(
     column: &ArrayRef,
     is_tz: bool,
@@ -448,13 +450,12 @@ fn cast_sf_timestamp_to_arrow_timestamp(
 ) -> Result<ArrayRef, Error> {
     // Try to downcast to StructArray first
     if let Some(struct_array) = column.as_any().downcast_ref::<StructArray>() {
-        let expected_fields = if is_tz { 3 } else { 2 };
-        if struct_array.columns().len() < expected_fields {
-            return UnableToCastSnowflakeTimestampSnafu {
-                reason: format!("struct has fewer than {expected_fields} columns"),
+        ensure!(
+            struct_array.num_columns() >= 2,
+            UnableToCastSnowflakeTimestampSnafu {
+                reason: "struct has fewer than 2 columns",
             }
-            .fail();
-        }
+        );
 
         let epoch_array = struct_array
             .column(0)
@@ -463,6 +464,15 @@ fn cast_sf_timestamp_to_arrow_timestamp(
             .context(UnableToCastSnowflakeTimestampSnafu {
                 reason: "epoch is missing or not an Int64Array",
             })?;
+
+        // `struct{epoch, timezone}`: the second child is the offset, not a
+        // fraction. The epoch is already the UTC instant.
+        if is_tz && struct_array.num_columns() == 2 {
+            let nulls = NullBuffer::union(struct_array.nulls(), epoch_array.nulls());
+            let epochs = Int64Array::new(epoch_array.values().clone(), nulls);
+            return scaled_epochs_to_timestamp(&epochs, is_tz, scale);
+        }
+
         let fraction_array = struct_array
             .column(1)
             .as_any()
@@ -494,40 +504,32 @@ fn cast_sf_timestamp_to_arrow_timestamp(
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
     } else if let Some(epoch_array) = column.as_any().downcast_ref::<Int64Array>() {
-        // Snowflake sends TIMESTAMP_* with scale <= 7 as a primitive Int64 whose
-        // value is in units of 10^-scale seconds, NOT always whole seconds. The
-        // previous code unconditionally multiplied by 1e9, so a TIMESTAMP_NTZ(3)
-        // value in milliseconds (~1.7e12) overflowed i64 in `checked_mul` and
-        // every row silently became NULL. Use the scale-derived multiplier.
-        let multiplier =
-            scale_to_nanos_multiplier(scale).context(UnableToCastSnowflakeTimestampSnafu {
-                reason: format!("unsupported timestamp scale {scale} (expected 0..=9)"),
-            })?;
-        let mut builder = TimestampNanosecondArray::builder(epoch_array.len());
-        if is_tz {
-            builder = builder.with_timezone(Arc::clone(&UTC_TIMEZONE));
-        }
-
-        for idx in 0..epoch_array.len() {
-            if epoch_array.is_null(idx) {
-                builder.append_null();
-            } else {
-                // NULL on overflow for instants outside the representable
-                // nanosecond range (~1677-2262), matching the struct path above.
-                match epoch_array.value(idx).checked_mul(multiplier) {
-                    Some(ts) => builder.append_value(ts),
-                    None => builder.append_null(),
-                }
-            }
-        }
-
-        Ok(Arc::new(builder.finish()) as ArrayRef)
+        scaled_epochs_to_timestamp(epoch_array, is_tz, scale)
     } else {
         UnableToCastSnowflakeTimestampSnafu {
             reason: "input is neither a StructArray nor an Int64Array",
         }
         .fail()
     }
+}
+
+/// Converts epochs in units of `10^-scale` seconds to nanosecond timestamps.
+fn scaled_epochs_to_timestamp(
+    epochs: &Int64Array,
+    is_tz: bool,
+    scale: i8,
+) -> Result<ArrayRef, Error> {
+    let multiplier =
+        scale_to_nanos_multiplier(scale).context(UnableToCastSnowflakeTimestampSnafu {
+            reason: format!("unsupported timestamp scale {scale} (expected 0..=9)"),
+        })?;
+    // NULL on overflow for instants outside the representable nanosecond range
+    // (~1677-2262), matching the `struct{epoch, fraction}` encoding.
+    let timestamps: TimestampNanosecondArray =
+        epochs.unary_opt(|epoch| epoch.checked_mul(multiplier));
+    Ok(Arc::new(timestamps.with_timezone_opt(
+        is_tz.then(|| Arc::clone(&UTC_TIMEZONE)),
+    )))
 }
 
 /// Returns the multiplier that converts a Snowflake temporal value expressed in
@@ -544,14 +546,21 @@ fn scale_to_nanos_multiplier(scale: i8) -> Option<i64> {
     Some(10i64.pow(u32::from(u8::try_from(exponent).ok()?)))
 }
 
-/// Casts a Snowflake `TIME` column (raw scaled `Int64`, units of `10^-scale`
-/// seconds since midnight) to an Arrow `Time64(Nanosecond)` array.
+/// Casts a Snowflake `TIME` column (raw scaled integer, units of `10^-scale`
+/// seconds since midnight) to an Arrow `Time64(Nanosecond)` array. Snowflake
+/// sends it as `Int32` when the scale is low enough to fit, else as `Int64`.
 fn cast_sf_time_to_arrow_time64(column: &ArrayRef, scale: i8) -> Result<ArrayRef, Error> {
-    let value_array = column.as_any().downcast_ref::<Int64Array>().context(
-        UnableToCastSnowflakeTimestampSnafu {
-            reason: "TIME column is not an Int64Array",
-        },
-    )?;
+    let widened;
+    let value_array = if let Some(values) = column.as_any().downcast_ref::<Int32Array>() {
+        widened = values.unary::<_, Int64Type>(i64::from);
+        &widened
+    } else {
+        column.as_any().downcast_ref::<Int64Array>().context(
+            UnableToCastSnowflakeTimestampSnafu {
+                reason: "TIME column is neither an Int32Array nor an Int64Array",
+            },
+        )?
+    };
     let multiplier =
         scale_to_nanos_multiplier(scale).context(UnableToCastSnowflakeTimestampSnafu {
             reason: format!("unsupported TIME scale {scale} (expected 0..=9)"),
@@ -1920,5 +1929,173 @@ mod tests {
             .downcast_ref::<Time64NanosecondArray>()
             .expect("Should downcast to Time64NanosecondArray");
         assert_eq!(t.value(0), 45_045_123_000_000);
+    }
+
+    /// Answers the Snowflake REST calls one query makes: the sign-in, then the
+    /// query itself with `rows` as its Arrow payload.
+    struct OneResult {
+        rows: RecordBatch,
+    }
+
+    #[async_trait]
+    impl reqwest_middleware::Middleware for OneResult {
+        async fn handle(
+            &self,
+            request: reqwest::Request,
+            _: &mut http::Extensions,
+            _: reqwest_middleware::Next<'_>,
+        ) -> reqwest_middleware::Result<reqwest::Response> {
+            use base64::Engine as _;
+
+            let body = match request.url().path() {
+                "/session/v1/login-request" => serde_json::json!({
+                    "success": true,
+                    "data": {
+                        "sessionId": 1, "token": "t", "masterToken": "m", "serverVersion": "0",
+                        "sessionInfo": {"roleName": "R"},
+                        "masterValidityInSeconds": 3600, "validityInSeconds": 3600
+                    }
+                }),
+                "/queries/v1/query-request" => {
+                    let mut ipc = Vec::new();
+                    let mut writer =
+                        arrow_ipc::writer::StreamWriter::try_new(&mut ipc, &self.rows.schema())
+                            .expect("IPC writer");
+                    writer.write(&self.rows).expect("write the rows");
+                    writer.finish().expect("finish the IPC stream");
+                    drop(writer);
+                    serde_json::json!({
+                        "success": true,
+                        "data": {
+                            "parameters": [], "rowtype": [],
+                            "rowsetBase64": base64::engine::general_purpose::STANDARD.encode(&ipc),
+                            "total": self.rows.num_rows(), "returned": self.rows.num_rows(),
+                            "queryId": "q", "finalRoleName": "R", "statementTypeId": 4096, "version": 1
+                        }
+                    })
+                }
+                path => panic!("unexpected Snowflake request: {path}"),
+            };
+            Ok(http::Response::new(body.to_string()).into())
+        }
+    }
+
+    /// Runs one query through the Snowflake client and returns its rows as text.
+    async fn query_rows(rows: RecordBatch) -> Vec<String> {
+        let client = reqwest_middleware::ClientBuilder::new(reqwest::Client::new())
+            .with(OneResult { rows })
+            .build();
+        let auth = snowflake_api::AuthArgs {
+            account_identifier: "test".to_string(),
+            warehouse: None,
+            database: None,
+            schema: None,
+            username: "u".to_string(),
+            role: None,
+            auth_type: snowflake_api::AuthType::Password(snowflake_api::PasswordArgs {
+                password: "p".to_string(),
+            }),
+        };
+        let api = snowflake_api::SnowflakeApiBuilder::new(auth)
+            .with_client(client)
+            .build()
+            .expect("Snowflake client");
+        let batches: Vec<RecordBatch> = SnowflakeConnection::new(Arc::new(api))
+            .query_arrow("SELECT c FROM t", &[], None)
+            .await
+            .expect("query should run")
+            .try_collect()
+            .await
+            .expect("rows should decode");
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let column = Arc::clone(batch.column(0));
+                (0..batch.num_rows()).map(move |row| {
+                    if column.is_null(row) {
+                        "NULL".to_string()
+                    } else {
+                        display::array_value_to_string(&column, row).expect("printable value")
+                    }
+                })
+            })
+            .collect()
+    }
+
+    fn column_batch(logical_type: &str, scale: i8, column: ArrayRef) -> RecordBatch {
+        let field =
+            Field::new("c", column.data_type().clone(), true).with_metadata(HashMap::from([
+                ("logicalType".to_string(), logical_type.to_string()),
+                ("scale".to_string(), scale.to_string()),
+            ]));
+        RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column]).expect("valid batch")
+    }
+
+    // Snowflake sends a TIME of low precision as Int32. Both encodings below are
+    // the ones Snowflake's JDBC driver accepts (`ArrowVectorConverterUtil`).
+    #[tokio::test]
+    async fn time_sent_as_int32_is_read() {
+        // 12:30:45, 00:00:00 and 23:59:59 as seconds since midnight.
+        let seconds = Int32Array::from(vec![Some(45_045), Some(0), Some(86_399), None]);
+        assert_eq!(
+            query_rows(column_batch("TIME", 0, Arc::new(seconds))).await,
+            ["12:30:45", "00:00:00", "23:59:59", "NULL"]
+        );
+
+        // 12:30:45.1234 at scale 4.
+        let ten_thousandths = Int32Array::from(vec![Some(450_451_234)]);
+        assert_eq!(
+            query_rows(column_batch("TIME", 4, Arc::new(ten_thousandths))).await,
+            ["12:30:45.123400"]
+        );
+    }
+
+    // Snowflake sends a TIMESTAMP_TZ of scale 3 or below as {epoch, timezone},
+    // with the epoch in units of the scale and no fraction. `timezone` is the
+    // offset in minutes plus 1440, and does not change the instant.
+    #[tokio::test]
+    async fn timestamp_tz_sent_without_a_fraction_is_read() {
+        let batch = |scale: i8, epochs: Vec<Option<i64>>, offset: i32| {
+            let valid: Vec<bool> = epochs.iter().map(Option::is_some).collect();
+            let offsets = Int32Array::from(vec![offset; epochs.len()]);
+            let column = StructArray::new(
+                vec![
+                    Field::new("epoch", DataType::Int64, true),
+                    Field::new("timezone", DataType::Int32, true),
+                ]
+                .into(),
+                vec![Arc::new(Int64Array::from(epochs)), Arc::new(offsets)],
+                Some(valid.into()),
+            );
+            column_batch("TIMESTAMP_TZ", scale, Arc::new(column))
+        };
+
+        // 2023-10-01 12:45:30 UTC, an instant before 1970, and NULL. +02:00 is 1560.
+        assert_eq!(
+            query_rows(batch(0, vec![Some(1_696_164_330), Some(-1), None], 1560)).await,
+            ["2023-10-01T12:45:30Z", "1969-12-31T23:59:59Z", "NULL"]
+        );
+        // The same instant with milliseconds. -08:00 is 960.
+        assert_eq!(
+            query_rows(batch(3, vec![Some(1_696_164_330_123)], 960)).await,
+            ["2023-10-01T12:45:30.123Z"]
+        );
+        // A NULL epoch inside a row that is not NULL itself is NULL, not 1970.
+        let column = StructArray::new(
+            vec![
+                Field::new("epoch", DataType::Int64, true),
+                Field::new("timezone", DataType::Int32, true),
+            ]
+            .into(),
+            vec![
+                Arc::new(Int64Array::from(vec![None])),
+                Arc::new(Int32Array::from(vec![1440])),
+            ],
+            None,
+        );
+        assert_eq!(
+            query_rows(column_batch("TIMESTAMP_TZ", 0, Arc::new(column))).await,
+            ["NULL"]
+        );
     }
 }

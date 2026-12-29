@@ -1,0 +1,103 @@
+name: file-model-load-errors
+duration: 1s
+description: >
+  A `file:` model that cannot load identifies missing or damaged files.
+  `/v1/models` reports the failure as a model error.
+  A folder without weights, safetensors without config or tokenizer files,
+  and GGML without a chat template each report what to change. A malformed
+  tokenizer configuration must not leave the model initializing. If a file
+  can arrive later, Spice retries the load without a restart.
+
+sources:
+  disk: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: file-model-load-errors
+  models:
+    - { from: 'file:${sources.disk.path}/empty/', name: no_weights }
+    - { from: 'file:${sources.disk.path}/st/', name: no_config }
+    - { from: 'file:${sources.disk.path}/late/', name: late }
+    - { from: 'file:${sources.disk.path}/ggml/model.ggml', name: ggml }
+    - from: 'file:${sources.disk.path}/ggml/model.ggml'
+      name: damaged_ggml
+      params:
+        chat_template: '{{ messages[0].content }}'
+    - { from: 'file:${sources.disk.path}/damaged/', name: damaged }
+
+steps:
+  - source-exec:
+      disk:
+        - |
+          empty/README.md: |
+            No weights here.
+        - |
+          st/model.safetensors: |
+            weights
+        - |
+          late/model.safetensors: |
+            weights
+        - |
+          late/config.json: |
+            {}
+        - |
+          ggml/model.ggml: |
+            weights
+        - |
+          damaged/model.safetensors: |
+            weights
+        - |
+          damaged/config.json: |
+            {"architectures": ["LlamaForCausalLM"], "model_type": "llama", "hidden_act": "silu", "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 1, "num_attention_heads": 4, "num_key_value_heads": 4, "vocab_size": 257, "rms_norm_eps": 1e-5, "rope_theta": 10000.0, "max_position_embeddings": 512, "tie_word_embeddings": false}
+        - |
+          damaged/tokenizer.json: |
+            {}
+        - |
+          damaged/tokenizer_config.json: |
+            { not JSON
+  - start: { ready: false }
+
+  - assert-log:
+      contains:
+        - "Failed to load LLM: no_weights\\..* Found no model weights at '[^']*/empty/'\\. Point `from` at a `\\.gguf` or `\\.safetensors` file, or at a folder that holds one\\. See: https://spiceai\\.org/docs/components/models/filesystem$"
+        - "Failed to load LLM: no_config\\..* The model weights '[^']*/st/model\\.safetensors' need a `config\\.json`, and the model has none\\. Put `config\\.json` beside the weights and point `from` at their folder, or list it in the model's `files`\\. See: https://spiceai\\.org/docs/components/models/filesystem$"
+        - "Failed to load LLM: late\\..* The model weights '[^']*/late/model\\.safetensors' need a `tokenizer\\.json`, and the model has none\\."
+        - "Failed to load LLM: ggml\\..* Invalid value for parameter chat_template\\. GGML model '[^']*/ggml/model\\.ggml' has no chat template\\. Set `params\\.chat_template` or supply a `tokenizer_config\\.json` with a chat template in `files`\\.$"
+        - "Failed to load LLM: damaged_ggml\\..* Failed to read GGML model '[^']*/ggml/model\\.ggml': expected a GGML, GGMF v1 or GGJT v1–3 Llama file"
+        - "Failed to load LLM: damaged\\."
+      lacks:
+        - 'weights_path'
+        - 'No such file or directory'
+        - 'ggml\.rs'
+    eventually: 30s
+
+  # A model pointing at a single GGML file needs a template in its Spicepod.
+  - assert-log: { count: { 'Loading model \[ggml\]': 1 } }
+
+  - http: { path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      body-matches: '"id":"late"[^{]*"error":\{[^}]*"code":"model\.unknown"'
+  - http: { path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      body-matches: '"id":"damaged"[^{]*"status":"Error"'
+
+  - http: { path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      body-matches: '"id":"ggml"[^{]*"status":"Error"'
+
+  - http: { path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      body-matches: '"id":"damaged_ggml"[^{]*"status":"Error"'
+
+  # The tokenizer arrives: the next retry gets past it, and fails on the stand-in files.
+  - source-exec:
+      disk: |
+        late/tokenizer.json: |
+          {}
+  - assert-log: { contains: ["Failed to load LLM: late\\..* An error occurred: "] }
+    eventually: 60s

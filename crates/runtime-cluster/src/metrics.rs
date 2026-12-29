@@ -335,6 +335,48 @@ static EXECUTOR_SCHEDULER_CONNECTION_RETRIES: LazyLock<Counter<u64>> = LazyLock:
         .build()
 });
 
+/// Ranks of each model the executors hold for the scheduler, by what their executors report.
+/// Labels: `model`, `status` (`ready` | `initializing` | `error` | `missing`)
+static MODEL_RANKS: LazyLock<Gauge<u64>> = LazyLock::new(|| {
+    CLUSTER_METER
+        .u64_gauge("model_ranks")
+        .with_description(
+            "Ranks of each model placed on the executors, by the state their executors report.",
+        )
+        .with_unit("ranks")
+        .build()
+});
+
+/// Times the scheduler placed a model again because its placement no longer held.
+/// Labels: `model`, `reason` (`executor_lost` | `devices_changed` | `model_changed`)
+static MODEL_REGROUPS: LazyLock<Counter<u64>> = LazyLock::new(|| {
+    CLUSTER_METER
+        .u64_counter("model_regroups")
+        .with_description(
+            "Times the scheduler placed a model again because its placement no longer held.",
+        )
+        .with_unit("regroups")
+        .build()
+});
+
+/// Set the number of `model`'s ranks in `status`.
+pub fn set_model_ranks(model: &str, status: &str, ranks: u64) {
+    let labels = [
+        KeyValue::new("model", model.to_string()),
+        KeyValue::new("status", status.to_string()),
+    ];
+    MODEL_RANKS.record(ranks, &labels);
+}
+
+/// Count one placement of `model` made again, for `reason`.
+pub fn record_model_regroup(model: &str, reason: &str) {
+    let labels = [
+        KeyValue::new("model", model.to_string()),
+        KeyValue::new("reason", reason.to_string()),
+    ];
+    MODEL_REGROUPS.add(1, &labels);
+}
+
 /// Set the scheduler→executor active-connection gauge for one executor (0 or 1).
 pub fn set_scheduler_executor_active_connection(node_id: &str, executor: &str, active: bool) {
     let labels = [

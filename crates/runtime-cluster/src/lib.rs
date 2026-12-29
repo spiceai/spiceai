@@ -37,6 +37,7 @@ pub mod outbound_broadcaster;
 pub mod partition_load_tracker;
 pub mod peer;
 pub mod pki;
+pub mod placement;
 pub mod scheduler_task_config;
 pub mod service;
 pub mod shared_job_state;
@@ -49,8 +50,9 @@ pub use cluster_state::{
 };
 pub use control_stream_client::ControlStreamManager;
 pub use executor_registry::{
-    ExecutorRegistration, ExecutorRegistry, FederatedPartitionProvider, Registered,
-    RegisteredHandles, TablePartitions,
+    ExecutorRegistration, ExecutorRegistry, FederatedPartitionProvider, GpuReport, GroupRank,
+    ModelGroup, RankState, RankZero, Registered, RegisteredHandles, TablePartitions, group_of,
+    rank_zero_of,
 };
 pub use metadata::{
     PartitionKey, PartitionMetadata, PartitionValue, TablePartitionMetadata, decode_statistics,

@@ -36,13 +36,16 @@ use std::time::Duration;
 
 use app::AppBuilder;
 use async_graphql::futures_util::TryStreamExt;
+use datafusion::assert_batches_eq;
 use mongodb::{Collection, bson::doc};
 use runtime::Runtime;
 use tokio::time::sleep;
 
 use crate::configure_test_datafusion;
 use crate::init_tracing;
-use crate::utils::{register_test_connectors, runtime_ready_check, test_request_context};
+use crate::utils::{
+    register_test_connectors, run_query, runtime_ready_check, test_request_context,
+};
 
 use spicepod::semantic::Column;
 
@@ -729,6 +732,100 @@ async fn no_accel_declared_schema_collection_with_documents_uses_merged_schema()
             )
             .await
             .map_err(|e| e.to_string())?;
+
+            running_container.cleanup().await;
+            Ok(())
+        })
+        .await
+}
+
+/// Declared columns are merged into the sampled ones: a declared type replaces the
+/// type of the sampled documents, and a declared field that no document has yet is
+/// a column, which reads the value once a document has one.
+#[tokio::test]
+async fn no_accel_declared_columns_change_and_extend_the_sampled_schema() -> Result<(), String> {
+    let _tracing = init_tracing(Some("integration=debug,runtime=debug,info"));
+    register_test_connectors().await;
+
+    let collection_name = "schema_differs_from_docs";
+
+    test_request_context()
+        .scope(async {
+            let running_container = start_mongodb_docker_container()
+                .await
+                .map_err(|e| e.to_string())?;
+            let port = running_container
+                .host_port(27017)
+                .map_err(|e| e.to_string())?;
+            let client = get_mongodb_client(port).await.map_err(|e| e.to_string())?;
+
+            // Every sampled document has an integer `version` and no `note`.
+            let collection: Collection<mongodb::bson::Document> =
+                client.database("testdb").collection(collection_name);
+            insert_docs(&collection, 0..2).await;
+
+            let mut ds = make_mongodb_dataset(collection_name, collection_name, port, false);
+            ds.columns = vec![
+                Column::new("version").with_type("double precision"),
+                Column::new("note").with_type("text"),
+            ];
+
+            let app = AppBuilder::new("no_accel_schema_differs")
+                .with_dataset(ds)
+                .build();
+
+            configure_test_datafusion();
+            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_mins(1)) => {
+                    return Err("Timed out waiting for datasets to load".to_string());
+                }
+                () = Arc::clone(&rt).load_components() => {}
+            }
+
+            runtime_ready_check(&rt).await;
+
+            collection
+                .insert_one(doc! { "_id": 2, "name": "Item 2", "version": 2.5, "note": "added" })
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let schema = run_query(&rt, &format!("DESCRIBE {collection_name}"))
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_batches_eq!(
+                [
+                    "+-------------+-----------+-------------+",
+                    "| column_name | data_type | is_nullable |",
+                    "+-------------+-----------+-------------+",
+                    "| _id         | Int32     | YES         |",
+                    "| name        | Utf8      | YES         |",
+                    "| version     | Float64   | YES         |",
+                    "| note        | Utf8      | YES         |",
+                    "+-------------+-----------+-------------+",
+                ],
+                &schema
+            );
+
+            let rows = run_query(
+                &rt,
+                &format!("SELECT _id, version, note FROM {collection_name} ORDER BY _id"),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            assert_batches_eq!(
+                [
+                    "+-----+---------+-------+",
+                    "| _id | version | note  |",
+                    "+-----+---------+-------+",
+                    "| 0   | 0.0     |       |",
+                    "| 1   | 1.0     |       |",
+                    "| 2   | 2.5     | added |",
+                    "+-----+---------+-------+",
+                ],
+                &rows
+            );
 
             running_container.cleanup().await;
             Ok(())

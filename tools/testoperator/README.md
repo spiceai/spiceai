@@ -54,8 +54,6 @@ htap 'postgres-cayenne[file]-adaptive-vnext'    # flag on, state in .spice/data
 htap 'postgres-cayenne[file]-adaptive-object-native-s3' # flag on, state behind the proxy
 ```
 
-The flag-off pod's datalake tier reads the same `S3_*` variables and fails its CDC datasets' startup without them; at SF1 it moves no data there.
-
 Each run prints tpmC, QPH, each query's latency percentiles, replication lag and freshness, and its gates, and writes them to `--summary-out`; `--metrics-dump` keeps the series, including `spiced`'s `/metrics`.
 
 ## Common Options

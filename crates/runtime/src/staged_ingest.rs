@@ -60,7 +60,9 @@ use arrow::error::ArrowError;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use cache::Caching;
-use data_accelerator_api::{AcceleratedStore, PublishOutcome};
+use data_accelerator_api::{
+    AcceleratedStore, PublishOutcome, StageBatchAs, StagedBatch, StagedRowsBound,
+};
 use datafusion::common::TableReference;
 use runtime_proto::{
     PublishAlreadyCommitted, PublishCommitted, PublishConflict, PublishNotPublisher,
@@ -101,13 +103,20 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// past it the outcome is unknown.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// A staged batch's request or reply is its declaration, never its rows; an
+/// A staged batch's request is its declaration, with its rows only for a
+/// small batch that carries them, of at most [`MAX_STAGED_ROWS_BYTES`]; an
 /// inline append's rows go in requests of at most [`MAX_INLINE_ROWS_BYTES`].
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// The most bytes of Arrow IPC one inline append request carries
 /// ([`append_at`]), well within [`MAX_MESSAGE_BYTES`].
 const MAX_INLINE_ROWS_BYTES: usize = 32 * 1024 * 1024;
+
+/// The most bytes of rows a staged batch carries in its request
+/// ([`stage_as`]), as stored by its engine: a batch with more is staged as
+/// data files, so every staged batch fits one request, well within
+/// [`MAX_MESSAGE_BYTES`].
+const MAX_STAGED_ROWS_BYTES: usize = MAX_INLINE_ROWS_BYTES;
 
 /// What the publisher did with a batch sent to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +136,32 @@ pub enum Sent {
     /// staged in a way it does not fit. Staged again from its rows, it may
     /// commit.
     Conflict { reason: String },
+}
+
+/// A publisher's answer to a batch sent to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// What the publisher did with the batch.
+    pub sent: Sent,
+    /// Whether the publisher, on another instance, said that its table takes
+    /// no batch that carries its rows for now
+    /// ([`AcceleratedStore::staged_rows_bound`] is `None` there): its write
+    /// buffer is behind its flushes, or it keeps no rows inline. A stager on
+    /// another instance cannot see that table, so it goes by this: it stages
+    /// its batches as data files until an answer says otherwise. `false`
+    /// from a publisher that does not report it, and for a batch committed
+    /// on this instance, whose stager reads the table itself.
+    pub publisher_takes_no_rows: bool,
+}
+
+impl Answer {
+    /// `sent`, from a publisher that said nothing of the rows it takes.
+    fn of(sent: Sent) -> Self {
+        Self {
+            sent,
+            publisher_takes_no_rows: false,
+        }
+    }
 }
 
 #[derive(Debug, Snafu)]
@@ -400,7 +435,9 @@ pub(crate) async fn handle_commit(
             let batch = match change {
                 Change::StagedFiles(batch) => batch,
                 Change::InlineRows(rows) => {
-                    return append_inline_rows(&df, &dataset, &rows, signal).await;
+                    return append_inline_rows(&df, &dataset, &rows, signal)
+                        .await
+                        .map(|outcome| (outcome, false));
                 }
             };
             match staging_store(&df, &dataset, signal).await {
@@ -416,11 +453,14 @@ pub(crate) async fn handle_commit(
                     ) {
                         forget_cached_reads(&df, &dataset).await;
                     }
-                    outcome
+                    // Read once the batch is answered, so it counts what the
+                    // batch added: the sender, which cannot see this table,
+                    // stages its next batches by it.
+                    outcome.map(|outcome| (outcome, store.staged_rows_bound().is_none()))
                 }
                 Err(StoreLookup::NotLoaded(cause)) => Err(Status::unavailable(cause)),
                 Err(StoreLookup::Unsupported(reason) | StoreLookup::Replaced(reason)) => {
-                    Ok(PublishOutcome::Refused { reason })
+                    Ok((PublishOutcome::Refused { reason }, false))
                 }
             }
         }
@@ -429,7 +469,7 @@ pub(crate) async fn handle_commit(
     // disabled`), queries run on the runtime spiced started on, and so does
     // the commit.
     let ingest_runtime = df.ingest_runtime();
-    let outcome = ingest_runtime.spawn(commit).await.map_err(|error| {
+    let (outcome, takes_no_rows) = ingest_runtime.spawn(commit).await.map_err(|error| {
         Status::internal(format!(
             "the commit of a staged batch of dataset '{}' stopped: {error}",
             request.dataset
@@ -457,6 +497,7 @@ pub(crate) async fn handle_commit(
     Ok(PublishReply {
         format: FORMAT,
         outcome: Some(outcome),
+        takes_no_rows,
     })
 }
 
@@ -650,7 +691,8 @@ pub(crate) async fn append_at(
             Change::InlineRows(rows),
             signal,
         )
-        .await;
+        .await
+        .map(|answer| answer.sent);
         match sent {
             Ok(Sent::Committed { rows }) => committed += rows,
             Ok(Sent::Refused { reason }) => {
@@ -792,7 +834,9 @@ fn cluster_channel(
 }
 
 /// Stage `data` as batch `number` of `slice` of `dataset` on this instance,
-/// for its publisher to commit; returns the encoded batch.
+/// for its publisher to commit; returns the encoded batch. The engine picks
+/// the batch's form: a small batch carries its rows, and any other is written
+/// as data files.
 ///
 /// # Errors
 ///
@@ -805,6 +849,55 @@ pub async fn stage(
     number: u64,
     signal: Option<OtlpSignal>,
 ) -> std::result::Result<Vec<u8>, String> {
+    stage_as(
+        df,
+        dataset,
+        data,
+        slice,
+        number,
+        StageBatchAs::EngineChoice,
+        signal,
+    )
+    .await
+    .map(|staged| staged.bytes)
+}
+
+/// The largest batch of `dataset` this instance stages carrying its rows when
+/// the engine picks the form ([`stage`]): its engine's bound, with at most
+/// [`MAX_STAGED_ROWS_BYTES`] of rows. `None` when every batch of it is staged
+/// as data files: its engine stages none as rows, or the dataset is not
+/// loaded here, or, with `signal`, does not store that OpenTelemetry signal.
+pub(crate) async fn staged_rows_bound(
+    df: &DataFusion,
+    dataset: &str,
+    signal: Option<OtlpSignal>,
+) -> Option<StagedRowsBound> {
+    let bound = staging_store(df, dataset, signal)
+        .await
+        .ok()?
+        .staged_rows_bound()?;
+    Some(StagedRowsBound {
+        max_rows: bound.max_rows,
+        max_bytes: bound.max_bytes.min(MAX_STAGED_ROWS_BYTES),
+    })
+}
+
+/// [`stage`], in the form `stage_as` names; returns the batch with the form
+/// it was staged in. A batch carries its rows only when they fit one
+/// [`RPC`] request ([`MAX_STAGED_ROWS_BYTES`]).
+///
+/// # Errors
+///
+/// Returns the reason the batch could not be staged, or not in that form.
+pub(crate) async fn stage_as(
+    df: &DataFusion,
+    dataset: &str,
+    data: datafusion::execution::SendableRecordBatchStream,
+    slice: &str,
+    number: u64,
+    stage_as: StageBatchAs,
+    signal: Option<OtlpSignal>,
+) -> std::result::Result<StagedBatch, String> {
     let store = match staging_store(df, dataset, signal).await {
         Ok(store) => store,
         Err(
@@ -816,7 +909,7 @@ pub async fn stage(
         }
     };
     store
-        .stage_batch(data, slice, number)
+        .stage_batch(data, slice, number, stage_as, MAX_STAGED_ROWS_BYTES)
         .await
         .map_err(|error| error.to_string())
 }
@@ -834,11 +927,23 @@ pub async fn send(
     dataset: &str,
     batch: &[u8],
     signal: Option<OtlpSignal>,
-) -> Result<Sent> {
+) -> Result<Answer> {
     match find_publisher(df, dataset)? {
-        Destination::Here => commit_here(df, dataset, batch, signal).await,
+        // This instance writes the dataset, so its stager reads the table
+        // itself for each batch ([`staged_rows_bound`]): nothing is reported.
+        Destination::Here => commit_here(df, dataset, batch, signal)
+            .await
+            .map(Answer::of),
         Destination::At { id, endpoint, tls } => {
-            send_to(dataset, &id, &endpoint, tls, batch, signal).await
+            send_change_to(
+                dataset,
+                &id,
+                &endpoint,
+                tls,
+                Change::StagedFiles(batch.to_vec()),
+                signal,
+            )
+            .await
         }
     }
 }
@@ -920,6 +1025,7 @@ async fn commit_here(
     }
 }
 
+#[cfg(test)]
 async fn send_to(
     dataset: &str,
     id: &str,
@@ -937,6 +1043,7 @@ async fn send_to(
         signal,
     )
     .await
+    .map(|answer| answer.sent)
 }
 
 async fn send_change_to(
@@ -946,7 +1053,7 @@ async fn send_change_to(
     tls: Option<tonic::transport::ClientTlsConfig>,
     change: Change,
     signal: Option<OtlpSignal>,
-) -> Result<Sent> {
+) -> Result<Answer> {
     let not_sent = |cause: String| Error::NotSent {
         dataset: dataset.to_string(),
         cause,
@@ -995,14 +1102,18 @@ async fn send_change_to(
     // From here on the batch may reach the publisher.
     let reply = match tokio::time::timeout(ANSWER_TIMEOUT, client.publish(request)).await {
         Ok(Ok(reply)) => reply.into_inner(),
-        Ok(Err(status)) => return classify_status(&status, dataset, id),
+        Ok(Err(status)) => return classify_status(&status, dataset, id).map(Answer::of),
         Err(_) => {
             return Err(unknown(format!(
                 "its writer '{id}' did not answer within {ANSWER_TIMEOUT:?}"
             )));
         }
     };
-    classify_reply(reply, dataset, id)
+    let publisher_takes_no_rows = reply.takes_no_rows;
+    classify_reply(reply, dataset, id).map(|sent| Answer {
+        sent,
+        publisher_takes_no_rows,
+    })
 }
 
 /// The request that sends `change` of `dataset`, holding `signal`'s records if any, in the
@@ -1235,6 +1346,13 @@ struct TestHookRequest {
     number: u64,
     /// SQL whose rows are the batch; its columns are the dataset's.
     sql: String,
+    /// The form to stage each batch in: `rows` (the batch carries its rows;
+    /// staging fails, and the request with it, for a batch that cannot;
+    /// see [`test_hook_stage`] for how its rows are dated) or `files` (its
+    /// rows are written as data files). Absent, the engine picks, as it does
+    /// for the batches of an ingest path.
+    #[serde(default)]
+    form: Option<TestHookForm>,
     /// How many times to send the one staged batch.
     #[serde(default = "one")]
     sends: usize,
@@ -1261,9 +1379,29 @@ fn one() -> usize {
     1
 }
 
+/// [`TestHookRequest::form`].
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TestHookForm {
+    Rows,
+    Files,
+}
+
+impl TestHookRequest {
+    fn stage_as(&self) -> StageBatchAs {
+        match self.form {
+            None => StageBatchAs::EngineChoice,
+            Some(TestHookForm::Rows) => StageBatchAs::Rows,
+            Some(TestHookForm::Files) => StageBatchAs::Files,
+        }
+    }
+}
+
 /// Stage the rows a request's SQL returns as batch `number` of `slice` of
-/// `dataset` on this instance, then send that one batch `sends` times to the
-/// dataset's publisher, answering with each send's outcome in order:
+/// `dataset` on this instance, in the form the request's `form` names (the
+/// engine's choice when it names none), then send that one batch `sends`
+/// times to the dataset's publisher, answering with the `form` the batch was
+/// staged in (`rows` or `files`) and each send's outcome in order:
 /// `committed` (`rows`), `already_committed` (`position`), `refused`
 /// (`reason`), `out_of_order` (`position`, `reason`), `not_sent` or
 /// `outcome_unknown` (`cause`). With
@@ -1291,32 +1429,20 @@ pub async fn test_hook(body: axum::body::Bytes) -> axum::response::Response {
             Err(error) => bad_request(error),
         };
     }
-    let data = match df.ctx.sql(&request.sql).await {
-        Ok(frame) => match frame.execute_stream().await {
-            Ok(data) => data,
-            Err(error) => return bad_request(error.to_string()),
-        },
-        Err(error) => return bad_request(error.to_string()),
-    };
-    let batch = match stage(
-        &df,
-        &request.dataset,
-        data,
-        &request.slice,
-        request.number,
-        None,
-    )
-    .await
-    {
-        Ok(batch) => batch,
-        Err(error) => return bad_request(error),
-    };
+    let staged =
+        match test_hook_stage(&df, &request, &request.sql, &request.slice, request.number).await {
+            Ok(staged) => staged,
+            Err(error) => return bad_request(error),
+        };
+    let form = staged.form.name();
+    let batch = staged.bytes;
     let mut outcomes = Vec::with_capacity(request.sends);
     for _ in 0..request.sends {
         outcomes.push(test_hook_send(&df, &request.dataset, &batch).await);
     }
     if request.resend_until_definite_secs == 0 {
-        return axum::Json(serde_json::json!({ "outcomes": outcomes })).into_response();
+        return axum::Json(serde_json::json!({ "form": form, "outcomes": outcomes }))
+            .into_response();
     }
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(request.resend_until_definite_secs);
@@ -1331,20 +1457,60 @@ pub async fn test_hook(body: axum::body::Bytes) -> axum::response::Response {
         last = test_hook_send(&df, &request.dataset, &batch).await;
         resends += 1;
     }
-    axum::Json(serde_json::json!({ "outcomes": outcomes, "final": last, "resends": resends }))
-        .into_response()
+    axum::Json(serde_json::json!({
+        "form": form,
+        "outcomes": outcomes,
+        "final": last,
+        "resends": resends,
+    }))
+    .into_response()
+}
+
+/// Stage the rows of `sql` as batch `number` of `slice`, in the form the
+/// request names. The engine dates a batch that carries its rows by a time of
+/// the store this instance read moments ago, which the ingest path's earlier
+/// batches give it and a test's first batch has not. So when a batch asked
+/// for as `rows` is not staged, the same rows are staged once as data files,
+/// in a batch that is never sent, which reads that time, and the batch is
+/// staged again; what then keeps it from carrying its rows is the error.
+async fn test_hook_stage(
+    df: &DataFusion,
+    request: &TestHookRequest,
+    sql: &str,
+    slice: &str,
+    number: u64,
+) -> std::result::Result<StagedBatch, String> {
+    let stage = |form: StageBatchAs| async move {
+        let data = df
+            .ctx
+            .sql(sql)
+            .await
+            .map_err(|error| error.to_string())?
+            .execute_stream()
+            .await
+            .map_err(|error| error.to_string())?;
+        stage_as(df, &request.dataset, data, slice, number, form, None).await
+    };
+    let form = request.stage_as();
+    let staged = stage(form).await;
+    if staged.is_ok() || form != StageBatchAs::Rows {
+        return staged;
+    }
+    stage(StageBatchAs::Files).await?;
+    stage(form).await
 }
 
 /// The test hook's load ([`TestHookRequest::senders`]): stage every batch,
 /// then send each slice's batches in order from a task per slice, all slices
-/// at once. Answers the count of each final outcome, the time from the first
-/// send to the last answer, and every send's latency in milliseconds, in
-/// order of answer.
+/// at once. Answers the count of batches staged in each form (`forms`), the
+/// count of each final outcome, the time from the first send to the last
+/// answer, and every send's latency in milliseconds, in order of answer.
 async fn test_hook_load(
     df: &Arc<DataFusion>,
     request: &TestHookRequest,
 ) -> std::result::Result<serde_json::Value, String> {
     let mut slices = Vec::with_capacity(request.senders);
+    let mut forms = std::collections::BTreeMap::<&'static str, u64>::new();
     for sender in 1..=request.senders {
         let slice = format!("{}-{sender}", request.slice);
         let mut batches = Vec::new();
@@ -1353,15 +1519,9 @@ async fn test_hook_load(
                 .sql
                 .replace("{sender}", &sender.to_string())
                 .replace("{batch}", &number.to_string());
-            let data = df
-                .ctx
-                .sql(&sql)
-                .await
-                .map_err(|error| error.to_string())?
-                .execute_stream()
-                .await
-                .map_err(|error| error.to_string())?;
-            batches.push(stage(df, &request.dataset, data, &slice, number, None).await?);
+            let staged = test_hook_stage(df, request, &sql, &slice, number).await?;
+            *forms.entry(staged.form.name()).or_default() += 1;
+            batches.push(staged.bytes);
         }
         slices.push(batches);
     }
@@ -1405,6 +1565,7 @@ async fn test_hook_load(
     let answer = serde_json::json!({
         "senders": request.senders,
         "batches": request.batches,
+        "forms": forms,
         "elapsed_ms": elapsed_ms,
         "outcomes": outcomes,
         "latencies_ms": latencies,
@@ -1419,7 +1580,10 @@ async fn test_hook_load(
 
 /// One send of the test hook's batch, as the hook answers it.
 async fn test_hook_send(df: &DataFusion, dataset: &str, batch: &[u8]) -> serde_json::Value {
-    match send(df, dataset, batch, None).await {
+    match send(df, dataset, batch, None)
+        .await
+        .map(|answer| answer.sent)
+    {
         Ok(Sent::Committed { rows }) => {
             serde_json::json!({ "outcome": "committed", "rows": rows })
         }
@@ -1451,10 +1615,33 @@ async fn test_hook_send(df: &DataFusion, dataset: &str, batch: &[u8]) -> serde_j
 pub(crate) mod tests {
     use super::*;
 
+    /// The test hook stages a batch in the form its request names, and in
+    /// the engine's choice when it names none; a form it does not know is
+    /// refused rather than read as one it does.
+    #[test]
+    fn the_test_hook_reads_the_form_to_stage_a_batch_in() {
+        let request = |form: &str| {
+            serde_json::from_str::<TestHookRequest>(&format!(
+                r#"{{"dataset": "d", "slice": "s", "number": 1, "sql": "SELECT 1"{form}}}"#
+            ))
+            .map(|request| request.stage_as())
+            .map_err(|error| error.to_string())
+        };
+        assert_eq!(request(""), Ok(StageBatchAs::EngineChoice));
+        assert_eq!(request(r#", "form": "rows""#), Ok(StageBatchAs::Rows));
+        assert_eq!(request(r#", "form": "files""#), Ok(StageBatchAs::Files));
+        let refused = request(r#", "form": "auto""#).expect_err("an unknown form is refused");
+        assert!(
+            refused.contains("unknown variant `auto`, expected `rows` or `files`"),
+            "got: {refused}"
+        );
+    }
+
     fn reply(outcome: Option<ReplyOutcome>) -> PublishReply {
         PublishReply {
             format: FORMAT,
             outcome,
+            takes_no_rows: false,
         }
     }
 
@@ -1686,7 +1873,7 @@ pub(crate) mod tests {
             request_signal(&plain).expect("a plain request is read"),
             None
         );
-        for signal in [OtlpSignal::Logs, OtlpSignal::Metrics, OtlpSignal::Traces] {
+        for signal in OtlpSignal::ALL {
             let request = publish_request("d", change(), Some(signal));
             assert_eq!(
                 (request.format, request.signal.as_str()),
@@ -1794,6 +1981,7 @@ pub(crate) mod tests {
                 PublishReply {
                     format: FORMAT + 1,
                     outcome: Some(ReplyOutcome::Committed(PublishCommitted { rows: 1 })),
+                    takes_no_rows: false,
                 },
                 "t",
                 "a"

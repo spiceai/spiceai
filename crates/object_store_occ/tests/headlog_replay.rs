@@ -170,6 +170,7 @@ impl Replay {
                 max_listed_batches: 64,
                 // The model has no spill: keep every record inline.
                 spill_above_bytes: 20_000,
+                newest_payload_max_bytes: 0,
             }
         } else {
             HeadLogConfig {
@@ -179,6 +180,7 @@ impl Replay {
                 batch_max_records: 2,
                 max_listed_batches: 64,
                 spill_above_bytes: 100,
+                newest_payload_max_bytes: 0,
             }
         };
         HeadLog::create(Arc::clone(&object), Path::from("replay"), config)

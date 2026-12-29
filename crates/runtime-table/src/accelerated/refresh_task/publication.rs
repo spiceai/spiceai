@@ -27,15 +27,10 @@ limitations under the License.
 //! only once its input has ended begins the fence then; any other write begins it
 //! before it starts.
 
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::task::{Context, Poll};
 
 use cache::{Caching, RefreshPublication};
 use datafusion::common::TableReference;
-use tokio::task::{JoinError, JoinHandle};
 
 /// The publication of one refresh write, begun once and ended when dropped or
 /// when [`Self::end`] runs.
@@ -53,8 +48,6 @@ struct FenceState {
     caching: Option<Weak<Caching>>,
     tables: Vec<TableReference>,
     publication: parking_lot::Mutex<Fence>,
-    /// Set when the write's input has ended: from then on the write only publishes.
-    input_ended: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -77,7 +70,6 @@ impl PublicationFence {
                 caching,
                 tables,
                 publication: parking_lot::Mutex::new(Fence::NotBegun),
-                input_ended: AtomicBool::new(false),
             }),
         }
     }
@@ -96,17 +88,6 @@ impl PublicationFence {
         }
     }
 
-    /// The write's input has ended: begins the fence, if it has not begun, and
-    /// marks the write as only publishing from now on (see [`WriteTask`]).
-    pub(crate) fn input_ended(&self) {
-        self.inner.input_ended.store(true, Ordering::Release);
-        self.begin();
-    }
-
-    fn input_has_ended(&self) -> bool {
-        self.inner.input_ended.load(Ordering::Acquire)
-    }
-
     /// Records that the tables changed now and lets them back into the caches.
     /// It never begins: a write that ended before its fence began published
     /// nothing, and leaves the caches as they were.
@@ -114,43 +95,6 @@ impl PublicationFence {
         let ended = std::mem::replace(&mut *self.inner.publication.lock(), Fence::Ended);
         // Dropped outside the lock: ending takes each cache's clock lock.
         drop(ended);
-    }
-}
-
-/// A refresh write running on a task of its own: aborted when dropped before its
-/// input has ended, and left to finish when dropped after.
-///
-/// Once the input has ended the write only publishes: the accelerator commits
-/// (Cayenne commits an overwrite on a task of its own) and the indexes commit their
-/// windows, some on the blocking pool. Aborting the write then would not stop that
-/// work. It would only end the fence early, and the caches would serve and store
-/// results the commits are about to overtake. So a write cancelled while it publishes
-/// runs to its end, and its task, which holds the fence and the accelerator write lock,
-/// lets them go only once the write has landed.
-pub(crate) struct WriteTask<T> {
-    handle: JoinHandle<T>,
-    fence: PublicationFence,
-}
-
-impl<T> WriteTask<T> {
-    pub(crate) fn new(handle: JoinHandle<T>, fence: PublicationFence) -> Self {
-        Self { handle, fence }
-    }
-}
-
-impl<T> Future for WriteTask<T> {
-    type Output = Result<T, JoinError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.handle).poll(cx)
-    }
-}
-
-impl<T> Drop for WriteTask<T> {
-    fn drop(&mut self) {
-        if !self.fence.input_has_ended() {
-            self.handle.abort();
-        }
     }
 }
 

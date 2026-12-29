@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use llms::{
     chat::nsql::SqlGeneration,
-    responses::{Responses, Result as ResponsesResult},
+    responses::{Responses, Result as ResponsesResult, stream_event_failure},
 };
 use opentelemetry::KeyValue;
 use std::pin::Pin;
@@ -66,10 +66,13 @@ macro_rules! set_default_w_warning {
                 Ok(val) => Some(val),
                 Err(_) => {
                     tracing::warn!(
-                        "Failed to parse Responses API `{}` override for model='{}'. Ensure {:?} is of the correct format.",
-                        stringify!($field),
-                        $model,
-                        $value
+                        "{}",
+                        super::defaults::invalid_default(
+                            stringify!($field),
+                            $value,
+                            &$model,
+                            "Responses API requests"
+                        )
                     );
                     None
                 }
@@ -318,6 +321,9 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match Pin::new(&mut self.inner).poll_next(cx) {
             Poll::Ready(Some(Ok(mut item))) => {
+                if let Some(reason) = stream_event_failure(&item) {
+                    tracing::error!(target: "task_history", parent: &self.span, "Failed to run responses model: {reason}");
+                }
                 match &mut item {
                     ResponseStreamEvent::ResponseCompleted(ResponseCompletedEvent {
                         response,
@@ -356,16 +362,13 @@ where
                     }
                     ResponseStreamEvent::ResponseFailed(_) => {
                         handle_metrics(self.started.elapsed(), true, &self.labels);
-                        tracing::error!(
-                            target: "task_history",
-                            "Response failed"
-                        );
                     }
                     _ => {}
                 }
                 Poll::Ready(Some(Ok(item)))
             }
             Poll::Ready(Some(Err(e))) => {
+                tracing::error!(target: "task_history", parent: &self.span, "Failed to run responses model: {e}");
                 handle_metrics(self.started.elapsed(), true, &self.labels);
                 Poll::Ready(Some(Err(e)))
             }

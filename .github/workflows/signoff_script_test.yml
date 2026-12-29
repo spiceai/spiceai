@@ -22,6 +22,7 @@ on:
       - 'scripts/test_signoff_amber.sh'
       - 'rust-toolchain.toml'
       - '.github/actions/setup-nextest/action.yml'
+      - '.github/ci-cache/pins.json'
       - 'Makefile'
       - '.config/nextest.toml'
       - '.github/workflows/signoff_script_test.yml'
@@ -39,6 +40,7 @@ on:
       - 'scripts/test_signoff_amber.sh'
       - 'rust-toolchain.toml'
       - '.github/actions/setup-nextest/action.yml'
+      - '.github/ci-cache/pins.json'
       - 'Makefile'
       - '.config/nextest.toml'
       - '.github/workflows/signoff_script_test.yml'
@@ -63,6 +65,10 @@ jobs:
     permissions:
       contents: read
     steps:
+      # A self-hosted Mac reuses its workspace across jobs of every ref: start from an empty one.
+      - name: Empty the workspace (self-hosted Macs)
+        uses: $/.github/actions/clean-mac-workspace
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

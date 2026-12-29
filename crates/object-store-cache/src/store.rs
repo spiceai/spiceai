@@ -18,8 +18,8 @@ limitations under the License.
 //!
 //! Reads of paths the `cacheable` predicate accepts go through the node
 //! cache. Everything else is passed to the wrapped store unchanged: lists;
-//! HEAD requests; reads with any precondition (`If-Match`, `If-None-Match`,
-//! modified-since, version); reads of rejected paths; empty or invalid
+//! HEAD requests; conditions other than a single matching `If-Match`;
+//! reads of rejected paths; empty or invalid
 //! ranges and `get_ranges` ranges that end past the object, so the wrapped
 //! store produces its own result or error; and every read of a namespace the
 //! cache is off for.
@@ -244,7 +244,7 @@ impl CachedObjectStore {
         if options.head {
             return self.head_opts(location, options, true).await;
         }
-        if is_conditional(&options) || !self.serves(location) {
+        if requires_store(&options) || !self.serves(location) {
             return self.pass(location, options).await;
         }
         // Taken before any metadata is read: a change of the path through
@@ -252,7 +252,17 @@ impl CachedObjectStore {
         // fails every later check.
         let stamp = self.cache.stamp(&self.ns, location);
         let record = self.record(location);
-        let pin = record.as_deref().map_or_default(Pin::of_stored);
+        let mut pin = record.as_deref().map_or_default(Pin::of_stored);
+        if let Some(tag) = &options.if_match {
+            if record.is_some() && pin.e_tag.as_ref() != Some(tag) {
+                return self.pass(location, options).await;
+            }
+            // A cold fill must send the same condition as any fallback.
+            if record.is_none() {
+                pin.e_tag.clone_from(&options.if_match);
+            }
+            pin.caller_if_match = true;
+        }
         let mut read = self.pinned(location, pin, stamp);
         let (size, range, first, served) = if let Some(size) = read.size {
             let range = match &options.range {
@@ -295,10 +305,14 @@ impl CachedObjectStore {
                 self.cache.chunk_bytes(),
                 self.cache.block_bytes(),
             );
-            // Any error, a range past the end included, is the store's to
-            // answer.
-            let Ok(served) = read.read_cached(start..probed).await else {
-                return self.pass(location, options).await;
+            // A 412 already answers the caller's condition. Other failures
+            // can be specific to the block-aligned probe.
+            let served = match read.read_cached(start..probed).await {
+                Ok(served) => served,
+                Err(ReadError::Store(e @ object_store::Error::Precondition { .. })) => {
+                    return Err(e);
+                }
+                Err(_) => return self.pass(location, options).await,
             };
             let Some(size) = served.version.size else {
                 return self.pass(location, options).await;
@@ -347,7 +361,7 @@ impl CachedObjectStore {
         // Nothing has been handed out yet: any sign of another version sends
         // the whole read to the store. The rest of the read is pinned to the
         // metadata returned with it.
-        read.pin = Pin::of(&meta);
+        read.pin = Pin::of(&meta, options.if_match.is_some());
         if meta.size != size || !read.agree(&read.pin) {
             self.forget_object(location).await;
             return self.pass(location, options).await;
@@ -514,8 +528,11 @@ fn is_not_found<T>(result: &Result<T>) -> bool {
     matches!(result, Err(object_store::Error::NotFound { .. }))
 }
 
-fn is_conditional(options: &GetOptions) -> bool {
-    options.if_match.is_some()
+fn requires_store(options: &GetOptions) -> bool {
+    options
+        .if_match
+        .as_deref()
+        .is_some_and(|tag| tag == "*" || tag.contains(','))
         || options.if_none_match.is_some()
         || options.if_modified_since.is_some()
         || options.if_unmodified_since.is_some()
@@ -603,7 +620,13 @@ impl PinnedRead {
                 Err(ReadError::Changed)
             }
         });
-        if matches!(read, Err(ReadError::Changed)) {
+        if matches!(read, Err(ReadError::Changed))
+            || (self.size.is_some()
+                && matches!(
+                    read,
+                    Err(ReadError::Store(object_store::Error::Precondition { .. }))
+                ))
+        {
             self.cache.forget(&self.ns, &self.path).await;
         }
         read
@@ -675,6 +698,13 @@ impl Remaining {
                         Ok(served.parts)
                     }
                     Err(ReadError::Store(e)) => Err(e),
+                    // A later chunk may have detected the replacement first.
+                    Err(ReadError::Changed) if checked.pin.caller_if_match => {
+                        Err(object_store::Error::Precondition {
+                            path: path.to_string(),
+                            source: Box::new(changed_error(&path)),
+                        })
+                    }
                     Err(ReadError::Changed) => Err(changed_error(&path)),
                 }))
             })

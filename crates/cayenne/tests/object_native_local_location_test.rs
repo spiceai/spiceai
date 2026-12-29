@@ -249,11 +249,27 @@ async fn create_placed(
         .expect("register");
     // Placed: the table path the metastore records is the dataset folder's
     // `data` prefix in the location, the test the table makes for
-    // `data_in_object_native_location`.
+    // `data_in_object_native_location`. The folder holds the dataset's log.
     let recorded = catalog.get_table(name).await.expect("stored table").path;
+    let log = catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("object-native catalog")
+        .dataset_log(name)
+        .expect("the dataset's log");
+    assert!(
+        log.as_ref().starts_with(&format!("{datasets_prefix}/")),
+        "{name}: '{log}' is not in '{datasets_prefix}'"
+    );
     assert_eq!(
-        recorded, data_url,
-        "{name}: the recorded table path is the placement"
+        recorded,
+        format!("{root}/{log}/data"),
+        "{name}: the recorded table path is beside the dataset's log"
+    );
+    assert_eq!(
+        table.table_path_str(),
+        recorded,
+        "{name}: the table opened at the recorded path"
     );
     assert!(
         cayenne::metastore_layout::is_object_native_data_path(&recorded),
@@ -261,7 +277,7 @@ async fn create_placed(
     );
     Placed {
         name,
-        data_url,
+        data_url: recorded,
         table,
     }
 }
@@ -306,6 +322,34 @@ async fn write(
     );
 }
 
+/// The current snapshot of the table `name` and the files it names.
+async fn snapshot_and_files(
+    catalog: &Arc<dyn MetadataCatalog>,
+    name: &str,
+) -> (String, std::collections::BTreeSet<String>) {
+    let table = catalog.get_table(name).await.expect("stored table");
+    let files = catalog
+        .get_snapshot_files(&table.table_id, &table.current_snapshot_id)
+        .await
+        .expect("the snapshot's files")
+        .into_iter()
+        .map(|file| file.file_path)
+        .collect();
+    (table.current_snapshot_id, files)
+}
+
+/// Whether a compaction ran since `before` (a snapshot id) while the files in
+/// `seen` were named: it replaced the snapshot, or, committed in place on a
+/// table with no primary key, kept it and took a file out of it. An append
+/// only adds files.
+fn compacted_since(
+    before: &str,
+    seen: &std::collections::BTreeSet<String>,
+    (snapshot, files): &(String, std::collections::BTreeSet<String>),
+) -> bool {
+    snapshot != before || !seen.is_subset(files)
+}
+
 /// Two datasets placed in `location`, one keyed, one not: placement, writes at
 /// final keys, and exact rows after appends, an upsert, deletes, a compaction
 /// and a reopen from the location alone.
@@ -337,16 +381,9 @@ async fn placed_writes_and_reopen(location: &Location) {
     .await;
 
     // Appends, then a compaction of the current snapshot's small files (after a
-    // write, or the pass below), which rewrites it under a new snapshot id, then
-    // a delete.
-    let current = || async {
-        catalog
-            .get_table("events")
-            .await
-            .expect("stored table")
-            .current_snapshot_id
-    };
-    let before_compaction = current().await;
+    // write, or the pass below), which rewrites it under a new snapshot id or,
+    // for this table with no primary key, in place, then a delete.
+    let (before_compaction, mut seen) = snapshot_and_files(&catalog, "events").await;
     let mut events_rows = BTreeMap::new();
     for append in 0..5_i64 {
         let (first, last) = (append * 1000 + 1, append * 1000 + 1000);
@@ -360,15 +397,23 @@ async fn placed_writes_and_reopen(location: &Location) {
             &events_rows,
         )
         .await;
+        seen.extend(snapshot_and_files(&catalog, "events").await.1);
     }
+    let mut passed = false;
     for _ in 0..40 {
-        if current().await != before_compaction
-            || events
-                .table
-                .compact_current_snapshot_small_files()
-                .await
-                .expect("compact")
-        {
+        if compacted_since(
+            &before_compaction,
+            &seen,
+            &snapshot_and_files(&catalog, "events").await,
+        ) {
+            break;
+        }
+        passed = events
+            .table
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("compact");
+        if passed {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -378,10 +423,14 @@ async fn placed_writes_and_reopen(location: &Location) {
         .drain_in_flight_maintenance()
         .await
         .expect("drain");
-    assert_ne!(
-        current().await,
+    let after = snapshot_and_files(&catalog, "events").await;
+    assert!(
+        compacted_since(&before_compaction, &seen, &after),
+        "the small files were compacted (the pass below rewrote: {passed}; snapshot {} -> {}; \
+         files seen {seen:?}, now {:?})",
         before_compaction,
-        "the small files were compacted into a new snapshot"
+        after.0,
+        after.1
     );
     assert_eq!(
         rows(&ctx, "events").await,
@@ -560,24 +609,14 @@ async fn a_compacted_and_key_deleted_local_dataset_reopens_without_a_rebuild() {
         );
         ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
             .expect("register");
-        placed.push((name, keyed, data_url, table));
+        placed.push((name, keyed, table.table_path_str().to_string(), table));
     }
-    let current = |name: &'static str| {
-        let catalog = Arc::clone(&catalog);
-        async move {
-            catalog
-                .get_table(name)
-                .await
-                .expect("stored table")
-                .current_snapshot_id
-        }
-    };
-
     // Appends commit into the current snapshot; a compaction (after a write,
-    // or the pass below) rewrites it under a new id.
+    // or the pass below) rewrites it under a new id or, for this table with no
+    // primary key, in place.
     let events = Arc::clone(&placed[0].3);
     let orders = Arc::clone(&placed[1].3);
-    let before_compaction = current("events").await;
+    let (before_compaction, mut seen) = snapshot_and_files(&catalog, "events").await;
     let mut events_rows = BTreeMap::new();
     for append in 0..5_i64 {
         let (first, last) = (append * 1000 + 1, append * 1000 + 1000);
@@ -587,21 +626,29 @@ async fn a_compacted_and_key_deleted_local_dataset_reopens_without_a_rebuild() {
             &format!("INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"),
         )
         .await;
+        seen.extend(snapshot_and_files(&catalog, "events").await.1);
         events.drain_in_flight_maintenance().await.expect("drain");
     }
     for _ in 0..40 {
-        if current("events").await != before_compaction
-            || events
-                .compact_current_snapshot_small_files()
-                .await
-                .expect("compact")
+        if compacted_since(
+            &before_compaction,
+            &seen,
+            &snapshot_and_files(&catalog, "events").await,
+        ) || events
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("compact")
         {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     events.drain_in_flight_maintenance().await.expect("drain");
-    let compacted = current("events").await != before_compaction;
+    let compacted = compacted_since(
+        &before_compaction,
+        &seen,
+        &snapshot_and_files(&catalog, "events").await,
+    );
 
     // A keyed dataset: appends, then a key delete.
     let mut orders_rows = BTreeMap::new();
@@ -814,7 +861,7 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
         .expect("register indexed table");
 
     let table_id = table.table_id().to_string();
-    let table_url = url::Url::parse(&data_url).expect("table URL");
+    let table_url = url::Url::parse(table.table_path_str()).expect("table URL");
     let table_root = Path::from(table_url.path()).join(table_id.as_str());
     let index_key = FullTextColumn {
         name: "body",
@@ -875,28 +922,30 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
         let offset = usize::try_from(offset).expect("test offset");
         u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("u64 word"))
     };
-    assert_eq!(word(header.files[0].row_lengths.start), 12);
+    assert_eq!(word(header.files[0].row_lengths_bytes.start), 12);
     assert_eq!(
         header
             .terms
             .iter()
-            .map(|entry| entry.term)
+            .map(|entry| entry.term.as_str())
             .collect::<Vec<_>>(),
         vec!["blue", "red"],
     );
     let posting = &header.terms[1].listings[0];
-    let offset = posting.bytes.start;
-    let positions = word(offset + 16);
+    let slice = |range: &std::ops::Range<u64>| {
+        let start = usize::try_from(range.start).expect("test offset");
+        let end = usize::try_from(range.end).expect("test offset");
+        bytes[start..end].to_vec()
+    };
+    // One posting: row 0 and frequency 2 (stored minus one), then positions 0 and 2 (stored
+    // as the gap 2 - 0 - 1).
     assert_eq!(
         (
             posting.file_id,
-            posting.bytes.end - offset,
-            word(offset),
-            word(offset + 8),
-            word(positions),
-            word(positions + 8)
+            slice(&posting.rows_bytes),
+            slice(&posting.positions_bytes)
         ),
-        (0, 24, 0, 2, 0, 2)
+        (0, vec![1, 0, 1], vec![0, 1])
     );
 
     store.fail_while(Op::Create, |path: &Path| {
@@ -1070,7 +1119,8 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     assert_eq!(replacement.row_count, 1);
     assert!(header.terms.is_empty(), "NULL produces no postings");
     assert_eq!(
-        &bytes[usize::try_from(header.files[0].row_lengths.start).expect("row length offset")..],
+        &bytes[usize::try_from(header.files[0].row_lengths_bytes.start)
+            .expect("row length offset")..],
         &0_u64.to_le_bytes()
     );
 
@@ -1182,4 +1232,1038 @@ async fn native_text_match_returns_every_match_and_evaluates_regexes() {
         .local_text_search("body:/bl.*/", None, false)
         .expect("native text search");
     assert_eq!(ids(search).await, Vec::<i64>::new());
+
+    // Every file has a red hit. Replacing any one inode changes its ETag.
+    let files = vortex_files(directory.path());
+    assert_eq!(files.len(), 3);
+    let path = directory.path().join(&files[0]);
+    let copy = path.with_extension("copy");
+    tokio::fs::copy(&path, &copy).await.expect("copy data file");
+    tokio::fs::rename(copy, path)
+        .await
+        .expect("replace in place");
+    let red = table.local_text_match("red").expect("native text match");
+    let error = ctx
+        .read_table(red)
+        .expect("read table")
+        .collect()
+        .await
+        .expect_err("refuse to hydrate hits from a replaced file");
+    assert!(
+        error.to_string().contains("changed after Spice wrote it"),
+        "{error}"
+    );
+}
+
+/// A full-text search across a compaction committed in place returns exactly
+/// the rows that match, in a local directory and in an `s3://` bucket. The
+/// compaction takes files out of the current snapshot without replacing it, so
+/// its outputs are live only through the record that names them; a search
+/// needs a run covering every live file and fails without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_search_after_a_compaction_in_place_finds_every_matching_row_local() {
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    text_search_across_a_compaction_in_place(&Location::Local(directory.path().join("state")))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_search_after_a_compaction_in_place_finds_every_matching_row_in_a_bucket() {
+    text_search_across_a_compaction_in_place(&Location::Bucket(Arc::new(InMemory::new()))).await;
+}
+
+async fn text_search_across_a_compaction_in_place(location: &Location) {
+    use arrow::array::AsArray;
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let name = "notes";
+    let data_url = format!(
+        "{root}/{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let mut options = placed_options(name, &data_url, false, SettingsChangeAction::default());
+    options.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+        .create(options)
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register table");
+
+    // Each append is one data file with its own run. Row `id` holds `fizz` when
+    // `id` is a multiple of 3, `buzz` otherwise, and `every` always; NULL bodies
+    // (multiples of 10) match nothing.
+    let (before, mut seen) = snapshot_and_files(&catalog, name).await;
+    for append in 0..5_i64 {
+        let (first, last) = (append * 20 + 1, append * 20 + 20);
+        run(
+            &ctx,
+            &format!(
+                "INSERT INTO notes SELECT value AS id, CASE WHEN value % 10 = 0 THEN NULL \
+                 WHEN value % 3 = 0 THEN 'fizz every' ELSE 'buzz every' END AS body \
+                 FROM generate_series({first}, {last})"
+            ),
+        )
+        .await;
+        seen.extend(snapshot_and_files(&catalog, name).await.1);
+        table.drain_in_flight_maintenance().await.expect("drain");
+    }
+    for _ in 0..40 {
+        if compacted_since(&before, &seen, &snapshot_and_files(&catalog, name).await)
+            || table
+                .compact_current_snapshot_small_files()
+                .await
+                .expect("compact")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    table.drain_in_flight_maintenance().await.expect("drain");
+    let after = snapshot_and_files(&catalog, name).await;
+    assert_eq!(
+        after.0, before,
+        "a table with no primary key compacts in place, keeping its snapshot"
+    );
+    assert!(
+        !seen.is_subset(&after.1),
+        "a compaction took appended files out of the snapshot: appended {seen:?}, now {:?}",
+        after.1
+    );
+
+    let ids = |provider: Arc<dyn TableProvider>| {
+        let ctx = &ctx;
+        async move {
+            let batches = ctx
+                .read_table(provider)
+                .expect("read provider")
+                .select_columns(&["id"])
+                .expect("select id")
+                .collect()
+                .await
+                .expect("run the text query");
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+    };
+    // Expected hits from the rule the rows were written by, not from the table.
+    let model =
+        |matches: fn(i64) -> bool| -> Vec<i64> { (1..=100).filter(|id| matches(*id)).collect() };
+    let fizz = model(|id| id % 10 != 0 && id % 3 == 0);
+    let buzz = model(|id| id % 10 != 0 && id % 3 != 0);
+    let every = model(|id| id % 10 != 0);
+    assert_eq!(
+        ids(table.local_text_match("fizz").expect("text match")).await,
+        fizz
+    );
+    assert_eq!(
+        ids(table.local_text_match("every").expect("text match")).await,
+        every
+    );
+    assert_eq!(
+        ids(table
+            .local_text_search("buzz", None, false)
+            .expect("text search"))
+        .await,
+        buzz
+    );
+    assert_eq!(
+        ids(table
+            .local_text_search("every", Some(1000), false)
+            .expect("text search"))
+        .await,
+        every
+    );
+}
+
+/// A full-text search after a full compaction of a table with a primary key
+/// returns exactly the rows that match. Before it publishes its new snapshot,
+/// that compaction reads the snapshot back to checkpoint its keys, when no
+/// manifest row or index run names the snapshot's files yet: a search must read
+/// the files' row counts and runs from the commit that published them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_search_after_a_full_compaction_of_a_keyed_table_finds_every_matching_row() {
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let name = "notes";
+    let data_url = format!(
+        "{root}/{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let mut options = placed_options(name, &data_url, true, SettingsChangeAction::default());
+    options.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+        .create(options)
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register table");
+
+    // Row `id` holds `fizz` when `id` is a multiple of 3, `buzz` otherwise.
+    for append in 0..2_i64 {
+        let (first, last) = (append * 20 + 1, append * 20 + 20);
+        run(
+            &ctx,
+            &format!(
+                "INSERT INTO notes SELECT value AS id, \
+                 CASE WHEN value % 3 = 0 THEN 'fizz' ELSE 'buzz' END AS body \
+                 FROM generate_series({first}, {last})"
+            ),
+        )
+        .await;
+        table.drain_in_flight_maintenance().await.expect("drain");
+    }
+    let (before, _) = snapshot_and_files(&catalog, name).await;
+    assert!(
+        table.force_full_compaction().await.expect("compact"),
+        "the full compaction committed"
+    );
+    let (after, _) = snapshot_and_files(&catalog, name).await;
+    assert_ne!(after, before, "a full compaction publishes a new snapshot");
+    let table_id = catalog
+        .get_table(name)
+        .await
+        .expect("stored table")
+        .table_id;
+    let checkpoint = catalog
+        .get_pk_index(&table_id)
+        .await
+        .expect("key checkpoint");
+    assert_eq!(
+        checkpoint.map(|(snapshot, _)| snapshot),
+        Some(after),
+        "precondition: the compaction read the new snapshot back"
+    );
+
+    let fizz: Vec<i64> = (1..=40).filter(|id| id % 3 == 0).collect();
+    assert_eq!(text_match_ids(&ctx, &table, "fizz").await, fizz);
+    let scored = ctx
+        .read_table(
+            table
+                .local_text_search("fizz", None, false)
+                .expect("text search"),
+        )
+        .expect("read provider")
+        .count()
+        .await
+        .expect("run the text search");
+    assert_eq!(scored, fizz.len());
+}
+
+/// A text query that captured its scan view before a compaction committed in
+/// place returns exactly the rows of the files it captured, in a local
+/// directory and in an `s3://` bucket. The compaction keeps the snapshot id and
+/// changes its file set, so the query must not pair its view with a file set
+/// read later under the same id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_query_spanning_a_compaction_in_place_returns_its_view_local() {
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    text_query_spanning_a_compaction_in_place(&Location::Local(directory.path().join("state")))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_query_spanning_a_compaction_in_place_returns_its_view_in_a_bucket() {
+    text_query_spanning_a_compaction_in_place(&Location::Bucket(Arc::new(InMemory::new()))).await;
+}
+
+async fn text_query_spanning_a_compaction_in_place(location: &Location) {
+    use arrow::array::AsArray;
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let name = "notes";
+    let data_url = format!(
+        "{root}/{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let mut options = placed_options(name, &data_url, false, SettingsChangeAction::default());
+    options.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+        .create(options)
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register table");
+
+    // Three appends, three files, no compaction yet: maintenance is held.
+    table.drain_in_flight_maintenance().await.expect("drain");
+    let maintenance = table
+        .hold_post_write_maintenance()
+        .expect("no maintenance pass is scheduled");
+    for append in 0..3_i64 {
+        let (first, last) = (append * 20 + 1, append * 20 + 20);
+        run(
+            &ctx,
+            &format!(
+                "INSERT INTO notes SELECT value AS id, CASE WHEN value % 3 = 0 \
+                 THEN 'fizz every' ELSE 'buzz every' END AS body \
+                 FROM generate_series({first}, {last})"
+            ),
+        )
+        .await;
+    }
+    let (before, appended) = snapshot_and_files(&catalog, name).await;
+    assert_eq!(appended.len(), 3, "fixture: one file per append");
+
+    // The query captures its view, then waits.
+    let mut hold = table.hold_text_queries_after_view().await;
+    let query = {
+        let ctx = ctx.clone();
+        let provider = table.local_text_match("fizz").expect("text match");
+        tokio::spawn(async move {
+            let batches = ctx
+                .read_table(provider)
+                .expect("read provider")
+                .select_columns(&["id"])
+                .expect("select id")
+                .collect()
+                .await?;
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort_unstable();
+            Ok::<_, datafusion::error::DataFusionError>(ids)
+        })
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        hold.wait_until_reached(),
+    )
+    .await
+    .expect("the query reached its view within 30s")
+    .expect("the table is open");
+
+    // A compaction commits in place while the query waits.
+    drop(maintenance);
+    let committed = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        table.compact_current_snapshot_small_files(),
+    )
+    .await
+    .expect("the compaction finished within 60s while the query waited")
+    .expect("compact");
+    let after = snapshot_and_files(&catalog, name).await;
+    assert!(committed, "the compaction committed");
+    assert_eq!(after.0, before, "precondition: it committed in place");
+    assert!(
+        appended.is_disjoint(&after.1),
+        "precondition: it replaced the files the query captured: {appended:?} -> {:?}",
+        after.1
+    );
+
+    // Rows appended under the same snapshot id after the commit are not in the
+    // view the query captured, so its hits tell its view from the files a
+    // later read of the snapshot names.
+    run(
+        &ctx,
+        "INSERT INTO notes SELECT value AS id, CASE WHEN value % 3 = 0 \
+         THEN 'fizz every' ELSE 'buzz every' END AS body \
+         FROM generate_series(61, 80)",
+    )
+    .await;
+    assert_eq!(
+        snapshot_and_files(&catalog, name).await.0,
+        before,
+        "precondition: the append kept the snapshot id"
+    );
+
+    drop(hold);
+    let ids = query
+        .await
+        .expect("the query task ran")
+        .expect("the text query over its captured view");
+    let later = text_match_ids(&ctx, &table, "fizz").await;
+    // Expected from the rule the rows were written by.
+    let fizz = |last: i64| -> Vec<i64> { (1..=last).filter(|id| id % 3 == 0).collect() };
+    assert_eq!(
+        (ids, later),
+        (fizz(60), fizz(80)),
+        "(the held query's hits: its captured view; a query after the append: every row)"
+    );
+}
+
+/// The ids a `fizz`-style native text match over `table` returns, sorted.
+async fn text_match_ids(
+    ctx: &SessionContext,
+    table: &Arc<CayenneTableProvider>,
+    text: &str,
+) -> Vec<i64> {
+    use arrow::array::AsArray;
+
+    let batches = ctx
+        .read_table(table.local_text_match(text).expect("text match"))
+        .expect("read provider")
+        .select_columns(&["id"])
+        .expect("select id")
+        .collect()
+        .await
+        .expect("run the text match");
+    let mut ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Text queries leave out the rows an ordinary scan hides as past the retention period, before
+/// retention deletes them: neither the limit nor a score counts them, and a row with no time
+/// stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_query_leaves_out_expired_rows_that_retention_has_not_deleted() {
+    use arrow::array::AsArray;
+    use arrow::datatypes::{Float64Type, Int64Type};
+    use cayenne::TimeRetentionFilterBuilder;
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+
+    const LIVE: i64 = 4_000_000_000;
+    const EXPIRED: i64 = 1_000_000_000;
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let datasets = native.datasets_prefix().to_string();
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let table_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+        Field::new("At", DataType::Int64, true),
+    ]));
+    let create = async |name: &str, retention: bool| {
+        let data_url = format!("{root}/{datasets}/{}/data", new_dataset_folder(name));
+        let mut options = placed_options(name, &data_url, false, SettingsChangeAction::default());
+        options.schema = Arc::clone(&table_schema);
+        // Every insert stays its own file.
+        options.vortex_config.compaction_trigger_files = 1_000;
+        let mut builder = crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_full_text_write(FullTextWrite::for_local_search("body".to_string()));
+        if retention {
+            builder = builder.with_time_retention_filter_builder(
+                TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                    "At",
+                    86_400,
+                    &table_schema,
+                    Some(1_000_000_000),
+                )
+                .expect("retention on a unix_seconds column"),
+            );
+        }
+        let table = Arc::new(builder.create(options).await.expect("create indexed table"));
+        ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+            .expect("register table");
+        table
+    };
+    // `(id, score)` of each hit, best first, ties by id.
+    let search = async |table: &Arc<CayenneTableProvider>, limit: Option<usize>| {
+        let found = table
+            .local_text_search("apple", limit, true)
+            .expect("plan text search");
+        let batches = ctx
+            .read_table(found)
+            .expect("read search")
+            .select_columns(&["id", "_score"])
+            .expect("select")
+            .collect()
+            .await
+            .expect("run text search");
+        let mut hits: Vec<(i64, f64)> = batches
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch.column(0).as_primitive::<Int64Type>().values();
+                let scores = batch.column(1).as_primitive::<Float64Type>().values();
+                ids.iter().copied().zip(scores.iter().copied())
+            })
+            .collect();
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        hits
+    };
+
+    let live_rows = [
+        format!("(1, 'apple pie with cream', {LIVE})"),
+        "(2, 'one apple in a long list of fruit', NULL)".to_string(),
+        format!("(3, 'pear', {LIVE})"),
+        format!("(4, 'apple', {LIVE})"),
+    ];
+    // The oracle never held an expired row.
+    let oracle = create("oracle", false).await;
+    let table = create("notes", true).await;
+    run(
+        &ctx,
+        &format!("INSERT INTO oracle VALUES {}", live_rows.join(", ")),
+    )
+    .await;
+    for rows in [
+        // A file of expired and live rows, and a row with no time.
+        format!(
+            "{}, (10, 'apple apple apple', {EXPIRED}), {}, (11, 'apple apple', {EXPIRED})",
+            live_rows[0], live_rows[1]
+        ),
+        // A file whose rows have all expired.
+        format!("(12, 'apple apple apple', {EXPIRED}), (13, 'plum', {EXPIRED})"),
+        // A file whose rows are all live.
+        format!("{}, {}", live_rows[2], live_rows[3]),
+    ] {
+        run(&ctx, &format!("INSERT INTO notes VALUES {rows}")).await;
+    }
+    assert_eq!(
+        vortex_files(directory.path()).len(),
+        4,
+        "one file for the oracle and three for the table, which still hold the expired rows"
+    );
+
+    let expected = search(&oracle, None).await;
+    assert_eq!(
+        expected.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![4, 1, 2]
+    );
+    assert_eq!(search(&table, None).await, expected);
+    assert_eq!(search(&table, Some(2)).await, expected[..2]);
+
+    let matched = ctx
+        .read_table(table.local_text_match("apple").expect("plan text match"))
+        .expect("read match")
+        .select_columns(&["id"])
+        .expect("select")
+        .collect()
+        .await
+        .expect("run text match");
+    let mut matched: Vec<i64> = matched
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    matched.sort_unstable();
+    assert_eq!(matched, vec![1, 2, 4]);
+
+    // Recorded statistics settle the files whose rows are all expired or all live: a search for
+    // a word only an expired file holds opens only the mixed file, to read its times.
+    table.drain_in_flight_maintenance().await.expect("drain");
+    let opened = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let seen = Arc::clone(&opened);
+    store.gate_reads(move |path: &Path| {
+        if path.as_ref().ends_with(".vortex") {
+            seen.lock().expect("opened files").insert(path.to_string());
+        }
+        false
+    });
+    let plum = ctx
+        .read_table(
+            table
+                .local_text_search("plum", None, false)
+                .expect("plan text search"),
+        )
+        .expect("read search")
+        .count()
+        .await
+        .expect("run text search");
+    store.open_reads();
+    assert_eq!(plum, 0);
+    let opened = opened.lock().expect("opened files").clone();
+    assert_eq!(opened.len(), 1, "only the mixed file is read: {opened:?}");
+
+    // With every row expired, there is nothing to find.
+    let expired = create("expired", true).await;
+    run(
+        &ctx,
+        &format!("INSERT INTO expired VALUES (1, 'apple', {EXPIRED})"),
+    )
+    .await;
+    assert_eq!(search(&expired, None).await, Vec::new());
+}
+
+/// A text query returns the rows an ordinary scan of the same table returns, for each type of
+/// time column a retention period can be set on, and reads the times of only the files whose
+/// recorded statistics leave some row in doubt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_query_and_a_scan_agree_on_expired_rows_for_every_time_column_type() {
+    use arrow::array::AsArray;
+    use arrow::datatypes::{Int64Type, TimeUnit};
+    use cayenne::TimeRetentionFilterBuilder;
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let datasets = native.datasets_prefix().to_string();
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+
+    let utc = Some(Arc::from("UTC"));
+    // Each type, its unix scale, an expired and a live value, and the files whose times are
+    // read. A bound on text is not a bound on the instants it names, so the live text file is
+    // read too.
+    let cases = [
+        (
+            DataType::Int64,
+            Some(1_000_000_000),
+            "1000000000",
+            "4000000000",
+            2,
+        ),
+        (
+            DataType::Float64,
+            Some(1_000_000_000),
+            "1000000000.5",
+            "4000000000.5",
+            2,
+        ),
+        (
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            None,
+            "'2001-01-01T00:00:00'",
+            "'2096-01-01T00:00:00'",
+            2,
+        ),
+        (
+            DataType::Timestamp(TimeUnit::Millisecond, utc),
+            None,
+            "'2001-01-01T00:00:00Z'",
+            "'2096-01-01T00:00:00Z'",
+            2,
+        ),
+        (DataType::Date32, None, "'2001-01-01'", "'2096-01-01'", 2),
+        (
+            DataType::Utf8,
+            None,
+            "'2001-01-01T00:00:00+02:00'",
+            "'2096-01-01 00:00:00'",
+            3,
+        ),
+    ];
+    for (case, (time_type, scale, expired, live, doubtful)) in cases.into_iter().enumerate() {
+        let name = format!("t{case}");
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::Utf8, true),
+            Field::new("At", time_type.clone(), true),
+        ]));
+        let data_url = format!("{root}/{datasets}/{}/data", new_dataset_folder(&name));
+        let mut options = placed_options(&name, &data_url, false, SettingsChangeAction::default());
+        options.schema = Arc::clone(&table_schema);
+        // Every insert stays its own file.
+        options.vortex_config.compaction_trigger_files = 1_000;
+        let table = Arc::new(
+            crate::common::table_builder_on_store(
+                Arc::clone(&catalog),
+                ctx.runtime_env(),
+                object_store_config(&store, &data_url),
+            )
+            .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+            .with_time_retention_filter_builder(
+                TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                    "At",
+                    86_400,
+                    &table_schema,
+                    scale,
+                )
+                .expect("retention on the time column"),
+            )
+            .create(options)
+            .await
+            .expect("create indexed table"),
+        );
+        ctx.register_table(&name, Arc::clone(&table) as Arc<dyn TableProvider>)
+            .expect("register table");
+
+        let mut files = vec![
+            // Read: expired and live rows; an expired row and one with no time.
+            vec![(1, expired), (2, live), (3, "NULL")],
+            vec![(4, expired), (5, "NULL")],
+            // Settled by statistics: all expired, all live, no times.
+            vec![(6, expired), (7, expired)],
+            vec![(8, live), (9, live)],
+            vec![(10, "NULL"), (11, "NULL")],
+        ];
+        let mut kept = vec![2, 3, 5, 8, 9, 10, 11];
+        let mut doubtful = doubtful;
+        if time_type == DataType::Float64 {
+            files.push(vec![(12, "'NaN'"), (13, expired)]);
+            // NaN sorts after every number, so it never expires.
+            kept.push(12);
+            doubtful += 1;
+        }
+        for rows in &files {
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|(id, at)| format!("({id}, 'apple', arrow_cast({at}, '{time_type}'))"))
+                .collect();
+            run(
+                &ctx,
+                &format!("INSERT INTO {name} VALUES {}", rows.join(", ")),
+            )
+            .await;
+        }
+
+        let ids = async |frame: datafusion::prelude::DataFrame| {
+            let batches = frame
+                .select_columns(&["id"])
+                .expect("select id")
+                .collect()
+                .await
+                .expect("run query");
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let scanned = ids(ctx.table(&name).await.expect("table")).await;
+        assert_eq!(scanned, kept, "{time_type}: an ordinary scan");
+        let searched = table
+            .local_text_search("apple", None, false)
+            .expect("search");
+        assert_eq!(
+            ids(ctx.read_table(searched).expect("read search")).await,
+            kept,
+            "{time_type}: text_search"
+        );
+        let matched = table.local_text_match("apple").expect("match");
+        assert_eq!(
+            ids(ctx.read_table(matched).expect("read match")).await,
+            kept,
+            "{time_type}: text_match"
+        );
+
+        table.drain_in_flight_maintenance().await.expect("drain");
+        let opened = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let seen = Arc::clone(&opened);
+        store.gate_reads(move |path: &Path| {
+            if path.as_ref().ends_with(".vortex") {
+                seen.lock().expect("opened files").insert(path.to_string());
+            }
+            false
+        });
+        let nothing = table
+            .local_text_search("pear", None, false)
+            .expect("search");
+        let nothing = ids(ctx.read_table(nothing).expect("read search")).await;
+        store.open_reads();
+        assert_eq!(nothing, Vec::<i64>::new());
+        let opened = opened.lock().expect("opened files").clone();
+        assert_eq!(
+            opened.len(),
+            doubtful,
+            "{time_type}: files whose times are read: {opened:#?}"
+        );
+    }
+}
+
+/// The native `text_match` applies row filters on table columns exactly, so `DataFusion` pushes
+/// a `LIMIT` into its scan. Other filters are left to `DataFusion`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_match_applies_exact_filters_and_limits() {
+    use arrow::array::AsArray;
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+    use datafusion::logical_expr::{TableProviderFilterPushDown, col, lit};
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let name = "notes";
+    let data_url = format!(
+        "{root}/{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let mut options = placed_options(name, &data_url, false, SettingsChangeAction::default());
+    options.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+        .create(options)
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register table");
+    // Three appends: three data files, each with its own run.
+    for sql in [
+        "INSERT INTO notes VALUES (1, 'red apple'), (2, 'blue sky'), (3, 'red car')",
+        "INSERT INTO notes VALUES (4, 'red sun'), (5, 'green leaf'), (6, 'red rose')",
+        "INSERT INTO notes VALUES (7, 'red wine'), (8, NULL), (9, 'red brick')",
+    ] {
+        ctx.sql(sql)
+            .await
+            .expect("plan insert")
+            .collect()
+            .await
+            .expect("insert");
+    }
+
+    let matches = table.local_text_match("red").expect("native text match");
+    let row_filter = col("id").gt(lit(3_i64));
+    let random_filter = datafusion::functions::math::expr_fn::random().lt(lit(2.0));
+    assert_eq!(
+        matches
+            .supports_filters_pushdown(&[&row_filter, &random_filter])
+            .expect("filter support"),
+        vec![
+            TableProviderFilterPushDown::Exact,
+            TableProviderFilterPushDown::Unsupported
+        ],
+    );
+    ctx.register_table("red_notes", matches)
+        .expect("register matches");
+    let ids = |sql: &'static str| {
+        let ctx = &ctx;
+        async move {
+            let mut ids: Vec<i64> = ctx
+                .sql(sql)
+                .await
+                .expect("plan query")
+                .collect()
+                .await
+                .expect("run query")
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+    };
+    assert_eq!(
+        ids("SELECT id FROM red_notes").await,
+        vec![1, 3, 4, 6, 7, 9]
+    );
+    assert_eq!(
+        ids("SELECT id FROM red_notes WHERE id > 3").await,
+        vec![4, 6, 7, 9]
+    );
+    // A qualified column loses its table qualifier before the scan evaluates it.
+    assert_eq!(
+        ids("SELECT id FROM red_notes WHERE red_notes.id > 3").await,
+        vec![4, 6, 7, 9]
+    );
+    assert_eq!(
+        ids("SELECT id FROM red_notes WHERE id > 3 AND random() < 2.0").await,
+        vec![4, 6, 7, 9]
+    );
+    let limited = ids("SELECT id FROM red_notes WHERE id > 3 LIMIT 2").await;
+    assert_eq!(limited.len(), 2);
+    assert!(
+        limited.iter().all(|id| [4, 6, 7, 9].contains(id)),
+        "{limited:?}"
+    );
+    let count = ctx
+        .sql("SELECT count(*) FROM red_notes WHERE id > 3")
+        .await
+        .expect("plan count")
+        .collect()
+        .await
+        .expect("run count");
+    assert_eq!(
+        count[0]
+            .column(0)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0),
+        4
+    );
+    let count = ctx
+        .sql("SELECT count(*) FROM red_notes")
+        .await
+        .expect("plan count")
+        .collect()
+        .await
+        .expect("run count");
+    assert_eq!(
+        count[0]
+            .column(0)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0),
+        6
+    );
+
+    // A TopK above the match: its dynamic filter may skip rows early, never the top ones.
+    // The ids are unique, so the rows at the LIMIT cut-off are exact.
+    let top = |sql: &'static str| {
+        let ctx = &ctx;
+        async move {
+            ctx.sql(sql)
+                .await
+                .expect("plan query")
+                .collect()
+                .await
+                .expect("run query")
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect::<Vec<i64>>()
+        }
+    };
+    let set = |sql: &'static str| {
+        let ctx = &ctx;
+        async move {
+            ctx.sql(sql)
+                .await
+                .expect("plan setting")
+                .collect()
+                .await
+                .expect("apply setting");
+        }
+    };
+    assert_eq!(
+        top("SELECT id FROM red_notes ORDER BY id DESC LIMIT 2").await,
+        vec![9, 7]
+    );
+    assert_eq!(
+        top("SELECT id FROM red_notes WHERE id < 7 ORDER BY id LIMIT 3").await,
+        vec![1, 3, 4]
+    );
+    let plan = ctx
+        .sql("EXPLAIN SELECT id FROM red_notes ORDER BY id DESC LIMIT 2")
+        .await
+        .expect("plan explain")
+        .collect()
+        .await
+        .expect("run explain");
+    let plan = arrow::util::pretty::pretty_format_batches(&plan)
+        .expect("format plan")
+        .to_string();
+    // The TopK's dynamic filter reaches the match, and every file has column statistics.
+    assert!(
+        plan.contains("NativeMatchExec") && plan.contains("pushed=1"),
+        "{plan}"
+    );
+    assert!(plan.contains("with_statistics=3"), "{plan}");
+
+    // One partition reads the three files one after another, so the TopK's threshold
+    // tightens while the scan runs. The results equal those without the dynamic filter.
+    set("SET datafusion.execution.target_partitions = 1").await;
+    let queries = [
+        "SELECT id FROM red_notes ORDER BY id DESC LIMIT 2",
+        "SELECT id FROM red_notes ORDER BY id LIMIT 2",
+        "SELECT id FROM red_notes WHERE id > 2 ORDER BY id DESC LIMIT 3",
+    ];
+    let mut pushed = Vec::new();
+    for sql in queries {
+        pushed.push(top(sql).await);
+    }
+    set("SET datafusion.optimizer.enable_topk_dynamic_filter_pushdown = false").await;
+    for (sql, with_pushdown) in queries.into_iter().zip(&pushed) {
+        assert_eq!(&top(sql).await, with_pushdown, "{sql}");
+    }
+    assert_eq!(pushed, [vec![9, 7], vec![1, 3], vec![9, 7, 6]]);
+    set("SET datafusion.optimizer.enable_topk_dynamic_filter_pushdown = true").await;
 }

@@ -59,7 +59,7 @@ flowchart TB
   DS --> C["Warm tier wrapper"]
   C -- "resident" --> D[("Slabs on local disk")]
   C -- "not resident: merged ranged GET" --> M["MeteredStore (cayenne_data)"]
-  C -- "HEAD, conditional reads, other paths" --> M
+  C -- "HEAD, conditions the tier cannot answer, other paths" --> M
   M --> O[("Object store: runtime.state.location")]
   R["Reconciler per table"] -. "remove what the table no longer names" .-> C
 ```
@@ -159,7 +159,7 @@ Never held, passed to the store unchanged:
 | Request | Why |
 |---|---|
 | HEAD | Metadata is the store's answer. A HEAD always goes to the store, including for a file this instance wrote |
-| Reads with `If-Match`, `If-None-Match`, modified-since, unmodified-since or a version | A conditional read asks the store a question |
+| Reads with `If-None-Match`, modified-since, unmodified-since or a version | Only a single `If-Match` can be answered from the recorded ETag |
 | Heads, manifests, batches, checkpoints, staged files | Rewritten, conditionally replaced, or not committed |
 | Lookup-index runs (`_lookup_index/**/*.run`) | Written with an unconditional `put` under a name not derived from their bytes, so a path can hold other bytes later |
 | Lists, and empty or invalid ranges | The store returns its own result or error |
@@ -186,7 +186,12 @@ GET. A slow or failing warm tier disk sends the read to the store.
    reads count each block in the frequency sketch.
 3. **Look up.** Claimed blocks are read from the slab store in one batch:
    adjacent entries with one `pread` of only the 64 KiB chunks that cover the
-   range, independent runs on up to 16 blocking threads. Each entry's header,
+   range, independent runs as up to 16 jobs on the warm tier's reader threads.
+   Each warm tier has one reader thread per core of the CPU budget, 16 to 64,
+   which is also the most of its reads a stalled disk holds. They take jobs from their own
+   bounded queue, which takes no lock while the threads are busy, not from
+   Tokio's blocking pool, whose single queue mutex every `spawn_blocking` in
+   the process contends on. Each entry's header,
    key, length and per-chunk CRC32C are checked; a corrupt entry is tombstoned
    and refetched. A lookup the disk does not answer within 1 s is counted in
    `cayenne_tier_errors{operation="read_timeout"}` and those blocks are read from the store,
@@ -470,7 +475,7 @@ never a failed query or a wrong row.
 | Directory unwritable, locked by another warm tier in this or another process, or unreadable at open | The warm tier is disabled for the run; one WARN with the cause; reads go to the store. An unreadable slab keeps every file, so the next start opens it again |
 | Filesystem type of the directory unknown (Linux, `/proc/self/mountinfo` unreadable or silent) | The warm tier is disabled for the run, one WARN even for the default: the volume may be in memory or remote |
 | Directory unwritable or deleted while running | Entry writes fail and are counted; reads go to the store |
-| Disk full, or volume filled by another writer | The write fails and is counted, or the next check (within 5 s) lowers the watermarks and reclaims |
+| Disk full, or volume filled by another writer | The write fails and is counted, or the next check (within 5 s) lowers the watermarks and reclaims. One WARN when the capacity falls below the budget, one below half of it and one at 0; one INFO when the whole budget has been available again for 5 minutes, and only then can the WARNs repeat |
 | Slow or stuck disk | Writes are off the query path; a lookup not answered within 1 s goes to the store and counts in `cayenne_tier_errors{operation="read_timeout"}` |
 | Shared fetch stalls | The waiter gives up after 1 s and reads the store |
 | Corrupt entry | Fails its CRC, length or key check: counted, tombstoned, refetched |
@@ -840,8 +845,9 @@ Each names what keeps it.
    admits; admission is atomic.
 9. **Two warm tiers never share a directory.** An exclusive lock, held until the
    last task that can touch the files is gone.
-10. **No HEAD, conditional read, or non-allowlisted path is served from the
-    warm tier**, no read holds more than 16 chunks in memory, and no read hands
+10. **No HEAD or non-allowlisted path is served from the warm tier**. A
+    conditional read can hit only when its sole condition is `If-Match` and the
+    recorded ETag matches. No read holds more than 16 chunks in memory, and no read hands
     out bytes of two versions of an object.
 11. **An index or tombstone file never outlives its slab**, and slab numbers
     are never reused.

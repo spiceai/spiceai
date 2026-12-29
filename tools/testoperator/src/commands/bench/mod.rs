@@ -53,8 +53,10 @@ pub(crate) fn emit_acceleration_size_if_applicable(
 ) -> anyhow::Result<()> {
     // Only for a Cayenne file acceleration, on a dataset or a view.
     let is_cayenne_file = |accel: &Acceleration| {
-        matches!(accel.mode, Mode::File | Mode::FileCreate | Mode::FileUpdate)
-            && accel.enabled
+        matches!(
+            accel.mode(),
+            Mode::File | Mode::FileCreate | Mode::FileUpdate
+        ) && accel.enabled
             && accel.engine_name() == "cayenne"
     };
     let has_cayenne_file = app

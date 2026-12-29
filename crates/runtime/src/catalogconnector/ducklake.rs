@@ -214,13 +214,12 @@ impl CatalogConnector for DuckLakeCatalog {
                 .is_some_and(|v| v == "true"),
         };
 
-        let catalog_name_for_pool = catalog_name.clone();
         let init = tokio::task::spawn_blocking(move || {
             create_ducklake_pool(
                 open_path.as_deref(),
                 !writable,
                 &connection_string,
-                &catalog_name_for_pool,
+                &catalog_name,
                 automatic_migration,
                 &s3_params,
             )
@@ -236,8 +235,8 @@ impl CatalogConnector for DuckLakeCatalog {
         // Create the catalog provider with the pool (which has ducklake extension and catalog attached)
         let catalog_provider = Arc::new(
             DuckLakeCatalogProvider::new(
+                catalog.name.clone(),
                 pool,
-                catalog_name,
                 writable,
                 ddl_enabled,
                 table_selector(catalog),

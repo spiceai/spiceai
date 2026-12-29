@@ -987,12 +987,15 @@ async fn a_chunk_stream_error_ends_the_stream() {
 #[test]
 fn chat_completion_errors_keep_their_kind() {
     let api_error = |code: &str| {
-        messages_error(OpenAIError::ApiError(ApiError {
-            message: "m".to_string(),
-            r#type: None,
-            param: None,
-            code: Some(code.to_string()),
-        }))
+        messages_error(
+            "gpt",
+            OpenAIError::ApiError(ApiError {
+                message: "m".to_string(),
+                r#type: None,
+                param: None,
+                code: Some(code.to_string()),
+            }),
+        )
     };
     assert_eq!(
         [
@@ -1002,6 +1005,7 @@ fn chat_completion_errors_keep_their_kind() {
             api_error("not_found_error"),
             api_error("rate_limit_exceeded"),
             api_error("insufficient_quota"),
+            api_error("service_unavailable"),
             api_error("server_is_on_fire"),
         ]
         .map(|error| (error.status, error.error_type.as_str().to_string())),
@@ -1012,8 +1016,27 @@ fn chat_completion_errors_keep_their_kind() {
             (404, "not_found_error".to_string()),
             (429, "rate_limit_error".to_string()),
             (402, "billing_error".to_string()),
+            (529, "overloaded_error".to_string()),
             (500, "api_error".to_string()),
         ]
+    );
+}
+
+#[test]
+fn an_unreadable_answer_is_not_quoted() {
+    let error = messages_error(
+        "gpt",
+        OpenAIError::JSONDeserialize(
+            serde_json::from_str::<Value>("<html>").expect_err("invalid JSON"),
+            "<html>".to_string(),
+        ),
+    );
+    assert_eq!(
+        (error.status, error.message.as_str()),
+        (
+            500,
+            "Failed to run model 'gpt': the model's endpoint sent a response that Spice could not read. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"
+        )
     );
 }
 

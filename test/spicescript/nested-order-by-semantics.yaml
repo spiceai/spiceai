@@ -1,0 +1,152 @@
+name: nested-order-by-semantics
+duration: 6s
+description: >
+  A query around an outer join, a sorted subquery or a join of sorted inputs
+  returns the right rows in the right order: when a column that is constant
+  before an outer join is padded with NULLs, when the subquery has a `LIMIT` or
+  an `OFFSET`, and when the outer `ORDER BY` uses columns of both join sides.
+  Answers match DuckDB on Parquet read in place, from one file and from eight,
+  and accelerated into Cayenne.
+
+sources:
+  lake: { kind: files }
+  # The oracle: the same generated rows, loaded into DuckDB.
+  ref: { kind: duckdb }
+
+variants:
+  federated: {}
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: nested-order-by-semantics
+  runtime:
+    query: { target_partitions: 4 }
+  datasets:
+    - from: 'file://${sources.lake.path}/one/'
+      name: one
+      params: { file_format: parquet }
+    - from: 'file://${sources.lake.path}/many/'
+      name: many
+      params: { file_format: parquet }
+    - from: 'file://${sources.lake.path}/vip/'
+      name: vip
+      params: { file_format: parquet }
+
+defaults:
+  expect:
+    oracle: ref
+  compare-variants: false
+
+steps:
+  - generate:
+      lake:
+        table: one
+        rows: 200
+        seed: 3
+        primary-key: id
+        format: parquet
+        files: 1
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: grp, int: [1, 5] }
+          - { name: val, int: [1, 1000] }
+    mirror: ref
+  - generate:
+      lake:
+        table: many
+        rows: 2000
+        seed: 4
+        primary-key: id
+        format: parquet
+        files: 8
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: grp, int: [1, 5] }
+          - { name: val, int: [1, 1000] }
+    mirror: ref
+  # Matches the ids 101 to 120 of `one`, so the padded rows come first by id.
+  - generate:
+      lake:
+        table: vip
+        rows: 20
+        seed: 5
+        primary-key: id
+        format: parquet
+        files: 1
+        columns:
+          - { name: id, sequence: 101 }
+          - { name: grp, int: [1, 5] }
+          - { name: val, int: [10, 10] }
+    mirror: ref
+  - start: {}
+  - query: SELECT (SELECT count(*) FROM one) AS a, (SELECT count(*) FROM many) AS b, (SELECT count(*) FROM vip) AS c
+    expect: { rows: [['200', '2000', '20']] }
+
+  # A column that is constant before an outer join is not constant after it.
+  - query: >-
+      SELECT v.tag, o.id FROM one o LEFT JOIN (SELECT id, 'vip' AS tag FROM vip) v ON v.id = o.id
+      ORDER BY v.tag NULLS LAST, o.id LIMIT 5
+    expect: { rows: [['vip', '101'], ['vip', '102'], ['vip', '103'], ['vip', '104'], ['vip', '105']] }
+  - query: >-
+      SELECT v.val, o.id FROM (SELECT id, val FROM vip WHERE val = 10) v RIGHT JOIN one o ON v.id = o.id
+      ORDER BY v.val NULLS LAST, o.id
+  - query: >-
+      SELECT v.tag, o.id, row_number() OVER (ORDER BY v.tag NULLS LAST, o.id) AS rn
+      FROM one o FULL JOIN (SELECT id, 'vip' AS tag FROM vip) v ON v.id = o.id ORDER BY rn LIMIT 30
+
+  # A cross join pads neither side, so `val` stays constant and out of the sort key.
+  - explain: >-
+      SELECT v.val, o.id FROM (SELECT val FROM vip WHERE val = 10) v CROSS JOIN one o ORDER BY v.val, o.id
+    contains: ['SortExec: expr=[id@1 ASC NULLS LAST]', CrossJoinExec]
+
+  # The outer sort is finer than the one the partitions are merged by.
+  - query: SELECT grp, val, id FROM (SELECT grp, val, id FROM many ORDER BY grp LIMIT 100000) ORDER BY grp, val, id
+  - query: >-
+      SELECT grp, val, id FROM (
+        SELECT * FROM (
+          SELECT * FROM (SELECT grp, val, id FROM one ORDER BY grp, val, id LIMIT 1000)
+          UNION ALL SELECT * FROM (SELECT grp, val, id FROM many ORDER BY grp, val, id LIMIT 10000)
+        ) ORDER BY grp LIMIT 100000
+      ) ORDER BY grp, val, id
+
+  # The subquery skips its first rows before the outer query sorts the rest.
+  - query: SELECT id, grp, val FROM (SELECT id, grp, val FROM one ORDER BY id OFFSET 190) ORDER BY val, id
+  - query: SELECT id, grp, val FROM (SELECT id, grp, val FROM many ORDER BY id OFFSET 1990) ORDER BY val, id
+  - query: >-
+      SELECT id, val, row_number() OVER (ORDER BY val, id) AS rn
+      FROM (SELECT id, val FROM one ORDER BY id OFFSET 190) ORDER BY rn
+
+  # The subquery sorts by a column that it does not return.
+  - query: SELECT CAST(sum(val) AS BIGINT) AS s, count(*) AS n FROM (SELECT val FROM one ORDER BY id DESC OFFSET 190)
+  - query: SELECT grp, count(*) AS n FROM (SELECT grp FROM many ORDER BY id DESC OFFSET 1990) GROUP BY grp ORDER BY grp
+
+  # LIMIT n OFFSET m returns n rows when the outer query repeats the sort.
+  - query: SELECT id FROM (SELECT id, val FROM one ORDER BY id LIMIT 3 OFFSET 2) ORDER BY id
+    expect: { rows: [['3'], ['4'], ['5']] }
+  - query: SELECT id FROM (SELECT id, val FROM one ORDER BY id LIMIT 2 OFFSET 3) ORDER BY id
+    expect: { rows: [['4'], ['5']] }
+  - query: >-
+      SELECT id, rn FROM (
+        SELECT id, row_number() OVER (ORDER BY val, id) AS rn FROM many ORDER BY id LIMIT 3 OFFSET 2
+      ) ORDER BY id
+
+  # Duplicate keys restart the order of the other input for every row.
+  - query: >-
+      SELECT o.grp, v.id FROM (SELECT grp, id FROM vip ORDER BY grp, id LIMIT 1000) v
+      JOIN (SELECT grp, id FROM one ORDER BY grp LIMIT 1000) o ON o.grp = v.grp
+      ORDER BY o.grp, v.id
+  - query: >-
+      SELECT o.grp, v.id FROM (SELECT grp, id FROM vip ORDER BY grp, id LIMIT 1000) v
+      JOIN (SELECT grp, id FROM one ORDER BY grp LIMIT 1000) o ON o.grp = v.grp
+      ORDER BY o.grp, v.id LIMIT 15
+  # The second condition leaves some rows of a key without a match.
+  - query: >-
+      SELECT o.grp AS o_grp, v.grp AS v_grp FROM (SELECT grp, id FROM one ORDER BY grp LIMIT 1000) o
+      LEFT JOIN (SELECT grp, id FROM vip ORDER BY grp LIMIT 1000) v ON o.grp = v.grp AND o.id > v.id
+      ORDER BY o.grp, v.grp NULLS LAST
+  - query: >-
+      SELECT o.grp AS o_grp, v.grp AS v_grp FROM (SELECT grp, id FROM vip ORDER BY grp LIMIT 1000) v
+      RIGHT JOIN (SELECT grp, id FROM one ORDER BY grp LIMIT 1000) o ON o.grp = v.grp AND o.id > v.id
+      ORDER BY o.grp, v.grp NULLS LAST

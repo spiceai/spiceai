@@ -39,6 +39,7 @@ limitations under the License.
 //! periodically invokes the runner. The task is `Semaphore`-gated so a fleet of
 //! tables can't overwhelm the writer pool.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
@@ -469,6 +470,24 @@ impl CompactionTiers {
     pub(crate) const fn tiny_max_bytes(&self) -> u64 {
         self.small_max_bytes / 16
     }
+
+    /// The bytes one pass merges at most, in the Mid tier ([`mid_merge_len`])
+    /// and past the picker's candidate on an append-only table
+    /// ([`extend_candidate_to_bytes`]): four target files, 1 GiB at the default
+    /// 256 MiB target file size.
+    ///
+    /// What a pass costs grows with the bytes it rewrites: the time it holds
+    /// the table's one compaction pass, during which no other file of the
+    /// table merges, and the memory of what it builds for its output (a
+    /// secondary index holds an entry for every row it writes). A tier's file
+    /// count does not bound either: a busy table whose Small tier qualifies
+    /// again by the end of every pass reaches its Mid tier with many files in
+    /// it. Four target files still let a pass take hundreds of small files, so
+    /// a bulk load's backlog drains in few passes.
+    #[must_use]
+    pub(crate) const fn merge_bytes(&self) -> u64 {
+        self.target_file_size.saturating_mul(4)
+    }
 }
 
 /// Past [`CompactionTiers::tiny_max_bytes`], a file joins a Small-tier merge
@@ -553,6 +572,26 @@ fn small_merge_window<'a, P>(
     (window.len() >= 2).then(|| &files[window])
 }
 
+/// How many of `files`, Mid-tier files sorted smallest first, one merge takes:
+/// as many as hold at most [`CompactionTiers::merge_bytes`], and two at least,
+/// so a tier that qualifies always merges.
+///
+/// The files a pick leaves stay in the tier, which the next pass picks from
+/// again while it qualifies, so a backlog still drains: in passes of a bounded
+/// size, between which the Small tier's files can merge.
+fn mid_merge_len<P>(files: &[FileEntry<P>], tiers: &CompactionTiers) -> usize {
+    let budget = tiers.merge_bytes();
+    let mut total = 0_u64;
+    let within = files
+        .iter()
+        .take_while(|entry| {
+            total = total.saturating_add(entry.size_bytes);
+            total <= budget
+        })
+        .count();
+    within.max(2).min(files.len())
+}
+
 /// The files of one key a small-file pass can merge into fewer: in each tier,
 /// those one merge takes ([`key_merge_files`]). A table with no partition key
 /// is one key. A file of no tier, or alone in its tier, never merges, and a
@@ -610,8 +649,9 @@ pub(crate) struct CompactionPickerConfig {
     pub trigger_files: usize,
     /// Maximum number of file paths retained in the candidate for tracing and
     /// selection. When the candidate is a proper subset of the current snapshot
-    /// (key-delete, no protected snapshots, no sort columns) — or any candidate of
-    /// an append-only table (no primary key, no position deletes) —
+    /// (key-delete, no inferred sort columns, and no protected snapshots unless the
+    /// table commits compactions in place) — or any candidate of an append-only
+    /// table (no primary key, no position deletes) —
     /// `compact_current_snapshot_small_files` rewrites only those paths and
     /// hard-links the rest; otherwise the runner falls back to a full-snapshot
     /// rewrite.
@@ -1039,15 +1079,17 @@ fn pick_from_bucket<P: Clone>(
         Tier::Small => small_merge_window(bucket, cfg.pick_files(), &cfg.tiers)?,
         Tier::Mid => {
             // We only need the K smallest entries — `select_nth_unstable_by_key`
-            // runs in O(N) expected time vs O(N log N) for a full sort, and the
-            // candidate downstream consumers (path collection + byte sum) don't
-            // depend on ordering within the picked set. See `compaction_picker`
-            // bench.
+            // runs in O(N) expected time vs O(N log N) for a full sort. See the
+            // `compaction_picker` bench. Those K are then sorted, so the pick is
+            // the smallest of them that one merge takes ([`mid_merge_len`]).
             let max_pick = cfg.pick_files().min(bucket.len());
             if max_pick < bucket.len() {
                 let _ = bucket.select_nth_unstable_by_key(max_pick, |entry| entry.size_bytes);
             }
-            &bucket[..max_pick]
+            let smallest = &mut bucket[..max_pick];
+            smallest.sort_unstable_by_key(|entry| entry.size_bytes);
+            let len = mid_merge_len(smallest, &cfg.tiers);
+            &bucket[..len]
         }
     };
     let picked_bytes: u64 = picked.iter().map(|entry| entry.size_bytes).sum();
@@ -1200,6 +1242,113 @@ pub(crate) fn pick_append_only_candidates<P: Clone>(
             total_bytes: picked.iter().map(|entry| entry.size_bytes).sum(),
         })
     })
+}
+
+/// The Mid-tier files that merges wrote back with the rows and bytes they read.
+///
+/// The writer cuts a merge's rows, in their order, into files near the target
+/// size. A file whose rows come before its neighbours' and fill one such cut
+/// comes back as it was read, and where that cut is below the Mid tier's bound,
+/// every Mid merge would take it again for nothing. So after the first such
+/// merge the file sits out one pick, and after each further one in a row twice
+/// as many as before. Then it is offered again, since it may merge with files
+/// written meanwhile. The wait needs no upper limit: it is at most one pick longer
+/// than all the file's waits before it together, and scans read the file as ever.
+///
+/// Held in memory only: a process that opens the table merges such a file once
+/// more.
+#[derive(Debug, Default)]
+pub(crate) struct ReturnedFiles {
+    /// By file name. A file whose wait is over stays, for the length of its next.
+    files: HashMap<String, ReturnedFile>,
+    /// The Mid files listed for the last pick that took Mid files or counted
+    /// toward the waits.
+    listed: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReturnedFile {
+    /// How many merges in a row wrote the file back.
+    merges: u32,
+    /// How many picks it still sits out.
+    picks_left: u64,
+}
+
+impl ReturnedFiles {
+    /// Forget every file not in `mid`, the names of the snapshot's Mid files: one
+    /// merged or removed, and one a change of the target size moved to another tier.
+    pub(crate) fn retain(&mut self, mid: &HashSet<&str>) {
+        self.files.retain(|name, _| mid.contains(name.as_str()));
+    }
+
+    /// Forget the file `name`, so the next pick is offered it. Returns whether it
+    /// sat out picks.
+    pub(crate) fn forget(&mut self, name: &str) -> bool {
+        self.files
+            .remove(name)
+            .is_some_and(|file| file.picks_left > 0)
+    }
+
+    /// Whether the file sits out this pick.
+    #[must_use]
+    pub(crate) fn sits_out(&self, name: &str) -> bool {
+        self.files.get(name).is_some_and(|file| file.picks_left > 0)
+    }
+
+    /// Whether any file sits out this pick.
+    #[must_use]
+    pub(crate) fn any_sits_out(&self) -> bool {
+        self.files.values().any(|file| file.picks_left > 0)
+    }
+
+    /// Count a pick from a snapshot whose Mid files are `mid` toward the waits,
+    /// when it took Mid files (`took_mid`) or found nothing to merge though a Mid
+    /// file was written since the last pick that counted. Any other pick would
+    /// find the same files again, and a table without writes would go on merging
+    /// them. Returns whether a file's wait ended, so the next pick can differ.
+    pub(crate) fn count_pick(&mut self, mid: &HashSet<&str>, took_mid: bool) -> bool {
+        let written_since = || {
+            mid.iter()
+                .any(|name| !self.listed.contains(*name) && !self.files.contains_key(*name))
+        };
+        if !took_mid && (self.files.is_empty() || !written_since()) {
+            return false;
+        }
+        self.listed = mid.iter().map(|name| (*name).to_string()).collect();
+        let mut ended = false;
+        for file in self.files.values_mut().filter(|file| file.picks_left > 0) {
+            file.picks_left -= 1;
+            ended |= file.picks_left == 0;
+        }
+        ended
+    }
+
+    /// Record a committed merge of Mid files, whose pick
+    /// [`count_pick`](Self::count_pick) counted: each of `written`, the Mid files
+    /// it wrote, with the rows and bytes of one of `read` is that file written
+    /// back. Both are `(name, (rows, bytes))`.
+    pub(crate) fn record_merge<'a>(
+        &mut self,
+        read: impl IntoIterator<Item = (&'a str, (u64, i64))>,
+        written: impl IntoIterator<Item = (&'a str, (u64, i64))>,
+    ) {
+        let mut unmatched: HashMap<(u64, i64), Vec<u32>> = HashMap::new();
+        for (name, shape) in read {
+            let merges = self.files.remove(name).map_or(0, |file| file.merges);
+            unmatched.entry(shape).or_default().push(merges);
+        }
+        for (name, shape) in written {
+            if let Some(merges) = unmatched.get_mut(&shape).and_then(Vec::pop) {
+                self.files.insert(
+                    name.to_string(),
+                    ReturnedFile {
+                        merges: merges.saturating_add(1),
+                        picks_left: 1 << merges.min(63),
+                    },
+                );
+            }
+        }
+    }
 }
 
 /// How far [`extend_candidate_to_bytes`] extends a candidate.
@@ -2610,6 +2759,71 @@ mod tests {
         assert_eq!(candidate.total_bytes, expected_bytes);
     }
 
+    /// A busy table reaches its Mid tier with many files in it. One pass takes
+    /// the smallest of them that hold at most four target files of bytes, not
+    /// a full pick of files: 100..=108 MiB hold 936 MiB, and the 109 MiB file
+    /// would take the pass past 1 GiB.
+    #[test]
+    fn a_mid_pick_holds_at_most_four_target_files_of_bytes() {
+        const MIB: u64 = 1024 * 1024;
+        let cfg = default_cfg();
+        // Largest first, so the pick is by size and not by position.
+        let sizes: Vec<u64> = (100..=124).rev().map(|mib| mib * MIB).collect();
+        let candidate = pick_candidates(entries(&sizes), &cfg).expect("the Mid tier qualifies");
+        let mut picked = candidate.paths.clone();
+        picked.sort_unstable();
+        let expected: Vec<String> = (16..=24).map(|i| format!("file_{i:04}.vortex")).collect();
+        assert_eq!(
+            (candidate.tier, picked, candidate.total_bytes),
+            (Tier::Mid, expected, 936 * MIB)
+        );
+    }
+
+    /// Files that fill the budget to the byte are all taken, and the next is not.
+    #[test]
+    fn a_mid_pick_fills_its_byte_budget_exactly() {
+        const MIB: u64 = 1024 * 1024;
+        let cfg = default_cfg();
+        let candidate =
+            pick_candidates(entries(&[64 * MIB; 20]), &cfg).expect("the Mid tier qualifies");
+        assert_eq!(
+            (candidate.tier, candidate.paths.len(), candidate.total_bytes),
+            (Tier::Mid, 16, 1024 * MIB)
+        );
+    }
+
+    /// A pick still merges when two files alone are past the budget, which a
+    /// target under a file's size makes possible: a tier that qualifies merges.
+    #[test]
+    fn a_mid_pick_takes_two_files_whatever_the_budget() {
+        let tiers = CompactionTiers {
+            small_max_bytes: 10,
+            mid_max_bytes: 100,
+            target_file_size: 20,
+        };
+        let cfg = CompactionPickerConfig {
+            trigger_files: 2,
+            max_files_per_pick: 32,
+            max_merge_files: usize::MAX,
+            tiers,
+        };
+        let candidate =
+            pick_candidates(entries(&[90, 70, 60]), &cfg).expect("the Mid tier qualifies");
+        let mut picked = candidate.paths.clone();
+        picked.sort_unstable();
+        assert_eq!(
+            (candidate.tier, picked, candidate.total_bytes),
+            (
+                Tier::Mid,
+                vec![
+                    "file_0001.vortex".to_string(),
+                    "file_0002.vortex".to_string()
+                ],
+                130
+            )
+        );
+    }
+
     #[test]
     fn picker_promotes_to_mid_tier_when_small_tier_drained() {
         let cfg = default_cfg();
@@ -3522,5 +3736,100 @@ mod tests {
                 }
             }
         }
+    }
+
+    const MIB: i64 = 1024 * 1024;
+
+    fn mid(names: &[&'static str]) -> HashSet<&'static str> {
+        names.iter().copied().collect()
+    }
+
+    /// A file merges keep writing back sits out 1, 2 and then 4 picks, and is
+    /// offered to the pick after each wait. A merge that changes it ends the
+    /// count: written back again later, it sits out one pick.
+    #[test]
+    fn a_file_written_back_sits_out_twice_as_many_picks_each_time() {
+        let shape = (281, 124 * MIB);
+        let mut returned = ReturnedFiles::default();
+        let mut name = "w0";
+        for (next, picks) in [("w1", 1), ("w2", 2), ("w3", 4)] {
+            returned.record_merge([("a", (9, MIB)), (name, shape)], [(next, shape)]);
+            for left in (0..picks).rev() {
+                assert!(
+                    returned.sits_out(next),
+                    "{next} with {left} picks after this one"
+                );
+                assert_eq!(returned.count_pick(&mid(&[next, "b"]), true), left == 0);
+            }
+            assert!(
+                !returned.sits_out(next),
+                "{next} is offered after {picks} picks"
+            );
+            name = next;
+        }
+        returned.record_merge([("w3", shape)], [("changed", (281, 125 * MIB))]);
+        assert!(
+            !returned.any_sits_out(),
+            "a changed output is not a file written back"
+        );
+        returned.record_merge([("changed", shape)], [("w4", shape)]);
+        assert!(
+            returned.count_pick(&mid(&["w4"]), true),
+            "one pick, as the first time"
+        );
+    }
+
+    /// Each output stands for one input: two outputs with one input's rows and
+    /// bytes are not both that file.
+    #[test]
+    fn an_output_is_matched_to_one_input() {
+        let shape = (281, 124 * MIB);
+        let mut returned = ReturnedFiles::default();
+        returned.record_merge(
+            [("a", shape), ("b", (300, 70 * MIB))],
+            [("x", shape), ("y", shape), ("z", (300, 71 * MIB))],
+        );
+        let waiting = ["x", "y", "z"].map(|name| returned.sits_out(name));
+        assert_eq!(waiting, [true, false, false]);
+    }
+
+    /// A pick that finds nothing counts toward the waits only once for each time
+    /// Mid files were written, so a table without writes stops merging, and one
+    /// with writes offers the file again even if nothing else ever merges.
+    #[test]
+    fn only_new_files_end_a_wait_when_nothing_merges() {
+        let shape = (281, 124 * MIB);
+        let mut returned = ReturnedFiles::default();
+        assert!(!returned.count_pick(&mid(&["w", "b"]), true));
+        returned.record_merge([("w", shape)], [("w1", shape)]);
+        returned.record_merge([("w1", shape)], [("w2", shape)]);
+        for _ in 0..8 {
+            assert!(!returned.count_pick(&mid(&["w2", "b"]), false));
+        }
+        assert!(returned.sits_out("w2"), "no file was written since");
+        assert!(!returned.count_pick(&mid(&["w2", "b", "c"]), false));
+        assert!(!returned.count_pick(&mid(&["w2", "b", "c"]), false));
+        assert!(returned.sits_out("w2"), "one new file counts for one pick");
+        assert!(returned.count_pick(&mid(&["w2", "b", "c", "d"]), false));
+        assert!(!returned.sits_out("w2"));
+    }
+
+    /// Files the snapshot no longer holds as Mid files leave no entry behind.
+    #[test]
+    fn files_that_are_gone_are_forgotten() {
+        let names: Vec<String> = (0..1000).map(|i| format!("f{i}")).collect();
+        let files = || {
+            names
+                .iter()
+                .enumerate()
+                .map(|(rows, name)| (name.as_str(), (rows as u64, 100 * MIB)))
+        };
+        let mut returned = ReturnedFiles::default();
+        returned.record_merge(files(), files());
+        assert_eq!(returned.files.len(), 1000);
+        returned.retain(&mid(&["f7"]));
+        assert_eq!(returned.files.keys().collect::<Vec<_>>(), ["f7"]);
+        assert!(returned.forget("f7"));
+        assert!(returned.files.is_empty());
     }
 }

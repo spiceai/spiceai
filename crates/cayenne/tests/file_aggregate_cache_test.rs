@@ -227,7 +227,12 @@ fn schema() -> SchemaRef {
 /// `TIMESTAMP` literal text for `minutes` and `seconds` after `T0`.
 fn at(minutes: i64, seconds: i64) -> String {
     let total = minutes * 60 + seconds;
-    format!("2026-01-01 00:{:02}:{:02}", total / 60, total % 60)
+    format!(
+        "2026-01-01 {:02}:{:02}:{:02}",
+        total / 3600,
+        total % 3600 / 60,
+        total % 60
+    )
 }
 
 fn nanos(minutes: i64) -> i64 {
@@ -387,6 +392,15 @@ impl Fixture {
     }
 
     async fn with_config(fixture: &TestFixture, vortex_config: VortexConfig) -> TestResult<Self> {
+        Self::with_key(fixture, vortex_config, Vec::new()).await
+    }
+
+    /// A table whose primary key is `primary_key`; none when it is empty.
+    async fn with_key(
+        fixture: &TestFixture,
+        vortex_config: VortexConfig,
+        primary_key: Vec<String>,
+    ) -> TestResult<Self> {
         let name = "otel_logs";
         let table = Arc::new(
             fixture
@@ -397,7 +411,7 @@ impl Fixture {
                     CreateTableOptions {
                         table_name: name.to_string(),
                         schema: schema(),
-                        primary_key: vec![],
+                        primary_key,
                         on_conflict: None,
                         base_path: fixture.data_store.base_path(name),
                         partition_column: None,
@@ -1457,6 +1471,284 @@ async fn a_subset_compaction_keeps_the_cache_entries_of_the_files_it_carries(
     Ok(())
 }
 
+/// Rows of the file a subset compaction leaves where it is: 8,000 rows, which
+/// [`merge_config`] puts between the small and the settled sizes, spanning
+/// minutes 0 to 66:40.
+const UNPICKED_ROWS: i64 = 8_000;
+
+/// Rows of each of the four small files a compaction merges: 3:45 of rows, so
+/// the four together span minutes 66:40 to 81:40.
+const MERGED_FILE_ROWS: i64 = 450;
+/// Rows of one write the table keeps in memory: under `merge_config`'s `inline_max_rows`.
+const ROWS_IN_MEMORY: i64 = 60;
+
+/// Small below 256 KiB, settled from 1 MiB; a pass merges four small files.
+fn merge_config() -> VortexConfig {
+    VortexConfig {
+        target_vortex_file_size_mb: 1,
+        compaction_trigger_files: 4,
+        compaction_max_files_per_pick: 4,
+        inline_max_rows: 100,
+        compaction_background_interval_ms: 0,
+        dynamic_tuning: false,
+        ..VortexConfig::default()
+    }
+}
+
+impl Fixture {
+    /// A table, keyed by `primary_key` when that is not empty, of one file no
+    /// compaction picks and four small files, the only files inside the window
+    /// ending at the returned time, with every 15-minute statement's state of
+    /// each small file cached. No compaction runs until the returned guard is
+    /// dropped.
+    async fn with_cached_small_files(
+        fixture: &TestFixture,
+        primary_key: Vec<String>,
+    ) -> TestResult<(Self, String, tokio::sync::OwnedRwLockWriteGuard<()>)> {
+        let mut table = Self::with_key(fixture, merge_config(), primary_key).await?;
+        table.insert(noisy_rows(0..UNPICKED_ROWS)?).await?;
+        table.table.drain_in_flight_maintenance().await?;
+        let hold = table.table.hold_compaction().await;
+        for k in 0..4 {
+            let start = UNPICKED_ROWS + k * MERGED_FILE_ROWS;
+            table.insert(rows(start..start + MERGED_FILE_ROWS)?).await?;
+        }
+        // Window (66:40, 81:40]: the four small files and nothing else.
+        let now = at(81, 40);
+        let first = table.run(&now, "first run").await?;
+        let second = table.run(&now, "second run").await?;
+        let third = table.run(&now, "third run").await?;
+        assert_eq!(
+            (first.fills, second.fills, third.hits, third.fills),
+            (
+                4 * SMALL_STATEMENTS,
+                4 * (FIFTEEN_MINUTE_STATEMENTS - SMALL_STATEMENTS),
+                4 * FIFTEEN_MINUTE_STATEMENTS,
+                0
+            ),
+            "precondition: the first run fills the four small files for the small statements, the \
+             second for every other 15-minute statement, and the third answers them all from the \
+             cache: first {first:?}, second {second:?}, third {third:?}"
+        );
+        Ok((table, now, hold))
+    }
+
+    /// The rows the table holds in memory, not in a data file.
+    async fn rows_in_memory(&self, fixture: &TestFixture) -> TestResult<i64> {
+        let entries = fixture
+            .catalog
+            .get_inlined_data(self.table.table_id())
+            .await?;
+        Ok(entries.iter().map(|entry| entry.record_count).sum())
+    }
+
+    /// Runs small-file compaction until a subset pass has committed.
+    async fn merge_small_files(&self) -> TestResult {
+        for _ in 0..20 {
+            if self.table.last_small_file_compact_path()
+                == cayenne::LastSmallFileCompactPath::Subset
+            {
+                break;
+            }
+            self.table.maybe_compact_small_files().await?;
+        }
+        self.table.drain_in_flight_maintenance().await?;
+        assert_eq!(
+            self.table.last_small_file_compact_path(),
+            cayenne::LastSmallFileCompactPath::Subset,
+            "precondition: a subset compaction ran"
+        );
+        Ok(())
+    }
+}
+
+/// A compaction that merges small files writes their rows under a new name.
+/// The states the cache holds for the merged files, merged group by group, are
+/// that file's states, so the run after the compaction aggregates no data
+/// file again, and every answer still equals the oracle's.
+async fn a_compaction_hands_its_output_the_states_of_the_files_it_merged(
+    fixture: TestFixture,
+) -> TestResult {
+    let (table, now, hold) = Fixture::with_cached_small_files(&fixture, Vec::new()).await?;
+    let cached = table.cached_file_names();
+    let before = table.table.file_aggregate_cache_counters();
+    drop(hold);
+    table.merge_small_files().await?;
+    let carried = table.table.file_aggregate_cache_counters().carried - before.carried;
+
+    let after = table.run(&now, "after the compaction").await?;
+    let now_cached = table.cached_file_names();
+    let written = now_cached.difference(&cached).count();
+    // One entry for each 15-minute statement; the five-minute statement holds
+    // no state for the files its window's edge leaves out, so it has none.
+    assert_eq!(
+        (written, carried, after.hits, after.fills),
+        (1, FIFTEEN_MINUTE_STATEMENTS, FIFTEEN_MINUTE_STATEMENTS, 0),
+        "(files the compaction wrote, entries it handed them, hits, fills) on the run after the \
+         compaction: {after:?}, before {cached:?}, after {now_cached:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_compaction_hands_its_output_the_states_of_the_files_it_merged_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::Sqlite,
+        a_compaction_hands_its_output_the_states_of_the_files_it_merged,
+    )
+}
+
+#[test]
+fn a_compaction_hands_its_output_the_states_of_the_files_it_merged_object_native()
+-> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::ObjectNative,
+        a_compaction_hands_its_output_the_states_of_the_files_it_merged,
+    )
+}
+
+/// Rows the table still holds in memory stay there through a compaction: its
+/// output holds the merged files' rows and no others, so it is handed their
+/// states, and the run after it reads the rows in memory beside that file.
+/// Every answer still equals the oracle's.
+async fn a_compaction_beside_rows_in_memory_hands_its_output_the_merged_files_states(
+    fixture: TestFixture,
+) -> TestResult {
+    let (mut table, now, hold) = Fixture::with_cached_small_files(&fixture, Vec::new()).await?;
+    // Fewer rows than `inline_max_rows`, inside the window.
+    let first = UNPICKED_ROWS + 4 * MERGED_FILE_ROWS - 100;
+    table.insert(rows(first..first + ROWS_IN_MEMORY)?).await?;
+    let held_before = table.rows_in_memory(&fixture).await?;
+    table.run(&now, "with rows in memory").await?;
+    let before = table.table.file_aggregate_cache_counters();
+    drop(hold);
+    table.merge_small_files().await?;
+    let carried = table.table.file_aggregate_cache_counters().carried - before.carried;
+    let held_after = table.rows_in_memory(&fixture).await?;
+
+    let after = table.run(&now, "after the compaction").await?;
+    assert_eq!(
+        (held_before, held_after, carried, after.hits, after.fills),
+        (
+            ROWS_IN_MEMORY,
+            ROWS_IN_MEMORY,
+            FIFTEEN_MINUTE_STATEMENTS,
+            FIFTEEN_MINUTE_STATEMENTS,
+            0
+        ),
+        "(rows in memory before and after the compaction, entries it handed its output, hits, \
+         fills) on the run after the compaction: {after:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_compaction_beside_rows_in_memory_hands_its_output_the_merged_files_states_sqlite()
+-> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::Sqlite,
+        a_compaction_beside_rows_in_memory_hands_its_output_the_merged_files_states,
+    )
+}
+
+#[test]
+fn a_compaction_beside_rows_in_memory_hands_its_output_the_merged_files_states_object_native()
+-> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::ObjectNative,
+        a_compaction_beside_rows_in_memory_hands_its_output_the_merged_files_states,
+    )
+}
+
+/// A compaction that applies position deletes drops the deleted rows, so its
+/// output does not hold the rows the merged files' cached states describe: it
+/// is handed none, and the next run computes it.
+async fn a_compaction_that_drops_deleted_rows_hands_its_output_no_state(
+    fixture: TestFixture,
+) -> TestResult {
+    let (mut table, now, hold) = Fixture::with_cached_small_files(&fixture, Vec::new()).await?;
+    // DEBUG rows after minute 70: rows of the small files only. Deleted while
+    // no compaction runs, so the pass below is the one that meets the delete:
+    // a pass the delete overtook would give way to a full rewrite instead.
+    table.delete_debug_after(70).await?;
+    table.run(&now, "after the delete").await?;
+    let before = table.table.file_aggregate_cache_counters();
+    drop(hold);
+    table.merge_small_files().await?;
+    let carried = table.table.file_aggregate_cache_counters().carried - before.carried;
+
+    // Compared with the oracle before the counters are looked at: a state
+    // handed over here would count the deleted rows.
+    let after = table.run(&now, "after the compaction").await?;
+    assert_eq!(
+        (carried, after.hits, after.fills),
+        (0, 0, FIFTEEN_MINUTE_STATEMENTS),
+        "(entries the compaction handed its output, hits, fills) on the run after the \
+         compaction: {after:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_compaction_that_drops_deleted_rows_hands_its_output_no_state_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::Sqlite,
+        a_compaction_that_drops_deleted_rows_hands_its_output_no_state,
+    )
+}
+
+#[test]
+fn a_compaction_that_drops_deleted_rows_hands_its_output_no_state_object_native()
+-> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::ObjectNative,
+        a_compaction_that_drops_deleted_rows_hands_its_output_no_state,
+    )
+}
+
+/// A table with a primary key hides a deleted row behind a key deletion until
+/// a rewrite drops it. A compaction that runs beside one may drop rows of the
+/// files it merges, so it hands its output no state.
+async fn a_compaction_beside_a_key_deletion_hands_its_output_no_state(
+    fixture: TestFixture,
+) -> TestResult {
+    // Every row has its own timestamp.
+    let key = vec!["timestamp".to_string()];
+    let (mut table, now, hold) = Fixture::with_cached_small_files(&fixture, key).await?;
+    // DEBUG rows after minute 70: rows of the small files only. Deleted while
+    // no compaction runs, so the pass below is the one that meets the delete.
+    table.delete_debug_after(70).await?;
+    table.run(&now, "after the delete").await?;
+    let before = table.table.file_aggregate_cache_counters();
+    drop(hold);
+    table.merge_small_files().await?;
+    let carried = table.table.file_aggregate_cache_counters().carried - before.carried;
+
+    let after = table.run(&now, "after the compaction").await?;
+    assert_eq!(
+        carried, 0,
+        "entries the compaction handed its output; the run after it: {after:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_compaction_beside_a_key_deletion_hands_its_output_no_state_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::Sqlite,
+        a_compaction_beside_a_key_deletion_hands_its_output_no_state,
+    )
+}
+
+#[test]
+fn a_compaction_beside_a_key_deletion_hands_its_output_no_state_object_native() -> Result<(), String>
+{
+    common::run_with_backend_blocking(
+        BackendType::ObjectNative,
+        a_compaction_beside_a_key_deletion_hands_its_output_no_state,
+    )
+}
+
 #[cfg(unix)]
 #[test]
 fn a_subset_compaction_keeps_the_cache_entries_of_the_files_it_carries_sqlite() -> Result<(), String>
@@ -1648,6 +1940,83 @@ fn a_charts_file_states_answer_its_total_object_native() -> Result<(), String> {
     common::run_with_backend_blocking(
         BackendType::ObjectNative,
         a_charts_file_states_answer_its_total,
+    )
+}
+
+/// A compaction hands its output a chart's states like any other shape's, and a
+/// total takes them there as it does on any file: the merged buckets' counts
+/// still add up to the file's rows. So after the compaction neither the chart
+/// nor its total aggregates a data file, the total never having held a state of
+/// its own. Every answer is the oracle's.
+async fn a_total_takes_the_chart_states_a_compaction_handed_its_output(
+    fixture: TestFixture,
+) -> TestResult {
+    let (table, now, hold) = Fixture::with_cached_small_files(&fixture, Vec::new()).await?;
+    let oracle = table.oracle()?;
+    // A filter no statement of the fixture uses, so only this chart counts its
+    // rows.
+    let filter = "service_name = 'cart'";
+    let (chart, total) = (chart(MINUTE, "count(*)", filter, &now), total(filter, &now));
+    assert_ne!(
+        rendered(&oracle, &total).await?,
+        vec![vec!["0".to_string()]],
+        "precondition: the window holds rows the filter keeps"
+    );
+    for (label, sql, expected) in [
+        (
+            "the chart's first run keeps the four small files' states",
+            &chart,
+            (4, 4, 0),
+        ),
+        (
+            "its second run, after which a compaction hands them on",
+            &chart,
+            (0, 0, 4),
+        ),
+        ("the total takes them", &total, (0, 0, 4)),
+    ] {
+        let counts = counted_run(&table.table, &table.ctx, &oracle, label, sql).await?;
+        assert_eq!(counts, expected, "{label}: {sql}");
+    }
+
+    let before = table.table.file_aggregate_cache_counters();
+    drop(hold);
+    table.merge_small_files().await?;
+    let carried = table.table.file_aggregate_cache_counters().carried - before.carried;
+    assert_eq!(
+        carried,
+        FIFTEEN_MINUTE_STATEMENTS + 1,
+        "the compaction's output is handed the states of the fixture's statements and of the \
+         chart, and none for the total, which holds none"
+    );
+    for (label, sql) in [
+        ("the total after the compaction", &total),
+        ("the chart after the compaction", &chart),
+    ] {
+        let counts = counted_run(&table.table, &table.ctx, &oracle, label, sql).await?;
+        assert_eq!(
+            counts,
+            (0, 0, 1),
+            "{label} answers the one file the compaction wrote from the state it was handed: {sql}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_total_takes_the_chart_states_a_compaction_handed_its_output_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::Sqlite,
+        a_total_takes_the_chart_states_a_compaction_handed_its_output,
+    )
+}
+
+#[test]
+fn a_total_takes_the_chart_states_a_compaction_handed_its_output_object_native()
+-> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::ObjectNative,
+        a_total_takes_the_chart_states_a_compaction_handed_its_output,
     )
 }
 

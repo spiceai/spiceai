@@ -21,10 +21,10 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use app::AppBuilder;
@@ -57,10 +57,16 @@ use crate::{
 /// It can also be slow (building its connector waits `build_delay_ms` first, and every
 /// `read_provider` waits `read_delay_ms`; with [`Self::read_lazily`], every scan waits
 /// `scan_delay_ms`), counts every build, read and lazy scan it is asked for, and can
-/// report a primary key on `id`, the way `DynamoDB` reports its key schema.
+/// report a primary key on `id`, the way `DynamoDB` reports its key schema. It records
+/// when it refused each connection, and with [`Self::come_up_after_the_next_attempt`]
+/// it refuses one more attempt and then answers.
 pub(crate) struct UnreachableSource {
     pub(crate) prefix: &'static str,
     up: AtomicBool,
+    /// When nonzero, attempts after this one (counted by `connect_attempts`) find the
+    /// source up.
+    up_after_attempt: AtomicUsize,
+    refusals: Mutex<Vec<Instant>>,
     refuse_reads: AtomicBool,
     connect_attempts: AtomicUsize,
     value: AtomicUsize,
@@ -68,6 +74,8 @@ pub(crate) struct UnreachableSource {
     build_delay_ms: AtomicU64,
     builds: AtomicUsize,
     reads: AtomicUsize,
+    /// The reads that returned a provider.
+    provided: AtomicUsize,
     primary_key: AtomicBool,
     extra_column: AtomicBool,
     reject_credentials: AtomicBool,
@@ -84,6 +92,8 @@ impl UnreachableSource {
         Arc::new(Self {
             prefix,
             up: AtomicBool::new(false),
+            up_after_attempt: AtomicUsize::new(0),
+            refusals: Mutex::new(Vec::new()),
             refuse_reads: AtomicBool::new(false),
             connect_attempts: AtomicUsize::new(0),
             value: AtomicUsize::new(value),
@@ -91,6 +101,7 @@ impl UnreachableSource {
             build_delay_ms: AtomicU64::new(0),
             builds: AtomicUsize::new(0),
             reads: AtomicUsize::new(0),
+            provided: AtomicUsize::new(0),
             primary_key: AtomicBool::new(false),
             extra_column: AtomicBool::new(false),
             reject_credentials: AtomicBool::new(false),
@@ -110,7 +121,7 @@ impl UnreachableSource {
     /// Counts an attempt to reach the source, and fails it while the source is down,
     /// or with rejected credentials while it rejects them.
     fn attempt(&self, connector_component: ConnectorComponent) -> Result<(), DataConnectorError> {
-        self.connect_attempts.fetch_add(1, Ordering::SeqCst);
+        let attempt = self.connect_attempts.fetch_add(1, Ordering::SeqCst) + 1;
         if self.reject_credentials.load(Ordering::SeqCst) {
             return Err(
                 DataConnectorError::UnableToConnectInvalidUsernameOrPassword {
@@ -119,9 +130,14 @@ impl UnreachableSource {
                 },
             );
         }
-        if self.up.load(Ordering::SeqCst) {
+        let up_after_attempt = self.up_after_attempt.load(Ordering::SeqCst);
+        if self.up.load(Ordering::SeqCst) || (up_after_attempt != 0 && attempt > up_after_attempt) {
             return Ok(());
         }
+        self.refusals
+            .lock()
+            .expect("the refusal times lock is not poisoned")
+            .push(Instant::now());
         Err(DataConnectorError::UnableToConnectInvalidHostOrPort {
             dataconnector: self.prefix.to_string(),
             connector_component,
@@ -136,6 +152,21 @@ impl UnreachableSource {
 
     pub(crate) fn take_down(&self) {
         self.up.store(false, Ordering::SeqCst);
+        self.up_after_attempt.store(0, Ordering::SeqCst);
+    }
+
+    /// Refuses the next attempt to connect, and answers every attempt after it.
+    fn come_up_after_the_next_attempt(&self) {
+        self.up_after_attempt
+            .store(self.connect_attempts() + 1, Ordering::SeqCst);
+    }
+
+    /// When the source refused each connection, oldest first.
+    fn refusals(&self) -> Vec<Instant> {
+        self.refusals
+            .lock()
+            .expect("the refusal times lock is not poisoned")
+            .clone()
     }
 
     pub(crate) fn set_value(&self, value: usize) {
@@ -176,6 +207,10 @@ impl UnreachableSource {
     /// How many times the source was read (counted as each read starts).
     fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
+    }
+
+    fn provided(&self) -> usize {
+        self.provided.load(Ordering::SeqCst)
     }
 
     /// Rejects every connection with invalid credentials, a configuration error.
@@ -354,6 +389,7 @@ impl DataConnector for UnreachableSourceConnector {
             self.source.attempt(ConnectorComponent::from(dataset))?;
         }
         if self.source.dynamic_reads.load(Ordering::SeqCst) {
+            self.source.provided.fetch_add(1, Ordering::SeqCst);
             return Ok(Arc::new(DynamicSourceTable {
                 source: Arc::clone(&self.source),
                 schema: self.source.schema(),
@@ -367,6 +403,7 @@ impl DataConnector for UnreachableSourceConnector {
                     connector_component: ConnectorComponent::from(dataset),
                     source: Box::new(source),
                 })?;
+        self.source.provided.fetch_add(1, Ordering::SeqCst);
         Ok(Arc::new(table))
     }
 }
@@ -395,8 +432,10 @@ impl DataConnectorFactory for UnreachableSourceFactory {
         _context: &'a dyn ConnectorContext,
     ) -> Pin<Box<dyn Future<Output = NewDataConnectorResult> + Send + 'a>> {
         Box::pin(async move {
-            self.source.builds.fetch_add(1, Ordering::SeqCst);
+            // The delay is read before the build is counted, so a test that sees the
+            // count go up can change the delay for the builds after this one.
             let delay = self.source.build_delay_ms.load(Ordering::SeqCst);
+            self.source.builds.fetch_add(1, Ordering::SeqCst);
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
@@ -638,7 +677,7 @@ async fn a_dataset_changed_while_its_source_is_down_loads_once_the_source_is_rea
         dataset.acceleration = Some(spicepod::acceleration::Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: spicepod::acceleration::Mode::Memory,
+            mode: Some(spicepod::acceleration::Mode::Memory),
             refresh_check_interval: Some(refresh_check_interval.to_string()),
             ..Default::default()
         });
@@ -698,7 +737,7 @@ async fn a_refresh_cron_removed_during_the_initial_load_stays_removed() -> Resul
         dataset.acceleration = Some(spicepod::acceleration::Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: spicepod::acceleration::Mode::Memory,
+            mode: Some(spicepod::acceleration::Mode::Memory),
             refresh_cron: refresh_cron.map(str::to_string),
             ..Default::default()
         });
@@ -808,7 +847,7 @@ mod served_from_acceleration {
         dataset.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: Mode::File,
+            mode: Some(Mode::File),
             refresh_mode: Some(RefreshMode::Full),
             refresh_check_interval: Some("1s".to_string()),
             params: Some(cayenne_params(data_dir)),
@@ -1227,6 +1266,194 @@ mod served_from_acceleration {
         Ok(())
     }
 
+    /// Polls `condition` every 5 ms, for timing-sensitive waits that the 100 ms poll of
+    /// `wait_until_true` would overshoot. Returns whether it held within `within`.
+    async fn poll_until(within: Duration, condition: impl Fn() -> bool) -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < within {
+            if condition() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        condition()
+    }
+
+    /// `on_zero_results: use_source` right after the source comes back: once the
+    /// background task has read the source, a fallback answers from it. Here that read
+    /// lands under a second after the task's previous attempt was refused, and nothing
+    /// else takes the provider it produced (no refresh is due), so a fallback that
+    /// answered with the refusal until a second had passed fails this test.
+    #[tokio::test]
+    async fn a_zero_results_fallback_reads_the_source_once_it_is_reached()
+    -> Result<(), anyhow::Error> {
+        let _tracing = init_tracing(Some("integration=debug,info"));
+        let fixture = Fixture::new("fallback-after-recovery").await?;
+        let source = &fixture.source;
+        // The acceleration keeps rows 1 and 2; row 3 is only in the source. A refresh is
+        // checked for only hourly, so none is due after the restart.
+        let spec = || {
+            let mut dataset =
+                with_refresh_check_interval(fixture.dataset(ReadyState::OnLoad), "1h");
+            if let Some(acceleration) = dataset.acceleration.as_mut() {
+                acceleration.refresh_sql = Some("SELECT * FROM orders WHERE id < 3".to_string());
+                acceleration.on_zero_results = spicepod::acceleration::ZeroResultsAction::UseSource;
+            }
+            dataset
+        };
+
+        source.bring_up();
+        let (rt, loader) = start(spec()).await;
+        let seeded = wait_until_true(Duration::from_secs(30), || async {
+            sum_and_count(&rt).await == Some((2, 2))
+                && dataset_status(&rt, "orders") == Some(ComponentStatus::Ready)
+        })
+        .await;
+        let observed = sum_and_count(&rt).await;
+        // A restart schedules its first refresh from the checkpoint: its time and
+        // refresh SQL put it an hour after the seed. Without them it would refresh at
+        // once, and that refresh would wait for the source's provider and take it.
+        let checkpoint = open_checkpoint(&rt, spec()).await?;
+        let checkpointed = wait_until_true(Duration::from_secs(10), || async {
+            checkpoint.get_schema().await.ok().flatten().is_some()
+                && checkpoint
+                    .last_checkpoint_time()
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                && checkpoint.get_refresh_sql().await.ok().flatten().is_some()
+        })
+        .await;
+        stop(rt, loader).await;
+        anyhow::ensure!(seeded, "seeding the acceleration, got {observed:?}");
+        anyhow::ensure!(
+            checkpointed,
+            "the seed must checkpoint its schema, time and refresh SQL"
+        );
+
+        let (rt, loader) = restart_with_source_down(source, spec()).await;
+        let outcome = fallback_right_after_the_source_is_reached(&rt, source).await;
+        stop(rt, loader).await;
+        outcome
+    }
+
+    /// Has the background task's attempt to reach the source refused, and the attempt it
+    /// starts at once after it read the source, then sends a fallback as soon as that
+    /// read has returned, under a second after the refusal.
+    async fn fallback_right_after_the_source_is_reached(
+        rt: &Arc<Runtime>,
+        source: &Arc<UnreachableSource>,
+    ) -> Result<(), anyhow::Error> {
+        anyhow::ensure!(
+            wait_until_true(Duration::from_secs(10), || async {
+                sum_and_count(rt).await == Some((2, 2))
+            })
+            .await,
+            "queries must be answered from the existing acceleration, got {:?}",
+            sum_and_count(rt).await
+        );
+
+        // The background task retries on a Fibonacci backoff (1, 2, 3, 5 s, ... ± 30%).
+        // Two refusals 3.5 s or more apart put it at the 3 s step or later, so its next
+        // attempt of its own comes 3.5 s or more after the last refusal. Starting 1.1 to
+        // 2 s after that refusal, no attempt of its own runs during the setup, and the
+        // refusal is too old for the first fallback to answer with it.
+        let settled = wait_until_true(Duration::from_secs(60), || async {
+            let refusals = source.refusals();
+            let [.., before, last] = refusals.as_slice() else {
+                return false;
+            };
+            last.duration_since(*before) >= Duration::from_millis(3500)
+                && (Duration::from_millis(1100)..Duration::from_secs(2)).contains(&last.elapsed())
+                && source.builds() == source.connect_attempts()
+        })
+        .await;
+        anyhow::ensure!(
+            settled,
+            "the background task must settle into a backoff of 3 s or more, refused {} times",
+            source.refusals().len()
+        );
+        // No refresh is due within the test, so nothing waits for the source's provider.
+        let (_, next_refresh) = freshness(rt).await;
+        anyhow::ensure!(
+            next_refresh.is_some_and(|next| next > chrono::Utc::now() + Duration::from_mins(30)),
+            "the next refresh must be due well after the test, got {next_refresh:?}"
+        );
+
+        // The attempt the first fallback asks for is refused after 3 s, ample time for a
+        // second fallback to ask for another attempt while it runs. The background task
+        // starts that one as soon as the first is refused, and it reads the source.
+        source.set_build_delay(Duration::from_secs(3));
+        source.come_up_after_the_next_attempt();
+        let provided = source.provided();
+        let builds = source.builds();
+        let refused = source.refusals().len();
+
+        let fallback = || {
+            let rt = Arc::clone(rt);
+            tokio::spawn(async move { value_of(&rt, 3).await })
+        };
+        let first = fallback();
+        anyhow::ensure!(
+            poll_until(Duration::from_secs(10), || source.builds() > builds).await,
+            "the first fallback must ask the background task for an attempt"
+        );
+        // That attempt has taken its 3 s delay; the attempt after it is quick.
+        source.set_build_delay(Duration::from_millis(100));
+        let second = fallback();
+
+        for (name, fallback) in [("first", first), ("second", second)] {
+            let answer = tokio::time::timeout(Duration::from_secs(30), fallback)
+                .await
+                .map_err(|_| anyhow::anyhow!("the {name} fallback must answer"))?
+                .map_err(|error| anyhow::anyhow!("the {name} fallback panicked: {error}"))?;
+            anyhow::ensure!(
+                answer.as_ref().is_err_and(|error| {
+                    error.contains("on_zero_results: use_source")
+                        && error.contains("127.0.0.1:5432")
+                }),
+                "the {name} fallback must fail with the refused attempt's cause, got {answer:?}"
+            );
+        }
+        let refusals = source.refusals();
+        anyhow::ensure!(
+            refusals.len() == refused + 1,
+            "exactly the attempt the fallbacks asked for is refused, got {} refusals",
+            refusals.len() - refused
+        );
+        let refused_at = *refusals
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("the source refused an attempt"))?;
+        let window_end = refused_at + Duration::from_secs(1);
+
+        anyhow::ensure!(
+            poll_until(
+                window_end.saturating_duration_since(std::time::Instant::now()),
+                || source.provided() > provided
+            )
+            .await,
+            "the background task must read the source at once after the refusal, because the second fallback asked for another attempt; it read it {} times within a second",
+            source.provided() - provided
+        );
+
+        // The task has the source's provider. It publishes it as soon as the read
+        // returns, with nothing to wait for in between, so the next fallback answers
+        // from the source, and exactly.
+        let answer = value_of(rt, 3).await;
+        let answered_after = refused_at.elapsed();
+        eprintln!("the fallback answered {answered_after:?} after the refusal: {answer:?}");
+        anyhow::ensure!(
+            answer == Ok(vec![2]),
+            "once the background task has read the source, a fallback must answer from it, even under a second after a refused attempt: got {answer:?} {answered_after:?} after the refusal"
+        );
+        anyhow::ensure!(
+            answered_after < Duration::from_secs(1),
+            "the fallback answered from the source {answered_after:?} after the refusal, too late to show that it does within a second of one"
+        );
+        Ok(())
+    }
+
     /// `orders_view` reading `orders` with `sql`, accelerated in `Cayenne` under
     /// `data_dir` and refreshed every second.
     fn accelerated_orders_view(data_dir: &Path, sql: &str) -> View {
@@ -1235,7 +1462,7 @@ mod served_from_acceleration {
         view.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: Mode::File,
+            mode: Some(Mode::File),
             refresh_check_interval: Some("1s".to_string()),
             params: Some(cayenne_params(data_dir)),
             ..Default::default()
@@ -1431,7 +1658,7 @@ mod served_from_acceleration {
             orders.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 ..Default::default()
             });
             AppBuilder::new("source_unavailable")
@@ -2149,7 +2376,7 @@ mod served_from_acceleration {
         child.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: spicepod::acceleration::Mode::Memory,
+            mode: Some(spicepod::acceleration::Mode::Memory),
             refresh_mode: Some(RefreshMode::Full),
             refresh_check_interval: child_interval.map(str::to_string),
             refresh_jitter_enabled: false,
@@ -2281,7 +2508,7 @@ mod served_from_acceleration {
                 dataset.acceleration = Some(Acceleration {
                     enabled: true,
                     engine: Some("cayenne".to_string()),
-                    mode: spicepod::acceleration::Mode::Memory,
+                    mode: Some(spicepod::acceleration::Mode::Memory),
                     refresh_check_interval: Some("1h".to_string()),
                     ..Acceleration::default()
                 });

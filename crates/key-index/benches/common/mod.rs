@@ -33,6 +33,11 @@ pub static REQUESTED: AtomicIsize = AtomicIsize::new(0);
 /// where the platform reports it; otherwise the requested bytes.
 pub static HEAP: AtomicIsize = AtomicIsize::new(0);
 
+/// The most `HEAP` has been since [`reset_peak`]. A reallocation that moves
+/// its block counts both blocks, as an allocator that copies holds them
+/// until the copy is done.
+pub static PEAK: AtomicIsize = AtomicIsize::new(0);
+
 #[cfg(target_os = "macos")]
 fn usable(ptr: *mut u8, _requested: usize) -> isize {
     unsafe extern "C" {
@@ -57,7 +62,11 @@ unsafe impl GlobalAlloc for Counting {
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
             REQUESTED.fetch_add(layout.size().cast_signed(), Ordering::Relaxed);
-            HEAP.fetch_add(usable(ptr, layout.size()), Ordering::Relaxed);
+            let usable = usable(ptr, layout.size());
+            PEAK.fetch_max(
+                HEAP.fetch_add(usable, Ordering::Relaxed) + usable,
+                Ordering::Relaxed,
+            );
         }
         ptr
     }
@@ -66,7 +75,11 @@ unsafe impl GlobalAlloc for Counting {
         let ptr = unsafe { System.alloc_zeroed(layout) };
         if !ptr.is_null() {
             REQUESTED.fetch_add(layout.size().cast_signed(), Ordering::Relaxed);
-            HEAP.fetch_add(usable(ptr, layout.size()), Ordering::Relaxed);
+            let usable = usable(ptr, layout.size());
+            PEAK.fetch_max(
+                HEAP.fetch_add(usable, Ordering::Relaxed) + usable,
+                Ordering::Relaxed,
+            );
         }
         ptr
     }
@@ -85,10 +98,25 @@ unsafe impl GlobalAlloc for Counting {
                 new_size.cast_signed() - layout.size().cast_signed(),
                 Ordering::Relaxed,
             );
-            HEAP.fetch_add(usable(new, new_size) - old, Ordering::Relaxed);
+            let now = usable(new, new_size);
+            let before = HEAP.fetch_add(now - old, Ordering::Relaxed);
+            let both = if new == ptr { 0 } else { old };
+            PEAK.fetch_max(before - old + now + both, Ordering::Relaxed);
         }
         new
     }
+}
+
+/// Starts a new peak at the heap bytes now, and returns them.
+pub fn reset_peak() -> isize {
+    let now = HEAP.load(Ordering::Relaxed);
+    PEAK.store(now, Ordering::Relaxed);
+    now
+}
+
+/// The most heap bytes since [`reset_peak`].
+pub fn peak() -> isize {
+    PEAK.load(Ordering::Relaxed)
 }
 
 /// `(requested, heap)` bytes now.

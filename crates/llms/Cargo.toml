@@ -31,6 +31,7 @@ chunking = { path = "../chunking" }
 futures = { workspace = true }
 google-genai = { path = "../google-genai" }
 governor.workspace = true
+half = { version = "2", optional = true }
 
 huggingface-hub = { path = "../huggingface-hub" }
 http.workspace = true
@@ -57,9 +58,13 @@ tracing.workspace = true
 tracing-futures.workspace = true
 util = { path = "../util", features = ["datafusion"] }
 
-mistralrs = { git = "https://github.com/spiceai/mistral.rs", rev = "aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0", optional = true } # branch: spiceai (spiceai/mistral.rs#59: Gemma and Gemma 2 tie lm_head to the embeddings; on #58, Mistral [THINK] reasoning, and #55, which includes #52, #53, #54)
-mistralrs-core = { git = "https://github.com/spiceai/mistral.rs", rev = "aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0", package = "mistralrs-core", optional = true } # branch: spiceai (spiceai/mistral.rs#59: Gemma and Gemma 2 tie lm_head to the embeddings; on #58, Mistral [THINK] reasoning, and #55, which includes #52, #53, #54)
+mistralrs = { git = "https://github.com/spiceai/mistral.rs", rev = "6beceecdbb0e787eaf92f423040fb9ca9ea029ae", optional = true } # branch: spiceai (spiceai/mistral.rs#62: sysinfo 0.38.4, and #61, the MXFP4 expert gather's shared input row; on #59, Gemma and Gemma 2 tie lm_head to the embeddings; on #58, Mistral [THINK] reasoning, and #55, which includes #52, #53, #54)
+mistralrs-core = { git = "https://github.com/spiceai/mistral.rs", rev = "6beceecdbb0e787eaf92f423040fb9ca9ea029ae", package = "mistralrs-core", optional = true } # branch: spiceai (spiceai/mistral.rs#62: sysinfo 0.38.4, and #61, the MXFP4 expert gather's shared input row; on #59, Gemma and Gemma 2 tie lm_head to the embeddings; on #58, Mistral [THINK] reasoning, and #55, which includes #52, #53, #54)
 rand.workspace = true
+
+candle-core = { workspace = true, optional = true }
+candle-nn = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
 
 tei_backend = { package = "text-embeddings-backend", git = "https://github.com/spiceai/text-embeddings-inference.git", optional = true, rev = "ac4e457936bc11c9b4fee453f2be33133d3146d8", features = [
     "candle",
@@ -100,7 +105,7 @@ yaml = { path = "../yaml" }
 
 # Integration tests are modules of `integration` (`tests/integration.rs`);
 # `model2vec_hf_cache` is compiled only with `local_embed`, which `llms::model2vec`
-# needs, and `safetensors_hf_cache` and `gguf_hf_cache` only with `local_llm`, which
+# needs, and `ggml`, `safetensors_hf_cache` and `gguf_hf_cache` only with `local_llm`, which
 # `llms::chat::hf_files` needs.
 [[test]]
 name = "integration"
@@ -135,13 +140,16 @@ distributed = [
     "mistralrs/ring",
 ]
 local_embed = [
+    "dep:candle-core",
+    "dep:candle-nn",
+    "dep:rayon",
     "dep:tei_backend",
     "dep:tei_backend_core",
     "dep:tei_candle",
     "dep:tei_core",
     "dep:model2vec-rs",
 ]
-local_llm = ["dep:mistralrs", "dep:mistralrs-core"]
+local_llm = ["dep:mistralrs", "dep:mistralrs-core", "dep:half"]
 metal = [
     "tei_backend/metal",
     "tei_candle/metal",

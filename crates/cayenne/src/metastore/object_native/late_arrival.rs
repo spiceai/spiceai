@@ -165,7 +165,7 @@ impl LateArrivalFollower {
         anchor: Option<Arc<str>>,
         dataset: &str,
         location: ReplicatedLocation,
-    ) -> CatalogResult<(Self, DatasetState, OpenSummary)> {
+    ) -> CatalogResult<(Self, (DatasetState, u64), OpenSummary)> {
         let (reader, opened) = Reader::open_with_late_arrival(Arc::clone(&store), prefix.clone())
             .await
             .map_err(|error| match error {
@@ -232,7 +232,8 @@ impl LateArrivalFollower {
                     waiting_warning: None,
                 }),
             },
-            state,
+            // The commit queries are served at: none until the first ready one.
+            (state, served),
             summary,
         ))
     }
@@ -448,7 +449,7 @@ impl LateArrivalFollower {
         let _publish = self.publication.write().await;
         let mut inner = domain.inner.take().await;
         let switched_at = now();
-        inner.adopt_arrived_version(target.commit.state, committed_ms);
+        inner.adopt_arrived_version(target.commit.state, target.commit.number, committed_ms);
         drop(inner);
         let was_ready = self.ready.swap(true, Ordering::Release);
         if !was_ready {
@@ -734,7 +735,8 @@ mod tests {
     async fn referenced_objects_are_exactly_the_objects_in_the_commit() {
         use super::{DatasetState, DatasetStateReader, Reader, referenced_objects, replay};
         use proto::{
-            AddDeleteFiles, DvEntry, IndexRun, InlinedData, ObjRef, SetPkIndex, SetSchema,
+            AddDeleteFiles, DELETION_OBJECT_FORMAT, DvEntry, IndexRun, InlinedData, ObjRef,
+            SetPkIndex, SetSchema,
         };
 
         let (store, prefix, mut writer) = new_log().await;
@@ -751,11 +753,13 @@ mod tests {
                         DvEntry {
                             id: "object-delete".into(),
                             path: format!("{DATA_PATH}/initial/deletions/vector.arrow"),
+                            format: DELETION_OBJECT_FORMAT.into(),
                             ..Default::default()
                         },
                         DvEntry {
                             id: "relative-delete".into(),
                             path: "deletions/cross-snapshot.arrow".into(),
+                            format: DELETION_OBJECT_FORMAT.into(),
                             relative: true,
                             ..Default::default()
                         },
@@ -914,6 +918,69 @@ mod tests {
         assert_eq!(copy.lag_at(switched_at + 10_000), Duration::from_secs(4));
         let followed = domain.inner.take().await.followed(0);
         assert_eq!(followed.timed_revision, Some((1, now - 3_000)));
+    }
+
+    /// A copy serves the commit of the version it switched to, the writer's
+    /// head commit once every file arrived, and keeps the commit of the
+    /// version it serves while a later one waits for its files.
+    #[tokio::test]
+    async fn a_copy_serves_the_commit_of_the_version_it_switched_to() {
+        let (store, prefix, mut writer) = new_log().await;
+        let now = 1_800_000_000_000;
+        commit(&mut writer, now - 14_000, vec![create_table()]).await;
+        let created = writer.state().head.commit;
+        let domain = open_domain(Arc::clone(&store), prefix).await;
+        let copy = copy(&domain);
+        assert!(copy.ready());
+        let served = || async { domain.read().await.expect("the served version").commit };
+        assert_eq!(served().await, created, "the opened version");
+
+        commit(
+            &mut writer,
+            now - 13_000,
+            vec![add_data_file("first.vortex")],
+        )
+        .await;
+        commit(
+            &mut writer,
+            now - 3_000,
+            vec![add_data_file("second.vortex")],
+        )
+        .await;
+        assert_eq!(
+            writer.state().head.commit,
+            created + 2,
+            "premise: two commits"
+        );
+        store
+            .put(&data_file_key("second.vortex"), "file".into())
+            .await
+            .expect("deliver the second commit's file");
+        assert_eq!(
+            copy.advance(&domain, 0, || now)
+                .await
+                .expect("wait for the first commit's file")
+                .revision,
+            0
+        );
+        assert_eq!(
+            served().await,
+            created,
+            "a version waiting for its files is not served"
+        );
+
+        store
+            .put(&data_file_key("first.vortex"), "file".into())
+            .await
+            .expect("deliver the first commit's file");
+        assert_eq!(
+            copy.advance(&domain, 0, || now + 1_000)
+                .await
+                .expect("serve both commits in one switch")
+                .revision,
+            1
+        );
+        assert_eq!(served().await, writer.state().head.commit);
     }
 
     fn add_data_file(name: &str) -> Action {
@@ -1089,8 +1156,11 @@ mod tests {
     async fn head_before_log_record_grows_lag_and_warns_once() {
         use futures::TryStreamExt;
 
+        // The record's payload stays out of the head, as one above the head's
+        // bound does, so the copy reads the record only once its object arrives.
         let (writer_store, prefix, mut writer) = new_log_with_config(HeadLogConfig {
             spill_above_bytes: 1,
+            newest_payload_max_bytes: 0,
             ..HeadLogConfig::default()
         })
         .await;

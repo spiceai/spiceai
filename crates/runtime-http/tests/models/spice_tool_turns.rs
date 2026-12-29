@@ -230,10 +230,13 @@ struct Round {
     cached_tokens: u64,
 }
 
-/// One turn: the text of the answer that the client got, and the requests that Spice sent the
-/// provider for it.
+/// One turn: the answer that the client got, and the requests that Spice sent the provider for it.
 struct Turn {
+    /// The text of the answer.
     answer: String,
+    /// The whole answer. On the Responses API, it shows what the model did in place of a call that
+    /// a test expects.
+    answer_items: Vec<Value>,
     rounds: Vec<Round>,
 }
 
@@ -275,6 +278,7 @@ impl Conversation {
             .await?;
         let turn_1 = Turn {
             answer,
+            answer_items: answer_items.clone(),
             rounds: spice.rounds(api, start).await?,
         };
 
@@ -282,11 +286,12 @@ impl Conversation {
         history.extend(answer_items);
         history.push(json!({ "role": "user", "content": FOLLOW_UP }));
         let start = SystemTime::now();
-        let (answer, _) = api
+        let (answer, answer_items) = api
             .send(&spice.client, &history, &prompt_cache_key, stream)
             .await?;
         let turn_2 = Turn {
             answer,
+            answer_items,
             rounds: spice.rounds(api, start).await?,
         };
 
@@ -308,13 +313,19 @@ impl Conversation {
         let [turn_1, _] = &self.turns;
         assert!(
             turn_1.rounds.len() >= 2,
-            "{label}: Spice ran no tool in turn 1, so the conversation tests nothing: {:#?}",
+            "{label}: Spice ran no tool in turn 1, so the conversation tests nothing.\n\
+             answer: {:#?}\nrequests: {:#?}",
+            turn_1.answer_items,
             turn_1.rounds
         );
         let last = turn_1.rounds.last().map(|round| &round.request);
         let query = last.and_then(|request| sql_call_query(self.api, request));
         query.unwrap_or_else(|| {
-            panic!("{label}: no `sql` call with its result in turn 1: {last:#?}")
+            panic!(
+                "{label}: no `sql` call with its result in turn 1.\n\
+                 answer: {:#?}\nlast request: {last:#?}",
+                turn_1.answer_items
+            )
         })
     }
 
@@ -328,8 +339,9 @@ impl Conversation {
         // One round: the model answered from the history instead of running `sql` again.
         let [round_3] = turn_2.rounds.as_slice() else {
             panic!(
-                "{label}: turn 2 sent the provider other than one request: {:#?}",
-                turn_2.rounds
+                "{label}: turn 2 sent the provider other than one request.\n\
+                 answer: {:#?}\nrequests: {:#?}",
+                turn_2.answer_items, turn_2.rounds
             );
         };
         if let Some(round_2) = turn_1.rounds.last() {

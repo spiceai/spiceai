@@ -7,7 +7,9 @@ description: >
   seconds and for timestamps alike (two rows in one second are ordinary).
   With `refresh_append_overlap` the same row loads once; dates and ISO 8601
   text already get this treatment by default (an inclusive bound and a dedupe
-  against loaded rows), other time columns do not.
+  against loaded rows), other time columns do not. A second copy of a row at
+  the stored maximum, identical in every column, is a row of its own and
+  loads once; a refresh with nothing new adds nothing.
 sources:
   src: { kind: postgres }
 variants:
@@ -26,7 +28,14 @@ spicepod:
       params: ${sources.src.params}
       time_column: secs
       time_format: unix_seconds
-      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+      acceleration: &append { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    # The same source table read by a second dataset with another time column.
+    - from: postgres:public.events
+      name: events_by_ts
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration: *append
 defaults:
   expect: { oracle: src }
   # The variants pass and fail differently by design, so agreement between them proves nothing.
@@ -41,3 +50,19 @@ steps:
   - source-exec: { src: "INSERT INTO events VALUES (3, '2031-05-01 10:00:05Z', 1935396005, '2031-05-01T10:00:05Z'), (4, '2031-05-01 10:00:06Z', 1935396006, '2031-05-01T10:00:06Z')" }
   - refresh: events
   - query: SELECT * FROM events
+  - refresh: events_by_ts
+  - query: SELECT * FROM events_by_ts
+    oracle-sql: SELECT * FROM events
+  # A second, identical copy of the newest row, and another row at its time.
+  - source-exec: { src: "INSERT INTO events VALUES (4, '2031-05-01 10:00:06Z', 1935396006, '2031-05-01T10:00:06Z'), (5, '2031-05-01 10:00:06Z', 1935396006, '2031-05-01T10:00:06Z')" }
+  - refresh: events
+  - refresh: events_by_ts
+  - query: SELECT * FROM events
+  - query: SELECT * FROM events_by_ts
+    oracle-sql: SELECT * FROM events
+  # A refresh with nothing new adds nothing.
+  - refresh: events
+  - refresh: events_by_ts
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events_by_ts
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events

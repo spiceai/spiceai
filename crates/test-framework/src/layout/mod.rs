@@ -339,11 +339,11 @@ fn apply_to_dataset(
     };
     let engine =
         Engine::from_acceleration(acceleration).with_context(|| format!("dataset '{name}'"))?;
+    let mode = acceleration.mode();
     for feature in layout.features() {
         ensure!(
-            engine.supports(feature, &acceleration.mode),
-            "dataset '{name}' uses the {engine:?} engine in {:?} mode, which cannot take the layout feature '{feature}'",
-            acceleration.mode
+            engine.supports(feature, &mode),
+            "dataset '{name}' uses the {engine:?} engine in {mode:?} mode, which cannot take the layout feature '{feature}'"
         );
     }
     ensure!(

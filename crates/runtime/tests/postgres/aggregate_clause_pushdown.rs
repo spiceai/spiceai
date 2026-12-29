@@ -58,7 +58,7 @@ fn dataset(port: usize, name: &str, accelerated: bool) -> Dataset {
         ds.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: spicepod::acceleration::Mode::Memory,
+            mode: Some(spicepod::acceleration::Mode::Memory),
             refresh_mode: Some(RefreshMode::Full),
             ..Acceleration::default()
         });

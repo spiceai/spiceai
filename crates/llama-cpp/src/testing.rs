@@ -517,6 +517,13 @@ pub fn graphs_reused(context: &Context<'_>) -> i32 {
     unsafe { sys::llama_perf_context(context.as_ptr()) }.n_reused
 }
 
+/// Number of times a graph outgrew its reservation with an unchanged node count.
+#[must_use]
+pub fn same_size_reallocations(context: &Context<'_>) -> i32 {
+    // SAFETY: a live context.
+    unsafe { sys::llama_perf_context(context.as_ptr()) }.n_reallocs_same
+}
+
 /// Writes the model, its metadata and weights, as a GGUF file at `path`.
 pub fn save(model: &Model, path: &Path) -> Result<()> {
     let c_path =

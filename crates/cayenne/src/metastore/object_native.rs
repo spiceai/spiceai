@@ -35,6 +35,8 @@ mod registry;
 mod slot;
 mod transactions;
 mod unit;
+#[cfg(test)]
+pub(crate) use registry::replayed_dataset_at;
 pub use registry::{
     CacheableFiles, CommittedFile, ObjectNativeCatalog, TableDeletionHolds, dataset_log_at,
     new_dataset_folder,
@@ -54,6 +56,9 @@ pub struct IndexRunFile<'a> {
     pub files: &'a [String],
     /// The run file's key, relative to the table's directory.
     pub run_key: &'a str,
+    /// The run file's size in bytes, for its retirement record when the run
+    /// is not registered; 0 when the caller does not know it.
+    pub size: u64,
 }
 
 /// One head log: a serial writer and its last acknowledged state. The catalog
@@ -94,11 +99,6 @@ struct Domain {
 struct OpenSummary {
     replayed: usize,
     lease: u64,
-}
-
-pub(crate) struct LocalTextSnapshot {
-    pub(crate) files: Vec<crate::metadata::SnapshotFile>,
-    pub(crate) runs: Vec<crate::metadata::IndexRunRecord>,
 }
 
 /// How this instance holds a log's head.
@@ -221,10 +221,11 @@ struct Inner {
     /// collections, so it costs what the change touches, not the state's size.
     reader: Arc<DatasetStateReader>,
     head: Head,
-    /// Rises each time the committed state changes: a commit, records
-    /// followed from the writer, or the state read again. A table reloads
-    /// what it caches from the catalog when the revision differs from the one
-    /// it last loaded at (see [`crate::catalog::MetadataCatalog::follow_commits`]).
+    /// Rises when a change is buffered, records are followed from the writer, or
+    /// the state is read again. The commit of a buffered change does not raise it
+    /// again, so equal revisions can be of different committed states. A table
+    /// reloads what it caches from the catalog when the revision differs from the
+    /// one it last loaded at (see [`crate::catalog::MetadataCatalog::follow_commits`]).
     revision: u64,
     /// For the latest revisions a replica reached by following the writer,
     /// oldest first: the revision, and when the writer prepared the oldest
@@ -283,6 +284,9 @@ struct Inner {
     pending: Vec<Pending>,
     /// The changes the commit in flight carries, while the head writer is lent to it.
     in_flight: Option<group_commit::InFlight>,
+    /// The buffered changes whose scope lets them join a commit another flush
+    /// begins, by id, and until when ([`group_commit::Flush::Joining`]).
+    joining: std::collections::BTreeMap<u64, tokio::time::Instant>,
     /// The committed state, while [`Self::reader`] holds changes that have not
     /// committed yet; `None` when it holds none. Reads that readers share are
     /// served from it, so no reader sees a change before its commit.
@@ -336,18 +340,6 @@ impl Pending {
 /// fills first.
 pub const CHECKPOINT_AFTER_BATCHES: usize = 8;
 
-/// How many of a checkpoint's pages upload at once to a local directory.
-///
-/// A local store makes each page durable with a flush of the device, which the
-/// device takes one at a time. Many at once only form a queue, and the next
-/// commit's own flushes wait behind all of it; two keep the upload moving
-/// while a commit waits behind at most those two. An object store takes pages
-/// in parallel ([`object_store_occ::headlog::DEFAULT_PAGE_UPLOADS`]). Measured
-/// on one local disk; a directory on a network file system gets the same two,
-/// which its upload outlasts well within the batches a commit lets it fall
-/// behind.
-pub const LOCAL_CHECKPOINT_PAGE_UPLOADS: usize = 2;
-
 /// Head-log tuning for a native catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeCatalogConfig {
@@ -359,9 +351,6 @@ pub struct NativeCatalogConfig {
     /// newest one; at most half of what the head can list
     /// (`HeadLogConfig::max_listed_batches`).
     pub checkpoint_after_batches: usize,
-    /// How many of a checkpoint's pages upload at once
-    /// ([`LOCAL_CHECKPOINT_PAGE_UPLOADS`] for a catalog on a local directory).
-    pub checkpoint_page_uploads: usize,
     /// How long checkpoints keep the evidence that resolves an uncertain commit.
     pub attempt_horizon: std::time::Duration,
     /// How long a log's batches, spilled records and checkpoints stay after a
@@ -383,8 +372,11 @@ pub struct NativeCatalogConfig {
     /// commit it before it aborts it instead, so its client gets an answer and
     /// its datasets accept other changes again.
     pub transaction_deadline: std::time::Duration,
-    /// How many times a commit whose outcome is not known is resolved and
-    /// retried before the log reopens in the background instead.
+    /// How many times a commit is retried: the upload of what its head names,
+    /// after which the change is reported as not saved and the log goes on
+    /// without it, and then the head write, whose outcome is not known once
+    /// its answer is lost, so it is resolved and retried before the log
+    /// reopens in the background instead.
     pub publish_attempts: u32,
     /// The first wait between those retries, and between background reopen
     /// attempts; each later wait doubles, up to 64 times this.
@@ -406,7 +398,6 @@ impl Default for NativeCatalogConfig {
             log: HeadLogConfig::default(),
             access: Access::Writer,
             checkpoint_after_batches: CHECKPOINT_AFTER_BATCHES,
-            checkpoint_page_uploads: object_store_occ::headlog::DEFAULT_PAGE_UPLOADS,
             attempt_horizon: object_store_occ::headlog::DEFAULT_ATTEMPT_HORIZON,
             retain_below_floor: object_store_occ::headlog::DEFAULT_RETENTION,
             reclaim_after: std::time::Duration::from_hours(1),
@@ -539,6 +530,15 @@ pub(crate) fn unknown_outcome_message(dataset: &str, cause: &str) -> String {
     };
     format!(
         "The outcome of this change to {target} is unknown: Spice could not confirm whether it was saved, so check whether its rows are visible before retrying it. The {owner} accepts no change until it has read its state back, which it retries in the background. Cause: {cause}"
+    )
+}
+
+/// What a writer whose change is known not to have committed is told, and
+/// what is logged.
+pub(crate) fn not_saved_message(dataset: &str, cause: &str) -> String {
+    format!(
+        "{} did not save this change, so queries do not show it: it could not be written to the state location. Check that the state location is reachable, then make the change again. Cause: {cause}",
+        subject(dataset)
     )
 }
 

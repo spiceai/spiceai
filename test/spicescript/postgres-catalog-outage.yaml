@@ -1,0 +1,73 @@
+name: postgres-catalog-outage
+duration: 170s
+tags: [long]
+description: >
+  A PostgreSQL catalog whose database is down when Spice starts loads by itself
+  once the database answers. When the database stops later, the catalog keeps
+  listing its tables and says in the log that it could not refresh, a query
+  fails instead of returning no rows, and after the database returns the same
+  Spice process serves PostgreSQL's rows, and tables and rows added since.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-catalog-outage
+  catalogs:
+    - from: pg:postgres
+      name: pg
+      include: ['public.*']
+      params: ${sources.src.params}
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id int PRIMARY KEY, v text);
+        INSERT INTO t SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE 'v' || i END FROM generate_series(1, 100) i;
+
+  # The database is down when Spice first starts.
+  - stop-source: src
+  - start: { ready: false }
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+    consistently: 5s
+  - query: SELECT * FROM pg.public.t
+    expect-error: true
+  - start-source: src
+  # The wait between tries grows for as long as the database is down.
+  - query: SELECT * FROM pg.public.t
+    oracle-sql: SELECT * FROM t
+    eventually: 240s
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+    eventually: 30s
+
+  # The database stops while the catalog is loaded, for longer than one refresh.
+  - stop-source: src
+  # Not asked before, so no cached result can answer it. The text is Spice's own,
+  # so a query that hangs until the runner gives up does not pass.
+  - query: SELECT max(id) FROM pg.public.t
+    expect-error: PostgreSQL connection failed
+  - assert-log: { contains: ["Failed to refresh catalog 'pg'"] }
+    eventually: 120s
+  - query: SELECT table_name FROM information_schema.tables WHERE table_catalog = 'pg' AND table_schema = 'public'
+    expect: { rows: [[t]] }
+
+  # It comes back changed. Spice is not restarted.
+  - start-source: src
+  - source-exec:
+      src: |
+        UPDATE t SET v = 'after' WHERE id <= 10;
+        CREATE TABLE added (id int PRIMARY KEY, v text);
+        INSERT INTO added VALUES (1, 'new'), (2, NULL);
+  - query: SELECT * FROM pg.public.t
+    oracle-sql: SELECT * FROM t
+    eventually: 60s
+  - query: SELECT * FROM pg.public.added
+    oracle-sql: SELECT * FROM added
+    eventually: 150s

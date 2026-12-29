@@ -127,6 +127,20 @@ pub fn connect(_backend: &Backend, endpoint: &str) -> Result<Vec<Device>> {
         .collect())
 }
 
+/// Whether this process's connection to the RPC server at `endpoint` failed: the server
+/// stopped, the connection broke, or the server sent something other than its reply. A model
+/// on that connection fails its work from then on. A model loaded on `endpoint` before every
+/// model on the failed connection is freed takes the same connection, and fails too. False
+/// while the connection works, or when there is none.
+#[must_use]
+pub fn connection_failed(endpoint: &str) -> bool {
+    let Ok(c_endpoint) = CString::new(endpoint) else {
+        return false;
+    };
+    // SAFETY: a NUL-terminated string for the call, which only reads it.
+    unsafe { sys::ggml_backend_rpc_connection_failed(c_endpoint.as_ptr()) }
+}
+
 /// Serves `devices` to the node that serves the model, on `endpoint` (`host:port`), one
 /// connection at a time. Returns only when the server cannot start: on a dedicated thread,
 /// it runs for the life of the process.
@@ -166,4 +180,25 @@ pub fn serve(
         reason: "llama.cpp's RPC server stopped; see the lines it logged before this",
     }
     .fail()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Backend, CString, sys};
+    use crate::testing;
+
+    #[test]
+    fn rpc_rejects_an_unknown_device_and_keeps_the_served_device() {
+        let cpu = testing::serve_cpu(Backend::get()).expect("serve one CPU over RPC");
+        let endpoint = CString::new(cpu.description()).expect("a host and port");
+        for index in [1, u32::MAX] {
+            // SAFETY: The endpoint outlives the calls. The server offers only device 0.
+            unsafe {
+                assert!(sys::ggml_backend_rpc_init(endpoint.as_ptr(), index).is_null());
+                assert!(sys::ggml_backend_rpc_buffer_type(endpoint.as_ptr(), index).is_null());
+            }
+        }
+        let (_, total) = cpu.memory();
+        assert!(total > 0, "device 0 must still answer memory queries");
+    }
 }

@@ -7,14 +7,10 @@ name: postgres-cayenne[file]-adaptive-vnext
 # per dataset, with CDC source positions committed in the same record as their data) instead of
 # SQLite. The flag is a draft-only surface of the object-native prototype.
 #
-# It differs from the -adaptive pod in one other way: there is no datalake (cold) tier. Under
-# `cayenne_vnext` a dataset's data files live in `runtime.state.location` with its metastore
-# logs, and a dataset that sets a datalake location is refused at startup. `runtime.state` is
-# left unset, so the location is the local `.spice/data` directory and warm data stays on local
-# disk as it does in the -adaptive pod. Small scale factors stay below the -adaptive pod's
-# 8 GiB-per-table cold-tier trigger, so there the A/B isolates the metastore. At SF1000,
-# customer, order_line and stock cross it in the -adaptive pod but stay warm here, so an SF1000
-# A/B also includes the cost of moving data to the cold tier.
+# As in the -adaptive pod, there is no datalake (cold) tier. Under `cayenne_vnext` a dataset's
+# data files live in `runtime.state.location` with its metastore logs, and a dataset that sets a
+# datalake location is refused at startup. `runtime.state` is left unset, so the location is the
+# local `.spice/data` directory and warm data stays on local disk, so the A/B isolates the metastore.
 
 # Default adaptive CH-BenCHmark config, set to the topology + prefetch that won the SF1000
 # benchmark sweep: the 7 CDC tables share FOUR replication slots (not one-per-table), and the CDC prefetch

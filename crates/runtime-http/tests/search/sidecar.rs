@@ -293,7 +293,7 @@ async fn sidecar_does_not_delegate_search_past_an_accelerated_working_set() -> a
             dataset.acceleration = Some(spicepod::acceleration::Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: spicepod::acceleration::Mode::Memory,
+                mode: Some(spicepod::acceleration::Mode::Memory),
                 refresh_sql: Some("SELECT * FROM notes WHERE id = 1".to_string()),
                 ..Default::default()
             });

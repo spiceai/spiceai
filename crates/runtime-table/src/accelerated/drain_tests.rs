@@ -62,6 +62,38 @@ pub(super) async fn table() -> (
 }
 
 #[tokio::test]
+async fn reload_drain_does_not_wait_for_a_streaming_insert() {
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use futures::StreamExt;
+    use runtime_acceleration::dataupdate::StreamingDataUpdateExecutionPlan;
+    use spice_table::TableLayer;
+
+    let (mut table, accelerator, write_lock) = table().await;
+    table.write_mode = super::WriteMode::AcceleratorOnly;
+    let ctx = SessionContext::new();
+    let input = RecordBatchStreamAdapter::new(accelerator.schema(), futures::stream::pending());
+    let plan = TableLayer::insert_into(
+        &table,
+        &accelerator,
+        &ctx.state(),
+        Arc::new(StreamingDataUpdateExecutionPlan::new(Box::pin(input))),
+        super::InsertOp::Append,
+    )
+    .await
+    .expect("plan direct insert");
+    let mut write = plan.execute(0, ctx.task_ctx()).expect("execute insert");
+    assert!(futures::poll!(write.next()).is_pending());
+    write_lock.try_lock().expect_err("insert holds the lock");
+    tokio::time::timeout(WAIT, table.drain_changes())
+        .await
+        .expect("reload must not wait for the client's stream to end")
+        .expect("drain");
+    write_lock
+        .try_lock()
+        .expect_err("insert still holds the lock");
+}
+
+#[tokio::test]
 async fn change_sink_drain_joins_producer_and_retains_accepted_write() {
     tokio::time::timeout(WAIT, async {
         let (mut table, accelerator, write_lock) = table().await;
@@ -156,6 +188,200 @@ async fn change_sink_drain_joins_producer_and_retains_accepted_write() {
     .expect("drain must not hang");
 }
 
+async fn cayenne_table(
+    schema: Arc<Schema>,
+) -> (
+    tempfile::TempDir,
+    Arc<cayenne::CayenneCatalog>,
+    cayenne::CayenneTableProvider,
+) {
+    use cayenne::metadata::{CreateTableOptions, VortexConfig};
+    use cayenne::{CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog};
+
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let metadata_dir = temp_dir.path().join("metadata");
+    tokio::fs::create_dir_all(&metadata_dir)
+        .await
+        .expect("metadata dir");
+    let catalog = Arc::new(
+        CayenneCatalog::new(format!("sqlite://{}/cayenne.db", metadata_dir.display()))
+            .expect("catalog"),
+    );
+    catalog.init().await.expect("catalog initialized");
+    let cayenne = CayenneTableProviderBuilder::new(
+        Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+        SessionContext::new().runtime_env(),
+    )
+    .create(CreateTableOptions {
+        table_name: "drain_cayenne".to_string(),
+        schema,
+        primary_key: vec![],
+        on_conflict: None,
+        base_path: temp_dir.path().join("data").display().to_string(),
+        partition_column: None,
+        vortex_config: VortexConfig::default(),
+    })
+    .await
+    .expect("Cayenne table");
+    (temp_dir, catalog, cayenne)
+}
+
+#[derive(Debug)]
+struct ObserveAppendEnd(Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl spice_table::TableLayer for ObserveAppendEnd {
+    async fn insert_into(
+        &self,
+        below: &Arc<dyn TableProvider>,
+        state: &dyn datafusion::catalog::Session,
+        input: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        op: super::InsertOp,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use runtime_acceleration::dataupdate::StreamingDataUpdateExecutionPlan;
+
+        assert_eq!(op, super::InsertOp::Append);
+        let mut data = input.execute(0, state.task_ctx())?;
+        let ended = Arc::clone(&self.0);
+        let stream = futures::stream::poll_fn(move |cx| {
+            let item = data.as_mut().poll_next(cx);
+            if matches!(item, std::task::Poll::Ready(None)) {
+                ended.notify_one();
+            }
+            item
+        });
+        let plan = StreamingDataUpdateExecutionPlan::new(Box::pin(RecordBatchStreamAdapter::new(
+            input.schema(),
+            stream,
+        )));
+        below.insert_into(state, Arc::new(plan), op).await
+    }
+}
+
+async fn drain_during_append(shutdown: bool) {
+    use runtime_component::dataset::TimeFormat;
+
+    tokio::time::timeout(WAIT, async {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "EventTime",
+            DataType::Int64,
+            false,
+        )]));
+        let (_dir, catalog, cayenne) = cayenne_table(Arc::clone(&schema)).await;
+        let start = |accelerator: Arc<dyn TableProvider>, times: Vec<i64>| {
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(times))])
+                    .expect("events");
+            let source = data_components::arrow::write::MemTable::try_new(
+                Arc::clone(&schema),
+                vec![vec![batch]],
+            )
+            .expect("source");
+            Builder::new(
+                runtime_status::RuntimeStatus::new(),
+                TableReference::bare("drain_cayenne"),
+                Arc::new(FederatedTable::new_unchecked(Arc::new(source))),
+                "cayenne".into(),
+                accelerator,
+                refresh::Refresh::new(super::RefreshMode::Append)
+                    .time_column("EventTime".into())
+                    .time_format(TimeFormat::UnixSeconds),
+                Handle::current(),
+            )
+        };
+        let ended = Arc::new(tokio::sync::Notify::new());
+        let accelerator = spice_table::SpiceTable::over(
+            Arc::new(ObserveAppendEnd(Arc::clone(&ended))),
+            Arc::new(cayenne),
+        );
+        let writer = catalog
+            .begin_transaction()
+            .await
+            .expect("hold the SQLite writer");
+        let table = start(accelerator, vec![1, 2])
+            .build()
+            .await
+            .expect("first table");
+        ended.notified().await;
+        if shutdown {
+            table.refresher.runtime_status().mark_shutdown();
+        }
+        let drain = table.begin_changes_drain();
+        if shutdown {
+            drain.wait().await.expect("shutdown drain");
+            assert!(
+                table.accelerator_write_mutex.try_lock().is_err(),
+                "save still holds the lock"
+            );
+        } else {
+            tokio::time::timeout(Duration::from_millis(100), drain.wait())
+                .await
+                .expect_err("reload must wait for the save");
+        }
+        writer.rollback().await.expect("release writer");
+        drain.wait().await.expect("drain");
+        if shutdown {
+            drop(table.accelerator_write_mutex.lock().await);
+        }
+        assert_eq!(event_times(table.get_accelerator()).await, vec![1, 2]);
+        if !shutdown {
+            let reopened = cayenne::CayenneTableProviderBuilder::new(
+                catalog,
+                SessionContext::new().runtime_env(),
+            )
+            .open("drain_cayenne")
+            .await
+            .expect("reopen");
+            let replacement = start(Arc::new(reopened), vec![1, 2, 3])
+                .build()
+                .await
+                .expect("replacement");
+            let completion = replacement
+                .refresher
+                .refresh_completion()
+                .expect("refresh completion");
+            assert!(completion.any().wait().await.is_answered());
+            assert_eq!(
+                event_times(replacement.get_accelerator()).await,
+                vec![1, 2, 3]
+            );
+        }
+    })
+    .await
+    .expect("drain and save finish");
+}
+
+async fn event_times(table: Arc<dyn TableProvider>) -> Vec<i64> {
+    let batches = SessionContext::new()
+        .read_table(table)
+        .expect("scan")
+        .collect()
+        .await
+        .expect("event times");
+    let mut times = Vec::new();
+    for batch in batches {
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("EventTime");
+        times.extend(column.iter().map(|time| time.expect("non-null time")));
+    }
+    times.sort_unstable();
+    times
+}
+
+#[tokio::test]
+async fn reload_drain_waits_for_the_append_save() {
+    drain_during_append(false).await;
+}
+
+#[tokio::test]
+async fn shutdown_drain_does_not_wait_for_the_append_save() {
+    drain_during_append(true).await;
+}
+
 /// Draining a generation stops its Cayenne accelerator's background maintenance.
 /// The generation that replaces it opens the same table on the same catalog with
 /// its own `compaction_lock`, so a compaction pass of the drained instance that
@@ -164,34 +390,9 @@ async fn change_sink_drain_joins_producer_and_retains_accepted_write() {
 /// producer, and the drained table may stay alive while queries hold it.
 #[tokio::test]
 async fn drain_quiesces_the_cayenne_accelerators_maintenance() {
-    use cayenne::metadata::{CreateTableOptions, VortexConfig};
-    use cayenne::{CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog};
-
     tokio::time::timeout(WAIT, async {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let metadata_dir = temp_dir.path().join("metadata");
-        tokio::fs::create_dir_all(&metadata_dir)
-            .await
-            .expect("metadata dir");
-        let catalog = Arc::new(
-            CayenneCatalog::new(format!("sqlite://{}/cayenne.db", metadata_dir.display()))
-                .expect("catalog"),
-        ) as Arc<dyn MetadataCatalog>;
-        catalog.init().await.expect("catalog initialized");
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let cayenne =
-            CayenneTableProviderBuilder::new(catalog, SessionContext::new().runtime_env())
-                .create(CreateTableOptions {
-                    table_name: "drain_cayenne".to_string(),
-                    schema: Arc::clone(&schema),
-                    primary_key: vec![],
-                    on_conflict: None,
-                    base_path: temp_dir.path().join("data").display().to_string(),
-                    partition_column: None,
-                    vortex_config: VortexConfig::default(),
-                })
-                .await
-                .expect("Cayenne table");
+        let (_dir, _catalog, cayenne) = cayenne_table(Arc::clone(&schema)).await;
         let observer = cayenne.clone_for_write_operations();
         let accelerator: Arc<dyn TableProvider> = Arc::new(cayenne);
         let source = Arc::new(
@@ -438,11 +639,21 @@ async fn a_refused_close_does_not_fail_the_drain_of_a_table_that_refuses_work() 
     }
 }
 
+/// What a table's writer lease went through after the table opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaseSinceOpen {
+    Confirmed,
+    /// A late renewal suspended the table's writes, and has resumed them.
+    RenewedLate,
+    /// This instance lost the lease and took it again.
+    TakenAgain,
+}
+
 /// Drains, as [`drain_a_table_whose_close_is_refused`] does, a Cayenne table
 /// whose catalog and data are in an object-native location, at shutdown when
 /// `shutdown` is set.
 async fn drain_an_object_native_cayenne_table_whose_close_is_refused(
-    suspended: bool,
+    lease: LeaseSinceOpen,
     shared: bool,
     shutdown: bool,
 ) -> (datafusion::error::Result<()>, usize) {
@@ -511,15 +722,19 @@ async fn drain_an_object_native_cayenne_table_whose_close_is_refused(
             !cayenne.refuses_work_until_reload(),
             "premise: the table serves, so the drain is not forgiven for refusing work"
         );
-        if suspended {
-            // A late lease renewal suspended the table's writes, and a renewal
-            // has since resumed them: the close failed while this instance
-            // could not confirm its lease.
-            assert!(
-                cayenne.write_gate().suspend(),
-                "the table's writes are suspended"
-            );
-            cayenne.write_gate().set(true);
+        match lease {
+            LeaseSinceOpen::Confirmed => {}
+            LeaseSinceOpen::RenewedLate => {
+                assert!(
+                    cayenne.write_gate().suspend(),
+                    "the table's writes are suspended"
+                );
+                cayenne.write_gate().set(true);
+            }
+            LeaseSinceOpen::TakenAgain => {
+                cayenne.write_gate().set(false);
+                cayenne.write_gate().set(true);
+            }
         }
         let status = runtime_status::RuntimeStatus::new();
         if shutdown {
@@ -570,11 +785,38 @@ async fn drain_an_object_native_cayenne_table_whose_close_is_refused(
 #[tokio::test]
 async fn a_refused_close_after_a_suspension_does_not_fail_the_drain_of_an_object_native_table() {
     for shared in [true, false] {
-        let (result, rows) =
-            drain_an_object_native_cayenne_table_whose_close_is_refused(true, shared, false).await;
+        let (result, rows) = drain_an_object_native_cayenne_table_whose_close_is_refused(
+            LeaseSinceOpen::RenewedLate,
+            shared,
+            false,
+        )
+        .await;
         assert!(
             result.is_ok(),
             "the close of an object-native table settles and does not fail the drain (shared: {shared}): {result:?}"
+        );
+        assert_eq!(
+            rows, 25,
+            "the replacing table holds every committed row (shared: {shared})"
+        );
+    }
+}
+
+/// Nor does the refused close of a table that opened before this instance took
+/// its dataset over again: the table's writes ended with the earlier lease, and
+/// the table that replaces it reads what committed.
+#[tokio::test]
+async fn a_refused_close_after_a_takeover_does_not_fail_the_drain_of_an_object_native_table() {
+    for shared in [true, false] {
+        let (result, rows) = drain_an_object_native_cayenne_table_whose_close_is_refused(
+            LeaseSinceOpen::TakenAgain,
+            shared,
+            false,
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "the close of an outdated table settles and does not fail the drain (shared: {shared}): {result:?}"
         );
         assert_eq!(
             rows, 25,
@@ -590,8 +832,12 @@ async fn a_refused_close_after_a_suspension_does_not_fail_the_drain_of_an_object
 #[tokio::test]
 async fn a_refused_close_without_a_suspension_fails_the_drain_of_an_object_native_table() {
     for shared in [true, false] {
-        let (result, rows) =
-            drain_an_object_native_cayenne_table_whose_close_is_refused(false, shared, false).await;
+        let (result, rows) = drain_an_object_native_cayenne_table_whose_close_is_refused(
+            LeaseSinceOpen::Confirmed,
+            shared,
+            false,
+        )
+        .await;
         let error = result.expect_err("the refused close fails the drain");
         assert!(
             error.to_string().contains(REFUSED_CLOSE),
@@ -611,8 +857,12 @@ async fn a_refused_close_without_a_suspension_fails_the_drain_of_an_object_nativ
 #[tokio::test]
 async fn a_refused_close_after_a_suspension_fails_the_drain_at_shutdown() {
     for shared in [true, false] {
-        let (result, rows) =
-            drain_an_object_native_cayenne_table_whose_close_is_refused(true, shared, true).await;
+        let (result, rows) = drain_an_object_native_cayenne_table_whose_close_is_refused(
+            LeaseSinceOpen::RenewedLate,
+            shared,
+            true,
+        )
+        .await;
         let error = result.expect_err("the refused close fails the drain at shutdown");
         assert!(
             error.to_string().contains(REFUSED_CLOSE),

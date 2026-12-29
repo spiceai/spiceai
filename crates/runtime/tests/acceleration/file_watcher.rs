@@ -76,7 +76,7 @@ async fn test_file_watcher() -> Result<(), anyhow::Error> {
                 params: Some(cayenne_watcher_params(store.path())),
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 refresh_sql: None,
                 ..Acceleration::default()
@@ -171,7 +171,7 @@ fn watcher_dataset(csv_path: &Path, store: &Path) -> Dataset {
         params: Some(cayenne_watcher_params(store)),
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Full),
         refresh_sql: None,
         ..Acceleration::default()

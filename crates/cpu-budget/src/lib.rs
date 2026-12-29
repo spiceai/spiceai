@@ -985,6 +985,7 @@ impl CpuBudget {
                 "cluster_executor_concurrent_tasks",
                 self.cluster_executor_concurrent_tasks(),
             ),
+            ("warm_tier_reader_threads", self.warm_tier_reader_threads()),
         ]
     }
 
@@ -1652,6 +1653,23 @@ impl CpuBudget {
     #[must_use]
     pub const fn cluster_executor_concurrent_tasks(&self) -> usize {
         self.cores
+    }
+
+    /// Threads each warm tier runs its disk reads on. A read of a block in
+    /// the page cache is CPU work (a copy and a checksum), so about one thread
+    /// per core serves hits without leaving many more threads runnable than
+    /// cores. At least 16, the jobs one read spreads over, so a small budget
+    /// still overlaps 16 reads of a slow device; at most 64, the reads a
+    /// stalled disk may hold.
+    #[must_use]
+    pub const fn warm_tier_reader_threads(&self) -> usize {
+        if self.cores < 16 {
+            16
+        } else if self.cores > 64 {
+            64
+        } else {
+            self.cores
+        }
     }
 }
 
@@ -2858,6 +2876,7 @@ mod tests {
                 ("max_concurrent_queries", 12),
                 ("cayenne_encode_permits", 1),
                 ("cayenne_compaction_merge_groups", 1),
+                ("warm_tier_reader_threads", 16),
             ],
             "a pool that stops tracking `cores` belongs in this list, and any message \
              saying \"every pool at N cores\" is wrong while the list is non-empty"
@@ -3536,11 +3555,34 @@ mod tests {
             "embedding_pool_threads",
             "duckdb_threads",
             "cluster_executor_concurrent_tasks",
+            "warm_tier_reader_threads",
         ] {
             assert!(reported.contains(name), "{name} is not reported at startup");
         }
 
         insta::assert_snapshot!("derived_sizing", budget.derived_sizing_line());
+    }
+
+    /// The warm tier's reader threads follow the cores between their bounds:
+    /// 16 on small budgets, 64 at most.
+    #[test]
+    fn warm_tier_reader_threads_follow_cores_within_bounds() {
+        for (cores, want) in [
+            (1, 16),
+            (4, 16),
+            (15, 16),
+            (16, 16),
+            (18, 18),
+            (64, 64),
+            (65, 64),
+            (192, 64),
+        ] {
+            let budget =
+                CpuBudget::resolve(&CpuConfig::from_sources(None, None, None), &host(cores))
+                    .expect("valid");
+            assert_eq!(budget.cores(), cores, "the budget follows affinity");
+            assert_eq!(budget.warm_tier_reader_threads(), want, "{cores} cores");
+        }
     }
 
     #[test]

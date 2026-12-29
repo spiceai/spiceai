@@ -219,7 +219,7 @@ fn dataset(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some(engine.to_string()),
-        mode: mode.clone(),
+        mode: Some(mode.clone()),
         on_zero_results: action.clone(),
         refresh_sql: match contents {
             Contents::Empty => Some(format!("SELECT * FROM {table} LIMIT 0")),

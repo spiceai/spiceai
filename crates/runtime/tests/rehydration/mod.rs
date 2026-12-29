@@ -311,7 +311,7 @@ fn create_test_dataset(
     let mut acceleration = Acceleration {
         enabled: true,
         engine: Some(acceleration_engine.to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         ..Default::default()
     };
 

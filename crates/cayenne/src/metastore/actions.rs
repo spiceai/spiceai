@@ -48,6 +48,7 @@ pub(crate) fn add_files(
                 min_seq: f.min_sequence,
                 max_seq: f.max_sequence,
                 digest: f.digest.clone(),
+                e_tag: f.e_tag.clone(),
                 stats: f
                     .recorded_statistics
                     .as_ref()
@@ -87,10 +88,17 @@ pub(crate) fn remove_files(table_id: &str, select: Select, snapshot_ids: &[Strin
     }))
 }
 
-pub(crate) fn retire_files(table_id: &str, keys: &[String]) -> Action {
-    Action::new(Kind::RetireFiles(proto::FileKeys {
+/// Retire `files`, each a key with its size in bytes.
+pub(crate) fn retire_files(table_id: &str, files: &[(String, u64)]) -> Action {
+    Action::new(Kind::RetireFiles(proto::RetiredFiles {
         table_id: table_id.to_string(),
-        keys: keys.to_vec(),
+        files: files
+            .iter()
+            .map(|(key, size)| proto::RetiredFile {
+                key: key.clone(),
+                size: *size,
+            })
+            .collect(),
     }))
 }
 
@@ -264,6 +272,21 @@ pub(crate) fn add_inlined(table_id: &str, data: &InlinedData, id: &str, seq: i64
         id: id.to_string(),
         partition_key: data.partition_key.clone(),
         payload: data.data_ipc.clone(),
+        encoding: data.encoding.to_recorded(),
+        count: data.record_count,
+        seq,
+        created_at: String::new(),
+    }))
+}
+
+/// [`add_inlined`] of `data` under the id it carries, taking its payload
+/// rather than copying it.
+pub(crate) fn add_inlined_owned(data: InlinedData, seq: i64) -> Action {
+    Action::new(Kind::AddInlinedData(proto::InlinedData {
+        table_id: data.table_id,
+        id: data.inlined_id,
+        partition_key: data.partition_key,
+        payload: data.data_ipc,
         encoding: data.encoding.to_recorded(),
         count: data.record_count,
         seq,

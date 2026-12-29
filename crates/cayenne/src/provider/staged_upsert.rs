@@ -22,6 +22,13 @@ limitations under the License.
 //! against a token captured before its gate read. Conflicting writes fail with
 //! [`Error::WriteConflict`].
 //!
+//! Commit also holds the mem-tier checkpoint lock from before that check until
+//! publication. A checkpoint reads the inline corpus and its tombstones, writes
+//! the visible inline rows to a file, then removes every inline row and
+//! tombstone. A commit that wrote an inline tombstone inside that window would
+//! lose it, and the row it hid would stay live in the file beside its
+//! replacement (#16903).
+//!
 //! Snapshot visibility and deletion metadata commit in one catalog transaction.
 //! The protected snapshot's sequence exceeds its deletion sequence so replacement
 //! rows survive their own tombstones. The listing fence covers publication of
@@ -36,6 +43,7 @@ use super::Result;
 use super::append_stage::{StagedAppend, ValidationScope};
 use super::column_stats::ColumnStatsAccumulator;
 use super::delta_encoding::WritePolicy;
+use super::left_keys::Began;
 use super::on_conflict::{OnConflictDeletions, PostValidationState, TombstoneActivation};
 use super::pk_index::PkDigestSet;
 use super::table::CayenneTableProvider;
@@ -44,17 +52,21 @@ use super::table::CayenneTableProvider;
 ///
 /// Captured at transaction **begin** (before the gate read) under a brief
 /// `write_lock` hold, and re-checked at commit under `write_lock`. It is the
-/// per-table sequence high-water plus a "no staging append in flight" bit —
-/// together, everything that changes key liveness on the table either advances
-/// the sequence or sets the staging bit, so an unchanged token at commit proves
+/// per-table sequence high-water, the point from which deletes are noted for it, and
+/// a "no write in flight" bit — together, everything that changes key
+/// liveness on the table moves one of them, so an unchanged token at commit proves
 /// no intervening commit touched the table (see the module docs).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TransactionWriteToken {
     /// The table's sequence high-water at capture (`allocator.next - 1`).
     stage_seq: i64,
-    /// Whether no pipelined staging append was in flight at capture. A staging
-    /// append's Stage-B finalize publishes without drawing a sequence, so it is
-    /// covered by this bit rather than by `stage_seq`.
+    /// From when on [`LeftKeys`](super::left_keys::LeftKeys) keeps what leaves
+    /// the table for this transaction.
+    began: Began,
+    /// Whether no pipelined staging append was in flight at capture, and every
+    /// write captured was visible soon after it. A staging append's Stage-B
+    /// finalize publishes without drawing a sequence, so it is covered by this bit
+    /// rather than by `stage_seq`.
     staging_clean: bool,
 }
 
@@ -66,7 +78,12 @@ impl TransactionWriteToken {
         self.stage_seq
     }
 
-    /// Whether no staging append was in flight at capture.
+    pub(crate) fn began(&self) -> &Began {
+        &self.began
+    }
+
+    /// Whether no staging append was in flight at capture and every write captured
+    /// was visible soon after it.
     #[must_use]
     pub fn staging_clean(&self) -> bool {
         self.staging_clean
@@ -280,11 +297,19 @@ impl CayenneStagedUpsert {
         // transaction began, it must abort and retry. Keys not in the footprint
         // are unaffected, so disjoint-key transactions commit concurrently.
         let write_guard = self.table.write_lock_arc().lock_owned().await;
+        // Taken before the conflict check below, so that a checkpoint either
+        // completed before it (and the check sees the rows it moved) or starts
+        // after this publication.
+        let checkpoint_guard = self
+            .table
+            .lock_mem_tier_checkpoint_for_durable_write()
+            .await;
         // The commit runs until this drops (`super::hand_over`); refused, the
         // staged files go as on a conflict.
         let permit = match self.table.admit_write() {
             Ok(permit) => permit,
             Err(error) => {
+                drop(checkpoint_guard);
                 drop(write_guard);
                 cleanup_orphan_snapshot_dir(&self.table, &self.new_snapshot_id).await;
                 return Err(error);
@@ -295,12 +320,14 @@ impl CayenneStagedUpsert {
         if !self.token.staging_clean
             || self.table.transaction_has_conflict(
                 self.token.stage_seq,
+                &self.token.began,
                 &footprint,
                 footprint_complete,
                 &self.validated_keys,
                 current_high_water,
             )
         {
+            drop(checkpoint_guard);
             drop(write_guard);
             cleanup_orphan_snapshot_dir(&self.table, &self.new_snapshot_id).await;
             return Err(Error::WriteConflict {
@@ -313,7 +340,7 @@ impl CayenneStagedUpsert {
             table: self.table,
             _write_guard: write_guard,
             _held_write_lock: super::write_lock_held::held_guard(),
-            _checkpoint_guard: None,
+            _checkpoint_guard: checkpoint_guard,
             snapshot_id: self.new_snapshot_id,
             rows: self.row_count,
             stats: self.stats,
@@ -551,15 +578,24 @@ impl CayenneTableProvider {
     /// Must be called at transaction **begin**, before the gate read — a commit
     /// landing between the gate read and staging would otherwise be invisible to
     /// the staged validation while making the gate verdict stale (a lost update).
-    /// Holds `write_lock` only long enough to read the sequence high-water and
-    /// the staging-append flag (the documented soundness condition on
-    /// `sequence_high_water`).
+    /// Holds `write_lock` only long enough to read the sequence high-water, note
+    /// where it began and read the in-flight flags (the documented soundness
+    /// condition on `sequence_high_water`), then waits until the writes it captured
+    /// are visible.
     pub async fn transaction_write_token(&self) -> TransactionWriteToken {
-        let _guard = self.write_lock_arc().lock_owned().await;
+        let guard = self.write_lock_arc().lock_owned().await;
         let stage_seq = self.sequence_high_water().await;
+        let began = self.left_keys().begin();
         let staging_clean = !self.has_inflight_staging_appends();
+        let earlier_writes = self.writes_so_far_published();
+        drop(guard);
+        // A write that waits for its record's commit is from before this token. The
+        // transaction reads once that write is visible, or it would take the rows
+        // from before the write for the ones after it.
+        let staging_clean = staging_clean && earlier_writes.await;
         TransactionWriteToken {
             stage_seq,
+            began,
             staging_clean,
         }
     }

@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Nameable, WithDependsOn, embeddings::ColumnEmbeddingConfig, is_default};
-use crate::acceleration::Acceleration;
+use crate::acceleration::{Acceleration, Mode};
 use crate::component::access::AccessMode;
 use crate::drasi::Drasi as DrasiConfig;
 use crate::fts::FtsStore;
@@ -294,6 +294,28 @@ impl Dataset {
             drasi: None,
             check_availability: CheckAvailability::default(),
             check_availability_interval: None,
+        }
+    }
+
+    /// Sets the `mode` of an `acceleration` block that names none to the default of this
+    /// dataset's connector ([`Mode::unset_for_connector`]), when that default is not `memory`.
+    /// A block that names a mode keeps it, and a dataset with no block gets none.
+    ///
+    /// Everything that reads the block's mode afterwards reads the mode the dataset runs
+    /// with; [`Acceleration::mode`] alone would resolve the unset one to `memory`. The
+    /// Spicepod is not changed: an unset `mode` is written back out unset.
+    pub fn fill_unset_acceleration_mode(&mut self) {
+        // The connector splits from its path as the runtime splits it. A `from` with no
+        // delimiter names no connector that has a default of its own.
+        let Some((end, _)) = super::find_first_delimiter(&self.from) else {
+            return;
+        };
+        let unset = Mode::unset_for_connector(&self.from[..end]);
+        if unset == Mode::default() {
+            return;
+        }
+        if let Some(acceleration) = self.acceleration.as_mut() {
+            acceleration.mode.get_or_insert(unset);
         }
     }
 
@@ -644,6 +666,130 @@ mod tests {
             "engine, refresh_mode",
             "a dataset that turns acceleration off has to say what it dropped"
         );
+    }
+
+    /// The mode a dataset written as `yaml` runs with once its unset mode is filled in:
+    /// `None` when it has no `acceleration` block.
+    fn mode_after_fill(yaml: &str) -> Option<Mode> {
+        let mut dataset: Dataset = yaml::from_str(yaml).expect("Failed to parse Dataset");
+        dataset.fill_unset_acceleration_mode();
+        dataset.acceleration.as_ref().map(Acceleration::mode)
+    }
+
+    #[test]
+    fn an_otlp_dataset_whose_acceleration_names_no_mode_is_stored_in_a_file() {
+        // The acceleration is the only copy of an OpenTelemetry signal's records, so a
+        // block that sets everything but the mode must not leave them in memory.
+        for from in [
+            "otlp:logs",
+            "otlp:metrics",
+            "otlp:traces",
+            "otlp:profiles",
+            "otlp://logs",
+            "otlp/logs",
+        ] {
+            let yaml = format!(
+                "
+                name: signal
+                from: {from}
+                acceleration:
+                  engine: cayenne
+                  refresh_mode: append
+                "
+            );
+            assert_eq!(mode_after_fill(&yaml), Some(Mode::File), "from: {from}");
+        }
+    }
+
+    #[test]
+    fn an_otlp_dataset_keeps_the_mode_its_acceleration_names() {
+        for (written, mode) in [
+            ("memory", Mode::Memory),
+            ("file", Mode::File),
+            ("file_create", Mode::FileCreate),
+            ("file_update", Mode::FileUpdate),
+        ] {
+            let yaml = format!(
+                "
+                name: signal
+                from: otlp:logs
+                acceleration:
+                  engine: cayenne
+                  mode: {written}
+                "
+            );
+            assert_eq!(mode_after_fill(&yaml), Some(mode), "mode: {written}");
+        }
+    }
+
+    #[test]
+    fn an_unset_otlp_mode_is_written_back_out_unset() {
+        // A Spicepod that is written out and read again must not carry `mode: memory` for a
+        // block that never named a mode: a named `memory` is kept, so the rewrite would
+        // move the dataset's records into memory.
+        let yaml = "
+            name: signal
+            from: otlp:logs
+            acceleration:
+              retention_period: 7d
+        ";
+        let dataset: Dataset = yaml::from_str(yaml).expect("Failed to parse Dataset");
+        let written = yaml::to_string(&dataset).expect("Failed to write Dataset");
+        let mut read: Dataset = yaml::from_str(&written).expect("Failed to parse Dataset");
+        assert_eq!(
+            read.acceleration
+                .as_ref()
+                .map(|acceleration| &acceleration.mode),
+            Some(&None),
+            "{written}"
+        );
+        read.fill_unset_acceleration_mode();
+        assert_eq!(
+            read.acceleration.as_ref().map(Acceleration::mode),
+            Some(Mode::File)
+        );
+        assert_eq!(
+            read.acceleration
+                .as_ref()
+                .and_then(|acceleration| acceleration.retention_period.as_deref()),
+            Some("7d")
+        );
+    }
+
+    #[test]
+    fn filling_an_unset_mode_adds_no_acceleration_block() {
+        let yaml = "
+            name: signal
+            from: otlp:logs
+        ";
+        assert_eq!(mode_after_fill(yaml), None);
+    }
+
+    #[test]
+    fn datasets_of_other_connectors_keep_an_unset_mode_in_memory() {
+        // `otlp` with no delimiter is a dataset path, not the connector, and `sink:otlp`
+        // names the sink connector.
+        for from in [
+            "sink",
+            "sink:otlp",
+            "otlp",
+            "postgres:public.otlp",
+            "s3://otlp/logs/",
+        ] {
+            let yaml = format!(
+                "
+                name: other
+                from: {from}
+                acceleration:
+                  engine: cayenne
+                "
+            );
+            let mut dataset: Dataset = yaml::from_str(&yaml).expect("Failed to parse Dataset");
+            dataset.fill_unset_acceleration_mode();
+            let acceleration = dataset.acceleration.expect("the block is kept");
+            assert_eq!(acceleration.mode, None, "from: {from}");
+            assert_eq!(acceleration.mode(), Mode::Memory, "from: {from}");
+        }
     }
 
     #[test]

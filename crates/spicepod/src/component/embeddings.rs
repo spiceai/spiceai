@@ -24,6 +24,7 @@ use super::{
         HUGGINGFACE_PATH_REGEX, ModelFile, ModelFileType, ModelSource, SPICEAI_PREFIXES,
         huggingface_model_id,
     },
+    route::ModelRoute,
 };
 #[cfg(feature = "schemars")]
 use schemars::JsonSchema;
@@ -34,8 +35,18 @@ use serde_json::Value;
 #[cfg_attr(feature = "schemars", derive(JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Embeddings {
+    /// Where the embedding model comes from, such as `openai:text-embedding-3-small`. Set this
+    /// or `route`, not both.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub from: String,
     pub name: String,
+
+    /// Makes the embedding model a route over other embedding models of the Spicepod. Every
+    /// target must be the same model, served from another place: vectors from different models
+    /// are not comparable. Set this or `from`, not both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(with = "ModelRoute"))]
+    pub route: Option<ModelRoute>,
 
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[serde(default)]
@@ -76,6 +87,7 @@ impl Embeddings {
         Self {
             from: from.into(),
             name: name.into(),
+            route: None,
             files: Vec::default(),
             params: HashMap::default(),
             datasets: Vec::default(),
