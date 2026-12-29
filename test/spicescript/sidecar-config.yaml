@@ -7,11 +7,12 @@
 # The other DDL statements over HTTP on the default catalog:
 # http-errors.yaml.)
 name: sidecar-config
-duration: 4s
+duration: 5s
 description: >
   A sidecar logs its startup line once; refuses DDL over Flight and /v1/sql
-  with the sidecar DDL message, also on a PostgreSQL catalog with `access:
-  read_write_create`, and the upstream's table is unchanged; does not register
+  with the sidecar DDL message, also on an Iceberg catalog with `access:
+  read_write_create` that is loaded, serves its table and logs that DDL is in
+  preview, and neither source gains or loses a table; does not register
   an HTTP or a WebAssembly function and logs why, while a SQL function
   answers; reports each dataset that sets `cayenne_datalake_location`, an
   object-store `cayenne_file_path`, `cayenne_s3_zone_ids` or `vectors.engine:
@@ -22,6 +23,7 @@ description: >
 
 sources:
   src: { kind: postgres }
+  lake: { kind: iceberg }
 
 # The upstream federates two PostgreSQL tables, one writable.
 spicepod:
@@ -54,9 +56,13 @@ sidecar:
     catalogs:
       - from: pg:postgres
         name: pg
-        access: read_write_create
         include: ['public.*']
         params: '${sources.src.params}'
+      - from: 'iceberg:${sources.lake.catalog}/v1/namespaces'
+        name: lake
+        access: read_write_create
+        include: ['${sources.lake.namespace}.*']
+        params: ${sources.lake.params}
     datasets:
       - from: spice.ai:orders
         name: orders
@@ -103,6 +109,7 @@ steps:
           - { name: customer_id, int: [1, 200], nulls: 0.05 }
           - { name: status, choice: [open, shipped, returned] }
   - source-exec: { src: 'CREATE TABLE notes (id int PRIMARY KEY, body text); INSERT INTO notes VALUES (1, $$first$$)' }
+  - source-exec: { lake: 'CREATE TABLE kept (id INTEGER); INSERT INTO kept VALUES (1)' }
   # The refused datasets never load, so the sidecar is not ready.
   - start: { ready: false }
   - query: SELECT count(*) AS n FROM orders
@@ -126,8 +133,16 @@ steps:
   # default catalog over HTTP.
   - query: CREATE VIEW made_here AS SELECT 1 AS one
     expect-error: 'DDL is not allowed on a sidecar. Run CREATE and DROP statements on the Spice runtime the sidecar reads from, or start Spice without `--role sidecar`.'
-  - query: CREATE TABLE pg.public.made_here (id INT)
+  # The catalog that allows DDL is loaded and serves its table.
+  - query: SELECT id FROM lake.${sources.lake.namespace}.kept
+    expect: { rows: [[1]] }
+    eventually: 30s
+  - assert-log:
+      count: { "Access mode 'read_write_create' is enabled for catalog lake\\. DDL operations are allowed\\. This feature is currently in preview\\.": 1 }
+  - query: CREATE TABLE lake.${sources.lake.namespace}.made_here (id INT)
     expect-error: 'DDL is not allowed on a sidecar. Run CREATE and DROP statements on the Spice runtime the sidecar reads from, or start Spice without `--role sidecar`.'
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: 'DROP TABLE lake.${sources.lake.namespace}.kept' }
+    expect: { status: 400, body-contains: 'DDL is not allowed on a sidecar. Run CREATE and DROP statements on the Spice runtime the sidecar reads from, or start Spice without `--role sidecar`.' }
   - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: 'DROP TABLE pg.public.orders' }
     expect: { status: 400, body-contains: 'DDL is not allowed on a sidecar. Run CREATE and DROP statements on the Spice runtime the sidecar reads from, or start Spice without `--role sidecar`.' }
   # Nothing was created or dropped: the catalog and the dataset still read
@@ -141,6 +156,10 @@ steps:
         SELECT count(*) AS n FROM information_schema.tables
         WHERE table_name = 'made_here' OR table_schema = 'made_here'
     expect: { rows: [['0']] }
+  - source-query: { lake: "SELECT count(*) AS n FROM information_schema.tables WHERE table_name = 'made_here'" }
+    expect: { rows: [['0']] }
+  - source-query: { lake: 'SELECT id FROM kept' }
+    expect: { rows: [['1']] }
 
   # HTTP and WebAssembly functions are not registered, each with one error;
   # a SQL function is.

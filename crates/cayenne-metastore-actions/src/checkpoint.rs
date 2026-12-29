@@ -97,9 +97,16 @@ pub fn state_as_record(s: &TableState, table_id: &str) -> Record {
     // After every entry that makes a file live, data files and blobs alike: a
     // retired key is live nowhere.
     if !s.retired.is_empty() {
-        actions.push(Action::new(Kind::RetireFiles(p::FileKeys {
+        actions.push(Action::new(Kind::RetireFiles(p::RetiredFiles {
             table_id: t(),
-            keys: s.retired.iter().cloned().collect(),
+            files: s
+                .retired
+                .iter()
+                .map(|(key, size)| p::RetiredFile {
+                    key: key.clone(),
+                    size: *size,
+                })
+                .collect(),
         })));
     }
     if !s.unsketched.is_empty() {
@@ -341,11 +348,11 @@ mod tests {
                 published: true,
             },
         );
-        s.retired.insert("merged/file".into());
+        s.retired.insert("merged/file".into(), 1_234);
         // Retired keys are paged one per item, so these keep the one-item
         // target above twenty pages.
-        s.retired.insert("merged/other".into());
-        s.retired.insert("merged/third".into());
+        s.retired.insert("merged/other".into(), 0);
+        s.retired.insert("merged/third".into(), 70_000_000_000);
         // Unsketched keys are paged one per item too.
         s.unsketched.insert("file".into());
         s.unsketched.insert("second".into());
@@ -445,7 +452,8 @@ mod tests {
             ObjRef FileEntry PartitionValues PartitionField SetPartitionSpec RecordedStats
             DictionaryColumns DictionaryColumn DvEntry InlineDeletes ColdEntry PkSeq CreateTable
             TableRef SetSchema SetConfig SetCurrentSnapshot AdvanceSeq AddFiles RemoveBySnapshot
-            FileKeys SnapshotDelta SeqRange SeqRangeException SetGroup RemoveGroups
+            FileKeys SnapshotDelta SeqRange SeqRangeException SetGroup RemoveGroups RetiredFiles
+            RetiredFile ReplaceFiles
             AddDeleteFiles RemoveDeleteFiles SetTableStats AddColdFiles SetPkIndex IndexRun
             InlinedData UpdateInlinedData RemoveInlined InlinedDelete SetInlinedDeletesPublished
             AddKeys ClearInsertRecords AddPartition AdvanceSourcePosition Unconverted Prepare

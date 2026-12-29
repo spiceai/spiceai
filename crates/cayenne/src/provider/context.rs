@@ -685,6 +685,12 @@ impl CayenneContext {
             })
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_compaction_picker(&self, trigger_files: usize, target_bytes: i64) {
+        self.live_actuators
+            .set_compaction_picker(trigger_files, target_bytes);
+    }
+
     /// Build the compaction picker config from the underlying `VortexConfig`.
     #[must_use]
     pub(crate) fn compaction_picker_config(&self) -> super::compaction::CompactionPickerConfig {
