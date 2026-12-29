@@ -5472,7 +5472,7 @@ async fn a_merge_with_nothing_to_choose_makes_no_writer_wait() {
     let running_merge = ProtectedMergeClaimGuard::try_claim(
         &provider.protected_merge_claims,
         held_runs,
-        0,
+        Some(0),
         0,
         None,
         |_| true,
@@ -5542,7 +5542,7 @@ async fn a_protected_merge_that_chooses_no_inputs_records_why() {
         let _running = ProtectedMergeClaimGuard::try_claim(
             &provider.protected_merge_claims,
             runs[..2].to_vec(),
-            1,
+            Some(1),
             0,
             None,
             |_| true,
@@ -5554,7 +5554,7 @@ async fn a_protected_merge_that_chooses_no_inputs_records_why() {
         let _running = ProtectedMergeClaimGuard::try_claim(
             &provider.protected_merge_claims,
             runs[..1].to_vec(),
-            0,
+            Some(0),
             0,
             None,
             |_| true,

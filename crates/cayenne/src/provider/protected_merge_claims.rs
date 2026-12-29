@@ -52,7 +52,8 @@ pub(crate) struct ProtectedMergeClaims {
 struct ProtectedMergeClaim {
     claim_id: u64,
     snapshot_ids: Vec<String>,
-    /// `None` for a datalake merge, which reserves bytes but no tier.
+    /// `None` for a datalake merge, which reserves bytes but no tier, and for a
+    /// seq-prefix bake, which is not chosen by size.
     tier: Option<u32>,
     bytes: u64,
 }
@@ -106,23 +107,25 @@ impl ProtectedMergeClaims {
             .fold(0u64, |total, claim| total.saturating_add(claim.bytes))
     }
 
-    /// Claims `snapshot_ids` for a merge at `tier` reading `bytes`. Returns the
+    /// Claims `snapshot_ids` for a merge at `tier`, or for a bake beside merges of
+    /// any tier when `None`, reading `bytes`. Returns the
     /// claim id, or `None` if a run is claimed or no longer live, `tier` is not
     /// below every running merge, or the claim would exceed `max_pass_bytes`
     /// together with the running merges.
     fn try_insert(
         &mut self,
         snapshot_ids: Vec<String>,
-        tier: u32,
+        tier: Option<u32>,
         bytes: u64,
         max_pass_bytes: Option<u64>,
         is_live: impl Fn(&str) -> bool,
     ) -> Option<u64> {
-        if self
-            .claims
-            .iter()
-            .any(|claim| claim.tier.is_some_and(|held| held <= tier))
-        {
+        if self.claims.iter().any(|claim| {
+            claim
+                .tier
+                .zip(tier)
+                .is_some_and(|(held, tier)| held <= tier)
+        }) {
             return None;
         }
         if !self.fits(bytes, max_pass_bytes) {
@@ -138,7 +141,7 @@ impl ProtectedMergeClaims {
         if overlaps {
             return None;
         }
-        Some(self.push(snapshot_ids, Some(tier), bytes))
+        Some(self.push(snapshot_ids, tier, bytes))
     }
 
     /// Reserves `bytes` of the pass budget for a datalake merge. Returns the
@@ -223,7 +226,7 @@ impl ProtectedMergeClaimGuard {
     pub(crate) fn try_claim(
         claims: &Arc<Mutex<ProtectedMergeClaims>>,
         snapshot_ids: Vec<String>,
-        tier: u32,
+        tier: Option<u32>,
         bytes: u64,
         max_pass_bytes: Option<u64>,
         is_live: impl Fn(&str) -> bool,
@@ -276,34 +279,34 @@ mod tests {
         let mut claims = ProtectedMergeClaims::default();
 
         let large = claims
-            .try_insert(ids(&["a", "b"]), 2, 400, None, live)
+            .try_insert(ids(&["a", "b"]), Some(2), 400, None, live)
             .expect("first merge claims its runs");
         assert!(
             claims
-                .try_insert(ids(&["b", "c"]), 0, 1, None, live)
+                .try_insert(ids(&["b", "c"]), Some(0), 1, None, live)
                 .is_none(),
             "a run another merge holds cannot be claimed"
         );
         assert!(
             claims
-                .try_insert(ids(&["c", "d"]), 2, 1, None, live)
+                .try_insert(ids(&["c", "d"]), Some(2), 1, None, live)
                 .is_none(),
             "a second merge at the running merge's tier is refused"
         );
         assert!(
             claims
-                .try_insert(ids(&["c", "d"]), 3, 1, None, live)
+                .try_insert(ids(&["c", "d"]), Some(3), 1, None, live)
                 .is_none(),
             "a larger-tier merge is refused while a merge runs"
         );
         assert!(
             claims
-                .try_insert(ids(&["c", "d"]), 0, 1, None, |id| id != "d")
+                .try_insert(ids(&["c", "d"]), Some(0), 1, None, |id| id != "d")
                 .is_none(),
             "a run already merged away (no longer live) cannot be claimed"
         );
         let small = claims
-            .try_insert(ids(&["c", "d"]), 0, 8, None, live)
+            .try_insert(ids(&["c", "d"]), Some(0), 8, None, live)
             .expect("disjoint lower-tier merge is admitted");
 
         let view = claims.view();
@@ -332,18 +335,18 @@ mod tests {
         let stale_view = claims.view();
         assert_eq!(stale_view.remaining_budget(budget), Some(1_000));
         claims
-            .try_insert(ids(&["a", "b"]), 2, 900, budget, live)
+            .try_insert(ids(&["a", "b"]), Some(2), 900, budget, live)
             .expect("large merge fits the budget");
 
         assert!(
             claims
-                .try_insert(ids(&["c", "d"]), 0, 400, budget, live)
+                .try_insert(ids(&["c", "d"]), Some(0), 400, budget, live)
                 .is_none(),
             "900 + 400 exceeds the 1,000-byte budget"
         );
         assert!(
             claims
-                .try_insert(ids(&["c", "d"]), 0, 100, budget, live)
+                .try_insert(ids(&["c", "d"]), Some(0), 100, budget, live)
                 .is_some(),
             "900 + 100 fits exactly"
         );
@@ -364,24 +367,34 @@ mod tests {
 
         let stale = published.load_full();
         let merge =
-            ProtectedMergeClaimGuard::try_claim(&claims, ids(&["a", "b"]), 1, 10, None, live)
+            ProtectedMergeClaimGuard::try_claim(&claims, ids(&["a", "b"]), Some(1), 10, None, live)
                 .expect("the finishing merge holds the runs");
         // The finishing merge publishes its replacement, then drops its claim.
         published.store(Arc::new(HashMap::from([("merged".to_string(), 0_i64)])));
         drop(merge);
 
         assert!(
-            ProtectedMergeClaimGuard::try_claim(&claims, ids(&["a", "b"]), 0, 10, None, |id| {
-                stale.contains_key(id)
-            })
+            ProtectedMergeClaimGuard::try_claim(
+                &claims,
+                ids(&["a", "b"]),
+                Some(0),
+                10,
+                None,
+                |id| { stale.contains_key(id) }
+            )
             .is_some(),
             "a snapshot loaded before the lock admits inputs that are already gone"
         );
         claims.lock().claims.clear();
         assert!(
-            ProtectedMergeClaimGuard::try_claim(&claims, ids(&["a", "b"]), 0, 10, None, |id| {
-                published.load().contains_key(id)
-            })
+            ProtectedMergeClaimGuard::try_claim(
+                &claims,
+                ids(&["a", "b"]),
+                Some(0),
+                10,
+                None,
+                |id| { published.load().contains_key(id) }
+            )
             .is_none(),
             "reading liveness inside the callback rejects them"
         );
@@ -402,13 +415,26 @@ mod tests {
         assert_eq!(view.len(), 0, "a reservation is not a subset merge");
 
         assert!(
-            ProtectedMergeClaimGuard::try_claim(&claims, ids(&["a", "b"]), 3, 400, budget, live)
-                .is_none(),
+            ProtectedMergeClaimGuard::try_claim(
+                &claims,
+                ids(&["a", "b"]),
+                Some(3),
+                400,
+                budget,
+                live
+            )
+            .is_none(),
             "700 + 400 exceeds the 1,000-byte budget"
         );
-        let subset =
-            ProtectedMergeClaimGuard::try_claim(&claims, ids(&["a", "b"]), 3, 300, budget, live)
-                .expect("a subset merge at any tier fits the remaining 300 bytes");
+        let subset = ProtectedMergeClaimGuard::try_claim(
+            &claims,
+            ids(&["a", "b"]),
+            Some(3),
+            300,
+            budget,
+            live,
+        )
+        .expect("a subset merge at any tier fits the remaining 300 bytes");
         assert!(
             ProtectedMergeClaimGuard::try_reserve(&claims, 1, budget).is_none(),
             "the budget is full"
@@ -427,12 +453,12 @@ mod tests {
     fn claim_guard_releases_on_drop() {
         let claims = Arc::new(Mutex::new(ProtectedMergeClaims::default()));
         let guard =
-            ProtectedMergeClaimGuard::try_claim(&claims, ids(&["a", "b"]), 1, 10, None, live)
+            ProtectedMergeClaimGuard::try_claim(&claims, ids(&["a", "b"]), Some(1), 10, None, live)
                 .expect("claim");
         drop(guard);
         assert!(claims.lock().is_empty(), "drop releases the claim");
         assert!(
-            ProtectedMergeClaimGuard::try_claim(&claims, ids(&["a", "b"]), 1, 10, None, live)
+            ProtectedMergeClaimGuard::try_claim(&claims, ids(&["a", "b"]), Some(1), 10, None, live)
                 .is_some(),
             "released runs can be claimed by a later merge"
         );

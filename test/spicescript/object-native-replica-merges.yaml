@@ -182,6 +182,8 @@ steps:
     only: a
   - wait-metric: { name: cayenne_compaction_merged_bytes_count, labels: { table: orders, kind: bake, ran_on: replica }, above: 1, timeout: 10s }
     only: b
+  - assert-log: { contains: "Committed a seq-prefix bake another instance ran.*tombstones_reclaimed=[1-9]" }
+    only: a
   - stop-background: { id: churn_bake }
     only: a
   - <<: *same_rows

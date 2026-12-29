@@ -248,7 +248,6 @@ struct BakePlan {
     snapshot_at_capture: String,
     max_pass_bytes: Option<u64>,
     input_bytes: u64,
-    largest_input_bytes: u64,
     input_files: usize,
 }
 
@@ -261,6 +260,7 @@ struct BakeRewrite {
 
 /// What a bake may prune ([`CayenneTableProvider::bake_prune`]).
 struct BakePrune {
+    prefix_cutoff: i64,
     /// Whether every live snapshot allows the prune.
     clean_prefix_holds: bool,
     /// The sequence of a live snapshot that does not.
@@ -44469,7 +44469,7 @@ impl CayenneTableProvider {
         let Some(_claim) = ProtectedMergeClaimGuard::try_claim(
             &self.protected_merge_claims,
             input_ids,
-            selected_tier,
+            Some(selected_tier),
             total_input_bytes,
             max_pass_bytes,
             |id| self.protected_snapshots.load().contains_key(id),
@@ -45388,7 +45388,6 @@ impl CayenneTableProvider {
             claimed.remaining_budget(max_pass_bytes)
         });
         let mut selected_input_bytes: u64 = 0;
-        let mut largest_input_bytes: u64 = 0;
         let mut selected_input_files: usize = 0;
         // Why the prefix stopped short, for the skip log below. A budget stop is
         // expected steady state; a sizing failure is an I/O problem that must not
@@ -45438,7 +45437,6 @@ impl CayenneTableProvider {
                 break;
             }
             selected_input_bytes = next;
-            largest_input_bytes = largest_input_bytes.max(candidate_bytes);
             selected_input_files += candidate_files;
             if files.is_empty() {
                 // Empty manifest ⟹ a CDC-published snapshot whose async manifest
@@ -45551,7 +45549,6 @@ impl CayenneTableProvider {
             snapshot_at_capture,
             max_pass_bytes,
             input_bytes: selected_input_bytes,
-            largest_input_bytes,
             input_files: selected_input_files,
         })
     }
@@ -45843,19 +45840,6 @@ impl CayenneTableProvider {
                 prefix_cutoff,
                 duration_ms = compaction_start.elapsed().as_millis(),
                 "Seq-prefix bake completed; pruned deletion index at or below T"
-            );
-        } else {
-            // Publishing the merge is always safe; only the prune was unsafe.
-            tracing::warn!(
-                target: "cayenne::compaction",
-                table = self.table_metadata.table_name.as_str(),
-                merged_inputs = selected.len(),
-                new_snapshot_id = new_snapshot_id.as_str(),
-                prefix_cutoff,
-                violating_min_sequence = prune.violating_min,
-                "Seq-prefix bake merge committed but deletion-index prune SKIPPED: a live \
-                 snapshot still has min_sequence <= T (clean-prefix invariant violated). \
-                 Pruning would risk resurrecting a deleted row; the index is left intact."
             );
         }
 
@@ -48333,6 +48317,7 @@ impl CayenneTableProvider {
                 }
             };
         BakePrune {
+            prefix_cutoff,
             clean_prefix_holds,
             violating_min,
             cutoff: prune_cutoff,
@@ -48386,6 +48371,18 @@ impl CayenneTableProvider {
             // The prune was withheld: the bake pruned nothing.
             self.context
                 .record_bake_prune(self.pk_deletion_snapshot().delete_len(), 0);
+            // Publishing the merge is always safe; only the prune was unsafe.
+            tracing::warn!(
+                target: "cayenne::compaction",
+                table = self.table_metadata.table_name.as_str(),
+                merged_inputs = bake.input_ids.len(),
+                new_snapshot_id = bake.merged_snapshot_id,
+                prefix_cutoff = prune.prefix_cutoff,
+                violating_min_sequence = prune.violating_min,
+                "Seq-prefix bake merge committed but deletion-index prune SKIPPED: a live \
+                 snapshot still has min_sequence <= T (clean-prefix invariant violated). \
+                 Pruning would risk resurrecting a deleted row; the index is left intact."
+            );
         }
         Ok(())
     }
@@ -70438,6 +70435,9 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
             );
         }
         let bake_owed = key_mode && (deletion_index_len >= bake_trigger || over_mem_ceiling);
+        if !bake_owed || over_mem_ceiling {
+            self.no_bake_left_to_other_instances();
+        }
         if bake_owed {
             maintenance_metrics::track_trigger(
                 bake_table_name,
@@ -95050,7 +95050,7 @@ mod tests {
         let claim = ProtectedMergeClaimGuard::try_claim(
             &provider.protected_merge_claims,
             vec![newest],
-            0,
+            Some(0),
             0,
             None,
             |_| true,
@@ -95154,7 +95154,7 @@ mod tests {
         let claim = ProtectedMergeClaimGuard::try_claim(
             &provider.protected_merge_claims,
             vec!["run".to_string()],
-            0,
+            Some(0),
             0,
             None,
             |_| true,
@@ -95391,7 +95391,7 @@ mod tests {
         let running_merge = ProtectedMergeClaimGuard::try_claim(
             &provider.protected_merge_claims,
             vec![newest],
-            0,
+            Some(0),
             0,
             None,
             |_| true,
@@ -95573,7 +95573,7 @@ mod tests {
         let claim = ProtectedMergeClaimGuard::try_claim(
             &provider.protected_merge_claims,
             vec![runs[1].clone()],
-            0,
+            Some(0),
             0,
             None,
             |_| true,
@@ -95684,7 +95684,7 @@ mod tests {
         let claim = ProtectedMergeClaimGuard::try_claim(
             &provider.protected_merge_claims,
             vec![runs[0].clone()],
-            0,
+            Some(0),
             0,
             None,
             |_| true,
@@ -96103,7 +96103,7 @@ mod tests {
         let claim = ProtectedMergeClaimGuard::try_claim(
             &provider.protected_merge_claims,
             vec![runs[2].clone()],
-            5,
+            Some(5),
             0,
             None,
             |_| true,

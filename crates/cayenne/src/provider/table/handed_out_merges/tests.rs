@@ -587,7 +587,7 @@ async fn a_merge_that_does_not_match_its_inputs_or_files_is_refused() {
             merged
                 .input_ids
                 .iter()
-                .all(|id| handed_out.writer_merges.contains(id))
+                .all(|id| handed_out.writers.snapshots.contains(id))
         );
         handed_out.assigned.insert(
             merged.id.clone(),
@@ -597,6 +597,7 @@ async fn a_merge_that_does_not_match_its_inputs_or_files_is_refused() {
                 cutoff,
                 bake_prefix: None,
                 expires_at: Instant::now(),
+                counted: true,
                 committing: false,
             },
         );
@@ -1054,7 +1055,8 @@ async fn a_bake_ends_before_a_snapshot_another_merge_holds() {
         ProtectedMergeClaimGuard::try_claim(
             &table.protected_merge_claims,
             vec![id.clone()],
-            u32::MAX,
+            // The tier of these inputs, which a bake does not wait for.
+            Some(0),
             0,
             None,
             |_| true,
@@ -1213,4 +1215,61 @@ async fn the_floor_of_later_cutoffs_rises_before_a_bake_prunes() {
     let merged = pair.merge(&merge).await;
     assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
     pair.assert_rows().await;
+}
+
+/// The writer may put off the bake that an instance did not return, and every
+/// later bake has the same oldest snapshots: it goes out again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bake_the_writer_put_off_goes_out_again() {
+    let pair = Pair::with_a_bake_due("handed_out_bake_again", 600_000).await;
+    let table = &pair.writer.table;
+    pair.drain_writes_maintenance().await;
+    let lost = pair.hand_out().await;
+    for assigned in table.handed_out_merges.lock().assigned.values_mut() {
+        assigned.expires_at = Instant::now();
+    }
+    table.expire_handed_out_merges();
+    assert!(
+        table.choose_bake().await.is_none(),
+        "the writer has a turn first"
+    );
+    assert!(!table.leaves_bake_to_other_instances());
+    // Its turn passed without a bake.
+    assert!(table.leaves_bake_to_other_instances());
+    let merge = pair.hand_out().await;
+    assert!(merge.bake);
+    assert_eq!(merge.inputs, lost.inputs);
+    let merged = pair.merge(&merge).await;
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    pair.assert_rows().await;
+}
+
+/// The writer waits for no bake whose snapshots left, and says so when it returns.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bake_whose_snapshots_left_is_not_waited_for() {
+    let pair = Pair::with_a_bake_due("handed_out_bake_left", 600_000).await;
+    let table = &pair.writer.table;
+    pair.drain_writes_maintenance().await;
+    let merge = pair.hand_out().await;
+    let merged = pair.merge(&merge).await;
+    // As with the index over its memory ceiling.
+    assert!(
+        table
+            .bake_seq_prefix_protected_snapshots()
+            .await
+            .expect("the writer bakes")
+    );
+    table.expire_handed_out_merges();
+    assert!(!table.handed_out_merges.lock().holds_bake());
+    assert_eq!(table.protected_merge_claims.lock().view().len(), 0);
+    assert!(table.protected_merge_claims.lock().is_empty());
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Overtaken);
+    pair.assert_rows().await;
+    assert_eq!(
+        pair.outcomes(CompactionKind::Bake),
+        [
+            CompactionOutcome::Committed,
+            CompactionOutcome::AbortedConcurrentChange
+        ]
+    );
 }

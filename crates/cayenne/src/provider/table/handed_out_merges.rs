@@ -76,14 +76,17 @@ pub enum MergeCommitOutcome {
 
 /// A merge the writer handed out, by the id its output snapshot gets, kept until it was answered or lost an input.
 struct Assigned {
-    /// Gone once the merge ran out of time: its inputs are the writer's to merge,
-    /// and a late return commits only if the writer has not merged them yet.
+    /// Gone once the merge ran out of time, when its inputs are the writer's to
+    /// merge and a late return commits only if the writer has not merged them yet,
+    /// or once an input left the dataset.
     claim: Option<ProtectedMergeClaimGuard>,
     input_ids: Vec<String>,
     cutoff: i64,
     /// For a bake, the highest sequence of a row in its inputs.
     bake_prefix: Option<i64>,
     expires_at: Instant,
+    /// Whether how it ended is counted, so that a late return is not.
+    counted: bool,
     /// Whether a return of it is being committed.
     committing: bool,
 }
@@ -101,6 +104,7 @@ fn kind_of(bake_prefix: Option<i64>) -> CompactionKind {
 struct ChosenMerge {
     inputs: Vec<(String, i64)>,
     bytes: u64,
+    /// Read for a size-tier merge only.
     largest_input_bytes: u64,
     max_pass_bytes: Option<u64>,
     cutoff: i64,
@@ -110,9 +114,30 @@ struct ChosenMerge {
 
 impl Assigned {
     /// Releases the claim, so that the writer merges the inputs.
-    fn leave_to_writer(&mut self, writer_merges: &mut HashSet<String>) {
+    fn leave_to_writer(&mut self, writers: &mut WritersOwn) {
         self.claim = None;
-        writer_merges.extend(self.input_ids.iter().cloned());
+        self.counted = true;
+        writers.take(self.bake_prefix, &self.input_ids);
+    }
+}
+
+/// What other instances did not merge, or not validly, and the writer does.
+#[derive(Default)]
+struct WritersOwn {
+    snapshots: HashSet<String>,
+    /// Whether the next bake is the writer's to try. It is not kept by snapshot:
+    /// the writer can put its bake off, and every later bake has the same oldest
+    /// snapshots.
+    bake: bool,
+}
+
+impl WritersOwn {
+    fn take(&mut self, bake_prefix: Option<i64>, input_ids: &[String]) {
+        if bake_prefix.is_some() {
+            self.bake = true;
+        } else {
+            self.snapshots.extend(input_ids.iter().cloned());
+        }
     }
 }
 
@@ -120,9 +145,7 @@ impl Assigned {
 #[derive(Default)]
 pub(crate) struct HandedOutMerges {
     assigned: HashMap<String, Assigned>,
-    /// Snapshots whose merge was not returned in time or was not valid: the
-    /// writer merges them.
-    writer_merges: HashSet<String>,
+    writers: WritersOwn,
     last_asked: Option<Instant>,
     /// Since when a merge is due that no instance took.
     due_since: Option<Instant>,
@@ -145,22 +168,34 @@ impl HandedOutMerges {
     fn expire(&mut self, now: Instant) -> Vec<CompactionKind> {
         let mut expired = Vec::new();
         for assigned in self.assigned.values_mut() {
-            if !assigned.committing && assigned.expires_at <= now && assigned.claim.is_some() {
-                expired.push(kind_of(assigned.bake_prefix));
-                assigned.leave_to_writer(&mut self.writer_merges);
+            if assigned.committing || assigned.counted || assigned.expires_at > now {
+                continue;
+            }
+            expired.push(kind_of(assigned.bake_prefix));
+            if assigned.claim.is_some() {
+                assigned.leave_to_writer(&mut self.writers);
+            } else {
+                // Its inputs left before: there is nothing to merge.
+                assigned.counted = true;
             }
         }
         expired
     }
 
-    /// Forgets the snapshots and the late merges that are no longer live.
-    fn retain_live(&mut self, live: &HashMap<String, i64>) {
-        self.writer_merges.retain(|id| live.contains_key(id));
+    /// Releases the claims, and forgets the snapshots and the late merges, that are
+    /// no longer live by `now`. Says whether it released a claim.
+    fn retain_live(&mut self, live: &HashMap<String, i64>, now: Instant) -> bool {
+        self.writers.snapshots.retain(|id| live.contains_key(id));
+        let mut released = false;
         self.assigned.retain(|_, assigned| {
-            assigned.claim.is_some()
-                || assigned.committing
-                || assigned.input_ids.iter().all(|id| live.contains_key(id))
+            if assigned.committing || assigned.input_ids.iter().all(|id| live.contains_key(id)) {
+                return true;
+            }
+            released |= assigned.claim.take().is_some();
+            // Until then its return is told that another change overtook it.
+            assigned.expires_at > now
         });
+        released
     }
 
     fn holds_bake(&self) -> bool {
@@ -203,13 +238,14 @@ impl CayenneTableProvider {
     }
 
     fn expire_handed_out_merges(&self) {
-        let expired = {
+        let (expired, released) = {
+            let now = Instant::now();
             let mut handed_out = self.handed_out_merges.lock();
-            let expired = handed_out.expire(Instant::now());
-            handed_out.retain_live(&self.protected_snapshots.load());
-            expired
+            let expired = handed_out.expire(now);
+            let released = handed_out.retain_live(&self.protected_snapshots.load(), now);
+            (expired, released)
         };
-        if !expired.is_empty() {
+        if released || !expired.is_empty() {
             self.ask_for_held_back_pass_if_owed();
         }
         for kind in expired {
@@ -275,7 +311,10 @@ impl CayenneTableProvider {
     /// instance: one asks for merges, and the merge has not been due for longer
     /// than one compaction interval.
     pub(super) fn leaves_merge_to_other_instances(&self) -> bool {
-        self.leaves_to_other_instances(|handed_out| &mut handed_out.due_since)
+        self.leaves_to_other_instances(
+            |handed_out| &mut handed_out.due_since,
+            |handed_out| handed_out.writers.snapshots.is_empty(),
+        )
     }
 
     /// [`Self::leaves_merge_to_other_instances`] for a due bake, which the writer
@@ -283,13 +322,29 @@ impl CayenneTableProvider {
     /// read the same snapshots.
     pub(super) fn leaves_bake_to_other_instances(&self) -> bool {
         self.expire_handed_out_merges();
-        self.handed_out_merges.lock().holds_bake()
-            || self.leaves_to_other_instances(|handed_out| &mut handed_out.bake_due_since)
+        {
+            let mut handed_out = self.handed_out_merges.lock();
+            if handed_out.holds_bake() {
+                return true;
+            }
+            if std::mem::take(&mut handed_out.writers.bake) {
+                handed_out.bake_due_since = None;
+                return false;
+            }
+        }
+        self.leaves_to_other_instances(|handed_out| &mut handed_out.bake_due_since, |_| true)
     }
 
+    /// Forgets since when a bake is due, once none is.
+    pub(super) fn no_bake_left_to_other_instances(&self) {
+        self.handed_out_merges.lock().bake_due_since = None;
+    }
+
+    /// `may_leave` says whether the writer has none of its own to run first.
     fn leaves_to_other_instances(
         &self,
         due_since_of: fn(&mut HandedOutMerges) -> &mut Option<Instant>,
+        may_leave: fn(&HandedOutMerges) -> bool,
     ) -> bool {
         self.expire_handed_out_merges();
         let interval = self.merge_hand_out_interval();
@@ -314,7 +369,7 @@ impl CayenneTableProvider {
         if silent_for > interval * 2 {
             return false;
         }
-        if !handed_out.writer_merges.is_empty() {
+        if !may_leave(&handed_out) {
             return false;
         }
         let due_since = *due_since_of(&mut handed_out).get_or_insert(now);
@@ -330,7 +385,11 @@ impl CayenneTableProvider {
     /// The bake that is due, chosen as the writer chooses its own, but without
     /// the snapshots other merges hold.
     async fn choose_bake(&self) -> Option<ChosenMerge> {
-        if !self.bake_owed_now() {
+        // Over the ceiling the writer bakes at once.
+        if !self.bake_owed_now()
+            || self.deletion_index_over_memory_ceiling()
+            || self.handed_out_merges.lock().writers.bake
+        {
             return None;
         }
         // The writer's own bake claims no snapshot, but holds this lock alone.
@@ -345,7 +404,6 @@ impl CayenneTableProvider {
             deletion_snapshot,
             max_pass_bytes,
             input_bytes,
-            largest_input_bytes,
             ..
         } = Box::pin(self.plan_bake(Some(&claimed), &mut false))
             .await
@@ -353,7 +411,7 @@ impl CayenneTableProvider {
         Some(ChosenMerge {
             inputs: selected,
             bytes: input_bytes,
-            largest_input_bytes,
+            largest_input_bytes: 0,
             max_pass_bytes,
             cutoff: fence_max_delete_seq,
             deletion_snapshot,
@@ -397,20 +455,25 @@ impl CayenneTableProvider {
     /// writer keeps one of them.
     fn claim_chosen(&self, chosen: &ChosenMerge) -> Option<ProtectedMergeClaimGuard> {
         let input_ids: Vec<String> = chosen.inputs.iter().map(|(id, _)| id.clone()).collect();
-        {
-            let writer_merges = &self.handed_out_merges.lock().writer_merges;
-            if input_ids.iter().any(|id| writer_merges.contains(id)) {
+        // A bake is chosen by age and not by size, so it runs beside a merge of any
+        // tier.
+        let tier = if chosen.bake_prefix.is_some() {
+            None
+        } else {
+            let writers = &self.handed_out_merges.lock().writers;
+            if input_ids.iter().any(|id| writers.snapshots.contains(id)) {
                 return None;
             }
-        }
-        ProtectedMergeClaimGuard::try_claim(
-            &self.protected_merge_claims,
-            input_ids,
-            protected_snapshot_size_tier(
+            Some(protected_snapshot_size_tier(
                 chosen.largest_input_bytes,
                 PROTECTED_TIER_BASE_BYTES,
                 PROTECTED_TIER_GROWTH,
-            ),
+            ))
+        };
+        ProtectedMergeClaimGuard::try_claim(
+            &self.protected_merge_claims,
+            input_ids,
+            tier,
             chosen.bytes,
             chosen.max_pass_bytes,
             |id| self.protected_snapshots.load().contains_key(id),
@@ -507,6 +570,7 @@ impl CayenneTableProvider {
                     cutoff,
                     bake_prefix,
                     expires_at,
+                    counted: false,
                     committing: false,
                 },
             );
@@ -583,9 +647,12 @@ impl CayenneTableProvider {
             let Some(_pass) = crate::provider::compaction::try_track_compaction_pass() else {
                 return Ok(None);
             };
-            // As for a bake of this instance's own: one at a time in the process.
+            // As for a bake of this instance's own: one at a time in the process, and
+            // the slot after the permit, since a pass that waits for it holds one.
+            // Every claim lasts this long besides the time for its bytes.
             let _bake_slot = if merge.bake {
-                let Some(slot) = table.wait_for_bake_slot().await else {
+                let slot = tokio::time::timeout(SHORTEST_INTERVAL, table.wait_for_bake_slot());
+                let Ok(Some(slot)) = slot.await else {
                     return Ok(None);
                 };
                 Some(slot)
@@ -876,7 +943,7 @@ impl CayenneTableProvider {
             input_ids: assigned.input_ids.clone(),
             cutoff: assigned.cutoff,
             bake_prefix: assigned.bake_prefix,
-            late: assigned.claim.is_none(),
+            late: assigned.counted,
         }))
     }
 
@@ -985,6 +1052,7 @@ impl CayenneTableProvider {
             merged_snapshot_id: &merged.id,
             input_ids: &merged.input_ids,
         };
+        let held = self.pk_deletion_snapshot().delete_len();
         let pruned = Box::pin(self.prune_after_bake(
             &prune,
             &bake,
@@ -993,17 +1061,22 @@ impl CayenneTableProvider {
             self.holds_position_deletes(),
         ))
         .await;
+        if let Err(error) = pruned {
+            tracing::warn!(
+                "Dataset '{}' (cayenne) could not drop deletes from memory that a merge had applied, so it holds them until a later merge drops them. Queries and writes are not affected. Cause: {error}",
+                self.table_name()
+            );
+        }
+        let left = self.pk_deletion_snapshot().delete_len();
         tracing::debug!(
             target: "cayenne::compaction",
             table = self.table_name(),
             merge = merged.id.as_str(),
             prefix_cutoff,
-            clean_prefix_holds = prune.clean_prefix_holds,
-            error = ?pruned.err(),
+            tombstones_reclaimed = held.saturating_sub(left),
             "Committed a seq-prefix bake another instance ran"
         );
-        self.context
-            .record_bake_residual(self.pk_deletion_snapshot().delete_len());
+        self.context.record_bake_residual(left);
     }
 
     /// The newest deletion threshold of `merged`'s inputs. `None` when one left.
@@ -1153,9 +1226,7 @@ impl Committing<'_> {
         let mut handed_out = self.handed_out.lock();
         handed_out.assigned.remove(self.id);
         if refused {
-            handed_out
-                .writer_merges
-                .extend(self.input_ids.iter().cloned());
+            handed_out.writers.take(self.bake_prefix, &self.input_ids);
         }
     }
 }
@@ -1164,13 +1235,11 @@ impl Drop for Committing<'_> {
     fn drop(&mut self) {
         let mut handed_out = self.handed_out.lock();
         let HandedOutMerges {
-            assigned,
-            writer_merges,
-            ..
+            assigned, writers, ..
         } = &mut *handed_out;
         if let Some(assigned) = assigned.get_mut(self.id) {
             assigned.committing = false;
-            assigned.leave_to_writer(writer_merges);
+            assigned.leave_to_writer(writers);
         }
     }
 }

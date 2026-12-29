@@ -2802,7 +2802,9 @@ the writer prunes.
   the pass budget, below any delete still only in its memory, and only when every
   other live snapshot has applied the deletes up to the *prefix*, the newest row
   in the inputs, or holds no row that old. The inputs also end before the first
-  snapshot that another merge holds. The writer keeps the prefix in its record.
+  snapshot that another merge holds. A bake is chosen by age and not by size, so
+  it counts for no size tier and runs beside a merge of any. The writer keeps the
+  prefix in its record.
 - **Commit.** As for any merge, but with the compaction lock held alone, as the
   writer holds it for a bake of its own: no merge of its own or another
   instance commits between the check below and the prune.
@@ -2812,9 +2814,11 @@ the writer prunes.
   sequence below the oldest inline row. If they do not, the merge stands and
   nothing is pruned.
 - **When none comes back.** The writer leaves a due bake while an instance runs
-  it, and otherwise for one interval, as for a merge. Then it bakes itself. It does
-  not leave one when the index is over its memory ceiling. An instance runs one
-  bake at a time, its own included.
+  it, and otherwise for one interval, as for a merge. Then it bakes itself. A bake
+  that ran out of time or was not valid gives the writer the next turn, and later
+  ones go out again. It does not leave one when the index is over its memory
+  ceiling. An instance runs one bake at a time, its own included, and gives a
+  handed-out one back when it cannot start it within the shortest interval.
 
 The model needs no run of its own for this: it hands out any two snapshots, and
 its prune can come at any step, right after a bake's swap included.
