@@ -2416,6 +2416,19 @@ impl DataFusion {
         let dataset_access_mode = dataset.access();
         let dataset_table_ref = dataset.name.clone();
 
+        // An append refresh can finish as soon as the acceleration starts.
+        // A file-backed OTLP dataset can still have acknowledged records in
+        // its log at that point. Publish readiness only after replay.
+        let recovery = (matches!(&table, Table::Accelerated { .. })
+            && dataset_access_mode.allows_write()
+            && dataset.is_file_accelerated()
+            && crate::dataconnector::sink::stores_of(&dataset)
+                .is_some_and(|store| crate::otlp_staging::logged(store.signal)))
+        .then(|| {
+            self.runtime_status
+                .begin_dataset_recovery(&dataset_table_ref)
+        });
+
         let is_ready = match table {
             Table::Accelerated {
                 source,
@@ -2550,6 +2563,10 @@ impl DataFusion {
                 None
             }
         };
+
+        if let Some(recovery) = recovery {
+            recovery.finish();
+        }
 
         // A dataset that stores profiles counts the samples written to it from here, at 0:
         // its table is registered and takes writes, and none is written yet. A dataset

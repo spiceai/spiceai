@@ -156,7 +156,11 @@ impl AcceleratedStore for CayenneStore {
         Some(IngestLogHome {
             dir,
             checkpoint: cayenne::provider::INGEST_LOG_CHECKPOINT.to_string(),
-            held: Arc::new(Held(held)),
+            held: Arc::new(Held {
+                rows: held,
+                writes: self.0.write_gate().clone(),
+                name: self.0.table_name().to_owned(),
+            }),
         })
     }
 
@@ -347,19 +351,32 @@ fn staged_batch_outcome(
 
 /// A Cayenne dataset's held rows, as a stager holds and releases them.
 #[derive(Debug)]
-struct Held(Arc<cayenne::provider::HeldRows>);
+struct Held {
+    rows: Arc<cayenne::provider::HeldRows>,
+    writes: cayenne::catalog::DataWriteGate,
+    name: String,
+}
 
+#[deny(clippy::missing_trait_methods)]
 impl HeldRows for Held {
+    fn ensure_writes_allowed(&self) -> Result<(), String> {
+        if self.writes.allows() {
+            Ok(())
+        } else {
+            Err(self.writes.refusal(&self.name))
+        }
+    }
+
     fn hold(&self, position: u64, rows: Vec<RecordBatch>) {
-        self.0.hold(position, rows);
+        self.rows.hold(position, rows);
     }
 
     fn release_through(&self, position: u64) {
-        self.0.release_through(position);
+        self.rows.release_through(position);
     }
 
     fn log_attached(&self) {
-        self.0.log_attached();
+        self.rows.log_attached();
     }
 }
 

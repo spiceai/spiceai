@@ -148,6 +148,14 @@ pub struct IngestLogHome {
 /// committed them: a query reads them beside the table's committed rows, each
 /// row once, until a staged batch whose checkpoint covers them commits.
 pub trait HeldRows: std::fmt::Debug + Send + Sync {
+    /// Check the writer generation of the table the log was opened for. A
+    /// replacement table can have permission to write while this one has lost it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the table's refusal when it may no longer accept an export.
+    fn ensure_writes_allowed(&self) -> Result<(), String>;
+
     /// Holds `rows`, acknowledged at `position` of the log.
     fn hold(&self, position: u64, rows: Vec<RecordBatch>);
 

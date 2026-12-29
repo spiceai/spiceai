@@ -230,7 +230,7 @@ impl CachedReads {
 }
 
 /// Whether `signal`'s exports are acknowledged at a dataset's ingest log when it keeps one.
-const fn logged(signal: OtlpSignal) -> bool {
+pub(crate) const fn logged(signal: OtlpSignal) -> bool {
     matches!(
         signal,
         OtlpSignal::Logs | OtlpSignal::Traces | OtlpSignal::Profiles
@@ -583,7 +583,9 @@ impl IngestLog {
         self.cached_reads
             .forget_with(|| staged_ingest::forget_cached_reads(df, dataset))
             .await;
-        Ok(())
+        // A lease can expire during a sync or cache invalidation. Keep any
+        // durable records for replay, but only the writer may acknowledge them.
+        self.held.ensure_writes_allowed()
     }
 
     /// [`Self::store`], up to the acknowledgement: `false` for an export of no rows, which
@@ -606,9 +608,12 @@ impl IngestLog {
         let appended = runtime.spawn(async move {
             let acks: Vec<_> = {
                 let mut appends = log.appends.lock();
-                if appends.sealed {
+                if appends.sealed || log.closing.load(Ordering::Acquire) {
                     return Err(RELEASED.to_string());
                 }
+                // The task may resume after the table has lost its lease,
+                // even before the runtime learns of a change of writer.
+                log.held.ensure_writes_allowed()?;
                 appends.open += 1;
                 records
                     .into_iter()
@@ -1306,6 +1311,10 @@ mod tests {
     struct Held(parking_lot::Mutex<Vec<(u64, Vec<i64>)>>);
 
     impl HeldRows for Held {
+        fn ensure_writes_allowed(&self) -> Result<(), String> {
+            Ok(())
+        }
+
         fn hold(&self, position: u64, rows: Vec<RecordBatch>) {
             self.0.lock().push((position, ids(&rows)));
         }

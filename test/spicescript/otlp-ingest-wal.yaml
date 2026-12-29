@@ -137,14 +137,27 @@ steps:
         AND CAST(split_part(body, '/', 3) AS BIGINT) IN (${captured.load_acked_exports})
     protocols: [flight, http]
     expect: { rows: [['true']] }
+  # The generator numbers exports from 1 and records from 0. Even if the
+  # response was lost, a stored export must be one of the requests sent,
+  # with every one of its twenty distinct records.
   - &each_once
     query: >
       SELECT count(*) = count(DISTINCT body) AS each_once,
         count(*) FILTER (WHERE split_part(body, '/', 2) = 'first') AS first,
-        count(*) FILTER (WHERE split_part(body, '/', 2) = 'load') <= 80000 AS none_invented
-      FROM otel_logs
+        count(*) FILTER (WHERE split_part(body, '/', 2) = 'load') <= 80000 AS within_limit,
+        count(*) = count(*) FILTER (
+          WHERE regexp_like(body, '^${variant.name}/[a-z]+/[1-9][0-9]*/1?[0-9]$')
+            AND CAST(split_part(body, '/', 3) AS BIGINT) <= CASE split_part(body, '/', 2)
+              WHEN 'first' THEN 200 WHEN 'fresh' THEN 10 WHEN 'redefined' THEN 4000
+              WHEN 'load' THEN 4000 WHEN 'last' THEN 40 ELSE 0 END
+        ) AS none_invented,
+        min(records) AS fewest, max(records) AS most
+      FROM (
+        SELECT body, count(*) OVER (PARTITION BY split_part(body, '/', 2), split_part(body, '/', 3)) AS records
+        FROM otel_logs
+      ) AS sent
     protocols: [flight, http]
-    expect: { rows: [['true', '4000', 'true']] }
+    expect: { rows: [['true', '4000', 'true', 'true', '20', '20']] }
   - assert-log: { contains: "Replaying \\d+ acknowledged OpenTelemetry log exports of dataset 'otel_logs' from its ingest log" }
 
   # A DELETE applies to the exports acknowledged before it, whether or not

@@ -293,6 +293,7 @@ static HOLD_SEND: LazyLock<Option<(u64, Duration)>> = LazyLock::new(|| {
 });
 
 mod ingest_log;
+pub(crate) use ingest_log::logged;
 
 /// How long a dataset's answer that it keeps no ingest log, or the failure to open its log,
 /// stands before it is asked again.

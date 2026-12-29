@@ -709,7 +709,7 @@ async fn json_key_rewrite_reaches_the_logs_dataset() -> Result<(), anyhow::Error
 
 /// The logs dataset in the object-native location under `state`, where its exports are
 /// acknowledged at an ingest log in the dataset's folder.
-async fn start_runtime_with_ingest_log(state: &Path) -> Arc<Runtime> {
+async fn runtime_with_ingest_log(state: &Path) -> Arc<Runtime> {
     let mut ds = logs_dataset("", "");
     if let Some(acceleration) = ds.acceleration.as_mut() {
         acceleration.params = None;
@@ -726,7 +726,11 @@ async fn start_runtime_with_ingest_log(state: &Path) -> Arc<Runtime> {
         .with_dataset(ds)
         .build();
     configure_test_datafusion();
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    Arc::new(Runtime::builder().with_app(app).build().await)
+}
+
+async fn start_runtime_with_ingest_log(state: &Path) -> Arc<Runtime> {
+    let rt = runtime_with_ingest_log(state).await;
     let cloned = Arc::clone(&rt);
     tokio::select! {
         () = tokio::time::sleep(Duration::from_mins(1)) => {
@@ -892,6 +896,126 @@ async fn unreadable_log(seed: u64) -> Result<UnreadableLog, anyhow::Error> {
     };
     log.flip_changed_byte();
     Ok(log)
+}
+
+/// A log opened under a valid lease must refuse a new export while renewal is
+/// suspended, even before a change of writer reaches the runtime.
+#[tokio::test]
+async fn an_open_ingest_log_observes_the_table_write_gate() -> Result<(), anyhow::Error> {
+    use runtime_table::accelerated::AcceleratedTable;
+    use runtime_table::accelerated::write::dual_write::{
+        CayenneWriteTarget, extract_cayenne_write_target,
+    };
+
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let dir = tempfile::tempdir()?;
+    let mut rng = StdRng::seed_from_u64(0x5eed_3005);
+    register_test_connectors().await;
+    let rt = start_runtime_with_ingest_log(dir.path()).await;
+    let first = seeded_export(&mut rng, 1_700_000_000_000_000_000, 20);
+    let mut expected = expected_rows(&first);
+    export(&rt, first).await?;
+    assert_eq!(stored_rows(&rt).await?, sorted(expected.clone()));
+    assert_eq!(ingest_log_dirs(dir.path()).len(), 1);
+
+    let provider = rt
+        .datafusion()
+        .get_accelerated_table_provider(TABLE)
+        .await?;
+    let table = spice_table::find_layer::<AcceleratedTable>(
+        provider.as_ref(),
+        spice_table::LayerWalk::Read,
+    )
+    .ok_or_else(|| anyhow::anyhow!("no accelerated logs table"))?;
+    let Some(CayenneWriteTarget::Staged(store)) =
+        extract_cayenne_write_target(table.get_accelerator_ref())
+    else {
+        anyhow::bail!("no staged logs store");
+    };
+    let writer = store.table_provider();
+    let gate = writer
+        .downcast_ref::<cayenne::CayenneTableProvider>()
+        .ok_or_else(|| anyhow::anyhow!("no Cayenne write target"))?
+        .write_gate();
+    assert!(gate.suspend());
+    let next = seeded_export(&mut rng, 1_800_000_000_000_000_000, 20);
+    let result = try_export(&rt, next.clone()).await;
+    assert!(gate.is_suspended());
+    gate.set(true);
+    let refusal = result.expect_err("the suspended writer must refuse the export");
+    assert_eq!(refusal.code(), tonic::Code::Unavailable);
+    assert!(
+        refusal.message().contains("writer lease is late"),
+        "{refusal}"
+    );
+    assert_eq!(stored_rows(&rt).await?, sorted(expected.clone()));
+    expected.extend(expected_rows(&next));
+    export(&rt, next).await?;
+    assert_eq!(stored_rows(&rt).await?, sorted(expected));
+    rt.shutdown().await;
+    Ok(())
+}
+
+/// A refresh may finish while the log is still opening. Even then, the first read
+/// after readiness includes every export acknowledged before the restart.
+#[tokio::test]
+async fn ready_waits_for_ingest_log_replay() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let log = unreadable_log(0x5eed_3004).await?;
+    log.flip_changed_byte();
+    let expected = log.rows(&[0, 1, 2, 3]);
+    let lock = std::fs::File::open(log.segment.with_file_name("LOCK"))?;
+    lock.try_lock()?;
+    let rt = runtime_with_ingest_log(&log.state).await;
+    let observe = async {
+        let df = rt.datafusion();
+        let provider = loop {
+            if let Ok(provider) = df.get_accelerated_table_provider(TABLE).await {
+                break provider;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        let table = spice_table::find_layer::<runtime_table::accelerated::AcceleratedTable>(
+            provider.as_ref(),
+            spice_table::LayerWalk::Read,
+        )
+        .ok_or_else(|| anyhow::anyhow!("no accelerated logs table"))?;
+        // Wait for the refresh itself, so slow scheduling cannot hide an
+        // early Ready. Release the lock within the log's two-second wait.
+        let refresh = table.refresher();
+        let completion = refresh
+            .refresh_completion()
+            .ok_or_else(|| anyhow::anyhow!("no initial append refresh"))?;
+        let outcome = tokio::time::timeout(Duration::from_secs(1), completion.any().wait()).await?;
+        assert_eq!(
+            outcome,
+            runtime_table::accelerated::RefreshCompletionOutcome::Answered
+        );
+        assert!(refresh.initial_load_completed());
+        let early = rt.status().is_ready() || rt.status().is_ready_allowing_unhealthy();
+        let before = if early {
+            Some(stored_rows(&rt).await?.len())
+        } else {
+            None
+        };
+        drop(lock);
+        runtime_ready_check(&rt).await;
+        Ok::<_, anyhow::Error>((before, stored_rows(&rt).await?))
+    };
+    let ((), observed) = tokio::time::timeout(Duration::from_mins(1), async {
+        tokio::join!(Arc::clone(&rt).load_components(), observe)
+    })
+    .await?;
+    let (before, first) = observed?;
+    rt.shutdown().await;
+    assert_eq!(
+        before,
+        None,
+        "ready during replay, expected {} rows",
+        expected.len()
+    );
+    assert_eq!(first, expected);
+    Ok(())
 }
 
 /// Sends `request` until it is stored, for up to a minute: the dataset looks at the file of

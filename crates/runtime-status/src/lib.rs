@@ -124,11 +124,8 @@ pub struct RuntimeStatus {
     /// Cancellation token that is cancelled when the runtime is shutting down.
     /// Used to make background retry loops promptly exit on shutdown.
     shutdown_token: CancellationToken,
-    /// `Some` while dataset `Ready` is held (SQL results-cache warmup). The set
-    /// is the datasets that requested `Ready` and have not since moved to
-    /// another status. [`Self::release_dataset_ready`] applies those and
-    /// returns to `None`.
-    dataset_ready_hold: Arc<RwLock<Option<HashSet<TableReference>>>>,
+    /// A refresh can finish before registration or cache warmup has completed.
+    dataset_ready_hold: Arc<RwLock<DatasetReadyHold>>,
     /// Outbound Spice Cloud management connection. Kept out of the component
     /// readiness map so a failed Cloud export cannot flip `/v1/ready`.
     management: Arc<RwLock<Option<ManagementConnectionStatus>>>,
@@ -137,6 +134,58 @@ pub struct RuntimeStatus {
     /// [`Self::clear_changes_decode_degraded`] (a successful full refresh or
     /// snapshot) or process restart, so a later valid event cannot hide the gap.
     changes_decode_degraded: Arc<RwLock<HashSet<String>>>,
+}
+
+#[derive(Debug, Default)]
+struct DatasetReadyHold {
+    /// Pending statuses visible to the warmup scheduler.
+    warmup: Option<HashSet<TableReference>>,
+    /// A dataset in recovery cannot even be warmed yet. Track the latest
+    /// registration so that dropping a superseded one cannot release it.
+    recovering: HashMap<TableReference, (Arc<()>, bool)>,
+}
+
+/// Defers the first `Ready` while an installed dataset replays its writes.
+/// Dropping an unfinished registration discards its deferred status.
+#[must_use]
+pub struct DatasetRecovery<'a> {
+    status: &'a RuntimeStatus,
+    table: &'a TableReference,
+    owner: Arc<()>,
+    finished: bool,
+}
+
+impl DatasetRecovery<'_> {
+    /// Publish a deferred `Ready`, subject to any cache warmup still in progress.
+    pub fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for DatasetRecovery<'_> {
+    fn drop(&mut self) {
+        let mut hold = self
+            .status
+            .dataset_ready_hold
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((owner, pending)) = hold.recovering.get(self.table) else {
+            return;
+        };
+        if !Arc::ptr_eq(owner, &self.owner) {
+            return;
+        }
+        let publish = self.finished && *pending;
+        hold.recovering.remove(self.table);
+        if publish {
+            if let Some(pending) = &mut hold.warmup {
+                pending.insert(self.table.clone());
+            } else {
+                self.status
+                    .apply_dataset_status_now(self.table, ComponentStatus::Ready);
+            }
+        }
+    }
 }
 
 /// Which instance writes a shared acceleration, by instance ID; `None` while
@@ -280,7 +329,7 @@ impl Default for RuntimeStatus {
             is_shutdown: Arc::new(AtomicBool::new(false)),
             ready_state: Arc::new(RwLock::new(RuntimeReadyState::default())),
             shutdown_token: CancellationToken::new(),
-            dataset_ready_hold: Arc::new(RwLock::new(None)),
+            dataset_ready_hold: Arc::default(),
             management: Arc::new(RwLock::new(None)),
             changes_decode_degraded: Arc::new(RwLock::new(HashSet::new())),
         }
@@ -601,21 +650,48 @@ impl RuntimeStatus {
             .unwrap_or_default()
     }
 
+    /// Keep a refresh of this dataset from publishing readiness before
+    /// registration has replayed the dataset's acknowledged writes.
+    pub fn begin_dataset_recovery<'a>(&'a self, table: &'a TableReference) -> DatasetRecovery<'a> {
+        let owner = Arc::new(());
+        let mut hold = self
+            .dataset_ready_hold
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A preloaded table can finish its refresh before registration.
+        // Return that readiness to warmup once recovery completes.
+        let ready = hold
+            .warmup
+            .as_mut()
+            .is_some_and(|pending| pending.remove(table));
+        hold.recovering
+            .insert(table.clone(), (Arc::clone(&owner), ready));
+        DatasetRecovery {
+            status: self,
+            table,
+            owner,
+            finished: false,
+        }
+    }
+
     pub fn update_dataset(&self, dataset: &TableReference, status: ComponentStatus) {
-        {
-            let mut hold = self
-                .dataset_ready_hold
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(pending) = hold.as_mut() {
-                if status == ComponentStatus::Ready {
-                    pending.insert(dataset.clone());
-                    return;
-                }
-                pending.remove(dataset);
+        let mut hold = self
+            .dataset_ready_hold
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, ready)) = hold.recovering.get_mut(dataset) {
+            *ready = status == ComponentStatus::Ready;
+            if *ready {
+                return;
             }
         }
-
+        if let Some(pending) = &mut hold.warmup {
+            if status == ComponentStatus::Ready {
+                pending.insert(dataset.clone());
+                return;
+            }
+            pending.remove(dataset);
+        }
         self.apply_dataset_status_now(dataset, status);
     }
 
@@ -624,10 +700,10 @@ impl RuntimeStatus {
     /// Call before any dataset can become ready. `Ready` updates are remembered
     /// and applied on release; other statuses still apply immediately.
     pub fn hold_dataset_ready(&self) {
-        *self
-            .dataset_ready_hold
+        self.dataset_ready_hold
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(HashSet::new());
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .warmup = Some(HashSet::new());
     }
 
     /// Apply every held dataset `Ready` and stop holding. No-op if not holding.
@@ -644,7 +720,7 @@ impl RuntimeStatus {
             .dataset_ready_hold
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(pending) = hold.take() else {
+        let Some(pending) = hold.warmup.take() else {
             return;
         };
         for dataset in pending {
@@ -848,6 +924,7 @@ impl RuntimeStatus {
             .dataset_ready_hold
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .warmup
             .is_some();
         if hold_active {
             return false;
@@ -1011,7 +1088,7 @@ impl RuntimeStatus {
             .dataset_ready_hold
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pending) = hold.as_ref() {
+        if let Some(pending) = hold.warmup.as_ref() {
             keys.extend(pending.iter().cloned());
         }
         keys.into_iter().collect()
@@ -2155,6 +2232,94 @@ mod tests {
         status.update_dataset(&dataset, ComponentStatus::Ready);
         receiver.changed().await.expect("should receive change");
         assert_eq!(*receiver.borrow(), ComponentStatus::Ready);
+    }
+
+    #[test]
+    fn recovery_keeps_pending_writes_out_of_cache_warmup() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        let traces = TableReference::bare("traces");
+        status.hold_dataset_ready();
+        for table in [&logs, &traces] {
+            status.update_dataset(table, ComponentStatus::Refreshing);
+        }
+
+        let first = status.begin_dataset_recovery(&logs);
+        status.update_dataset(&logs, ComponentStatus::Ready);
+        let second = status.begin_dataset_recovery(&logs);
+        let other = status.begin_dataset_recovery(&traces);
+        status.update_dataset(&traces, ComponentStatus::Ready);
+        status.update_dataset(&logs, ComponentStatus::Ready);
+        first.finish();
+        assert!(!status.dataset_ready_is_held_or_applied(&logs));
+        other.finish();
+        assert_eq!(status.dataset_ready_or_held_keys(), vec![traces.clone()]);
+        assert_eq!(
+            status.get_dataset_status(&traces),
+            Some(ComponentStatus::Refreshing)
+        );
+
+        status.release_dataset_ready();
+        assert_eq!(
+            status.get_dataset_status(&traces),
+            Some(ComponentStatus::Ready)
+        );
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::Refreshing)
+        );
+        assert!(!status.is_ready());
+        second.finish();
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::Ready)
+        );
+        assert!(status.is_ready());
+    }
+
+    #[test]
+    fn incomplete_registration_does_not_publish_a_refresh() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        status.update_dataset(&logs, ComponentStatus::Refreshing);
+        let cancelled = status.begin_dataset_recovery(&logs);
+        status.update_dataset(&logs, ComponentStatus::Ready);
+        drop(cancelled);
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::Refreshing)
+        );
+        assert!(!status.is_ready());
+        let retried = status.begin_dataset_recovery(&logs);
+        status.update_dataset(&logs, ComponentStatus::Ready);
+        status.update_dataset(&logs, ComponentStatus::Refreshing);
+        retried.finish();
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::Refreshing)
+        );
+        assert!(!status.is_ready());
+        status.update_dataset(&logs, ComponentStatus::Ready);
+        assert!(status.is_ready());
+    }
+
+    #[test]
+    fn recovery_delays_a_refresh_already_waiting_for_warmup() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        status.update_dataset(&logs, ComponentStatus::Refreshing);
+        status.hold_dataset_ready();
+        status.update_dataset(&logs, ComponentStatus::Ready);
+        let replay = status.begin_dataset_recovery(&logs);
+        assert!(!status.dataset_ready_is_held_or_applied(&logs));
+        replay.finish();
+        assert!(status.dataset_ready_is_held_or_applied(&logs));
+        status.release_dataset_ready();
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::Ready)
+        );
+        assert!(status.is_ready());
     }
 
     #[test]
