@@ -566,6 +566,22 @@ impl SpiceTest<Completed> {
             .values()
             .all(|status| status == &QueryStatus::Passed)
     }
+
+    /// Each failed query with a reason it failed, as `<query>: <reason>`, sorted by query name.
+    #[must_use]
+    pub fn failed_queries(&self) -> Vec<String> {
+        self.state
+            .query_statuses
+            .iter()
+            .filter_map(|(query, status)| match status {
+                QueryStatus::Passed => None,
+                QueryStatus::Failed(Some(reason)) => Some(format!("{query}: {reason}")),
+                QueryStatus::Failed(None) => {
+                    Some(format!("{query}: failed with an undetermined error"))
+                }
+            })
+            .collect()
+    }
 }
 
 impl std::fmt::Display for SpiceTest<Completed> {
@@ -688,12 +704,13 @@ impl MetricCollector<NoExtendedMetrics, ThroughputMetrics> for SpiceTest<Complet
 mod tests {
     use super::*;
 
-    #[test]
-    fn throughput_metric_survives_pool_scale_client_counts() {
-        // 12,800 clients x 99 queries x 3600 exceeds u32::MAX; the metric must
-        // compute rather than error for connection-pool-scale runs.
-        let test = SpiceTest {
-            name: "pool-scale".to_string(),
+    fn completed(
+        query_count: usize,
+        parallel_count: usize,
+        query_statuses: BTreeMap<Arc<str>, QueryStatus>,
+    ) -> SpiceTest<Completed> {
+        SpiceTest {
+            name: "completed".to_string(),
             spiced_instance: None,
             start_time: SystemTime::now(),
             use_progress_bars: false,
@@ -705,14 +722,44 @@ mod tests {
                 query_durations: BTreeMap::new(),
                 query_iteration_durations: BTreeMap::new(),
                 row_counts: BTreeMap::new(),
-                query_statuses: BTreeMap::new(),
+                query_statuses,
                 test_duration: Duration::from_hours(1),
                 end_time: SystemTime::now(),
-                query_count: 99,
-                parallel_count: 12_800,
+                query_count,
+                parallel_count,
                 end_condition: EndCondition::QuerySetCompleted(1),
             },
-        };
+        }
+    }
+
+    #[test]
+    fn failed_queries_names_every_failure_and_no_passing_query() {
+        let test = completed(
+            3,
+            1,
+            BTreeMap::from([
+                (
+                    "q9".into(),
+                    QueryStatus::Failed(Some("out of memory".into())),
+                ),
+                ("q1".into(), QueryStatus::Passed),
+                ("q2".into(), QueryStatus::Failed(None)),
+            ]),
+        );
+        assert_eq!(
+            test.failed_queries(),
+            ["q2: failed with an undetermined error", "q9: out of memory"]
+        );
+
+        let passing = completed(1, 1, BTreeMap::from([("q1".into(), QueryStatus::Passed)]));
+        assert!(passing.failed_queries().is_empty());
+    }
+
+    #[test]
+    fn throughput_metric_survives_pool_scale_client_counts() {
+        // 12,800 clients x 99 queries x 3600 exceeds u32::MAX; the metric must
+        // compute rather than error for connection-pool-scale runs.
+        let test = completed(99, 12_800, BTreeMap::new());
         let metric = test
             .get_throughput_metric(1.0)
             .expect("metric computes at pool scale");

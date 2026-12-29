@@ -53,6 +53,20 @@ pub(crate) mod text_to_sql;
 pub(crate) mod throughput;
 pub(crate) type RowCounts = BTreeMap<Arc<str>, usize>;
 
+/// The error for a run whose queries failed, listing them by phase, or `None` when none did.
+pub(crate) fn failed_queries_message(test: &str, phases: &[(&str, Vec<String>)]) -> Option<String> {
+    let failures: Vec<_> = phases
+        .iter()
+        .flat_map(|(phase, failures)| failures.iter().map(move |f| format!("[{phase}] {f}")))
+        .collect();
+    (!failures.is_empty()).then(|| {
+        format!(
+            "{test} test failed due to failed queries:\n{}",
+            failures.join("\n")
+        )
+    })
+}
+
 /// Create telemetry with resource attributes known upfront.
 ///
 /// This ensures the `SdkMeterProvider` is created with the correct resource,

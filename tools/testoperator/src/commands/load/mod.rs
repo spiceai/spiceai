@@ -197,6 +197,7 @@ pub(crate) async fn run(args: &LoadTestArgs) -> anyhow::Result<()> {
         .start()?;
 
     let test = baseline_test.wait().await?;
+    let baseline_failures = test.failed_queries();
     let baseline_percentiles = test.get_query_durations().percentile(99.0)?;
 
     let baseline_metrics: QueryMetrics<_, NoExtendedMetrics> = test.collect(TestType::Load)?;
@@ -281,6 +282,7 @@ pub(crate) async fn run(args: &LoadTestArgs) -> anyhow::Result<()> {
             return Err(e);
         }
     };
+    let load_failures = test.failed_queries();
     let test_durations = test.get_query_durations().statistical_set()?;
 
     // Get all query durations for overall statistics before ending the test
@@ -361,6 +363,20 @@ pub(crate) async fn run(args: &LoadTestArgs) -> anyhow::Result<()> {
 
     spiced_instance.stop()?;
     let health_report = health_report?;
+
+    // Checked before the percentiles: a failed query can have none to compare.
+    if let Some(message) = super::failed_queries_message(
+        "Load",
+        &[("baseline", baseline_failures), ("load", load_failures)],
+    ) {
+        if !args.no_error {
+            let messages: Vec<_> = std::iter::once(message)
+                .chain(health_report.failure_message())
+                .collect();
+            return Err(anyhow::anyhow!(messages.join("\n")));
+        }
+        println!("{message}");
+    }
 
     let mut test_passed = true;
     let mut yellow_measurements = 0;
