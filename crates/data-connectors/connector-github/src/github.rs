@@ -22,7 +22,11 @@ use snafu::{ResultExt, Snafu};
 
 use crate::identity::{push_identity_columns, push_identity_fields};
 use arrow::{
-    array::{ArrayRef, Int64Builder, RecordBatch, StringBuilder, TimestampMillisecondBuilder},
+    array::{
+        ArrayRef, Int64Builder, RecordBatch, StringArray, StringBuilder,
+        TimestampMillisecondBuilder,
+    },
+    buffer::Buffer,
     datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit},
 };
 use connector_graphql::graphql;
@@ -416,9 +420,8 @@ struct GithubFilesScan {
     memory_pool: Arc<dyn MemoryPool>,
 }
 
-/// The files of a scan, read as a stream of bounded batches: each batch's downloaded
-/// content is charged to the query memory pool until the next batch is asked for, so
-/// a repository is never held whole by the scan.
+/// The files of a scan, read as a stream of bounded batches. Downloaded content
+/// remains charged to the query memory pool while its Arrow buffer is held.
 #[derive(Debug)]
 struct GithubFilesPartition {
     scan: Arc<GithubFilesScan>,
@@ -447,9 +450,6 @@ impl PartitionStream for GithubFilesPartition {
         };
 
         let stream = futures::stream::try_unfold(state, |mut state| async move {
-            // The previous batch has been handed on, so its charge is returned.
-            state.reservation.free();
-
             if state.files.is_none() {
                 state.files = Some(state.scan.list_files().await?);
             }
@@ -482,8 +482,31 @@ struct FilesStreamState {
     files: Option<Vec<GitTreeNode>>,
     /// The index in `files` of the first file of the next batch.
     next: usize,
-    /// The charge for the batch last returned.
+    /// The memory consumer shared by downloads and the returned content buffers.
     reservation: MemoryReservation,
+}
+
+struct ReservedFileContent {
+    values: Buffer,
+    _reservation: MemoryReservation,
+}
+
+impl AsRef<[u8]> for ReservedFileContent {
+    fn as_ref(&self) -> &[u8] {
+        self.values.as_slice()
+    }
+}
+
+fn retain_content_reservation(
+    content: StringArray,
+    reservation: MemoryReservation,
+) -> datafusion::error::Result<StringArray> {
+    let (offsets, values, nulls) = content.into_parts();
+    let values = Buffer::from(bytes::Bytes::from_owner(ReservedFileContent {
+        values,
+        _reservation: reservation,
+    }));
+    Ok(StringArray::try_new(offsets, values, nulls)?)
 }
 
 /// How many of `files`, at least one, go in the next batch: up to [`FILES_PER_BATCH`],
@@ -674,13 +697,13 @@ impl GithubFilesScan {
         &self,
         files: &[GitTreeNode],
         reservation: &MemoryReservation,
-    ) -> datafusion::error::Result<arrow::array::StringArray> {
+    ) -> datafusion::error::Result<StringArray> {
         let owner = self.owner.as_ref();
         let repo = self.repo.as_ref();
         let tree_sha = self.git_ref.as_ref();
 
         // Each download holds its own charge until the column is built from it.
-        let results: Vec<_> = futures::stream::iter(
+        let downloads = futures::stream::iter(
             files
                 .iter()
                 .map(|node| node.path.clone())
@@ -689,7 +712,8 @@ impl GithubFilesScan {
         .map(|path| {
             let file_reservation = reservation.new_empty();
             async move {
-                self.client
+                let result = self
+                    .client
                     .fetch_file_content(
                         owner,
                         repo,
@@ -698,24 +722,22 @@ impl GithubFilesScan {
                         file_reservation,
                         &self.dataset_name,
                     )
-                    .await
+                    .await;
+                (path, result)
             }
         })
-        .buffered(NUM_FILE_CONTENT_DOWNLOAD_WORKERS)
-        .collect()
-        .await;
+        .buffered(NUM_FILE_CONTENT_DOWNLOAD_WORKERS);
+        futures::pin_mut!(downloads);
 
         let mut contents = Vec::with_capacity(files.len());
-        for (node, result) in files.iter().zip(results) {
+        while let Some((path, result)) = downloads.next().await {
             match result {
                 Ok(downloaded) => contents.push(Some(downloaded)),
                 Err(err) => match err.downcast::<DataFusionError>() {
                     Ok(memory_refusal) => return Err(*memory_refusal),
                     Err(err) => {
                         tracing::warn!(
-                            "Failed to download file content for GitHub repository {owner}/{repo} path {} at ref `{tree_sha}`: {} The 'content' column will be null for this row.",
-                            node.path,
-                            err
+                            "Failed to download file content for GitHub repository {owner}/{repo} path {path} at ref `{tree_sha}`: {err} The 'content' column will be null for this row."
                         );
                         contents.push(None);
                     }
@@ -730,7 +752,8 @@ impl GithubFilesScan {
             .flatten()
             .map(|(content, _)| content.len())
             .fold(0usize, usize::saturating_add);
-        reservation.try_grow(content_bytes).map_err(|source| {
+        let column_reservation = reservation.new_empty();
+        column_reservation.try_grow(content_bytes).map_err(|source| {
             DataFusionError::ResourcesExhausted(format!(
                 "Failed to read the content of {} files at ref `{tree_sha}` of GitHub repository '{owner}/{repo}' for dataset '{}': holding them would pass the query memory limit: {source}. Raise `runtime.query.memory_limit`, or select fewer files with the `include` parameter. See: https://spiceai.org/docs/reference/memory",
                 files.len(),
@@ -745,7 +768,7 @@ impl GithubFilesScan {
                 None => content_builder.append_null(),
             }
         }
-        Ok(content_builder.finish())
+        retain_content_reservation(content_builder.finish(), column_reservation)
     }
 }
 
@@ -2685,6 +2708,29 @@ mod tests {
     use datafusion::scalar::ScalarValue;
     use reqwest::StatusCode;
     use serde_json::json;
+
+    #[test]
+    fn content_reservation_lives_as_long_as_an_arrow_slice() {
+        use super::retain_content_reservation;
+        use arrow::array::StringArray;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+        use std::sync::Arc;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16));
+        let reservation = MemoryConsumer::new("GitHub file content").register(&pool);
+        reservation.try_grow(6).expect("the contents fit");
+        let original =
+            retain_content_reservation(StringArray::from(vec!["abc", "def"]), reservation)
+                .expect("attach the reservation to the Arrow buffer");
+        let slice = original.slice(1, 1);
+
+        drop(original);
+        assert_eq!(slice.value(0), "def");
+        assert_eq!(pool.reserved(), 6);
+
+        drop(slice);
+        assert_eq!(pool.reserved(), 0);
+    }
 
     #[test]
     fn test_ref_from_filter_supports_simple_equality() {
