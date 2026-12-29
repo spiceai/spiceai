@@ -43,6 +43,7 @@ use datafusion::{
     },
     optimizer::{
         AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerRule, push_down_filter::PushDownFilter,
+        simplify_expressions::SimplifyExpressions,
     },
     physical_expr::EquivalenceProperties,
     physical_plan::{
@@ -219,16 +220,22 @@ impl OptimizerRule for RequestSubqueries {
         // Keep ordinary response filters with the lookup. A conditional
         // request can simplify to TRUE, leaving just those filters. Response
         // subqueries still go through DataFusion's normal decorrelation.
-        let (request, residual): (Vec<_>, Vec<_>) = split_conjunction(&filter.predicate)
-            .into_iter()
-            .cloned()
-            .partition(|e| {
-                !util::expr::cannot_be_evaluated_at_scan(e)
-                    || super::names_request_column(e)
-                    // A projection can rename a request column. Resolve
-                    // uncorrelated predicates before classifying by name.
-                    || (!direct && !correlated(e))
-            });
+        let mut request = Vec::new();
+        let mut residual = Vec::new();
+        for expr in split_conjunction(&filter.predicate) {
+            if !util::expr::cannot_be_evaluated_at_scan(expr) {
+                request.push(expr.clone());
+            } else if !direct && correlated(expr) {
+                if references_request(expr, &filter.input)? {
+                    return Err(unsupported());
+                }
+                residual.push(expr.clone());
+            } else if !direct || super::names_request_column(expr) {
+                request.push(expr.clone());
+            } else {
+                residual.push(expr.clone());
+            }
+        }
         let Some(predicate) = conjunction(request) else {
             return Ok(Transformed::no(plan));
         };
@@ -258,11 +265,20 @@ impl OptimizerRule for RequestSubqueries {
             return PushDownFilter::new().rewrite(plan, config);
         }
 
-        if !util::expr::cannot_be_evaluated_at_scan(&predicate) {
+        if !subquery {
             return Ok(Transformed::no(plan));
         }
+        // Substitution through a projection can reveal a constant boolean
+        // that removes a whole branch, including its parameter source.
+        let simplified = SimplifyExpressions::new().rewrite(plan, config)?;
+        let LogicalPlan::Filter(filter) = &simplified.data else {
+            return Ok(simplified);
+        };
+        if !util::expr::cannot_be_evaluated_at_scan(&filter.predicate) {
+            return Ok(simplified);
+        }
         let mut parts = Parts::default();
-        let condition = parts.parse(&predicate)?;
+        let condition = parts.parse(&filter.predicate)?;
         let mut inputs = vec![Arc::clone(&filter.input)];
         inputs.extend(parts.sources);
         let node = LogicalPlan::Extension(Extension {
@@ -275,6 +291,43 @@ impl OptimizerRule for RequestSubqueries {
         });
         Ok(Transformed::yes(node))
     }
+}
+
+// Correlated predicates must stay above their defining projection. Follow
+// aliases by field index without moving the predicate through that scope.
+fn references_request(expr: &Expr, input: &LogicalPlan) -> Result<bool> {
+    expr.exists(|e| {
+        let outer = match e {
+            Expr::Column(column) | Expr::OuterReferenceColumn(_, column) => {
+                let index = input.schema().index_of_column(column)?;
+                let mut plan = input;
+                loop {
+                    match plan {
+                        LogicalPlan::SubqueryAlias(a) => plan = &a.input,
+                        LogicalPlan::Filter(f) => plan = &f.input,
+                        LogicalPlan::Projection(p) => {
+                            return references_request(&p.expr[index], &p.input);
+                        }
+                        _ => {
+                            let name = plan.schema().field(index).name().as_str();
+                            return Ok(super::REQUEST_KEY_COLUMNS.contains(&name)
+                                || name == "request_headers");
+                        }
+                    }
+                }
+            }
+            Expr::Exists(query) => &query.subquery.outer_ref_columns,
+            Expr::InSubquery(list) => &list.subquery.outer_ref_columns,
+            Expr::ScalarSubquery(query) => &query.outer_ref_columns,
+            _ => return Ok(false),
+        };
+        for column in outer {
+            if references_request(column, input)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
 }
 
 fn correlated(expr: &Expr) -> bool {
@@ -636,7 +689,9 @@ async fn bind(
                         "Scalar subquery returned more than one row".into(),
                     ));
                 }
-                value = Some(ScalarValue::try_from_array(batch.column(0), 0)?);
+                let scalar = ScalarValue::try_from_array(batch.column(0), 0)?;
+                memory.try_grow(scalar.size())?;
+                value = Some(scalar);
             }
             // Positive comparisons under AND/OR can replace UNKNOWN with
             // FALSE in WHERE. In particular, never open a scan on NULL.

@@ -764,6 +764,11 @@ pub async fn try_materialize_string_values(
             )));
         }
         let array = batch.column(col_index);
+        // A prepared IN (SELECT NULL) can have an untyped NULL array. Like
+        // a nullable string array containing only NULLs it supplies no keys.
+        if array.data_type() == &DataType::Null {
+            continue;
+        }
 
         let string_iter: Box<dyn Iterator<Item = Option<&str>>> =
             if let Some(arr) = array.as_any().downcast_ref::<StringArray>() {
