@@ -214,8 +214,12 @@ steps:
   - source-exec:
       graph: printf 'x,y\n1,2\n' > /srv/graph/me/pair/p.csv; echo 3 > /tmp/swap
     only: files
+  # A query downloads the file twice, so the two cases above are all there are.
   - query: SELECT x, y FROM pair WHERE x < 13
-    expect-error: 'changed during scan'
+    expect: { rows: [[1, 2]] }
+    only: files
+  - source-exec:
+      graph: test "$(cat /tmp/swap)" = 1 && rm /tmp/swap
     only: files
   - query: SELECT x, y FROM pair WHERE x < 20
     expect: { rows: [[1, 2]] }
