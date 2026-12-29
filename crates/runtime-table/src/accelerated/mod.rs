@@ -3503,6 +3503,27 @@ impl TableLayer for AcceleratedTable {
         AcceleratedTable::schema(self)
     }
 
+    /// The default an `INSERT` uses for a column it leaves out. In every write
+    /// mode but `AcceleratorOnly` the source stores the row, so the source's
+    /// answer comes first: it refuses a column whose default it applies itself.
+    fn get_column_default<'a>(
+        &'a self,
+        below: &'a Arc<dyn TableProvider>,
+        column: &str,
+    ) -> Option<&'a Expr> {
+        let source_default = match &self.write_mode {
+            WriteMode::AcceleratorOnly => None,
+            WriteMode::WriteThrough | WriteMode::WriteBack => self
+                .federated
+                .try_table_provider_sync_ref()
+                .and_then(|source| source.get_column_default(column)),
+            WriteMode::DualWrite {
+                federated_provider, ..
+            } => federated_provider.get_column_default(column),
+        };
+        source_default.or_else(|| below.get_column_default(column))
+    }
+
     fn supports_filters_pushdown(
         &self,
         _below: &Arc<dyn TableProvider>,

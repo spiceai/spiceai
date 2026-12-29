@@ -391,28 +391,44 @@ struct ReclaimPace {
 /// most one [`RECLAIM_SHARE_DENOMINATOR`]th of the time, as an `auto` table's do
 /// (see [`AutoDeletionMode::reclaim_due`]).
 #[derive(Debug, Default)]
-pub(crate) struct WholeTableReclaimPace(Mutex<ReclaimPace>);
+pub(crate) struct WholeTableReclaimPace {
+    pace: Mutex<ReclaimPace>,
+    /// Whether the previous reclaim left the deletion index over the memory ceiling.
+    left_over_ceiling: AtomicBool,
+}
 
 impl WholeTableReclaimPace {
     /// Whether a whole-table reclaim may start at `now`.
     pub(crate) fn due(&self, now: Instant) -> bool {
-        let pace = self.0.lock();
+        let pace = self.pace.lock();
         pace.last_end.is_none_or(|last_end| {
             now.saturating_duration_since(last_end)
                 >= pace.busy.saturating_mul(RECLAIM_SHARE_DENOMINATOR - 1)
         })
     }
 
-    /// Record a whole-table reclaim that took `busy` and ended at `ended`.
-    pub(crate) fn record(&self, busy: Duration, ended: Instant) {
-        let mut pace = self.0.lock();
+    /// Whether a whole-table reclaim may start at `now` for a deletion index over the
+    /// memory ceiling: at once if the previous one brought the index under it, since
+    /// this one can too. One that did not (an append overtook it, or a datalake file
+    /// still needs the tombstones) would free nothing again, so the pace holds.
+    pub(crate) fn due_over_ceiling(&self, now: Instant) -> bool {
+        !self.left_over_ceiling.load(Ordering::Acquire) || self.due(now)
+    }
+
+    /// Record a whole-table reclaim that took `busy` and ended at `ended`, and
+    /// whether the deletion index is over the memory ceiling after it.
+    pub(crate) fn record(&self, busy: Duration, ended: Instant, left_over_ceiling: bool) {
+        let mut pace = self.pace.lock();
         pace.busy = busy;
         pace.last_end = Some(ended);
+        self.left_over_ceiling
+            .store(left_over_ceiling, Ordering::Release);
     }
 
     /// Forget the pace, so the next reclaim is due at once.
     pub(crate) fn forget(&self) {
-        *self.0.lock() = ReclaimPace::default();
+        *self.pace.lock() = ReclaimPace::default();
+        self.left_over_ceiling.store(false, Ordering::Release);
     }
 }
 
