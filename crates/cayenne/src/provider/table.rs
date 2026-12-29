@@ -193,6 +193,7 @@ use super::deletion_strategy::{
     PositionDeletionVector, RowConverterDeletionSnapshot,
 };
 use super::memory_account::CayenneMemoryAccount;
+use super::on_conflict::StagedInlineTombstones;
 use super::staging_wal::PreparedStagedAppend;
 use super::utils::{bytes_key, i64_key};
 use super::vortex_format::{
@@ -4722,11 +4723,14 @@ pub struct CayenneTableProvider {
     /// (single-shard capture is atomic), which memory mode enforces. Shared across
     /// clones.
     structural_version: Arc<crate::provider::structural_version::StructuralVersion>,
-    /// Count of staged inline-conflict tombstones written with `published =
-    /// false` whose owning snapshot has not yet finalized (flipped the flag).
+    /// The staged inline-conflict tombstones written with `published = false`
+    /// whose owning snapshot has not yet finalized (flipped the flag). A recovery
+    /// in this process, which publishes them all, starts new counts; an upsert
+    /// staged before it lowers the counts it was counted in.
     ///
-    /// Incremented in `prepare_on_conflict_deletions_for_staged_snapshot` when a
-    /// tombstone is staged inert, decremented in
+    /// `pending` is incremented in
+    /// `prepare_on_conflict_deletions_for_staged_snapshot` when a tombstone is
+    /// staged inert, decremented in
     /// `publish_prepared_on_conflict_deletions` once it is durably published.
     /// The inline checkpoint (`checkpoint_inlined_data`) DEFERS while this is
     /// non-zero: a checkpoint flushes inline data to a file (NOT applying an
@@ -4736,7 +4740,7 @@ pub struct CayenneTableProvider {
     /// once the replacement publishes. Deferring is safe: the pressure stays
     /// high and the next inline insert reschedules the checkpoint, by which time
     /// the fast backgrounded finalize has published and decremented this.
-    pending_inline_tombstones: Arc<AtomicU64>,
+    staged_inline_tombstones: Arc<ArcSwap<StagedInlineTombstones>>,
     /// Serialized bytes held in `cayenne_inlined_delete` for this table.
     ///
     /// Tombstones are written for EVERY superseded PK — including one whose prior
@@ -4847,7 +4851,7 @@ pub struct CayenneTableProvider {
     /// epoch bump, so the cache rebuilds and applies it exactly when the
     /// replacement is in the listing.
     ///
-    /// Shared across writer clones (like `pending_inline_tombstones`).
+    /// Shared across writer clones (like `staged_inline_tombstones`).
     inlined_locally_published: Arc<ParkingMutex<HashSet<String>>>,
     /// Active inline tombstones whose replacement rows are not yet published in
     /// memory: a write into a new protected snapshot (a keyed CDC write at
@@ -5273,12 +5277,12 @@ pub struct CayenneTableProvider {
     /// Empty for an inline append, which records after publishing, so the scan
     /// sees its rows.
     inflight_staging_appends: Arc<ParkingMutex<HashMap<String, Arc<PkDigestSet>>>>,
-    /// Staging ids of the inline flushes encoding or publishing their file.
-    /// Recovery and the orphan cleanup skip them as they skip an in-flight
-    /// append's ([`Self::staging_append_is_inflight`]), but a drain of staged
-    /// writes does not wait for them: a flush publishes under `write_lock`,
+    /// Staging ids of the inline flushes and transactions encoding or publishing
+    /// their files. Recovery and the orphan cleanup skip them as they skip an
+    /// in-flight append's ([`Self::staging_append_is_inflight`]), but a drain of
+    /// staged writes does not wait for them: they publish under `write_lock`,
     /// which the drain's caller holds.
-    inline_flush_staging: Arc<ParkingMutex<HashSet<String>>>,
+    manifest_commit_staging: Arc<ParkingMutex<HashSet<String>>>,
     /// Staged appends whose staged files or staging WAL wait to be deleted until
     /// the record holding their changes commits (see
     /// [`crate::catalog::AfterCommit`]). Recovery leaves their WALs alone,
@@ -10520,7 +10524,7 @@ impl CayenneTableProvider {
 
     /// The dataset a user knows this table by, for messages: the table's own name
     /// unless it was opened as part of another (a partition).
-    fn dataset_name(&self) -> &str {
+    pub(super) fn dataset_name(&self) -> &str {
         self.dataset_name
             .as_deref()
             .unwrap_or_else(|| self.table_name())
@@ -11146,15 +11150,7 @@ impl CayenneTableProvider {
         &self.table_metadata.table_id
     }
 
-    pub(crate) fn restore_aborted_inline_tombstone_bookkeeping(
-        &self,
-        pending_inline_tombstone_owned: &mut bool,
-        pending_durable_flips: &mut Vec<String>,
-    ) {
-        if *pending_inline_tombstone_owned {
-            self.release_pending_inline_tombstone();
-            *pending_inline_tombstone_owned = false;
-        }
+    pub(crate) fn restore_aborted_tombstone_flips(&self, pending_durable_flips: &mut Vec<String>) {
         if !pending_durable_flips.is_empty() {
             let mut pending = self.pending_durable_tombstone_flips.lock();
             let mut restored = std::mem::take(pending_durable_flips);
@@ -11275,7 +11271,7 @@ impl CayenneTableProvider {
             .lock()
             .contains_key(staging_snapshot_id)
             || self
-                .inline_flush_staging
+                .manifest_commit_staging
                 .lock()
                 .contains(staging_snapshot_id)
             || self
@@ -19092,7 +19088,7 @@ impl CayenneTableProvider {
             structural_version: Arc::new(
                 crate::provider::structural_version::StructuralVersion::new(),
             ),
-            pending_inline_tombstones: Arc::new(AtomicU64::new(0)),
+            staged_inline_tombstones: Arc::new(ArcSwap::default()),
             inlined_tombstone_bytes: Arc::new(AtomicI64::new(
                 inlined_stats.tombstone_metastore_bytes(),
             )),
@@ -19174,7 +19170,7 @@ impl CayenneTableProvider {
             index_run_covers: Arc::new(ParkingMutex::new(HashMap::new())),
             orphan_sweep_running: Arc::new(tokio::sync::Mutex::new(())),
             inflight_staging_appends: Arc::new(ParkingMutex::new(HashMap::new())),
-            inline_flush_staging: Arc::new(ParkingMutex::new(HashSet::new())),
+            manifest_commit_staging: Arc::new(ParkingMutex::new(HashSet::new())),
             staging_deletes_after_commit: Arc::new(ParkingMutex::new(HashSet::new())),
             staged_commits: Arc::default(),
             append_admission: Arc::new(tokio::sync::RwLock::new(())),
@@ -22261,7 +22257,7 @@ impl CayenneTableProvider {
             retired_releases: Arc::clone(&self.retired_releases),
             scan_input_version: Arc::clone(&self.scan_input_version),
             structural_version: Arc::clone(&self.structural_version),
-            pending_inline_tombstones: Arc::clone(&self.pending_inline_tombstones),
+            staged_inline_tombstones: Arc::clone(&self.staged_inline_tombstones),
             inlined_tombstone_bytes: Arc::clone(&self.inlined_tombstone_bytes),
             published_inlined_seq: Arc::clone(&self.published_inlined_seq),
             inline_appends_in_flight: Arc::clone(&self.inline_appends_in_flight),
@@ -22324,7 +22320,7 @@ impl CayenneTableProvider {
             index_run_covers: Arc::clone(&self.index_run_covers),
             orphan_sweep_running: Arc::clone(&self.orphan_sweep_running),
             inflight_staging_appends: Arc::clone(&self.inflight_staging_appends),
-            inline_flush_staging: Arc::clone(&self.inline_flush_staging),
+            manifest_commit_staging: Arc::clone(&self.manifest_commit_staging),
             staging_deletes_after_commit: Arc::clone(&self.staging_deletes_after_commit),
             staged_commits: Arc::clone(&self.staged_commits),
             append_admission: Arc::clone(&self.append_admission),
@@ -28935,13 +28931,15 @@ impl CayenneTableProvider {
         );
 
         // Tombstone bookkeeping that previously lived in `add_inlined_tombstone`:
-        // bump `pending_inline_tombstones` so the inline checkpoint defers for the
-        // staged window, plus the trace/telemetry for the write. Gated on the
+        // count it as pending so the inline checkpoint defers for the staged
+        // window, plus the trace/telemetry for the write. Gated on the
         // returned id (which is `Some` exactly when a tombstone row was written),
         // identical to the pre-fold `if id.is_some()` guard.
+        let mut counted_in = None;
         if let (Some(_), Some((delete_count, ipc_bytes))) = (&inlined_delete_id, tombstone_write) {
-            self.pending_inline_tombstones
-                .fetch_add(1, Ordering::AcqRel);
+            let counts = self.staged_inline_tombstones.load_full();
+            counts.pending.fetch_add(1, Ordering::AcqRel);
+            counted_in = Some(counts);
             self.record_inline_tombstone_written(
                 delete_count,
                 ipc_bytes,
@@ -28953,7 +28951,8 @@ impl CayenneTableProvider {
         Ok(PreparedOnConflictDeletionPublish {
             durable_payload,
             cleanup_armed: defer_catalog_commit,
-            pending_inline_tombstone_owned: defer_catalog_commit && inlined_delete_id.is_some(),
+            pending_inline_tombstone_owned: defer_catalog_commit && counted_in.is_some(),
+            counted_in,
             table: self.clone_for_write(),
             publish_as_protected_snapshot: !defer_catalog_commit,
             target_snapshot_id,
@@ -29187,8 +29186,8 @@ impl CayenneTableProvider {
         //     rebuild (the safety fallback), which still applies the tombstone via
         //     (1). The push happens-before the generation bump's `Release` store,
         //     so a scan observing the new generation also observes the delta.
-        //  4. Decrement `pending_inline_tombstones`. This is SAFE to do now even
-        //     though the durable flip is pending: the inline checkpoint that the
+        //  4. Lower the pending count. This is SAFE to do now even though the
+        //     durable flip is pending: the inline checkpoint that the
         //     counter gates (`checkpoint_inlined_data`) reads visible rows via
         //     `load_inlined_deletion_maps`, which now consults
         //     `inlined_locally_published`, so a checkpoint flush correctly EXCLUDES
@@ -29226,7 +29225,9 @@ impl CayenneTableProvider {
             // `inlined_locally_published` insert to any scan that loads the new
             // generation with `Acquire`.
             self.bump_inlined_generation();
-            self.release_pending_inline_tombstone();
+            if let Some(counts) = prepared.counted_in.take() {
+                self.release_pending_inline_tombstone(&counts);
+            }
         }
 
         // Threshold = the snapshot's OWN allocated `sequence_number` (reserved in
@@ -29792,8 +29793,8 @@ impl CayenneTableProvider {
             Ordering::Relaxed,
         );
         // Only for a tombstone that is already active. The staged path writes an
-        // unpublished one and has just raised `pending_inline_tombstones`, which
-        // the checkpoint defers on — arming here would spawn a task that can only
+        // unpublished one and has just raised the pending count, which the
+        // checkpoint defers on — arming here would spawn a task that can only
         // defer, so that path arms from `release_pending_inline_tombstone` once
         // its window closes.
         if published {
@@ -29840,20 +29841,16 @@ impl CayenneTableProvider {
     /// Close one staged inline-conflict tombstone's unpublished window, and arm
     /// the reclamation now that a checkpoint would no longer defer on it.
     ///
-    /// Every site that lowers `pending_inline_tombstones` must go through here:
+    /// Every site that lowers a pending count must go through here:
     /// the write-side arm is skipped for a staged tombstone precisely because the
     /// checkpoint defers inside this window, so the release is the seam that has
     /// to re-arm it.
-    fn release_pending_inline_tombstone(&self) {
+    pub(crate) fn release_pending_inline_tombstone(&self, counts: &StagedInlineTombstones) {
         // `fetch_sub` returns the PREVIOUS value, so this arms only on the
         // release that empties the window. An earlier release still leaves a
         // staged tombstone in flight, and a pass spawned then could only defer on
         // it — burning the coalescing slot to do nothing.
-        if self
-            .pending_inline_tombstones
-            .fetch_sub(1, Ordering::AcqRel)
-            == 1
-        {
+        if counts.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.arm_inline_tombstone_reclaim();
         }
     }
@@ -47213,6 +47210,42 @@ impl CayenneTableProvider {
         )
     }
 
+    /// `write_lock` for a retention pass, taken as a `DELETE` takes it: on a table
+    /// whose deletes hide whole keys, once the appends staged before the pass have
+    /// published ([`Self::key_tombstones_wait_for_staged_appends`]). The pass sees
+    /// only the published version of a key, so its tombstone would hide a staged
+    /// newer version that no longer matches `retention_sql`.
+    ///
+    /// `None` when an update ended unpublished and left a tombstone pending
+    /// ([`StagedInlineTombstones::abandoned`]). The wait keeps new appends out, so it
+    /// ends as soon as that is so, instead of at the drain timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when those appends have not committed within the drain
+    /// timeout.
+    async fn lock_write_for_retention(&self) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+        if !self.key_tombstones_wait_for_staged_appends() {
+            return Ok(Some(self.write_lock_arc().lock_owned().await));
+        }
+        let abandoned = async {
+            while self
+                .staged_inline_tombstones
+                .load()
+                .abandoned
+                .load(Ordering::Acquire)
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = abandoned => Ok(None),
+            guard = self.lock_write_after_staged_appends("the retention pass") => guard.map(Some),
+        }
+    }
+
     /// Apply retention filters by running the configured delete sink against
     /// the current table state.
     ///
@@ -47222,7 +47255,8 @@ impl CayenneTableProvider {
     /// the in-memory CDC tier durable, building the deletion sink and running both
     /// arms of the delete — the durable sink, then the mem-tier arm — so no insert
     /// or listing refresh lands between what the sink scans and what it deletes, or
-    /// between the two halves of one pass.
+    /// between the two halves of one pass. Where a `DELETE` waits for the appends
+    /// staged before it, the pass does too ([`Self::lock_write_for_retention`]).
     pub(crate) async fn apply_retention_filters(&self) -> CatalogResult<RetentionPass> {
         let table_name = self.table_metadata.table_name.as_str();
         if self.retention_filters.is_empty() {
@@ -47234,6 +47268,18 @@ impl CayenneTableProvider {
             return Ok(RetentionPass::Deleted(0));
         }
 
+        let retention_failed = |err: Box<dyn std::error::Error + Send + Sync>| {
+            maintenance_metrics::track_maintenance(
+                table_name,
+                MaintenanceOp::Retention,
+                MaintenanceOutcome::Failed,
+            );
+            CatalogError::InvalidOperation {
+                message: self.retention_failed_message(),
+                source: err,
+            }
+        };
+
         // The sink below scans this table's Vortex files, so rows in the metastore's
         // inline tier are invisible to it. Most producers cannot leave any on a
         // retention table — `inline_overwrite_admissible` and
@@ -47244,7 +47290,10 @@ impl CayenneTableProvider {
         // count is a relaxed atomic, so the common case of nothing inlined costs a load
         // and never queues for the exclusive lock the sink is about to take.
         if self.cached_inlined_row_count() > 0 {
-            let guard = self.write_lock.lock().await;
+            let guard = self
+                .lock_write_for_retention()
+                .await
+                .map_err(|err| retention_failed(Box::new(err)))?;
             let checkpoint_guard = self.mem_checkpoint_lock_for_writer().lock_owned().await;
             // Defer while a staged inline-conflict tombstone is unpublished (Option D),
             // as `checkpoint_inlined_data_if_memtable_pressure_exceeded` does. The
@@ -47269,7 +47318,8 @@ impl CayenneTableProvider {
             // Deferring costs only latency: the in-flight finalize publishes within
             // milliseconds, and re-arming brings the loop back on the next debounce.
             let shadow_present = self.mem_tier_shadow_present.load(Ordering::Acquire);
-            if self.inline_changes_unpublished()
+            if guard.is_none()
+                || self.inline_changes_unpublished()
                 || shadow_present
                 || self.has_inflight_staging_appends()
             {
@@ -47368,18 +47418,18 @@ impl CayenneTableProvider {
         // own because this hold is it. In memory-resident mode the checkpoint returns
         // immediately — there the tier is the permanent store, with no durable tier to
         // checkpoint into — and the mem-tier arm below reaches it under this same hold.
-        let retention_failed = |err: Box<dyn std::error::Error + Send + Sync>| {
+        let Some(write_guard) = self
+            .lock_write_for_retention()
+            .await
+            .map_err(|err| retention_failed(Box::new(err)))?
+        else {
             maintenance_metrics::track_maintenance(
                 table_name,
                 MaintenanceOp::Retention,
-                MaintenanceOutcome::Failed,
+                MaintenanceOutcome::DeclinedWriteInFlight,
             );
-            CatalogError::InvalidOperation {
-                message: self.retention_failed_message(),
-                source: err,
-            }
+            return Ok(RetentionPass::DeferredTransient);
         };
-        let write_guard = self.write_lock.lock().await;
         // Under the lock, which a rebuild takes to start: one that started before
         // may have scanned the rows this pass deletes, and is abandoned here.
         self.mark_maintained_aggregates_stale();
@@ -47429,17 +47479,20 @@ impl CayenneTableProvider {
             .await
             .map_err(|err| retention_failed(Box::new(err)))?;
 
-        // Cleared INSIDE the hold, unlike the durable clear below. A key this pass just
-        // removed from the tier stays in the existence cache until something clears it,
-        // and on a `DoNothing` table a concurrent insert that takes `write_lock` in that
-        // window is dropped as a duplicate of a row that no longer exists. Clearing after
-        // the fact cannot undo a conflict decision already taken.
-        if mem_tier_deleted > 0 {
+        let deleted_count = file_deleted.saturating_add(mem_tier_deleted);
+        // Cleared INSIDE the hold. A key this pass just removed stays in the existence
+        // cache until something clears it, and on a `DoNothing` table a concurrent insert
+        // that takes `write_lock` in that window is dropped as a duplicate of a row that
+        // no longer exists. Clearing after the fact cannot undo a conflict decision
+        // already taken.
+        //
+        // The in-memory deletion index needs no reload: the sink published its deletes
+        // to it. A reload outside this hold could drop a delete published meanwhile, so
+        // a row an upsert has just replaced would show again.
+        if deleted_count > 0 {
             self.clear_cached_pk_keyset();
         }
         drop(write_guard);
-
-        let deleted_count = file_deleted.saturating_add(mem_tier_deleted);
 
         maintenance_metrics::track_maintenance(
             table_name,
@@ -47467,35 +47520,13 @@ impl CayenneTableProvider {
             deleted_count,
         );
 
-        // Refresh deletion cache after applying retention filters
-        if deleted_count > 0 {
-            // `file_deleted`, not `deleted_count`: the mem-tier arm already cleared its own
-            // keys inside the hold above. A file delete clears here, before
-            // `refresh_deletion_cache` awaits the catalog, so a writer in that window cannot
-            // judge a deleted key present; the refresh clears again once it has loaded the
-            // new deletion vectors.
-            if file_deleted > 0 {
-                self.clear_cached_pk_keyset();
-            }
-            // The sink published each file's whole deletion vector under the
-            // write lock. Reloading the cache now, without it, could overwrite a
-            // vector a later delete published, and the delete after that would
-            // build its vector from the stale bitmap and replace the newer row.
-            // The files' statistics are cached before deletes, so they stay.
-            if !self.pk_deletion_strategy.is_position_based() {
-                self.refresh_deletion_cache().await?;
-            }
-        }
-
         Ok(RetentionPass::Deleted(deleted_count))
     }
 
     /// Refresh the cached deletion vectors by reloading from the catalog.
     ///
-    /// This should be called after operations that modify deletion vectors:
-    /// - After applying retention filters
-    /// - After manual delete operations
-    /// - After compaction that removes deleted rows
+    /// The loaded deletes replace the ones in memory, so a delete published while
+    /// they load is lost from memory: call this only while no writer can publish.
     ///
     /// # Errors
     ///
@@ -50703,7 +50734,7 @@ impl CayenneTableProvider {
                 .lock()
                 .extend(recovered_inline_tombstone_ids);
             self.pending_tombstone_deltas.lock().drain_through(u64::MAX);
-            self.pending_inline_tombstones.store(0, Ordering::Release);
+            self.staged_inline_tombstones.store(Arc::default());
             self.bump_inlined_structural_epoch();
             self.arm_inline_tombstone_reclaim();
         }
@@ -52460,7 +52491,7 @@ impl CayenneTableProvider {
     /// at once when a scope that may still write holds a change, or a staged
     /// tombstone is unpublished: the flush defers then, as before.
     async fn wait_for_sealed_publishes(&self) {
-        if self.pending_inline_tombstones.load(Ordering::Acquire) > 0 {
+        if self.pending_inline_tombstones() > 0 {
             return;
         }
         let mut scopes = self.held_publishes.subscribe();
@@ -52506,11 +52537,19 @@ impl CayenneTableProvider {
         self.held_publishes.borrow().publishes > 0
     }
 
+    /// How many staged inline tombstones wait for their publish.
+    fn pending_inline_tombstones(&self) -> u64 {
+        self.staged_inline_tombstones
+            .load()
+            .pending
+            .load(Ordering::Acquire)
+    }
+
     /// Whether a change is committed or buffered but not yet published: a staged
     /// write's tombstone, or a write waiting for its record's commit.
     /// Maintenance that rewrites the inline corpus defers meanwhile.
     pub(crate) fn inline_changes_unpublished(&self) -> bool {
-        self.pending_inline_tombstones.load(Ordering::Acquire) > 0 || self.has_held_publishes()
+        self.pending_inline_tombstones() > 0 || self.has_held_publishes()
     }
 
     /// [`Self::inline_changes_unpublished`], leaving out the changes of the
@@ -52520,8 +52559,7 @@ impl CayenneTableProvider {
         let scope = crate::catalog::same_record_scope_id();
         let scopes = self.held_publishes.borrow();
         let own_tombstones = scopes.tombstones_of(scope);
-        self.pending_inline_tombstones.load(Ordering::Acquire) > own_tombstones
-            || scopes.publishes_of_others(scope) > 0
+        self.pending_inline_tombstones() > own_tombstones || scopes.publishes_of_others(scope) > 0
     }
 
     /// Whether an append staged by another scope (or by a write outside every
@@ -61338,7 +61376,7 @@ impl CayenneTableProvider {
         // is staged as an append's is: under `_staging/`, or at its final key
         // with no commit naming it, either way invisible to scans.
         let staging_snapshot_id = Self::new_staging_snapshot_id();
-        let registration = InlineFlushStagingRegistration::register(self, &staging_snapshot_id);
+        let registration = ManifestCommitStaging::register(self, &staging_snapshot_id);
         // Its publish reads the current snapshot when it applies, so on a table
         // whose appends may ([`Self::appends_follow_rewrites`]) the write follows
         // a rewrite of the snapshot it writes into: a compaction that commits
@@ -61643,7 +61681,7 @@ impl CayenneTableProvider {
             .collect();
         if final_key_directory.is_none()
             && let Err(error) = self
-                .write_inline_flush_staging_wal(
+                .write_manifest_commit_staging_wal(
                     staging_snapshot_id,
                     &target_snapshot_id,
                     &capture.entry_ids,
@@ -61763,11 +61801,7 @@ impl CayenneTableProvider {
             // this flush's own commit landed. An entry that is gone proves
             // nothing, since another commit may have removed it.
             match self
-                .staged_inline_flush_manifest_rows(
-                    &target_snapshot_id,
-                    encoded_files,
-                    &staged_digests,
-                )
+                .staged_manifest_rows(&target_snapshot_id, encoded_files, &staged_digests)
                 .await
             {
                 Err(error) => Err(error),
@@ -61901,11 +61935,11 @@ impl CayenneTableProvider {
         }
     }
 
-    /// The manifest rows a staged inline flush's commit records for the files
-    /// it staged, named as they are in `target_snapshot_id` once moved there,
+    /// The manifest rows an inline flush's or a transaction's commit records for
+    /// the files it staged, named as they are in `target_snapshot_id` once moved there,
     /// with the digests [`Self::hash_staged_plain_append`] computed in staging
     /// (a rename keeps a file's bytes).
-    async fn staged_inline_flush_manifest_rows(
+    pub(super) async fn staged_manifest_rows(
         &self,
         target_snapshot_id: &str,
         encoded_files: &[(String, u64)],
@@ -61931,7 +61965,10 @@ impl CayenneTableProvider {
     /// The data files under a local staging directory, with their sizes. A
     /// missing directory lists none, which the staging WAL then refuses to
     /// publish.
-    async fn staged_data_files(&self, staging_snapshot_id: &str) -> Result<Vec<(String, u64)>> {
+    pub(super) async fn staged_data_files(
+        &self,
+        staging_snapshot_id: &str,
+    ) -> Result<Vec<(String, u64)>> {
         self.list_snapshot_files_with_sizes_local(staging_snapshot_id)
             .await
     }
@@ -62354,7 +62391,7 @@ impl CayenneTableProvider {
         // `write_lock` held, which stops scopes from writing more, does it see
         // them seal and wait for them to publish
         // ([`Self::wait_for_sealed_publishes`]).
-        if self.pending_inline_tombstones.load(Ordering::Acquire) > 0 {
+        if self.pending_inline_tombstones() > 0 {
             return Ok(false);
         }
         if self.inline_tombstone_reclaim_due() || self.inline_stored_count_reads_behind() {
@@ -63233,6 +63270,73 @@ impl CayenneTableProvider {
         Ok(cache)
     }
 
+    /// Whether a table loads the protected snapshots `catalog` records for it
+    /// ([`Self::load_protected_snapshots`]).
+    fn loads_protected_snapshots(
+        catalog: &dyn MetadataCatalog,
+        strategy: &PkDeletionStrategyWithCache,
+        keyless: bool,
+    ) -> bool {
+        !strategy.is_position_based()
+            || (keyless
+                && catalog
+                    .as_any()
+                    .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+                    .is_some())
+    }
+
+    /// Whether the files a transaction stages join the table's current snapshot
+    /// at COMMIT. They become a protected snapshot of their own only on a table
+    /// that loads those when it opens: elsewhere a restart would drop their rows.
+    pub(super) fn transaction_joins_current_snapshot(&self) -> bool {
+        !Self::loads_protected_snapshots(
+            self.catalog.as_ref(),
+            &self.pk_deletion_strategy,
+            self.table_metadata.primary_key.is_empty(),
+        )
+    }
+
+    /// Moves a committed transaction's staged files into the current snapshot,
+    /// `target_snapshot_id`, whose manifest names them, and publishes them. The
+    /// caller holds the listing fence from before the commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a move that did not complete. The staging WAL stays,
+    /// so opening the table again finishes it, and until then the table refuses
+    /// what [`refused_until_reload`] names.
+    pub(super) async fn publish_transaction_into_current_snapshot(
+        &self,
+        staging_snapshot_id: &str,
+        target_snapshot_id: &str,
+    ) -> Result<()> {
+        if let Err(error) = self
+            .move_staged_files_to_snapshot(
+                staging_snapshot_id,
+                target_snapshot_id,
+                StagingWalTargetKind::CurrentSnapshot,
+                &[],
+            )
+            .await
+        {
+            self.mark_publication_outcome_unknown();
+            return Err(error);
+        }
+        let removed = match self.remove_staging_wal_for(staging_snapshot_id).await {
+            Ok(()) => self.clear_staging_snapshot_dir(staging_snapshot_id).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = removed {
+            tracing::debug!(
+                table = %self.table_metadata.table_name,
+                %error,
+                "Failed to remove a published transaction's staging directory; the next write's recovery removes it"
+            );
+        }
+        self.publish_current_snapshot_files_changed_under_held_fence();
+        Ok(())
+    }
+
     /// Load protected snapshots from the catalog.
     ///
     /// Protected snapshots use their persisted per-snapshot sequence number as
@@ -63252,12 +63356,7 @@ impl CayenneTableProvider {
         // wherever a staged write committed its files as a snapshot of their own
         // (a transaction's write). Those files are the table's rows, and a
         // reopen that skipped them would drop rows its last process served.
-        let keyless_object_native = keyless
-            && catalog
-                .as_any()
-                .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
-                .is_some();
-        if strategy.is_position_based() && !keyless_object_native {
+        if !Self::loads_protected_snapshots(catalog.as_ref(), strategy, keyless) {
             return Ok(HashMap::new());
         }
 
@@ -68714,6 +68813,16 @@ impl TableProvider for CayenneTableProvider {
         // the executor applies those deletions atomically under the fence at
         // COMMIT.
         if active_transaction(state, self.table_id()).is_some() {
+            let metadata = self.metadata();
+            if metadata.primary_key.is_empty()
+                || !matches!(metadata.on_conflict, Some(OnConflict::Upsert(_)))
+                || self.pk_conflict_detection() == PkConflictDetection::None
+            {
+                return Err(datafusion_common::DataFusionError::Execution(format!(
+                    "Failed to run the transaction on dataset '{}' (cayenne): an UPDATE in a transaction replaces each row by its primary key, so it needs a dataset with one. Set `acceleration.primary_key`, or run the UPDATE without a transaction. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+                    self.dataset_name(),
+                )));
+            }
             let source_plan = state.create_physical_plan(&plan).await?;
             // The staged upsert supersedes by primary key, so a reassigned PK
             // column would leave the prior row in place. Reject it (v1 supports
@@ -68909,47 +69018,50 @@ enum StagedInlineFlushFile {
     /// A position-based table's file, staged for its current snapshot.
     Staged {
         staging_snapshot_id: String,
-        registration: InlineFlushStagingRegistration,
+        registration: ManifestCommitStaging,
         /// The data files the encode left under `_staging/`, with their sizes;
         /// empty for a file written at its final key.
         encoded_files: Vec<(String, u64)>,
     },
 }
 
-/// Keeps a position-based flush's staging id among the in-flight ones that
-/// recovery and the orphan cleanup skip, until dropped.
+/// Keeps the staging id of a position-based flush, or of a transaction's write to
+/// such a table, among the in-flight ones that recovery and the orphan cleanup
+/// skip, until dropped.
 ///
-/// A flush that is dropped unfinished (its task cancelled) also stops holding
+/// A write that is dropped unfinished (its task cancelled) also stops holding
 /// any file it wrote at its final key: the table's state decides from then on,
 /// and the orphan sweep reclaims a file no commit names. A staged directory it
 /// leaves is resolved by the next write's recovery.
-struct InlineFlushStagingRegistration {
+pub(super) struct ManifestCommitStaging {
     staging_snapshot_id: String,
-    inline_flush_staging: Arc<ParkingMutex<HashSet<String>>>,
+    in_flight: Arc<ParkingMutex<HashSet<String>>>,
     uncommitted_files: Arc<super::uncommitted_files::UncommittedFiles>,
 }
 
-impl InlineFlushStagingRegistration {
-    fn register(table: &CayenneTableProvider, staging_snapshot_id: &str) -> Self {
+impl ManifestCommitStaging {
+    pub(super) fn register(table: &CayenneTableProvider, staging_snapshot_id: &str) -> Self {
         table
-            .inline_flush_staging
+            .manifest_commit_staging
             .lock()
             .insert(staging_snapshot_id.to_string());
         Self {
             staging_snapshot_id: staging_snapshot_id.to_string(),
-            inline_flush_staging: Arc::clone(&table.inline_flush_staging),
+            in_flight: Arc::clone(&table.manifest_commit_staging),
             uncommitted_files: Arc::clone(&table.uncommitted_files),
         }
     }
+
+    pub(super) fn snapshot_id(&self) -> &str {
+        &self.staging_snapshot_id
+    }
 }
 
-impl Drop for InlineFlushStagingRegistration {
+impl Drop for ManifestCommitStaging {
     fn drop(&mut self) {
         self.uncommitted_files
             .end_final_key_write(&self.staging_snapshot_id);
-        self.inline_flush_staging
-            .lock()
-            .remove(&self.staging_snapshot_id);
+        self.in_flight.lock().remove(&self.staging_snapshot_id);
     }
 }
 
@@ -105131,7 +105243,9 @@ mod tests {
 
         // Stage A of a staged upsert: a tombstone is written but not yet published.
         provider
-            .pending_inline_tombstones
+            .staged_inline_tombstones
+            .load()
+            .pending
             .fetch_add(1, Ordering::Release);
 
         let outcome = provider
@@ -105189,7 +105303,9 @@ mod tests {
 
         // Stage B publishes; the next pass must proceed and delete the matching rows.
         provider
-            .pending_inline_tombstones
+            .staged_inline_tombstones
+            .load()
+            .pending
             .fetch_sub(1, Ordering::Release);
         provider
             .apply_retention_filters()
@@ -119677,7 +119793,7 @@ mod tests {
             "precondition: the upsert staged a snapshot to publish later"
         );
         assert!(
-            provider.pending_inline_tombstones.load(Ordering::Acquire) > 0,
+            provider.pending_inline_tombstones() > 0,
             "precondition: the upsert staged an unpublished tombstone for key 7's inline row"
         );
 
@@ -120076,6 +120192,8 @@ mod tests {
     mod mem_tier_model_replay;
 
     mod append_only_compaction;
+
+    mod transaction_without_key;
 
     mod compaction_failure;
 
@@ -120725,6 +120843,7 @@ mod tests {
     mod partitioned_encode_budget;
     mod repeated_keys;
     mod replica_read_deadline;
+    mod retention_staged_appends;
     mod retired_segment_release;
     mod rows_written_after_delete;
     mod scan_deletes_across_compaction;

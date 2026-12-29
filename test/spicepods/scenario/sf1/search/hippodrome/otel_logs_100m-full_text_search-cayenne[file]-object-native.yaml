@@ -1,0 +1,59 @@
+version: v1
+kind: Spicepod
+name: hippodrome-otel_logs_100m-cayenne[file]-fts_native
+
+# Log search latency benchmark, with the 57 Hippodrome queries of searchbench
+# (https://github.com/quickwit-oss/searchbench, run set `runs/hippo-20261105`), for
+# `testoperator run bench` with the scenario query file `test/scenario/search/hippodrome.yaml`:
+#   testoperator run bench -p <this file> --query-set scenario \
+#     --scenario-query-file test/scenario/search/hippodrome.yaml --disable-caching
+#
+# Native full-text arm: the same as `otel_logs_100m-full_text_search-cayenne[file].yaml`, with
+# `runtime.params.cayenne_vnext: enabled` and `runtime.state` on the runner's local disk. Cayenne
+# then keeps the full-text index of `Body` natively, beside its data files, instead of in a
+# Tantivy index. Compare with the Tantivy arm and with `otel_logs_100m-cayenne[file].yaml`, which
+# has no index. The state is on local disk, like the data and index of the other two arms, so
+# only the index differs. testoperator resolves the `${env:...}` references, so each run has its
+# own state folder.
+#
+# Data: the first 100,000,000 rows of searchbench's `otel_logs` corpus, at
+# `s3://benchmarks/searchbench/otel_logs_100m/part_000.parquet` in the store that the
+# `S3_*` secrets name (locally, `testoperator object-store`).
+# `scripts/searchbench_slice_otel_logs.py --rows 100000000` writes it.
+runtime:
+  params:
+    cayenne_vnext: enabled
+  state:
+    location: file://${env:RUNNER_TEMP}/hippodrome-native-state/${env:GITHUB_RUN_ID}-${env:GITHUB_RUN_ATTEMPT}/
+  caching:
+    sql_results:
+      enabled: false
+
+datasets:
+  - from: s3://benchmarks/searchbench/otel_logs_100m/part_000.parquet
+    name: otel_logs_raw
+    params:
+      file_format: parquet
+      allow_http: true
+      s3_auth: key
+      s3_endpoint: ${secrets:S3_ENDPOINT}
+      s3_key: ${secrets:S3_KEY}
+      s3_secret: ${secrets:S3_SECRET}
+      s3_session_token: ${secrets:S3_SESSION_TOKEN}
+
+views:
+  # The corpus has no unique column, and the full-text index needs a row id, so the view adds
+  # `_id`. Acceleration and search live on the view.
+  - name: otel_logs
+    sql: |
+      SELECT CAST(row_number() OVER () AS BIGINT) AS _id, * FROM otel_logs_raw
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file
+    columns:
+      - name: Body
+        full_text_search:
+          enabled: true
+          row_id:
+            - _id
