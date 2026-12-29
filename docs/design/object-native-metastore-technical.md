@@ -619,7 +619,15 @@ same way; see
   else waits for the first view whose head read was sent after it arrived, and
   shares that read with the queries around it. S is the lag a read-only
   `changes` dataset's writer reuses a view for, and it applies to every
-  dataset a replica follows, whatever its refresh mode. While queries use the
+  dataset a replica follows, whatever its refresh mode. On that writer a query
+  that arrives within S of a published change can be answered from a view
+  captured before the change. A cache that checks an answer against when its
+  table changed therefore counts each change of such a dataset as made S
+  later: an answer read inside S is not kept as one read after the change, and
+  a search of the dataset is answered from the cache again once S has passed
+  since its last change. The table reports the lag it applies: zero where a
+  write invalidates the view a query reuses, as on every other dataset, and on
+  a replica, which reuses a view only at its current state. While queries use the
   table, a background refresh confirms the head every S/2, so a queried table
   costs a replica about two head reads per S whatever its query rate. With
   S = 0 every query waits for a read sent after it arrived, and a write

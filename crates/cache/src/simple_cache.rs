@@ -321,6 +321,10 @@ impl<
         _changed_at: Option<std::time::Instant>,
     ) {
     }
+
+    /// Nothing to delay: [`Self::tables_changed_since`] already answers `true`
+    /// for every table at every instant.
+    fn set_table_read_lag(&self, _table_ref: &TableReference, _lag: crate::ReadLag) {}
 }
 
 #[cfg(test)]

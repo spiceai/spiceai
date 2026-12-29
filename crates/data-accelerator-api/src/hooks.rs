@@ -49,6 +49,9 @@ pub struct EngineHooks {
     pub is_engine_table: fn(&dyn TableProvider) -> bool,
     /// Whether `creator` is the engine's partition creator.
     pub is_engine_partition_creator: fn(&dyn Any) -> bool,
+    /// The read lag of the partitions `creator` creates when it is the engine's
+    /// partition creator (see [`AcceleratedStore::read_lag`]).
+    pub partition_read_lag: fn(&dyn Any) -> Option<std::time::Duration>,
     /// Optimizer statistics for `provider` when it is one of the engine's tables.
     pub optimizer_table_statistics: fn(&dyn TableProvider) -> Option<Statistics>,
     /// Whether `catalog` is one of the engine's catalogs, looking through the
@@ -78,6 +81,28 @@ pub fn find_engine_store(
     ENGINE_HOOKS
         .iter()
         .find_map(|hooks| (hooks.find_store)(provider, walk))
+}
+
+/// How long after a write to `provider` has published a query can still be
+/// answered from the table as it was before the write: what the engine table
+/// found walking `provider`'s layers answers now ([`AcceleratedStore::read_lag`]),
+/// or, for a partitioned table, what its engine gives every partition. Zero for a
+/// table of no engine.
+#[must_use]
+pub fn read_lag(provider: &dyn TableProvider, walk: LayerWalk) -> std::time::Duration {
+    if let Some(store) = find_engine_store(provider, walk) {
+        return store.read_lag();
+    }
+    spice_table::find_concrete::<runtime_table_partition::provider::PartitionTableProvider>(
+        provider, walk,
+    )
+    .and_then(|partitioned| {
+        let creator: &dyn Any = partitioned.creator().as_ref();
+        ENGINE_HOOKS
+            .iter()
+            .find_map(|hooks| (hooks.partition_read_lag)(creator))
+    })
+    .unwrap_or_default()
 }
 
 #[must_use]

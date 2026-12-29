@@ -439,6 +439,10 @@ impl<
     fn end_table_change(&self, table_ref: &TableReference, changed_at: Option<Instant>) {
         self.table_changes.end_change(table_ref, changed_at);
     }
+
+    fn set_table_read_lag(&self, table_ref: &TableReference, lag: crate::ReadLag) {
+        self.table_changes.set_read_lag(table_ref, lag);
+    }
 }
 
 #[cfg(test)]

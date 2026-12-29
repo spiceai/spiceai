@@ -55,6 +55,7 @@ impl CayenneStore {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 #[async_trait]
 impl AcceleratedStore for CayenneStore {
     fn table_provider(&self) -> Arc<dyn TableProvider> {
@@ -186,6 +187,10 @@ impl AcceleratedStore for CayenneStore {
 
     fn publication_slot(&self) -> Arc<data_publication_api::PublicationSlot> {
         Arc::clone(self.0.publication_slot())
+    }
+
+    fn read_lag(&self) -> std::time::Duration {
+        self.0.read_lag()
     }
 
     async fn follow_committed_revision(&self) -> Result<u64, BoxError> {

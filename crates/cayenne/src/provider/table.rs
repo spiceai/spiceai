@@ -67602,6 +67602,13 @@ impl CayenneTableProvider {
         // as of now, never a replica's lagged view.
         let current =
             state.config().get_extension::<CurrentScanView>().is_some() || in_transaction.is_some();
+        Ok(self.scan_view_reuse_now(current))
+    }
+
+    /// How a scan reuses a cached view now, and whether it reuses one only at the
+    /// table's current input (a table that serves another instance's writes).
+    /// `current` is a scan that asked for the table as it is now.
+    fn scan_view_reuse_now(&self, current: bool) -> (ScanViewReuse, bool) {
         let follows = self.serves_from_writer();
         let reuse = if follows {
             // No write of this instance invalidates a replica's view: it is
@@ -67616,7 +67623,22 @@ impl CayenneTableProvider {
         } else {
             self.scan_view_reuse
         };
-        Ok((reuse, follows))
+        (reuse, follows)
+    }
+
+    /// How long after a write to this table has published a query can still be
+    /// answered from a view captured before it: the lag a query's scan reuses a
+    /// view within, read from the rule the scan itself applies. Zero when a
+    /// published write is in every scan that starts after it: a view reused until
+    /// a write invalidates it, or only at the table's current input.
+    #[must_use]
+    pub fn read_lag(&self) -> Duration {
+        match self.scan_view_reuse_now(false) {
+            (ScanViewReuse::WithinLag(lag), false) => lag,
+            (ScanViewReuse::WithinLag(_), true) | (ScanViewReuse::UntilInvalidated, _) => {
+                Duration::ZERO
+            }
+        }
     }
 
     /// A scan's plan over `scan_view`. Everything the plan reads descends from that

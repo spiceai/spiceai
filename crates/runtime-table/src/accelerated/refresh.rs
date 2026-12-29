@@ -1123,6 +1123,23 @@ impl Refresher {
 
     pub fn caching(&mut self, caching: &Option<Arc<Caching>>) -> &mut Self {
         self.caching = caching.as_ref().map(Arc::downgrade);
+        // The engine may answer a query from the table as it was up to a lag before
+        // (a view it reuses across writes). The caches ask the table for that lag
+        // each time they record a change of it, whichever write made the change.
+        if let Some(caching) = caching {
+            let table = Arc::downgrade(&self.accelerator);
+            caching.set_table_read_lag(
+                &self.dataset_name,
+                Arc::new(move || {
+                    table.upgrade().map_or(Duration::ZERO, |table| {
+                        data_accelerator_api::read_lag(
+                            table.as_ref(),
+                            spice_table::LayerWalk::Write,
+                        )
+                    })
+                }),
+            );
+        }
         // On an instance that follows this dataset instead of writing it, the engine
         // table switches to each committed version on its own. The caches hear of
         // each switch through the table.

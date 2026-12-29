@@ -64,6 +64,7 @@ pub mod hooks;
 pub use hooks::{
     engine_metadata_schema, engine_store, engine_table_statistics, find_engine_store,
     has_engine_transaction, is_engine_catalog, is_engine_partition_creator, is_engine_table,
+    read_lag,
 };
 pub mod planning;
 pub mod store;

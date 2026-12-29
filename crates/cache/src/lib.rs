@@ -382,7 +382,24 @@ pub trait TabledCacheProvider<V: AsTableRefs + Clone + Send + Sync + 'static>:
     /// passes `None`. A table begun more than once stays marked until every begin
     /// has ended.
     fn end_table_change(&self, table_ref: &TableReference, changed_at: Option<std::time::Instant>);
+
+    /// Tells the cache how long after a change of `table_ref` is published a read
+    /// of it can still be answered from before the change (see [`ReadLag`]). Every
+    /// change of the table recorded from then on counts as made that much later,
+    /// so a result read inside the lag is not served.
+    ///
+    /// Deliberately has no default, for the reason
+    /// [`Self::tables_changed_since`] has none: a no-op here serves a result read
+    /// from before a change as if it had been read after it.
+    fn set_table_read_lag(&self, table_ref: &TableReference, lag: ReadLag);
 }
+
+/// How long after a change of a table is published a read of the table can still
+/// be answered from before it: the age up to which the table's engine reuses a
+/// view of the table across writes. Asked each time a change is recorded, so it
+/// is the engine's value at that moment. Zero when a published change is in every
+/// read that starts after it.
+pub type ReadLag = Arc<dyn Fn() -> std::time::Duration + Send + Sync>;
 
 #[derive(Clone)]
 pub enum HashBuilder {
@@ -767,6 +784,21 @@ impl Caching {
     /// The plans cache is not marked: a plan is checked against the tables it
     /// scans, not against when they changed, so a refresh that keeps the schema
     /// leaves it valid.
+    /// Tells the caches that validate a result against when its tables changed how
+    /// long after a change of `table` a read can still be answered from before it:
+    /// the search cache, and the results cache for results read through a search
+    /// table function. They then count every change of `table` as made that much
+    /// later, whichever write, publication or invalidation records it, so a result
+    /// read inside the lag is not served as one read after the change.
+    pub fn set_table_read_lag(&self, table: &TableReference, lag: ReadLag) {
+        if let Some(search) = &self.search {
+            search.set_table_read_lag(table, Arc::clone(&lag));
+        }
+        if let Some(results) = &self.results {
+            results.set_search_function_read_lag(table, lag);
+        }
+    }
+
     pub fn begin_refresh_publication(&self, tables: Vec<TableReference>) -> RefreshPublication {
         if let Some(search) = &self.search {
             for table in &tables {
@@ -855,6 +887,10 @@ impl Caching {
 #[derive(Default)]
 pub(crate) struct TableChangeClock {
     state: parking_lot::RwLock<TableChangeState>,
+    /// The read lag of each table that has one, by [`Self::resolved_key`]. Kept
+    /// apart from `state`: a lag is asked of the table's engine, and never under
+    /// the lock every cache lookup takes.
+    read_lags: parking_lot::RwLock<std::collections::HashMap<u64, ReadLag>>,
 }
 
 /// Upper bound on individually-tracked tables. Each entry is a `u64` hash of
@@ -908,7 +944,25 @@ impl TableChangeClock {
 
     pub(crate) fn record_change(&self, table_ref: &TableReference, at: std::time::Instant) {
         let key = Self::resolved_key(table_ref);
+        let at = self.readable_from(key, at);
         Self::record_change_locked(&mut self.state.write(), key, at);
+    }
+
+    /// Sets how long after a change of `table_ref` a read of it can still be
+    /// answered from before the change. A table set again takes the new lag.
+    pub(crate) fn set_read_lag(&self, table_ref: &TableReference, lag: ReadLag) {
+        self.read_lags
+            .write()
+            .insert(Self::resolved_key(table_ref), lag);
+    }
+
+    /// The instant from which every read of the table sees a change published at
+    /// `at`: `at` plus the table's read lag. A result is measured against this
+    /// instant, so one read inside the lag, which the engine may have answered from
+    /// before the change, is neither served nor kept.
+    fn readable_from(&self, key: u64, at: std::time::Instant) -> std::time::Instant {
+        let lag = self.read_lags.read().get(&key).cloned();
+        lag.and_then(|lag| at.checked_add(lag())).unwrap_or(at)
     }
 
     /// Marks `table_ref` as changing until the matching [`Self::end_change`].
@@ -930,6 +984,7 @@ impl TableChangeClock {
         changed_at: Option<std::time::Instant>,
     ) {
         let key = Self::resolved_key(table_ref);
+        let changed_at = changed_at.map(|at| self.readable_from(key, at));
         let mut state = self.state.write();
         if let Some(at) = changed_at {
             Self::record_change_locked(&mut state, key, at);
@@ -1456,6 +1511,13 @@ impl QueryResultsCacheProvider {
     ) {
         self.table_changes
             .end_change(&search_function_dependency(table), changed_at);
+    }
+
+    /// Sets the read lag of `table` for the results read through a search table
+    /// function over it (see [`ReadLag`]).
+    fn set_search_function_read_lag(&self, table: &TableReference, lag: ReadLag) {
+        self.table_changes
+            .set_read_lag(&search_function_dependency(table), lag);
     }
 
     /// Records, before `result` is stored, whether it was read through a search
@@ -2099,6 +2161,51 @@ mod tests {
             !clock.changed_since(&docs, probe),
             "both changes ended before the probe's read began"
         );
+    }
+
+    /// A table with a read lag counts each change as made that much later, however the
+    /// change is recorded: a result read inside the lag may have been answered from before
+    /// the change. The lag is asked for each change, and a table without one is unaffected.
+    #[test]
+    fn a_change_of_a_table_with_a_read_lag_counts_from_the_end_of_the_lag() {
+        use std::time::Duration;
+
+        let clock = TableChangeClock::default();
+        let docs = TableReference::bare("docs");
+        let read_docs: HashSet<TableReference> = [TableReference::partial("public", "docs")].into();
+        let read_other: HashSet<TableReference> = [TableReference::bare("other")].into();
+        let lag_ms = Arc::new(std::sync::atomic::AtomicU64::new(5_000));
+        clock.set_read_lag(&docs, {
+            let lag_ms = Arc::clone(&lag_ms);
+            Arc::new(move || {
+                Duration::from_millis(lag_ms.load(std::sync::atomic::Ordering::Relaxed))
+            })
+        });
+
+        let published = std::time::Instant::now();
+        clock.begin_change(&docs);
+        clock.end_change(&docs, Some(published));
+        clock.record_change(&TableReference::bare("other"), published);
+        assert!(clock.changed_since(&read_docs, published + Duration::from_millis(4_999)));
+        assert!(
+            clock.changed_since(&read_docs, published + Duration::from_secs(5)),
+            "a read that began as the lag ended counts as inside it"
+        );
+        assert!(!clock.changed_since(&read_docs, published + Duration::from_millis(5_001)));
+        assert!(!clock.changed_since(&read_other, published + Duration::from_millis(1)));
+
+        // An invalidation is delayed as a publication is, by the lag the table has then.
+        lag_ms.store(20_000, std::sync::atomic::Ordering::Relaxed);
+        clock.record_change(&docs, published + Duration::from_secs(10));
+        assert!(clock.changed_since(&read_docs, published + Duration::from_secs(30)));
+        assert!(!clock.changed_since(&read_docs, published + Duration::from_millis(30_001)));
+
+        // With no lag left, a change counts from when it was published.
+        lag_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+        let later = published + Duration::from_secs(60);
+        clock.record_change(&docs, later);
+        assert!(clock.changed_since(&read_docs, later));
+        assert!(!clock.changed_since(&read_docs, later + Duration::from_millis(1)));
     }
 
     /// A mark names the table the way every reader does: by its resolved name.
@@ -3497,6 +3604,7 @@ mod tests {
         }
         fn begin_table_change(&self, _table_ref: &TableReference) {}
         fn end_table_change(&self, _table_ref: &TableReference, _changed_at: Option<Instant>) {}
+        fn set_table_read_lag(&self, _table_ref: &TableReference, _lag: ReadLag) {}
     }
 
     /// spiceai/spiceai#14251 review: the caches invalidated for one table each keep
