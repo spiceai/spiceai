@@ -57,7 +57,7 @@ spicepod:
         refresh_mode: append
         refresh_append_overlap: 7d
         primary_key: id
-    - from: postgres:public.app_src
+    - from: postgres:public.ordered_app_src
       name: e_search
       params: ${sources.src.params}
       time_column: occurred_at
@@ -65,7 +65,7 @@ spicepod:
       columns: &search
         - name: v
           full_text_search: { enabled: true, row_id: [id] }
-    - from: postgres:public.app_src
+    - from: postgres:public.ordered_app_src
       name: e_search_full
       params: ${sources.src.params}
       time_column: occurred_at

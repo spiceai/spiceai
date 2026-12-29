@@ -9,6 +9,7 @@ description: >
 
 sources:
   src: { kind: files }
+  duck: { kind: duckdb }
 
 spicepod:
   version: v1
@@ -31,7 +32,7 @@ spicepod:
         primary_key: id
       columns: &first_index
         - name: body
-          full_text_search: { enabled: true, row_id: [id], index_store: file, index_directory: '${sources.src.path}/first' }
+          full_text_search: { enabled: true, row_id: [id, region], index_store: file, index_directory: '${sources.src.path}/first' }
 
     - from: file:${sources.src.path}/docs.csv
       name: parts
@@ -58,7 +59,22 @@ spicepod:
         - name: body
           full_text_search: { enabled: true, row_id: [id] }
 
+    - from: file:${instance.dir}/legacy.parquet
+      name: legacy
+      params: { file_format: parquet }
+      time_column: ts
+      time_format: unix_seconds
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_on_startup: always, primary_key: id }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [doc_id] }
+
 steps:
+  # Create a table with the microsecond key representation used by older stores.
+  - source-exec:
+      duck: |
+        COPY (SELECT TIMESTAMP '2030-01-01' AS id, 1 AS doc_id, 1900000000::bigint AS ts, 'pear' AS body)
+          TO '${instance.dir}/legacy.parquet' (FORMAT parquet);
   - source-exec:
       src: |
         nested.json: |
@@ -76,13 +92,30 @@ steps:
   - &apple
     query: SELECT id, body FROM text_search(docs, 'apple')
     expect: { rows: [['1', 'apple']] }
+  - query: SELECT arrow_typeof(id), ts, body FROM legacy
+    expect: { rows: [['Timestamp(µs)', '1900000000', 'pear']] }
+  # The two incoming keys become the same stored key. The older row arrives last.
+  - source-exec:
+      duck: |
+        COPY (
+          SELECT TIMESTAMP_NS '2030-01-01 00:00:00.000000001' AS id, 1 AS doc_id, 1900000100::bigint AS ts, 'apple' AS body
+          UNION ALL SELECT TIMESTAMP_NS '2030-01-01 00:00:00.000000002', 1, 1900000000::bigint, 'plum'
+          ORDER BY ts DESC
+        ) TO '${instance.dir}/legacy.parquet' (FORMAT parquet);
   - restart:
       patch:
         datasets:
           docs:
             columns:
               - name: body
-                full_text_search: { enabled: true, row_id: [id], index_store: file, index_directory: '${sources.src.path}/second' }
+                full_text_search: { enabled: true, row_id: [id, region], index_store: file, index_directory: '${sources.src.path}/second' }
+  - query: SELECT arrow_typeof(id), ts, body FROM legacy
+    expect: { rows: [['Timestamp(µs)', '1900000100', 'apple']] }
+  - query: SELECT ts, body FROM text_search(legacy, 'apple')
+    expect: { rows: [['1900000100','apple']] }
+  - query: SELECT ts, body FROM text_search(legacy, 'plum')
+    expect: { rows: [] }
+    expect-empty: true
   - source-exec:
       src: |
         docs.csv: |
@@ -118,7 +151,7 @@ steps:
         docs.csv: |
           id,ts,body,region
           2,1900000100,peach,us
-          1,1899999999,plum,eu
+          1,1899999999,plum,EU
   - mark-metrics: before-replay
   - refresh: docs
   - *data

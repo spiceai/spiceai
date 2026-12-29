@@ -86,7 +86,7 @@ use runtime_datafusion::refresh_sql;
 use runtime_datafusion::schema_provider::ensure_schema_exists;
 use runtime_datafusion::session_config::get_df_default_config;
 use runtime_datafusion_index::analyzer::{
-    DeferredIndexes, IndexTableScanExtensionPlanner, IndexTableScanOptimizerRule, index_stream,
+    DeferredIndexes, IndexTableScanExtensionPlanner, IndexTableScanOptimizerRule,
 };
 use runtime_metrics::acceleration as metrics;
 use runtime_metrics::telemetry::track_bytes_processed;
@@ -2165,9 +2165,12 @@ impl RefreshTask {
             (StoredRowsFrom::None, UpdateType::Append) => StoredRowsFrom::All,
             _ => stored_from,
         };
+        // Distinct source keys can become identical at the sink, for
+        // example nanosecond times in a table storing microseconds.
+        let comparison = self.comparison_schema(&update.data.schema(), &accelerator_schema, &[]);
         let mut selector = latest_by_time::LatestByTime::try_new(
             &dataset,
-            &update.data.schema(),
+            &comparison,
             key_columns.clone(),
             time_column.clone(),
             refresh.time_format,
@@ -2813,7 +2816,7 @@ impl RefreshTask {
             .select_latest_by_time(refresh, update, stored_from, ordering, deferred.clone())
             .await?;
         if let Some(deferred) = deferred {
-            selected.data = index_stream(selected.data.schema(), selected.data, deferred.0.clone());
+            selected.data = deferred.index_selected(selected.data);
         }
         Ok(selected)
     }
@@ -3147,6 +3150,47 @@ impl RefreshTask {
         ctx
     }
 
+    /// Compare the incoming columns using only storage rewrites the engine
+    /// declares and the existing table actually applies. The sink still gets
+    /// the original batches for schema checks and reporting.
+    fn comparison_schema(
+        &self,
+        output_schema: &Schema,
+        accelerator_schema: &Schema,
+        computed_columns: &[String],
+    ) -> SchemaRef {
+        let filter_fields: Vec<std::sync::Arc<arrow::datatypes::Field>> = output_schema
+            .fields()
+            .iter()
+            .filter(|field| !computed_columns.contains(field.name()))
+            .map(|field| {
+                if let Some((_, acc_field)) = accelerator_schema.fields().find(field.name()) {
+                    if field.data_type() == acc_field.data_type() {
+                        Arc::clone(field)
+                    } else if !self.engine_type_rewrites.is_empty()
+                        && rewrite_data_type(field.data_type(), self.engine_type_rewrites)
+                            == *acc_field.data_type()
+                    {
+                        Arc::new(
+                            field
+                                .as_ref()
+                                .clone()
+                                .with_data_type(acc_field.data_type().clone()),
+                        )
+                    } else {
+                        Arc::clone(field)
+                    }
+                } else {
+                    Arc::clone(field)
+                }
+            })
+            .collect();
+        Arc::new(arrow::datatypes::Schema::new_with_metadata(
+            filter_fields,
+            output_schema.metadata().clone(),
+        ))
+    }
+
     /// Drops the incoming rows that match a stored row selected by `stored_from`.
     async fn except_existing_records_from(
         &self,
@@ -3182,37 +3226,11 @@ impl RefreshTask {
         // rows remains an error in `dedup_predicates`, rather than silently treating an actual
         // source schema change as compatible.
         let output_schema = update.data.schema();
-        let accelerator_schema = self.accelerator.schema();
-        let filter_fields: Vec<std::sync::Arc<arrow::datatypes::Field>> = output_schema
-            .fields()
-            .iter()
-            .filter(|field| !computed_columns.contains(field.name()))
-            .map(|field| {
-                if let Some((_, acc_field)) = accelerator_schema.fields().find(field.name()) {
-                    if field.data_type() == acc_field.data_type() {
-                        Arc::clone(field)
-                    } else if !self.engine_type_rewrites.is_empty()
-                        && rewrite_data_type(field.data_type(), self.engine_type_rewrites)
-                            == *acc_field.data_type()
-                    {
-                        Arc::new(
-                            field
-                                .as_ref()
-                                .clone()
-                                .with_data_type(acc_field.data_type().clone()),
-                        )
-                    } else {
-                        Arc::clone(field)
-                    }
-                } else {
-                    Arc::clone(field)
-                }
-            })
-            .collect();
-        let filter_schema = Arc::new(arrow::datatypes::Schema::new_with_metadata(
-            filter_fields,
-            output_schema.metadata().clone(),
-        ));
+        let filter_schema = self.comparison_schema(
+            &output_schema,
+            &self.accelerator.schema(),
+            &computed_columns,
+        );
         let update_type = update.update_type.clone();
 
         // The dedup subtracts the accelerator's overlap window from the source's as a

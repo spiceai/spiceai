@@ -545,7 +545,39 @@ impl ExecutionPlan for IndexerExec {
     ) -> datafusion::error::Result<SendableRecordBatchStream> {
         let schema = self.input_exec.schema();
         let stream = self.input_exec.execute(partition, context)?;
-        Ok(index_stream(schema, stream, self.indexes.clone()))
+        let indexes = self.indexes.clone();
+        let advertised_schema = Arc::clone(&schema);
+        let stream = stream
+            .and_then(move |batch| {
+                let indexes = indexes.clone();
+                let advertised_schema = Arc::clone(&advertised_schema);
+                async move {
+                    let b = batch;
+
+                    // Verify the incoming batch fields match the advertised schema.
+                    // Ignore field and schema-level metadata.
+                    if let Err(e) = arrow_tools::schema::verify_schema(
+                        advertised_schema.fields(),
+                        b.schema().fields(),
+                    ) {
+                        let exp = schema_signature(advertised_schema.as_ref());
+                        let got = schema_signature(b.schema().as_ref());
+                        return Err(DataFusionError::Execution(format!(
+                            "Input stream produced batch with unexpected schema ({e}). \
+                            Expected fields ({}): {} \
+                            Got fields ({}): {}",
+                            advertised_schema.fields().len(),
+                            exp,
+                            b.schema().fields().len(),
+                            got,
+                        )));
+                    }
+
+                    index_batch(&indexes, b).await
+                }
+            })
+            .boxed();
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -616,50 +648,27 @@ impl ExecutionPlan for IndexerExec {
     }
 }
 
-/// Apply the scan's indexing pipeline to a stream, preserving order and schema.
-/// A refresh that selects between versions of a row can run external indexes
-/// here on the selected rows instead of on every row the scan reads.
-#[must_use]
-pub fn index_stream(
-    schema: SchemaRef,
-    input: SendableRecordBatchStream,
-    indexes: Vec<Arc<dyn Index + Send + Sync>>,
-) -> SendableRecordBatchStream {
-    let advertised_schema = Arc::clone(&schema);
-    let stream = input
-        .and_then(move |batch| {
-            let indexes = indexes.clone();
-            let advertised_schema = Arc::clone(&advertised_schema);
-            async move {
-                let b = batch;
-
-                // Verify the incoming batch fields match the advertised schema.
-                // Ignore field and schema-level metadata.
-                if let Err(e) = arrow_tools::schema::verify_schema(
-                    advertised_schema.fields(),
-                    b.schema().fields(),
-                ) {
-                    let exp = schema_signature(advertised_schema.as_ref());
-                    let got = schema_signature(b.schema().as_ref());
-                    return Err(DataFusionError::Execution(format!(
-                        "Input stream produced batch with unexpected schema ({e}). \
-                        Expected fields ({}): {} \
-                        Got fields ({}): {}",
-                        advertised_schema.fields().len(),
-                        exp,
-                        b.schema().fields().len(),
-                        got,
-                    )));
-                }
-
-                index_batch(&indexes, b).await
-            }
-        })
-        .boxed();
-    Box::pin(RecordBatchStreamAdapter::new(schema, stream))
-}
-
 impl DeferredIndexes {
+    /// Index selected versions in order. A zero-row selection still reaches
+    /// the sink, but cannot supply columns omitted by a projected refresh.
+    #[must_use]
+    pub fn index_selected(
+        self: Arc<Self>,
+        input: SendableRecordBatchStream,
+    ) -> SendableRecordBatchStream {
+        let schema = input.schema();
+        let stream = input.and_then(move |batch| {
+            let indexes = Arc::clone(&self);
+            async move {
+                if batch.num_rows() == 0 {
+                    return Ok(batch);
+                }
+                index_batch(&indexes.0, batch).await
+            }
+        });
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+    }
+
     /// Only a complete document can restore a missing index entry. A
     /// projected re-read may match the stored key and time while omitting
     /// the very columns whose terms we would replace.

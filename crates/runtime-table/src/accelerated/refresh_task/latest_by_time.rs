@@ -256,8 +256,8 @@ fn inline_width(data_type: &DataType) -> Option<(u32, bool)> {
 pub(crate) struct LatestByTime {
     dataset: String,
     key_columns: Vec<String>,
-    /// The type each key column is encoded as: the incoming rows' types, so stored keys
-    /// read back from an engine that rewrites types still encode to the same identity.
+    /// Key column types after applying the engine's stored type rewrites
+    /// to the incoming schema, so both sides encode the same identity.
     key_types: Vec<DataType>,
     /// Reads each row's time and content hash.
     reader: Arc<VersionReader>,
