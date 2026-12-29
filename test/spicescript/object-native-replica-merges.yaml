@@ -9,8 +9,9 @@ description: >
   merges the files itself. Started again, B merges and A commits the results.
   B merges for a dataset whose name needs quotes as well, and runs a bake, after
   which A drops the deletes the bake applied.
-  When B loses the location it says once that A merges the files. Both
-  instances answer as the source does.
+  When B loses the location it says once that A merges the files, and C, started
+  then, merges others while B's are still out. The instances answer as the
+  source does.
 
 sources:
   src: { kind: postgres, shared: true }
@@ -26,6 +27,9 @@ variants:
     env: { SPICED_LOG: 'info,cayenne=debug' }
     spicepod:
       runtime: { state: { params: { s3_endpoint: '${sources.lake.endpoint}' } } }
+  # C starts for the last steps, to merge beside B.
+  c:
+    env: { SPICED_LOG: 'info,cayenne=debug' }
 
 spicepod:
   version: v1
@@ -98,6 +102,7 @@ steps:
     only: b
   - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
     eventually: 30s
+    only: [a, b]
 
   # B loses the location, so the first merge A hands it stays with B while B
   # tries to read the head, and B is killed holding it. Each round adds rows,
@@ -191,6 +196,7 @@ steps:
   - query: SELECT id, v FROM "Quoted" ORDER BY id
     oracle-sql: SELECT id, v FROM quoted ORDER BY id
     eventually: 60s
+    only: [a, b]
 
   # B says once that it cannot merge, and A's writes go on.
   - background:
@@ -204,9 +210,17 @@ steps:
       contains: "Dataset 'orders' \\(cayenne\\) could not merge files for instance '[^']+', so that instance merges the files it did not get back\\. Queries and writes are not affected\\. Cause: "
     eventually: 60s
     only: b
+  # B still holds the merges it lost, and C merges other files of the dataset.
+  - start: {}
+    only: c
+  - wait-metric: { name: cayenne_compaction_merged_bytes_count, labels: { table: orders, ran_on: replica }, above: 1, timeout: 90s }
+    only: c
+  - assert-log: { contains: "Handed out a protected-snapshot merge to another instance.*outstanding=[2-9]" }
+    only: a
   - stop-background: { id: churn_warn }
     only: a
-  - *same_rows
+  - <<: *same_rows
+    only: [a, c]
   - assert-log:
       count: { "could not merge files for instance": 1 }
     only: b

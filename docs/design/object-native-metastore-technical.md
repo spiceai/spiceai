@@ -2737,9 +2737,10 @@ merge needs no lease and no CAS of its own, and never makes an ingest commit
 lose the head: its swap rides in the writer's next record.
 
 1. **Ask.** Each replica asks each dataset's writer for a merge every 5 seconds
-   (`TakeMerge` on the internal `PublisherService`), and runs one at a time. It
-   asks every writer again after each merge that commits, and none while it
-   merges.
+   (`TakeMerge` on the internal `PublisherService`), and runs up to four at a
+   time, one for each six of its cores and at least one. Their inputs together
+   stay within the budget of one compaction pass. Each asks every writer again
+   after a merge of its own commits, and none while it merges.
 2. **Hand out.** The writer chooses inputs as for a merge of its own, or for its
    own [bake](#the-bake-on-another-instance) when one is due, claims
    them in memory, commits what it holds buffered, and then answers with the
@@ -2782,6 +2783,15 @@ sweep removes. A return the writer has no record of, or that comes while an
 earlier one of the same merge commits, gets an error, not a refusal, since the
 merge may have committed or may yet.
 
+**Several at once.** A dataset has as many merges out as its snapshots allow, a
+bake among them: a merge of any size goes out beside the others, to the same
+instance or to another, as long as no two share an input. The rules that keep
+the writer's own merges apart, one merge for each size and one pass budget for
+all, protect the encoders and the memory of one process, so a merge that another
+instance runs is outside them. They commit in any order, except that a bake
+waits for the commits under way and holds back others until it has pruned. A
+dataset has one bake out at a time, since every bake takes the oldest snapshots.
+
 Returned merges have places of their own in the writer's queue of commits, so
 merges that wait for storage never keep a staged batch waiting.
 
@@ -2803,9 +2813,7 @@ the writer prunes.
   the pass budget, below any delete still only in its memory, and only when every
   other live snapshot has applied the deletes up to the *prefix*, the newest row
   in the inputs, or holds no row that old. The inputs also end before the first
-  snapshot that another merge holds. A bake is chosen by age and not by size, so
-  it counts for no size tier and runs beside a merge of any. The writer keeps the
-  prefix in its record.
+  snapshot that another merge holds. The writer keeps the prefix in its record.
 - **Commit.** As for any merge, but with the compaction lock held alone, as the
   writer holds it for a bake of its own: no merge of its own or another
   instance commits between the check below and the prune.

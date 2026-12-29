@@ -1556,6 +1556,14 @@ impl CpuBudget {
         }
     }
 
+    /// Merges one instance runs at once for the instances that write the
+    /// datasets it replicates. Each costs about what one group of
+    /// [`Self::cayenne_compaction_merge_groups`] does, beside its queries.
+    #[must_use]
+    pub const fn cayenne_merges_for_other_instances(&self) -> usize {
+        self.cayenne_compaction_merge_groups()
+    }
+
     /// Default multipart-upload fan-out for a Cayenne table.
     #[must_use]
     pub const fn cayenne_upload_concurrency(&self) -> usize {

@@ -246,7 +246,6 @@ struct BakePlan {
     fence_max_delete_seq: i64,
     deletion_snapshot: PkDeletionSnapshot,
     snapshot_at_capture: String,
-    max_pass_bytes: Option<u64>,
     input_bytes: u64,
     input_files: usize,
 }
@@ -7075,6 +7074,9 @@ enum MergePlanPurpose {
     /// The write-driven task's check before it waits for `write_lock`. The merge
     /// it then runs plans again, so only that plan may retire the merge note.
     Check,
+    /// Another instance runs the merge, so the merges that run here leave it their
+    /// tiers and the whole pass budget.
+    HandOut,
 }
 
 /// What a table refuses after a write that could not learn whether it
@@ -43772,7 +43774,10 @@ impl CayenneTableProvider {
             let note_before_plan = self.merge_held_back_by_pending_delete.observe();
             let snapshot_at_capture = self.get_current_snapshot_id();
             let protected = self.protected_snapshots.load_full();
-            let in_flight = self.protected_merge_claims.lock().view();
+            let mut in_flight = self.protected_merge_claims.lock().view();
+            if purpose == MergePlanPurpose::HandOut {
+                in_flight = in_flight.for_another_instance();
+            }
             if protected.len() < 2 {
                 return Err(ProtectedMergeDecline::NoCandidates);
             }
@@ -45561,7 +45566,6 @@ impl CayenneTableProvider {
             fence_max_delete_seq,
             deletion_snapshot,
             snapshot_at_capture,
-            max_pass_bytes,
             input_bytes: selected_input_bytes,
             input_files: selected_input_files,
         })

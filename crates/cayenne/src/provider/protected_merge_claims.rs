@@ -26,6 +26,9 @@ limitations under the License.
 //! bytes here, so the table's concurrent merges together stay within one pass
 //! budget.
 //!
+//! A merge handed to another instance uses none of this process's encoders or
+//! memory, so it claims its runs only: no tier and no bytes.
+//!
 //! A merge drops its claim or reservation before its compaction-lock guard, so
 //! the guard's release sees it gone: a merge plan that declined while claims or
 //! reservations were held waits here for them to clear, and the release of the
@@ -53,7 +56,7 @@ struct ProtectedMergeClaim {
     claim_id: u64,
     snapshot_ids: Vec<String>,
     /// `None` for a datalake merge, which reserves bytes but no tier, and for a
-    /// seq-prefix bake, which is not chosen by size.
+    /// merge another instance runs.
     tier: Option<u32>,
     bytes: u64,
 }
@@ -107,8 +110,8 @@ impl ProtectedMergeClaims {
             .fold(0u64, |total, claim| total.saturating_add(claim.bytes))
     }
 
-    /// Claims `snapshot_ids` for a merge at `tier`, or for a bake beside merges of
-    /// any tier when `None`, reading `bytes`. Returns the
+    /// Claims `snapshot_ids` for a merge at `tier`, or beside merges of any tier
+    /// when `None`, reading `bytes`. Returns the
     /// claim id, or `None` if a run is claimed or no longer live, `tier` is not
     /// below every running merge, or the claim would exceed `max_pass_bytes`
     /// together with the running merges.
@@ -210,6 +213,16 @@ impl ProtectedMergeClaimsView {
         self.min_tier
     }
 
+    /// The view for a merge that another instance runs, which only the claimed
+    /// runs bind.
+    pub(crate) fn for_another_instance(self) -> Self {
+        Self {
+            bytes: 0,
+            min_tier: None,
+            ..self
+        }
+    }
+
     /// Pass budget left after the running merges. `None` stays unbounded.
     pub(crate) fn remaining_budget(&self, max_pass_bytes: Option<u64>) -> Option<u64> {
         max_pass_bytes.map(|budget| budget.saturating_sub(self.bytes))
@@ -223,6 +236,15 @@ pub(crate) struct ProtectedMergeClaimGuard {
 }
 
 impl ProtectedMergeClaimGuard {
+    /// Claims `snapshot_ids` for a merge that another instance runs.
+    pub(crate) fn try_claim_for_another_instance(
+        claims: &Arc<Mutex<ProtectedMergeClaims>>,
+        snapshot_ids: Vec<String>,
+        is_live: impl Fn(&str) -> bool,
+    ) -> Option<Self> {
+        Self::try_claim(claims, snapshot_ids, None, 0, None, is_live)
+    }
+
     pub(crate) fn try_claim(
         claims: &Arc<Mutex<ProtectedMergeClaims>>,
         snapshot_ids: Vec<String>,

@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use data_accelerator_api::{AcceleratedStore, MergeCommitOutcome, PublishOutcome};
 use datafusion::common::TableReference;
+use parking_lot::Mutex;
 use rand::seq::SliceRandom;
 use runtime_proto::{TakeMergeReply, TakeMergeRequest, publish_request::Change};
 use tokio::time::Instant;
@@ -168,9 +169,14 @@ impl Reported {
 }
 
 /// Asks the writer of each dataset this instance replicates for files to
-/// merge, and merges them, one merge at a time, for as long as it is polled.
+/// merge, and merges them, a few merges at a time, for as long as it is polled.
 pub(crate) async fn merge_for_writers(df: Arc<DataFusion>) {
-    let mut reported: HashMap<TableReference, Reported> = HashMap::new();
+    let reported = Mutex::new(HashMap::new());
+    let at_once = cpu_budget::cpu_budget().cayenne_merges_for_other_instances();
+    futures::future::join_all((0..at_once).map(|_| merge_one_at_a_time(&df, &reported))).await;
+}
+
+async fn merge_one_at_a_time(df: &DataFusion, reported: &Mutex<HashMap<TableReference, Reported>>) {
     let mut more = false;
     loop {
         // A writer with more due answers again at once. Every dataset is asked
@@ -185,24 +191,28 @@ pub(crate) async fn merge_for_writers(df: Arc<DataFusion>) {
         let mut asked_of = HashSet::new();
         for table in tables {
             let dataset = staged_name(&table);
-            let Some(writer) = writer_elsewhere(&df, &dataset) else {
+            let Some(writer) = writer_elsewhere(df, &dataset) else {
                 continue;
             };
-            let Ok(store) = staging_store(&df, &dataset, None).await else {
+            let Ok(store) = staging_store(df, &dataset, None).await else {
                 continue;
             };
             if !store.merges_on_other_instances() {
                 continue;
             }
-            let asked = merge_once(&df, &dataset, store.as_ref()).await;
+            let asked = merge_once(df, &dataset, store.as_ref()).await;
             more |= asked == Asked::Merged;
-            let report = reported.entry(table.clone()).or_default();
-            if let Some(cause) = report.after(asked, Instant::now()) {
+            let cause = reported
+                .lock()
+                .entry(table.clone())
+                .or_default()
+                .after(asked, Instant::now());
+            if let Some(cause) = cause {
                 tracing::warn!("{}", merge_failed_message(&table, &writer, &cause));
             }
             asked_of.insert(table);
         }
-        reported.retain(|table, _| asked_of.contains(table));
+        reported.lock().retain(|table, _| asked_of.contains(table));
     }
 }
 

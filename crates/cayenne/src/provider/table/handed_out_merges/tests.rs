@@ -1103,7 +1103,6 @@ async fn a_bake_ends_before_a_snapshot_another_merge_holds() {
         ProtectedMergeClaimGuard::try_claim(
             &table.protected_merge_claims,
             vec![id.clone()],
-            // The tier of these inputs, which a bake does not wait for.
             Some(0),
             0,
             None,
@@ -1583,4 +1582,127 @@ async fn a_writer_over_its_memory_ceiling_bakes_what_it_handed_out() {
     assert!(pair.deletes_held() < held, "the writer baked and pruned");
     assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Overtaken);
     pair.assert_rows().await;
+}
+
+/// Merges of one size and a bake are out at once, run at once and commit in any
+/// order, while the writer keeps writing.
+#[tokio::test(flavor = "multi_thread")]
+async fn merges_and_a_bake_run_side_by_side() {
+    let config = VortexConfig {
+        compaction_background_interval_ms: 600_000,
+        compaction_trigger_protected_snapshots: 5,
+        bake_deletion_index_trigger: 100,
+        ..VortexConfig::default()
+    };
+    let mut pair = Pair::configured("handed_out_side_by_side", 9, config).await;
+    let mut merges = vec![pair.hand_out().await];
+    for next in 1..3 {
+        for batch in 0..6 {
+            // Other keys, so that the deletes the bake applies stay the newest.
+            let first = 1000 + batch * 50;
+            pair.upsert(first, first + 99, next * 10 + batch).await;
+        }
+        merges.push(pair.hand_out().await);
+    }
+    assert_eq!(
+        merges.iter().map(|merge| merge.bake).collect::<Vec<_>>(),
+        [true, false, false]
+    );
+    let inputs: Vec<&String> = merges
+        .iter()
+        .flat_map(|merge| merge.inputs.iter().map(|input| &input.snapshot_id))
+        .collect();
+    assert_eq!(inputs.iter().collect::<BTreeSet<_>>().len(), inputs.len());
+    let (bake, first, second) = tokio::join!(
+        pair.merge(&merges[0]),
+        pair.merge(&merges[1]),
+        pair.merge(&merges[2])
+    );
+    pair.upsert(1120, 1180, 99).await;
+    pair.delete(1010, 1030).await;
+    let held = pair.deletes_held();
+    let outcomes = tokio::join!(
+        pair.commit(&second),
+        pair.commit(&bake),
+        pair.commit(&first)
+    );
+    assert_eq!(
+        <[MergeCommitOutcome; 3]>::from(outcomes),
+        [const { MergeCommitOutcome::Committed }; 3]
+    );
+    assert!(pair.deletes_held() < held, "the writer pruned");
+    pair.assert_rows().await;
+}
+
+/// Random writes while several merges are out at once, and come back in any
+/// order: every instance serves what a map of the writes holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_writes_beside_several_merges_keep_every_row() {
+    let seed: u64 = std::env::var("BAKE_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or(0x16250);
+    println!("BAKE_SEED={seed}");
+    let mut rng = SplitMix(seed);
+    let config = VortexConfig {
+        compaction_background_interval_ms: 600_000,
+        compaction_trigger_protected_snapshots: 5,
+        bake_deletion_index_trigger: 60,
+        ..VortexConfig::default()
+    };
+    let mut pair = Pair::configured("handed_out_several_random", 2, config).await;
+    let mut returned: Vec<(bool, MergedSnapshot)> = Vec::new();
+    let (mut bakes, mut merges, mut most_out) = (0, 0, 0);
+    for round in 0..24 {
+        for step in 0..rng.range(1, 5) {
+            random_write(&mut pair, &mut rng, round * 10 + step).await;
+        }
+        let first = pair.writer.table.hand_out_merge().await.expect("hand out");
+        let second = pair.writer.table.hand_out_merge().await.expect("hand out");
+        let run = async |merge: Option<HandedOutMerge>| {
+            let merge = merge?;
+            let merged = pair.replica.table.run_handed_out_merge(merge.clone()).await;
+            // `None` once another change took an input.
+            Some((merge.bake, merged.expect("merge on the replica")?))
+        };
+        let (first, second) = tokio::join!(run(first), run(second));
+        returned.extend(first.into_iter().chain(second));
+        most_out = most_out.max(returned.len());
+        while returned.len() > 2 || (!returned.is_empty() && rng.range(0, 2) == 0) {
+            let at = rng.range(0, i64::try_from(returned.len()).expect("a few"));
+            let (bake, merged) = returned.swap_remove(usize::try_from(at).expect("in range"));
+            match pair.commit(&merged).await {
+                MergeCommitOutcome::Committed if bake => bakes += 1,
+                MergeCommitOutcome::Committed => merges += 1,
+                outcome => assert_eq!(outcome, MergeCommitOutcome::Overtaken),
+            }
+            pair.assert_rows().await;
+        }
+    }
+    println!("{bakes} bakes, {merges} merges, {most_out} out at once");
+    assert!(bakes > 0 && merges > 0 && most_out > 1);
+}
+
+/// Merges run at once only within the budget, and one beyond it runs alone.
+#[tokio::test]
+async fn merges_run_at_once_within_the_pass_budget() {
+    static RUNNING: RunningMerges = RunningMerges {
+        bytes: parking_lot::Mutex::new(0),
+        ended: tokio::sync::Notify::const_new(),
+    };
+    let waits = async |bytes| {
+        tokio::time::timeout(Duration::from_millis(50), RUNNING.admit(bytes, Some(100)))
+            .await
+            .is_err()
+    };
+    let first = RUNNING.admit(60, Some(100)).await;
+    let second = RUNNING.admit(40, Some(100)).await;
+    assert!(waits(1).await);
+    drop(first);
+    assert!(!waits(60).await);
+    assert!(waits(101).await);
+    let (waited, ()) = tokio::join!(RUNNING.admit(101, Some(100)), async { drop(second) });
+    assert!(waits(1).await);
+    drop(waited);
+    assert_eq!(*RUNNING.bytes.lock(), 0);
 }
