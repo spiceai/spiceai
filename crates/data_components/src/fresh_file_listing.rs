@@ -25,7 +25,7 @@ limitations under the License.
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::{
     catalog::{ScanArgs, ScanResult, Session},
@@ -68,6 +68,7 @@ pub struct FreshFileListingLayer {
     dataset_name: String,
     is_data_file: Option<IsListedDataFile>,
     scan_skips_listing: Option<ScanSkipsListing>,
+    partition_columns: Vec<String>,
 }
 
 impl std::fmt::Debug for FreshFileListingLayer {
@@ -77,6 +78,7 @@ impl std::fmt::Debug for FreshFileListingLayer {
             .field("dataset_name", &self.dataset_name)
             .field("reject_empty_listing", &self.is_data_file.is_some())
             .field("scan_skips_listing", &self.scan_skips_listing.is_some())
+            .field("partition_columns", &self.partition_columns)
             .finish()
     }
 }
@@ -89,6 +91,7 @@ impl FreshFileListingLayer {
             dataset_name: String::new(),
             is_data_file: None,
             scan_skips_listing: None,
+            partition_columns: Vec::new(),
         }
     }
 
@@ -110,12 +113,21 @@ impl FreshFileListingLayer {
         dataset_name: impl Into<String>,
         is_data_file: impl Fn(&ObjectMeta) -> bool + Send + Sync + 'static,
     ) -> Arc<dyn TableProvider> {
-        Self::over_rejecting_empty_unless(table, table_paths, dataset_name, is_data_file, None)
+        Self::over_rejecting_empty_unless(
+            table,
+            table_paths,
+            dataset_name,
+            is_data_file,
+            None,
+            Vec::new(),
+        )
     }
 
     /// Like [`Self::over_rejecting_empty`], except a scan `scan_skips_listing` accepts is
     /// not checked: the table beneath answers it without listing, so listing here would
     /// add a list call (and a list permission) the scan does not otherwise need.
+    /// For Hive listings, pass the partition column names so equalities can
+    /// match directories written with different escaping rules.
     #[must_use]
     pub fn over_rejecting_empty_unless(
         table: Arc<dyn TableProvider>,
@@ -123,6 +135,7 @@ impl FreshFileListingLayer {
         dataset_name: impl Into<String>,
         is_data_file: impl Fn(&ObjectMeta) -> bool + Send + Sync + 'static,
         scan_skips_listing: Option<ScanSkipsListing>,
+        partition_columns: Vec<String>,
     ) -> Arc<dyn TableProvider> {
         SpiceTable::over(
             Arc::new(Self {
@@ -130,9 +143,64 @@ impl FreshFileListingLayer {
                 dataset_name: dataset_name.into(),
                 is_data_file: Some(Arc::new(is_data_file)),
                 scan_skips_listing,
+                partition_columns,
             }),
             table,
         )
+    }
+
+    /// `DataFusion` builds a directory prefix from column/literal equalities
+    /// joined by AND. Hive writers and `object_store` disagree on escaping
+    /// punctuation. For example, `a+b` can be in both `region=a+b` and
+    /// `region=a%2Bb` in the same table.
+    ///
+    /// In a WHERE conjunction, an equality and (equality) IS TRUE accept the
+    /// same rows, including for NULL. The latter prunes files by the decoded
+    /// value without guessing one directory (#18503). Keep plain equalities
+    /// visible so the listing can start at the known parent prefix.
+    fn decoded_partition_filter(&self, filter: &Expr) -> Option<Expr> {
+        let Expr::BinaryExpr(binary) = filter else {
+            return None;
+        };
+        if binary.op == Operator::And {
+            let left = self.decoded_partition_filter(&binary.left);
+            let right = self.decoded_partition_filter(&binary.right);
+            if left.is_none() && right.is_none() {
+                return None;
+            }
+            return Some(
+                left.unwrap_or_else(|| binary.left.as_ref().clone())
+                    .and(right.unwrap_or_else(|| binary.right.as_ref().clone())),
+            );
+        }
+
+        let ((Operator::Eq, Expr::Column(column), Expr::Literal(value, _))
+        | (Operator::Eq, Expr::Literal(value, _), Expr::Column(column))) =
+            (binary.op, binary.left.as_ref(), binary.right.as_ref())
+        else {
+            return None;
+        };
+        if !self.partition_columns.contains(&column.name) {
+            return None;
+        }
+        let text = value.try_as_str().flatten()?;
+        let plain = text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        (!plain).then(|| filter.clone().is_true())
+    }
+
+    fn listing_filters(&self, filters: &[Expr]) -> Option<Vec<Expr>> {
+        if self.partition_columns.is_empty() {
+            return None;
+        }
+        let mut rewritten = None;
+        for (index, filter) in filters.iter().enumerate() {
+            if let Some(decoded) = self.decoded_partition_filter(filter) {
+                rewritten.get_or_insert_with(|| filters.to_vec())[index] = decoded;
+            }
+        }
+        rewritten
     }
 
     fn forget_listing(&self, state: &dyn Session) {
@@ -239,6 +307,11 @@ impl TableLayer for FreshFileListingLayer {
             .scan_skips_listing
             .as_ref()
             .is_some_and(|skips| skips(args.filters().unwrap_or_default()));
+        let rewritten = self.listing_filters(args.filters().unwrap_or_default());
+        let args = match &rewritten {
+            Some(filters) => args.with_filters(Some(filters)),
+            None => args,
+        };
         let result = below.scan_with_args(state, args).await?;
         if !skips_listing
             && !is_appending_acceleration_refresh(state)
@@ -821,6 +894,34 @@ mod tests {
             )
         } else {
             table
+        }
+    }
+
+    /// A caller can pass the conjunction as one filter or as two. Both
+    /// should LIST just the tenant prefix, leaving the region for decoded
+    /// comparison. The end-to-end script checks the files and rows.
+    #[test]
+    fn escaped_child_keeps_the_plain_parent_prefix() {
+        use datafusion::datasource::listing::helpers::evaluate_partition_prefix;
+        use datafusion::prelude::{col, lit};
+
+        let mut layer = FreshFileListingLayer::new(vec![]);
+        layer.partition_columns = vec!["tenant".into(), "region".into()];
+        let columns = [
+            ("tenant".to_string(), DataType::Utf8),
+            ("region".to_string(), DataType::Utf8),
+        ];
+        let tenant = col("tenant").eq(lit("one"));
+        let region = col("region").eq(lit("x=y"));
+        for filters in [
+            vec![tenant.clone(), region.clone()],
+            vec![tenant.and(region)],
+        ] {
+            let rewritten = layer.listing_filters(&filters);
+            assert_eq!(
+                evaluate_partition_prefix(&columns, rewritten.as_deref().unwrap_or(&filters)),
+                Some(ObjectPath::from("tenant=one"))
+            );
         }
     }
 

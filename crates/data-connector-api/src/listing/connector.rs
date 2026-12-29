@@ -342,7 +342,13 @@ fn reject_empty_listing(
     extension: String,
 ) -> Arc<dyn TableProvider> {
     let is_data_file = move |meta: &ObjectMeta| listed_object_is_data_file(meta, &extension);
-    match pruning {
+    let partition_columns = table
+        .options()
+        .table_partition_cols
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    let (below, skips): (Arc<dyn TableProvider>, Option<ScanSkipsListing>) = match pruning {
         Some(pruning) => {
             let skips: ScanSkipsListing = {
                 let pruning = Arc::clone(&pruning);
@@ -350,21 +356,18 @@ fn reject_empty_listing(
                     pruning.answers_without_listing(filters)
                 })
             };
-            FreshFileListingLayer::over_rejecting_empty_unless(
-                pruning,
-                vec![table_path],
-                dataset_name,
-                is_data_file,
-                Some(skips),
-            )
+            (pruning, Some(skips))
         }
-        None => FreshFileListingLayer::over_rejecting_empty(
-            table,
-            vec![table_path],
-            dataset_name,
-            is_data_file,
-        ),
-    }
+        None => (table, None),
+    };
+    FreshFileListingLayer::over_rejecting_empty_unless(
+        below,
+        vec![table_path],
+        dataset_name,
+        is_data_file,
+        skips,
+        partition_columns,
+    )
 }
 
 #[derive(Clone, Debug)]
