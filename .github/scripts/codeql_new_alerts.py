@@ -5,9 +5,6 @@
 # that its base branch's analysis does not, at the thresholds code scanning
 # merge protection uses.
 #
-# Trunk's CodeQL workflow has no merge-queue gate. Release branches cut while it did
-# download this file from the default branch, so it stays until none of them is in use.
-#
 # A result blocks when its level is `error` (the `errors` alert threshold) or
 # its rule's `security-severity` is 7.0 or higher (`high_or_higher`: high is
 # 7.0-8.9, critical 9.0 and up). CodeQL leaves `level` off its results, so the

@@ -9,10 +9,11 @@ name: CodeQL SARIF upload
 # The job does not check out a repository and does not read ref or sha from
 # the SARIF artifact. Pull-request events are refused. `pull_request` runs the
 # analysis workflow from the pull request, which can upload a clean artifact
-# under the expected name. `pull_request_target` is not a trigger: CodeQL
-# does not scan pull request heads. `merge_group` runs come only from release
-# branches whose copy of the analysis workflow still has that trigger, and are
-# accepted only when the analysis file at the queue SHA is the default-branch blob.
+# under the expected name. The analysis workflow's own `pull_request` trigger
+# skips every job, so those runs conclude `skipped` and this job, which needs
+# `success`, does not start. `pull_request_target` is not a trigger: CodeQL
+# does not scan pull request heads. `merge_group` is accepted only when the
+# analysis file at the queue SHA is the default-branch blob.
 on:
   workflow_run:
     workflows: ['CodeQL']
@@ -124,7 +125,7 @@ jobs:
           ref=''
           case "${event}" in
             pull_request|pull_request_target)
-              echo "::error::Refusing to upload SARIF from '${event}'. CodeQL scans trunk and release branches, not pull request heads."
+              echo "::error::Refusing to upload SARIF from '${event}'. CodeQL scans the merge queue and trunk and release pushes, not pull request heads."
               exit 1
               ;;
             merge_group)
@@ -145,7 +146,7 @@ jobs:
               sha="${head_sha}"
               ref="refs/heads/${head_branch}"
               ;;
-            push|schedule)
+            push)
               if ! trusted_ref "${head_branch}"; then
                 echo "::error::Refusing to upload SARIF from ${event} on '${head_branch}'. Only trunk and release branches run a trusted analysis workflow."
                 exit 1
