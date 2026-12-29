@@ -21,6 +21,7 @@ use crate::error::Result;
 use crate::manifest;
 use crate::registry;
 use clap::Args;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Arguments for the add command.
@@ -71,19 +72,7 @@ pub async fn execute_add_or_connect(
 
     println!("Getting Spicepod {pod_path} ...");
 
-    // Build headers
-    let mut headers = ctx.get_headers();
-
-    if connect {
-        let api_key = ctx.api_key().ok_or_else(|| {
-            crate::error::Error::InvalidArgument {
-                message: "Missing or invalid Spice.ai Cloud API key. Run `spice login` to authenticate and continue.".to_string(),
-            }
-        })?;
-
-        headers.insert("Spice-Target-Source".to_string(), "spice.ai".to_string());
-        headers.insert("X-API-Key".to_string(), api_key.to_string());
-    }
+    let headers = registry_headers(ctx, connect)?;
 
     // Fetch the Spicepod
     let download_path = registry::get_pod(
@@ -128,6 +117,30 @@ pub async fn execute_add_or_connect(
     }
 
     Ok(())
+}
+
+/// The headers a Spicepod registry request carries.
+///
+/// The registry is a different service from the runtime, so the runtime's
+/// request headers (`RuntimeContext::get_headers`) are never reused here: the
+/// API key they carry may be a runtime or Spice.ai Cloud data-plane key picked
+/// up from `--api-key`, `SPICE_API_KEY`, `.env` or `SPICE_SPICEAI_API_KEY`.
+/// `spice add` sends no credential. Only `spice connect`, which asks the
+/// registry to fetch a Spice.ai Cloud Spicepod on the user's behalf, sends the
+/// key, and fails when there is none. The HTTP client sets the user agent.
+fn registry_headers(ctx: &RuntimeContext, connect: bool) -> Result<HashMap<String, String>> {
+    let mut headers = HashMap::new();
+    if connect {
+        let api_key = ctx.api_key().ok_or_else(|| {
+            crate::error::Error::InvalidArgument {
+                message: "Missing or invalid Spice.ai Cloud API key. Run `spice login` to authenticate and continue.".to_string(),
+            }
+        })?;
+
+        headers.insert("Spice-Target-Source".to_string(), "spice.ai".to_string());
+        headers.insert("X-API-Key".to_string(), api_key.to_string());
+    }
+    Ok(headers)
 }
 
 /// Whether `spicepod.yaml` already lists `dependency` with `trust: full`.
