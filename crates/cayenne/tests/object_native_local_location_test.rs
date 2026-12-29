@@ -1255,6 +1255,99 @@ async fn native_text_match_returns_every_match_and_evaluates_regexes() {
     );
 }
 
+/// With `integrity_checksums` on, an object-native table records no digest and
+/// reads no file back to compute one, and still refuses a replaced file by its
+/// `ETag`, in a local directory and in an `s3://` bucket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn integrity_checksums_only_check_etags_on_an_object_native_table() {
+    use object_store::ObjectStoreExt;
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    for location in [
+        Location::Local(directory.path().join("state")),
+        Location::Bucket(Arc::new(InMemory::new())),
+    ] {
+        let store = location.store();
+        let native = location.open_catalog(&store).await;
+        let (_, root) = location.prefix_and_root();
+        let data_url = format!(
+            "{root}/{}/{}/data",
+            native.datasets_prefix(),
+            new_dataset_folder("events")
+        );
+        let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+        let ctx = SessionContext::new();
+        let mut options = placed_options(
+            "events",
+            &data_url,
+            false,
+            cayenne::metadata::SettingsChangeAction::default(),
+        );
+        options.vortex_config.integrity_checksums = true;
+        options.vortex_config.segment_cache_mb = 0;
+        let table = Arc::new(
+            crate::common::table_builder_on_store(
+                Arc::clone(&catalog),
+                ctx.runtime_env(),
+                object_store_config(&store, &data_url),
+            )
+            .create(options)
+            .await
+            .expect("create the table"),
+        );
+        ctx.register_table("events", Arc::clone(&table) as Arc<dyn TableProvider>)
+            .expect("register");
+        run(&ctx, "INSERT INTO events VALUES (1, 10), (2, 20)").await;
+        table.drain_in_flight_maintenance().await.expect("drain");
+        assert_eq!(
+            rows(&ctx, "events").await,
+            BTreeMap::from([(1, 10), (2, 20)]),
+            "{root}"
+        );
+
+        let files = catalog
+            .get_all_snapshot_files(table.table_id())
+            .await
+            .expect("the table's files");
+        let [file] = files.as_slice() else {
+            panic!("{root}: one append writes one file: {files:?}");
+        };
+        assert_eq!(file.digest, None, "{root}");
+        assert!(file.e_tag.is_some(), "{root}");
+        assert_eq!(table.data_file_digest_reads(), 0, "{root}");
+
+        // The same bytes written again get a new ETag, so only that can refuse them.
+        let data_file = store
+            .log()
+            .into_iter()
+            .map(|applied| applied.path)
+            .find(|path| path.as_ref().ends_with(&file.file_path))
+            .expect("the data file was written");
+        let bytes = store
+            .get(&data_file)
+            .await
+            .expect("read the data file")
+            .bytes()
+            .await
+            .expect("data file bytes");
+        store
+            .put(&data_file, bytes.into())
+            .await
+            .expect("replace the data file");
+        let error = ctx
+            .sql("SELECT id, v FROM events")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect_err("refuse the replaced file");
+        assert!(
+            error.to_string().contains("changed after Spice wrote it"),
+            "{root}: {error}"
+        );
+    }
+}
+
 /// A full-text search across a compaction committed in place returns exactly
 /// the rows that match, in a local directory and in an `s3://` bucket. The
 /// compaction takes files out of the current snapshot without replacing it, so

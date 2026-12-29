@@ -2819,10 +2819,11 @@ impl CayenneAccelerator {
             && let Some(v) = acceleration.params.get("cayenne_integrity_checksums")
         {
             // Opt in to end-to-end WAL/data-file integrity checksums. Any value
-            // other than `false` enables the feature; unset keeps it off.
+            // other than `false` enables the feature; unset keeps it off. An
+            // object-native table has none, only the `ETag` check below.
             config.integrity_checksums = !v.trim().eq_ignore_ascii_case("false");
-            // Local data-file digests are on unless the param is explicitly
-            // `false`, which opts out of every integrity check.
+            // Local data-file digests and the `ETag` check are on unless the param
+            // is explicitly `false`, which opts out of every integrity check.
             config.data_file_digests = config.integrity_checksums;
         }
 
@@ -4609,7 +4610,7 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
             .one_of(&["true", "false"])
             .default("true"),
         ParameterSpec::component("integrity_checksums")
-            .description("By default, Cayenne checks recorded data file ETags on the original state location and verifies local data file digests. Set 'true' to also verify WAL and data file checksums, or 'false' to disable integrity checks."),
+            .description("Checks that data files have not changed since Cayenne wrote them. Tables in `runtime.state.location` compare ETags; 'true' is the same as the default. Other tables compare content digests of local files; 'true' also covers object storage and write-ahead log records. Set 'false' to turn the checks off."),
         ParameterSpec::component("datalake_location")
             .description("Object-store URL prefix for the datalake tier, e.g. 's3://bucket/prefix' — the storage-cascade bottom tier. When set, a background tiering loop moves warm local-disk data to read-optimized, Hilbert-clustered Vortex files on this store, and queries span warm + datalake with per-tier pushdown. Unset (default) disables the tier. Requires key-based deletes and a primary key (auto-resolved). Partitioned and position-delete tables are not supported."),
         ParameterSpec::component("cluster_by")

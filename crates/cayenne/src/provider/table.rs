@@ -20459,10 +20459,7 @@ impl CayenneTableProvider {
         // A local data file's digest is taken as it is written, so the commit
         // that records it reads nothing back. An object-store table that
         // records digests reads its uploads back instead.
-        if self.records_data_file_digests()
-            && !self.data_in_store()
-            && !self.data_in_object_native_location()
-        {
+        if self.records_data_file_digests() && !self.data_in_store() {
             observers.push(Arc::new(super::file_digest::WrittenDigestObserver {
                 digests: Arc::clone(&self.written_digests),
                 snapshot_id: snapshot_id.to_string(),
@@ -38692,21 +38689,20 @@ impl CayenneTableProvider {
     }
 
     /// Whether end-to-end integrity checksums are enabled for this table (WAL
-    /// records and Vortex data files). Provider-level accessor so sibling
-    /// modules (e.g. `staging_wal`) can read the flag without touching the
-    /// private `context` field.
+    /// records and Vortex data files). Never for a table whose data is in the
+    /// object-native location: its data-file reads check the recorded `ETag`.
     pub(crate) fn integrity_checksums(&self) -> bool {
-        self.context.integrity_checksums()
+        self.context.integrity_checksums() && !self.data_in_object_native_location()
     }
 
     /// Whether this table records a content digest for each data file it
-    /// publishes: always with `integrity_checksums` on, and by default for a
+    /// publishes: always with [`Self::integrity_checksums`], and by default for a
     /// table whose data files sit in a local snapshot directory, where opening
     /// the table verifies them (see
     /// [`crate::metadata::VortexConfig::data_file_digests`]). Computing a digest
     /// reads the file back, so an object-store table does it only on request.
     pub(crate) fn records_data_file_digests(&self) -> bool {
-        self.context.integrity_checksums()
+        self.integrity_checksums()
             || (self.context.data_file_digests()
                 && !self.data_in_store()
                 && !self.data_in_object_native_location())
@@ -38787,7 +38783,7 @@ impl CayenneTableProvider {
             digests: Arc::clone(&self.prehashed_digests),
             snapshot_id: snapshot_id.to_string(),
         };
-        if self.data_in_object_native_location() || !self.records_data_file_digests() {
+        if !self.records_data_file_digests() {
             return guard;
         }
         let Ok(files) = self.list_snapshot_files_with_sizes(snapshot_id).await else {
@@ -38813,7 +38809,6 @@ impl CayenneTableProvider {
         staging_snapshot_id: &str,
     ) -> Vec<(String, u64, String)> {
         if self.data_in_store()
-            || self.data_in_object_native_location()
             || !self.records_data_file_digests()
             || self
                 .uncommitted_files
@@ -38941,7 +38936,7 @@ impl CayenneTableProvider {
     /// skipped — they are unverifiable, not corrupt. A no-op unless
     /// `integrity_checksums` is enabled.
     async fn verify_data_file_integrity(&self) -> datafusion_common::Result<()> {
-        if !self.context.integrity_checksums() {
+        if !self.integrity_checksums() {
             return Ok(());
         }
 
@@ -58554,6 +58549,9 @@ impl CayenneTableProvider {
                     let rows = self
                         .snapshot_file_rows(&current_snapshot_id, &written, None)
                         .await?;
+                    #[cfg(test)]
+                    self.test_mem_tier_step("PositionCheckpointBeforeCommit")
+                        .await;
                     cleanup.commit_attempted = true;
                     self.record_manifest_with_index_runs(
                         &current_snapshot_id,
@@ -77345,7 +77343,7 @@ mod tests {
         let faults = Arc::new(FaultStore::new(Arc::new(
             object_store::memory::InMemory::new(),
         )));
-        let (mut provider, catalog, store) = create_object_native_test_table_on_store(
+        let (provider, catalog, store) = create_object_native_test_table_on_store(
             NAME,
             &ctx,
             VortexConfig {
@@ -77360,14 +77358,6 @@ mod tests {
             Arc::clone(&faults) as Arc<dyn object_store::ObjectStore>,
         )
         .await;
-        provider.context = CayenneContext::new(
-            &VortexConfig {
-                integrity_checksums: true,
-                ..provider.table_metadata.vortex_config.clone()
-            },
-            ctx.runtime_env(),
-            NAME,
-        );
         assert!(provider.pk_deletion_strategy.is_position_based());
         let hold = provider.persist_lookup_index_for_snapshot().await;
         assert!(hold.is_held());
@@ -77393,14 +77383,25 @@ mod tests {
             .expect("object-native catalog");
         let head = native.dataset_log(NAME).expect("dataset log").join("head");
         // The sequence read waits for recovery if the log is already stopped.
-        // Pause at the integrity read, after sequence lookup and both uploads.
-        faults.gate_reads(|path| path.as_ref().ends_with(".vortex"));
+        // Pause before the commit, after sequence lookup and both uploads.
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let (hook_reached, hook_resume) = (Arc::clone(&reached), Arc::clone(&resume));
+        *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+            let (reached, resume) = (Arc::clone(&hook_reached), Arc::clone(&hook_resume));
+            Box::pin(async move {
+                if step == "PositionCheckpointBeforeCommit" {
+                    reached.notify_one();
+                    resume.notified().await;
+                }
+            })
+        }));
         let upload_start = faults.log().len();
         let mut checkpoint = std::pin::pin!(provider.checkpoint_mem_tier());
         tokio::select! {
-            result = &mut checkpoint => panic!("checkpoint returned before the integrity read: {result:?}"),
-            gated = tokio::time::timeout(Duration::from_secs(10), faults.wait_gated(1)) => {
-                gated.expect("checkpoint reaches the integrity read");
+            result = &mut checkpoint => panic!("checkpoint returned before its commit: {result:?}"),
+            paused = tokio::time::timeout(Duration::from_secs(10), reached.notified()) => {
+                paused.expect("checkpoint reaches its commit");
             }
         }
         let requests = faults.log();
@@ -77447,7 +77448,8 @@ mod tests {
         assert!(native.is_reading_back(NAME));
 
         let log_start = faults.log().len();
-        faults.open_reads();
+        *provider.test_mem_tier_step_hook.lock() = None;
+        resume.notify_one();
         let error = tokio::time::timeout(Duration::from_secs(10), checkpoint)
             .await
             .expect("the stopped log rejects the checkpoint promptly")
