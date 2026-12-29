@@ -5277,12 +5277,12 @@ pub struct CayenneTableProvider {
     /// Empty for an inline append, which records after publishing, so the scan
     /// sees its rows.
     inflight_staging_appends: Arc<ParkingMutex<HashMap<String, Arc<PkDigestSet>>>>,
-    /// Staging ids of the inline flushes encoding or publishing their file.
-    /// Recovery and the orphan cleanup skip them as they skip an in-flight
-    /// append's ([`Self::staging_append_is_inflight`]), but a drain of staged
-    /// writes does not wait for them: a flush publishes under `write_lock`,
+    /// Staging ids of the inline flushes and transactions encoding or publishing
+    /// their files. Recovery and the orphan cleanup skip them as they skip an
+    /// in-flight append's ([`Self::staging_append_is_inflight`]), but a drain of
+    /// staged writes does not wait for them: they publish under `write_lock`,
     /// which the drain's caller holds.
-    inline_flush_staging: Arc<ParkingMutex<HashSet<String>>>,
+    manifest_commit_staging: Arc<ParkingMutex<HashSet<String>>>,
     /// Staged appends whose staged files or staging WAL wait to be deleted until
     /// the record holding their changes commits (see
     /// [`crate::catalog::AfterCommit`]). Recovery leaves their WALs alone,
@@ -10524,7 +10524,7 @@ impl CayenneTableProvider {
 
     /// The dataset a user knows this table by, for messages: the table's own name
     /// unless it was opened as part of another (a partition).
-    fn dataset_name(&self) -> &str {
+    pub(super) fn dataset_name(&self) -> &str {
         self.dataset_name
             .as_deref()
             .unwrap_or_else(|| self.table_name())
@@ -11279,7 +11279,7 @@ impl CayenneTableProvider {
             .lock()
             .contains_key(staging_snapshot_id)
             || self
-                .inline_flush_staging
+                .manifest_commit_staging
                 .lock()
                 .contains(staging_snapshot_id)
             || self
@@ -19200,7 +19200,7 @@ impl CayenneTableProvider {
             index_run_covers: Arc::new(ParkingMutex::new(HashMap::new())),
             orphan_sweep_running: Arc::new(tokio::sync::Mutex::new(())),
             inflight_staging_appends: Arc::new(ParkingMutex::new(HashMap::new())),
-            inline_flush_staging: Arc::new(ParkingMutex::new(HashSet::new())),
+            manifest_commit_staging: Arc::new(ParkingMutex::new(HashSet::new())),
             staging_deletes_after_commit: Arc::new(ParkingMutex::new(HashSet::new())),
             staged_commits: Arc::default(),
             append_admission: Arc::new(tokio::sync::RwLock::new(())),
@@ -22351,7 +22351,7 @@ impl CayenneTableProvider {
             index_run_covers: Arc::clone(&self.index_run_covers),
             orphan_sweep_running: Arc::clone(&self.orphan_sweep_running),
             inflight_staging_appends: Arc::clone(&self.inflight_staging_appends),
-            inline_flush_staging: Arc::clone(&self.inline_flush_staging),
+            manifest_commit_staging: Arc::clone(&self.manifest_commit_staging),
             staging_deletes_after_commit: Arc::clone(&self.staging_deletes_after_commit),
             staged_commits: Arc::clone(&self.staged_commits),
             append_admission: Arc::clone(&self.append_admission),
@@ -61386,7 +61386,7 @@ impl CayenneTableProvider {
         // is staged as an append's is: under `_staging/`, or at its final key
         // with no commit naming it, either way invisible to scans.
         let staging_snapshot_id = Self::new_staging_snapshot_id();
-        let registration = InlineFlushStagingRegistration::register(self, &staging_snapshot_id);
+        let registration = ManifestCommitStaging::register(self, &staging_snapshot_id);
         // Its publish reads the current snapshot when it applies, so on a table
         // whose appends may ([`Self::appends_follow_rewrites`]) the write follows
         // a rewrite of the snapshot it writes into: a compaction that commits
@@ -61691,7 +61691,7 @@ impl CayenneTableProvider {
             .collect();
         if final_key_directory.is_none()
             && let Err(error) = self
-                .write_inline_flush_staging_wal(
+                .write_manifest_commit_staging_wal(
                     staging_snapshot_id,
                     &target_snapshot_id,
                     &capture.entry_ids,
@@ -61811,11 +61811,7 @@ impl CayenneTableProvider {
             // this flush's own commit landed. An entry that is gone proves
             // nothing, since another commit may have removed it.
             match self
-                .staged_inline_flush_manifest_rows(
-                    &target_snapshot_id,
-                    encoded_files,
-                    &staged_digests,
-                )
+                .staged_manifest_rows(&target_snapshot_id, encoded_files, &staged_digests)
                 .await
             {
                 Err(error) => Err(error),
@@ -61949,11 +61945,11 @@ impl CayenneTableProvider {
         }
     }
 
-    /// The manifest rows a staged inline flush's commit records for the files
-    /// it staged, named as they are in `target_snapshot_id` once moved there,
+    /// The manifest rows an inline flush's or a transaction's commit records for
+    /// the files it staged, named as they are in `target_snapshot_id` once moved there,
     /// with the digests [`Self::hash_staged_plain_append`] computed in staging
     /// (a rename keeps a file's bytes).
-    async fn staged_inline_flush_manifest_rows(
+    pub(super) async fn staged_manifest_rows(
         &self,
         target_snapshot_id: &str,
         encoded_files: &[(String, u64)],
@@ -61979,7 +61975,10 @@ impl CayenneTableProvider {
     /// The data files under a local staging directory, with their sizes. A
     /// missing directory lists none, which the staging WAL then refuses to
     /// publish.
-    async fn staged_data_files(&self, staging_snapshot_id: &str) -> Result<Vec<(String, u64)>> {
+    pub(super) async fn staged_data_files(
+        &self,
+        staging_snapshot_id: &str,
+    ) -> Result<Vec<(String, u64)>> {
         self.list_snapshot_files_with_sizes_local(staging_snapshot_id)
             .await
     }
@@ -63281,6 +63280,73 @@ impl CayenneTableProvider {
         Ok(cache)
     }
 
+    /// Whether a table loads the protected snapshots `catalog` records for it
+    /// ([`Self::load_protected_snapshots`]).
+    fn loads_protected_snapshots(
+        catalog: &dyn MetadataCatalog,
+        strategy: &PkDeletionStrategyWithCache,
+        keyless: bool,
+    ) -> bool {
+        !strategy.is_position_based()
+            || (keyless
+                && catalog
+                    .as_any()
+                    .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+                    .is_some())
+    }
+
+    /// Whether the files a transaction stages join the table's current snapshot
+    /// at COMMIT. They become a protected snapshot of their own only on a table
+    /// that loads those when it opens: elsewhere a restart would drop their rows.
+    pub(super) fn transaction_joins_current_snapshot(&self) -> bool {
+        !Self::loads_protected_snapshots(
+            self.catalog.as_ref(),
+            &self.pk_deletion_strategy,
+            self.table_metadata.primary_key.is_empty(),
+        )
+    }
+
+    /// Moves a committed transaction's staged files into the current snapshot,
+    /// `target_snapshot_id`, whose manifest names them, and publishes them. The
+    /// caller holds the listing fence from before the commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a move that did not complete. The staging WAL stays,
+    /// so opening the table again finishes it, and until then the table refuses
+    /// what [`refused_until_reload`] names.
+    pub(super) async fn publish_transaction_into_current_snapshot(
+        &self,
+        staging_snapshot_id: &str,
+        target_snapshot_id: &str,
+    ) -> Result<()> {
+        if let Err(error) = self
+            .move_staged_files_to_snapshot(
+                staging_snapshot_id,
+                target_snapshot_id,
+                StagingWalTargetKind::CurrentSnapshot,
+                &[],
+            )
+            .await
+        {
+            self.mark_publication_outcome_unknown();
+            return Err(error);
+        }
+        let removed = match self.remove_staging_wal_for(staging_snapshot_id).await {
+            Ok(()) => self.clear_staging_snapshot_dir(staging_snapshot_id).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = removed {
+            tracing::debug!(
+                table = %self.table_metadata.table_name,
+                %error,
+                "Failed to remove a published transaction's staging directory; the next write's recovery removes it"
+            );
+        }
+        self.publish_current_snapshot_files_changed_under_held_fence();
+        Ok(())
+    }
+
     /// Load protected snapshots from the catalog.
     ///
     /// Protected snapshots use their persisted per-snapshot sequence number as
@@ -63300,12 +63366,7 @@ impl CayenneTableProvider {
         // wherever a staged write committed its files as a snapshot of their own
         // (a transaction's write). Those files are the table's rows, and a
         // reopen that skipped them would drop rows its last process served.
-        let keyless_object_native = keyless
-            && catalog
-                .as_any()
-                .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
-                .is_some();
-        if strategy.is_position_based() && !keyless_object_native {
+        if !Self::loads_protected_snapshots(catalog.as_ref(), strategy, keyless) {
             return Ok(HashMap::new());
         }
 
@@ -68762,6 +68823,16 @@ impl TableProvider for CayenneTableProvider {
         // the executor applies those deletions atomically under the fence at
         // COMMIT.
         if active_transaction(state, self.table_id()).is_some() {
+            let metadata = self.metadata();
+            if metadata.primary_key.is_empty()
+                || !matches!(metadata.on_conflict, Some(OnConflict::Upsert(_)))
+                || self.pk_conflict_detection() == PkConflictDetection::None
+            {
+                return Err(datafusion_common::DataFusionError::Execution(format!(
+                    "Failed to run the transaction on dataset '{}' (cayenne): an UPDATE in a transaction replaces each row by its primary key, so it needs a dataset with one. Set `acceleration.primary_key`, or run the UPDATE without a transaction. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+                    self.dataset_name(),
+                )));
+            }
             let source_plan = state.create_physical_plan(&plan).await?;
             // The staged upsert supersedes by primary key, so a reassigned PK
             // column would leave the prior row in place. Reject it (v1 supports
@@ -68957,47 +69028,50 @@ enum StagedInlineFlushFile {
     /// A position-based table's file, staged for its current snapshot.
     Staged {
         staging_snapshot_id: String,
-        registration: InlineFlushStagingRegistration,
+        registration: ManifestCommitStaging,
         /// The data files the encode left under `_staging/`, with their sizes;
         /// empty for a file written at its final key.
         encoded_files: Vec<(String, u64)>,
     },
 }
 
-/// Keeps a position-based flush's staging id among the in-flight ones that
-/// recovery and the orphan cleanup skip, until dropped.
+/// Keeps the staging id of a position-based flush, or of a transaction's write to
+/// such a table, among the in-flight ones that recovery and the orphan cleanup
+/// skip, until dropped.
 ///
-/// A flush that is dropped unfinished (its task cancelled) also stops holding
+/// A write that is dropped unfinished (its task cancelled) also stops holding
 /// any file it wrote at its final key: the table's state decides from then on,
 /// and the orphan sweep reclaims a file no commit names. A staged directory it
 /// leaves is resolved by the next write's recovery.
-struct InlineFlushStagingRegistration {
+pub(super) struct ManifestCommitStaging {
     staging_snapshot_id: String,
-    inline_flush_staging: Arc<ParkingMutex<HashSet<String>>>,
+    in_flight: Arc<ParkingMutex<HashSet<String>>>,
     uncommitted_files: Arc<super::uncommitted_files::UncommittedFiles>,
 }
 
-impl InlineFlushStagingRegistration {
-    fn register(table: &CayenneTableProvider, staging_snapshot_id: &str) -> Self {
+impl ManifestCommitStaging {
+    pub(super) fn register(table: &CayenneTableProvider, staging_snapshot_id: &str) -> Self {
         table
-            .inline_flush_staging
+            .manifest_commit_staging
             .lock()
             .insert(staging_snapshot_id.to_string());
         Self {
             staging_snapshot_id: staging_snapshot_id.to_string(),
-            inline_flush_staging: Arc::clone(&table.inline_flush_staging),
+            in_flight: Arc::clone(&table.manifest_commit_staging),
             uncommitted_files: Arc::clone(&table.uncommitted_files),
         }
     }
+
+    pub(super) fn snapshot_id(&self) -> &str {
+        &self.staging_snapshot_id
+    }
 }
 
-impl Drop for InlineFlushStagingRegistration {
+impl Drop for ManifestCommitStaging {
     fn drop(&mut self) {
         self.uncommitted_files
             .end_final_key_write(&self.staging_snapshot_id);
-        self.inline_flush_staging
-            .lock()
-            .remove(&self.staging_snapshot_id);
+        self.in_flight.lock().remove(&self.staging_snapshot_id);
     }
 }
 
@@ -120130,6 +120204,8 @@ mod tests {
     mod mem_tier_model_replay;
 
     mod append_only_compaction;
+
+    mod transaction_without_key;
 
     mod compaction_failure;
 

@@ -1734,6 +1734,7 @@ async fn a_copy_opens_prepared_state_without_recovering_it() {
                     pending_durable_flips: &[],
                     dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
                     files: &[],
+                    joins_current_snapshot: false,
                     full_text_runs: &[],
                     lookup_runs: &[],
                 });
