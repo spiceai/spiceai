@@ -65,9 +65,9 @@ steps:
         put 2 two
         tombstone other 3
         put 5 five
-  # Every tombstone is on the topic: four rows, then five messages.
-  - source-query: { kafka: "rpk topic consume t_${sources.kafka.namespace} -o :end -f '%o\n' | wc -l | tr -d ' '" }
-    expect: { rows: [['9']] }
+  # The three tombstones are among the nine messages on the topic.
+  - source-query: { kafka: "timeout 10 rpk topic consume t_${sources.kafka.namespace} -o start -n 9 -f '%k KEY-OF %v\\n' | grep -c 'KEY-OF $'" }
+    expect: { rows: [['3']] }
   - start: { ready-timeout: 120s }
   - query: SELECT id, v FROM t ORDER BY id
     expect: { rows: [['2', two], ['3', one], ['4', one], ['5', five]] }
@@ -79,8 +79,8 @@ steps:
         set -e
         . /tmp/ev.sh
         tombstone id 4
-  - source-query: { kafka: "rpk topic consume t_${sources.kafka.namespace} -o :end -f '%o\n' | wc -l | tr -d ' '" }
-    expect: { rows: [['10']] }
+  - source-query: { kafka: "timeout 10 rpk topic consume t_${sources.kafka.namespace} -o start -n 10 -f '%k KEY-OF %v\\n' | grep -c 'KEY-OF $'" }
+    expect: { rows: [['4']] }
   - query: SELECT id, v FROM t ORDER BY id
     expect: { rows: [['2', two], ['3', one], ['5', five]] }
     eventually: 60s
