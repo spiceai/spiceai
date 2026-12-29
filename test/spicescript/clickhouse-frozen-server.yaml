@@ -1,0 +1,47 @@
+name: clickhouse-frozen-server
+duration: 90s
+tags: [long]
+description: >
+  A ClickHouse server that freezes (its connections stay open and nothing
+  answers) fails every query that is waiting for it, also when several wait at
+  once, and answers again once the server does.
+
+sources:
+  src: { kind: clickhouse }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: clickhouse-frozen-server
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: clickhouse:t
+      name: t
+      params: ${sources.src.params}
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id Int32) ENGINE = MergeTree ORDER BY id;
+        INSERT INTO t VALUES (1), (2), (3);
+  - start: {}
+  - query: SELECT id FROM t ORDER BY id
+    expect: { rows: [['1'], ['2'], ['3']] }
+  - pause-source: src
+  - http: &query { path: /v1/sql, method: POST, headers: { Content-Type: text/plain }, body: SELECT id FROM t ORDER BY id, background: q1 }
+    expect: &fails { status: 500, body-contains: ClickHouse }
+  - http: { <<: *query, background: q2 }
+    expect: *fails
+  - http: { <<: *query, background: q3 }
+    expect: *fails
+  - http: { <<: *query, background: q4 }
+    expect: *fails
+  - stop-background: q1
+  - stop-background: q2
+  - stop-background: q3
+  - stop-background: q4
+  - unpause-source: src
+  - query: SELECT id FROM t ORDER BY id
+    expect: { rows: [['1'], ['2'], ['3']] }
+    eventually: 60s

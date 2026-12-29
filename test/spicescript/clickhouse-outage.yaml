@@ -1,0 +1,74 @@
+name: clickhouse-outage
+duration: 60s
+tags: [long]
+description: >
+  A ClickHouse server that is down when Spice starts: its datasets load by
+  themselves once the server answers. When the server stops later, a federated
+  query fails instead of returning no rows, an accelerated table keeps serving
+  the rows it holds, and after the server returns the same Spice process serves
+  its rows, changed ones included.
+
+sources:
+  src: { kind: clickhouse }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: clickhouse-outage
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: clickhouse:t
+      name: federated
+      params: ${sources.src.params}
+    - from: clickhouse:t
+      name: accelerated
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id Int32, v Nullable(String)) ENGINE = MergeTree ORDER BY id;
+        INSERT INTO t VALUES (1, 'one'), (2, NULL), (3, 'three');
+
+  # The server is down when Spice first starts.
+  - stop-source: src
+  - start: { ready: false }
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+    consistently: 5s
+  - assert-status: { dataset: federated, status: Error, message-contains: Unable to connect to ClickHouse }
+    eventually: 30s
+  - start-source: src
+  - query: SELECT id, v FROM federated ORDER BY id
+    expect: { rows: [['1', one], ['2', null], ['3', three]] }
+    eventually: 240s
+  - query: SELECT id, v FROM accelerated ORDER BY id
+    expect: { rows: [['1', one], ['2', null], ['3', three]] }
+    eventually: 240s
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+    eventually: 30s
+
+  # The server stops while both datasets are loaded. The text is Spice's own, so
+  # a query that hangs until the runner gives up does not pass.
+  - stop-source: src
+  - query: SELECT id, v FROM federated ORDER BY id
+    expect-error: Failed to connect to ClickHouse
+  - query: SELECT id, v FROM accelerated ORDER BY id
+    expect: { rows: [['1', one], ['2', null], ['3', three]] }
+
+  # It comes back changed. Spice is not restarted.
+  - start-source: src
+  - source-exec:
+      src: |
+        ALTER TABLE t DELETE WHERE id = 3 SETTINGS mutations_sync = 1;
+        INSERT INTO t VALUES (4, 'four');
+  - query: SELECT id, v FROM federated ORDER BY id
+    expect: { rows: [['1', one], ['2', null], ['4', four]] }
+    eventually: 60s
+  - refresh: accelerated
+  - query: SELECT id, v FROM accelerated ORDER BY id
+    expect: { rows: [['1', one], ['2', null], ['4', four]] }
+    eventually: 30s
