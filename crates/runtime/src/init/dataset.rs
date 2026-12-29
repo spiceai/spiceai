@@ -10602,12 +10602,12 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 .await;
                 let accelerator = count_initializations(&runtime).await;
                 let (writes, writes_rx) = tokio::sync::watch::channel(writes);
-                let (writer_tx, writer) = tokio::sync::watch::channel(None);
+                let (lease_tx, lease) = tokio::sync::watch::channel(None);
                 let (reopens, reopens_rx) = tokio::sync::watch::channel(0);
                 *accelerator.role.lock() = Some(data_accelerator_api::WriterRole {
                     read_replica_of: None,
                     writes: writes_rx,
-                    writer,
+                    writer: lease,
                     reopens: reopens_rx,
                 });
                 tokio::spawn(crate::Runtime::reload_on_writer_changes(
@@ -10622,7 +10622,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                     reopening,
                     writes,
                     reopens,
-                    _writer: writer_tx,
+                    _writer: lease_tx,
                     _location: location,
                     asked: tokio::time::Instant::now(),
                 }
