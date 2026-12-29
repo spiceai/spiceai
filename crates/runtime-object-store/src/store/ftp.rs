@@ -37,13 +37,12 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::OnceCell;
 
 use super::common::{
-    DirEntry, build_byte_range, build_object_meta, generic_error, process_directory_entries,
-    process_directory_entries_shallow, resolve_range, should_skip_entry,
+    ChunkSender, DirEntry, STREAM_CHUNK_BYTES, build_byte_range, build_object_meta, chunk_channel,
+    chunk_stream, generic_error, list_recursive, process_directory_entries_shallow, resolve_range,
+    should_skip_entry,
 };
 
 const STORE_NAME: &str = "FTP";
-/// Maximum number of concurrent directory listings for parallel traversal.
-const MAX_CONCURRENT_LISTINGS: usize = 4;
 /// Default connection pool size.
 const DEFAULT_POOL_SIZE: u32 = 4;
 /// Wall-clock bound for one connection attempt — name resolution, TCP connect, greeting
@@ -102,6 +101,15 @@ async fn connect_and_login(
 
         client
             .login(user, password)
+            .await
+            .map_err(|e| generic_error(STORE_NAME, e))?;
+
+        // A server reports a file's `SIZE` for the transfer type in effect, and may refuse
+        // it outside binary type. The size is read on pooled connections that never
+        // download, so every connection is binary from here on: the size is then the
+        // number of bytes a download delivers.
+        client
+            .transfer_type(FileType::Binary)
             .await
             .map_err(|e| generic_error(STORE_NAME, e))?;
 
@@ -372,51 +380,6 @@ impl FTPObjectStore {
         Ok(entries)
     }
 
-    /// List all files recursively using sequential directory traversal.
-    ///
-    /// Note: FTP is a stateful protocol where commands like NLST, SIZE, and MDTM modify
-    /// connection state. We must use fresh connections for each directory to avoid race
-    /// conditions. The batching here is for queue management, not parallelism.
-    async fn list_all_files(
-        &self,
-        location: Option<Path>,
-    ) -> object_store::Result<Vec<ObjectMeta>> {
-        let path = location.map(|v| v.to_string());
-        let mut queue = vec![path.unwrap_or_default()];
-        let mut results = Vec::new();
-
-        while !queue.is_empty() {
-            // Drain up to MAX_CONCURRENT_LISTINGS from the queue for processing.
-            // Note: directories are processed sequentially (not in parallel) because FTP
-            // is a stateful protocol and each operation requires its own fresh connection.
-            let batch: Vec<_> = queue
-                .drain(..queue.len().min(MAX_CONCURRENT_LISTINGS))
-                .collect();
-
-            let mut batch_results = Vec::with_capacity(batch.len());
-            for dir_path in &batch {
-                let mut client = self.inner.config.get_fresh_client().await?;
-                let result = Self::list_directory(&mut client, dir_path).await;
-                batch_results.push(result);
-            }
-
-            for (dir_path, result) in batch.into_iter().zip(batch_results) {
-                match result {
-                    Ok(entries) => {
-                        let (files, dirs) = process_directory_entries(&dir_path, entries);
-                        results.extend(files);
-                        queue.extend(dirs);
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to list directory {dir_path}: {e}");
-                    }
-                }
-            }
-        }
-
-        Ok(results)
-    }
-
     /// List a single directory level (for `list_with_delimiter`).
     async fn list_directory_shallow(
         &self,
@@ -430,95 +393,145 @@ impl FTPObjectStore {
     }
 }
 
-/// Read `read_size` bytes starting at `start` from `location` on a single-use connection.
+/// How a download that [`copy_download`] copied to its consumer ended.
+enum Download {
+    /// The server closed the data connection: the file was read to its end.
+    Ended,
+    /// The download should be aborted: the range is complete, the file turned out longer
+    /// than the size it reported, or the consumer dropped the stream.
+    Stopped,
+    /// Reading the data connection failed.
+    Failed(object_store::Error),
+}
+
+/// Copy up to `read_size` bytes of `download` to `sender`, a read at a time.
+///
+/// Each read is sent before the next is made, so the copy waits while the consumer is behind
+/// and holds one read buffer, however large the file. With `read_to_eof`, the download is read
+/// on to its end once `read_size` bytes have arrived, so that the server's completion reply can
+/// be read; bytes past `read_size` (the file grew after its size was read) are not sent, and
+/// stop the copy.
+async fn copy_download<R>(
+    download: &mut R,
+    read_size: u64,
+    read_to_eof: bool,
+    sender: &ChunkSender,
+) -> Download
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buffer = vec![0_u8; STREAM_CHUNK_BYTES];
+    let mut remaining = read_size;
+    loop {
+        if remaining == 0 && !read_to_eof {
+            return Download::Stopped;
+        }
+
+        let read = tokio::select! {
+            biased;
+            () = sender.closed() => return Download::Stopped,
+            read = download.read(&mut buffer) => read,
+        };
+        let n = match read {
+            Ok(0) => return Download::Ended,
+            Ok(n) => n,
+            Err(error) => return Download::Failed(generic_error(STORE_NAME, error)),
+        };
+
+        let take = usize::try_from(remaining).map_or(n, |remaining| remaining.min(n));
+        if take > 0 {
+            if sender
+                .send(Ok(Bytes::copy_from_slice(&buffer[..take])))
+                .await
+                .is_err()
+            {
+                return Download::Stopped;
+            }
+            remaining = remaining.saturating_sub(u64::try_from(take).unwrap_or(u64::MAX));
+        }
+        if take < n {
+            return Download::Stopped;
+        }
+    }
+}
+
+/// Stream `read_size` bytes starting at `start` from `location` on a single-use connection.
+///
+/// The download is copied to the returned stream as it arrives, through a channel that holds
+/// a few chunks, so it never holds the file in memory and stops when the consumer drops the
+/// stream. A `RETR` the server refuses fails this call.
 ///
 /// `read_to_eof` is set when the range ends at the file size. Such a download is read
 /// to end of file and finished: the server's completion reply is read, and a reply
-/// other than success fails the read, because the bytes received may be truncated.
+/// other than success fails the stream, because the bytes received may be truncated.
 /// A range that ends before the file does is aborted with `ABOR` once `read_size` bytes
 /// have arrived; those bytes already hold the whole range, so a failed abort is only
 /// logged. So is a download that turns out longer than `read_size` (the file grew after
-/// its size was read): it is cut at `read_size`, the size the object reports.
+/// its size was read): it is cut at `read_size`, the size the object reports, and one the
+/// consumer drops. A download that ends short of `read_size` fails the stream.
 /// Both replies are awaited for at most `reply_timeout`, so an unresponsive server
 /// cannot hold the read.
-async fn read_ftp_data(
+async fn stream_ftp_data(
     mut client: AsyncFtpStream,
-    location: String,
-    start: usize,
-    read_size: usize,
+    location: &Path,
+    start: u64,
+    read_size: u64,
     read_to_eof: bool,
     reply_timeout: Duration,
-) -> object_store::Result<Vec<u8>> {
-    client
-        .transfer_type(FileType::Binary)
-        .await
-        .map_err(|e| generic_error(STORE_NAME, e))?;
+) -> object_store::Result<BoxStream<'static, object_store::Result<Bytes>>> {
+    let remote = location.to_string();
+    let offset = usize::try_from(start).map_err(|e| generic_error(STORE_NAME, e))?;
 
     client
-        .resume_transfer(start)
+        .resume_transfer(offset)
         .await
         .map_err(|e| generic_error(STORE_NAME, e))?;
 
-    let mut stream = client
-        .retr_as_stream(&location)
+    let mut download = client
+        .retr_as_stream(&remote)
         .await
         .map_err(|e| generic_error(STORE_NAME, e))?;
 
-    let mut result = Vec::with_capacity(read_size);
-    let mut buf = vec![0; 4096];
-    let mut total = 0;
-    let mut reached_eof = false;
-
-    loop {
-        if total > read_size || (total == read_size && !read_to_eof) {
-            break;
-        }
-
-        let n = stream
-            .read(&mut buf)
-            .await
-            .map_err(|e| generic_error(STORE_NAME, e))?;
-
-        if n == 0 {
-            reached_eof = true;
-            break;
-        }
-
-        let bytes_to_take = read_size.saturating_sub(total).min(n);
-        result.extend_from_slice(&buf[..bytes_to_take]);
-        total += n;
-    }
-
-    if reached_eof {
-        match tokio::time::timeout(reply_timeout, stream.finish()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(generic_error(STORE_NAME, e)),
-            Err(_) => {
-                return Err(generic_error(
-                    STORE_NAME,
-                    format!(
-                        "reading '{location}': the server did not confirm the download within {reply_timeout:?}"
+    let (sender, receiver) = chunk_channel();
+    tokio::spawn(async move {
+        match copy_download(&mut download, read_size, read_to_eof, &sender).await {
+            Download::Ended => {
+                let error = match tokio::time::timeout(reply_timeout, download.finish()).await {
+                    Ok(Ok(())) => return,
+                    Ok(Err(e)) => generic_error(STORE_NAME, e),
+                    Err(_) => generic_error(
+                        STORE_NAME,
+                        format!(
+                            "reading '{remote}': the server did not confirm the download within {reply_timeout:?}"
+                        ),
                     ),
-                ));
+                };
+                let _ = sender.send(Err(error)).await;
+            }
+            Download::Failed(error) => {
+                let _ = sender.send(Err(error)).await;
+            }
+            Download::Stopped => {
+                // Whatever the consumer was sent is already complete or no longer wanted.
+                drop(sender);
+                match tokio::time::timeout(reply_timeout, client.abort(download)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::debug!(
+                            "FTP: aborting the rest of the download of '{remote}' failed: {e}"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            "FTP: the server did not acknowledge aborting the download of '{remote}' within {reply_timeout:?}"
+                        );
+                    }
+                }
             }
         }
-    } else {
-        match tokio::time::timeout(reply_timeout, client.abort(stream)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                tracing::debug!(
-                    "FTP: aborting the rest of the download of '{location}' failed: {e}"
-                );
-            }
-            Err(_) => {
-                tracing::debug!(
-                    "FTP: the server did not acknowledge aborting the download of '{location}' within {reply_timeout:?}"
-                );
-            }
-        }
-    }
+    });
 
-    Ok(result)
+    Ok(chunk_stream(STORE_NAME, location, receiver, read_size))
 }
 
 #[async_trait]
@@ -588,22 +601,19 @@ impl ObjectStore for FTPObjectStore {
 
         let (start, end, data_to_read) = resolve_range(options.range.as_ref(), size);
 
-        #[expect(clippy::cast_possible_truncation)]
-        let data = read_ftp_data(
+        let stream = stream_ftp_data(
             client,
-            location_string,
-            start as usize,
-            data_to_read as usize,
+            location,
+            start,
+            data_to_read,
             end == size,
             self.inner.config.timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
         )
         .await?;
 
-        let stream = futures::stream::once(async move { Ok(Bytes::from(data)) });
-
         Ok(GetResult {
             meta: object_meta,
-            payload: GetResultPayload::Stream(Box::pin(stream)),
+            payload: GetResultPayload::Stream(stream),
             range: build_byte_range(start, end),
             attributes: Attributes::default(),
         })
@@ -625,17 +635,24 @@ impl ObjectStore for FTPObjectStore {
         &self,
         location: Option<&Path>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let store = self.clone();
-        let location = location.map(ToOwned::to_owned);
+        let config = Arc::clone(&self.inner.config);
+        let root = location.map_or_else(String::new, Path::to_string);
 
-        let fut = async move {
-            match store.list_all_files(location).await {
-                Ok(files) => futures::stream::iter(files.into_iter().map(Ok)).boxed(),
-                Err(e) => futures::stream::once(async move { Err(e) }).boxed(),
+        list_recursive(root, move |directory| {
+            let config = Arc::clone(&config);
+            async move {
+                // FTP is a stateful protocol where commands like NLST, SIZE, and MDTM modify
+                // connection state, so each directory is listed on a fresh connection.
+                let mut client = config.get_fresh_client().await?;
+                match Self::list_directory(&mut client, &directory).await {
+                    Ok(entries) => Ok::<_, object_store::Error>(entries),
+                    Err(e) => {
+                        tracing::warn!("Failed to list directory {directory}: {e}");
+                        Ok(Vec::new())
+                    }
+                }
             }
-        };
-
-        futures::stream::once(fut).flatten().boxed()
+        })
     }
 
     fn list_with_offset(
@@ -671,6 +688,7 @@ impl ObjectStore for FTPObjectStore {
 mod tests {
     use super::*;
     use chrono::Utc;
+    use futures::TryStreamExt;
 
     #[test]
     fn test_ftp_object_store_display() {
@@ -741,7 +759,7 @@ mod tests {
         assert_eq!(entry.size, 0);
     }
 
-    /// One scripted FTP session on loopback, to drive `read_ftp_data` over real sockets.
+    /// One scripted FTP session on loopback, to drive `stream_ftp_data` over real sockets.
     ///
     /// `RETR` sends `payload` from the `REST` offset, closes the data connection, then
     /// replies `completion` on the control connection. The handle yields every command
@@ -770,6 +788,7 @@ mod tests {
             let mut lines = BufReader::new(read).lines();
             let mut commands = Vec::new();
             let mut offset = 0_usize;
+            let mut binary = false;
             let mut data_listener: Option<TcpListener> = None;
             write
                 .write_all(b"220 ready\r\n")
@@ -785,7 +804,14 @@ mod tests {
                 let reply = match verb.as_str() {
                     "USER" => "331 password required".to_string(),
                     "PASS" => "230 logged in".to_string(),
-                    "TYPE" => "200 type set".to_string(),
+                    "TYPE" => {
+                        binary = line[5..].trim().eq_ignore_ascii_case("I");
+                        "200 type set".to_string()
+                    }
+                    // As servers do that count a file's bytes for the transfer type in
+                    // effect: the size is given only in binary type.
+                    "SIZE" if binary => format!("213 {}", payload.len()),
+                    "SIZE" => "550 SIZE not allowed in ASCII mode".to_string(),
                     "REST" => {
                         offset = line[5..].trim().parse().expect("REST offset");
                         "350 restarting".to_string()
@@ -807,9 +833,9 @@ mod tests {
                         let listener = data_listener.take().expect("PASV before RETR");
                         let (mut data, _) =
                             listener.accept().await.expect("accept the data connection");
-                        data.write_all(&payload[offset.min(payload.len())..])
-                            .await
-                            .expect("send the file");
+                        // A client that aborts closes the data connection before all of it
+                        // is sent.
+                        let _ = data.write_all(&payload[offset.min(payload.len())..]).await;
                         let _ = data.shutdown().await;
                         drop(data);
                         completion.to_string()
@@ -832,8 +858,8 @@ mod tests {
     async fn read_from_scripted_server(
         payload: Vec<u8>,
         completion: &'static str,
-        start: usize,
-        read_size: usize,
+        start: u64,
+        read_size: u64,
         read_to_eof: bool,
     ) -> (object_store::Result<Vec<u8>>, Vec<String>) {
         let (port, server) = scripted_ftp_session(payload, completion).await;
@@ -846,15 +872,22 @@ mod tests {
         )
         .await
         .expect("log in to the scripted server");
-        let result = read_ftp_data(
+        let result = match stream_ftp_data(
             client,
-            "file.parquet".to_string(),
+            &Path::from("file.parquet"),
             start,
             read_size,
             read_to_eof,
             Duration::from_secs(5),
         )
-        .await;
+        .await
+        {
+            Ok(stream) => stream
+                .try_collect::<Vec<Bytes>>()
+                .await
+                .map(|chunks| chunks.concat()),
+            Err(error) => Err(error),
+        };
         let commands = tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("the scripted session ends when the client disconnects")
@@ -866,6 +899,31 @@ mod tests {
         (0..len)
             .map(|i| u8::try_from(i % 251).expect("below 256"))
             .collect()
+    }
+
+    /// A server reports a file's `SIZE` for the transfer type in effect, and many refuse it
+    /// outside binary type. Every connection is in binary type from its login, so the size
+    /// read on a pooled connection is the number of bytes a download delivers.
+    #[tokio::test]
+    async fn a_connection_reads_the_binary_size_of_a_file() {
+        let (port, server) = scripted_ftp_session(file_bytes(1_000), "226 transfer complete").await;
+        let mut client = connect_and_login(
+            "127.0.0.1",
+            &port,
+            "user",
+            "pass",
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect("log in to the scripted server");
+        let size = client.size("file.parquet").await;
+        drop(client);
+        let commands = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the scripted session ends when the client disconnects")
+            .expect("the scripted session does not panic");
+        assert_eq!(commands, ["USER", "PASS", "TYPE", "SIZE"]);
+        assert_eq!(size.expect("the server reports the size"), 1_000);
     }
 
     #[tokio::test]
@@ -917,5 +975,62 @@ mod tests {
             commands,
             ["USER", "PASS", "TYPE", "PASV", "REST", "RETR", "ABOR"]
         );
+    }
+
+    #[tokio::test]
+    async fn read_ending_short_of_the_reported_size_fails() {
+        let (result, commands) =
+            read_from_scripted_server(file_bytes(1_000), "226 transfer complete", 0, 2_000, true)
+                .await;
+        let error = result.expect_err("a download shorter than the file's size must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("reading 'file.parquet' ended after 1000 of its 2000 bytes"),
+            "the error names the file and the shortfall: {error}"
+        );
+        assert_eq!(commands, ["USER", "PASS", "TYPE", "PASV", "RETR"]);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_stream_aborts_the_download_without_reading_the_rest() {
+        let file = file_bytes(8 * 1024 * 1024);
+        let size = u64::try_from(file.len()).expect("the file size fits in u64");
+        let (port, server) = scripted_ftp_session(file.clone(), "226 transfer complete").await;
+        let client = connect_and_login(
+            "127.0.0.1",
+            &port,
+            "user",
+            "pass",
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect("log in to the scripted server");
+        let mut stream = stream_ftp_data(
+            client,
+            &Path::from("file.parquet"),
+            0,
+            size,
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("the download starts");
+
+        let first = stream
+            .next()
+            .await
+            .expect("the stream yields a first chunk")
+            .expect("the first chunk is read");
+        assert!(!first.is_empty() && first.len() <= STREAM_CHUNK_BYTES);
+        assert_eq!(first[..], file[..first.len()]);
+        drop(stream);
+
+        // The client aborts the download instead of reading the file to its end.
+        let commands = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the scripted session ends when the client disconnects")
+            .expect("the scripted session does not panic");
+        assert_eq!(commands, ["USER", "PASS", "TYPE", "PASV", "RETR", "ABOR"]);
     }
 }

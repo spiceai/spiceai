@@ -26,13 +26,13 @@ use futures::stream::BoxStream;
 use libnfs::{EntryType, Nfs};
 use nix::fcntl::OFlag;
 use object_store::{
-    Attributes, CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
 };
 
 use super::common::{
-    DirEntry, build_byte_range, build_object_meta, generic_error, process_directory_entries,
-    process_directory_entries_shallow, resolve_range,
+    DirEntry, Opened, STREAM_CHUNK_BYTES, build_byte_range, build_object_meta, generic_error,
+    get_blocking, list_recursive_blocking, process_directory_entries_shallow, resolve_range,
 };
 
 const STORE_NAME: &str = "NFS";
@@ -129,33 +129,6 @@ impl NFSObjectStore {
         Ok(entries)
     }
 
-    /// List all files recursively, offloading blocking NFS traversal to a dedicated thread.
-    async fn list_all_files(
-        &self,
-        prefix: Option<String>,
-    ) -> object_store::Result<Vec<ObjectMeta>> {
-        let config = Arc::clone(&self.config);
-        let prefix = prefix.unwrap_or_default();
-
-        tokio::task::spawn_blocking(move || {
-            let nfs = config.connect()?;
-            let mut results = Vec::new();
-            let mut queue = vec![prefix];
-
-            // Process directories sequentially within this blocking task
-            while let Some(current_path) = queue.pop() {
-                let entries = Self::list_directory_blocking(&nfs, &current_path)?;
-                let (files, dirs) = process_directory_entries(&current_path, entries);
-                results.extend(files);
-                queue.extend(dirs);
-            }
-
-            Ok(results)
-        })
-        .await
-        .map_err(|e| generic_error(STORE_NAME, e))?
-    }
-
     /// List a single directory level (for `list_with_delimiter`).
     async fn list_directory_shallow(
         &self,
@@ -204,57 +177,67 @@ impl ObjectStore for NFSObjectStore {
     ) -> object_store::Result<GetResult> {
         let config = Arc::clone(&self.config);
         let location = location.clone();
+        let head = options.head;
 
-        let (object_meta, start, end, data) = tokio::task::spawn_blocking({
-            let location = location.clone();
-            let config = Arc::clone(&config);
-            move || -> object_store::Result<(ObjectMeta, u64, u64, Vec<u8>)> {
-                let nfs = config.connect()?;
-                let location_string = format!("/{location}");
+        // The file is read on the blocking pool a chunk at a time and streamed, so a read holds
+        // a few chunks however large the file is, and stops when its consumer does.
+        get_blocking(STORE_NAME, head, move |get| {
+            let nfs = config.connect()?;
+            let location_string = format!("/{location}");
 
-                let file_stat = nfs.stat64(StdPath::new(&location_string)).map_err(|e| {
-                    object_store::Error::NotFound {
-                        path: location_string.clone(),
-                        source: e.into(),
-                    }
-                })?;
-
-                let size = file_stat.nfs_size;
-                let last_modified = {
-                    #[expect(clippy::cast_possible_wrap)]
-                    let mtime = file_stat.nfs_mtime as i64;
-                    #[expect(clippy::cast_possible_truncation)]
-                    let mtime_nsec = file_stat.nfs_mtime_nsec as u32;
-                    DateTime::<Utc>::from_timestamp(mtime, mtime_nsec)
-                        .ok_or_else(|| handle_error("Invalid NFS mtime returned"))?
-                };
-                let object_meta = build_object_meta(location.clone(), size, last_modified);
-
-                if options.head {
-                    return Ok((object_meta, 0, 0, Vec::new()));
+            let file_stat = nfs.stat64(StdPath::new(&location_string)).map_err(|e| {
+                object_store::Error::NotFound {
+                    path: location_string.clone(),
+                    source: e.into(),
                 }
+            })?;
 
-                let (start, end, data_to_read) = resolve_range(options.range.as_ref(), size);
-
-                let file = nfs
-                    .open(StdPath::new(&location_string), OFlag::O_RDONLY)
-                    .map_err(handle_error)?;
-                let data = file.pread(data_to_read, start).map_err(handle_error)?;
-
-                Ok((object_meta, start, end, data))
+            let size = file_stat.nfs_size;
+            let last_modified = {
+                #[expect(clippy::cast_possible_wrap)]
+                let mtime = file_stat.nfs_mtime as i64;
+                #[expect(clippy::cast_possible_truncation)]
+                let mtime_nsec = file_stat.nfs_mtime_nsec as u32;
+                DateTime::<Utc>::from_timestamp(mtime, mtime_nsec)
+                    .ok_or_else(|| handle_error("Invalid NFS mtime returned"))?
+            };
+            let meta = build_object_meta(location, size, last_modified);
+            if head {
+                get.opened(Opened { meta, range: 0..0 });
+                return Ok(());
             }
+
+            let (start, end, data_to_read) = resolve_range(options.range.as_ref(), size);
+            let file = nfs
+                .open(StdPath::new(&location_string), OFlag::O_RDONLY)
+                .map_err(handle_error)?;
+            get.opened(Opened {
+                meta,
+                range: build_byte_range(start, end),
+            });
+
+            let chunk_bytes = u64::try_from(STREAM_CHUNK_BYTES).unwrap_or(u64::MAX);
+            let mut offset = start;
+            let mut remaining = data_to_read;
+            while remaining > 0 && !get.is_closed() {
+                let chunk = file
+                    .pread(remaining.min(chunk_bytes), offset)
+                    .map_err(handle_error)?;
+                if chunk.is_empty() {
+                    // The file ended early; the stream reports the shortfall.
+                    break;
+                }
+                let read = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                offset = offset.saturating_add(read);
+                remaining = remaining.saturating_sub(read);
+                if !get.send(Bytes::from(chunk)) {
+                    break;
+                }
+            }
+
+            Ok(())
         })
         .await
-        .map_err(|e| generic_error(STORE_NAME, e))??;
-
-        let stream = futures::stream::once(async move { Ok(Bytes::from(data)) });
-
-        Ok(GetResult {
-            meta: object_meta,
-            payload: GetResultPayload::Stream(Box::pin(stream)),
-            range: build_byte_range(start, end),
-            attributes: Attributes::default(),
-        })
     }
 
     fn delete_stream(
@@ -270,17 +253,15 @@ impl ObjectStore for NFSObjectStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let store = self.clone();
-        let prefix_str = prefix.map(ToString::to_string);
+        let config = Arc::clone(&self.config);
+        let root = prefix.map_or_else(String::new, Path::to_string);
 
-        let fut = async move {
-            match store.list_all_files(prefix_str).await {
-                Ok(files) => futures::stream::iter(files.into_iter().map(Ok)).boxed(),
-                Err(e) => futures::stream::once(async move { Err(e) }).boxed(),
-            }
-        };
-
-        futures::stream::once(fut).flatten().boxed()
+        list_recursive_blocking(
+            STORE_NAME,
+            root,
+            move || config.connect(),
+            Self::list_directory_blocking,
+        )
     }
 
     fn list_with_offset(
