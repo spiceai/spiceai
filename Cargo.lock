@@ -18894,6 +18894,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "percent-encoding",
+ "redact",
  "redis",
  "reqwest 0.13.4",
  "runtime-metrics",

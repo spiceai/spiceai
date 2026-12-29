@@ -108,8 +108,15 @@ impl RedisStreamTransport {
                 ConnectionManager::new(self.client.clone())
                     .await
                     .map_err(|e| {
+                        // A connection error is not expected to name the
+                        // configured URL, but a client error can quote server
+                        // or URL detail, so any URL in it is redacted before
+                        // it reaches the log and the dataset's status.
                         self.target.error(
-                            format!("Could not connect to Redis: {e}."),
+                            format!(
+                                "Could not connect to Redis: {}.",
+                                redact::redact_message_credentials(&e.to_string())
+                            ),
                             Retryable::Transient,
                         )
                     })

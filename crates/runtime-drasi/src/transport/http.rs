@@ -120,9 +120,9 @@ impl DrasiTransport for HttpTransport {
             .send()
             .await
             .map_err(|e| {
-                // A transport-level failure is a connection refusal, a DNS
-                // failure or a timeout — all conditions that can clear.
-                self.target.error(format!("{e}."), Retryable::Transient)
+                // The target already contains the redacted endpoint.
+                self.target
+                    .error(format!("{}.", e.without_url()), Retryable::Transient)
             })?;
 
         let status = response.status();
@@ -140,7 +140,10 @@ impl DrasiTransport for HttpTransport {
         // both formats are idempotent per element id.
         let body: EventResponse = response.json().await.map_err(|e| {
             self.target.error(
-                format!("Drasi returned a response that could not be read: {e}."),
+                format!(
+                    "Drasi returned a response that could not be read: {}.",
+                    e.without_url()
+                ),
                 Retryable::Transient,
             )
         })?;
