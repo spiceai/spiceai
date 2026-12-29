@@ -60,6 +60,20 @@ DB_HOST=localhost DB_PORT=3306 DB_USER=root DB_PASS=root make mysql-init
 DB_HOST=localhost DB_PORT=3306 DB_USER=root DB_PASS=root make mysql-load
 ```
 
+## Load test dataset to ClickHouse
+
+Generate the data, start a ClickHouse container named `clickhouse-tpch`, and load it. Any scale factor works:
+
+```bash
+DBGEN_SCALE=1 make tpch-fleet-gen
+docker run -d --name clickhouse-tpch -p 127.0.0.1:19000:9000 \
+  -e CLICKHOUSE_USER=bench -e CLICKHOUSE_PASSWORD=bench clickhouse/clickhouse-server:26.3
+CLICKHOUSE_USER=bench CLICKHOUSE_PASSWORD=bench \
+  clickhouse/load_tpch.sh clickhouse-tpch tpch_sf1 tmp/fleet
+```
+
+`test/spicepods/tpch/sf1/federated/clickhouse.yaml` reads this database.
+
 ## Run TCP-H queries
 
 1. Use code editor to update `tpch-spicepod` PostgreSQL configuration to match your environment

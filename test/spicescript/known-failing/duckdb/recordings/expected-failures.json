@@ -43,6 +43,48 @@
       "group": "duckdb"
     }
   ],
+  "duckdb-nanosecond-literals": [
+    {
+      "run": "duckdb-nanosecond-literals",
+      "who": "default",
+      "key": "query: SELECT id FROM e WHERE a = TIMESTAMP '2026-03-01 10:00:00.123456001'",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"2\\\"\", actual: \"\\\"1\\\"\" }",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-nanosecond-literals",
+      "who": "default",
+      "key": "query: SELECT id FROM e WHERE a <> TIMESTAMP '2026-03-01 10:00:00.123456001' ORDER BY id",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"1\\\"\", actual: \"\\\"2\\\"\" }",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-nanosecond-literals",
+      "who": "default",
+      "key": "query: SELECT id FROM e WHERE a >= TIMESTAMP '2026-03-01 10:00:00.123456999' ORDER BY id",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 2, actual: 4 }",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-nanosecond-literals",
+      "who": "default",
+      "key": "query: SELECT id FROM e WHERE a IN (TIMESTAMP '2026-03-01 10:00:00.123456001', TIMESTAMP '2026-03-01 10:00:01') ORDER BY id",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"2\\\"\", actual: \"\\\"1\\\"\" }",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-nanosecond-literals",
+      "who": "default",
+      "key": "query: SELECT id FROM log ORDER BY id #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 3, actual: 2 }",
+      "group": "duckdb"
+    }
+  ],
   "duckdb-types-known": [
     {
       "run": "duckdb-types-known",
