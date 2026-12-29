@@ -155,6 +155,7 @@ const WITNESS_AFTER: Duration = Duration::from_millis(100);
 enum Command {
     Append(Vec<u8>, oneshot::Sender<Result<u64>>),
     Release(u64),
+    Stop,
 }
 
 pub struct Log {
@@ -323,6 +324,15 @@ impl Log {
         Ack(if sent { Ok(ack) } else { Err(Error::Closed) })
     }
 
+    /// Stop the writer even if requests hold the log open waiting for space.
+    /// A sync in progress completes normally. Unwritten requests receive
+    /// [`Error::Closed`]; the lock stays held until the last owner leaves.
+    pub fn stop(&self) {
+        if let Some(commands) = &self.commands {
+            let _ = commands.send(Command::Stop);
+        }
+    }
+
     /// Records through `seq` are stored elsewhere: the log may reuse the segments that hold them
     /// and will not replay them.
     pub fn release_through(&self, seq: u64) {
@@ -371,6 +381,13 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>) 
                     let _ = reply.send(Err(error.clone()));
                 }
                 (Command::Append(payload, reply), None) => waiting.push_back((payload, reply)),
+                (Command::Stop, _) => {
+                    // As on disconnect, leave evidence of the last successful sync.
+                    if failed.is_none() {
+                        let _ = engine.witness();
+                    }
+                    return;
+                }
                 (Command::Release(seq), _) => {
                     engine.release_through(seq);
                     full = false;

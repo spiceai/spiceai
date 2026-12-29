@@ -29,6 +29,11 @@ use crate::{
     RecordTooLargeSnafu, Result, Unreadable, UnreadableSnafu,
 };
 
+// The last frame-sized space in the block is outside the segment header. A full
+// log can record its final sync here without rewriting any record or allocating
+// a segment beyond its disk budget. A new segment header clears the whole block.
+const FULL_WITNESS: usize = BLOCK - FRAME_HEADER;
+
 struct Segment {
     slot: u32,
     no: u64,
@@ -86,6 +91,13 @@ fn overwrite<S: Storage>(storage: &S, slot: u32, offset: usize, bytes: &[u8]) ->
     at(storage, "sync", slot, file.sync())
 }
 
+/// A blank header is safe to reuse only with a blank body. Keep the log id
+/// through a power loss while clearing a released segment.
+fn clear_segment<S: Storage>(storage: &S, slot: u32, zeros: &[u8]) -> Result<()> {
+    overwrite(storage, slot, BLOCK, &zeros[BLOCK..])?;
+    overwrite(storage, slot, 0, &zeros[..BLOCK])
+}
+
 /// The frames of a segment that are found without the frame before them: the one at `pos`, and
 /// the first of each group after it, which starts on a block boundary.
 fn frames_from<'a>(
@@ -128,8 +140,12 @@ fn after_unreadable(
 
 /// The highest "every record through here was acknowledged" claim that a frame after `expected`
 /// makes about `expected` itself.
-fn claims<'a>(frames: impl Iterator<Item = (usize, Frame<'a>)>, expected: u64) -> u64 {
-    frames
+fn claims(image: &[u8], pos: usize, log_id: &LogId, expected: u64) -> u64 {
+    let terminal = decode_frame(image, FULL_WITNESS, log_id)
+        .filter(|frame| frame.witness && frame.end == BLOCK)
+        .map(|frame| (FULL_WITNESS, frame));
+    frames_from(image, pos, log_id)
+        .chain(terminal)
         .filter(|(_, frame)| frame.seq > expected && frame.durable >= expected)
         .map(|(_, frame)| frame.durable)
         .max()
@@ -307,7 +323,19 @@ impl<S: Storage> Engine<S> {
             );
             at(&storage, "read", slot, file.read_at(0, &mut image[..BLOCK]))?;
             match SegmentHeader::decode(&image[..BLOCK]) {
-                HeaderBlock::Blank => free.push(slot),
+                HeaderBlock::Blank => {
+                    at(
+                        &storage,
+                        "read",
+                        slot,
+                        file.read_at(BLOCK, &mut image[BLOCK..]),
+                    )?;
+                    if image[BLOCK..].iter().all(|byte| *byte == 0) {
+                        free.push(slot);
+                    } else {
+                        unheaded.push(slot);
+                    }
+                }
                 HeaderBlock::Invalid => unheaded.push(slot),
                 HeaderBlock::Unsupported => {
                     return inconsistent("was written by a newer version of the log").fail();
@@ -374,7 +402,7 @@ impl<S: Storage> Engine<S> {
                 };
                 let mut block = [0u8; BLOCK];
                 header.encode(&mut block);
-                overwrite(&storage, copy.slot, 0, &block)?;
+                overwrite(&storage, copy.slot, 0, &block[..FULL_WITNESS])?;
                 valid.insert(
                     no,
                     Found {
@@ -448,13 +476,23 @@ impl<S: Storage> Engine<S> {
                 let (no, segment) = current;
                 let mut next = valid.get(&(no + 1)).copied();
                 if next.is_none_or(|next| next.first_seq != expected) {
+                    // A damaged witness occupies a block but consumes no number.
+                    // Resume at a checksummed frame with the same sequence, even
+                    // when the following group has no witness of its own yet.
+                    if let Some((at, _)) = frames_from(&image, pos, &log_id)
+                        .take_while(|(_, frame)| frame.seq <= expected)
+                        .find(|(_, frame)| frame.seq == expected)
+                    {
+                        pos = at;
+                        continue;
+                    }
                     if first_stop.is_none() {
                         first_stop = Some(expected);
-                        acknowledged = claims(frames_from(&image, pos, &log_id), expected);
+                        acknowledged = claims(&image, pos, &log_id, expected);
                         for later in valid.range(no + 1..).map(|(_, later)| later) {
                             other.resize(size, 0);
                             read_all(&storage, later.slot, &mut other)?;
-                            let stated = claims(frames_from(&other, BLOCK, &log_id), expected);
+                            let stated = claims(&other, BLOCK, &log_id, expected);
                             acknowledged = acknowledged.max(stated);
                         }
                     }
@@ -595,7 +633,7 @@ impl<S: Storage> Engine<S> {
             // Nothing of the log is changed: the segment's file may be put right.
             image.fill(0);
             for slot in replaced {
-                overwrite(&storage, slot, 0, &image)?;
+                clear_segment(&storage, slot, &image)?;
             }
             return Ok(Self {
                 storage,
@@ -639,7 +677,7 @@ impl<S: Storage> Engine<S> {
             overwrite(&storage, slot, tail_pos, &image[tail_pos..])?;
         }
         for slot in discard {
-            overwrite(&storage, slot, 0, &image)?;
+            clear_segment(&storage, slot, &image)?;
             free.push(slot);
         }
         // A segment known by its records gets its header back before the log goes on from it.
@@ -655,7 +693,7 @@ impl<S: Storage> Engine<S> {
             };
             let mut block = [0u8; BLOCK];
             header.encode(&mut block);
-            overwrite(&storage, segment.slot, 0, &block)?;
+            overwrite(&storage, segment.slot, 0, &block[..FULL_WITNESS])?;
         }
 
         let mut engine = Self {
@@ -681,7 +719,7 @@ impl<S: Storage> Engine<S> {
             // it skips, or a later open would walk from that file into the gap.
             released.extend(chain.iter().map(|segment| segment.slot));
             for slot in &released {
-                overwrite(&engine.storage, *slot, 0, &image[..BLOCK])?;
+                clear_segment(&engine.storage, *slot, &image)?;
             }
             engine.free.append(&mut released);
         } else if let Some((slot, _)) = tail {
@@ -751,9 +789,7 @@ impl<S: Storage> Engine<S> {
     }
 
     fn write_witness(&mut self) -> Result<()> {
-        if self.offset + BLOCK > self.options.segment_bytes && !self.roll()? {
-            return Ok(());
-        }
+        let full = self.offset + BLOCK > self.options.segment_bytes && !self.roll()?;
         self.buf.clear();
         encode_frame(
             &mut self.buf,
@@ -764,7 +800,12 @@ impl<S: Storage> Engine<S> {
             0,
             &[],
         );
-        self.buf.resize(BLOCK, 0);
+        let offset = if full {
+            FULL_WITNESS
+        } else {
+            self.buf.resize(BLOCK, 0);
+            self.offset
+        };
         let (Some(file), Some(segment)) = (self.file.as_mut(), self.active.back()) else {
             return ClosedSnafu.fail();
         };
@@ -772,10 +813,12 @@ impl<S: Storage> Engine<S> {
             &self.storage,
             "write",
             segment.slot,
-            file.write_at(self.offset, &self.buf),
+            file.write_at(offset, &self.buf),
         )?;
         at(&self.storage, "sync", segment.slot, file.sync())?;
-        self.offset += BLOCK;
+        if !full {
+            self.offset += BLOCK;
+        }
         self.unwitnessed = false;
         Ok(())
     }

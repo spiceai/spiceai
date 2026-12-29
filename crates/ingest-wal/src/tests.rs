@@ -791,6 +791,15 @@ fn a_segment_file_whose_creation_was_interrupted_does_not_stop_the_log() {
         1
     );
     drop(log);
+    let others = [
+        "unrelated.tmp",
+        "group.seg.tmp",
+        "1.seg.tmp",
+        "0000001.seg.tmp",
+    ];
+    for name in others {
+        std::fs::write(dir.path().join(name), name).expect("unrelated temporary file");
+    }
     let interrupted = crate::storage::Directory(dir.path().to_path_buf()).in_progress(1);
     std::fs::write(&interrupted, vec![0u8; BLOCK]).expect("a file one block long");
 
@@ -807,6 +816,12 @@ fn a_segment_file_whose_creation_was_interrupted_does_not_stop_the_log() {
     }
     assert!(dir.path().join("000001.seg").exists());
     assert!(!dir.path().join("000001.seg.tmp").exists());
+    for name in others {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(name)).expect("preserved"),
+            name
+        );
+    }
 }
 
 /// Appends, releases and loses power at random, several times over, and requires of every reopen
@@ -1034,4 +1049,146 @@ fn appends_from_several_threads_are_acknowledged_in_order_in_a_directory() {
             .expect("append"),
         601
     );
+}
+
+#[test]
+fn a_blank_header_does_not_make_an_acknowledged_segment_free() {
+    let disk = SimDisk::default();
+    let opts = options(4, 2);
+    let mut engine = open(&disk, opts, 1).0.expect("open");
+    assert_eq!(engine.append(&[b"only record"]).expect("append"), 1);
+    drop(engine);
+    rewrite_header(&disk, 0, |block| block.fill(0));
+    let before = disk.durable(0);
+    assert!(matches!(
+        open(&disk, opts, 1).0,
+        Err(Error::Inconsistent { .. })
+    ));
+    assert_eq!(disk.durable(0), before);
+}
+
+#[test]
+fn the_next_record_survives_a_damaged_witness() {
+    let disk = SimDisk::default();
+    let opts = options(6, 2);
+    let mut engine = open(&disk, opts, 1).0.expect("open");
+    assert_eq!(engine.append(&[b"one"]).expect("append"), 1);
+    idle(&mut engine);
+    assert_eq!(engine.append(&[b"two"]).expect("append"), 1);
+    idle(&mut engine);
+    drop(engine);
+    disk.flip(0, 2 * BLOCK + 24);
+    for _ in 0..2 {
+        let (engine, records) = open(&disk, opts, 1);
+        assert_eq!(records, vec![(1, b"one".to_vec()), (2, b"two".to_vec())]);
+        let engine = engine.expect("reopen");
+        assert_eq!(engine.next_seq(), 3);
+        assert!(engine.unreadable().is_none());
+    }
+}
+
+#[test]
+fn the_last_group_of_a_full_log_is_witnessed() {
+    let disk = SimDisk::default();
+    let opts = options(2, 2);
+    let mut engine = open(&disk, opts, 1).0.expect("open");
+    assert_eq!(engine.append(&[b"one"]).expect("append"), 1);
+    assert_eq!(engine.append(&[b"two"]).expect("append"), 1);
+    idle(&mut engine);
+    drop(engine);
+    disk.flip(1, BLOCK + 32);
+    let (engine, records) = open(&disk, opts, 1);
+    assert_eq!(records, vec![(1, b"one".to_vec())]);
+    let engine = engine.expect("reopen");
+    assert_eq!(
+        engine.unreadable().map(|u| (u.seq, u.records)),
+        Some((2, 1))
+    );
+    assert_eq!(engine.next_seq(), 3);
+}
+
+#[test]
+fn closing_a_full_log_wakes_the_append_that_holds_it_open() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let opts = options(2, 2);
+    let log = std::sync::Arc::new(Log::open(dir.path(), opts, 1, &mut |_, _| {}).expect("open"));
+    for seq in 1..=2 {
+        assert_eq!(
+            log.append(payload(seq, 100))
+                .wait_blocking()
+                .expect("store"),
+            seq
+        );
+    }
+    let request = std::sync::Arc::clone(&log);
+    let ack = request.append(payload(3, 100));
+    let (send, receive) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let result = ack.wait_blocking();
+        drop(request);
+        send.send(result).expect("deliver result");
+    });
+    log.stop();
+    assert!(matches!(
+        receive.recv_timeout(std::time::Duration::from_secs(3)),
+        Ok(Err(Error::Closed))
+    ));
+    worker.join().expect("request completed");
+    assert!(matches!(
+        Log::open(dir.path(), opts, 1, &mut |_, _| {}),
+        Err(Error::InUse { .. })
+    ));
+    drop(log);
+    let mut replay = Vec::new();
+    let _log = Log::open(dir.path(), opts, 1, &mut |seq, bytes| {
+        replay.push((seq, bytes.to_vec()))
+    })
+    .expect("reopen");
+    assert_eq!(replay, vec![(1, payload(1, 100)), (2, payload(2, 100))]);
+}
+
+#[test]
+fn restarting_past_the_log_can_be_interrupted_while_clearing_a_segment() {
+    let opts = options(2, 4);
+    for seed in 1..=64 {
+        for operation in 0..8 {
+            let disk = SimDisk::default();
+            let mut engine = open(&disk, opts, 1).0.expect("open");
+            for seq in 1..=2 {
+                assert_eq!(engine.append(&[&payload(seq, 3000)]).expect("append"), 1);
+            }
+            drop(engine);
+            disk.fail_after(operation);
+            let (restart, rows) = open(&disk, opts, 20);
+            assert!(rows.is_empty());
+            assert!(matches!(restart, Ok(_) | Err(Error::Io { .. })));
+            drop(restart);
+            disk.power_loss(&mut Rng(seed));
+            let (reopened, rows) = open(&disk, opts, 20);
+            let engine =
+                reopened.unwrap_or_else(|e| panic!("seed {seed}, operation {operation}: {e}"));
+            assert_eq!(engine.next_seq(), 20);
+            assert!(rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn restoring_a_header_preserves_the_last_witness() {
+    let opts = options(2, 2);
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, opts, 1).0.expect("open");
+    for seq in 1..=2 {
+        assert_eq!(engine.append(&[&payload(seq, 100)]).expect("append"), 1);
+    }
+    idle(&mut engine);
+    drop(engine);
+    disk.flip(1, 48);
+    let (engine, records) = open(&disk, opts, 1);
+    assert_eq!(records, vec![(1, payload(1, 100)), (2, payload(2, 100))]);
+    drop(engine.expect("recover header"));
+    disk.flip(1, BLOCK + 32);
+    let (engine, records) = open(&disk, opts, 1);
+    assert_eq!(records, vec![(1, payload(1, 100))]);
+    assert_eq!(engine.expect("open").unreadable().map(|u| u.seq), Some(2));
 }

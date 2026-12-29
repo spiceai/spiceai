@@ -70,6 +70,12 @@ impl Storage for Directory {
             if path
                 .extension()
                 .is_some_and(|extension| extension == IN_PROGRESS)
+                && let Some(slot) = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(".seg.tmp"))
+                    .and_then(|stem| stem.parse().ok())
+                && path == self.in_progress(slot)
             {
                 std::fs::remove_file(&path)?;
             } else if path
