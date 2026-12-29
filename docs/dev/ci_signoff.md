@@ -634,6 +634,13 @@ How it works:
 
    `status` shows each box's free disk, and `clear BOX` deletes an idle box's
    `target/` by hand.
+
+   To do the same in local worktrees, run `scripts/prune-target [WORKTREE...]`
+   (or `--all`; `--dry-run` only reports). It has no sign-off run to learn from,
+   so it keeps the last build of each configuration, with everything that build
+   was made from, and deletes the older copies. `--max-size GIB` then drops the
+   builds used longest ago until each `target/` fits. It skips a
+   `target/` that cargo is building in.
 4. **A lease per box.** A run takes an exclusive `flock` in its box before it touches the
    checkout. The checks hold it too, so it stays held for as long as anything
    that can touch the checkout is alive, even if the run's own shell dies. A run
