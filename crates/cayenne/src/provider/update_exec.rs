@@ -409,8 +409,12 @@ async fn apply_held_update(
     // The change has committed, so its publishes run to the end in their own
     // task even if this UPDATE is cancelled: dropped, they would leave the
     // committed rows hidden from readers.
+    // A task that ends before its publishes finish (a panic, or the runtime
+    // shutting down) marks the table's outcome unknown before the fences let
+    // a scan list the snapshot: `outcome` drops before `fences`.
     let publisher = table.clone_for_write();
     let publishing = tokio::spawn(async move {
+        let outcome = super::table::CommitOutcomeGuard::arm(&publisher);
         publisher
             .run_under_publish_fences(&fences, after_commit.run())
             .await;
@@ -421,9 +425,11 @@ async fn apply_held_update(
         {
             panic!("a panic a test injected after a held UPDATE published");
         }
+        outcome.disarm();
         drop(fences);
     });
     if let Err(source) = publishing.await {
+        // A task cancelled before it first ran never armed `outcome`.
         table.mark_publication_outcome_unknown();
         return Err(super::Error::UpdateCommittedUnpublished {
             table: table.table_name().to_string(),

@@ -4432,22 +4432,35 @@ async fn a_held_update_refused_once_applies_on_its_second_attempt() {
 
 /// A held UPDATE whose publishing task fails after its change committed
 /// reports that the UPDATE committed and must not run again, rather than a
-/// bare task error a client would retry. The table refuses work until it is
-/// reloaded, so running the statement again applies nothing, and the reloaded
+/// bare task error a client would retry. The table refuses work from before
+/// its fences release until it is reloaded, so no scan reads its view in
+/// between, running the statement again applies nothing, and the reloaded
 /// table holds the UPDATE applied once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_update_whose_publish_fails_after_its_commit_says_it_committed() {
-    use crate::provider::update_exec::PANIC_AFTER_HELD_PUBLISH;
+    use crate::provider::update_exec::{ON_HELD_FENCES_RELEASE, PANIC_AFTER_HELD_PUBLISH};
     let placed = Placed::seeded("held_update_publish_failed").await;
     PANIC_AFTER_HELD_PUBLISH
         .lock()
         .insert(placed.name.to_string());
+    let marked_at_release = Arc::new(parking_lot::Mutex::new(None));
+    let outcome_unknown = Arc::clone(placed.provider.publication_outcome_flag());
+    let seen = Arc::clone(&marked_at_release);
+    ON_HELD_FENCES_RELEASE.lock().insert(
+        placed.name.to_string(),
+        Box::new(move || *seen.lock() = Some(outcome_unknown.load(Ordering::Acquire))),
+    );
     let error = increment_first_ten(&placed)
         .await
         .expect_err("the UPDATE reports its failed publish");
     assert!(
         !PANIC_AFTER_HELD_PUBLISH.lock().contains(placed.name),
         "precondition: the publishing task panicked"
+    );
+    assert_eq!(
+        *marked_at_release.lock(),
+        Some(true),
+        "the table refuses work before the fences let a scan list the snapshot"
     );
     let DataFusionError::External(source) = &error else {
         panic!("a Cayenne error: {error:?}");

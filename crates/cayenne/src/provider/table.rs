@@ -7122,7 +7122,7 @@ pub(crate) struct CommitOutcomeGuard<'a> {
 }
 
 impl<'a> CommitOutcomeGuard<'a> {
-    fn arm(table: &'a CayenneTableProvider) -> Self {
+    pub(crate) fn arm(table: &'a CayenneTableProvider) -> Self {
         Self {
             table,
             armed: true,
