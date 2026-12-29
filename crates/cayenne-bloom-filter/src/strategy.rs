@@ -84,8 +84,9 @@ const OUT_OF_ORDER: usize = 16;
 /// `table`, a file's write strategy, with a filter for each zone of the top-level
 /// string, binary and integer columns they are worth storing for: the first zone with
 /// values is full, its values are short and in no order, and most other zones do not
-/// hold them. Integers also have to be like hashes: from all of their type's range, and
-/// seldom repeated. Every column is stored as `table` stores it.
+/// hold them. Integers also have to be like hashes: spread over their type's range
+/// (`LEADING_BYTES`), and seldom repeated (`INTEGER_BYTES`). Every column is stored
+/// as `table` stores it.
 ///
 /// `own` names the columns `table` has a writer of their own for: with that writer, for
 /// one that can have filters, or `None`, for one that cannot.

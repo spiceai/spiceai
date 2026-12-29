@@ -455,7 +455,7 @@ async fn large_file_second_scan_reuses_the_footer() {
 /// from a file with filters, and all of the column's from one without.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lookup_reads_the_filters_in_place_of_the_rows() {
-    // From all of the type's range, as a hash is: other integers get no filters.
+    // Spread over the type's range, as hashes are: other integers get no filters.
     const SPREAD: u32 = 23;
     const ABSENT: i64 = 5 << (36 + SPREAD);
     let ids = (0..65_536).collect::<Vec<i64>>();
