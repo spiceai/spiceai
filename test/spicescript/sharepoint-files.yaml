@@ -5,6 +5,7 @@ description: >
   accelerated, and a refresh loads a file added later. SharePoint's eTags hold a
   comma, as this server's do. Two drives read with different tokens each return
   their own rows. A file replaced between two reads of one scan fails the query.
+  Of two datasets that read one drive form with different tokens, one is refused.
   The server stands in for Microsoft Graph behind an HTTPS proxy; `spiced` trusts
   its certificate through `SSL_CERT_FILE`, which macOS does not read, so run this
   script on Linux.
@@ -40,7 +41,7 @@ sources:
       - |
         import hashlib, http.server, json, os, re, ssl, time, urllib.parse
         ROOT = '/srv/graph'
-        TOKENS = {'me': 'token-me', 'drives/b!d1': 'token-d1'}
+        TOKENS = {'me': ['token-me', 'token-me-2'], 'drives/b!d1': ['token-d1']}
         for path, text in {'me/reports/a.csv': 'id,Name\n1,ann\n2,bob\n', 'me/reports/b.csv': 'id,Name\n3,cat\n',
                            'drives/b!d1/reports/a.csv': 'id,Name\n7,dan\n'}.items():
             os.makedirs(os.path.dirname(f'{ROOT}/{path}'), exist_ok=True)
@@ -79,7 +80,7 @@ sources:
                 m = re.fullmatch(r'/v1.0/(me/drive|drives/[^/]+)/root(?::/(.*?):?)?(/content|/children)?', path)
                 if not m: return self.answer(404, {'error': {'code': 'itemNotFound', 'message': path}})
                 drive = m[1].removesuffix('/drive')
-                if self.headers['Authorization'] != f'Bearer {TOKENS.get(drive)}':
+                if (self.headers['Authorization'] or '').removeprefix('Bearer ') not in TOKENS.get(drive, []):
                     return self.answer(401, {'error': {'code': 'InvalidAuthenticationToken', 'message': 'wrong token'}})
                 target = f'{ROOT}/{drive}/{(m[2] or "").strip("/")}'.rstrip('/')
                 if not os.path.exists(target): return self.answer(404, {'error': {'code': 'itemNotFound', 'message': path}})
@@ -95,11 +96,21 @@ sources:
     ready: python -c "import socket; socket.create_connection(('127.0.0.1', 8080), 1).close()"
 
 variants:
-  graph:
-    env:
+  files:
+    env: &graph
       HTTPS_PROXY: http://127.0.0.1:${sources.graph.port.8080}
       https_proxy: http://127.0.0.1:${sources.graph.port.8080}
       SSL_CERT_FILE: ${script.dir}/../tls/graph_root_cert.pem
+  two-accounts:
+    env: *graph
+    spicepod:
+      datasets:
+        - from: sharepoint://me/reports/
+          name: first
+          params: { sharepoint_bearer_token: token-me, file_format: csv }
+        - from: sharepoint://me/reports/
+          name: second
+          params: { sharepoint_bearer_token: token-me-2, file_format: csv }
 
 spicepod:
   version: v1
@@ -108,10 +119,10 @@ spicepod:
   datasets:
     - from: sharepoint://me/reports/
       name: direct
-      params: &me { sharepoint_bearer_token: token-me, file_format: csv }
+      params: { sharepoint_bearer_token: token-me, file_format: csv }
     - from: sharepoint://me/reports/
       name: loaded
-      params: *me
+      params: { sharepoint_bearer_token: token-me, file_format: csv }
       acceleration: { enabled: true }
     - from: sharepoint://drives/b!d1/reports/
       name: other_drive
@@ -120,25 +131,42 @@ spicepod:
 
 steps:
   - start: {}
+    only: files
   - query: SELECT id, "Name" FROM direct ORDER BY id
     expect: { rows: [[1, ann], [2, bob], [3, cat]] }
+    only: files
   - query: SELECT id, "Name" FROM loaded ORDER BY id
     expect: { rows: [[1, ann], [2, bob], [3, cat]] }
+    only: files
   - query: SELECT id, "Name" FROM other_drive
     expect: { rows: [[7, dan]] }
+    only: files
   - source-exec:
       graph: printf 'id,Name\n4,eve\n' > /srv/graph/me/reports/c.csv
+    only: files
   - refresh: loaded
+    only: files
   - query: SELECT id, "Name" FROM loaded ORDER BY id
     expect: { rows: [[1, ann], [2, bob], [3, cat], [4, eve]] }
     eventually: 30s
+    only: files
   - query: SELECT count(*) AS n FROM direct
     expect: { rows: [[4]] }
+    only: files
   - source-exec:
       graph: touch /tmp/replacing
+    only: files
   - query: SELECT id, "Name" FROM direct ORDER BY id
     expect-error: 'changed during scan'
+    only: files
   - source-exec:
       graph: rm /tmp/replacing
+    only: files
   - query: SELECT id, "Name" FROM direct ORDER BY id
     expect: { rows: [[1, ann], [2, bob], [3, cat], [4, eve]] }
+    only: files
+  - start: { ready: false }
+    only: two-accounts
+  - assert-log: { count: { 'already registered under': 1 } }
+    eventually: 20s
+    only: two-accounts
