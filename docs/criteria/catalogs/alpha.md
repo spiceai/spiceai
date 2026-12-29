@@ -16,7 +16,7 @@ All criteria must be met for the Catalog to be considered Alpha. As Alpha signif
 | Iceberg       | ✅             | @phillipleblanc |
 | MS SQL        | ➖             |                 |
 | MySQL         | ➖             |                 |
-| Oracle        | ➖             |                 |
+| Oracle        | ✅             | @lukekim        |
 | PostgreSQL    | ✅             | @bjchambers     |
 | Snowflake     | ➖             |                 |
 | Spice.ai      | ✅             | @peasee         |
