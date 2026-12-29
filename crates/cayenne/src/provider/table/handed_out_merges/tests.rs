@@ -1443,11 +1443,17 @@ async fn a_replica_does_not_wait_for_long_to_start() {
         let busy = budget.acquire_many_owned(permits).await.expect("permits");
         tokio::time::pause();
         let started = Instant::now();
+        let run = pair.replica.table.run_handed_out_merge(merge.clone());
+        assert!(run.await.expect("no error").is_none());
+        assert_eq!(started.elapsed().as_secs(), waits.as_secs(), "{name}");
+        drop(busy);
+        let slot = Arc::new(tokio::sync::Semaphore::new(0));
+        *pair.replica.table.compaction_lock.bake_slot_override.lock() = Some(slot);
+        let started = Instant::now();
         let merged = pair.replica.table.run_handed_out_merge(merge).await;
         assert!(merged.expect("no error").is_none());
-        assert_eq!(started.elapsed().as_secs(), waits.as_secs(), "{name}");
+        assert_eq!(started.elapsed().as_secs(), waits.as_secs(), "{name} slot");
         tokio::time::resume();
-        drop(busy);
     }
 }
 
@@ -1751,6 +1757,44 @@ async fn asks_at_the_same_time_each_get_a_merge_that_fits() {
     pair.assert_rows().await;
 }
 
+/// An ask whose merge another ask took while it planned is given the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ask_that_lost_its_merge_plans_again() {
+    let config = VortexConfig {
+        compaction_background_interval_ms: 600_000,
+        compaction_trigger_protected_snapshots: 5,
+        ..VortexConfig::default()
+    };
+    let pair = Pair::configured("handed_out_collision", 15, config).await;
+    let table = Arc::clone(&pair.writer.table);
+    let all = table.choose_subset_merge(None, &HashSet::new()).await;
+    let each = all.expect("a merge is due").bytes / 3 + 1;
+    let other: Arc<parking_lot::Mutex<Option<HandedOutMerge>>> = Arc::default();
+    let asked = Arc::new(AtomicUsize::new(0));
+    *table.test_mem_tier_step_hook.lock() = Some(Arc::new({
+        let (table, other) = (Arc::clone(&table), Arc::clone(&other));
+        move |step| {
+            let (table, other) = (Arc::clone(&table), Arc::clone(&other));
+            let first = step == "ProtectedMergeSizing" && asked.fetch_add(1, Ordering::SeqCst) == 0;
+            Box::pin(async move {
+                if first {
+                    let merge = Box::pin(table.hand_out_merge(Some(each), true)).await;
+                    *other.lock() = merge.expect("hand out");
+                }
+            })
+        }
+    }));
+    let merge = table.hand_out_merge(Some(each), true).await;
+    *table.test_mem_tier_step_hook.lock() = None;
+    let merge = merge.expect("hand out").expect("the next merge");
+    let other = other.lock().take().expect("the other ask was given one");
+    let ids = |merge: &HandedOutMerge| -> HashSet<String> {
+        let inputs = merge.inputs.iter();
+        inputs.map(|input| input.snapshot_id.clone()).collect()
+    };
+    assert!(ids(&merge).is_disjoint(&ids(&other)));
+}
+
 /// A bake that becomes due while a merge holds the oldest snapshots goes out next,
 /// before the merges that would take them.
 #[tokio::test(flavor = "multi_thread")]
@@ -1785,8 +1829,15 @@ async fn a_due_bake_goes_out_before_later_merges() {
     assert!(subset.expect("a merge is due").inputs.len() >= 5);
     assert!(ask(None, false).await.is_none());
     assert!(ask(Some(1), true).await.is_none());
+    let without_room = table.choose_bake(Some(1), true).await;
+    assert!(matches!(without_room, BakeChoice::Reserved(_)));
     let bake = pair.hand_out().await;
     assert!(bake.bake);
+    table.handed_out_merges.lock().bake_due_since = Instant::now().checked_sub(LONGEST_CLAIM);
+    assert!(
+        table.leaves_bake_to_other_instances(),
+        "for as long as an instance runs it"
+    );
     let baked = pair.merge(&bake).await;
     assert_eq!(pair.commit(&baked).await, MergeCommitOutcome::Committed);
     pair.assert_rows().await;
@@ -1838,9 +1889,17 @@ async fn a_replica_merges_after_the_writer_retired_its_deletes() {
     };
     let mut pair = Pair::configured("handed_out_retired_deletes", 6, config).await;
     let table = Arc::clone(&pair.writer.table);
+    // New keys record no delete, so its threshold is above the newest one.
+    pair.upsert(5000, 5099, 40).await;
     let merge = pair.hand_out().await;
     let newest = table.deletion_index_max_sequence();
     assert_eq!(merge.newest_delete, newest);
+    assert!(
+        merge
+            .inputs
+            .iter()
+            .any(|input| Some(input.threshold) > newest)
+    );
     let mut ahead = merge.clone();
     ahead.newest_delete = newest.map(|newest| newest + 1);
     let refused = pair.replica.table.run_handed_out_merge(ahead).await;
