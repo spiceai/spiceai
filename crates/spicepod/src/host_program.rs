@@ -609,13 +609,15 @@ mod tests {
         );
         let builtin_tool: Tool = from_yaml("from: sql\nname: sql\n");
         let worker: Worker = from_yaml("name: w\nsql: SELECT 1\n");
-        let router_worker: Worker =
-            from_yaml("name: w\nload_balance:\n  routing:\n    - from: m\n");
         let sql_worker: Worker =
             from_yaml("name: w\ncron: '* * * * * *'\nsql: INSERT INTO t VALUES (1)\n");
-        let prompt_worker: Worker = from_yaml(
-            "name: w\ncron: '0 * * * *'\nparams:\n  prompt: hi\nload_balance:\n  routing:\n    - from: m\n",
-        );
+        let prompt_worker: Worker =
+            from_yaml("name: w\nmodel: m\ncron: '0 * * * *'\nparams:\n  prompt: hi\n");
+        // Construct this worker directly to exercise classification without a schedule.
+        let unscheduled_model_worker = Worker {
+            cron: None,
+            ..prompt_worker.clone()
+        };
         let built_function: Function = from_yaml(
             "name: score\nfrom: wasm\nsignature:\n  args: []\n  returns: int64\nparams:\n  module: ./score.wasm\nbuild:\n  command: cargo build --release\n",
         );
@@ -778,7 +780,7 @@ mod tests {
             ),
             (ComponentRef::Tool(&builtin_tool), None),
             (ComponentRef::Worker(&worker), None),
-            (ComponentRef::Worker(&router_worker), None),
+            (ComponentRef::Worker(&unscheduled_model_worker), None),
             (
                 ComponentRef::Worker(&sql_worker),
                 Some(HostProgram::Schedule("* * * * * *".into())),
