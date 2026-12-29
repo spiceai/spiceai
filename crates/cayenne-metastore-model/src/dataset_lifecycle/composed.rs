@@ -48,8 +48,9 @@ pub(crate) struct State {
 }
 impl State {
     /// No action reads a witness flag, so a flag lasts only for the state whose
-    /// step set it instead of doubling every state after it. `higher_pending`
-    /// and `expired_completion` stay: a property joins each with a later fact.
+    /// step set it instead of doubling every state after it. A flag that a
+    /// property joins with a fact from another step must not be cleared here, so
+    /// `higher_pending` and `expired_completion` stay.
     pub(crate) fn without_witnesses(&self) -> Self {
         let mut n = self.clone();
         n.gc_while_prepared = false;
