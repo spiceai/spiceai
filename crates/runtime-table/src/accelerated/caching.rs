@@ -62,6 +62,7 @@ use runtime_request_context::CacheNamespace;
 use runtime_status::{ComponentStatus, RuntimeStatus};
 use util::expr::combine_exprs_balanced;
 
+pub mod subquery;
 mod writer;
 use writer::RetainedBufferCharge;
 pub use writer::{CacheSinkWriter, CacheWorkDrain, CacheWriteSender, SynchronizedCacheTarget};
@@ -711,14 +712,17 @@ impl RequestEntryRestriction {
         Self::with_bound(filters, DEFAULT_MAX_REQUEST_PARTITIONS)
     }
 
-    pub(super) fn for_lookup(filters: &[Expr], source: &dyn TableProvider) -> Self {
-        let bound = (source as &dyn std::any::Any)
+    fn request_limit(source: &dyn TableProvider) -> usize {
+        (source as &dyn std::any::Any)
             .downcast_ref::<HttpTableProvider>()
             .map_or(
                 DEFAULT_MAX_REQUEST_PARTITIONS,
                 HttpTableProvider::max_request_partitions,
-            );
-        Self::with_bound(filters, bound)
+            )
+    }
+
+    pub(super) fn for_lookup(filters: &[Expr], source: &dyn TableProvider) -> Self {
+        Self::with_bound(filters, Self::request_limit(source))
     }
 
     fn with_bound(filters: &[Expr], bound: usize) -> Self {

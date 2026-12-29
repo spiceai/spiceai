@@ -21,7 +21,6 @@ limitations under the License.
 //! subqueries against HTTP datasets to produce one HTTP request per subquery
 //! value.
 
-use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -58,6 +57,7 @@ use datafusion::{
 };
 use datafusion_expr::JoinType;
 use futures::TryStreamExt;
+use indexmap::IndexSet;
 
 use data_components::http::provider::HttpExec;
 
@@ -672,7 +672,7 @@ impl ExecutionPlan for HttpWithDeferredParamsExec {
 
         let stream = futures::stream::once(async move {
             // 1. Materialize build side (fully async).
-            let values = materialize_string_values(&build_side, &ctx, build_col_index).await?;
+            let values = materialize_string_values(&build_side, &ctx, build_col_index, MAX_MATERIALIZED_VALUES).await?;
 
             build_side_values.add(values.len());
 
@@ -722,18 +722,25 @@ impl ExecutionPlan for HttpWithDeferredParamsExec {
 /// deduplicated string values from the specified column. NULLs are skipped
 /// (SQL `IN` never matches NULL), but empty strings are preserved — they are
 /// valid SQL values and downstream `HttpExec`/provider validation decides
-/// whether they are acceptable for the target column. Returns an error if the
-/// subquery produces more than [`MAX_MATERIALIZED_VALUES`] unique values.
-async fn materialize_string_values(
+/// whether they are acceptable for the target column.
+///
+/// # Errors
+///
+/// Returns an error if execution fails, the requested column is missing or
+/// not a string, or the number of distinct values exceeds the HTTP limit.
+pub async fn materialize_string_values(
     plan: &Arc<dyn ExecutionPlan>,
     context: &Arc<TaskContext>,
     col_index: usize,
+    limit: usize,
 ) -> Result<Vec<String>, DataFusionError> {
-    let batches = datafusion::physical_plan::collect(Arc::clone(plan), Arc::clone(context)).await?;
-
-    let mut seen: HashSet<&str> = HashSet::new();
-    let mut values = Vec::new();
-    for (batch_index, batch) in batches.iter().enumerate() {
+    // Retain distinct parameters in arrival order, without retaining each
+    // source batch (including duplicates) for the life of the request.
+    let mut batches =
+        datafusion::physical_plan::execute_stream(Arc::clone(plan), Arc::clone(context))?;
+    let mut values = IndexSet::new();
+    let mut batch_index = 0;
+    while let Some(batch) = batches.try_next().await? {
         if batch.num_columns() <= col_index {
             return Err(DataFusionError::Internal(format!(
                 "HttpWithDeferredParamsExec: build-side batch {batch_index} is missing column index {col_index}; batch has {} columns",
@@ -757,18 +764,19 @@ async fn materialize_string_values(
             };
 
         for val in string_iter.flatten() {
-            if seen.insert(val) {
-                if values.len() >= MAX_MATERIALIZED_VALUES {
+            if !values.contains(val) {
+                if values.len() >= limit {
                     return Err(DataFusionError::Plan(format!(
-                        "HttpWithDeferredParamsExec: subquery produced more than {MAX_MATERIALIZED_VALUES} unique values, aborting pushdown"
+                        "HttpWithDeferredParamsExec: subquery produced more than {limit} unique values, aborting pushdown"
                     )));
                 }
-                values.push(val.to_string());
+                values.insert(val.to_string());
             }
         }
+        batch_index += 1;
     }
 
-    Ok(values)
+    Ok(values.into_iter().collect())
 }
 
 /// Walk the `plan` tree, find the `HttpExec` leaf, and replace it with a new
@@ -1206,7 +1214,7 @@ mod tests {
         );
         let ctx = Arc::new(TaskContext::default());
 
-        let values = materialize_string_values(&plan, &ctx, 0)
+        let values = materialize_string_values(&plan, &ctx, 0, MAX_MATERIALIZED_VALUES)
             .await
             .expect("materialize should succeed");
 
@@ -1225,7 +1233,7 @@ mod tests {
         );
         let ctx = Arc::new(TaskContext::default());
 
-        let values = materialize_string_values(&plan, &ctx, 0)
+        let values = materialize_string_values(&plan, &ctx, 0, MAX_MATERIALIZED_VALUES)
             .await
             .expect("materialize should succeed");
 
@@ -1237,7 +1245,7 @@ mod tests {
         let plan = make_memory_exec("val", &[]);
         let ctx = Arc::new(TaskContext::default());
 
-        let values = materialize_string_values(&plan, &ctx, 0)
+        let values = materialize_string_values(&plan, &ctx, 0, MAX_MATERIALIZED_VALUES)
             .await
             .expect("materialize should succeed");
 
@@ -1249,7 +1257,7 @@ mod tests {
         let plan = make_memory_exec("val", &[None, None, None]);
         let ctx = Arc::new(TaskContext::default());
 
-        let values = materialize_string_values(&plan, &ctx, 0)
+        let values = materialize_string_values(&plan, &ctx, 0, MAX_MATERIALIZED_VALUES)
             .await
             .expect("materialize should succeed");
 
