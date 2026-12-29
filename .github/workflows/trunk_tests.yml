@@ -218,7 +218,9 @@ jobs:
 
       # Not the last green run of this whole workflow: an unrelated failure would then repeat
       # the WAL suite's spiceio leg, which leaves records on the NAS that nothing may remove.
-      - name: Find the last commit whose WAL suite passed on macOS
+      # The step, not its job: the job also passes when the leg was left out. With no pass in
+      # the last 14 runs (a week) `since` is empty and the leg runs.
+      - name: Find the last commit whose WAL suite passed on spiceio
         id: wal
         if: inputs.branch == ''
         env:
@@ -231,7 +233,7 @@ jobs:
           while read -r id sha; do
             [ -n "$id" ] || continue
             passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" --paginate \
-              -q '.jobs[] | select(.name == "Object Store WAL / WAL E2E (macOS)" and .conclusion == "success") | .id')
+              -q '.jobs[] | select(.name == "Object Store WAL / WAL E2E (macOS)") | .steps[]? | select(.name == "Run the WAL suite against spiceio" and .conclusion == "success") | .number')
             if [ -n "$passed" ]; then since="$sha"; break; fi
           done <<<"$runs"
           echo "since=$since" >> "$GITHUB_OUTPUT"

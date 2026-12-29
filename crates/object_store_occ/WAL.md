@@ -220,8 +220,8 @@ every object under an `s3://` prefix; it refuses a bare bucket.
 `spiceai-macos` or `spiceai-macos-large`. `trunk_tests.yml` calls it on trunk
 twice a day. It does not run in pull requests or in the merge queue, so dispatch
 it on a branch that changes this crate before queueing. A scheduled run includes
-spiceio only when this crate, its harness or the workflow changed since the suite
-last passed; a dispatch always includes it. Each OS runs
+spiceio only when this crate, its harness or the workflow changed since spiceio
+last passed, or when it has not passed in a week; a dispatch always includes it. Each OS runs
 as one job on one runner, so a run waits for two runners rather than one per
 store. The job builds once, runs the in-process suites, then runs
 `test/object_store_occ/ci_store.sh` for each store in turn, each with the
