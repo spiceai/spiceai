@@ -1,5 +1,5 @@
 name: cayenne-aborted-compaction-retried
-duration: 90s
+duration: 20s
 description: >
   A Cayenne table with no primary key compacts its small files after a delete
   aborts the pass that picked them, with no further write.
