@@ -7063,7 +7063,7 @@ impl HeldBackNote {
 /// Whether [`CayenneTableProvider::plan_protected_snapshot_merge`] plans a merge
 /// that runs, or only checks whether one would choose inputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MergePlanPurpose {
+enum MergePlanPurpose<'a> {
     /// The merge runs on this plan. A plan that holds nothing back while no
     /// running merge holds a claim or a reservation retires the merge's held-back
     /// note it observed once the merge publishes leaving fewer runs than a merge
@@ -7075,8 +7075,12 @@ enum MergePlanPurpose {
     /// it then runs plans again, so only that plan may retire the merge note.
     Check,
     /// Another instance runs the merge and can read `max_bytes` for it: the merges
-    /// that run here leave it their tiers and the whole pass budget.
-    HandOut { max_bytes: Option<u64> },
+    /// that run here leave it their tiers and the whole pass budget. A due bake
+    /// needs the `reserved` snapshots.
+    HandOut {
+        max_bytes: Option<u64>,
+        reserved: &'a std::collections::HashSet<String>,
+    },
 }
 
 /// What a table refuses after a write that could not learn whether it
@@ -43717,7 +43721,7 @@ impl CayenneTableProvider {
     async fn plan_protected_snapshot_merge(
         &self,
         max_inputs: usize,
-        purpose: MergePlanPurpose,
+        purpose: MergePlanPurpose<'_>,
     ) -> std::result::Result<ProtectedMergePlan, ProtectedMergeDecline> {
         let mut sight = MergePlanSight::default();
         let plan = self
@@ -43753,7 +43757,7 @@ impl CayenneTableProvider {
     async fn plan_protected_snapshot_merge_seeing(
         &self,
         max_inputs: usize,
-        purpose: MergePlanPurpose,
+        purpose: MergePlanPurpose<'_>,
         sight: &mut MergePlanSight,
     ) -> std::result::Result<ProtectedMergePlan, ProtectedMergeDecline> {
         let phase1_start = std::time::Instant::now();
@@ -43780,11 +43784,12 @@ impl CayenneTableProvider {
             let snapshot_at_capture = self.get_current_snapshot_id();
             let protected = self.protected_snapshots.load_full();
             let mut in_flight = self.protected_merge_claims.lock().view();
-            if matches!(purpose, MergePlanPurpose::HandOut { .. }) {
+            if let MergePlanPurpose::HandOut { reserved, .. } = purpose {
                 // Read after the claims: a lost merge gives its inputs to the
                 // writer as it releases its claim.
                 let handed_out = self.handed_out_merges.lock();
-                in_flight = in_flight.for_another_instance(handed_out.writers.ids());
+                in_flight =
+                    in_flight.for_another_instance(handed_out.writers.ids().chain(reserved));
             }
             if protected.len() < 2 {
                 return Err(ProtectedMergeDecline::NoCandidates);
@@ -43887,7 +43892,7 @@ impl CayenneTableProvider {
         // Resolved before sizing: under a finite budget an unsizeable candidate must be
         // DROPPED, not counted as free (see the per-candidate arm below).
         let mut max_pass_bytes = self.protected_merge_input_budget_bytes();
-        if let MergePlanPurpose::HandOut { max_bytes } = purpose {
+        if let MergePlanPurpose::HandOut { max_bytes, .. } = purpose {
             max_pass_bytes = least_bytes(max_pass_bytes, max_bytes);
         }
         let selection_budget_bytes = in_flight.remaining_budget(max_pass_bytes);

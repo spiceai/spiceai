@@ -214,12 +214,12 @@ impl ProtectedMergeClaimsView {
     }
 
     /// The view for a merge that another instance runs, which only the claimed
-    /// runs bind, and those that are `writers_own` to merge.
+    /// runs bind, and those `kept` for the writer or for a bake.
     pub(crate) fn for_another_instance<'a>(
         mut self,
-        writers_own: impl Iterator<Item = &'a String>,
+        kept: impl Iterator<Item = &'a String>,
     ) -> Self {
-        self.snapshot_ids.extend(writers_own.cloned());
+        self.snapshot_ids.extend(kept.cloned());
         Self {
             bytes: 0,
             min_tier: None,

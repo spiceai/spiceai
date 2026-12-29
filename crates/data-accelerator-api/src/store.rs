@@ -20,6 +20,7 @@ limitations under the License.
 
 use std::any::Any;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::ArrayRef;
 use arrow_schema::SchemaRef;
@@ -95,6 +96,8 @@ pub struct MergeRoom {
 /// What a merge takes of the [`MergeRoom`] of the instance that runs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MergeNeeds {
+    /// How long the writer waits for it.
+    pub claimed_for: Duration,
     pub bytes: u64,
     pub bake: bool,
 }

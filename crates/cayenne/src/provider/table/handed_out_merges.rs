@@ -31,7 +31,7 @@ use tokio::time::Instant;
 use super::{
     BakeOutput, BakePlan, CayenneTableProvider, CommitOutcomeGuard, MaintenanceTickRunning,
     MergePlanPurpose, PkDeletionSnapshot, ProtectedMergePlan, ProtectedRewrite, file_name_of,
-    least_bytes, unresolved_commit_error,
+    unresolved_commit_error,
 };
 use crate::catalog::SnapshotManifest;
 use crate::provider::maintenance_metrics::{self, CompactionKind, CompactionOutcome, RanOn};
@@ -104,8 +104,11 @@ const PLANS_PER_ASK: usize = 4;
 
 enum BakeChoice {
     Due(ChosenMerge),
-    /// Merges that run hold the oldest snapshots, or the room that it needs, so it
-    /// waits for them, and nothing else goes out before it.
+    /// The instance that asks cannot take it now, so these snapshots, which it
+    /// needs, go out in no other merge.
+    Reserved(HashSet<String>),
+    /// Merges that are out hold the oldest snapshots, so it waits for them, and
+    /// nothing else goes out before it.
     Blocked,
     NotDue,
 }
@@ -117,6 +120,18 @@ struct ChosenMerge {
     cutoff: i64,
     deletion_snapshot: PkDeletionSnapshot,
     bake_prefix: Option<i64>,
+}
+
+impl From<BakePlan> for ChosenMerge {
+    fn from(plan: BakePlan) -> Self {
+        Self {
+            inputs: plan.selected,
+            bytes: plan.input_bytes,
+            cutoff: plan.fence_max_delete_seq,
+            deletion_snapshot: plan.deletion_snapshot,
+            bake_prefix: Some(plan.prefix_cutoff),
+        }
+    }
 }
 
 impl Assigned {
@@ -252,6 +267,14 @@ impl CayenneTableProvider {
             && self.full_text_write.is_none()
             && !self.follows_late_arrival()
             && !self.table_writes.is_read_only()
+    }
+
+    /// How long the writer waits for a merge that reads `bytes`.
+    #[must_use]
+    pub fn handed_out_merge_claim(&self, bytes: u64) -> Duration {
+        self.merge_hand_out_interval()
+            .saturating_add(Duration::from_secs(bytes / SLOWEST_BYTES_PER_SEC))
+            .min(LONGEST_CLAIM)
     }
 
     fn expire_handed_out_merges(&self) {
@@ -431,7 +454,7 @@ impl CayenneTableProvider {
 
     /// The bake that is due, chosen as the writer chooses its own, but without
     /// the snapshots other merges hold.
-    async fn choose_bake(&self, max_bytes: Option<u64>) -> BakeChoice {
+    async fn choose_bake(&self, max_bytes: Option<u64>, can_bake: bool) -> BakeChoice {
         // Over the ceiling the writer bakes at once.
         if !self.bake_owed_now() || self.deletion_index_over_memory_ceiling() {
             return BakeChoice::NotDue;
@@ -447,36 +470,26 @@ impl CayenneTableProvider {
             return BakeChoice::NotDue;
         }
         let claimed = self.protected_merge_claims.lock().view();
-        let plan = Box::pin(self.plan_bake(Some((&claimed, max_bytes)), &mut false)).await;
-        let BakePlan {
-            selected,
-            prefix_cutoff,
-            fence_max_delete_seq,
-            deletion_snapshot,
-            input_bytes,
-            ..
-        } = match plan {
-            Ok(plan) => plan,
-            Err(CompactionOutcome::DeclinedLockBusy) => return BakeChoice::Blocked,
-            // The instance that asks has less room than a pass here.
-            Err(CompactionOutcome::DeclinedOverPassBudget)
-                if least_bytes(max_bytes, self.merge_budget_bytes())
-                    != self.merge_budget_bytes() =>
-            {
-                return BakeChoice::Blocked;
+        if can_bake {
+            match Box::pin(self.plan_bake(Some((&claimed, max_bytes)), &mut false)).await {
+                Ok(plan) => return BakeChoice::Due(plan.into()),
+                Err(CompactionOutcome::DeclinedLockBusy) => return BakeChoice::Blocked,
+                Err(CompactionOutcome::DeclinedOverPassBudget) => {}
+                Err(_) => return BakeChoice::NotDue,
             }
-            Err(_) => return BakeChoice::NotDue,
-        };
-        BakeChoice::Due(ChosenMerge {
-            inputs: selected,
-            bytes: input_bytes,
-            cutoff: fence_max_delete_seq,
-            deletion_snapshot,
-            bake_prefix: Some(prefix_cutoff),
-        })
+        }
+        match Box::pin(self.plan_bake(Some((&claimed, None)), &mut false)).await {
+            Ok(plan) => BakeChoice::Reserved(plan.selected_set),
+            Err(CompactionOutcome::DeclinedLockBusy) => BakeChoice::Blocked,
+            Err(_) => BakeChoice::NotDue,
+        }
     }
 
-    async fn choose_subset_merge(&self, max_bytes: Option<u64>) -> Option<ChosenMerge> {
+    async fn choose_subset_merge(
+        &self,
+        max_bytes: Option<u64>,
+        reserved: &HashSet<String>,
+    ) -> Option<ChosenMerge> {
         if self.protected_snapshots.load().len() < self.protected_merge_min_inputs() {
             return None;
         }
@@ -487,7 +500,13 @@ impl CayenneTableProvider {
             deletion_snapshot,
             ..
         } = self
-            .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::HandOut { max_bytes })
+            .plan_protected_snapshot_merge(
+                usize::MAX,
+                MergePlanPurpose::HandOut {
+                    max_bytes,
+                    reserved,
+                },
+            )
             .await
             .ok()?;
         Some(ChosenMerge {
@@ -537,15 +556,15 @@ impl CayenneTableProvider {
         can_bake: bool,
     ) -> Option<(ChosenMerge, ProtectedMergeClaimGuard)> {
         for _ in 0..PLANS_PER_ASK {
-            let bake = if can_bake {
-                self.choose_bake(max_bytes).await
-            } else {
-                BakeChoice::NotDue
-            };
-            let chosen = match bake {
-                BakeChoice::Due(bake) => bake,
+            let reserved = match self.choose_bake(max_bytes, can_bake).await {
+                BakeChoice::Due(bake) => Err(bake),
+                BakeChoice::Reserved(reserved) => Ok(reserved),
                 BakeChoice::Blocked => return None,
-                BakeChoice::NotDue => self.choose_subset_merge(max_bytes).await?,
+                BakeChoice::NotDue => Ok(HashSet::new()),
+            };
+            let chosen = match reserved {
+                Err(bake) => bake,
+                Ok(reserved) => self.choose_subset_merge(max_bytes, &reserved).await?,
             };
             if let Some(claim) = self.claim_chosen(&chosen) {
                 return Some((chosen, claim));
@@ -634,11 +653,7 @@ impl CayenneTableProvider {
             outstanding,
             "Handed out a protected-snapshot merge to another instance"
         );
-        let lasts = self
-            .merge_hand_out_interval()
-            .saturating_add(Duration::from_secs(bytes / SLOWEST_BYTES_PER_SEC))
-            .min(LONGEST_CLAIM);
-        let expires_at = Instant::now() + lasts;
+        let expires_at = Instant::now() + self.handed_out_merge_claim(bytes);
         {
             let mut handed_out = self.handed_out_merges.lock();
             if bake_prefix.is_some() {

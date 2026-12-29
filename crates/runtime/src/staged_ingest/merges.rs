@@ -44,11 +44,6 @@ use crate::otlp_staging::staged_name;
 /// How often this instance asks each writer for files to merge.
 const ASK_EVERY: Duration = Duration::from_secs(5);
 
-/// How long this instance asks for no merge of a dataset after it lost one, or its
-/// writer did not answer: as long as the shortest claim, so that an instance that
-/// cannot merge does not hold every file that is due.
-const REST_AFTER_FAULT: Duration = Duration::from_secs(30);
-
 /// How long a writer may take to answer an ask.
 const ASK_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -202,6 +197,7 @@ struct Merger {
 
 #[derive(Debug, Default)]
 struct Running {
+    merges: usize,
     bytes: u64,
     bakes: usize,
 }
@@ -218,6 +214,13 @@ impl Running {
     }
 }
 
+/// Whether a merge that takes `needs` runs in `room`, which a writer on an earlier
+/// version does not read. One that nothing runs beside is the writer's to bound.
+fn fits(room: MergeRoom, needs: MergeNeeds, alone: bool) -> bool {
+    alone
+        || (room.max_bytes.is_none_or(|most| needs.bytes <= most) && (room.can_bake || !needs.bake))
+}
+
 /// Holds the room of a merge until it was run and returned.
 struct RunningMerge<'a> {
     running: &'a Mutex<Running>,
@@ -226,9 +229,11 @@ struct RunningMerge<'a> {
 }
 
 impl<'a> RunningMerge<'a> {
-    fn start(running: &'a Mutex<Running>, MergeNeeds { bytes, bake }: MergeNeeds) -> Self {
+    fn start(running: &'a Mutex<Running>, needs: MergeNeeds) -> Self {
+        let MergeNeeds { bytes, bake, .. } = needs;
         {
             let mut running = running.lock();
+            running.merges += 1;
             running.bytes = running.bytes.saturating_add(bytes);
             running.bakes += usize::from(bake);
         }
@@ -243,6 +248,7 @@ impl<'a> RunningMerge<'a> {
 impl Drop for RunningMerge<'_> {
     fn drop(&mut self) {
         let mut running = self.running.lock();
+        running.merges = running.merges.saturating_sub(1);
         running.bytes = running.bytes.saturating_sub(self.bytes);
         running.bakes = running.bakes.saturating_sub(usize::from(self.bake));
     }
@@ -275,13 +281,13 @@ impl Merger {
                     self.reported.lock().remove(&table);
                     continue;
                 };
-                let store = match staging_store(df, &dataset, None).await {
-                    Ok(store) if store.merges_on_other_instances() => store,
-                    _ => {
-                        self.reported.lock().remove(&table);
-                        continue;
-                    }
+                let Ok(store) = staging_store(df, &dataset, None).await else {
+                    continue;
                 };
+                if !store.merges_on_other_instances() {
+                    self.reported.lock().remove(&table);
+                    continue;
+                }
                 let (taken_at, asked) = self.merge_once(df, &dataset, store.as_ref()).await;
                 more |= asked == Asked::Merged;
                 let cause = self
@@ -312,44 +318,54 @@ impl Merger {
         dataset: &str,
         store: &dyn AcceleratedStore,
     ) -> (Instant, Asked) {
-        let (merge, taken_at, _running) = {
+        let (merge, needs, taken_at, _running) = {
             let _asking = self.asking.lock().await;
             if self.rests(dataset, Instant::now()) {
                 return (Instant::now(), Asked::Not);
             }
-            let Some(room) = self.running.lock().room(store.merge_budget_bytes()) else {
-                return (Instant::now(), Asked::Not);
+            let (room, alone) = {
+                let running = self.running.lock();
+                let Some(room) = running.room(store.merge_budget_bytes()) else {
+                    return (Instant::now(), Asked::Not);
+                };
+                (room, running.merges == 0)
             };
             let taken = take(df, dataset, room).await;
             let now = Instant::now();
-            let asked = match taken {
-                // Read from the merge: the reply of a writer on an earlier version
-                // cannot say what it takes.
-                Ok(Some(merge)) => match store.merge_needs(&merge) {
-                    Ok(needs) => Ok((merge, now, RunningMerge::start(&self.running, needs))),
-                    Err(error) => Err(Asked::Failed(error.to_string())),
-                },
-                Ok(None) => Err(Asked::Nothing),
-                Err(cause) => Err(Asked::Unreachable(cause)),
+            // Until the answer can differ, for every loop.
+            self.rest(dataset, now + ASK_EVERY);
+            let merge = match taken {
+                Ok(Some(merge)) => merge,
+                Ok(None) => return (now, Asked::Nothing),
+                Err(cause) => return (now, Asked::Unreachable(cause)),
             };
-            match asked {
-                Ok(taken) => taken,
-                Err(asked) => {
-                    let rest = if asked == Asked::Nothing {
-                        ASK_EVERY
-                    } else {
-                        REST_AFTER_FAULT
-                    };
-                    self.rest(dataset, now + rest);
-                    return (now, asked);
-                }
+            // Read from the merge: the reply of a writer on an earlier version
+            // cannot say what it takes.
+            let needs = match store.merge_needs(&merge) {
+                Ok(needs) => needs,
+                Err(error) => return (now, Asked::Failed(error.to_string())),
+            };
+            if !fits(room, needs, alone) {
+                self.rest(dataset, now + needs.claimed_for);
+                return (now, Asked::Nothing);
             }
+            self.wake(dataset);
+            (merge, needs, now, RunningMerge::start(&self.running, needs))
         };
         let asked = run_and_return(df, dataset, store, &merge).await;
-        if !matches!(asked, Asked::Merged | Asked::Overtaken) {
-            self.rest(dataset, Instant::now() + REST_AFTER_FAULT);
+        match asked {
+            // More can be due, or fit, than before.
+            Asked::Merged => self.wake(dataset),
+            Asked::Overtaken => {}
+            // The writer waits for this merge for as long, so an instance that
+            // cannot merge does not hold every file that is due.
+            _ => self.rest(dataset, taken_at + needs.claimed_for),
         }
         (taken_at, asked)
+    }
+
+    fn wake(&self, dataset: &str) {
+        self.rests.lock().remove(dataset);
     }
 
     fn rests(&self, dataset: &str, now: Instant) -> bool {
@@ -521,17 +537,24 @@ mod tests {
         let start = Instant::now();
         let merger = Merger::default();
         assert!(!merger.rests("orders", start));
-        merger.rest("orders", start + REST_AFTER_FAULT);
+        merger.rest("orders", start + ASK_EVERY * 6);
         merger.rest("orders", start + ASK_EVERY);
         assert!(merger.rests("orders", start + ASK_EVERY));
-        assert!(!merger.rests("orders", start + REST_AFTER_FAULT));
+        assert!(!merger.rests("orders", start + ASK_EVERY * 6));
         assert!(!merger.rests("lines", start));
+        merger.wake("orders");
+        assert!(!merger.rests("orders", start));
     }
 
     #[test]
     fn a_running_merge_takes_its_room_until_it_ends() {
         let running = Mutex::new(Running::default());
-        let start = |bytes, bake| RunningMerge::start(&running, MergeNeeds { bytes, bake });
+        let needs = |bytes, bake| MergeNeeds {
+            claimed_for: Duration::from_secs(30),
+            bytes,
+            bake,
+        };
+        let start = |bytes, bake| RunningMerge::start(&running, needs(bytes, bake));
         let room = |max_bytes, can_bake| {
             Some(MergeRoom {
                 max_bytes,
@@ -543,6 +566,11 @@ mod tests {
         let bake = start(60, true);
         assert_eq!(left(Some(100)), room(Some(40), false));
         assert_eq!(left(None), room(None, false));
+        let busy = left(Some(100)).expect("room beside the bake");
+        assert!(fits(busy, needs(40, false), false));
+        assert!(!fits(busy, needs(41, false), false));
+        assert!(!fits(busy, needs(40, true), false));
+        assert!(fits(busy, needs(41, false), true), "nothing runs beside it");
         let merge = start(40, false);
         assert_eq!(left(Some(100)), None);
         drop(bake);

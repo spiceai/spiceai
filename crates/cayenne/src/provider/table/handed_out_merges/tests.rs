@@ -17,7 +17,7 @@ limitations under the License.
 //! A writer and a replica over one store: the replica merges the snapshots the
 //! writer hands it, and both serve the rows a plain map of the same writes holds.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize};
 
@@ -1051,7 +1051,7 @@ async fn a_returned_bake_commits_alone() {
         let _writers_own = pair.writer.table.compaction_lock.lock.write().await;
         assert!(
             !matches!(
-                pair.writer.table.choose_bake(None).await,
+                pair.writer.table.choose_bake(None, true).await,
                 BakeChoice::Due(_)
             ),
             "the writer runs a bake of its own"
@@ -1332,7 +1332,10 @@ async fn a_lost_bake_stays_the_writers_until_it_bakes() {
     for _ in 0..2 {
         pair.trigger().await;
         assert_eq!(pair.deletes_held(), held, "another dataset bakes");
-        assert!(!matches!(table.choose_bake(None).await, BakeChoice::Due(_)));
+        assert!(!matches!(
+            table.choose_bake(None, true).await,
+            BakeChoice::Due(_)
+        ));
         assert!(!table.leaves_bake_to_other_instances());
     }
     slot.add_permits(1);
@@ -1548,7 +1551,7 @@ async fn a_bake_chosen_before_another_was_lost_is_not_handed_out() {
     let pair = Pair::with_a_bake_due("handed_out_bake_stale_plan", 600_000).await;
     let table = &pair.writer.table;
     pair.drain_writes_maintenance().await;
-    let BakeChoice::Due(chosen) = table.choose_bake(None).await else {
+    let BakeChoice::Due(chosen) = table.choose_bake(None, true).await else {
         panic!("a bake is due");
     };
     drop(table.claim_chosen(&chosen).expect("no merge holds them"));
@@ -1748,8 +1751,8 @@ async fn asks_at_the_same_time_each_get_a_merge_that_fits() {
     pair.assert_rows().await;
 }
 
-/// A bake that becomes due while a merge holds the oldest snapshots goes out
-/// next, before any other merge, and not to an instance that cannot bake.
+/// A bake that becomes due while a merge holds the oldest snapshots goes out next,
+/// before the merges that would take them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_due_bake_goes_out_before_later_merges() {
     let config = VortexConfig {
@@ -1766,15 +1769,22 @@ async fn a_due_bake_goes_out_before_later_merges() {
         pair.upsert(batch * 50, batch * 50 + 99, 100 + batch).await;
     }
     assert!(table.bake_owed_now());
-    let held = table.hand_out_merge(None, true).await.expect("hand out");
-    assert!(held.is_none(), "the bake waits for the merge that is out");
+    let ask = async |max_bytes, can_bake| {
+        let merge = table.hand_out_merge(max_bytes, can_bake).await;
+        merge.expect("hand out")
+    };
+    for can_bake in [true, false] {
+        let held = ask(None, can_bake).await;
+        assert!(held.is_none(), "the bake waits for the merge that is out");
+    }
     let merged = pair.merge(&merge).await;
     assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
-    let merge = table.hand_out_merge(None, false).await.expect("hand out");
-    let merge = merge.expect("a merge for an instance that cannot bake");
-    assert!(!merge.bake);
-    // Gives its snapshots back.
-    *table.handed_out_merges.lock() = HandedOutMerges::default();
+    // Without a bake that needs them, five of the snapshots would go out.
+    let none = HashSet::new();
+    let subset = table.choose_subset_merge(None, &none).await;
+    assert!(subset.expect("a merge is due").inputs.len() >= 5);
+    assert!(ask(None, false).await.is_none());
+    assert!(ask(Some(1), true).await.is_none());
     let bake = pair.hand_out().await;
     assert!(bake.bake);
     let baked = pair.merge(&bake).await;
@@ -1782,25 +1792,23 @@ async fn a_due_bake_goes_out_before_later_merges() {
     pair.assert_rows().await;
 }
 
-/// A due bake that the asking instance has no room for goes out before the merges
-/// that would fit it, which could take the snapshots the bake needs.
+/// The snapshots past those a due bake needs still go out in other merges.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_due_bake_waits_for_room() {
-    let pair = Pair::with_a_bake_due("handed_out_bake_room", 600_000).await;
+async fn a_bake_reserves_its_own_snapshots_only() {
+    let config = VortexConfig {
+        compaction_background_interval_ms: 600_000,
+        compaction_trigger_protected_snapshots: 5,
+        ..VortexConfig::default()
+    };
+    let pair = Pair::configured("handed_out_reserved", 12, config).await;
     let table = &pair.writer.table;
-    let small = table.hand_out_merge(Some(1), true).await.expect("hand out");
-    assert!(small.is_none());
-    assert!(matches!(
-        table.choose_bake(Some(1)).await,
-        BakeChoice::Blocked
-    ));
-    let bake = pair.hand_out().await;
-    assert!(bake.bake);
-    assert_eq!(
-        pair.commit(&pair.merge(&bake).await).await,
-        MergeCommitOutcome::Committed
-    );
-    pair.assert_rows().await;
+    let mut oldest: Vec<String> = table.protected_snapshots.load().keys().cloned().collect();
+    oldest.sort();
+    let reserved: HashSet<String> = oldest.into_iter().take(4).collect();
+    let merge = table.choose_subset_merge(None, &reserved).await;
+    let inputs = merge.expect("a merge of the others").inputs;
+    assert!(inputs.len() >= 5);
+    assert!(inputs.iter().all(|(id, _)| !reserved.contains(id)));
 }
 
 /// The snapshots of a lost merge are the writer's, and the others still go out.
