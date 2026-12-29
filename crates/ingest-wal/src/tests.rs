@@ -1128,7 +1128,10 @@ fn closing_a_full_log_wakes_the_append_that_holds_it_open() {
         drop(request);
         send.send(result).expect("deliver result");
     });
-    log.stop();
+    log.stop()
+        .blocking_recv()
+        .expect("stop")
+        .expect("final witness");
     assert!(matches!(
         receive.recv_timeout(std::time::Duration::from_secs(3)),
         Ok(Err(Error::Closed))
@@ -1161,14 +1164,22 @@ fn restarting_past_the_log_can_be_interrupted_while_clearing_a_segment() {
             disk.fail_after(operation);
             let (restart, rows) = open(&disk, opts, 20);
             assert!(rows.is_empty());
-            assert!(matches!(restart, Ok(_) | Err(Error::Io { .. })));
+            assert!(
+                matches!(restart, Err(Error::Io { .. })),
+                "fault {operation}"
+            );
             drop(restart);
             disk.power_loss(&mut Rng(seed));
             let (reopened, rows) = open(&disk, opts, 20);
-            let engine =
+            let mut engine =
                 reopened.unwrap_or_else(|e| panic!("seed {seed}, operation {operation}: {e}"));
             assert_eq!(engine.next_seq(), 20);
             assert!(rows.is_empty());
+            assert_eq!(engine.append(&[b"twenty"]).expect("reuse"), 1);
+            drop(engine);
+            let (reopened, rows) = open(&disk, opts, 20);
+            assert_eq!(reopened.expect("open after reuse").next_seq(), 21);
+            assert_eq!(rows, vec![(20, b"twenty".to_vec())]);
         }
     }
 }
@@ -1191,4 +1202,105 @@ fn restoring_a_header_preserves_the_last_witness() {
     let (engine, records) = open(&disk, opts, 1);
     assert_eq!(records, vec![(1, payload(1, 100))]);
     assert_eq!(engine.expect("open").unreadable().map(|u| u.seq), Some(2));
+}
+
+#[test]
+fn the_copy_of_a_full_segment_replays_the_last_readable_record() {
+    let opts = options(2, 2);
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, opts, 1).0.expect("open");
+    let first = payload(1, 100);
+    let broken = payload(2, 2016);
+    let last = payload(3, 2016);
+    assert_eq!(engine.append(&[&first]).expect("first segment"), 1);
+    assert_eq!(engine.append(&[&broken, &last]).expect("fill segment"), 2);
+    idle(&mut engine);
+    drop(engine);
+    disk.flip(1, BLOCK + 32);
+    let (engine, rows) = open(&disk, opts, 1);
+    assert_eq!(engine.expect("read").unreadable().map(|u| u.seq), Some(2));
+    let expected = vec![(1, first), (3, last)];
+    assert_eq!(rows, expected);
+    disk.remove(1).expect("move out original");
+    let (engine, rows) = open(&disk, opts, 1);
+    assert_eq!(rows, expected);
+    let engine = engine.expect("adopt the copy");
+    assert_eq!(engine.skipped(), 1);
+    assert_eq!(engine.next_seq(), 4);
+}
+
+#[test]
+fn a_torn_terminal_witness_never_changes_acknowledged_records() {
+    let opts = options(2, 2);
+    for operation in 0..2 {
+        for seed in 1..=32 {
+            let disk = SimDisk::default();
+            let mut engine = open(&disk, opts, 1).0.expect("open");
+            for seq in 1..=2 {
+                assert_eq!(engine.append(&[&payload(seq, 100)]).expect("append"), 1);
+            }
+            disk.fail_after(operation);
+            assert!(matches!(engine.witness(), Err(Error::Io { .. })));
+            drop(engine);
+            disk.power_loss(&mut Rng(seed));
+            let (engine, records) = open(&disk, opts, 1);
+            assert_eq!(records, vec![(1, payload(1, 100)), (2, payload(2, 100))]);
+            assert_eq!(engine.expect("reopen").next_seq(), 3);
+        }
+    }
+}
+
+#[test]
+fn a_failed_full_log_witness_answers_the_waiting_append() {
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, options(2, 2), 1).0.expect("open");
+    for seq in 1..=2 {
+        assert_eq!(engine.append(&[&payload(seq, 100)]).expect("append"), 1);
+    }
+    disk.fail_after(0);
+    let (commands, receiver) = std::sync::mpsc::channel();
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    commands
+        .send(crate::Command::Append(payload(3, 100), reply))
+        .expect("queue");
+    let writer = std::thread::spawn(move || crate::write(engine, &receiver));
+    let (send, result) = std::sync::mpsc::channel();
+    let listener = std::thread::spawn(move || send.send(ack.blocking_recv()).expect("result"));
+    let outcome = result.recv_timeout(std::time::Duration::from_secs(3));
+    drop(commands);
+    writer.join().expect("writer");
+    listener.join().expect("listener");
+    assert!(
+        matches!(
+            outcome,
+            Ok(Ok(Err(Error::Io {
+                action: "write",
+                ..
+            })))
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn shutdown_reports_a_failed_final_witness() {
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, options(3, 2), 1).0.expect("open");
+    assert_eq!(engine.append(&[&payload(1, 100)]).expect("append"), 1);
+    disk.fail_after(0);
+    let (commands, receiver) = std::sync::mpsc::channel();
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    commands.send(crate::Command::Stop(reply)).expect("stop");
+    crate::write(engine, &receiver);
+    let result = ack.blocking_recv();
+    assert!(
+        matches!(
+            result,
+            Ok(Err(Error::Io {
+                action: "write",
+                ..
+            }))
+        ),
+        "{result:?}"
+    );
 }

@@ -155,7 +155,7 @@ const WITNESS_AFTER: Duration = Duration::from_millis(100);
 enum Command {
     Append(Vec<u8>, oneshot::Sender<Result<u64>>),
     Release(u64),
-    Stop,
+    Stop(oneshot::Sender<Result<()>>),
 }
 
 pub struct Log {
@@ -327,10 +327,17 @@ impl Log {
     /// Stop the writer even if requests hold the log open waiting for space.
     /// A sync in progress completes normally. Unwritten requests receive
     /// [`Error::Closed`]; the lock stays held until the last owner leaves.
-    pub fn stop(&self) {
+    /// The receiver reports the final witness write, including an earlier
+    /// writer failure. A log opened with an unreadable record has no writer.
+    #[must_use]
+    pub fn stop(&self) -> oneshot::Receiver<Result<()>> {
+        let (reply, result) = oneshot::channel();
         if let Some(commands) = &self.commands {
-            let _ = commands.send(Command::Stop);
+            let _ = commands.send(Command::Stop(reply));
+        } else {
+            let _ = reply.send(Ok(()));
         }
+        result
     }
 
     /// Records through `seq` are stored elsewhere: the log may reuse the segments that hold them
@@ -361,6 +368,9 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>) 
                 if failed.is_none()
                     && let Err(error) = engine.witness()
                 {
+                    for (_, reply) in waiting.drain(..) {
+                        let _ = reply.send(Err(error.clone()));
+                    }
                     failed = Some(error);
                 }
                 match idle {
@@ -381,11 +391,12 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>) 
                     let _ = reply.send(Err(error.clone()));
                 }
                 (Command::Append(payload, reply), None) => waiting.push_back((payload, reply)),
-                (Command::Stop, _) => {
-                    // As on disconnect, leave evidence of the last successful sync.
-                    if failed.is_none() {
-                        let _ = engine.witness();
-                    }
+                (Command::Stop(reply), failure) => {
+                    let result = match failure {
+                        Some(error) => Err(error.clone()),
+                        None => engine.witness(),
+                    };
+                    let _ = reply.send(result);
                     return;
                 }
                 (Command::Release(seq), _) => {

@@ -31,6 +31,7 @@ pub struct State {
     // Receiver state is lost on restart. A send can outlive its receiver.
     ready: bool,
     visible: usize,
+    replayed: bool,
     sent: Option<(usize, usize)>,
     retry: Option<(usize, usize)>,
 }
@@ -89,6 +90,7 @@ impl Model for Protocol {
         let mut s = last.clone();
         match action {
             Action::Open => {
+                s.replayed = s.synced > s.checkpoint;
                 s.marked = true;
                 s.visible = s.synced;
                 s.ready = true;
@@ -125,6 +127,7 @@ impl Model for Protocol {
                 }
             }
             Action::Restart | Action::Close => {
+                s.replayed = false;
                 s.visible = 0;
                 s.ready = matches!(action, Action::Restart) && self.mode == "early-ready";
                 if matches!(action, Action::Close) {
@@ -150,8 +153,8 @@ impl Model for Protocol {
             Property::sometimes("an unresolved send races a retry", |_, s: &State| {
                 s.sent.is_some() && s.retry.is_some()
             }),
-            Property::sometimes("a restart precedes publication", |_, s: &State| {
-                !s.ready && s.synced > s.checkpoint
+            Property::sometimes("a restart replays a pending suffix", |_, s: &State| {
+                s.replayed && s.ready && s.visible > s.checkpoint
             }),
         ]
     }

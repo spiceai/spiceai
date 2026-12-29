@@ -270,6 +270,10 @@ fn kept_copy(
     );
     if let Some(place) = copy.get_mut(pos..pos + witness.len()) {
         place.copy_from_slice(&witness);
+    } else {
+        // A readable final frame may leave no space after it. The copy
+        // still needs evidence of the gap when the original is moved out.
+        copy[FULL_WITNESS..BLOCK].copy_from_slice(&witness);
     }
     copy
 }

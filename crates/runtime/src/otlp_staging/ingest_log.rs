@@ -670,7 +670,14 @@ impl IngestLog {
     /// Ends the log's committer: it starts no batch, and this returns once the batches it has
     /// open are answered. The exports that are not committed then stay in the log.
     pub(super) async fn close(&self) {
-        self.start_close();
+        if let Err(error) = self
+            .start_close()
+            .await
+            .unwrap_or(Err(ingest_wal::Error::Closed))
+        {
+            tracing::debug!("The ingest log could not record its last sync: {error}");
+            self.refuse(&error.to_string());
+        }
         let mut committer = self.committer.lock().await;
         if let Some(running) = committer.take() {
             let _ = running.await;
@@ -678,19 +685,20 @@ impl IngestLog {
     }
 
     /// Stop admission even when the shutdown budget leaves no time to join.
-    pub(super) fn start_close(&self) {
+    pub(super) fn start_close(&self) -> tokio::sync::oneshot::Receiver<ingest_wal::Result<()>> {
         self.closing.store(true, Ordering::Release);
         // No new commits will make room. An append waiting for space holds
         // the log and its directory lock until the writer answers it.
-        self.log.stop();
+        let stopped = self.log.stop();
         self.changed.notify_waiters();
+        stopped
     }
 
     /// Takes no more exports once the log holds none the dataset has not committed, and
     /// returns whether it did. A log with an export still being appended, one not committed,
     /// or a file that cannot be read stays as it is.
     fn seal_if_committed(&self) -> bool {
-        if self.unreadable.is_some() {
+        if self.unreadable.is_some() || self.refusing.lock().is_some() {
             return false;
         }
         let mut appends = self.appends.lock();
