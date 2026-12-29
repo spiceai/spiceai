@@ -246,6 +246,34 @@ fn dependency_reference(pods_dir: &Path, download_path: &Path) -> Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::Deadline;
+    use std::time::Duration;
+
+    #[test]
+    fn registry_headers_respect_the_command_and_its_credential() {
+        let deadline = Deadline::Total(Duration::from_secs(5));
+        let context =
+            RuntimeContext::with_deadlines_for_test("http://127.0.0.1:8090", deadline, deadline);
+
+        assert!(matches!(
+            registry_headers(&context, true),
+            Err(crate::error::Error::InvalidArgument { .. })
+        ));
+
+        let context = context.with_api_key_for_test("fixture-key");
+        assert!(
+            registry_headers(&context, false)
+                .expect("add can fetch a public package")
+                .is_empty()
+        );
+        assert_eq!(
+            registry_headers(&context, true).expect("connect has a key for the registry"),
+            HashMap::from([
+                ("Spice-Target-Source".to_string(), "spice.ai".to_string()),
+                ("X-API-Key".to_string(), "fixture-key".to_string()),
+            ])
+        );
+    }
 
     /// A registry that answers badly is not a bad argument - see #12116.
     #[test]
