@@ -1,27 +1,28 @@
 ---
 name: Object Store WAL E2E
+
+# trunk_tests.yml calls this twice a day, so a failure counts toward Trunk Health.
+# It does not run on pull requests or in the merge queue: dispatch it to check a branch.
 on:
-  pull_request:
-    paths:
-      - 'crates/object_store_occ/**'
-      # headlog_replay links the model crate.
-      - 'crates/cayenne-metastore-model/**'
-      - 'test/object_store_occ/**'
-      # ci_store.sh downloads the store servers through these.
-      - '.github/ci-cache/pins.json'
-      - '.github/scripts/cached_fetch.sh'
-      - '.github/workflows/object_store_wal.yml'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-  merge_group:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'The commit to test'
+        required: true
+        type: string
+      since:
+        description: 'The last commit known good. The spiceio store runs only if the WAL changed since; empty always runs it'
+        required: false
+        type: string
+        default: ''
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: object-store-wal-${{ github.ref }}
+  # A call runs under its caller's ref, so it keys on its own run.
+  group: object-store-wal-${{ github.ref }}${{ inputs.ref && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 env:
@@ -33,75 +34,38 @@ env:
 jobs:
   plan:
     name: Plan WAL E2E legs
-    # Every leg runs the change's code on persistent self-hosted runners in a
-    # public repository, so a pull request from a fork or from Dependabot runs
-    # none before review. The merge queue runs them once a maintainer queues it.
-    if: >-
-      github.event_name != 'pull_request' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.user.login != 'dependabot[bot]')
     runs-on: spiceai-dev-runners
     environment: ci
-    # A merge group's checkout takes the full history, sized for a cold runner
-    # cloning from scratch.
+    # A full-history checkout, sized for a cold runner cloning from scratch.
     timeout-minutes: 45
     outputs:
       legs: ${{ steps.legs.outputs.result }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name != 'workflow_dispatch'
+        if: inputs.since != ''
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
-          # A pull request's merge commit and its base parent suffice for its diff.
-          fetch-depth: ${{ github.event_name == 'merge_group' && 0 || 2 }}
-      # A merge group cannot be filtered by path, and every leg holds a
-      # self-hosted runner, so a queue entry that touches none of the
-      # pull_request paths above runs no leg. Keep the two lists equal.
-      - name: Check the merge group for WAL changes
-        id: changes
-        if: github.event_name == 'merge_group'
-        uses: $/.github/actions/check-code-changes
-        with:
-          filters: |
-            code_changes:
-              - 'crates/object_store_occ/**'
-              - 'crates/cayenne-metastore-model/**'
-              - 'test/object_store_occ/**'
-              - '.github/ci-cache/pins.json'
-              - '.github/scripts/cached_fetch.sh'
-              - '.github/workflows/object_store_wal.yml'
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - 'rust-toolchain.toml'
+          fetch-depth: 0
       # spiceio keeps a lock record on the shared NAS for every key ever written
       # under a strict prefix, and nothing may remove one, so every run of its leg
-      # leaves about a thousand behind. Most runs here come from dependency
-      # changes, which the MinIO and RustFS legs cover. The spiceio leg runs for
-      # changes to the WAL, its harness, or this workflow, which pins spiceio.
+      # leaves about a thousand behind. A scheduled run therefore tests it only when
+      # the WAL, its harness, or this workflow, which pins spiceio, changed since the
+      # last green run.
       - name: Check for changes the spiceio leg covers
         id: spiceio
-        if: github.event_name != 'workflow_dispatch'
+        if: inputs.since != ''
         env:
-          BASE_REF: ${{ github.event.merge_group.base_ref }}
+          SINCE: ${{ inputs.since }}
         run: |
           set -euo pipefail
-          # In a merge group, diff from the merge-base with the target branch rather
-          # than `merge_group.base_sha`, which is the previous queue entry's commit:
-          # the queue merges the entries below one that passes, so this run has to
-          # cover all of them (see .github/actions/check-code-changes).
-          if [ -n "$BASE_REF" ]; then
-            base=$(git merge-base "refs/remotes/origin/${BASE_REF#refs/heads/}" HEAD)
-          else
-            base=HEAD^1
-          fi
-          changed=$(git diff --name-only "$base" HEAD -- crates/object_store_occ test/object_store_occ .github/workflows/object_store_wal.yml)
+          changed=$(git diff --name-only "$SINCE" HEAD -- crates/object_store_occ test/object_store_occ .github/workflows/object_store_wal.yml)
           echo "relevant=$([ -n "$changed" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - name: Choose legs
         id: legs
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          RELEVANT: ${{ github.event_name != 'merge_group' || steps.changes.outputs.relevant_changes == 'true' }}
-          SPICEIO_RELEVANT: ${{ github.event_name == 'workflow_dispatch' || steps.spiceio.outputs.relevant == 'true' }}
+          SPICEIO_RELEVANT: ${{ inputs.since == '' || steps.spiceio.outputs.relevant == 'true' }}
           HAS_SPICEIO_SECRET: ${{ secrets.SMB_PASSWORD != '' }}
         with:
           script: |
@@ -124,16 +88,12 @@ jobs:
               { os: 'macOS', runner: mac, stores: ['disk', 'minio', 'rustfs', 'spiceio'] },
             ];
             const withoutSpiceio = () => legs.map((leg) => ({ ...leg, stores: leg.stores.filter((store) => store !== 'spiceio') }));
-            if (process.env.RELEVANT !== 'true') {
-              core.notice('This merge group changes nothing the WAL E2E suite covers, so no leg runs.');
-              return [];
-            }
             if (process.env.SPICEIO_RELEVANT !== 'true') {
-              core.notice('This change leaves the WAL crate, its harness and this workflow untouched, so spiceio is not tested. Dispatch the workflow to test it anyway.');
+              core.notice('The WAL crate, its harness and this workflow have not changed since the last green run, so spiceio is not tested. Dispatch the workflow to test it anyway.');
               return withoutSpiceio();
             }
             if (process.env.HAS_SPICEIO_SECRET !== 'true') {
-              core.warning('SMB_PASSWORD is not available to this run, so spiceio is not tested. It is tested on branches of spiceai/spiceai and in the merge queue.');
+              core.warning('SMB_PASSWORD is not available to this run, so spiceio is not tested. Dispatch the workflow on a branch of spiceai/spiceai to test it.');
               return withoutSpiceio();
             }
             return legs;
@@ -141,7 +101,6 @@ jobs:
   qualify:
     name: WAL E2E (${{ matrix.os }})
     needs: plan
-    if: needs.plan.result == 'success' && needs.plan.outputs.legs != '[]'
     strategy:
       fail-fast: false
       matrix:
@@ -186,6 +145,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: $/.github/actions/setup-rust
       # The dev runner image has no C toolchain, and rustc links through cc. The
@@ -277,10 +237,8 @@ jobs:
           SPICEIO_SMB_SHARE: ai_platform_dev
         run: exec bash test/object_store_occ/ci_store.sh spiceio-purge
 
-      # Pull request and merge-queue checks keep no artifacts. To keep a failed
-      # history, dispatch this workflow on the branch.
       - name: Retain histories and backing stores
-        if: always() && github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wal-e2e-${{ matrix.os }}

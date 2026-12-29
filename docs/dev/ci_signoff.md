@@ -1112,7 +1112,8 @@ stays off.
 | Remote | `make signoff-remote` | the same checks via the self-hosted `signoff.yml` workflow, without the targeted pre-checks (`run_targeted_prechecks=true` restores them); posts `signoff` |
 | Amber | `make signoff-amber` | the same checks in your own Amber box, without the targeted pre-checks (`--targeted` restores them); your machine posts `signoff` |
 | Pull request | `pull_request` | **Attestation** (validates the sign-off, or auto-passes a branch with no Rust-affecting files, a pure revert, or a single-commit Dependabot bump) + PR hygiene; merge-queue check names report lightweight skipped/passthrough results |
-| Merge queue | `merge_group` | the full required suite (below) + advisory niche checks |
+| Merge queue | `merge_group` | the full required suite (below) |
+| Twice a day | `schedule` | the checks that are not required (below), on trunk |
 | Manual dispatch of `pr.yml` | `workflow_dispatch` | the heavy jobs, and **`Attestation` fails on purpose** — a dispatch carries no pull request payload, so there is no sign-off to read and no verdict it can honestly reach |
 
 `Attestation` failing on a dispatch is deliberate: it is the only gate a pull
@@ -1142,11 +1143,21 @@ Required checks in the merge queue (the `trunk` ruleset):
 and a required check nothing reports blocks every pull request instead of
 passing it. Re-enable the workflow before adding it back to `REQUIRED_CHECKS`.
 
-Advisory checks that also run on `merge_group` but don't block (they can be
-promoted to required with a gate job later): `Elasticsearch Integration Tests`,
-`Helm Lint`. The model integration tests (`integration tests (llms)`) run after
-merge instead: on a push that touches the model crates, and in every
-`trunk_tests.yml` run, where a failure counts toward Trunk Health.
+Checks that are not required do not run on pull requests or in the merge queue.
+They run twice a day on trunk instead:
+
+- `trunk_tests.yml` calls the WAL suite, the chDB lane, the Cayenne object-native
+  set, the Elasticsearch tests, the Helm lint, the workflow lockfile and
+  environment checks, and the model integration tests. A failure counts toward
+  Trunk Health.
+- `codeql-analysis.yml` and `substrait_compliance.yml` have schedules of their
+  own, so a failure there does not count toward Trunk Health.
+
+Most also run on pushes to trunk. The jobs of `integration.yml` that no required
+check covers (AWS SDK, credential bridge, data components, partition table) run on
+every push to trunk and in the nightly dispatch. To check a branch before queueing
+it, dispatch the workflow on that branch. `Trunk Health` is the exception: it runs
+in the merge queue because blocking merges is its purpose.
 
 GitHub uses one required-checks list both before queue entry and on the merge
 queue commit. Therefore every required workflow triggers on both `pull_request`
