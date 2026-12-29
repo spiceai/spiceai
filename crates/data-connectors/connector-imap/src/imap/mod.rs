@@ -45,8 +45,6 @@ pub enum Error {
     },
     #[snafu(display("Failed to open IMAP mailbox for reading: {source}"))]
     ExamineMailbox { source: imap::Error },
-    #[snafu(display("Failed to get IMAP mailbox status: {source}"))]
-    GetMailboxStatus { source: imap::Error },
     #[snafu(display("Message not found at the specified index in the IMAP mailbox"))]
     MessageNotFound,
     #[snafu(display("Could not find envelope segment '{segment}' in the IMAP message"))]
@@ -67,7 +65,7 @@ pub enum Error {
     InvalidAuthMode { auth_mode: String },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ImapTableProvider {
     session: ImapSession,
     fetch_content: bool,

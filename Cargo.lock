@@ -4882,7 +4882,6 @@ dependencies = [
  "charset",
  "chrono",
  "data-connector-api",
- "data_components",
  "datafusion",
  "imap",
  "linkme",

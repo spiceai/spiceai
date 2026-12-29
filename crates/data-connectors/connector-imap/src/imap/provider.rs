@@ -14,34 +14,59 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow::{
+    array::RecordBatch,
+    datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit},
+};
 use async_trait::async_trait;
 use datafusion::{
-    catalog::{Session, TableProvider},
+    catalog::{Session, TableProvider, streaming::StreamingTable},
     datasource::TableType,
     error::Result as DataFusionResult,
+    execution::{SendableRecordBatchStream, TaskContext},
     logical_expr::{Expr, TableProviderFilterPushDown},
-    physical_plan::ExecutionPlan,
+    physical_plan::{ExecutionPlan, stream::RecordBatchReceiverStream, streaming::PartitionStream},
 };
 use mailparse::{ParsedMail, dateparse, parse_mail};
 use snafu::prelude::*;
 
-use data_components::arrow::write::MemTable;
-
 use super::{
     EmailMessage, Error, FailedToLogoutSnafu, FailedToParseHeaderSnafu, FetchMessagesSnafu,
-    GetMailboxStatusSnafu, ImapTableProvider, SearchMessagesSnafu, search,
+    ImapTableProvider, SearchMessagesSnafu, search,
 };
 
-/// Longest identifier set to send in a single fetch.
+/// An authenticated IMAP session with the dataset's mailbox selected.
+type MailboxSession = ::imap::Session<Box<dyn ::imap::ImapConnection>>;
+
+/// Most messages one `UID FETCH` asks for.
 ///
-/// A match set that alternates rather than running contiguously can compact into
-/// an identifier set past a server's command-line limit. Fetching the whole
-/// mailbox instead is slower but always valid, and the filters are re-applied
-/// above the scan either way.
-const MAX_ID_SET_LEN: usize = 8 * 1024;
+/// A scan fetches, decodes and hands on one page at a time, so what it holds in
+/// memory tracks the page rather than the mailbox.
+const MAX_PAGE_MESSAGES: usize = 256;
+
+/// Most raw message bytes, by `RFC822.SIZE`, that one `BODY.PEEK[]` fetch asks
+/// for.
+///
+/// The server sends the whole raw message, attachments included, and the client
+/// buffers a command's complete response before returning it, so the page's
+/// message count alone does not bound the bytes held. A message larger than
+/// this is fetched on a page of its own.
+const MAX_PAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Most UIDs one `RFC822.SIZE` request asks for.
+///
+/// Even when no two UIDs are contiguous, 512 ten-digit UIDs and their separators
+/// keep the identifier set under 6 KB, within the 8 KB command line RFC 7162
+/// recommends servers accept. Pages are smaller still.
+const MAX_SIZE_REQUEST_UIDS: usize = 512;
+
+// A page's identifier set must fit in a size request's.
+const _: () = assert!(MAX_PAGE_MESSAGES <= MAX_SIZE_REQUEST_UIDS);
+
+/// Batches a scan may have fetched ahead of the consumer.
+const PREFETCH_PAGES: usize = 2;
 
 /// The message attributes a scan asks the server for, given whether the table
 /// has a `content` column.
@@ -66,37 +91,49 @@ fn fetch_query(fetch_content: bool) -> &'static str {
     }
 }
 
-/// Which messages a scan asks the server for.
-#[derive(Debug, PartialEq, Eq)]
-enum FetchSet {
-    /// UIDs, used whenever a subset was resolved by `UID SEARCH`.
-    Uid(String),
-    /// Sequence numbers, used for the unnarrowed `1:N` fetch of the mailbox.
-    Sequence(String),
-}
-
-/// The identifier set covering the messages `UID SEARCH` matched, or `None` when
-/// it matched nothing — there is then nothing to ask the server for, and an empty
-/// identifier set is not valid syntax.
+/// Split ascending `uids` into the pages a content scan fetches, in order.
 ///
-/// `uids` must be ascending. A set too long to send falls back to the whole
-/// mailbox, which is slower but always valid.
-fn narrowed_fetch_set(uids: &[u32]) -> Option<FetchSet> {
-    search::id_set(uids).map(|set| {
-        if set.len() > MAX_ID_SET_LEN {
-            FetchSet::Uid(search::ALL_MESSAGES.to_string())
-        } else {
-            FetchSet::Uid(set)
+/// A page holds at most `max_messages` messages whose `RFC822.SIZE`s sum to at
+/// most `max_bytes`. A message larger than `max_bytes` gets a page of its own,
+/// and so does a message the server reported no size for, so that it is still
+/// read (or found expunged) without being grouped with others on a size the scan
+/// never learned. Every UID appears on exactly one page.
+fn content_pages(
+    uids: &[u32],
+    sizes: &HashMap<u32, u32>,
+    max_messages: usize,
+    max_bytes: u64,
+) -> Vec<Vec<u32>> {
+    let mut pages = Vec::new();
+    let mut page: Vec<u32> = Vec::new();
+    let mut page_bytes: u64 = 0;
+
+    for &uid in uids {
+        let Some(size) = sizes.get(&uid).map(|size| u64::from(*size)) else {
+            if !page.is_empty() {
+                pages.push(std::mem::take(&mut page));
+                page_bytes = 0;
+            }
+            pages.push(vec![uid]);
+            continue;
+        };
+
+        if !page.is_empty()
+            && (page.len() >= max_messages || page_bytes.saturating_add(size) > max_bytes)
+        {
+            pages.push(std::mem::take(&mut page));
+            page_bytes = 0;
         }
-    })
-}
 
-/// The sequence set covering the whole mailbox, capped at `limit` when the query
-/// set one, or `None` for an empty mailbox — `1:0` is not a valid identifier set.
-fn full_fetch_set(exists: usize, limit: Option<usize>) -> Option<FetchSet> {
-    let message_count = limit.map_or(exists, |limit| limit.min(exists));
+        page.push(uid);
+        page_bytes = page_bytes.saturating_add(size);
+    }
 
-    (message_count > 0).then(|| FetchSet::Sequence(format!("1:{message_count}")))
+    if !page.is_empty() {
+        pages.push(page);
+    }
+
+    pages
 }
 
 fn decode(value: &[u8]) -> String {
@@ -197,6 +234,197 @@ macro_rules! parse_addreses_from_envelope {
     };
 }
 
+impl ImapTableProvider {
+    /// Decode one `FETCH` response into rows.
+    fn decode_messages(
+        &self,
+        fetches: &::imap::types::Fetches,
+    ) -> Result<Vec<EmailMessage>, Error> {
+        let mut messages = Vec::with_capacity(fetches.len());
+
+        for message in fetches.iter() {
+            let envelope = message.envelope().ok_or(Error::EnvelopeNotFound {
+                segment: "envelope".to_string(),
+            })?;
+            let subject = envelope.subject.as_ref().map(|v| decode(v));
+            let date = parse_date_millis(&decode(envelope.date.as_ref().ok_or(
+                Error::EnvelopeNotFound {
+                    segment: "date".to_string(),
+                },
+            )?))
+            .context(FailedToParseHeaderSnafu)?;
+            let message_id = envelope.message_id.as_ref().map(|v| decode(v));
+            let in_reply_to = envelope.in_reply_to.as_ref().map(|v| decode(v));
+            let message_froms = parse_addreses_from_envelope!(envelope, from);
+            let message_tos = parse_addreses_from_envelope!(envelope, to);
+            let message_ccs = parse_addreses_from_envelope!(envelope, cc);
+            let message_blind_ccs = parse_addreses_from_envelope!(envelope, bcc);
+            let message_reply_tos = parse_addreses_from_envelope!(envelope, reply_to);
+            let body = if self.fetch_content {
+                message.body().map(extract_text_body)
+            } else {
+                None
+            };
+
+            messages.push(EmailMessage {
+                date,
+                subject,
+                from: message_froms,
+                to: message_tos,
+                cc: message_ccs,
+                bcc: message_blind_ccs,
+                reply_to: message_reply_tos,
+                message_id,
+                in_reply_to,
+                body,
+            });
+        }
+
+        Ok(messages)
+    }
+}
+
+/// One scan of the mailbox, run on a blocking thread and handed on a page at a
+/// time.
+#[derive(Debug, Clone)]
+struct MailboxScan {
+    provider: ImapTableProvider,
+    schema: SchemaRef,
+    /// `SEARCH` criteria from the pushed-down filters, or `None` to scan the
+    /// whole mailbox.
+    criteria: Option<String>,
+    limit: Option<usize>,
+}
+
+impl MailboxScan {
+    /// Fetch the matching messages page by page, passing each page's rows to
+    /// `emit` before the next page is fetched. Stops early once `emit` returns
+    /// `false`, which it does when the consumer has gone away.
+    fn run(&self, mut emit: impl FnMut(RecordBatch) -> bool) -> DataFusionResult<()> {
+        let mut session = self.provider.session.connect()?;
+        let uids = self.candidate_uids(&mut session)?;
+
+        let chunk_len = if self.provider.fetch_content {
+            MAX_SIZE_REQUEST_UIDS
+        } else {
+            MAX_PAGE_MESSAGES
+        };
+
+        'chunks: for chunk in uids.chunks(chunk_len) {
+            let pages = if self.provider.fetch_content {
+                let sizes = message_sizes(&mut session, chunk)?;
+                content_pages(chunk, &sizes, MAX_PAGE_MESSAGES, MAX_PAGE_BYTES)
+            } else {
+                vec![chunk.to_vec()]
+            };
+
+            for page in pages {
+                let Some(batch) = self.fetch_page(&mut session, &page)? else {
+                    continue;
+                };
+                if !emit(batch) {
+                    break 'chunks;
+                }
+            }
+        }
+
+        session.logout().context(FailedToLogoutSnafu)?; // good IMAP etiquette to not leave the session open
+        // logging out will drop the session, which also drops the client, which drops the stream/connection
+        Ok(())
+    }
+
+    /// The UIDs of the messages to read, ascending.
+    ///
+    /// Messages are addressed by UID: a concurrent `EXPUNGE` renumbers sequence
+    /// numbers, so a set resolved up front could name different messages by the
+    /// time a later page is fetched. UIDs never change. Ascending UID order is
+    /// also mailbox order, so the first `limit` UIDs are the first `limit`
+    /// messages.
+    fn candidate_uids(&self, session: &mut MailboxSession) -> Result<Vec<u32>, Error> {
+        let criteria = self.criteria.as_deref().unwrap_or(search::ALL_MESSAGES);
+        let mut uids: Vec<u32> = session
+            .uid_search(criteria)
+            .context(SearchMessagesSnafu { criteria })?
+            .into_iter()
+            .collect();
+        uids.sort_unstable();
+
+        // With filters, `limit` is deliberately ignored. Reporting the filters
+        // as `Inexact` leaves a filter above this scan, so some of the messages
+        // fetched will be discarded — capping the fetch at `limit` could then
+        // yield fewer rows than the query asked for while matching messages
+        // were left in the mailbox. The scan streams instead, so a satisfied
+        // limit above it stops the fetching early.
+        if self.criteria.is_none()
+            && let Some(limit) = self.limit
+        {
+            uids.truncate(limit);
+        }
+
+        Ok(uids)
+    }
+
+    /// Fetch one page of messages and build its rows, or `None` when none of
+    /// them is still in the mailbox.
+    fn fetch_page(
+        &self,
+        session: &mut MailboxSession,
+        page: &[u32],
+    ) -> DataFusionResult<Option<RecordBatch>> {
+        let Some(uid_set) = search::id_set(page) else {
+            return Ok(None);
+        };
+
+        let fetches = session
+            .uid_fetch(uid_set, fetch_query(self.provider.fetch_content))
+            .context(FetchMessagesSnafu)?;
+        let messages = self.provider.decode_messages(&fetches)?;
+        // Release the raw response before building the page's Arrow arrays.
+        drop(fetches);
+
+        if messages.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(self.provider.build_recordbatch(messages)?))
+    }
+}
+
+/// The `RFC822.SIZE` of each message in `uids` that is still in the mailbox.
+fn message_sizes(session: &mut MailboxSession, uids: &[u32]) -> Result<HashMap<u32, u32>, Error> {
+    let Some(uid_set) = search::id_set(uids) else {
+        return Ok(HashMap::new());
+    };
+
+    let fetches = session
+        .uid_fetch(uid_set, "(RFC822.SIZE)")
+        .context(FetchMessagesSnafu)?;
+
+    Ok(fetches
+        .iter()
+        .filter_map(|fetch| Some((fetch.uid?, fetch.size?)))
+        .collect())
+}
+
+impl PartitionStream for MailboxScan {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let mut builder =
+            RecordBatchReceiverStream::builder(Arc::clone(&self.schema), PREFETCH_PAGES);
+        let tx = builder.tx();
+        let scan = self.clone();
+
+        // The `imap` client is synchronous, so the scan runs on a blocking
+        // thread. A failed send means the stream was dropped, so it stops.
+        builder.spawn_blocking(move || scan.run(|batch| tx.blocking_send(Ok(batch)).is_ok()));
+
+        builder.build()
+    }
+}
+
 #[async_trait]
 impl TableProvider for ImapTableProvider {
     fn schema(&self) -> SchemaRef {
@@ -268,6 +496,12 @@ impl TableProvider for ImapTableProvider {
             .collect())
     }
 
+    /// Plan a scan that reads the mailbox when executed, a page at a time.
+    ///
+    /// Where the filters allow it, the server picks the candidate messages, so
+    /// refresh cost tracks new mail rather than mailbox size (#11548). Rows are
+    /// streamed: the scan never holds more than a few pages of fetched messages,
+    /// however large the mailbox or its attachments.
     async fn scan(
         &self,
         state: &dyn Session,
@@ -275,94 +509,18 @@ impl TableProvider for ImapTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let mut session = self.session.connect()?;
-
-        // Let the server pick the candidate messages where the filters allow it,
-        // so refresh cost tracks new mail rather than mailbox size (#11548).
-        //
-        // The narrowed path addresses messages by UID: a concurrent `EXPUNGE`
-        // renumbers sequence numbers, so a set resolved by `SEARCH` could name
-        // different messages by the time the fetch runs. UIDs never change.
-        let fetch = if let Some(criteria) = search::search_criteria(filters) {
-            // `limit` is deliberately ignored here. Reporting the filters as
-            // `Inexact` leaves a filter above this scan, so some of the messages
-            // fetched will be discarded — capping the fetch at `limit` could then
-            // yield fewer rows than the query asked for while matching messages
-            // were left in the mailbox. Returning more rows than `limit` is
-            // always allowed; returning fewer than are available is not.
-            let mut uids: Vec<u32> = session
-                .uid_search(&criteria)
-                .context(SearchMessagesSnafu { criteria })?
-                .into_iter()
-                .collect();
-            uids.sort_unstable();
-
-            narrowed_fetch_set(&uids)
-        } else {
-            let status = session
-                .status(self.session.mailbox(), "(MESSAGES)")
-                .context(GetMailboxStatusSnafu)?;
-
-            full_fetch_set(status.exists as usize, limit)
+        let schema = self.schema();
+        let mailbox_scan = MailboxScan {
+            provider: self.clone(),
+            schema: Arc::clone(&schema),
+            criteria: search::search_criteria(filters),
+            limit,
         };
 
-        let mut messages = vec![];
-
-        // An empty mailbox, or no message matching the filters, means there is
-        // nothing to ask for — and `1:0` is not a valid identifier set.
-        if let Some(fetch) = fetch {
-            let query = fetch_query(self.fetch_content);
-            let fetch_messages = match fetch {
-                FetchSet::Uid(uids) => session.uid_fetch(uids, query),
-                FetchSet::Sequence(sequence_set) => session.fetch(sequence_set, query),
-            }
-            .context(FetchMessagesSnafu)?;
-
-            for i in 0..fetch_messages.len() {
-                let message = fetch_messages.get(i).ok_or(Error::MessageNotFound {})?;
-                let envelope = message.envelope().ok_or(Error::EnvelopeNotFound {
-                    segment: "envelope".to_string(),
-                })?;
-                let subject = envelope.subject.as_ref().map(|v| decode(v));
-                let date = parse_date_millis(&decode(envelope.date.as_ref().ok_or(
-                    Error::EnvelopeNotFound {
-                        segment: "date".to_string(),
-                    },
-                )?))
-                .context(FailedToParseHeaderSnafu)?;
-                let message_id = envelope.message_id.as_ref().map(|v| decode(v));
-                let in_reply_to = envelope.in_reply_to.as_ref().map(|v| decode(v));
-                let message_froms = parse_addreses_from_envelope!(envelope, from);
-                let message_tos = parse_addreses_from_envelope!(envelope, to);
-                let message_ccs = parse_addreses_from_envelope!(envelope, cc);
-                let message_blind_ccs = parse_addreses_from_envelope!(envelope, bcc);
-                let message_reply_tos = parse_addreses_from_envelope!(envelope, reply_to);
-                let body = if self.fetch_content {
-                    message.body().as_ref().map(|v| extract_text_body(v))
-                } else {
-                    None
-                };
-
-                messages.push(EmailMessage {
-                    date,
-                    subject,
-                    from: message_froms,
-                    to: message_tos,
-                    cc: message_ccs,
-                    bcc: message_blind_ccs,
-                    reply_to: message_reply_tos,
-                    message_id,
-                    in_reply_to,
-                    body,
-                });
-            }
-        }
-
-        session.logout().context(FailedToLogoutSnafu)?; // good IMAP etiquette to not leave the session open
-        // logging out will drop the session, which also drops the client, which drops the stream/connection
-
-        let record_batch = self.build_recordbatch(messages)?;
-        let table = MemTable::try_new(self.schema(), vec![vec![record_batch]])?;
+        let table = StreamingTable::try_new(
+            schema,
+            vec![Arc::new(mailbox_scan) as Arc<dyn PartitionStream>],
+        )?;
         table.scan(state, projection, filters, limit).await
     }
 }
@@ -519,85 +677,112 @@ mod tests {
     }
 
     #[test]
-    fn narrowed_fetch_set_addresses_matches_by_uid() {
-        // The messages `SEARCH` matched are fetched by UID — a concurrent
-        // `EXPUNGE` renumbers sequence numbers but never UIDs — and contiguous
-        // runs collapse so the command stays short.
+    fn content_pages_keep_every_uid_once_and_in_order() {
+        // Paging must neither drop nor repeat a message: concatenated, the pages
+        // are exactly the input UIDs. Seeded sizes span tiny to over-budget.
+        let mut state: u64 = 0x5eed_1ace;
+        let uids: Vec<u32> = (1..=2_000).map(|id| id * 3).collect();
+        let sizes: HashMap<u32, u32> = uids
+            .iter()
+            .filter(|uid| *uid % 7 != 0)
+            .map(|&uid| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let size = u32::try_from((state >> 33) % 5_000).expect("size fits in a u32");
+                (uid, size)
+            })
+            .collect();
+
+        let pages = content_pages(&uids, &sizes, 16, 10_000);
+        let flattened: Vec<u32> = pages.iter().flatten().copied().collect();
+        assert_eq!(flattened, uids, "seed 0x5eed_1ace");
+
+        for page in &pages {
+            assert!(!page.is_empty(), "empty page in {pages:?}");
+            assert!(page.len() <= 16, "page over the message cap: {page:?}");
+            if page.len() > 1 {
+                let bytes: u64 = page
+                    .iter()
+                    .map(|uid| u64::from(*sizes.get(uid).expect("grouped messages have sizes")))
+                    .sum();
+                assert!(
+                    bytes <= 10_000,
+                    "page of {bytes} bytes over the cap: {page:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn content_pages_split_at_the_byte_budget() {
+        // Three 40-byte messages under a 100-byte budget: two fit exactly at
+        // 80, the third would reach 120 and starts the next page.
+        let sizes = HashMap::from([(1, 40), (2, 40), (3, 40)]);
         assert_eq!(
-            narrowed_fetch_set(&[4, 5, 6, 9]),
-            Some(FetchSet::Uid("4:6,9".to_string()))
+            content_pages(&[1, 2, 3], &sizes, 256, 100),
+            vec![vec![1, 2], vec![3]]
+        );
+
+        // A page that lands exactly on the budget is kept whole.
+        let sizes = HashMap::from([(1, 60), (2, 40), (3, 1)]);
+        assert_eq!(
+            content_pages(&[1, 2, 3], &sizes, 256, 100),
+            vec![vec![1, 2], vec![3]]
         );
     }
 
     #[test]
-    fn narrowed_fetch_set_of_no_matches_is_nothing_to_fetch() {
-        // Regression for #11548: a filter matching nothing must fetch nothing
-        // rather than falling back to the whole mailbox. An empty identifier set
-        // is also not valid syntax, so there is no set to send either.
-        assert_eq!(narrowed_fetch_set(&[]), None);
+    fn content_pages_split_at_the_message_cap() {
+        let sizes: HashMap<u32, u32> = (1..=5).map(|uid| (uid, 1)).collect();
+        assert_eq!(
+            content_pages(&[1, 2, 3, 4, 5], &sizes, 2, 1_000),
+            vec![vec![1, 2], vec![3, 4], vec![5]]
+        );
     }
 
     #[test]
-    fn narrowed_fetch_set_falls_back_to_the_mailbox_when_the_set_is_too_long() {
-        // An alternating match set collapses into no runs, so its identifier set
-        // grows past what a server will accept on one command line. Fetching the
-        // whole mailbox is slower but valid, and the filters are re-applied above
-        // the scan, so the rows are the same either way.
-        let alternating: Vec<u32> = (1..=5_000).map(|id| id * 2).collect();
+    fn content_pages_fetch_an_oversized_message_alone() {
+        // A message larger than the whole budget is still read, on a page of
+        // its own, without dragging its neighbours onto the same fetch.
+        let sizes = HashMap::from([(1, 10), (2, 5_000), (3, 10)]);
+        assert_eq!(
+            content_pages(&[1, 2, 3], &sizes, 256, 100),
+            vec![vec![1], vec![2], vec![3]]
+        );
+    }
+
+    #[test]
+    fn content_pages_fetch_a_message_without_a_size_alone() {
+        // No `RFC822.SIZE` for UID 2 (expunged meanwhile, or a server that left
+        // it out): it is still asked for, but alone, since its size is unknown.
+        let sizes = HashMap::from([(1, 10), (3, 10), (4, 10)]);
+        assert_eq!(
+            content_pages(&[1, 2, 3, 4], &sizes, 256, 100),
+            vec![vec![1], vec![2], vec![3, 4]]
+        );
+    }
+
+    #[test]
+    fn content_pages_of_no_uids_is_nothing_to_fetch() {
+        assert!(content_pages(&[], &HashMap::new(), 256, 100).is_empty());
+    }
+
+    #[test]
+    fn page_identifier_sets_stay_within_the_command_line_limit() {
+        // The widest identifier set a scan sends: a full size request of
+        // non-contiguous ten-digit UIDs. It must stay within the 8 KB command
+        // line RFC 7162 recommends servers accept.
+        let uids: Vec<u32> = (0..u32::try_from(MAX_SIZE_REQUEST_UIDS).expect("fits in a u32"))
+            .map(|i| u32::MAX - i * 2)
+            .rev()
+            .collect();
+        let set = search::id_set(&uids).expect("a non-empty set");
         assert!(
-            search::id_set(&alternating).is_some_and(|set| set.len() > MAX_ID_SET_LEN),
-            "the alternating set should exceed the fetch limit"
+            set.len() < 8 * 1024,
+            "identifier set of {} bytes",
+            set.len()
         );
-
-        assert_eq!(
-            narrowed_fetch_set(&alternating),
-            Some(FetchSet::Uid(search::ALL_MESSAGES.to_string()))
-        );
-    }
-
-    #[test]
-    fn narrowed_fetch_set_keeps_a_long_run_that_compacts_short() {
-        // The fallback keys on the length of the identifier *set*, not the number
-        // of messages: a contiguous run of far more UIDs than the limit still
-        // compacts to one short range and is fetched as the narrowed set.
-        let limit = u32::try_from(MAX_ID_SET_LEN).expect("the fetch limit fits in a u32");
-        let ids: Vec<u32> = (1..=limit).collect();
-
-        assert_eq!(
-            narrowed_fetch_set(&ids),
-            Some(FetchSet::Uid(format!("1:{limit}")))
-        );
-    }
-
-    #[test]
-    fn full_fetch_set_covers_the_whole_mailbox() {
-        assert_eq!(
-            full_fetch_set(42, None),
-            Some(FetchSet::Sequence("1:42".to_string()))
-        );
-    }
-
-    #[test]
-    fn full_fetch_set_of_an_empty_mailbox_is_nothing_to_fetch() {
-        // `1:0` is not a valid identifier set, so an empty mailbox must fetch
-        // nothing at all.
-        assert_eq!(full_fetch_set(0, None), None);
-        assert_eq!(full_fetch_set(0, Some(10)), None);
-    }
-
-    #[test]
-    fn full_fetch_set_caps_at_the_limit() {
-        // Without filters no row is discarded above the scan, so a `LIMIT` can
-        // cap the fetch — but never above what the mailbox holds.
-        assert_eq!(
-            full_fetch_set(42, Some(10)),
-            Some(FetchSet::Sequence("1:10".to_string()))
-        );
-        assert_eq!(
-            full_fetch_set(5, Some(10)),
-            Some(FetchSet::Sequence("1:5".to_string()))
-        );
-        assert_eq!(full_fetch_set(42, Some(0)), None);
     }
 
     #[test]
