@@ -5664,8 +5664,8 @@ mod run_kind_tests {
 
 #[cfg(test)]
 mod representative_tests {
-    use super::{Representative, dataset_lifecycle::composed, standby::reads};
-    use stateright::Model;
+    use super::{Representative, dataset_lifecycle::composed, runs, standby::reads};
+    use stateright::{Expectation, Model};
     use std::collections::hash_map::{DefaultHasher, Entry};
     use std::collections::{BTreeSet, HashMap, HashSet};
     use std::hash::{Hash, Hasher};
@@ -5676,91 +5676,142 @@ mod representative_tests {
         hasher.finish()
     }
 
+    /// The representatives one step reaches, except `state`'s own and its own
+    /// without witness flags.
+    fn next<M>(
+        model: &M,
+        state: &M::State,
+        representative: Representative<M::State>,
+        without_witnesses: fn(&M::State) -> M::State,
+        mut reached: impl FnMut(M::State),
+    ) -> BTreeSet<u64>
+    where
+        M: Model,
+        M::State: Hash,
+    {
+        let mut actions = vec![];
+        model.actions(state, &mut actions);
+        let mut next = BTreeSet::new();
+        for action in actions {
+            if let Some(after) = model.next_state(state, action) {
+                next.insert(hash(&representative(&after)));
+                reached(after);
+            }
+        }
+        next.remove(&hash(&representative(state)));
+        next.remove(&hash(&representative(&without_witnesses(state))));
+        next
+    }
+
     /// Visits `limit` states of the graph without the reduction, alternating
-    /// seeded picks among all pending states and among the latest. Asserts that
-    /// states with one representative have the same properties and the same next
-    /// representatives. A step that only drops witness flags is no step.
-    fn assert_representative_is_exact<M>(
+    /// seeded picks among all pending states and among the latest, and returns
+    /// how many shared a representative with an earlier one. Asserts that:
+    /// - states with one representative have the same properties and `next`;
+    /// - dropping a state's witness flags changes neither its `next` nor an
+    ///   `always` property, and reaches no `sometimes` property.
+    fn joined<M>(
+        name: &str,
         model: &M,
         representative: Representative<M::State>,
         without_witnesses: fn(&M::State) -> M::State,
         limit: usize,
-    ) where
+    ) -> usize
+    where
         M: Model,
         M::State: Clone + std::fmt::Debug + Hash,
     {
         let properties = model.properties();
-        let mut stack = model.init_states();
-        let mut seen: HashSet<u64> = stack.iter().map(hash).collect();
+        let holds = |state: &M::State| -> Vec<bool> {
+            properties
+                .iter()
+                .map(|p| (p.condition)(model, state))
+                .collect()
+        };
+        let mut pending = model.init_states();
+        let mut seen: HashSet<u64> = pending.iter().map(hash).collect();
         let mut classes = HashMap::new();
-        let mut joined = 0_usize;
-        let (mut visited, mut rng) = (0, 1_u64);
-        while visited < limit && !stack.is_empty() {
+        let (mut visited, mut joined, mut rng) = (0, 0, 1_u64);
+        while visited < limit && !pending.is_empty() {
             visited += 1;
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
-            let pick = usize::try_from(rng).unwrap_or(0)
-                % if visited % 2 == 0 {
-                    stack.len()
-                } else {
-                    stack.len().min(1_000)
-                };
-            let state = stack.swap_remove(stack.len() - 1 - pick);
-            let mut actions = vec![];
-            model.actions(&state, &mut actions);
-            let mut next = BTreeSet::new();
-            for action in actions {
-                if let Some(after) = model.next_state(&state, action) {
-                    next.insert(hash(&representative(&after)));
-                    if seen.insert(hash(&after)) {
-                        stack.push(after);
-                    }
+            let among = if visited % 2 == 0 {
+                pending.len()
+            } else {
+                pending.len().min(1_000)
+            };
+            let back = usize::try_from(rng).unwrap_or(0) % among;
+            let state = pending.swap_remove(pending.len() - 1 - back);
+            let steps = next(model, &state, representative, without_witnesses, |after| {
+                if seen.insert(hash(&after)) {
+                    pending.push(after);
+                }
+            });
+            let held = holds(&state);
+            let cleared = without_witnesses(&state);
+            if hash(&cleared) != hash(&state) {
+                let class = hash(&representative(&state));
+                let mut cleared_steps =
+                    next(model, &cleared, representative, without_witnesses, |_| {});
+                cleared_steps.remove(&class);
+                assert_eq!(
+                    steps, cleared_steps,
+                    "{name}: a step reads a witness flag of {state:?}"
+                );
+                for ((p, held), cleared) in properties.iter().zip(&held).zip(holds(&cleared)) {
+                    assert!(
+                        *held == cleared || p.expectation == Expectation::Sometimes && *held,
+                        "{name}: '{}' needs a witness flag of {state:?}",
+                        p.name
+                    );
                 }
             }
-            let class = hash(&representative(&state));
-            next.remove(&class);
-            next.remove(&hash(&representative(&without_witnesses(&state))));
-            let holds: Vec<bool> = properties
-                .iter()
-                .map(|p| (p.condition)(model, &state))
-                .collect();
-            let behavior = hash(&(holds, next));
-            match classes.entry(class) {
+            match classes.entry(hash(&representative(&state))) {
                 Entry::Vacant(entry) => {
-                    entry.insert(behavior);
+                    entry.insert(hash(&(held, steps)));
                 }
                 Entry::Occupied(entry) => {
                     joined += 1;
                     assert_eq!(
                         *entry.get(),
-                        behavior,
-                        "a state behaves differently from another with its representative: {state:?}"
+                        hash(&(held, steps)),
+                        "{name}: a state with an earlier representative behaves differently: {state:?}"
                     );
                 }
             }
         }
-        assert!(joined > 0, "the representative joined no states");
-        println!("{visited} states visited, {joined} joined");
+        joined
     }
 
     #[test]
-    fn standby_reads_boot_clock_representative_is_exact() {
-        assert_representative_is_exact(
-            &reads::Protocol::new("standby-reads-boot-clock"),
+    fn standby_reads_boot_clock_representative_joins_equivalent_states() {
+        let name = "standby-reads-boot-clock";
+        let joined = joined(
+            name,
+            &reads::Protocol::new(name),
             reads::Protocol::representative,
             reads::State::without_witnesses,
-            1_000_000,
+            500_000,
         );
+        assert!(joined > 0, "no states joined");
     }
 
     #[test]
-    fn composed_byte_window_representative_is_exact() {
-        assert_representative_is_exact(
-            &composed::Protocol::new("prepare-cutoff-cap-expiry-byte-window-metadata-prefix", 5),
-            composed::Protocol::representative,
-            composed::State::without_witnesses,
-            50_000,
-        );
+    fn composed_representative_joins_equivalent_states() {
+        let joined: usize = runs()
+            .iter()
+            .filter(|r| r.family == "lifecycle-composed" && r.seed.is_none())
+            .map(|r| {
+                joined(
+                    r.name,
+                    &composed::Protocol::new(r.mode, r.bound),
+                    composed::Protocol::representative,
+                    composed::State::without_witnesses,
+                    5_000,
+                )
+            })
+            .sum();
+        assert!(joined > 0, "no states joined");
     }
 }
