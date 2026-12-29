@@ -121,7 +121,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `9f1cb82b1684042143726460ba5147e72fbbb686` | `spiceai-56` |
+| [datafusion](#datafusion) | `35ec36f2a3d8c46c2aca90418cdb39e1c5479e92` | `spiceai-56` |
 | [datafusion-ballista](#datafusion-ballista) | `c53301730e73817108c4520e137100795149b9cb` | `spiceai-56` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `f1e0272ca9dd032dc2f2d4b43430afa4d5691832` | `spiceai-56` |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `cc41b5b779ae7860152c70445419305592bbb892` | `spiceai-56` |
@@ -271,7 +271,7 @@ row here. Its behaviour is covered where the code lives, by
 ## datafusion
 
 Upstream [apache/datafusion](https://github.com/apache/datafusion), branch
-`spiceai-56`, at the merge of spiceai/datafusion#384 over spiceai/datafusion#357, with spiceai/datafusion#386: the Spice patches on the upstream tag
+`spiceai-56`, at the merge of spiceai/datafusion#384 over spiceai/datafusion#357, with spiceai/datafusion#386, #388 and #389: the Spice patches on the upstream tag
 `56.1.0-rc1`. The audit of what happened to each patch in the move is a comment on #357.
 
 Upstream `56.0.0` has the patches of these pull requests, so their rows are dropped:
