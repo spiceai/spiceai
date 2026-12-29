@@ -810,6 +810,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_holds_its_query_slot_until_the_response_is_dropped() {
+        use crate::{
+            dataaccelerator::AcceleratorEngineRegistry, datafusion::builder::DataFusionBuilder,
+            status::RuntimeStatus,
+        };
+        use datafusion::datasource::MemTable;
+        use std::time::Duration;
+        use tokio::runtime::Handle;
+
+        let datafusion = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                Handle::current(),
+            )
+            .max_concurrent_queries(Some(1))
+            .build(),
+        );
+        let semaphore = datafusion
+            .query_admission_semaphore()
+            .expect("the runtime has one query slot");
+        let busy_query = Arc::clone(&semaphore)
+            .try_acquire_owned()
+            .expect("a query occupies the only slot");
+        let table_provider = Arc::new(
+            MemTable::try_new(test_schema(), vec![vec![test_batch(vec![1])]])
+                .expect("build a table for the snapshot"),
+        );
+        let broadcaster = crate::dataupdate::DataUpdateBroadcaster::new();
+        let subscription = open_subscription(
+            &broadcaster,
+            &datafusion,
+            table_provider,
+            TableReference::bare("orders"),
+        );
+        tokio::pin!(subscription);
+        assert!(futures::poll!(subscription.as_mut()).is_pending());
+
+        drop(busy_query);
+        let response = tokio::time::timeout(Duration::from_secs(5), subscription)
+            .await
+            .expect("the snapshot opens once the query releases its slot")
+            .expect("open a subscription");
+        assert_eq!(semaphore.available_permits(), 0);
+
+        drop(response);
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
     async fn test_do_exchange_response_stream_sends_snapshot_before_buffered_update() {
         use arrow_flight::{
             decode::{DecodedPayload, FlightDataDecoder},
