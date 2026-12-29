@@ -2884,20 +2884,24 @@ impl Runtime {
                 // A failed correction leaves its previous definition serving.
                 // A successful correction can bind to the same provider through
                 // another localpod alias, so provider identity cannot decide this.
-                if cause == ReloadCause::Configuration
-                    && let Some(app) = self.dataset_loads.standing(&ds.name)
-                {
-                    self.dataset_loads.stands(
-                        &ds.name,
-                        &app,
-                        self.dataset_loads.is_refused(&ds.name),
-                    );
-                }
+                self.retain_after_failed_correction(&ds.name, cause);
                 // `load_dataset_connector` set the error status for this failure.
                 // Only the hot-reload context it cannot know is added here (#12365).
                 tracing::error!("Unable to update dataset {}: {e}", ds.name);
                 None
             }
+        }
+    }
+
+    /// If a correction stops before unregistering the old table, future
+    /// changes must still follow the definition of that table.
+    fn retain_after_failed_correction(&self, name: &TableReference, cause: ReloadCause) {
+        if cause == ReloadCause::Configuration
+            && let Some(app) = self.dataset_loads.standing(name)
+            && self.df.table_exists(name)
+        {
+            self.dataset_loads
+                .stands(name, &app, self.dataset_loads.is_refused(name));
         }
     }
 
@@ -2929,6 +2933,7 @@ impl Runtime {
                 )
                 .await
             {
+                self.retain_after_failed_correction(&ds.name, cause);
                 return None;
             }
             // The dataset is removed now, so a failed initialization
@@ -2960,6 +2965,7 @@ impl Runtime {
             )
             .await
         {
+            self.retain_after_failed_correction(&ds.name, cause);
             return None;
         }
 
@@ -3967,6 +3973,7 @@ impl Runtime {
             // table serving if the new connector cannot be built.
             if retained.contains(&ds.name) || !init_results.contains_key(&ds.name) {
                 let waiting = if let Some(parent) = localpod_parent(ds)
+                    && self.status.dataset_read_replica(&ds.name).is_none()
                     && !uses_embedding_model(ds, &changed_embeddings)
                     && let Some(previous) = previous_tables.get(&parent)
                     && self.df.table_instance_is_current(previous).await
@@ -3987,6 +3994,11 @@ impl Runtime {
                     self.cancel_snapshot_bootstrap(&ds.name).await;
                 }
                 if let Some((parent, previous)) = waiting {
+                    // A superseded chain can still own its bootstrap while
+                    // its parent is retrying, even after cancellation.
+                    if still_loading.contains(&ds.name) {
+                        self.df.revoke_accelerator_bootstrap(&ds.name);
+                    }
                     // A retrying parent still serves the old registration.
                     // Keep its child serving too, and defer initialization
                     // (which can recreate its files) until the swap.
@@ -4367,25 +4379,31 @@ impl Runtime {
         };
         Box::pin(async move {
             let name = ds.name.clone();
-            {
+            let attempted = {
                 let _done = done.map(CancellationToken::drop_guard);
                 if let LocalpodRegistration::AwaitParent(previous) = registration
                     && (load.is_superseded()
                         || !self.df.table_exists(&TableReference::parse_str(ds.path()))
                         || self.df.table_instance_is_current(&previous).await)
                 {
-                    return;
+                    // A cancelled parent swap leaves this reader in place.
+                    // A new child can still need its own first registration.
+                    drop(load);
+                    drop(bootstrap_status);
+                    false
+                } else {
+                    Arc::clone(&self)
+                        .load_dataset(ds, bootstrap_status, load_semaphore, load)
+                        .await;
+                    true
                 }
-                Arc::clone(&self)
-                    .load_dataset(ds, bootstrap_status, load_semaphore, load)
-                    .await;
-            }
+            };
             // The registration this dataset reads through has just been replaced, so mark its
             // results-cache clock again, as `update_dataset` does after its swap: a result read
             // from the previous registration after the mark above must not be stored as fresh.
             // For a dataset new to this apply the mark is a no-op; at startup there is no previous
             // registration, so it is skipped.
-            if replaces_registration == ReplacesRegistration::Yes {
+            if attempted && replaces_registration == ReplacesRegistration::Yes {
                 self.invalidate_cached_results_for(&name).await;
             }
             join_all(children).await;
