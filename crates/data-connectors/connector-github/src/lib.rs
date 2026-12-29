@@ -666,12 +666,16 @@ impl Github {
         requested_ref: Option<&str>,
         dataset: &DatasetSpec,
     ) -> DataConnectorResult<Arc<dyn TableProvider>> {
-        let client = self.create_rest_client().context(
-            data_connector_api::UnableToGetReadProviderSnafu {
+        // A files scan requests each file's content (and, with `github_include_commits`,
+        // its commits) separately, so those requests share the authentication context's
+        // request limit with its other datasets.
+        let client = self
+            .create_rest_client()
+            .context(data_connector_api::UnableToGetReadProviderSnafu {
                 dataconnector: "github".to_string(),
                 connector_component: ConnectorComponent::from(dataset),
-            },
-        )?;
+            })?
+            .with_semaphore(Arc::clone(&self.semaphore));
 
         let include = match self.params.get("include").expose().ok() {
             Some(pattern) => Some(parse_globs(&ConnectorComponent::from(dataset), pattern)?),
@@ -686,6 +690,7 @@ impl Github {
         Ok(Arc::new(
             GithubFilesTableProvider::new(
                 client,
+                &dataset.name.to_string(),
                 owner,
                 repo,
                 requested_ref,

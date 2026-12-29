@@ -15,7 +15,7 @@ limitations under the License.
 */
 use async_trait::async_trait;
 use chrono::DateTime;
-use futures::future;
+use futures::{StreamExt, future};
 use globset::GlobSet;
 use serde_json::Value;
 use snafu::{ResultExt, Snafu};
@@ -26,22 +26,26 @@ use arrow::{
     datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit},
 };
 use connector_graphql::graphql;
-use data_components::arrow::write::MemTable;
 use data_components::rate_limit::RateLimiter;
 use datafusion::{
     catalog::Session,
     datasource::{TableProvider, TableType},
     error::DataFusionError,
     execution::{
-        SendableRecordBatchStream,
+        SendableRecordBatchStream, TaskContext,
         memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation},
     },
     logical_expr::{Expr, Operator, TableProviderFilterPushDown},
-    physical_plan::{ExecutionPlan, stream::RecordBatchStreamAdapter},
+    physical_plan::{
+        ExecutionPlan,
+        stream::RecordBatchStreamAdapter,
+        streaming::{PartitionStream, StreamingTableExec},
+    },
     scalar::ScalarValue,
 };
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use token_provider::TokenProvider;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use util::ExponentialBackoff;
 use util::fibonacci_backoff::{Backoff, FibonacciBackoffBuilder};
 
@@ -94,6 +98,7 @@ impl Error {
 #[derive(Debug)]
 pub struct GithubFilesTableProvider {
     client: GithubRestClient,
+    dataset_name: Arc<str>,
     owner: Arc<str>,
     repo: Arc<str>,
     requested_ref: Option<Arc<str>>,
@@ -111,8 +116,10 @@ pub struct GithubRef {
 }
 
 impl GithubFilesTableProvider {
+    #[expect(clippy::too_many_arguments)]
     pub async fn new(
         client: GithubRestClient,
+        dataset_name: &str,
         owner: &str,
         repo: &str,
         requested_ref: Option<&str>,
@@ -169,19 +176,12 @@ impl GithubFilesTableProvider {
         let schema = Arc::new(Schema::new(fields));
 
         if let Some(effective_ref) = requested_ref.or(default_ref.as_deref()) {
-            // ensure configuration is correct when GitHub is currently reachable
+            // Ensure the ref resolves when GitHub is currently reachable. Only the tree is
+            // read: file contents and commit metadata are read when the table is scanned.
             if let Err(err) = client
-                .fetch_files(
-                    owner,
-                    repo,
-                    effective_ref,
-                    Some(1),
-                    None,
-                    fetch_content,
-                    include_commits,
-                    Arc::clone(&schema),
-                )
+                .fetch_git_tree(owner, repo, effective_ref)
                 .await
+                .context(GithubApiSnafu)
             {
                 if err.is_transient() {
                     tracing::warn!(
@@ -195,6 +195,7 @@ impl GithubFilesTableProvider {
 
         Ok(Self {
             client,
+            dataset_name: dataset_name.into(),
             owner: owner.into(),
             repo: repo.into(),
             requested_ref: requested_ref.map(Arc::from),
@@ -311,7 +312,7 @@ impl TableProvider for GithubFilesTableProvider {
 
     async fn scan(
         &self,
-        state: &dyn Session,
+        _state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
@@ -329,23 +330,394 @@ impl TableProvider for GithubFilesTableProvider {
                 .map_err(|e| DataFusionError::External(Box::new(e)))?
         };
 
-        let res: Vec<RecordBatch> = self
+        // A column the query does not read is filled with nulls instead of being fetched:
+        // the projection below drops it.
+        let projected = |name: &str| {
+            projection.is_none_or(|indices| {
+                indices
+                    .iter()
+                    .any(|&index| self.schema.field(index).name() == name)
+            })
+        };
+
+        let files = Arc::new(GithubFilesPartition {
+            scan: Arc::new(GithubFilesScan {
+                client: self.client.clone(),
+                dataset_name: Arc::clone(&self.dataset_name),
+                owner: Arc::clone(&self.owner),
+                repo: Arc::clone(&self.repo),
+                git_ref: requested_ref.into(),
+                include: self.include.clone(),
+                // Every filter this provider receives is an exact `ref` predicate, so the
+                // first `limit` files of the tree are the first `limit` rows.
+                limit,
+                content: match (self.fetch_content, projected("content")) {
+                    (false, _) => ContentColumn::Absent,
+                    (true, false) => ContentColumn::Unread,
+                    (true, true) => ContentColumn::Download,
+                },
+                include_commits: self.include_commits,
+                fetch_commits: self.include_commits
+                    && (projected("created_at") || projected("updated_at")),
+                schema: Arc::clone(&self.schema),
+            }),
+        });
+
+        Ok(Arc::new(StreamingTableExec::try_new(
+            Arc::clone(&self.schema),
+            vec![files as Arc<dyn PartitionStream>],
+            projection,
+            Vec::new(),
+            false,
+            limit,
+        )?))
+    }
+}
+
+/// Whether a scan of GitHub files has a `content` column, and whether it is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentColumn {
+    /// The table has no `content` column.
+    Absent,
+    /// The table has a `content` column the query does not read: it is left null.
+    Unread,
+    /// The table has a `content` column the query reads: each file is downloaded.
+    Download,
+}
+
+/// The most files one batch of a GitHub files scan holds.
+const FILES_PER_BATCH: usize = 1024;
+
+/// The most file content, by the sizes the tree declares, one batch of a GitHub files
+/// scan downloads, unless a single file is larger. What is downloaded is charged to the
+/// query memory pool as it arrives, whatever size the tree declared.
+const CONTENT_BYTES_PER_BATCH: u64 = 16 * 1024 * 1024;
+
+/// One scan of the files of a GitHub repository at one ref.
+#[derive(Debug)]
+struct GithubFilesScan {
+    client: GithubRestClient,
+    dataset_name: Arc<str>,
+    owner: Arc<str>,
+    repo: Arc<str>,
+    git_ref: Arc<str>,
+    include: Option<Arc<GlobSet>>,
+    limit: Option<usize>,
+    content: ContentColumn,
+    include_commits: bool,
+    fetch_commits: bool,
+    schema: SchemaRef,
+}
+
+/// The files of a scan, read as a stream of bounded batches: each batch's downloaded
+/// content is charged to the query memory pool until the next batch is asked for, so
+/// a repository is never held whole by the scan.
+#[derive(Debug)]
+struct GithubFilesPartition {
+    scan: Arc<GithubFilesScan>,
+}
+
+impl PartitionStream for GithubFilesPartition {
+    fn schema(&self) -> &SchemaRef {
+        &self.scan.schema
+    }
+
+    fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let scan = Arc::clone(&self.scan);
+        let reservation = MemoryConsumer::new(format!(
+            "GitHub file contents of {}/{}",
+            scan.owner, scan.repo
+        ))
+        .register(ctx.memory_pool());
+        let state = FilesStreamState {
+            scan,
+            files: None,
+            next: 0,
+            reservation,
+        };
+
+        let stream = futures::stream::try_unfold(state, |mut state| async move {
+            // The previous batch has been handed on, so its charge is returned.
+            state.reservation.free();
+
+            if state.files.is_none() {
+                state.files = Some(state.scan.list_files().await?);
+            }
+            let Some(files) = state.files.as_deref() else {
+                return Ok(None);
+            };
+            let Some(remaining) = files.get(state.next..).filter(|rest| !rest.is_empty()) else {
+                return Ok(None);
+            };
+
+            let len = batch_len(remaining, state.scan.content == ContentColumn::Download);
+            let batch = state
+                .scan
+                .build_batch(&remaining[..len], &state.reservation)
+                .await?;
+            state.next += len;
+            Ok::<_, DataFusionError>(Some((batch, state)))
+        });
+
+        Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.scan.schema),
+            stream,
+        ))
+    }
+}
+
+struct FilesStreamState {
+    scan: Arc<GithubFilesScan>,
+    /// The files to read, once the tree has been listed.
+    files: Option<Vec<GitTreeNode>>,
+    /// The index in `files` of the first file of the next batch.
+    next: usize,
+    /// The charge for the batch last returned.
+    reservation: MemoryReservation,
+}
+
+/// How many of `files`, at least one, go in the next batch: up to [`FILES_PER_BATCH`],
+/// and, when their content is downloaded, up to [`CONTENT_BYTES_PER_BATCH`] of it.
+fn batch_len(files: &[GitTreeNode], download_content: bool) -> usize {
+    let mut len = 0;
+    let mut bytes: u64 = 0;
+    for file in files.iter().take(FILES_PER_BATCH) {
+        if download_content {
+            let size = file
+                .size
+                .and_then(|size| u64::try_from(size).ok())
+                .unwrap_or(0);
+            bytes = bytes.saturating_add(size);
+            if len > 0 && bytes > CONTENT_BYTES_PER_BATCH {
+                break;
+            }
+        }
+        len += 1;
+    }
+    len
+}
+
+impl GithubFilesScan {
+    /// The blobs of the tree at the scan's ref that the `include` patterns select, up to
+    /// the scan's limit.
+    async fn list_files(&self) -> datafusion::error::Result<Vec<GitTreeNode>> {
+        tracing::debug!(
+            owner = %self.owner,
+            repo = %self.repo,
+            ref_name = %self.git_ref,
+            "Fetching GitHub files"
+        );
+
+        let git_tree = self
             .client
-            .fetch_files(
-                &self.owner,
-                &self.repo,
-                &requested_ref,
-                None,
-                self.include.clone(),
-                self.fetch_content,
-                self.include_commits,
-                Arc::clone(&self.schema),
-            )
+            .fetch_git_tree(&self.owner, &self.repo, &self.git_ref)
             .await
-            .boxed()
             .map_err(DataFusionError::External)?;
-        let table = MemTable::try_new(Arc::clone(&self.schema), vec![res])?;
-        table.scan(state, projection, filters, limit).await
+
+        let mut files: Vec<GitTreeNode> = git_tree
+            .tree
+            .into_iter()
+            .filter(|node| node.node_type == "blob")
+            .filter(|node| {
+                self.include
+                    .as_ref()
+                    .is_none_or(|pattern| pattern.is_match(&node.path))
+            })
+            .collect();
+
+        if let Some(limit) = self.limit {
+            files.truncate(limit);
+        }
+
+        Ok(files)
+    }
+
+    /// The rows of `files`, with each file's downloaded content charged to
+    /// `reservation`, which keeps the charge for the content the batch holds.
+    async fn build_batch(
+        &self,
+        files: &[GitTreeNode],
+        reservation: &MemoryReservation,
+    ) -> datafusion::error::Result<RecordBatch> {
+        let owner = self.owner.as_ref();
+        let repo = self.repo.as_ref();
+        let tree_sha = self.git_ref.as_ref();
+
+        let mut ref_builder = StringBuilder::new();
+        let mut name_builder = StringBuilder::new();
+        let mut path_builder = StringBuilder::new();
+        let mut size_builder = Int64Builder::new();
+        let mut sha_builder = StringBuilder::new();
+        let mut mode_builder = StringBuilder::new();
+        let mut url_builder = StringBuilder::new();
+        let mut download_url_builder = StringBuilder::new();
+
+        for node in files {
+            ref_builder.append_value(tree_sha);
+            name_builder.append_value(extract_name_from_path(&node.path).unwrap_or_default());
+            path_builder.append_value(&node.path);
+            size_builder.append_value(node.size.unwrap_or(0));
+            sha_builder.append_value(&node.sha);
+            mode_builder.append_value(&node.mode);
+            match &node.url {
+                Some(url) => url_builder.append_value(url),
+                None => url_builder.append_null(),
+            }
+            download_url_builder.append_value(get_download_url(owner, repo, tree_sha, &node.path));
+        }
+
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(ref_builder.finish()),
+            Arc::new(name_builder.finish()),
+            Arc::new(path_builder.finish()),
+            Arc::new(size_builder.finish()),
+            Arc::new(sha_builder.finish()),
+            Arc::new(mode_builder.finish()),
+            Arc::new(url_builder.finish()),
+            Arc::new(download_url_builder.finish()),
+        ];
+
+        if self.include_commits {
+            let (created_at, updated_at) = self.commit_columns(files).await;
+            columns.push(Arc::new(created_at));
+            columns.push(Arc::new(updated_at));
+        }
+
+        match self.content {
+            ContentColumn::Absent => {}
+            ContentColumn::Unread => {
+                let mut content_builder = StringBuilder::new();
+                content_builder.append_nulls(files.len());
+                columns.push(Arc::new(content_builder.finish()));
+            }
+            ContentColumn::Download => {
+                columns.push(Arc::new(self.content_column(files, reservation).await?));
+            }
+        }
+
+        push_identity_columns(&mut columns, owner, Some(repo), files.len());
+
+        Ok(RecordBatch::try_new(Arc::clone(&self.schema), columns)?)
+    }
+
+    /// The `created_at` and `updated_at` columns of `files`: null for every file when the
+    /// query reads neither, and for a file whose commits cannot be read.
+    async fn commit_columns(
+        &self,
+        files: &[GitTreeNode],
+    ) -> (
+        arrow::array::TimestampMillisecondArray,
+        arrow::array::TimestampMillisecondArray,
+    ) {
+        let mut created_at_builder = TimestampMillisecondBuilder::with_capacity(files.len());
+        let mut updated_at_builder = TimestampMillisecondBuilder::with_capacity(files.len());
+
+        if !self.fetch_commits {
+            created_at_builder.append_nulls(files.len());
+            updated_at_builder.append_nulls(files.len());
+            return (created_at_builder.finish(), updated_at_builder.finish());
+        }
+
+        // `buffered` keeps the files' order; the client's request limit bounds how many
+        // of these are in flight at once.
+        let results: Vec<_> = futures::stream::iter(files)
+            .map(|node| {
+                self.client
+                    .fetch_file_commits(&self.owner, &self.repo, &self.git_ref, &node.path)
+            })
+            .buffered(NUM_FILE_CONTENT_DOWNLOAD_WORKERS)
+            .collect()
+            .await;
+
+        for result in results {
+            let commits = result.unwrap_or_default();
+            // The first commit is the most recent (updated_at), the last the oldest
+            // (created_at).
+            let timestamp = |commit: Option<&GitCommit>| {
+                commit.and_then(|commit| {
+                    DateTime::parse_from_rfc3339(&commit.commit.author.date)
+                        .ok()
+                        .as_ref()
+                        .map(DateTime::timestamp_millis)
+                })
+            };
+            updated_at_builder.append_option(timestamp(commits.first()));
+            created_at_builder.append_option(timestamp(commits.last()));
+        }
+
+        (created_at_builder.finish(), updated_at_builder.finish())
+    }
+
+    /// The `content` column of `files`, each file downloaded and charged to the query
+    /// memory pool as it arrives. A file that cannot be downloaded is null, with a
+    /// warning; content the pool cannot hold fails the scan, since a null would read as
+    /// a file that has no content.
+    async fn content_column(
+        &self,
+        files: &[GitTreeNode],
+        reservation: &MemoryReservation,
+    ) -> datafusion::error::Result<arrow::array::StringArray> {
+        let owner = self.owner.as_ref();
+        let repo = self.repo.as_ref();
+        let tree_sha = self.git_ref.as_ref();
+
+        // Each download holds its own charge until the column is built from it.
+        let results: Vec<_> = futures::stream::iter(files)
+            .map(|node| {
+                self.client.fetch_file_content(
+                    owner,
+                    repo,
+                    tree_sha,
+                    &node.path,
+                    reservation.new_empty(),
+                    &self.dataset_name,
+                )
+            })
+            .buffered(NUM_FILE_CONTENT_DOWNLOAD_WORKERS)
+            .collect()
+            .await;
+
+        let mut contents = Vec::with_capacity(files.len());
+        for (node, result) in files.iter().zip(results) {
+            match result {
+                Ok(downloaded) => contents.push(Some(downloaded)),
+                Err(err) => match err.downcast::<DataFusionError>() {
+                    Ok(memory_refusal) => return Err(*memory_refusal),
+                    Err(err) => {
+                        tracing::warn!(
+                            "Failed to download file content for GitHub repository {owner}/{repo} path {} at ref `{tree_sha}`: {} The 'content' column will be null for this row.",
+                            node.path,
+                            err
+                        );
+                        contents.push(None);
+                    }
+                },
+            }
+        }
+
+        // The column is a copy of the downloaded content, so it is charged before it is
+        // built, and the downloads' own charges are returned once they are released.
+        let content_bytes = contents
+            .iter()
+            .flatten()
+            .map(|(content, _)| content.len())
+            .fold(0usize, usize::saturating_add);
+        reservation.try_grow(content_bytes).map_err(|source| {
+            DataFusionError::ResourcesExhausted(format!(
+                "Failed to read the content of {} files at ref `{tree_sha}` of GitHub repository '{owner}/{repo}' for dataset '{}': holding them would pass the query memory limit: {source}. Raise `runtime.query.memory_limit`, or select fewer files with the `include` parameter. See: https://spiceai.org/docs/reference/memory",
+                files.len(),
+                self.dataset_name,
+            ))
+        })?;
+
+        let mut content_builder = StringBuilder::with_capacity(files.len(), content_bytes);
+        for downloaded in contents {
+            match downloaded {
+                Some((content, _charge)) => content_builder.append_value(content),
+                None => content_builder.append_null(),
+            }
+        }
+        Ok(content_builder.finish())
     }
 }
 
@@ -354,6 +726,9 @@ pub struct GithubRestClient {
     client: reqwest::Client,
     token: Option<Arc<dyn TokenProvider>>,
     rate_limiter: Arc<dyn RateLimiter>,
+    /// Bounds the requests a scan fans out per file (content and commit metadata) to the
+    /// authentication context's `max_concurrent_requests`.
+    semaphore: Option<Arc<Semaphore>>,
 }
 
 impl std::fmt::Debug for GithubRestClient {
@@ -688,201 +1063,27 @@ impl GithubRestClient {
             client,
             token,
             rate_limiter,
+            semaphore: None,
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
-    #[expect(clippy::missing_panics_doc)]
-    #[expect(clippy::expect_used)]
-    pub async fn fetch_files(
+    /// Holds the requests made for each file of a scan to the permits of `semaphore`,
+    /// the request limit shared by every dataset of the authentication context.
+    #[must_use]
+    pub fn with_semaphore(mut self, semaphore: Arc<Semaphore>) -> Self {
+        self.semaphore = Some(semaphore);
+        self
+    }
+
+    /// A permit of the client's request limit, held while one file's request and its
+    /// response body are read.
+    async fn acquire_request_permit(
         &self,
-        owner: &str,
-        repo: &str,
-        tree_sha: &str,
-        limit: Option<usize>,
-        include_pattern: Option<Arc<GlobSet>>,
-        fetch_content: bool,
-        include_commits: bool,
-        schema: SchemaRef,
-    ) -> Result<Vec<RecordBatch>> {
-        tracing::debug!(owner, repo, ref_name = tree_sha, "Fetching GitHub files");
-
-        let git_tree = self
-            .fetch_git_tree(owner, repo, tree_sha)
-            .await
-            .context(GithubApiSnafu)?;
-
-        let mut tree: Vec<GitTreeNode> = git_tree
-            .tree
-            .into_iter()
-            .filter(|node| node.node_type == "blob")
-            .collect();
-
-        if let Some(pattern) = include_pattern.as_ref() {
-            tree.retain(|node| pattern.is_match(&node.path));
+    ) -> Result<Option<SemaphorePermit<'_>>, Box<dyn std::error::Error + Send + Sync>> {
+        match &self.semaphore {
+            Some(semaphore) => Ok(Some(semaphore.acquire().await?)),
+            None => Ok(None),
         }
-
-        if let Some(limit) = limit {
-            tree.truncate(limit);
-        }
-
-        let mut ref_builder = StringBuilder::new();
-        let mut name_builder = StringBuilder::new();
-        let mut path_builder = StringBuilder::new();
-        let mut size_builder = Int64Builder::new();
-        let mut sha_builder = StringBuilder::new();
-        let mut mode_builder = StringBuilder::new();
-        let mut url_builder = StringBuilder::new();
-        let mut download_url_builder = StringBuilder::new();
-        let mut created_at_builder = if include_commits {
-            Some(TimestampMillisecondBuilder::new())
-        } else {
-            None
-        };
-        let mut updated_at_builder = if include_commits {
-            Some(TimestampMillisecondBuilder::new())
-        } else {
-            None
-        };
-
-        // Process files in chunks, fetching commit information if requested
-        for chunk in tree.chunks(NUM_FILE_CONTENT_DOWNLOAD_WORKERS) {
-            // Fetch commits in parallel for this chunk if requested
-            let commits_results = if include_commits {
-                let commit_fetch_futures = chunk
-                    .iter()
-                    .map(|node| self.fetch_file_commits(owner, repo, tree_sha, &node.path))
-                    .collect::<Vec<_>>();
-                Some(future::join_all(commit_fetch_futures).await)
-            } else {
-                None
-            };
-
-            // Build record batch fields for this chunk
-            for (idx, node) in chunk.iter().enumerate() {
-                // Add basic file information (shared between both code paths)
-                ref_builder.append_value(tree_sha);
-                name_builder.append_value(extract_name_from_path(&node.path).unwrap_or_default());
-                path_builder.append_value(&node.path);
-                size_builder.append_value(node.size.unwrap_or(0));
-                sha_builder.append_value(&node.sha);
-                mode_builder.append_value(&node.mode);
-                match &node.url {
-                    Some(url) => url_builder.append_value(url),
-                    None => url_builder.append_null(),
-                }
-                download_url_builder
-                    .append_value(get_download_url(owner, repo, tree_sha, &node.path));
-
-                // Add timestamps from commits if we fetched them
-                if let Some(ref results) = commits_results {
-                    match &results[idx] {
-                        Ok(commits) if !commits.is_empty() => {
-                            // First commit is the most recent (updated_at)
-                            if let Ok(dt) =
-                                DateTime::parse_from_rfc3339(&commits[0].commit.author.date)
-                            {
-                                updated_at_builder
-                                .as_mut()
-                                .expect("updated_at_builder should exist when include_commits is true")
-                                .append_value(dt.timestamp_millis());
-                            } else {
-                                updated_at_builder.as_mut().expect("updated_at_builder should exist when include_commits is true").append_null();
-                            }
-
-                            // Last commit is the oldest (created_at)
-                            let last_commit = commits
-                                .last()
-                                .expect("commits should not be empty based on match guard");
-                            if let Ok(dt) =
-                                DateTime::parse_from_rfc3339(&last_commit.commit.author.date)
-                            {
-                                created_at_builder
-                                .as_mut()
-                                .expect("created_at_builder should exist when include_commits is true")
-                                .append_value(dt.timestamp_millis());
-                            } else {
-                                created_at_builder.as_mut().expect("created_at_builder should exist when include_commits is true").append_null();
-                            }
-                        }
-                        _ => {
-                            created_at_builder
-                                .as_mut()
-                                .expect(
-                                    "created_at_builder should exist when include_commits is true",
-                                )
-                                .append_null();
-                            updated_at_builder
-                                .as_mut()
-                                .expect(
-                                    "updated_at_builder should exist when include_commits is true",
-                                )
-                                .append_null();
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut columns: Vec<ArrayRef> = vec![
-            Arc::new(ref_builder.finish()),
-            Arc::new(name_builder.finish()),
-            Arc::new(path_builder.finish()),
-            Arc::new(size_builder.finish()),
-            Arc::new(sha_builder.finish()),
-            Arc::new(mode_builder.finish()),
-            Arc::new(url_builder.finish()),
-            Arc::new(download_url_builder.finish()),
-        ];
-
-        if include_commits {
-            columns.push(Arc::new(
-                created_at_builder
-                    .expect("created_at_builder should exist when include_commits is true")
-                    .finish(),
-            ));
-            columns.push(Arc::new(
-                updated_at_builder
-                    .expect("updated_at_builder should exist when include_commits is true")
-                    .finish(),
-            ));
-        }
-
-        if fetch_content {
-            let mut content_builder = StringBuilder::new();
-
-            // download content in parallel using chunks to avoid lifetime issues
-            for chunk in tree.chunks(NUM_FILE_CONTENT_DOWNLOAD_WORKERS) {
-                let download_futures: Vec<_> = chunk
-                    .iter()
-                    .map(|node| self.fetch_file_content(owner, repo, tree_sha, &node.path))
-                    .collect();
-
-                let results = future::join_all(download_futures).await;
-
-                for (node, res) in chunk.iter().zip(results) {
-                    match res {
-                        Ok(content) => content_builder.append_value(content),
-                        Err(err) => {
-                            tracing::warn!(
-                                "Failed to download file content for GitHub repository {owner}/{repo} path {} at ref `{tree_sha}`: {} The 'content' column will be null for this row.",
-                                node.path,
-                                err
-                            );
-                            content_builder.append_null();
-                        }
-                    }
-                }
-            }
-            columns.push(Arc::new(content_builder.finish()));
-        }
-
-        push_identity_columns(&mut columns, owner, Some(repo), tree.len());
-
-        let record_batch = RecordBatch::try_new(Arc::clone(&schema), columns)
-            .context(UnableToConstructRecordBatchSnafu)?;
-
-        Ok(vec![record_batch])
     }
 
     async fn fetch_git_tree(
@@ -1264,13 +1465,19 @@ impl GithubRestClient {
         Ok(refs)
     }
 
+    /// The content of the file at `path`, charged to `reservation` as it arrives; the
+    /// reservation keeps the charge for the returned text. Content the query memory pool
+    /// cannot hold is refused with a [`DataFusionError::ResourcesExhausted`].
     async fn fetch_file_content(
         &self,
         owner: &str,
         repo: &str,
         tree_sha: &str,
         path: &str,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        reservation: MemoryReservation,
+        dataset_name: &str,
+    ) -> Result<(String, MemoryReservation), Box<dyn std::error::Error + Send + Sync>> {
+        let _permit = self.acquire_request_permit().await?;
         self.rate_limiter.check_rate_limit().await?;
 
         let download_url = get_download_url(owner, repo, tree_sha, path);
@@ -1298,8 +1505,32 @@ impl GithubRestClient {
         rate_limiter.update_from_headers(response.headers()).await;
 
         if response.status().is_success() {
-            let content = response.text().await?;
-            Ok(content)
+            let memory_refusal = |source: http_body_limit::Error| {
+                Box::new(DataFusionError::ResourcesExhausted(format!(
+                    "Failed to read the content of `{path}` at ref `{tree_sha}` of GitHub \
+                     repository '{owner}/{repo}' for dataset '{dataset_name}': {source}. Raise \
+                     `runtime.query.memory_limit`, or leave the file out with the `include` \
+                     parameter. See: https://spiceai.org/docs/reference/memory"
+                ))) as Box<dyn std::error::Error + Send + Sync>
+            };
+            let read_failure = |source: http_body_limit::Error| match source {
+                source @ http_body_limit::Error::MemoryLimit { .. } => memory_refusal(source),
+                other => Box::new(other) as Box<dyn std::error::Error + Send + Sync>,
+            };
+
+            // The body is charged as it arrives, then the text decoded from it; once the
+            // body is released, the charge is what the text holds.
+            let response =
+                http_body_limit::buffer(response, http_body_limit::Limit::Reserve(&reservation))
+                    .await
+                    .map_err(read_failure)?;
+            let content = http_body_limit::text(response, &reservation)
+                .await
+                .map_err(read_failure)?;
+            reservation
+                .try_resize(content.capacity())
+                .map_err(|source| memory_refusal(http_body_limit::Error::MemoryLimit { source }))?;
+            Ok((content, reservation))
         } else {
             let (response_headers, response_status, response_json, detail) =
                 read_github_error_response(response).await;
@@ -1331,6 +1562,7 @@ impl GithubRestClient {
         tree_sha: &str,
         path: &str,
     ) -> Result<Vec<GitCommit>, Box<dyn std::error::Error + Send + Sync>> {
+        let _permit = self.acquire_request_permit().await?;
         self.rate_limiter.check_rate_limit().await?;
 
         let endpoint = format!(
