@@ -2454,6 +2454,18 @@ mod tests {
         temp: &tempfile::TempDir,
         ctx: &SessionContext,
     ) -> (CayenneTableProvider, Arc<CayenneContext>, Arc<Schema>) {
+        let config = VortexConfig {
+            memory_mode,
+            ..VortexConfig::default()
+        };
+        seeded_publication_table_with(config, temp, ctx).await
+    }
+
+    async fn seeded_publication_table_with(
+        config: VortexConfig,
+        temp: &tempfile::TempDir,
+        ctx: &SessionContext,
+    ) -> (CayenneTableProvider, Arc<CayenneContext>, Arc<Schema>) {
         let metadata_dir = temp.path().join("metadata");
         std::fs::create_dir_all(&metadata_dir).expect("metadata dir");
         let catalog = Arc::new(
@@ -2465,10 +2477,6 @@ mod tests {
             Field::new("id", DataType::Int64, false),
             Field::new("value", DataType::Int64, false),
         ]));
-        let config = VortexConfig {
-            memory_mode,
-            ..VortexConfig::default()
-        };
         let context = CayenneContext::new(&config, ctx.runtime_env(), "published_with_rows");
         let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
             .with_context(Arc::clone(&context))
@@ -2625,5 +2633,72 @@ mod tests {
                 "{case}: the write did not commit"
             );
         }
+    }
+
+    /// An append written to data files that a participant rejects leaves nothing for
+    /// recovery to roll forward: the next write shows its own rows and none of the
+    /// rejected ones.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_staged_append_a_participant_rejects_is_not_recovered_by_the_next_write() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let ctx = SessionContext::new();
+        // No inline tier, so every append is staged as data files.
+        let config = VortexConfig {
+            inline_max_rows: 0,
+            ..VortexConfig::default()
+        };
+        let (provider, context, schema) = seeded_publication_table_with(config, &temp, &ctx).await;
+        let seen = Arc::new(parking_lot::Mutex::new(Seen::default()));
+        let attached = provider
+            .publication_slot()
+            .attach(vec![Arc::new(Watching {
+                table: provider.clone_for_write(),
+                memory_mode: false,
+                cannot_prepare: true,
+                seen,
+            })
+                as Arc<dyn data_publication_api::PublicationParticipant>])
+            .expect("an idle slot accepts the write's participants");
+        let sink = CayenneDataSink::new(
+            provider.clone_for_write(),
+            InsertOp::Append,
+            Arc::clone(&schema),
+            Arc::clone(&context),
+        );
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter([Ok(keyed_batch(&schema, &[(3, 30), (4, 40), (5, 50)]))]),
+        ));
+        let error = sink
+            .write_all(stream, &refresh_write_context(&ctx))
+            .await
+            .expect_err("the participant fails the write");
+        assert!(
+            error.to_string().contains(
+                "Failed to finalize index 'watching' after writing: the index cannot flush."
+            ),
+            "{error}"
+        );
+        drop(attached);
+        assert_eq!(
+            keyed_rows(&ctx, &provider).await,
+            [(1, 10), (2, 20)],
+            "the rejected write did not commit"
+        );
+
+        append_rows(
+            &provider,
+            &context,
+            &schema,
+            &ctx,
+            vec![keyed_batch(&schema, &[(6, 60)])],
+        )
+        .await
+        .expect("the next append");
+        assert_eq!(
+            keyed_rows(&ctx, &provider).await,
+            [(1, 10), (2, 20), (6, 60)],
+            "the next write shows its rows and none of the rejected write"
+        );
     }
 }

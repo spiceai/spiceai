@@ -348,6 +348,13 @@ impl CayenneStagedAppend {
         // bucket (acquiring the visibility lock + listing fence) is the one that
         // grows: publishes serialize across the table, so a high lock-wait vs a
         // high move/commit distinguishes lock-bound from work-bound finalization.
+        // Before the WAL: recovery rolls a staged append forward once its WAL is
+        // written, so a participant that cannot prepare fails the write while
+        // nothing names its files. Also before the locks: the slow part of the
+        // index's commit must not hold readers or this table's other writers
+        // back. Dropped, and so abandoned, if a step below fails.
+        let publication = super::publication::prepare(self.table.publication_slot()).await?;
+
         let wal_start = Instant::now();
         self.write_wal().await?;
         record_cayenne_write_phase(self.table.table_name(), "publish_wal_write", wal_start);
@@ -363,10 +370,6 @@ impl CayenneStagedAppend {
         };
 
         let lookup_runs = self.stage_lookup_runs().await?;
-        // Before the locks: the slow part of the index's commit must not hold
-        // readers or this table's other writers back. Dropped, and so abandoned,
-        // if the move below fails.
-        let publication = super::publication::prepare(self.table.publication_slot()).await?;
 
         let lock_start = Instant::now();
         let visibility_guard = self.table.visibility_lock_arc().lock_owned().await;
