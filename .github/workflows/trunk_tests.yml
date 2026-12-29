@@ -22,11 +22,10 @@ name: Trunk tests
 # - the DuckDB scripts again on each older DuckDB release;
 # - test/spicescript/live, against real providers.
 #
-# It also runs the checks that are not required to merge, which neither pull requests nor
+# It also runs test suites that are not required to merge, which neither pull requests nor
 # the merge queue run: the WAL suite (object_store_wal.yml), the chDB lane
-# (correctness_chdb.yml), Elasticsearch (integration_elasticsearch.yml), the Helm chart
-# (helm-lint.yml), and the workflow lockfile and environment checks (verify-lockfile.yml,
-# workflow_environment_check.yml).
+# (correctness_chdb.yml), Elasticsearch (integration_elasticsearch.yml) and the Helm chart
+# (helm-lint.yml).
 #
 # It also checks `spiced` with only its default features (`default-features`),
 # the configuration `make install` builds and no merge-queue job compiles.
@@ -457,24 +456,6 @@ jobs:
     permissions:
       contents: read
 
-  verify-lockfile:
-    name: Workflow lockfile
-    needs: resolve
-    uses: ./.github/workflows/verify-lockfile.yml
-    with:
-      ref: ${{ needs.resolve.outputs.sha }}
-    permissions:
-      contents: read
-
-  workflow-environments:
-    name: Workflow environments
-    needs: resolve
-    uses: ./.github/workflows/workflow_environment_check.yml
-    with:
-      ref: ${{ needs.resolve.outputs.sha }}
-    permissions:
-      contents: read
-
   # The nextest tests that sign-off and the merge queue skip: the SF1
   # result-correctness lanes, which compare Cayenne with standalone DuckDB and
   # SQLite, and the tuning simulation's report. Built from source at the commit
@@ -634,7 +615,7 @@ jobs:
     environment: secret-free
     name: Trunk tests
     if: ${{ !cancelled() }}
-    needs: [resolve, build, spicescript, models, github, github-live, cayenne-object-native, object-store-wal, chdb, elasticsearch, helm-lint, verify-lockfile, workflow-environments, nextest, default-features]
+    needs: [resolve, build, spicescript, models, github, github-live, cayenne-object-native, object-store-wal, chdb, elasticsearch, helm-lint, nextest, default-features]
     runs-on: spiceai-dev-runners
     timeout-minutes: 5
     permissions:

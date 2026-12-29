@@ -13,26 +13,18 @@
 
 name: verify-lockfile
 
-# Runs on each push to trunk, and twice a day from trunk_tests.yml, where a failure
-# counts toward Trunk Health.
 on:
+  pull_request:
+  merge_group:
   push:
     branches:
       - trunk
-  workflow_call:
-    inputs:
-      ref:
-        description: 'The commit to test'
-        required: true
-        type: string
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  # A call runs under its caller's workflow name and ref, so it keys on its own run.
-  group: verify-lockfile-${{ github.ref }}-${{ inputs.ref && github.run_id || github.sha }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -50,16 +42,18 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ inputs.ref }}
           path: checked
           sparse-checkout: .github
+      # The scripts that run. This runner is reused across jobs, so a pull
+      # request from a fork runs the base branch's copies, never its own. The
+      # merge_group run tests a fork's changes to these scripts before it merges.
       - name: Check out the check scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           path: checker
-          ref: ${{ inputs.ref }}
           sparse-checkout: scripts
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && github.event.pull_request.base.sha || '' }}
       # A symlink would make the checks read, and print, a file elsewhere on
       # this runner.
       - name: Refuse symlinks in the files under check

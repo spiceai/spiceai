@@ -1143,15 +1143,20 @@ Required checks in the merge queue (the `trunk` ruleset):
 and a required check nothing reports blocks every pull request instead of
 passing it. Re-enable the workflow before adding it back to `REQUIRED_CHECKS`.
 
-The merge queue runs only required checks, plus two that are not in the ruleset:
-`Trunk Health`, whose purpose is to block merges, and CodeQL
-(`codeql-analysis.yml`), whose results code scanning reads. The other checks that
-are not required run twice a day on trunk, not on pull requests or in the queue:
+The merge queue runs only required checks, plus these, which are not in the ruleset:
+
+- `Trunk Health`, whose purpose is to block merges;
+- CodeQL (`codeql-analysis.yml`), whose results code scanning reads;
+- `verify-lockfile` and `Workflow Environment Check`, which are quick and catch a bad
+  action pin, or a job that bypasses the environments' secret protections, before it
+  reaches trunk. Both also run on pull requests.
+
+The other checks that are not required run twice a day on trunk, not on pull requests
+or in the queue:
 
 - `trunk_tests.yml` calls the WAL suite, the chDB lane, the Cayenne object-native
-  set, the Elasticsearch tests, the Helm lint, the workflow lockfile and
-  environment checks, and the model integration tests. A failure counts toward
-  Trunk Health.
+  set, the Elasticsearch tests, the Helm lint, and the model integration tests. A
+  failure counts toward Trunk Health.
 - `substrait_compliance.yml` has a schedule of its own, so a failure there does not
   count toward Trunk Health.
 
