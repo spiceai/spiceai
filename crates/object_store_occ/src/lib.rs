@@ -26,6 +26,8 @@ limitations under the License.
 //! - [`retry_on_conflict`]: a bounded, jittered compare-and-swap loop.
 //! - [`probe_conditional_writes`]: detects a store that ignores write conditions.
 //! - [`LocalConditionalPut`]: conditional writes for a local directory.
+//! - [`is_transient_object_store_failure`]: tells a store that could not be reached
+//!   from one that refused.
 //! - [`lease`]: which process holds a piece of shared state, when that holder
 //!   counts as gone, and the generation that fences out a former holder.
 //! - [`cleanup`]: the schedule and age rules of state cleanup.
@@ -35,6 +37,7 @@ limitations under the License.
 mod capabilities;
 pub mod cleanup;
 mod conditional;
+mod failure;
 pub mod headlog;
 mod immutable;
 pub mod lease;
@@ -52,6 +55,7 @@ pub use capabilities::{
     probe_conditional_writes_with_error,
 };
 pub use conditional::{ConditionalWriteError, Expected, conditional_put, refused_as_conflict};
+pub use failure::{is_caused_by, is_transient_object_store_failure};
 pub use immutable::put_immutable;
 pub use local_conditional_put::LocalConditionalPut;
 pub use object_store::UpdateVersion;

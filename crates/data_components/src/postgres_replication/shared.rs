@@ -549,6 +549,10 @@ const STREAMING: u8 = 0b100;
 struct AckSlot {
     /// Highest commit LSN durably applied by this member's sink.
     committed: AtomicU64,
+    /// Highest commit LSN of a change this member applied, or 0. [`Self::committed`]
+    /// runs ahead of it over an interval without changes for the member
+    /// ([`AckTable::credit_idle`]).
+    applied: AtomicU64,
     /// Highest commit LSN staged for this member, either in the pump-local eager
     /// coalescer or its mailbox.
     delivered: AtomicU64,
@@ -559,7 +563,7 @@ struct AckSlot {
     /// Highest LSN *durably recorded* in this member's applied-position store, or
     /// 0 when nothing has been recorded for it yet.
     ///
-    /// Set only after a store write succeeds, which is what makes it usable as a
+    /// Set only after a store write is durable, which is what makes it usable as a
     /// durability gate: both committers that write it are either deferral-gated
     /// (`SharedLsnCommitter`, held until the covering checkpoint is durable) or
     /// deferral-refusing (`SnapshotWatermarkCommitter`, so the snapshot's rows are
@@ -568,9 +572,15 @@ struct AckSlot {
     /// the premise [`flush_idle_watermarks`] needs before it may carry the position
     /// forward over an interval that contained nothing to apply.
     ///
-    /// Still within the one 64-byte line this type is aligned to (33 of 64 bytes
-    /// used), so it adds no false sharing.
+    /// Still within the one 64-byte line this type is aligned to, so it adds no
+    /// false sharing.
     recorded: AtomicU64,
+    /// Highest LSN handed to this member's applied-position store, so a position
+    /// at or below it is not written again. It runs ahead of [`Self::recorded`]
+    /// while the record that holds a position with its rows has not committed,
+    /// and falls back to it when the member rejoins, as that record may never
+    /// commit.
+    saved: AtomicU64,
     /// Whether a mid-stream rebuild request is outstanding for this member.
     ///
     /// [`SNAPSHOTTING`] is the *hold*, and two independent things take it: a
@@ -600,9 +610,11 @@ impl AckSlot {
     fn new(at: u64, snapshotting: bool) -> Self {
         Self {
             committed: AtomicU64::new(at),
+            applied: AtomicU64::new(0),
             delivered: AtomicU64::new(at),
             state: AtomicU8::new(LIVE | if snapshotting { SNAPSHOTTING } else { 0 }),
             recorded: AtomicU64::new(0),
+            saved: AtomicU64::new(0),
             pending: AtomicU64::new(0),
             rebuild_pending: AtomicBool::new(false),
         }
@@ -615,9 +627,11 @@ impl AckSlot {
     fn reserved(at: u64) -> Self {
         Self {
             committed: AtomicU64::new(at),
+            applied: AtomicU64::new(0),
             delivered: AtomicU64::new(at),
             state: AtomicU8::new(0),
             recorded: AtomicU64::new(0),
+            saved: AtomicU64::new(0),
             pending: AtomicU64::new(0),
             rebuild_pending: AtomicBool::new(false),
         }
@@ -656,10 +670,21 @@ impl AckSlot {
     }
 
     /// Note that `lsn` is now durably recorded for this member (monotonic). Called
-    /// by the writer after a successful store write, and once at attach for a member
-    /// resuming on a position a previous process recorded.
+    /// by the writer after a successful store write, by a commit whose position is
+    /// in the record of its rows, and once at attach for a member resuming on a
+    /// position a previous process recorded.
     fn note_recorded(&self, lsn: u64) {
+        self.note_saved(lsn);
         advance_monotonic(&self.recorded, lsn);
+    }
+
+    /// The highest position handed to the store; see [`Self::saved`].
+    fn saved(&self) -> u64 {
+        self.saved.load(Ordering::Acquire)
+    }
+
+    fn note_saved(&self, lsn: u64) {
+        advance_monotonic(&self.saved, lsn);
     }
 
     /// The highest position published for recording, 0 if none.
@@ -703,6 +728,7 @@ impl AckSlot {
     /// Advance this member's committed floor (monotonic). Called lock-free from
     /// the consumer commit path via [`SharedLsnCommitter`].
     fn commit(&self, lsn: u64) {
+        advance_monotonic(&self.applied, lsn);
         advance_monotonic(&self.committed, lsn);
     }
 
@@ -748,7 +774,10 @@ struct AckTable {
 impl AckTable {
     /// Register a member (or revive a detached one) in the *held* state. A
     /// rejoining member keeps its held `committed` floor — everything after
-    /// it is about to be replayed.
+    /// it is about to be replayed. Only an interval without changes for the member
+    /// is taken back from the floor while its position is not recorded: the slot is
+    /// not acknowledged past the recorded position, and a floor above it reads as
+    /// changes the slot cannot send any more.
     fn register(&self, key: &MemberKey, snapshotting: bool) {
         let at = self.flush_lsn();
         let held = LIVE | if snapshotting { SNAPSHOTTING } else { 0 };
@@ -758,7 +787,12 @@ impl AckTable {
                 // Rejoin: keep the held `committed` floor, reset `delivered` to
                 // it (everything after is about to be replayed), and drop back
                 // to the held (non-streaming) state.
+                if slot.applied.load(Ordering::Acquire) <= slot.recorded() {
+                    slot.committed
+                        .store(slot.acknowledgeable(), Ordering::Release);
+                }
                 slot.delivered.store(slot.committed(), Ordering::Release);
+                slot.saved.store(slot.recorded(), Ordering::Release);
                 slot.state.store(held, Ordering::Release);
             }
             None => {
@@ -1052,6 +1086,9 @@ struct SharedLsnCommitter {
     /// Writes this commit's position before the source is acknowledged, for an
     /// accelerator that commits it with the data it covers. `None` in tests.
     position: Option<PositionRecorder>,
+    /// Whether [`Self::position`] wrote `flush_to`: the position is recorded
+    /// once this commit runs, which is after the record that holds it.
+    position_saved: Arc<AtomicBool>,
 }
 
 /// A member's applied-position store and the source's write serialization, so a
@@ -1067,6 +1104,9 @@ struct PositionRecorder {
 impl CommitChange for SharedLsnCommitter {
     async fn commit(&self) -> std::result::Result<(), CommitError> {
         self.slot.commit(self.flush_to);
+        if self.position_saved.load(Ordering::Acquire) {
+            self.slot.note_recorded(self.flush_to);
+        }
         // Publish the position alongside the slot ack, never ahead of it, and let
         // the writer persist it. Publishing is an atomic max and a wakeup, so the
         // commit path does no I/O: positions established while a write is in flight
@@ -1107,6 +1147,7 @@ impl CommitChange for SharedLsnCommitter {
         if other.flush_to > self.flush_to {
             self.flush_to = other.flush_to;
             self.source_commit_ts_ms = other.source_commit_ts_ms;
+            self.position_saved = Arc::clone(&other.position_saved);
         }
         true
     }
@@ -1121,9 +1162,11 @@ impl CommitChange for SharedLsnCommitter {
         let recorder = self.position.clone()?;
         let slot = Arc::clone(&self.slot);
         let lsn = self.flush_to;
+        let position_saved = Arc::clone(&self.position_saved);
         Some(Box::pin(async move {
             let _serialized = recorder.lock.lock().await;
-            if lsn <= slot.recorded() {
+            // One saved before is saved again: its record may not have committed.
+            if lsn < slot.saved() {
                 return Ok(());
             }
             recorder
@@ -1132,8 +1175,10 @@ impl CommitChange for SharedLsnCommitter {
                 .await
                 .map_err(|source| CommitError::UnableToCommitChange { source })?;
             // The background writer now skips this position and anything older,
-            // so it cannot overwrite it with an earlier one.
-            slot.note_recorded(lsn);
+            // so it cannot overwrite it with an earlier one. The slot may be
+            // acknowledged up to it only once its record has committed.
+            slot.note_saved(lsn);
+            position_saved.store(true, Ordering::Release);
             Ok(())
         }))
     }
@@ -1356,6 +1401,7 @@ impl PendingPgEnvelope {
         let source_commit_ts_ms = self.rows.source_commit_ts_ms();
         ChangeEnvelope::new_from_rows(
             Box::new(SharedLsnCommitter {
+                position_saved: Arc::new(AtomicBool::new(false)),
                 slot: self.slot,
                 flush_to: self.flush_to,
                 dataset: self.dataset,
@@ -1956,6 +2002,9 @@ struct SharedSource {
     /// Tables whose member detached during this pump's lifetime; a rejoin is
     /// resumed via held-floor replay instead of a snapshot.
     detached: Mutex<HashSet<MemberKey>>,
+    /// Tables whose member detached during its initial snapshot and which are still
+    /// published (see [`Self::unpublish_unfinished_snapshots`]).
+    unfinished_snapshots: Mutex<HashSet<MemberKey>>,
     /// Published tables this source is holding the ack floor for until their
     /// dataset joins, with the instant each hold was installed (see
     /// [`AckTable::reserve`] and [`Self::release_unclaimed_reservations`]).
@@ -1996,6 +2045,7 @@ impl SharedSource {
             slot_created_fresh: AtomicBool::new(false),
             slot_generation: AtomicU64::new(0),
             detached: Mutex::new(HashSet::new()),
+            unfinished_snapshots: Mutex::new(HashSet::new()),
             reservations: Mutex::new(HashMap::new()),
             retention_posture: Mutex::new(None),
             reservations_installed: AtomicBool::new(false),
@@ -2072,7 +2122,7 @@ impl SharedSource {
     /// restarts — a page-worthy, ERROR-level condition) from a self-healing
     /// supersede (an already-closed member being replaced by an incoming
     /// re-subscription, which re-attaches immediately — only WARN).
-    fn detach_member(&self, key: &MemberKey, reason: &str, stalls_slot: bool) {
+    fn detach_member(self: &Arc<Self>, key: &MemberKey, reason: &str, stalls_slot: bool) {
         let removed = lock(&self.members).remove(key);
         // A dataset another instance writes now left on purpose: the new
         // writer resumes the slot at once, so nothing is stalled.
@@ -2085,7 +2135,7 @@ impl SharedSource {
         // over rather than writing it here, which would make a second writer.
         if let Some(member) = &removed
             && let Some(slot) = self.ack.slot(key)
-            && slot.pending() > slot.recorded()
+            && slot.pending() > slot.saved()
         {
             lock(&self.orphaned_positions).push(OrphanedPosition {
                 dataset: member.dataset_name.clone(),
@@ -2132,29 +2182,52 @@ impl SharedSource {
             }
         }
         if was_snapshotting {
-            let params = self.params.clone();
-            let (schema_name, table_name) = key.clone();
-            let slot_name = self.key.slot_name.clone();
+            lock(&self.unfinished_snapshots).insert(key.clone());
+            let source = Arc::clone(self);
             tokio::spawn(async move {
-                let removal =
-                    slot::remove_table_from_publication(&params, &schema_name, &table_name).await;
-                let cause = match removal {
-                    Ok(slot::PublicationRemoval::Removed) => return,
-                    Ok(slot::PublicationRemoval::StillPublished) => {
-                        "the publication includes it through FOR ALL TABLES or FOR TABLES IN \
-                         SCHEMA, which cannot drop a single table"
-                            .to_string()
-                    }
-                    Err(e) => e.to_string(),
-                };
-                tracing::warn!(
-                    table = %format!("{schema_name}.{table_name}"),
-                    slot = %slot_name,
-                    "failed to remove mid-snapshot table from the shared publication; \
-                     re-adding the dataset will resume WITHOUT a fresh snapshot — drop \
-                     the table from the publication manually before re-adding: {cause}"
-                );
+                let _guard = source.setup_lock.lock().await;
+                // The source that replaced a dead one sets members up under its own lock.
+                if !source.dead.load(Ordering::Acquire) {
+                    source.unpublish_unfinished_snapshots().await;
+                }
             });
+        }
+    }
+
+    /// Remove the tables of members that detached during their initial snapshot from
+    /// the publication.
+    ///
+    /// Callers must hold [`Self::setup_lock`]: a removal beside the setup of a member
+    /// that rejoins could take the table out again after the setup added it, and the
+    /// dataset would get no more changes. That setup calls this first, so it adds the
+    /// table again, with a fresh snapshot. A table whose removal fails stays in
+    /// [`Self::unfinished_snapshots`], and its member takes a fresh snapshot too.
+    async fn unpublish_unfinished_snapshots(&self) {
+        let unfinished: Vec<MemberKey> = lock(&self.unfinished_snapshots).iter().cloned().collect();
+        for key in unfinished {
+            let (schema_name, table_name) = &key;
+            let removal =
+                slot::remove_table_from_publication(&self.params, schema_name, table_name).await;
+            let cause = match removal {
+                Ok(slot::PublicationRemoval::Removed) => {
+                    lock(&self.unfinished_snapshots).remove(&key);
+                    continue;
+                }
+                Ok(slot::PublicationRemoval::StillPublished) => {
+                    "the publication includes it through FOR ALL TABLES or FOR TABLES IN \
+                     SCHEMA, which cannot drop a single table"
+                        .to_string()
+                }
+                Err(e) => e.to_string(),
+            };
+            tracing::warn!(
+                table = %format_member(&key),
+                slot = %self.key.slot_name,
+                "failed to remove mid-snapshot table from the shared publication; \
+                 if spiced restarts before the dataset is loaded, the dataset can resume \
+                 WITHOUT a fresh snapshot — drop the table from the publication manually \
+                 before the restart: {cause}"
+            );
         }
     }
 
@@ -2345,7 +2418,7 @@ impl SharedSource {
     }
 
     /// Lazily detach members whose receiving stream has been dropped.
-    fn reap_closed_members(&self) {
+    fn reap_closed_members(self: &Arc<Self>) {
         let closed: Vec<MemberKey> = lock(&self.members)
             .iter()
             .filter(|(_, m)| m.sender.is_closed())
@@ -2565,6 +2638,7 @@ async fn attach_member(
         }
     }
 
+    source.unpublish_unfinished_snapshots().await;
     // Slot + publication DDL (idempotent, retried on transient errors).
     let setup = slot::setup_shared_member(
         &source.params,
@@ -2606,7 +2680,7 @@ async fn attach_member(
         } else {
             super::SourceReadPolicy::WhenHistoryIsMissing
         },
-        table_added: setup.table_added,
+        table_added: setup.table_added || lock(&source.unfinished_snapshots).contains(&member_key),
         slot_created_this_process: !rejoining && source.slot_created_fresh.load(Ordering::Acquire),
     });
     let need_snapshot = creation_cause.is_some();
@@ -2692,6 +2766,7 @@ async fn attach_member(
     // (Membership liveness is marked by `mark_member_attached` below.)
     metrics.set_slot_name(source.key.slot_name.clone());
     source.ack.register(&member_key, snapshotting);
+    lock(&source.unfinished_snapshots).remove(&member_key);
     source.claim_reservation(&member_key);
     let ack_slot = source.ack.slot(&member_key);
 
@@ -3376,7 +3451,7 @@ async fn write_published_positions(source: &Arc<SharedSource>) {
             orphan.write_back_registry.as_ref(),
         )
         .await;
-        if orphan.slot.pending() > orphan.slot.recorded() {
+        if orphan.slot.pending() > orphan.slot.saved() {
             unwritten.push(orphan);
         }
     }
@@ -3404,7 +3479,7 @@ async fn write_one(
     write_back_registry: Option<&Arc<XidRegistry>>,
 ) {
     let pending = slot.pending();
-    if pending == 0 || pending <= slot.recorded() {
+    if pending == 0 || pending <= slot.saved() {
         return;
     }
     match store.save(AppliedLsn { lsn: pending }).await {
@@ -3506,6 +3581,14 @@ async fn drop_slot_if_ephemeral(source: &Arc<SharedSource>) {
     }
 }
 
+/// Finish the pump of `source`, whose [`SharedSource::setup_lock`] the caller holds.
+/// A subscriber that follows sets up a new source under that one's own lock, so
+/// nothing of this one may change the publication afterwards.
+async fn finish_source(source: &Arc<SharedSource>) {
+    source.unpublish_unfinished_snapshots().await;
+    finish_pump(source);
+}
+
 /// Atomically decide whether the pump should exit because every member has
 /// detached. Takes the same `setup_lock` that `attach_member` holds while
 /// registering, so a subscriber can never register on a source that is
@@ -3516,7 +3599,7 @@ async fn try_finish_if_empty(source: &Arc<SharedSource>) -> bool {
     let _guard = source.setup_lock.lock().await;
     source.reap_closed_members();
     if source.live_member_count() == 0 {
-        finish_pump(source);
+        finish_source(source).await;
         true
     } else {
         false
@@ -4271,7 +4354,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
             .await;
         member.sender.close();
     }
-    finish_pump(&source);
+    finish_source(&source).await;
     // A slot left behind by a source that died is the mystery slot this is all meant
     // to prevent, so release it on this path too. The connection is already gone —
     // it lived inside the reconnect loop.
@@ -6952,6 +7035,7 @@ mod tests {
         let slot = Arc::new(AckSlot::new(10, false));
         let notify = Arc::new(Notify::new());
         let make = |flush_to, source_commit_ts_ms| SharedLsnCommitter {
+            position_saved: Arc::new(AtomicBool::new(false)),
             slot: Arc::clone(&slot),
             watermark_notify: Arc::clone(&notify),
             position: None,
@@ -6989,6 +7073,7 @@ mod tests {
         let slot = Arc::new(AckSlot::new(10, false));
         let notify = Arc::new(Notify::new());
         let make = || SharedLsnCommitter {
+            position_saved: Arc::new(AtomicBool::new(false)),
             slot: Arc::clone(&slot),
             watermark_notify: Arc::clone(&notify),
             position: None,
@@ -7022,6 +7107,7 @@ mod tests {
         let slot = Arc::new(AckSlot::new(0, false));
         let notify = Arc::new(Notify::new());
         let mut first = SharedLsnCommitter {
+            position_saved: Arc::new(AtomicBool::new(false)),
             slot: Arc::clone(&slot),
             watermark_notify: Arc::clone(&notify),
             position: None,
@@ -7030,6 +7116,7 @@ mod tests {
             source_commit_ts_ms: Some(5),
         };
         let last = SharedLsnCommitter {
+            position_saved: Arc::new(AtomicBool::new(false)),
             slot,
             watermark_notify: notify,
             position: None,
@@ -7051,6 +7138,7 @@ mod tests {
         ack.seed(10);
         ack.register(&key("a"), false);
         let committer = SharedLsnCommitter {
+            position_saved: Arc::new(AtomicBool::new(false)),
             watermark_notify: Arc::new(Notify::new()),
             position: None,
             slot: ack.slot(&key("a")).expect("slot registered"),
@@ -8735,6 +8823,30 @@ mod tests {
         }
     }
 
+    /// A member that rejoins resumes from its recorded position when nothing but an
+    /// interval without changes for it lies after that. Changes it applied are not
+    /// sent to it again, although their position is not recorded.
+    #[tokio::test]
+    async fn a_rejoin_takes_back_an_unrecorded_idle_interval_only() {
+        let (source, _store) = idle_member_with_fallible_store();
+        let slot = source.ack.slot(&key("t0")).expect("slot");
+        let rejoin = || {
+            source.ack.detach(&key("t0"));
+            source.ack.register(&key("t0"), false);
+            source.ack.promote_ready_members();
+        };
+        source.ack.credit_idle(200);
+        publish_idle_positions(&source);
+        write_published_positions(&source).await;
+        rejoin();
+        assert_eq!((slot.committed(), slot.delivered()), (100, 100));
+
+        source.ack.deliver(&key("t0"), 300);
+        slot.commit(300);
+        rejoin();
+        assert_eq!((slot.committed(), slot.delivered()), (300, 300));
+    }
+
     #[tokio::test]
     async fn idle_ack_advances_after_position_save_succeeds() {
         let (source, store) = idle_member_with_fallible_store();
@@ -8759,6 +8871,127 @@ mod tests {
             200,
             "a successful retry releases the idle floor"
         );
+    }
+
+    /// A position is saved in the record of the rows it covers, and that record
+    /// may not commit. Until it does, the slot is not acknowledged past the
+    /// position the storage holds, and the position is saved again with the next
+    /// record that holds the rows: of a member that rejoined there and was sent the
+    /// change again, or of one that kept the rows in memory.
+    #[tokio::test]
+    async fn a_position_counts_only_once_its_record_committed() {
+        let (source, store) = idle_member_with_fallible_store();
+        store.fail.store(false, Ordering::Release);
+        let slot = source.ack.slot(&key("t0")).expect("slot");
+        // An idle interval whose own save has not landed.
+        source.ack.credit_idle(150);
+        for (commits, rejoins) in [(false, true), (false, false), (true, false)] {
+            source.ack.deliver(&key("t0"), 200);
+            let committer = SharedLsnCommitter {
+                position_saved: Arc::new(AtomicBool::new(false)),
+                slot: Arc::clone(&slot),
+                flush_to: 200,
+                dataset: "ds0".to_string(),
+                source_commit_ts_ms: None,
+                watermark_notify: Arc::new(Notify::new()),
+                position: Some(PositionRecorder {
+                    store: Arc::clone(&store) as Arc<dyn AppliedLsnStore>,
+                    lock: Arc::new(tokio::sync::Mutex::new(())),
+                }),
+            };
+            committer
+                .record_position()
+                .expect("the committer records its position")
+                .await
+                .expect("record");
+            assert_eq!(*store.stored.lock(), 200, "commits: {commits}");
+            assert_eq!(
+                source.ack.acknowledged_lsn(),
+                100,
+                "the record has not committed"
+            );
+            if commits {
+                committer.commit().await.expect("commit");
+                assert_eq!(source.ack.acknowledged_lsn(), 200);
+                continue;
+            }
+            *store.stored.lock() = 100;
+            if rejoins {
+                source.ack.register(&key("t0"), false);
+                source.ack.promote_ready_members();
+            }
+        }
+    }
+
+    /// The table of a member that detached during its snapshot leaves the publication
+    /// only while no member is being set up: the setup adds its table to it.
+    #[tokio::test]
+    async fn an_unfinished_snapshot_is_unpublished_outside_member_setup() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let mut params = test_params();
+        params.host = "127.0.0.1".to_string();
+        params.port = server.local_addr().expect("address").port();
+        let source = Arc::new(SharedSource::new(SourceKey::from_params(&params), params));
+        source.ack.register(&key("t0"), true);
+
+        let setup = source.setup_lock.lock().await;
+        source.detach_member(&key("t0"), "changes stream receiver dropped", true);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), server.accept())
+                .await
+                .is_err(),
+            "connected to remove the table during the setup"
+        );
+        drop(setup);
+        tokio::time::timeout(std::time::Duration::from_secs(10), server.accept())
+            .await
+            .expect("connects to remove the table")
+            .expect("accept");
+    }
+
+    /// A table whose removal from the publication fails keeps its need for a fresh
+    /// snapshot, and a source that finished leaves the publication to its successor.
+    #[tokio::test]
+    async fn a_finished_source_leaves_the_publication_alone() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let mut params = test_params();
+        params.host = "127.0.0.1".to_string();
+        params.port = server.local_addr().expect("address").port();
+        let source = Arc::new(SharedSource::new(SourceKey::from_params(&params), params));
+        source.ack.register(&key("t0"), true);
+
+        let setup = source.setup_lock.lock().await;
+        source.detach_member(&key("t0"), "changes stream receiver dropped", true);
+        // Refuses the removal by closing each connection.
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn({
+            let refusals = Arc::clone(&refusals);
+            async move {
+                while let Ok((connection, _)) = server.accept().await {
+                    refusals.fetch_add(1, Ordering::SeqCst);
+                    drop(connection);
+                }
+            }
+        });
+        finish_source(&source).await;
+        let while_finishing = refusals.load(Ordering::SeqCst);
+        assert!(while_finishing > 0, "tried to remove the table");
+        assert!(
+            lock(&source.unfinished_snapshots).contains(&key("t0")),
+            "forgot a table that is still published"
+        );
+        drop(setup);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            refusals.load(Ordering::SeqCst),
+            while_finishing,
+            "changed the publication after the source finished"
+        );
+        server.abort();
     }
 
     /// An [`AppliedLsnStore`] whose first `save` parks until released, so a test can
@@ -8872,6 +9105,7 @@ mod tests {
         store.fail.store(false, Ordering::Release);
         source.ack.deliver(&key("t0"), 300);
         SharedLsnCommitter {
+            position_saved: Arc::new(AtomicBool::new(false)),
             slot: source.ack.slot(&key("t0")).expect("slot"),
             flush_to: 300,
             dataset: "ds0".to_string(),

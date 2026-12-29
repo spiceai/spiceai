@@ -1681,7 +1681,7 @@ mod tests {
 
         assert_eq!(
             error.strip_backtrace(),
-            "Execution error: Failed to open Vortex file Object at location copy/t/s/missing.vortex not found: Failed to query dataset 'append_rows' (cayenne): data file 't/s/missing.vortex' is missing from 's3://shared/copy', so the query fails rather than return partial results. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+            "External error: Failed to open Vortex file Object at location copy/t/s/missing.vortex not found: Failed to query dataset 'append_rows' (cayenne): data file 't/s/missing.vortex' is missing from 's3://shared/copy', so the query fails rather than return partial results. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
         );
     }
 

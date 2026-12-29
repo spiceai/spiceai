@@ -100,6 +100,25 @@ pub enum CatalogError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    /// A change known not to have committed, because the state location did not
+    /// take it.
+    #[snafu(display("Invalid operation: {message}"))]
+    NotSaved {
+        /// What the writer of the change is told.
+        message: String,
+        /// What kept the commit from being sent, shared by every write whose
+        /// change it dropped.
+        source: Arc<dyn std::error::Error + Send + Sync>,
+    },
+
+    /// A change whose commit the state location did not confirm, or one refused
+    /// until the state is read back after such a commit.
+    #[snafu(display("Invalid operation: {message}"))]
+    Unconfirmed {
+        /// What the writer of the change is told.
+        message: String,
+    },
+
     /// Invalid operation (without underlying source error)
     #[snafu(display("Invalid operation: {message}"))]
     InvalidOperationNoSource {
@@ -1254,7 +1273,79 @@ pub(crate) async fn run_after_snapshot_check_hook(check: SnapshotCheck) {
 #[derive(Debug, Default)]
 pub struct ScopeChanges {
     changes: parking_lot::Mutex<Vec<ScopeChange>>,
-    dropped: std::sync::OnceLock<String>,
+    dropped: std::sync::OnceLock<Dropped>,
+}
+
+/// Why a buffered change will never commit, for every write that waits for it.
+#[derive(Clone, Debug)]
+pub(crate) struct Dropped {
+    message: Arc<str>,
+    reason: DropReason,
+}
+
+#[derive(Clone, Debug)]
+enum DropReason {
+    /// See [`CatalogError::InvalidOperationNoSource`].
+    Refused,
+    /// See [`CatalogError::NotSaved`].
+    NotSaved(Arc<dyn std::error::Error + Send + Sync>),
+    /// See [`CatalogError::Unconfirmed`].
+    Unconfirmed,
+}
+
+impl Dropped {
+    pub(crate) fn refused(message: &str) -> Self {
+        Self {
+            message: message.into(),
+            reason: DropReason::Refused,
+        }
+    }
+
+    pub(crate) fn unconfirmed(message: &str) -> Self {
+        Self {
+            message: message.into(),
+            reason: DropReason::Unconfirmed,
+        }
+    }
+
+    /// What a write that waited for the change fails with.
+    pub(crate) fn error(&self) -> CatalogError {
+        let message = self.message.to_string();
+        match &self.reason {
+            DropReason::Refused => CatalogError::InvalidOperationNoSource { message },
+            DropReason::NotSaved(source) => CatalogError::NotSaved {
+                message,
+                source: Arc::clone(source),
+            },
+            DropReason::Unconfirmed => CatalogError::Unconfirmed { message },
+        }
+    }
+
+    /// Whether both tell a write the same.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.message == other.message
+            && std::mem::discriminant(&self.reason) == std::mem::discriminant(&other.reason)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl From<&CatalogError> for Dropped {
+    /// The error's own message, as its caller read it.
+    fn from(error: &CatalogError) -> Self {
+        match error {
+            CatalogError::InvalidOperationNoSource { message } => Self::refused(message),
+            CatalogError::Unconfirmed { message } => Self::unconfirmed(message),
+            CatalogError::NotSaved { message, source } => Self {
+                message: message.as_str().into(),
+                reason: DropReason::NotSaved(Arc::clone(source)),
+            },
+            other => Self::refused(&other.to_string()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1266,18 +1357,16 @@ struct ScopeChange {
 
 impl ScopeChanges {
     /// Record that changes buffered for this scope were dropped by a commit
-    /// that failed with `message`. The first message is kept.
-    pub(crate) fn dropped_by(&self, message: &str) {
-        let _ = self.dropped.set(message.to_string());
+    /// that failed for `why`. The first reason is kept.
+    pub(crate) fn dropped_by(&self, why: &Dropped) {
+        let _ = self.dropped.set(why.clone());
     }
 
     /// Refuse a change or an acknowledgement point of a scope whose buffered
     /// changes were dropped, with the error of the commit that dropped them.
     pub(crate) fn ensure_kept(&self) -> CatalogResult<()> {
         match self.dropped.get() {
-            Some(message) => Err(CatalogError::InvalidOperationNoSource {
-                message: message.clone(),
-            }),
+            Some(why) => Err(why.error()),
             None => Ok(()),
         }
     }
@@ -1287,8 +1376,8 @@ impl ScopeChanges {
     fn absorb(&self, other: &Self) {
         let mut changes = std::mem::take(&mut *other.changes.lock());
         self.changes.lock().append(&mut changes);
-        if let Some(message) = other.dropped.get() {
-            self.dropped_by(message);
+        if let Some(why) = other.dropped.get() {
+            self.dropped_by(why);
         }
     }
 }

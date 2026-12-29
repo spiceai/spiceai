@@ -1,0 +1,88 @@
+# Regression test for #18481 on a source whose rows have no key: a change that is
+# read again after the reload must not store a message twice. The consumer that
+# the reload replaces must also leave its group, or the new one is given no
+# partition for `max.poll.interval.ms` (5 minutes).
+name: object-native-kafka-outage-within-lease
+duration: 90s
+description: >
+  A Kafka topic is appended to a Cayenne dataset without a key while its state
+  location refuses connections for 12 s, twice. The dataset goes on without a
+  restart and holds every message once.
+
+sources:
+  lake: { kind: rustfs, latency: 1ms }
+  kafka:
+    kind: docker
+    image: docker.redpanda.com/redpandadata/redpanda:v26.1.6
+    ports: [19092]
+    command: [redpanda, start, --smp, '1', --overprovisioned, --node-id, '0', --mode, dev-container,
+      --kafka-addr, 'internal://0.0.0.0:9092,external://0.0.0.0:19092',
+      --advertise-kafka-addr, 'internal://127.0.0.1:9092,external://127.0.0.1:${port.19092}']
+    ready: rpk cluster health | grep -E 'Healthy:.+true'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: kafka-outage-within-lease
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: kafka:t_${sources.kafka.namespace}
+      name: events
+      params:
+        kafka_bootstrap_servers: 127.0.0.1:${sources.kafka.port.19092}
+        kafka_security_protocol: PLAINTEXT
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+steps:
+  - source-exec:
+      kafka: >-
+        rpk topic create t_${sources.kafka.namespace} -p 3 &&
+        seq 1 5000 | sed 's/.*/{"id": &}/' | rpk topic produce t_${sources.kafka.namespace} > /dev/null
+  - start: {}
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events
+    expect: { rows: [['5000', '5000']] }
+    eventually: 60s
+
+  # 4,000 messages a round, more than one change record holds inline, so each
+  # round uploads data files.
+  - background:
+      id: messages
+      every: 1s
+      source-exec:
+        kafka: >-
+          seq $((1000 + ${round} * 4000 + 1)) $((5000 + ${round} * 4000)) | sed 's/.*/{"id": &}/' | rpk topic produce t_${sources.kafka.namespace} > /dev/null
+  - sleep: 8s
+  - source-exec: { lake: proxy-disable }
+  - sleep: 12s
+  - source-exec: { lake: proxy-enable }
+  - sleep: 10s
+  - source-exec: { lake: proxy-disable }
+  - sleep: 12s
+  - source-exec: { lake: proxy-enable }
+  - sleep: 5s
+  - stop-background: messages
+  - assert-log: { contains: ['Error writing change for'] }
+  - assert-log: { lacks: ['before it could lapse, so this instance stops writing'] }
+
+  # Every message the topic holds, each once: no gap up to the last id, and no
+  # row twice.
+  - source-exec:
+      kafka: echo '{"id":100000000}' | rpk topic produce t_${sources.kafka.namespace} > /dev/null
+  - query: SELECT count(*) AS late FROM events WHERE id = 100000000
+    expect: { rows: [['1']] }
+    eventually: 60s
+  - query: SELECT count(*) - count(DISTINCT id) AS extra, max(id) - count(DISTINCT id) AS missing, max(id) > 25000 AS moved FROM events WHERE id < 100000000
+    expect: { rows: [['0', '0', 'true']] }
+    eventually: 60s
+  - assert-status: { dataset: events, status: Ready }
+    eventually: 30s

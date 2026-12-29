@@ -698,22 +698,30 @@ pub async fn cayenne_opened_before_takeover(table_provider: &Arc<dyn TableProvid
 }
 
 /// Ask every Cayenne instance `table_provider` serves from to have its
-/// dataset reloaded from what its catalog committed, after a change it could
-/// not store stopped the change stream
-/// ([`AcceleratedStore::reload_after_failed_change`]). Returns whether any
-/// asked for a reload.
-pub async fn cayenne_reload_after_failed_change(table_provider: &Arc<dyn TableProvider>) -> bool {
+/// dataset reloaded from what its catalog committed, no sooner than `pause`
+/// from now, after `error` kept it from storing a change and stopped the change
+/// stream ([`AcceleratedStore::reload_after_failed_change`]). Returns whether
+/// any asked for a reload.
+pub async fn cayenne_reload_after_failed_change(
+    table_provider: &Arc<dyn TableProvider>,
+    error: &DataFusionError,
+    pause: std::time::Duration,
+) -> bool {
     let mut asked = false;
     for store in cayenne_instances(table_provider).await {
-        asked |= store.reload_after_failed_change();
+        asked |= store.reload_after_failed_change(error, pause);
     }
     asked
 }
 
-/// Settle every Cayenne instance `table_provider` serves from before a table
-/// replaces it ([`AcceleratedStore::settle_before_replacement`]). Returns
-/// whether there is at least one and every one settled.
-pub async fn cayenne_settle_before_replacement(table_provider: &Arc<dyn TableProvider>) -> bool {
+/// Settle every Cayenne instance `table_provider` serves from, which `error`
+/// kept from draining, before a table replaces it
+/// ([`AcceleratedStore::settle_before_replacement`]). Returns whether there is
+/// at least one and every one settled.
+pub async fn cayenne_settle_before_replacement(
+    table_provider: &Arc<dyn TableProvider>,
+    error: &DataFusionError,
+) -> bool {
     let instances = cayenne_instances(table_provider).await;
     if instances.is_empty() {
         return false;
@@ -723,7 +731,7 @@ pub async fn cayenne_settle_before_replacement(table_provider: &Arc<dyn TablePro
     futures::future::join_all(
         instances
             .iter()
-            .map(|store| store.settle_before_replacement()),
+            .map(|store| store.settle_before_replacement(error)),
     )
     .await
     .into_iter()

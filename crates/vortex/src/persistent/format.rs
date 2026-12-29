@@ -85,6 +85,7 @@ use super::access_plan::VortexRuntimeAccessPlanProvider;
 use super::cache::CachedVortexMetadata;
 use super::cache::cache_footer;
 use super::encode_lease::EncodeLease;
+use super::file_error::file_error;
 use super::reader::{DefaultVortexReaderFactory, VortexReaderFactory as _, object_store_reader};
 use super::segment_cache;
 use super::segment_cache::SharedSegmentCache;
@@ -626,10 +627,10 @@ impl VortexFormat {
             .open_read(reader)
             .await
             .map_err(|e| {
-                DataFusionError::Execution(format!(
-                    "Failed to open Vortex file {}: {e}",
-                    object.location
-                ))
+                file_error(
+                    format!("Failed to open Vortex file {}: {e}", object.location),
+                    e,
+                )
             })?;
         Ok(file.footer().clone())
     }
@@ -912,10 +913,10 @@ impl VortexFormat {
                     .open_read(reader)
                     .await
                     .map_err(|e| {
-                        DataFusionError::Execution(format!(
-                            "Failed to open Vortex file {}: {e}",
-                            object.location
-                        ))
+                        file_error(
+                            format!("Failed to open Vortex file {}: {e}", object.location),
+                            e,
+                        )
                     })?;
                 let cached = Arc::new(CachedVortexMetadata::new(&vxf));
                 let attested = order.attested_by(cached.footer());
@@ -1308,10 +1309,10 @@ impl FileFormat for VortexFormat {
                 .open_read(reader)
                 .await
                 .map_err(|e| {
-                    DataFusionError::Execution(format!(
-                        "Failed to open Vortex file {}: {e}",
-                        object.location
-                    ))
+                    file_error(
+                        format!("Failed to open Vortex file {}: {e}", object.location),
+                        e,
+                    )
                 })?;
             let cached = Arc::new(CachedVortexMetadata::new(&vxf));
             let statistics =

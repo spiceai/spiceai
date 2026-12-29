@@ -31,6 +31,11 @@ async fn placed(name: &str) -> (Arc<ObjectNativeCatalog>, CayenneTableProvider) 
     placed_with_data_path(name, Arc::clone(&bucket), bucket).await
 }
 
+/// The failure of a change that no location had a part in.
+fn its_own_failure() -> DataFusionError {
+    DataFusionError::Execution("the change cannot be converted".to_string())
+}
+
 /// [`placed`] in `bucket`, with the table's data files read and written through
 /// `data_path`.
 async fn placed_with_data_path(
@@ -168,11 +173,11 @@ async fn a_failed_change_asks_for_a_reopen_and_keeps_serving() {
     provider.table_writes.set(true);
 
     assert!(
-        provider.reload_after_failed_change(),
+        provider.reload_after_failed_change(&its_own_failure(), std::time::Duration::ZERO),
         "a table in the object-native location asks for a reopen"
     );
     assert!(
-        provider.reload_after_failed_change(),
+        provider.reload_after_failed_change(&its_own_failure(), std::time::Duration::ZERO),
         "it still reports the reopen it asked for"
     );
     tokio::time::timeout(std::time::Duration::from_secs(10), reopens.changed())
@@ -213,11 +218,11 @@ async fn a_change_that_fails_while_the_lease_is_confirmed_asks_for_no_reopen() {
     );
 
     assert!(
-        !provider.reload_after_failed_change(),
+        !provider.reload_after_failed_change(&its_own_failure(), std::time::Duration::ZERO),
         "no reopen is asked for a change that failed on its own"
     );
     assert!(
-        !provider.settle_before_replacement().await,
+        !provider.settle_before_replacement(&its_own_failure()).await,
         "nor is its failed close forgiven"
     );
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -238,6 +243,7 @@ async fn a_change_the_location_did_not_take_asks_for_a_reopen_while_the_lease_is
     let data_path = Arc::new(CutStore {
         inner: Arc::clone(&bucket),
         cut: std::sync::atomic::AtomicBool::new(false),
+        cut_writes: std::sync::atomic::AtomicBool::new(false),
     });
     let (catalog, provider) = placed_with_data_path(
         "orders",
@@ -275,7 +281,8 @@ async fn a_change_the_location_did_not_take_asks_for_a_reopen_while_the_lease_is
         Ok(write) => write.finish().await,
         Err(error) => Err(error),
     };
-    let error = stored.expect_err("the change cannot be stored during the outage");
+    let error =
+        DataFusionError::from(stored.expect_err("the change cannot be stored during the outage"));
     assert!(
         error.to_string().contains("connection refused"),
         "premise: the change failed because the location did not answer: {error}"
@@ -294,7 +301,7 @@ async fn a_change_the_location_did_not_take_asks_for_a_reopen_while_the_lease_is
     );
 
     assert!(
-        provider.reload_after_failed_change(),
+        provider.reload_after_failed_change(&error, std::time::Duration::ZERO),
         "a change the location did not take asks for a reopen"
     );
     tokio::time::timeout(std::time::Duration::from_secs(10), reopens.changed())
@@ -303,10 +310,137 @@ async fn a_change_the_location_did_not_take_asks_for_a_reopen_while_the_lease_is
         .expect("the log is open");
     assert_eq!(*reopens.borrow_and_update(), 1, "one request");
     assert!(
-        provider.settle_before_replacement().await,
+        provider.settle_before_replacement(&error).await,
         "its failed close is forgiven, so a reopened table can replace it"
     );
     provider.quiesce().await;
+}
+
+/// A delete whose deletion file the location did not take fails because of the
+/// location too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_the_location_did_not_take_asks_for_a_reopen() {
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data_path = Arc::new(CutStore {
+        inner: Arc::clone(&bucket),
+        cut: std::sync::atomic::AtomicBool::new(false),
+        cut_writes: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (_catalog, provider) = placed_with_data_path(
+        "orders",
+        bucket,
+        Arc::clone(&data_path) as Arc<dyn ObjectStore>,
+    )
+    .await;
+    let ctx = SessionContext::new();
+    let schema = provider.table_schema();
+    let rows = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from_iter_values(0..100_000))],
+    )
+    .expect("rows");
+    provider
+        .write_cdc_append_stream(
+            Box::pin(
+                datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                    schema,
+                    futures::stream::iter([Ok(rows)]),
+                ),
+            ),
+            &ctx.task_ctx(),
+        )
+        .await
+        .expect("write the rows")
+        .finish()
+        .await
+        .expect("store the rows");
+
+    data_path
+        .cut_writes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let deleted = async {
+        let plan = provider
+            .delete_from(
+                &ctx.state(),
+                vec![datafusion::prelude::col("id").lt(datafusion::prelude::lit(90_000_i64))],
+            )
+            .await?;
+        datafusion::physical_plan::collect(plan, ctx.task_ctx()).await
+    }
+    .await;
+    data_path
+        .cut_writes
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let error = deleted.expect_err("the deletion file cannot be stored during the outage");
+    assert!(
+        error.to_string().contains("connection refused"),
+        "premise: the delete failed because the location did not answer: {error}"
+    );
+
+    assert!(
+        provider.reload_after_failed_change(&error, std::time::Duration::ZERO),
+        "a delete the location did not take asks for a reopen"
+    );
+    provider.quiesce().await;
+}
+
+/// A location that answers and refuses the credentials is not out of reach: a
+/// reopened table would be refused too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_the_location_refused_asks_for_no_reopen() {
+    let (_catalog, provider) = placed("orders").await;
+    let error = DataFusionError::External(Box::new(object_store::Error::PermissionDenied {
+        path: "data/1.vortex".to_string(),
+        source: "403 Forbidden".into(),
+    }));
+    assert!(!provider.reload_after_failed_change(&error, std::time::Duration::ZERO));
+    assert!(!provider.settle_before_replacement(&error).await);
+    provider.quiesce().await;
+}
+
+/// A reopen is asked for no sooner than the pause it was requested with, and the
+/// pause ends with the table.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopen_waits_for_its_pause() {
+    let unreachable = DataFusionError::External(Box::new(object_store::Error::Generic {
+        store: "test",
+        source: "connection refused".into(),
+    }));
+    let pause = std::time::Duration::from_millis(1_500);
+    let (catalog, provider) = placed("orders").await;
+    let mut reopens = catalog
+        .reopen_watch("orders")
+        .expect("the dataset's log follows reopen requests");
+    let asked = std::time::Instant::now();
+    assert!(provider.reload_after_failed_change(&unreachable, pause));
+    tokio::time::timeout(std::time::Duration::from_secs(20), reopens.changed())
+        .await
+        .expect("the table asks for a reopen after the pause")
+        .expect("the log is open");
+    assert!(
+        asked.elapsed() >= pause,
+        "asked after {:?}",
+        asked.elapsed()
+    );
+    provider.quiesce().await;
+
+    let (catalog, provider) = placed("lines").await;
+    let reopens = catalog
+        .reopen_watch("lines")
+        .expect("the dataset's log follows reopen requests");
+    let pause = std::time::Duration::from_secs(20);
+    assert!(provider.reload_after_failed_change(&unreachable, pause));
+    provider.quiesce().await;
+    // The task that would ask ends with the table, long before its pause.
+    let task = provider.test_reopen_task.lock().take();
+    tokio::time::timeout(pause / 2, task.expect("the pause is waited out in a task"))
+        .await
+        .expect("the wait ends with the table")
+        .expect("the task ends");
+    assert!(
+        !reopens.has_changed().expect("the log is open"),
+        "a table that closed asks for nothing"
+    );
 }
 
 /// A table whose writes were suspended settles its changes before it is
@@ -320,6 +454,7 @@ async fn settling_gives_up_once_the_state_stays_unreadable_for_a_lease() {
     let catalog_path = Arc::new(CutStore {
         inner: Arc::clone(&bucket),
         cut: std::sync::atomic::AtomicBool::new(false),
+        cut_writes: std::sync::atomic::AtomicBool::new(false),
     });
     let catalog = Arc::new(
         ObjectNativeCatalog::open_or_create_at(
@@ -386,9 +521,12 @@ async fn settling_gives_up_once_the_state_stays_unreadable_for_a_lease() {
 
     let started = tokio::time::Instant::now();
     let lease = crate::metastore::object_native::writer_lease_duration();
-    let settled = tokio::time::timeout(lease * 10, provider.settle_before_replacement())
-        .await
-        .expect("settling ends while the state stays unreadable");
+    let settled = tokio::time::timeout(
+        lease * 10,
+        provider.settle_before_replacement(&its_own_failure()),
+    )
+    .await
+    .expect("settling ends while the state stays unreadable");
     assert!(
         !settled,
         "a close is not forgiven while nothing shows what committed"
@@ -417,7 +555,7 @@ async fn an_unknown_outcome_ends_a_failed_changes_wait() {
         "precondition: the table's writes were open, and are now suspended"
     );
     assert!(
-        provider.reload_after_failed_change(),
+        provider.reload_after_failed_change(&its_own_failure(), std::time::Duration::ZERO),
         "a reopen is asked for"
     );
     assert!(
@@ -455,7 +593,7 @@ async fn a_failed_change_reopens_only_once_writes_resume() {
     );
 
     assert!(
-        provider.reload_after_failed_change(),
+        provider.reload_after_failed_change(&its_own_failure(), std::time::Duration::ZERO),
         "a reopen is asked for"
     );
     assert!(
@@ -488,7 +626,7 @@ async fn a_failed_change_asks_for_no_reopen_once_another_instance_writes() {
         "precondition: the table's writes were open, and are now suspended"
     );
     assert!(
-        provider.reload_after_failed_change(),
+        provider.reload_after_failed_change(&its_own_failure(), std::time::Duration::ZERO),
         "a reopen is asked for"
     );
 
@@ -525,7 +663,7 @@ async fn a_failed_change_asks_for_no_reopen_once_the_table_closes() {
         "precondition: the table's writes were open, and are now suspended"
     );
     assert!(
-        provider.reload_after_failed_change(),
+        provider.reload_after_failed_change(&its_own_failure(), std::time::Duration::ZERO),
         "a reopen is asked for"
     );
 
@@ -560,7 +698,7 @@ async fn an_unknown_outcome_after_a_failed_changes_wait_ended_asks_for_the_reope
         "precondition: the table's writes were open, and are now suspended"
     );
     assert!(
-        provider.reload_after_failed_change(),
+        provider.reload_after_failed_change(&its_own_failure(), std::time::Duration::ZERO),
         "a reopen is asked for"
     );
     provider.table_writes.set(false);
@@ -591,6 +729,8 @@ async fn an_unknown_outcome_after_a_failed_changes_wait_ended_asks_for_the_reope
 struct CutStore {
     inner: Arc<dyn ObjectStore>,
     cut: std::sync::atomic::AtomicBool,
+    /// Refuses only writes.
+    cut_writes: std::sync::atomic::AtomicBool,
 }
 
 impl CutStore {
@@ -602,6 +742,16 @@ impl CutStore {
             });
         }
         Ok(())
+    }
+
+    fn refuse_write(&self) -> object_store::Result<()> {
+        if self.cut_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "CutStore",
+                source: "connection refused".into(),
+            });
+        }
+        self.refuse()
     }
 }
 
@@ -619,7 +769,7 @@ impl ObjectStore for CutStore {
         payload: object_store::PutPayload,
         opts: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        self.refuse()?;
+        self.refuse_write()?;
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -628,7 +778,7 @@ impl ObjectStore for CutStore {
         location: &ObjectStorePath,
         opts: object_store::PutMultipartOptions,
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.refuse()?;
+        self.refuse_write()?;
         self.inner.put_multipart_opts(location, opts).await
     }
 
@@ -715,6 +865,7 @@ async fn a_failed_change_asks_for_no_reopen_once_another_instance_takes_the_leas
     let a_path = Arc::new(CutStore {
         inner: Arc::clone(&bucket),
         cut: std::sync::atomic::AtomicBool::new(false),
+        cut_writes: std::sync::atomic::AtomicBool::new(false),
     });
     let open = |store: Arc<dyn ObjectStore>, identity: &'static str| async move {
         let catalog = Arc::new(
@@ -802,7 +953,10 @@ async fn a_failed_change_asks_for_no_reopen_once_another_instance_takes_the_leas
         a.table_writes.is_suspended()
     })
     .await;
-    assert!(a.reload_after_failed_change(), "a reopen is asked for");
+    assert!(
+        a.reload_after_failed_change(&its_own_failure(), std::time::Duration::ZERO),
+        "a reopen is asked for"
+    );
 
     // The second instance takes the lease over while the first waits.
     eventually(WITHIN, "the second instance writes the dataset", || {

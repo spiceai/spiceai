@@ -23,7 +23,7 @@ use super::{
     unresolved_commit_message,
 };
 use crate::{
-    catalog::{CatalogError, CatalogResult, SnapshotSequenceCommit},
+    catalog::{CatalogError, CatalogResult, Dropped, SnapshotSequenceCommit},
     metadata::{DeleteFile, InlinedData, SnapshotFile},
 };
 use cayenne_metastore_actions::{Action, Kind, Record, proto};
@@ -36,7 +36,7 @@ pub(super) enum Sent {
     /// No head that names the commit's record was ever sent, so it is known
     /// not to have committed, and nothing sent can commit it later.
     NotSaved {
-        cause: String,
+        cause: Arc<dyn std::error::Error + Send + Sync>,
         /// Whether the log has to be read back before it commits again: what
         /// failed was not a request to the store.
         reopen: bool,
@@ -86,7 +86,7 @@ pub(super) async fn send_commit(
         let store_failed = matches!(error, LogError::Storage { .. });
         if !store_failed || retry == attempts {
             return Sent::NotSaved {
-                cause: error.to_string(),
+                cause: Arc::new(error),
                 reopen: !store_failed,
             };
         }
@@ -355,13 +355,13 @@ impl Inner {
         match &result {
             Ok(()) => self.outcomes.committed(ids),
             Err(error) => {
-                let why = error.to_string();
                 let buffered: Vec<u64> = self
                     .pending
                     .iter()
                     .flat_map(|buffer| buffer.ids.iter().copied())
                     .collect();
-                self.outcomes.failed(ids.into_iter().chain(buffered), &why);
+                self.outcomes
+                    .failed(ids.into_iter().chain(buffered), &Dropped::from(error));
             }
         }
         result
@@ -383,9 +383,9 @@ impl Inner {
         // A replica has no writer and refuses here, before anything changes.
         if let Err(error) = self.writer() {
             // The buffers are out of the log already, so their changes are gone.
-            let message = refusal_message(&error);
+            let why = Dropped::from(&error);
             for scope in scopes {
-                scope.dropped_by(&message);
+                scope.dropped_by(&why);
             }
             return Err(error);
         }
@@ -396,7 +396,7 @@ impl Inner {
         // an attempt that may have been sent landed before telling them.
         self.unconfirmed = Some(Unconfirmed {
             scopes,
-            message: self.stop_message(Stop::Unresolved),
+            why: Dropped::unconfirmed(&self.stop_message(Stop::Unresolved)),
             attempt: None,
         });
         let sent = self.send(&record).await;
@@ -414,7 +414,9 @@ impl Inner {
         } = self
         else {
             return Sent::NotSaved {
-                cause: "the head writer was not available for a commit".to_string(),
+                cause: Arc::from(Box::<dyn std::error::Error + Send + Sync>::from(
+                    "the head writer was not available for a commit",
+                )),
                 reopen: true,
             };
         };
@@ -448,16 +450,15 @@ impl Inner {
                     "{} The change was not saved (the commit was {outcome:?}).",
                     fenced_message(&self.dataset)
                 );
-                let error = CatalogError::InvalidOperationNoSource {
-                    message: message.clone(),
-                };
+                let error = CatalogError::InvalidOperationNoSource { message };
                 self.unconfirmed_by(&error);
-                self.fail_all(ids, &message);
+                self.fail_all(ids, &Dropped::from(&error));
                 // Known not to have landed: its scopes learn so at the reload.
                 if let Some(unconfirmed) = &mut self.unconfirmed {
                     unconfirmed.attempt = None;
                 }
-                if let Err(error) = self.reload_committed(fenced_message(&self.dataset)).await {
+                let fenced = Dropped::refused(&fenced_message(&self.dataset));
+                if let Err(error) = self.reload_committed(&fenced).await {
                     tracing::debug!(
                         "{} could not reload its committed state yet, so its queries wait for a background retry: {error}",
                         subject(&self.dataset)
@@ -466,17 +467,21 @@ impl Inner {
                 return Err(error);
             }
             Sent::NotSaved { cause, reopen } => {
-                let message = not_saved_message(&self.dataset, &cause);
+                let message = not_saved_message(&self.dataset, &cause.to_string());
                 tracing::warn!("{message}");
-                let error = CatalogError::InvalidOperationNoSource {
-                    message: message.clone(),
+                let error = CatalogError::NotSaved {
+                    message,
+                    source: cause,
                 };
+                let why = Dropped::from(&error);
                 self.unconfirmed_by(&error);
-                self.fail_all(ids, &message);
-                self.go_on_without_unsaved(message, reopen);
+                self.fail_all(ids, &why);
+                self.go_on_without_unsaved(&why, reopen);
                 return Err(error);
             }
             Sent::Head(Ok(Outcome::Unresolved)) => "the outcome was unresolved".to_string(),
+            // Unknown also when the location refused the last request: the answer
+            // to an earlier one may have been lost.
             Sent::Head(Err(error)) => error.to_string(),
         };
         self.unresolved_attempt = self
@@ -486,21 +491,21 @@ impl Inner {
             .map(|attempt| UnresolvedAttempt { attempt, record });
         let error = self.unresolved(&cause);
         self.unconfirmed_by(&error);
-        self.fail_all(ids, &error.to_string());
+        self.fail_all(ids, &Dropped::from(&error));
         Err(error)
     }
 
     /// Go on from what committed, after a commit known not to have landed:
     /// its changes, and the changes buffered after them, which were applied on
     /// top of them, are taken back, and each scope that buffered one learns it
-    /// with `message`. Nothing is read from the store, and reads, which serve
+    /// with `why`. Nothing is read from the store, and reads, which serve
     /// what committed, see no change.
     ///
     /// The log is read back instead, as after a commit whose outcome is
     /// unknown, when `reopen`, and while it holds a transaction across
     /// datasets prepared: the commit may have been the transaction's outcome,
     /// and only the reopen applies that from the recorded decision.
-    fn go_on_without_unsaved(&mut self, message: String, reopen: bool) {
+    fn go_on_without_unsaved(&mut self, why: &Dropped, reopen: bool) {
         if reopen || !self.readers_state().state.prepared.is_empty() {
             self.stop = Some(Stop::Unresolved);
             return;
@@ -510,14 +515,14 @@ impl Inner {
         }
         self.revision += 1;
         self.stop = None;
-        self.drop_unconfirmed(message, false);
+        self.drop_unconfirmed(why, false);
     }
 
     /// Record `error`, the error this commit's caller gets, as the one the
     /// scopes it carried changes for are refused with if it does not land.
     pub(super) fn unconfirmed_by(&mut self, error: &CatalogError) {
         if let Some(unconfirmed) = &mut self.unconfirmed {
-            unconfirmed.message = refusal_message(error);
+            unconfirmed.why = Dropped::from(error);
         }
     }
 
@@ -786,17 +791,8 @@ impl Inner {
     pub(super) fn unresolved(&mut self, cause: &str) -> CatalogError {
         self.stop = Some(Stop::Unresolved);
         tracing::warn!("{}", unresolved_commit_message(&self.dataset, cause));
-        CatalogError::InvalidOperationNoSource {
+        CatalogError::Unconfirmed {
             message: unknown_outcome_message(&self.dataset, cause),
         }
-    }
-}
-
-/// The message a scope whose changes `error` dropped is refused with: the
-/// error's own, as its caller read it.
-fn refusal_message(error: &CatalogError) -> String {
-    match error {
-        CatalogError::InvalidOperationNoSource { message } => message.clone(),
-        other => other.to_string(),
     }
 }

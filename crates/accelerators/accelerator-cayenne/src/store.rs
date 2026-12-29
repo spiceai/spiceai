@@ -77,12 +77,16 @@ impl AcceleratedStore for CayenneStore {
         self.0.write_gate().opened_before_takeover()
     }
 
-    fn reload_after_failed_change(&self) -> bool {
-        self.0.reload_after_failed_change()
+    fn reload_after_failed_change(
+        &self,
+        error: &datafusion::error::DataFusionError,
+        pause: std::time::Duration,
+    ) -> bool {
+        self.0.reload_after_failed_change(error, pause)
     }
 
-    async fn settle_before_replacement(&self) -> bool {
-        self.0.settle_before_replacement().await
+    async fn settle_before_replacement(&self, error: &datafusion::error::DataFusionError) -> bool {
+        self.0.settle_before_replacement(error).await
     }
 
     async fn begin_staged_append(

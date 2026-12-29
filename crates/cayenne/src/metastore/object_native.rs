@@ -17,7 +17,7 @@ limitations under the License.
 //! registry and one per dataset.
 
 use super::state_reader::DatasetStateReader;
-use crate::catalog::{CatalogError, CatalogResult};
+use crate::catalog::{CatalogError, CatalogResult, Dropped};
 use cayenne_metastore_actions::{Action, DatasetState, Kind, Record, proto};
 use domain::replay_state;
 use object_store_occ::headlog::{Collector, HeadLogConfig, Reader, Writer};
@@ -208,7 +208,7 @@ struct UnresolvedAttempt {
 /// dropped, and each scope learns it ([`crate::catalog::ScopeChanges`]).
 struct Unconfirmed {
     scopes: Vec<Arc<crate::catalog::ScopeChanges>>,
-    message: String,
+    why: Dropped,
     /// The commit's prepared attempt, whose outcome the history the log reads
     /// back tells without sending it again; `None` before it is prepared and
     /// once it is known not to have landed.

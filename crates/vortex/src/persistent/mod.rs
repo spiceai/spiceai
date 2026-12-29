@@ -11,6 +11,7 @@ pub use cache::synthetic_object_meta;
 pub use conjunct_evaluator::{CachedTerm, KnownRows, RecordRows};
 mod deferred_projection;
 mod encode_lease;
+mod file_error;
 mod format;
 mod key_blocks;
 pub mod metrics;

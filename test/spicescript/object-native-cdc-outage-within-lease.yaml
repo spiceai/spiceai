@@ -1,0 +1,81 @@
+# Regression test for #18481: a state location that is unreachable for less than
+# a writer lease fails the change being stored while the lease stays confirmed.
+name: object-native-cdc-outage-within-lease
+duration: 75s
+description: >
+  One instance applies PostgreSQL changes to a Cayenne dataset while its state
+  location refuses connections for 12 s, once, which is shorter than the writer
+  lease. The dataset goes on applying changes when the location answers again,
+  without a restart, and is Ready only then.
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs, latency: 1ms }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: outage-within-lease
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (id bigint PRIMARY KEY, v bigint NOT NULL);
+        INSERT INTO orders SELECT i, 0 FROM generate_series(1, 20000) AS i;
+  - start: {}
+  - query: SELECT count(*) AS n, sum(v) AS total FROM orders
+    expect: { oracle: src }
+    eventually: 90s
+
+  # A transaction a second that changes 1,500 rows, more than one change
+  # record holds inline (1,024 rows), so each uploads a data file.
+  - background:
+      id: changes
+      every: 1s
+      source-exec:
+        src: UPDATE orders SET v = v + 1 WHERE id BETWEEN (${round} * 1500) % 18000 + 1 AND (${round} * 1500) % 18000 + 1500
+  - sleep: 8s
+  - source-exec: { lake: proxy-disable }
+  - sleep: 12s
+  - source-exec: { lake: proxy-enable }
+
+  # The outage failed a change, and the lease never lapsed.
+  - assert-log: { contains: ['Error writing change for orders'] }
+    eventually: 30s
+  - assert-log: { lacks: ['before it could lapse, so this instance stops writing'] }
+  - assert-log: { contains: ['Dataset orders: changes are stored again'] }
+    eventually: 60s
+  - stop-background: changes
+
+  - query: SELECT count(*) AS n, sum(v) AS total FROM orders
+    expect: { oracle: src }
+    eventually: 60s
+  - assert-status: { dataset: orders, status: Ready }
+    eventually: 30s
+  # The stream runs on, rather than having caught up once.
+  - source-exec: { src: 'INSERT INTO orders VALUES (900001, 7)' }
+  - query: SELECT count(*) AS n, sum(v) AS total FROM orders
+    expect: { oracle: src }
+    eventually: 30s
+  - assert-log: { lacks: ['remains? fenced'] }

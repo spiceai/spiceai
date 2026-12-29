@@ -1,0 +1,61 @@
+# Regression test for #18481 while the dataset reads its table for the first time:
+# the load that the outage fails must start again without a restart.
+name: object-native-cdc-outage-first-load
+duration: 120s
+description: >
+  The state location refuses connections for 12 s while the dataset reads its
+  table for the first time. The load goes on by itself after the outage, and the
+  dataset then follows its table.
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs, latency: 1ms }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: outage-first-load
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.orders
+      name: orders
+      params:
+        $merge: ${sources.src.params}
+        pg_replication_slot: shared_${sources.src.namespace}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (id bigint PRIMARY KEY, v bigint NOT NULL, note text NOT NULL);
+        INSERT INTO orders SELECT i, 1, md5(i::text) || md5((i * 7)::text) FROM generate_series(1, 1000000) AS i;
+  - start: { ready: false }
+  - assert-log: { contains: ['will have its acceleration created by reading the source'] }
+    eventually: 60s
+  - source-exec: { lake: proxy-disable }
+  - sleep: 12s
+  - source-exec: { lake: proxy-enable }
+  # The outage failed the load, and the lease never lapsed.
+  - assert-log: { contains: ['Error writing change for orders'] }
+    eventually: 30s
+  - assert-log: { lacks: ['before it could lapse, so this instance stops writing'] }
+  - query: SELECT count(*) AS n, sum(v) AS total FROM orders
+    expect: { oracle: src }
+    eventually: 180s
+  - assert-status: { dataset: orders, status: Ready }
+    eventually: 30s
+  # The dataset still gets the changes that follow the load.
+  - source-exec: { src: "INSERT INTO orders VALUES (2000001, 7, 'after the load')" }
+  - query: SELECT count(*) AS n, sum(v) AS total FROM orders
+    expect: { oracle: src }
+    eventually: 30s
