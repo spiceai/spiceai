@@ -65,5 +65,6 @@ steps:
     expect: { rows: [['0'], ['0']] }
   - query: SELECT sum(v) AS s FROM broken WHERE regexp_match(s, '^n') IS NOT NULL
     expect-error: row 5000000 is broken
-  - query: SELECT count(*) AS n, sum(id) AS s FROM wide
-    expect: { rows: [['40', '820']] }
+  # The same dataset, whose connections met the error, answers right.
+  - query: SELECT id, s FROM broken WHERE id = 3
+    expect: { rows: [['3', n3]] }
