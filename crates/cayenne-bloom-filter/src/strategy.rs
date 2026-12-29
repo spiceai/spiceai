@@ -58,10 +58,20 @@ const ENOUGH_VALUES: usize = 64;
 /// log message, is searched.
 const MAX_VALUE_BYTES: usize = 64;
 
-/// How many rows a column has for each distinct value, in the zone it is judged by,
-/// from which it gets no filter: it then has no more values than a filter has blocks,
-/// and is stored in less than its filters would be.
+/// How many rows a column of strings has for each distinct value, in the zone it is
+/// judged by, from which it gets no filter: it then has no more values than a filter has
+/// blocks, and is stored in less than its filters would be.
 const FEW_VALUES_REPEATS: usize = 32;
+
+/// How many bytes the distinct integers of a zone take for each of its rows, at least,
+/// in a column that gets filters. Integers are read about as fast as filters are, so a
+/// column stored in little more than its filters gains little by them.
+const INTEGER_BYTES: usize = 3;
+
+/// How many leading bytes the integers of a zone have, at least, in a column that gets
+/// filters. Hashes have many. Times, counters and numbered ids have a few: they are
+/// looked up by range or stored in few bits.
+const LEADING_BYTES: usize = 16;
 
 /// How many values of the zone a column is judged by, at most, are looked for in the
 /// others.
@@ -74,7 +84,8 @@ const OUT_OF_ORDER: usize = 16;
 /// `table`, a file's write strategy, with a filter for each zone of the top-level
 /// string, binary and integer columns they are worth storing for: the first zone with
 /// values is full, its values are short and in no order, and most other zones do not
-/// hold them. Every column is stored as `table` stores it.
+/// hold them. Integers also have to be like hashes: from all of their type's range, and
+/// seldom repeated. Every column is stored as `table` stores it.
 ///
 /// `own` names the columns `table` has a writer of their own for: with that writer, for
 /// one that can have filters, or `None`, for one that cannot.
@@ -450,23 +461,29 @@ fn shown_by(zone: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Shows> {
             })?;
             let values = seen.hashes.len();
             let looked_up = bytes <= values * MAX_VALUE_BYTES && documents * 2 <= values;
-            Ok(match seen.shows() {
+            Ok(match seen.shows(values / FEW_VALUES_REPEATS + 1) {
                 Shows::Candidate(_) if !looked_up => Shows::NoUse,
                 shows => shows,
             })
         }
         Canonical::Primitive(array) if is_integer(array.ptype()) => {
             let valid = valid_rows(zone, ctx)?;
+            let mut leading = HashSet::new();
             match_each_integer_ptype!(array.ptype(), |T| {
                 let mut last: Option<T> = None;
                 for (row, value) in array.as_slice::<T>().iter().enumerate() {
                     if valid.value(row) {
                         seen.add(PlainInteger::hash(*value), last.map(|last| last.cmp(value)));
+                        leading.insert(value.to_be_bytes()[0]);
                         last = Some(*value);
                     }
                 }
             });
-            Ok(seen.shows())
+            let enough = (zone.len() * INTEGER_BYTES).div_ceil(array.ptype().byte_width());
+            Ok(match seen.shows(enough) {
+                Shows::Candidate(_) if leading.len() < LEADING_BYTES => Shows::NoUse,
+                shows => shows,
+            })
         }
         _ => Ok(Shows::NoUse),
     }
@@ -535,7 +552,8 @@ impl Seen {
         }
     }
 
-    fn shows(&self) -> Shows {
+    /// What they show, for a column that needs `enough` distinct ones to get filters.
+    fn shows(&self, enough: usize) -> Shows {
         let values = self.hashes.len();
         if values < ENOUGH_VALUES {
             return Shows::TooLittle;
@@ -550,7 +568,7 @@ impl Seen {
         let new = second.difference(&first).count();
         // Each value once: the one that stands for "none" may be in most rows.
         let mut distinct: Vec<u64> = first.union(&second).copied().collect();
-        if distinct.len() * FEW_VALUES_REPEATS <= values {
+        if distinct.len() < enough {
             return Shows::NoUse;
         }
         distinct.sort_unstable();

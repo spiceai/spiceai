@@ -455,9 +455,14 @@ async fn large_file_second_scan_reuses_the_footer() {
 /// from a file with filters, and all of the column's from one without.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lookup_reads_the_filters_in_place_of_the_rows() {
-    const ABSENT: i64 = 1 << 39;
+    // From all of the type's range, as a hash is: other integers get no filters.
+    const SPREAD: u32 = 23;
+    const ABSENT: i64 = 5 << (36 + SPREAD);
     let ids = (0..65_536).collect::<Vec<i64>>();
-    let values = random_values(65_536, 0);
+    let mut values = random_values(65_536, 0);
+    for value in &mut values {
+        *value <<= SPREAD;
+    }
     assert!(!values.contains(&ABSENT), "no row has the value");
     let last = values[65_535];
     let session = VortexSession::default();
@@ -474,6 +479,8 @@ async fn a_lookup_reads_the_filters_in_place_of_the_rows() {
             .open_options()
             .open_buffer(stored.bytes().await.expect("read the file").to_vec())
             .expect("open the file");
+        let columns = cayenne_bloom_filter::filtered_columns(file.footer()).expect("filters");
+        assert_eq!(columns.len(), usize::from(filtered), "the column of values");
         let column = &file.footer().layout().children().expect("columns")[1];
         let of_column = column.children().expect("rows and zone map")[0].segment_ids();
         let segment = usize::try_from(*of_column[0]).expect("small");

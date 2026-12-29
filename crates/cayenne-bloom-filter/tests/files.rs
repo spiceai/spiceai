@@ -129,6 +129,23 @@ fn column(name: &str, rows: usize) -> ArrayRef {
         )
         .into_array(),
         "user" => PrimitiveArray::from_iter(rows.map(|row| random(row) % 50_000)).into_array(),
+        // Nanoseconds within an hour, or 0 where the time is not known.
+        "time" => PrimitiveArray::from_iter(rows.map(|row| {
+            if row.is_multiple_of(50) {
+                0
+            } else {
+                1_800_000_000_000_000_000 + random(row) % 3_600_000_000_000
+            }
+        }))
+        .into_array(),
+        "series" => {
+            PrimitiveArray::from_iter(rows.map(|row| random(row / ZONE_ROWS * 600 + row % 600)))
+                .into_array()
+        }
+        "rare" => PrimitiveArray::from_option_iter(
+            rows.map(|row| row.is_multiple_of(50).then(|| random(row))),
+        )
+        .into_array(),
         "pod_of_run" => VarBinViewArray::from_iter_str(
             rows.map(|row| format!("pod-{}", mix(row / 1_000) % 500)),
         )
@@ -266,11 +283,14 @@ async fn filters_are_written_for_the_columns_worth_one() {
             "mostly_empty",
             "braced",
             "tagged",
-            "user",
         ],
     ]
     .concat();
     let not = [
+        "user",
+        "time",
+        "series",
+        "rare",
         "ordered",
         "late",
         "few",
