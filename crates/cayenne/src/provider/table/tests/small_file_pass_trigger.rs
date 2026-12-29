@@ -1236,21 +1236,20 @@ async fn a_file_written_back_that_leaves_the_mid_tier_is_offered() {
     assert_eq!(offered(4 << 20), 3);
 }
 
-/// A pass that a delete of a file it picked aborts is retried with no further
-/// write: a delete asks for no pass, so otherwise the files wait for the next
-/// write (#18475).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_pass_a_delete_aborted_is_retried_without_another_write() {
-    use datafusion_expr::{col, lit};
-    let table = Keyless::seeded("delete_aborted_pass_retried").await;
+/// A pass aborted by a delete of the rows `deleted` picks, landing before its
+/// commit, is retried with no further write: a delete asks for no pass, so
+/// otherwise the files wait for the next write (#18475).
+async fn assert_a_pass_a_delete_aborted_is_retried(
+    name: &'static str,
+    predicate: datafusion_expr::Expr,
+    deleted: fn(i64) -> bool,
+) {
+    let table = Keyless::seeded(name).await;
     let provider = &table.provider;
     let seeded = live_files(provider).await;
     let racer = provider.clone_for_write();
     *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
-        Box::pin(async move {
-            // One row of each seeded file, so of whichever files the pass picked.
-            delete_where(&racer, (col("id") % lit(ROWS_PER_WRITE)).eq(lit(0_i64))).await;
-        })
+        Box::pin(async move { delete_where(&racer, predicate).await })
     }));
 
     assert!(!pass(provider).await, "the delete aborts the pass");
@@ -1258,12 +1257,7 @@ async fn a_pass_a_delete_aborted_is_retried_without_another_write() {
         provider.test_pre_rewrite_commit_hook.lock().is_none(),
         "the delete ran inside the pass"
     );
-    assert_eq!(
-        live_files(provider).await,
-        seeded,
-        "the aborted pass merged nothing"
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let live = live_files(provider).await;
         if live.iter().all(|file| !seeded.contains(file)) {
@@ -1275,10 +1269,32 @@ async fn a_pass_a_delete_aborted_is_retried_without_another_write() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let expected: Vec<i64> = every_id()
-        .into_iter()
-        .filter(|id| id % ROWS_PER_WRITE != 0)
-        .collect();
+    let expected: Vec<i64> = every_id().into_iter().filter(|id| !deleted(*id)).collect();
     assert_eq!(sorted_ids(provider).await, expected);
     assert_eq!(sorted_ids(&table.reopen().await).await, expected);
+}
+
+/// The delete takes one row of each file, so of whichever files the pass picked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_a_delete_aborted_is_retried_without_another_write() {
+    use datafusion_expr::{col, lit};
+    assert_a_pass_a_delete_aborted_is_retried(
+        "delete_aborted_pass_retried",
+        (col("id") % lit(ROWS_PER_WRITE)).eq(lit(0_i64)),
+        |id| id % ROWS_PER_WRITE == 0,
+    )
+    .await;
+}
+
+/// The delete empties every other file, so one of the two the pass picked, which
+/// takes it out of the snapshot and leaves two files to merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_that_lost_an_input_to_a_delete_is_retried_without_another_write() {
+    use datafusion_expr::{col, lit};
+    assert_a_pass_a_delete_aborted_is_retried(
+        "delete_emptied_input_pass_retried",
+        (col("id") % lit(2 * ROWS_PER_WRITE)).lt(lit(ROWS_PER_WRITE)),
+        |id| id % (2 * ROWS_PER_WRITE) < ROWS_PER_WRITE,
+    )
+    .await;
 }

@@ -33053,6 +33053,9 @@ impl CayenneTableProvider {
                 table = self.table_metadata.table_name.as_str(),
                 "Aborting subset small-file rewrite: the snapshot no longer names a file it listed"
             );
+            if flat {
+                self.retry_small_file_pass_after_concurrent_change();
+            }
             return Ok(false);
         };
         // The rows the catalog records for the picked files, which their merge must
@@ -34043,6 +34046,7 @@ impl CayenneTableProvider {
                 table,
                 "Aborting subset small-file rewrite: the snapshot no longer names a file it merged"
             );
+            self.retry_small_file_pass_after_concurrent_change();
             self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                 .await;
             return Ok(false);
