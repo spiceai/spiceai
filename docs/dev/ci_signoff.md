@@ -1145,8 +1145,8 @@ passing it. Re-enable the workflow before adding it back to `REQUIRED_CHECKS`.
 
 The merge queue runs only required checks, plus two that are not in the ruleset:
 `Trunk Health`, whose purpose is to block merges, and CodeQL
-(`codeql-analysis.yml`), whose results code scanning reads. These checks are not required, so they run
-twice a day on trunk, not on pull requests or in the queue:
+(`codeql-analysis.yml`), whose results code scanning reads. The other checks that
+are not required run twice a day on trunk, not on pull requests or in the queue:
 
 - `trunk_tests.yml` calls the WAL suite, the chDB lane, the Cayenne object-native
   set, the Elasticsearch tests, the Helm lint, the workflow lockfile and
