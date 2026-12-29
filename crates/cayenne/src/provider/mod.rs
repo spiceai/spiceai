@@ -202,7 +202,7 @@ pub use table::{
     BeforeBatch, CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder,
     FileDeletionHold, IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath,
     LookupIndexSnapshotHold, PartlyVisibleBatch, PreparedAppendSnapshotPublish, ScanViewReuse,
-    SnapshotDirPins, commit_lags, replica_lags, sort_fits_one_merge,
+    SnapshotDirPins, TextQueryHold, commit_lags, replica_lags, sort_fits_one_merge,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{
@@ -432,6 +432,13 @@ pub enum Error {
     /// Operation is not yet implemented.
     #[snafu(display("Unsupported operation: {operation}"))]
     Unsupported { operation: &'static str },
+
+    /// A transaction write to a dataset without a primary key that is in the
+    /// `SQLite` metastore while its data files go through an object store.
+    #[snafu(display(
+        "Failed to run the transaction on dataset '{dataset}' (cayenne): with `runtime.params.cayenne_vnext` enabled, this dataset stays in the SQLite metastore, and there a transaction can write to it only if it has a primary key. Set `acceleration.primary_key`, or run the INSERT without a transaction. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    ))]
+    TransactionNeedsPrimaryKey { dataset: String },
 
     /// A transaction lost an optimistic-concurrency race: the
     /// target table was committed to between this transaction's start and its

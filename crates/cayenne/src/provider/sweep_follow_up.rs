@@ -108,6 +108,12 @@ impl SweepFollowUp {
         state.due = Some(state.due.map_or(at, |due| due.min(at)));
     }
 
+    /// Whether a follow-up task runs.
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.state.lock().running
+    }
+
     /// Ends the running follow-up. Returns the time of a sweep a caller asked
     /// for since the follow-up last waited, which a new follow-up must serve.
     pub(crate) fn finish(&self) -> Option<Instant> {
