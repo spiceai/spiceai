@@ -9732,9 +9732,10 @@ impl InPlaceLayoutPace {
         self.time.due(now)
     }
 
-    /// Record a pass that took `busy` and ended at `ended`. After one that failed, small
-    /// files still merge: 1 ordinary pass goes first, then 2, 4 and so on for each more in
-    /// a row, since a table too large to sort in the memory there is fails every time.
+    /// Record a pass that took `busy` and ended at `ended`. After one that `failed`, or did
+    /// not commit, small files still merge: 1 ordinary pass goes first, then 2, 4 and so on
+    /// for each more in a row, since a table too large to sort in the memory there is fails
+    /// every time.
     fn record(&self, busy: Duration, ended: Instant, failed: bool) {
         self.time.record(busy, ended, false);
         let mut failures = self.failures.lock();
@@ -32327,7 +32328,7 @@ impl CayenneTableProvider {
                 self.in_place_layout_pace.record(
                     started.elapsed(),
                     Instant::now(),
-                    rewritten.is_err(),
+                    !matches!(rewritten, Ok(true)),
                 );
             }
             match rewritten {
@@ -32916,26 +32917,22 @@ impl CayenneTableProvider {
         }
     }
 
-    /// `order` as the files written in it record it; `None` for rows in no order, and for a
-    /// sort that would not be by the columns it names ([`sorts_by_named_columns`]).
+    /// `order` as the files written in it record it; `None` for rows in no order, and for
+    /// a layout [`Self::rewrite_order_of`] would not write again.
     fn file_layout_of(&self, order: &RewriteOrder) -> Option<FileLayout> {
         let schema = self.table_schema();
         let name = |index: &usize| Some(schema.fields().get(*index)?.name().clone());
         let (columns, order) = match order {
             RewriteOrder::Unordered => return None,
-            RewriteOrder::Sorted(columns) => {
-                if !sorts_by_named_columns(&schema, columns) {
-                    return None;
-                }
-                (columns.clone(), FileOrder::Sort)
-            }
+            RewriteOrder::Sorted(columns) => (columns.clone(), FileOrder::Sort),
             RewriteOrder::Column(index) => (vec![name(index)?], FileOrder::Sort),
             RewriteOrder::Curve(indices) => (
                 indices.iter().map(name).collect::<Option<Vec<_>>>()?,
                 FileOrder::Hilbert,
             ),
         };
-        Some(FileLayout { columns, order })
+        let layout = FileLayout { columns, order };
+        self.rewrite_order_of(&layout).is_some().then_some(layout)
     }
 
     /// The layout by observed filter columns that should replace `current`, the one most of

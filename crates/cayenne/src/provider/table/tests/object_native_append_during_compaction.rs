@@ -4249,7 +4249,7 @@ fn descending_rows(start: i64, n: i64) -> RecordBatch {
 fn filter_on(provider: &CayenneTableProvider, column: &str, scans: u64) {
     for _ in 0..scans {
         provider.filter_column_observations.record_filters(&[
-            datafusion::prelude::col(column).eq(datafusion::prelude::lit(1_i64))
+            datafusion::prelude::ident(column).eq(datafusion::prelude::lit(1_i64))
         ]);
     }
 }
@@ -4497,6 +4497,11 @@ async fn a_layout_yields_only_to_a_column_filtered_on_often() {
     insert_batch(&reopened, descending_rows(500, 100)).await;
     assert!(small_file_pass(&reopened, |_| Box::pin(async {})).await);
     assert_eq!(due().await, None, "the table has the layout");
+    let stored = stored_rows(&reopened).await;
+    assert!(
+        !stored.is_sorted_by_key(|(id, _)| *id) && !stored.is_sorted_by_key(|(_, v)| *v),
+        "stored along the curve, not by either column"
+    );
     let mut expected = rows;
     expected.extend((400..600).map(|id| (id, -id)));
     assert_eq!(sorted_rows(&reopened).await, expected);
@@ -4726,6 +4731,50 @@ fn ordinary_merges_run_after_a_failed_layout_pass() {
     pace.record(Duration::from_secs(1), start, false);
     assert!(!pace.admits_pass(start + Duration::from_secs(8)), "paced");
     assert!(pace.admits_pass(start + Duration::from_secs(9)));
+}
+
+/// A layout pass that loses its commit to an overwrite counts as one that failed, so
+/// ordinary merges go first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_merges_run_after_a_layout_pass_that_did_not_commit() {
+    let placed = inferred_sort_table("layout_overtaken").await;
+    let provider = &placed.provider;
+    filter_on(provider, "v", 1);
+    let racer = provider.clone_for_write();
+    *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            try_write(&racer, InsertOp::Overwrite, rows(1_000, 50))
+                .await
+                .expect("the overwrite commits");
+        })
+    }));
+    assert!(!small_file_pass(provider, |_| Box::pin(async {})).await);
+    let later = Instant::now() + Duration::from_secs(3_600);
+    assert!(!provider.in_place_layout_pace.admits_pass(later));
+    assert!(provider.in_place_layout_pace.admits_pass(later));
+    assert_eq!(sorted_rows(provider).await, rows_in(1_000..1_050));
+}
+
+/// Only a layout a pass can write replaces another: not one by a column whose name a sort
+/// reads as another column's, though it is the one filtered column a curve could use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layout_no_pass_can_write_is_never_due() {
+    let placed = inferred_sort_table("layout_unwritable").await;
+    let with_column = |name: &str| {
+        let mut provider = placed.provider.clone_for_write();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(name, DataType::Int64, false),
+            Field::new("digest", DataType::FixedSizeBinary(4), false),
+        ]));
+        provider.table_schema = Arc::new(ArcSwap::from_pointee(LiveSchema::new(schema)));
+        provider.filter_column_observations = Arc::default();
+        filter_on(&provider, name, 2 * MIN_HITS_TO_REPLACE_LAYOUT);
+        filter_on(&provider, "digest", MIN_HITS_TO_REPLACE_LAYOUT);
+        provider.observed_layout_replacing(Some(&sorted_by("id")))
+    };
+    assert_eq!(with_column("v"), Some(sorted_by("v")));
+    assert_eq!(with_column(" v "), None);
 }
 
 /// The table's layout is the one most bytes are in, and covers the table only with half
