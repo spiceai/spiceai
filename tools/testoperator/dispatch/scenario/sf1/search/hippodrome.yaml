@@ -17,3 +17,21 @@ tests:
       runner_type: spiceai-dev-runners
       ready_wait: 3600
       validate_results: false
+    - spicepod_path: search/hippodrome/otel_logs_1m-full_text_search-cayenne[file]-object-native.yaml
+      query_set: scenario
+      scenario_query_file: search/hippodrome.yaml
+      runner_type: spiceai-dev-runners
+      ready_wait: 3600
+      validate_results: false
+    - spicepod_path: search/hippodrome/otel_logs_10m-cayenne[file].yaml
+      query_set: scenario
+      scenario_query_file: search/hippodrome.yaml
+      runner_type: spiceai-dev-runners
+      ready_wait: 3600
+      validate_results: false
+    - spicepod_path: search/hippodrome/otel_logs_10m-full_text_search-cayenne[file].yaml
+      query_set: scenario
+      scenario_query_file: search/hippodrome.yaml
+      runner_type: spiceai-dev-runners
+      ready_wait: 3600
+      validate_results: false

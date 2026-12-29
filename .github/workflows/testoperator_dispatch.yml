@@ -606,6 +606,25 @@ jobs:
           SPICED_COMMIT: ${{ steps.setup-spiced.outputs.SPICED_COMMIT }}
           WORKFLOW_COMMIT: ${{ matrix.branch }}
 
+      # Hippodrome log search bench. Only trunk carries these dispatch configs.
+      - name: Validate spicepods - Hippodrome
+        if: ${{ matrix.branch == 'trunk' }}
+        run: |
+          shopt -s nullglob
+          for file in ./test/spicepods/scenario/sf1/search/hippodrome/*.yaml; do
+            echo "Validating $file"
+            "$SPICEPOD_VALIDATOR" "$file"
+          done
+
+      - name: Dispatch Testoperator - Scheduled Bench - Hippodrome
+        if: ${{ matrix.branch == 'trunk' }}
+        run: |
+          testoperator dispatch ./tools/testoperator/dispatch/scenario/sf1/search/hippodrome.yaml --workflow bench ${SCHEDULE:+--schedule "$SCHEDULE"}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SPICED_COMMIT: ${{ steps.setup-spiced.outputs.SPICED_COMMIT }}
+          WORKFLOW_COMMIT: ${{ matrix.branch }}
+
       # Record the spiced commit this release run benchmarked, for the check above.
       - name: Record the benchmarked release commit
         if: ${{ matrix.schedule == '' && steps.benchmarked.outputs.skip != 'true' }}
