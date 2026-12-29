@@ -11205,6 +11205,7 @@ async fn a_scan_view_plans_from_the_sorted_run_claim_it_captured() {
             Arc::clone(&view),
             ViewScanFor::Query {
                 read_deadline: None,
+                held: Vec::new(),
             },
             &[],
         )
