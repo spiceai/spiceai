@@ -11163,7 +11163,8 @@ async fn a_scan_view_plans_from_the_sorted_run_claim_it_captured() {
     let view = provider
         .scan_view_for_query(&state, reuse, confirm_head)
         .await
-        .expect("capture the scan view");
+        .expect("capture the scan view")
+        .view;
 
     let candidate = crate::provider::compaction::CompactionCandidate {
         tier: crate::provider::compaction::Tier::Small,

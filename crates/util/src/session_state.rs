@@ -14,6 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use std::any::Any;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::{
@@ -52,6 +54,59 @@ pub fn session_context() -> SessionContext {
 /// older than a commit acknowledged before it started.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CurrentScanView;
+
+/// Session config extension that lets every scan of one statement read the same
+/// state of a table. Each accelerator keeps there, per table, what its first scan
+/// captured, and its later scans take that instead of capturing the table again.
+///
+/// The runtime sets a new one for each planning of a statement and closes it when
+/// the physical plan is made. A plan holds what it reads, so a closed one keeps
+/// nothing alive, and a scan planned later (an UPDATE rereading its rows)
+/// captures the table for itself.
+pub struct StatementViews {
+    /// By the address of what identifies the table, which each entry keeps
+    /// alive so that no other table can take the address. `None` once closed.
+    tables: parking_lot::Mutex<Option<HashMap<usize, StatementView>>>,
+}
+
+struct StatementView {
+    _table: Arc<dyn Any + Send + Sync>,
+    slot: Arc<dyn Any + Send + Sync>,
+}
+
+impl Default for StatementViews {
+    fn default() -> Self {
+        Self {
+            tables: parking_lot::Mutex::new(Some(HashMap::new())),
+        }
+    }
+}
+
+impl StatementViews {
+    /// The statement's slot for the table `table` identifies, created empty for
+    /// its first scan. `None` once closed.
+    pub fn slot<K, T>(&self, table: &Arc<K>) -> Option<Arc<T>>
+    where
+        K: Send + Sync + 'static,
+        T: Default + Send + Sync + 'static,
+    {
+        let mut tables = self.tables.lock();
+        let entry = tables
+            .as_mut()?
+            .entry(Arc::as_ptr(table).addr())
+            .or_insert_with(|| StatementView {
+                _table: Arc::<K>::clone(table),
+                slot: Arc::new(T::default()),
+            });
+        Arc::downcast(Arc::clone(&entry.slot)).ok()
+    }
+
+    /// Let go of every slot: scans planned from now on capture for themselves.
+    pub fn close(&self) {
+        let held = self.tables.lock().take();
+        drop(held);
+    }
+}
 
 /// Marks a scheduled delete whose only predicate is the retention period.
 /// A storage engine that filters expired rows on every scan can defer their

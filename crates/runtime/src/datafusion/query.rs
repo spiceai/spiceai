@@ -1869,15 +1869,14 @@ impl Query {
                     }
                     // An EXECUTEd write reads each table as it is now; the DataFrame owns a
                     // copy of the session state, so the session's own state stays unmarked.
-                    let dataframe = if plan_writes(dataframe.logical_plan()) {
-                        let (mut state, logical) = dataframe.into_parts();
+                    let (mut state, logical) = dataframe.into_parts();
+                    if plan_writes(&logical) {
                         state
                             .config_mut()
                             .set_extension(Arc::new(util::session_state::CurrentScanView));
-                        datafusion::dataframe::DataFrame::new(state, logical)
-                    } else {
-                        dataframe
-                    };
+                    }
+                    let views = one_view_per_table(&mut state);
+                    let dataframe = datafusion::dataframe::DataFrame::new(state, logical);
                     // Create a physical plan from the dataframe and execute it with our own TaskContext
                     // that includes the request context. This ensures BytesProcessedExec has access to it.
                     let df_plan = match dataframe.create_physical_plan().await {
@@ -1895,6 +1894,7 @@ impl Query {
                         }
                     };
 
+                    views.close();
                     Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
                     let task_ctx = Arc::new(TaskContext::from(&session));
                     let stream = match execute_stream_preserving_output_order(
@@ -1925,6 +1925,7 @@ impl Query {
                             .config_mut()
                             .set_extension(Arc::new(util::session_state::CurrentScanView));
                     }
+                    let mut views = one_view_per_table(&mut session);
                     let engine = ctx.df.accelerator_engine.as_deref();
                     let mut template_attempted = false;
                     let template = ctx.df.federated_template_plan(&session, &request_context, &plan, &mut template_attempted).await;
@@ -1993,6 +1994,8 @@ impl Query {
                                 cache_manager.cache_status = CacheStatus::CacheDisabled;
                                 point_lookup = super::point_lookup::is_point_lookup(&plan);
                                 Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
+                                // The views taken so far have the old schema.
+                                views = one_view_per_table(&mut session);
                                 super::point_lookup::create_physical_plan(&mut session, &plan, point_lookup, engine).await
                             } else {
                                 Err(original)
@@ -2053,6 +2056,7 @@ impl Query {
                     } else {
                         Arc::new(TaskContext::from(&session))
                     };
+                    views.close();
 
                     Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
 
@@ -4123,6 +4127,14 @@ fn statement_runs_dml(statement: &datafusion::sql::parser::Statement) -> bool {
         }
         _ => false,
     }
+}
+
+/// Lets every scan planned on `session` from now on read the same view of each
+/// table, until the returned views are closed.
+fn one_view_per_table(session: &mut SessionState) -> Arc<util::session_state::StatementViews> {
+    let views = Arc::new(util::session_state::StatementViews::default());
+    session.config_mut().set_extension(Arc::clone(&views));
+    views
 }
 
 /// Whether any node of `plan` writes: DML, a CTAS, or a DDL/DML extension node.
