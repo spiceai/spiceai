@@ -3063,7 +3063,7 @@ enum ScanViewAction {
     /// awaiter can publish `latest_complete` without a second in-flight lock.
     Await {
         build: ScanViewBuild,
-        key: ScanViewKey,
+        key: Box<ScanViewKey>,
         order: u64,
         captured_at: Instant,
     },
@@ -56312,7 +56312,7 @@ impl CayenneTableProvider {
                     drop(build_permit);
                     ScanViewAction::Await {
                         build: pending.build.clone(),
-                        key: pending.key.clone(),
+                        key: Box::new(pending.key.clone()),
                         // This scan validated the same identity at its own
                         // version and time, even when the shared build is older.
                         order,
@@ -56343,7 +56343,7 @@ impl CayenneTableProvider {
                     }
                     ScanViewAction::Await {
                         build,
-                        key,
+                        key: Box::new(key),
                         order,
                         captured_at,
                     }
@@ -56370,7 +56370,7 @@ impl CayenneTableProvider {
                     // wait-free hit (the driver also publishes; last-writer with
                     // a lower `order` is ignored).
                     self.scan_view_cache.publish_completed(
-                        key,
+                        *key,
                         order,
                         captured_at,
                         Arc::clone(&view),
