@@ -65,8 +65,8 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const SILENCE_LIMIT: Duration = Duration::from_secs(60);
 /// How long a pooled session may take to answer `NOOP` before it is replaced.
 ///
-/// Shorter than the 30s `Pool::get` waits, which would otherwise put the dead session back.
-const POOL_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Just under the 30s `Pool::get` waits: past that it gives up and puts the dead session back.
+const POOL_CHECK_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// The server stopped answering a session that had logged in.
 #[derive(Debug, Snafu)]
