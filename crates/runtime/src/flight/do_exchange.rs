@@ -395,7 +395,8 @@ fn do_exchange_response_stream(
             }
         }
 
-        // Live updates wait for commits without running a query.
+        // Release the snapshot's resources before admitting another query.
+        drop(initial_snapshot_stream);
         drop(snapshot_admission);
 
         // The snapshot is complete: mark its end with the last commit it holds.
@@ -810,7 +811,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_holds_its_query_slot_until_the_response_is_dropped() {
+    async fn snapshot_releases_its_query_slot_on_completion_or_drop() {
+        use super::super::append_stream::StreamMarker;
         use crate::{
             dataaccelerator::AcceleratorEngineRegistry, datafusion::builder::DataFusionBuilder,
             status::RuntimeStatus,
@@ -834,19 +836,28 @@ mod tests {
         let busy_query = Arc::clone(&semaphore)
             .try_acquire_owned()
             .expect("a query occupies the only slot");
-        let table_provider = Arc::new(
+        let table_provider: Arc<dyn TableProvider> = Arc::new(
             MemTable::try_new(test_schema(), vec![vec![test_batch(vec![1])]])
                 .expect("build a table for the snapshot"),
         );
+        let data_path = TableReference::bare("orders");
         let broadcaster = crate::dataupdate::DataUpdateBroadcaster::new();
         let subscription = open_subscription(
             &broadcaster,
             &datafusion,
-            table_provider,
-            TableReference::bare("orders"),
+            Arc::clone(&table_provider),
+            data_path.clone(),
         );
         tokio::pin!(subscription);
         assert!(futures::poll!(subscription.as_mut()).is_pending());
+        drop(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                broadcaster.subscribe_at_snapshot(&data_path),
+            )
+            .await
+            .expect("the queued subscription leaves the snapshot fence available"),
+        );
 
         drop(busy_query);
         let response = tokio::time::timeout(Duration::from_secs(5), subscription)
@@ -857,6 +868,33 @@ mod tests {
 
         drop(response);
         assert_eq!(semaphore.available_permits(), 1);
+
+        let mut response = tokio::time::timeout(
+            Duration::from_secs(5),
+            open_subscription(&broadcaster, &datafusion, table_provider, data_path),
+        )
+        .await
+        .expect("a second subscription obtains the slot")
+        .expect("open the second subscription");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                assert_eq!(semaphore.available_permits(), 0);
+                let message = response
+                    .next()
+                    .await
+                    .expect("the subscription yields a snapshot message")
+                    .expect("encode the snapshot message");
+                if StreamMetadata::parse(&message.app_metadata)
+                    .is_some_and(|metadata| metadata.marker == StreamMarker::End)
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the subscription finishes its snapshot");
+        assert_eq!(semaphore.available_permits(), 1);
+        assert!(futures::poll!(response.next()).is_pending());
     }
 
     #[tokio::test]
