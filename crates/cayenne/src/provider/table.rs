@@ -6494,9 +6494,14 @@ impl CayenneTableProviderBuilder {
         .await?;
         let catalog = Arc::clone(&taken_over.catalog);
         // A create of a table the catalog holds opens it (a restart creates
-        // every table again); an error reading it counts as a new table, which
-        // only skips the orphan sweep at open.
-        let existed = catalog.get_table(&table_name).await.is_ok();
+        // every table again). One the catalog does not hold is another table than
+        // the one taken over from. An error reading it counts as a new table only
+        // for the orphan sweep at open, which is skipped.
+        let stored = catalog.get_table(&table_name).await;
+        if matches!(stored, Err(CatalogError::TableNotFound { .. })) {
+            taken_over.admission.mark_replaced();
+        }
+        let existed = stored.is_ok();
         let _table_id = catalog.create_table(options).await?;
         let options = CayenneTableProviderOpenOptions {
             retention_filters: self.retention_filters,
@@ -16127,7 +16132,7 @@ impl CayenneTableProvider {
     /// compacts nor deletes files: following the head is when it learns of a
     /// retirement. Spawned, since the caller holds the write lock.
     fn schedule_followed_retirement_release(&self) {
-        if !self.serves_from_writer() {
+        if !self.serves_another_instance() {
             return;
         }
         let table = self.clone_for_write();
@@ -16137,8 +16142,7 @@ impl CayenneTableProvider {
     }
 
     async fn release_followed_retirements(&self) {
-        // An instance out of maintenance reads no more of the catalog; the
-        // instance replacing it follows the head from here.
+        // The instance replacing one out of maintenance releases the files.
         if !self.maintenance_still_admitted() {
             return;
         }
@@ -18492,10 +18496,10 @@ impl CayenneTableProvider {
             drain_inline_backlog,
             existed,
         } = options;
-        // `_opening` holds the open's turn over its pins until this returns.
+        // `opening` holds the open's turn over its pins until this returns.
         let TakenOver {
             pins: snapshot_dir_pins,
-            opening: _opening,
+            opening,
             admission: write_admission,
             maintenance_closed,
             maintenance_close,
@@ -19471,6 +19475,7 @@ impl CayenneTableProvider {
             super::lookup_index::PersistedRuns::fence(url.to_string()).await;
         }
 
+        opening.completed();
         Ok(provider)
     }
 
@@ -49535,18 +49540,25 @@ impl CayenneTableProvider {
         Ok(())
     }
 
-    /// Whether this table serves another instance's writes: its data is in an
-    /// object-native location and it may not write it (a replica, or a table
-    /// whose instance stopped writing the dataset since it opened). Its scan
+    /// Whether this table serves writes made elsewhere: its data is in an
+    /// object-native location and it may not write it (a replica, a table
+    /// whose instance stopped writing the dataset since it opened, or one that
+    /// another table of its instance replaced). Its scan
     /// views then confirm the dataset head before they capture (see
     /// [`Self::confirm_head`]), and are reused for [`Self::replica_view_lag`]
     /// whatever the table's own reuse mode.
     fn serves_from_writer(&self) -> bool {
-        (!self.table_writes.allows() || self.write_admission.is_replaced())
-            && self.data_in_object_native_location()
+        self.serves_another_instance()
+            || (self.write_admission.is_replaced() && self.data_in_object_native_location())
     }
 
-    /// Whether this table serves another instance's writes and never writes
+    /// Whether this instance may not write the dataset now, whichever of its
+    /// tables serves it.
+    fn serves_another_instance(&self) -> bool {
+        !self.table_writes.allows() && self.data_in_object_native_location()
+    }
+
+    /// Whether this table serves writes made elsewhere and never writes
     /// again itself, so that only [`Self::adopt_followed`] changes its caches.
     /// A writer that waits for its lease renewal may write on.
     fn only_follows(&self) -> bool {
@@ -50261,7 +50273,7 @@ impl CayenneTableProvider {
     /// `dataset_acceleration_replica_lag_ms`.
     #[must_use]
     pub fn replica_lag(&self) -> Option<Duration> {
-        if !self.serves_from_writer() {
+        if !self.serves_another_instance() {
             return None;
         }
         if self.follows_late_arrival() {
@@ -55786,7 +55798,7 @@ impl CayenneTableProvider {
         // When the last round started, if it refreshed a lagging replica's view.
         let mut last_refresh: Option<Instant> = None;
         loop {
-            let (period, writes) = {
+            let (period, writes, mut replaced) = {
                 let Some(provider) = weak.upgrade() else {
                     return;
                 };
@@ -55796,14 +55808,19 @@ impl CayenneTableProvider {
                 } else {
                     (lag / 2).max(Self::REPLICA_VIEW_REFRESH_MIN_PERIOD)
                 };
-                (period, provider.table_writes.clone())
+                (
+                    period,
+                    provider.table_writes.clone(),
+                    provider.write_admission.watch_replaced(),
+                )
             };
-            if writes.allows() {
+            if writes.allows() && !*replaced.borrow() {
                 // The writer's table has nothing to refresh: wait until it
                 // stops writing, waking now and then to notice a teardown.
                 let mut role = writes.watch();
                 tokio::select! {
                     _ = role.wait_for(|allowed| !*allowed) => {}
+                    _ = replaced.wait_for(|replaced| *replaced) => {}
                     () = tokio::time::sleep(Self::WRITER_REFRESH_RECHECK) => {}
                 }
                 continue;
@@ -56141,8 +56158,10 @@ impl CayenneTableProvider {
     /// instance stopped writing it.
     fn stopped_writing(&self) -> DataFusionError {
         if self.write_admission.is_replaced() {
-            let table_name = self.table_metadata.table_name.clone();
-            return DataFusionError::External(Box::new(CatalogError::TableReloaded { table_name }));
+            let source = CatalogError::TableReloaded {
+                table_name: self.table_metadata.table_name.clone(),
+            };
+            return Error::Catalog { source }.into();
         }
         DataFusionError::Execution(
             self.table_writes
@@ -68735,7 +68754,24 @@ impl CayenneTableProvider {
             self.last_query_ns
                 .store(scan_view_instant_as_ns(Instant::now()), Ordering::Relaxed);
         }
-        let scan_view = self.scan_view_for_query(state, reuse, confirm_head).await?;
+        let mut scan_view = self.scan_view_for_query(state, reuse, confirm_head).await?;
+        #[cfg(test)]
+        {
+            let hook = self.test_post_scan_view_selection_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
+        let follows = self.serves_from_writer();
+        let overtaken = !confirm_head
+            && self.data_in_object_native_location()
+            && self.write_admission.is_replaced();
+        if overtaken {
+            // Replaced since the scan chose how to read: its view may have been
+            // confirmed too long ago for the read deadline, so it reads the head.
+            let now = ScanViewReuse::WithinLag(Duration::ZERO);
+            scan_view = self.scan_view_for_query(state, now, true).await?;
+        }
         // A commit that held the listing fence marks the table before releasing
         // it when it was cancelled or could not learn its outcome, and a view
         // captured on that fence may hold state the catalog no longer has.
@@ -68750,20 +68786,13 @@ impl CayenneTableProvider {
         // are reused until a write replaces them, and its sweep is its own.
         // Decided for this scan alone: the view may be cached across a change
         // of role, and a scan planned earlier keeps the deadline it got.
-        let read_deadline = self.serves_from_writer().then(|| {
+        let read_deadline = (follows || overtaken).then(|| {
             crate::provider::scan::ReadDeadline::new(
                 crate::metastore_layout::data_file_retention(),
                 Arc::from(self.table_metadata.table_name.as_str()),
             )
         });
         let captured_schema = Arc::clone(&scan_view.raw.read_schema);
-        #[cfg(test)]
-        {
-            let hook = self.test_post_scan_view_selection_hook.lock().take();
-            if let Some(hook) = hook {
-                hook().await;
-            }
-        }
         let plan = self
             .plan_scan_from_view(
                 state,
@@ -121361,6 +121390,7 @@ mod tests {
     mod object_native_follow_during_capture;
     mod object_native_follow_during_maintenance;
     mod object_native_index_run_reload;
+    mod object_native_interrupted_reload;
     mod object_native_late_renewal;
     mod object_native_listing_statistics;
     mod object_native_publish_after_follow;

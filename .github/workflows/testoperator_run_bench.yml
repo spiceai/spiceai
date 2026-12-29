@@ -183,7 +183,8 @@ jobs:
     # app's private key and signs the app's JWT. Its federated credentials let only this workflow,
     # on trunk or a release branch, in this environment, sign. Other branches push with GITHUB_TOKEN.
     needs: run-bench
-    if: needs.run-bench.outputs.snapshot_commit == 'true'
+    # Also after a failed run-bench: its snapshot commit holds only the queries that passed.
+    if: ${{ !cancelled() && needs.run-bench.outputs.snapshot_commit == 'true' }}
     environment: bench-snapshots
     # run-bench's workload key, so two pushes to one snapshot branch never overlap.
     concurrency:
