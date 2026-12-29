@@ -16,6 +16,7 @@ limitations under the License.
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -65,7 +66,7 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const SILENCE_LIMIT: Duration = Duration::from_secs(60);
 /// How long a pooled session may take to answer `NOOP` before it is replaced.
 ///
-/// Just under the 30s `Pool::get` waits: past that it gives up and puts the dead session back.
+/// Under the 30s `Pool::get` waits, so that it can still open another session.
 const POOL_CHECK_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// The server stopped answering a session that had logged in.
@@ -162,6 +163,28 @@ async fn connect_and_login(
     with_connect_deadline(&addr, bound, attempt).await
 }
 
+/// A pooled session.
+struct PooledSession {
+    client: AsyncFtpStream,
+    /// A `NOOP` was sent and not answered. The pool drops the check when its own wait ends, and
+    /// would then offer the session again with that reply still to come.
+    unanswered_check: bool,
+}
+
+impl Deref for PooledSession {
+    type Target = AsyncFtpStream;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+impl DerefMut for PooledSession {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.client
+    }
+}
+
 /// Connection manager for bb8 connection pool.
 #[derive(Clone)]
 struct FTPConnectionManager {
@@ -185,7 +208,7 @@ impl std::fmt::Debug for FTPConnectionManager {
 }
 
 impl bb8::ManageConnection for FTPConnectionManager {
-    type Connection = AsyncFtpStream;
+    type Connection = PooledSession;
     type Error = object_store::Error;
 
     fn connect(&self) -> impl Future<Output = Result<Self::Connection, Self::Error>> + Send {
@@ -195,22 +218,30 @@ impl bb8::ManageConnection for FTPConnectionManager {
         let port = self.port.clone();
         let timeout = self.timeout;
 
-        Box::pin(async move { connect_and_login(&host, &port, &user, &password, timeout).await })
+        Box::pin(async move {
+            let client = connect_and_login(&host, &port, &user, &password, timeout).await?;
+            Ok(PooledSession {
+                client,
+                unanswered_check: false,
+            })
+        })
     }
 
     fn is_valid(
         &self,
         conn: &mut Self::Connection,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        let noop = conn.noop();
         Box::pin(async move {
+            conn.unanswered_check = true;
             within_silence_limit(
                 POOL_CHECK_TIMEOUT,
                 || "checking an open session".to_string(),
-                noop,
+                conn.client.noop(),
             )
             .await?
-            .map_err(|e| generic_error(STORE_NAME, e))
+            .map_err(|e| generic_error(STORE_NAME, e))?;
+            conn.unanswered_check = false;
+            Ok(())
         })
     }
 
@@ -221,9 +252,11 @@ impl bb8::ManageConnection for FTPConnectionManager {
         // an async lock that is uncontended here (the pool holds the only
         // reference); if it cannot be taken without waiting, discard the
         // connection rather than block.
-        conn.get_ref()
-            .now_or_never()
-            .is_none_or(|socket| socket.peer_addr().is_err())
+        conn.unanswered_check
+            || conn
+                .get_ref()
+                .now_or_never()
+                .is_none_or(|socket| socket.peer_addr().is_err())
     }
 }
 
@@ -1335,6 +1368,20 @@ mod tests {
             } else {
                 assert_eq!(read.expect("the file"), file_bytes(10_000));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_check_is_given_up_leaves_the_pool() {
+        for (stall, kept) in [("NOOP", 0), ("", 1)] {
+            let (store, server) = stalling_server(stall).await;
+            let checked_out =
+                tokio::time::timeout(Duration::from_secs(1), store.inner.get_connection()).await;
+            assert_eq!(checked_out.is_ok(), kept == 1, "{stall}");
+            drop(checked_out);
+            let pool = store.inner.get_pool().await.expect("the pool");
+            assert_eq!(pool.state().connections, kept, "{stall}");
+            server.abort();
         }
     }
 
