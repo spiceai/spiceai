@@ -19,9 +19,11 @@ limitations under the License.
 //! Opening a named pipe that nobody writes to blocks its thread for good, as a
 //! DNS lookup does for as long as no name server answers.
 
+use std::ffi::CString;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener};
+use std::os::unix::ffi::OsStrExt as _;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -60,18 +62,31 @@ fn wait_for(child: &mut Child, lines: &mpsc::Receiver<String>, log: &mut String,
     }
 }
 
-/// Starts `spiced` on one file dataset, whose file a named pipe replaces once the
-/// log contains `replace_after`, or before the start without it. Expects a clean
-/// exit after a SIGTERM sent while the dataset is opening the pipe.
+/// Expects a clean exit after a SIGTERM sent while a dataset is opening a pipe
+/// ([`log_of_exit`]). Nothing reports an open that blocks, so a log without cut-off
+/// work means that SIGTERM came before it: `spiced` then gets more time.
 fn exits_while_opening_a_pipe(acceleration: &str, replace_after: Option<&str>) {
+    let mut log = String::new();
+    for time_to_open in [3, 10, 30].map(Duration::from_secs) {
+        log = log_of_exit(acceleration, replace_after, time_to_open);
+        if log.contains("was still running") {
+            return;
+        }
+    }
+    panic!("the log must say that blocking work was cut off:\n{log}");
+}
+
+/// The log of `spiced` until it exits after a SIGTERM. It has one file dataset,
+/// whose file a named pipe replaces once the log contains `replace_after`, or
+/// before the start without it. SIGTERM comes `time_to_open` later.
+fn log_of_exit(acceleration: &str, replace_after: Option<&str>, time_to_open: Duration) -> String {
     let dir = tempfile::tempdir().expect("creates the spicepod directory");
     let file = dir.path().join("rows.csv");
     let pipe = dir.path().join("pipe");
-    let made = Command::new("mkfifo")
-        .arg(&pipe)
-        .status()
-        .expect("run mkfifo");
-    assert!(made.success(), "mkfifo: {made}");
+    let path = CString::new(pipe.as_os_str().as_bytes()).expect("a path without NUL");
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    let made = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+    assert_eq!(made, 0, "mkfifo: {}", std::io::Error::last_os_error());
     std::fs::write(&file, "id\n1\n").expect("writes the dataset's file");
     if replace_after.is_none() {
         std::fs::rename(&pipe, &file).expect("replaces the file by the pipe");
@@ -79,7 +94,7 @@ fn exits_while_opening_a_pipe(acceleration: &str, replace_after: Option<&str>) {
     std::fs::write(
         dir.path().join("spicepod.yaml"),
         format!(
-            "version: v1\nkind: Spicepod\nname: exit-with-blocking-work\ndatasets:\n  - from: file:{}\n    name: rows\n    params: {{ file_format: csv }}\n    acceleration: {acceleration}\n",
+            "version: v1\nkind: Spicepod\nname: exit-with-blocking-work\nruntime:\n  task_history: {{ enabled: false }}\ndatasets:\n  - from: file:{}\n    name: rows\n    params: {{ file_format: csv }}\n    acceleration: {acceleration}\n",
             file.display()
         ),
     )
@@ -92,6 +107,8 @@ fn exits_while_opening_a_pipe(acceleration: &str, replace_after: Option<&str>) {
         .args(["--http", &unused_local_addr().to_string()])
         .args(["--flight", &unused_local_addr().to_string()])
         .args(["--metrics", &unused_local_addr().to_string()])
+        // An address, so that no DNS lookup is the blocking work.
+        .env("SPICEAI_TELEMETRY_ENDPOINT", "http://127.0.0.1:9")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -112,9 +129,7 @@ fn exits_while_opening_a_pipe(acceleration: &str, replace_after: Option<&str>) {
         wait_for(&mut child, &lines, &mut log, text);
         std::fs::rename(&pipe, &file).expect("replaces the file by the pipe");
     }
-    // Nothing reports an open that blocks. If SIGTERM came before it, the last
-    // assertion fails.
-    std::thread::sleep(Duration::from_secs(3));
+    std::thread::sleep(time_to_open);
 
     let pid = i32::try_from(child.id()).expect("a pid fits in pid_t");
     // SAFETY: `kill` has no memory-safety preconditions; `pid` is our own child.
@@ -133,10 +148,7 @@ fn exits_while_opening_a_pipe(acceleration: &str, replace_after: Option<&str>) {
         status.is_some_and(|status| status.success()),
         "spiced must exit cleanly within 20 s of SIGTERM; exit status: {status:?}; its log:\n{log}"
     );
-    assert!(
-        log.contains("was still running"),
-        "the log must say that blocking work was cut off:\n{log}"
-    );
+    log
 }
 
 #[test]
@@ -144,7 +156,8 @@ fn sigterm_ends_spiced_while_a_dataset_is_loading() {
     exits_while_opening_a_pipe("{ enabled: false }", None);
 }
 
-/// Refreshes run on a Tokio runtime of their own.
+/// Refreshes run on a Tokio runtime of their own, which `spiced` drops before its
+/// main one when task history does not hold on to it.
 #[test]
 fn sigterm_ends_spiced_while_an_acceleration_is_refreshing() {
     exits_while_opening_a_pipe(

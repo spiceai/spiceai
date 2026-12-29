@@ -1215,10 +1215,6 @@ pub async fn run(
         cc.shutdown().await;
     }
     rt.shutdown().await;
-    // Dropping the runtime waits for the blocking work on its dedicated Tokio
-    // runtimes. As blocking work itself, that wait ends with the time `main`
-    // gives this Tokio runtime to stop.
-    tokio::task::spawn_blocking(move || drop(rt));
 
     result
 }

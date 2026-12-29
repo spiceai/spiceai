@@ -22,7 +22,7 @@ limitations under the License.
 mod dial9_recording;
 
 use std::mem::size_of;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // Spice runtime requires at least 64-bit pointer size (8 bytes).
 // This compile-time assertion prevents building on 32-bit platforms.
@@ -246,32 +246,16 @@ fn load_and_run(
     // However the run ended: a request, a cache or a load can hold a model past the runtime that
     // served it, as when a second signal cuts the shutdown short.
     spiced::unload_models();
-    stop_runtime(tokio_runtime);
+    runtime_async::stop_runtime(tokio_runtime, BLOCKING_WORK_EXIT_TIMEOUT);
     #[cfg(feature = "dial9")]
     dial9_recording::finish(recorder);
     result?;
     Ok(())
 }
 
-/// How long the exit waits for blocking work that is still running once the
-/// shutdown is done.
+/// How long the exit waits for the main runtime's blocking work that is still
+/// running once the shutdown is done.
 const BLOCKING_WORK_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Stops the main runtime and, with it, the dedicated ones that
-/// [`spiced::run`] leaves to it. Blocking work, such as a DNS lookup, cannot be
-/// cancelled and can wait for as long as whatever it waits for stays silent, so
-/// what still runs after [`BLOCKING_WORK_EXIT_TIMEOUT`] ends with the process.
-fn stop_runtime(runtime: Runtime) {
-    let started = Instant::now();
-    runtime.shutdown_timeout(BLOCKING_WORK_EXIT_TIMEOUT);
-    let waited = started.elapsed();
-    if waited >= BLOCKING_WORK_EXIT_TIMEOUT {
-        tracing::warn!(
-            "Blocking work, such as a DNS lookup or a file read, was still running {:.1}s after the shutdown was done; exiting without waiting for it",
-            waited.as_secs_f64()
-        );
-    }
-}
 
 /// The version `--version` prints and every run opens with, naming the commit it
 /// was built from: `v2.5.0+models (6c9b6e4a7e)`.
