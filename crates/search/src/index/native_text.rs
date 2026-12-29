@@ -118,14 +118,9 @@ impl Index for NativeTextIndex {
         Ok(None)
     }
 
-    fn publication(&self, window: spice_table::WriteWindow) -> spice_table::IndexPublication {
-        // Runs ride the data commit, so they show when the table publishes the write: an
-        // overwrite only after its input ends, an append possibly before.
-        if window == spice_table::WriteWindow::ReplaceAll {
-            spice_table::IndexPublication::AfterInputEnds
-        } else {
-            spice_table::IndexPublication::AsItWrites
-        }
+    fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        // Runs ride the data commit, so they show when the table shows the write's rows.
+        spice_table::IndexPublication::WithTheTable
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

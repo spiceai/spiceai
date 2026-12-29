@@ -240,34 +240,56 @@ pub(crate) fn collect_all_indexes(
         .collect()
 }
 
-/// Whether a refresh write of `op` can make rows readable before its input ends.
-/// See its use in `write_streaming_data_update`.
+/// Whether a refresh write of `op` can make rows or index entries readable before
+/// its input ends. See its use in `write_streaming_data_update`.
 pub(crate) fn publishes_as_it_reads(
     op: InsertOp,
     accelerator: &Arc<dyn datafusion::catalog::TableProvider>,
     federated: &FederatedTable,
     synchronized_tables: &[SynchronizedTable],
 ) -> bool {
-    op != InsertOp::Overwrite
-        || spice_table::find_concrete::<runtime_table_partition::provider::PartitionTableProvider>(
-            accelerator.as_ref(),
-            LayerWalk::Write,
-        )
-        .is_some()
+    let window = spice_table::WriteWindow::from(op);
+    table_publishes_as_it_reads(op, accelerator)
         || collect_all_indexes(accelerator, federated)
             .iter()
-            .any(|index| publishes_while_replacing(index.as_ref()))
+            .any(|index| publishes_as_it_writes(index.as_ref(), window))
         || synchronized_tables.iter().any(|table| {
-            collect_indexes_from_provider(&table.child_accelerator())
-                .iter()
-                .any(|index| publishes_while_replacing(index.as_ref()))
+            let child = table.child_accelerator();
+            (op != InsertOp::Overwrite && table_publishes_as_it_reads(op, &child))
+                || collect_indexes_from_provider(&child)
+                    .iter()
+                    .any(|index| publishes_as_it_writes(index.as_ref(), window))
         })
 }
 
-/// Whether `index` can make entries of an overwrite searchable before its input ends.
-fn publishes_while_replacing(index: &(dyn spice_table::Index + Send + Sync)) -> bool {
-    index.publication(spice_table::WriteWindow::ReplaceAll)
-        == spice_table::IndexPublication::AsItWrites
+/// Whether `table` itself can show a refresh write's rows before the write's input
+/// ends.
+///
+/// An accelerator never shows half an overwrite. A refresh's append is one write
+/// ([`super::sink::RefreshWrite::as_one_write`]), which the engine commits once its
+/// input has ended, or not at all; a table that is not the engine's is not held to
+/// that. A partitioned table commits each partition on its own.
+fn table_publishes_as_it_reads(
+    op: InsertOp,
+    table: &Arc<dyn datafusion::catalog::TableProvider>,
+) -> bool {
+    spice_table::find_concrete::<runtime_table_partition::provider::PartitionTableProvider>(
+        table.as_ref(),
+        LayerWalk::Write,
+    )
+    .is_some()
+        || (op != InsertOp::Overwrite
+            && data_accelerator_api::find_engine_store(table.as_ref(), LayerWalk::Write).is_none())
+}
+
+/// Whether `index` can make entries of a write of `window` searchable before the
+/// write's input ends. One whose entries show with the table's rows does only when
+/// the table does, which [`table_publishes_as_it_reads`] answers.
+fn publishes_as_it_writes(
+    index: &(dyn spice_table::Index + Send + Sync),
+    window: spice_table::WriteWindow,
+) -> bool {
+    index.publication(window) == spice_table::IndexPublication::AsItWrites
 }
 
 /// Whether a successful refresh changed the accelerator's contents.
@@ -1464,15 +1486,17 @@ impl RefreshTask {
                 .map(SynchronizedTable::child_dataset_name),
         );
         let publication = publication::PublicationFence::new(self.caching.clone(), written_tables);
-        // An overwrite of an unpartitioned table makes nothing readable until its
-        // input has ended: an accelerator never shows half an overwrite
-        // (`sink::table`'s tests hold Cayenne and Arrow to it), and an index that
-        // answers `IndexPublication::AfterInputEnds` shows its entries no earlier.
-        // So the fence opens when the input ends, and the cache keeps serving while
-        // the source is read. Any other write may publish as it reads: Cayenne
-        // writes an unkeyed append in segments, an index that answers `AsItWrites`
-        // shows entries while the input is read, and no test holds a partitioned
-        // table to it. Those keep the tables out of the caches from before the write.
+        // A refresh write to an unpartitioned engine table makes nothing readable
+        // until its input has ended: an accelerator never shows half an overwrite
+        // (`sink::table`'s tests hold Cayenne and Arrow to it), the engine commits a
+        // refresh's append as one write, and an index that does not answer
+        // `IndexPublication::AsItWrites` shows its entries no earlier. So the fence
+        // opens when the input ends, and the cache keeps serving while the source
+        // is read. Any other write may publish as it reads: an index that answers
+        // `AsItWrites` shows entries while the input is read, a table that is not
+        // the engine's may show an append's rows as they arrive, and no test holds a
+        // partitioned table to either. Those keep the tables out of the caches from
+        // before the write.
         if publishes_as_it_reads(
             overwrite,
             &self.accelerator,
@@ -9463,8 +9487,10 @@ mod publication_tests {
         assert!(!refused_while_input_open(mem_table(), UpdateType::Overwrite).await);
     }
 
-    /// An append may publish as it reads (Cayenne writes an unkeyed append in
-    /// segments), so the cache refuses the table from before it starts.
+    /// An append to a table that is not the engine's may show its rows as they
+    /// arrive, so the cache refuses the table from before it starts. The engine
+    /// commits a refresh's append as one write once its input has ended
+    /// (`test/spicescript/refresh-search-cache-slow-source.yaml`).
     #[tokio::test]
     async fn an_append_keeps_the_table_out_of_the_cache_while_it_reads() {
         assert!(refused_while_input_open(mem_table(), UpdateType::Append).await);

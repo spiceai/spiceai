@@ -106,13 +106,9 @@ impl Index for CompoundSearchIndex {
 
     fn publication(&self, window: spice_table::WriteWindow) -> spice_table::IndexPublication {
         // The write reaches both tiers, so the compound shows it as early as either does.
-        if self.primary.publication(window) == spice_table::IndexPublication::AfterInputEnds
-            && self.secondary.publication(window) == spice_table::IndexPublication::AfterInputEnds
-        {
-            spice_table::IndexPublication::AfterInputEnds
-        } else {
-            spice_table::IndexPublication::AsItWrites
-        }
+        self.primary
+            .publication(window)
+            .with(self.secondary.publication(window))
     }
     fn name(&self) -> &'static str {
         "CompoundSearchIndex"

@@ -614,6 +614,7 @@ fn first_error<const N: usize>(outcomes: [Result<()>; N]) -> Result<()> {
 #[must_use = "the tables stay out of the caches only while this is held"]
 pub struct RefreshPublication {
     search: Option<Arc<dyn TabledCacheProvider<CachedSearchResult> + Send + Sync>>,
+    results: Option<Arc<QueryResultsCacheProvider>>,
     tables: Vec<TableReference>,
     changed: bool,
 }
@@ -647,6 +648,11 @@ impl Drop for RefreshPublication {
         if let Some(search) = &self.search {
             for table in &self.tables {
                 search.end_table_change(table, changed_at);
+            }
+        }
+        if let Some(results) = &self.results {
+            for table in &self.tables {
+                results.end_search_function_change(table, changed_at);
             }
         }
     }
@@ -737,8 +743,9 @@ impl Caching {
 
     /// Starts publishing a refresh of `tables`: until the returned
     /// [`RefreshPublication`] is dropped, the search cache neither serves nor
-    /// stores a result that reads one of them, and dropping it records that they
-    /// changed at that instant.
+    /// stores a result that reads one of them, nor does the SQL results cache a
+    /// result read through a search table function over one of them, and
+    /// dropping it records that they changed at that instant.
     ///
     /// [`Self::invalidate_for_refresh`] can only run once the refreshed rows are
     /// readable, and a search cached before the refresh would be served until it
@@ -755,8 +762,14 @@ impl Caching {
                 search.begin_table_change(table);
             }
         }
+        if let Some(results) = &self.results {
+            for table in &tables {
+                results.begin_search_function_change(table);
+            }
+        }
         RefreshPublication {
             search: self.search.clone(),
+            results: self.results.clone(),
             tables,
             changed: true,
         }
@@ -1411,6 +1424,27 @@ impl QueryResultsCacheProvider {
             return Ok(());
         }
         self.cache.invalidate_for_table(dependency).await
+    }
+
+    /// Marks the results read through a search table function over `table` as
+    /// changing until the matching [`Self::end_search_function_change`]: none is
+    /// served or stored meanwhile, as the search cache does for the table itself.
+    /// Other results that read `table` are left alone: they age out (see
+    /// [`Caching::invalidate_for_refresh`]).
+    fn begin_search_function_change(&self, table: &TableReference) {
+        self.table_changes
+            .begin_change(&search_function_dependency(table));
+    }
+
+    /// Ends one [`Self::begin_search_function_change`] of `table`, and records the
+    /// change at `changed_at`, if any, so a result read before it is not served.
+    fn end_search_function_change(
+        &self,
+        table: &TableReference,
+        changed_at: Option<std::time::Instant>,
+    ) {
+        self.table_changes
+            .end_change(&search_function_dependency(table), changed_at);
     }
 
     /// Records, before `result` is stored, whether it was read through a search
@@ -2123,6 +2157,51 @@ mod tests {
             !search.tables_changed_since(&docs, after),
             "a search read after the refresh is served"
         );
+    }
+
+    /// The guard also covers the SQL results read through a search table function
+    /// over its tables, and only those: a result that reads the table without
+    /// searching it ages out instead.
+    #[tokio::test]
+    async fn a_refresh_publication_keeps_search_function_results_out_of_the_results_cache_until_dropped()
+     {
+        let results = Arc::new(
+            crate::QueryResultsCacheProvider::try_new(
+                &spicepod::component::caching::SQLResultsCacheConfig::default(),
+                Box::new([]),
+            )
+            .expect("valid results cache"),
+        );
+        let caching = Caching::new().with_results_cache(Arc::clone(&results));
+        let docs = TableReference::bare("docs");
+        let searched: HashSet<TableReference> =
+            HashSet::from([crate::search_function_dependency(&docs), docs.clone()]);
+        let scanned: HashSet<TableReference> = HashSet::from([docs.clone()]);
+        let before = std::time::Instant::now();
+
+        let publication = caching.begin_refresh_publication(vec![docs]);
+        let during = std::time::Instant::now();
+        assert!(results.tables_changed_since(&searched, before));
+        assert!(
+            results.tables_changed_since(&searched, during),
+            "a search read while the refresh publishes may have read either side of it"
+        );
+        assert!(
+            !results.tables_changed_since(&scanned, before),
+            "a result that does not search the table is left to age out"
+        );
+
+        drop(publication);
+        let after = std::time::Instant::now() + std::time::Duration::from_millis(1);
+        assert!(
+            results.tables_changed_since(&searched, before),
+            "a search read before the refresh stays refused"
+        );
+        assert!(
+            !results.tables_changed_since(&searched, after),
+            "a search read after the refresh is served"
+        );
+        assert!(!results.tables_changed_since(&scanned, before));
     }
 
     /// A publication known to have changed nothing (a group of change batches that

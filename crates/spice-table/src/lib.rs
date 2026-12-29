@@ -68,17 +68,34 @@ pub enum WriteWindow {
 /// When an index makes the entries a write gives it searchable, relative to that write.
 ///
 /// A refresh keeps its dataset out of the search cache only from the end of a write's input
-/// when nothing the write does can be searched before then; otherwise from before the write
-/// starts. See [`Index::publication`].
+/// when nothing the write does can be read or searched before then; otherwise from before the
+/// write starts. See [`Index::publication`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexPublication {
     /// Entries can become searchable while the write is still reading its input: each
     /// [`Index::compute_index`] commits, or the store serves what it has been sent.
     AsItWrites,
     /// Entries become searchable only after the write's input has ended: when
-    /// [`Index::on_write_complete`] commits them, or, for an index that keeps its entries in
-    /// the accelerated table row, when the table publishes the write.
+    /// [`Index::on_write_complete`] commits them, or when the table publishes what the index
+    /// prepared ([`Index::prepare_publish`]).
     AfterInputEnds,
+    /// Entries live in the accelerated table's rows, or ride its commit, so they become
+    /// searchable exactly when the table shows the write's rows. Whoever asks knows when its
+    /// table does that.
+    WithTheTable,
+}
+
+impl IndexPublication {
+    /// The answer of an index that sends a write to this index and to `other`: the write
+    /// shows as early as either shows it.
+    #[must_use]
+    pub fn with(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::AsItWrites, _) | (_, Self::AsItWrites) => Self::AsItWrites,
+            (Self::WithTheTable, _) | (_, Self::WithTheTable) => Self::WithTheTable,
+            (Self::AfterInputEnds, Self::AfterInputEnds) => Self::AfterInputEnds,
+        }
+    }
 }
 
 impl From<InsertOp> for WriteWindow {
@@ -432,14 +449,15 @@ pub trait Index: Debug + Send + Sync + 'static {
 
     /// When the entries a write of `window` gives this index become searchable.
     ///
-    /// A refresh keeps its dataset out of the search cache from the end of a write's input
-    /// only when every index of the dataset answers [`IndexPublication::AfterInputEnds`];
-    /// otherwise it does so from before the write starts. Answering `AfterInputEnds` for an
-    /// index that shows entries earlier lets the search cache serve a result the write has
-    /// already overtaken.
+    /// A refresh keeps its dataset out of the search cache from before a write starts when
+    /// any index of the dataset answers [`IndexPublication::AsItWrites`], or when one answers
+    /// [`IndexPublication::WithTheTable`] and the table can show the write's rows before its
+    /// input ends; otherwise from the end of the write's input. Answering `AfterInputEnds`
+    /// for an index that shows entries earlier lets the search cache serve a result the
+    /// write has already overtaken.
     ///
     /// Deliberately has no default: every index says, and a wrapper answers for every index
-    /// it wraps (`AfterInputEnds` only when all of them do).
+    /// it wraps ([`IndexPublication::with`]).
     fn publication(&self, window: WriteWindow) -> IndexPublication;
 
     /// Prepares the entries the open write gave this index to become searchable with the
@@ -487,8 +505,34 @@ pub trait Index: Debug + Send + Sync + 'static {
 
 #[cfg(test)]
 mod tests {
-    use super::{GroupPruning, Index, InsertOp, WriteWindow};
+    use super::{GroupPruning, Index, IndexPublication, InsertOp, WriteWindow};
     use std::any::Any;
+
+    /// Two indexes fed by one write show it as early as either does: as it writes if
+    /// either does, else with the table if either does, else after the input ends.
+    #[test]
+    fn two_indexes_publish_a_write_as_early_as_either_does() {
+        use IndexPublication::{AfterInputEnds, AsItWrites, WithTheTable};
+        let all = [AsItWrites, AfterInputEnds, WithTheTable];
+        let combined: Vec<IndexPublication> = all
+            .iter()
+            .flat_map(|a| all.iter().map(|b| a.with(*b)))
+            .collect();
+        assert_eq!(
+            combined,
+            [
+                AsItWrites,
+                AsItWrites,
+                AsItWrites,
+                AsItWrites,
+                AfterInputEnds,
+                WithTheTable,
+                AsItWrites,
+                WithTheTable,
+                WithTheTable,
+            ]
+        );
+    }
 
     /// An index this crate knows nothing about: no store declared, nothing overridden.
     #[derive(Debug)]

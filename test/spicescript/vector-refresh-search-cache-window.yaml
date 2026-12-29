@@ -1,5 +1,5 @@
 name: vector-refresh-search-cache-window
-duration: 0s
+duration: 3s
 description: >
   A refresh of a dataset whose vector index lives in its table rows never lets
   the search results cache answer with a result read before the refresh. The

@@ -152,7 +152,9 @@ pub(crate) async fn prepare_indexes<'a>(
 ///
 /// Answers `None`, leaving every index to publish when [`finalize_indexes`] commits it, when
 /// the table is partitioned (each partition commits on its own, so no one flip covers the
-/// write), when it is not an engine table, or when no index holds its entries back.
+/// write), when it is not an engine table, or when every index shows its entries as it
+/// writes. An index whose entries show with the table's rows is attached too: it prepares
+/// nothing itself, but one that composes it with another may.
 pub(crate) fn attach_publication<'a>(
     table_provider: &Arc<dyn datafusion::datasource::TableProvider>,
     indexes: impl Iterator<Item = &'a Arc<dyn Index + Send + Sync>>,
@@ -171,7 +173,7 @@ pub(crate) fn attach_publication<'a>(
         spice_table::LayerWalk::Write,
     )?;
     let participants: Vec<Arc<dyn PublicationParticipant>> = indexes
-        .filter(|index| index.publication(window) == IndexPublication::AfterInputEnds)
+        .filter(|index| index.publication(window) != IndexPublication::AsItWrites)
         .map(|index| {
             Arc::new(IndexParticipant(Arc::clone(index))) as Arc<dyn PublicationParticipant>
         })
