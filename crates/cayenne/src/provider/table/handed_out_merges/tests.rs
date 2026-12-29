@@ -30,6 +30,8 @@ use datafusion_table_providers::util::{
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
+use object_store_sim::Op;
+use object_store_sim::fault::FaultStore;
 
 use super::*;
 use crate::catalog::MetadataCatalog;
@@ -50,6 +52,8 @@ struct Instance {
 struct Pair {
     name: &'static str,
     bucket: Arc<dyn ObjectStore>,
+    /// `bucket`, to fail its requests.
+    faults: Arc<FaultStore>,
     data_url: String,
     writer: Instance,
     replica: Instance,
@@ -163,7 +167,8 @@ impl Pair {
     }
 
     async fn configured(name: &'static str, batches: i64, config: VortexConfig) -> Self {
-        let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let bucket = Arc::clone(&faults) as Arc<dyn ObjectStore>;
         let catalog = open_catalog(&bucket, Access::Writer).await;
         let data_url = format!(
             "s3://bucket/{}/{}/data",
@@ -214,6 +219,7 @@ impl Pair {
         let mut pair = Self {
             name,
             bucket,
+            faults,
             data_url,
             writer,
             replica,
@@ -1446,6 +1452,45 @@ async fn a_writer_without_a_timer_tries_a_bake_again() {
         .expect("the writer bakes");
         pair.assert_rows().await;
     }
+}
+
+/// Without a timer, a bake that a storage fault ended is tried again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_without_a_timer_tries_a_failed_bake_again() {
+    let config = VortexConfig {
+        compaction_background_interval_ms: 0,
+        bake_deletion_index_trigger: 100,
+        ..VortexConfig::default()
+    };
+    let pair = Pair::configured("handed_out_bake_fault", 6, config).await;
+    let table = &pair.writer.table;
+    pair.drain_writes_maintenance().await;
+    pair.lose_a_bake().await;
+    table.handed_out_merges.lock().wakes_at = None;
+    let is_data = |path: &Path| path.as_ref().ends_with(".vortex");
+    for op in [Op::Get, Op::Put, Op::Create] {
+        pair.faults.fail_while(op, is_data);
+    }
+    let held = pair.deletes_held();
+    let pass =
+        super::super::super::compaction::CompactionRunner::run_compaction_trigger(table.as_ref())
+            .await;
+    assert!(pass.is_err(), "{pass:?}");
+    assert_eq!(pair.deletes_held(), held);
+    assert!(table.handed_out_merges.lock().wakes_at.is_some());
+    pair.faults.clear_rules();
+    // The writer had its turn, so the bake is offered again for an interval.
+    assert!(table.leaves_bake_to_other_instances());
+    table.handed_out_merges.lock().bake_due_since = Instant::now().checked_sub(SHORTEST_INTERVAL);
+    table.wake_for_handed_out_merges(Instant::now());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while pair.deletes_held() == held {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the writer bakes");
+    pair.assert_rows().await;
 }
 
 /// A plan made before a bake was lost does not take it from the writer.

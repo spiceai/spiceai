@@ -45612,6 +45612,9 @@ impl CayenneTableProvider {
             Ok(plan) => plan,
             Err(declined) => {
                 maintenance_metrics::track_compaction(table_name, CompactionKind::Bake, declined);
+                if declined == CompactionOutcome::DeclinedSizingFailed {
+                    self.try_bake_again_later();
+                }
                 return Ok(false);
             }
         };
@@ -70516,7 +70519,10 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                             .record_bake_residual(self.pk_deletion_snapshot().delete_len());
                     }
                     Ok(false) => { /* nothing baked this pass; fall through to size-tier */ }
-                    Err(e) => return Err(e.to_string()),
+                    Err(e) => {
+                        self.try_bake_again_later();
+                        return Err(e.to_string());
+                    }
                 }
             }
         }
