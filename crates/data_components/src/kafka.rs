@@ -2421,7 +2421,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use arrow::datatypes::{DataType, Field, Schema};
     use serde_json::json;
@@ -2968,6 +2968,15 @@ mod tests {
     fn cluster_holding_payloads(
         payloads: &[&str],
     ) -> rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext> {
+        let messages: Vec<_> = payloads.iter().map(|p| (None, Some(*p))).collect();
+        cluster_holding_messages(&messages)
+    }
+
+    /// A one-broker mock cluster holding messages of these keys and payloads, in order,
+    /// on topic `t`. A message without a payload is a tombstone.
+    pub(crate) fn cluster_holding_messages(
+        messages: &[(Option<&str>, Option<&str>)],
+    ) -> rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext> {
         use rdkafka::mocking::MockCluster;
         use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 
@@ -2977,9 +2986,12 @@ mod tests {
             .set("bootstrap.servers", cluster.bootstrap_servers())
             .create()
             .expect("producer");
-        for payload in payloads {
+        for (key, payload) in messages {
+            let mut record = BaseRecord::<str, str>::to("t");
+            record.key = *key;
+            record.payload = *payload;
             producer
-                .send(BaseRecord::<(), str>::to("t").payload(*payload))
+                .send(record)
                 .map_err(|(e, _)| e)
                 .expect("enqueue message");
         }
@@ -3012,7 +3024,7 @@ mod tests {
             .expect("flush messages");
     }
 
-    fn mock_cluster_config(
+    pub(crate) fn mock_cluster_config(
         cluster: &rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
     ) -> KafkaConfig {
         KafkaConfig {

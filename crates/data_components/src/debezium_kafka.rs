@@ -434,12 +434,178 @@ impl TableProvider for DebeziumKafka {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_one_change, skipped_change_event_log};
+    use super::{DebeziumKafka, decode_one_change, skipped_change_event_log};
     use crate::debezium::{arrow::ColumnDefaults, change_event::ChangeEvent};
-    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use crate::kafka::{
+        KafkaConsumer,
+        tests::{cluster_holding_messages, mock_cluster_config},
+    };
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
     use std::sync::Arc;
+    use tokio::time::Duration;
+    use tokio_stream::StreamExt;
 
     const SECRET: &str = "s3cr3t-token-value";
+
+    /// The columns of the test table: a key, and a required column a key does not hold.
+    fn orders_schema(key_type: DataType) -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", key_type, false),
+            Field::new("v", DataType::Utf8, false),
+        ]))
+    }
+
+    /// A Debezium message key whose one field is `field`, declared as `declared`.
+    fn key(field: &str, declared: &serde_json::Value, value: i64) -> String {
+        let mut declared = declared.clone();
+        declared["field"] = field.into();
+        declared["optional"] = false.into();
+        serde_json::json!({
+            "schema": {"type": "struct", "optional": false, "name": "s.t.Key", "fields": [declared]},
+            "payload": {field: value}
+        })
+        .to_string()
+    }
+
+    fn event(op: &str, declared: &serde_json::Value, id: i64) -> String {
+        let mut declared = declared.clone();
+        declared["field"] = "id".into();
+        let row = |image: &str| {
+            serde_json::json!({"type": "struct", "optional": true, "field": image, "fields": [
+                declared, {"type": "string", "optional": false, "field": "v"}
+            ]})
+        };
+        let image = serde_json::json!({"id": id, "v": "x"});
+        let (before, after) = match op {
+            "d" => (image, serde_json::Value::Null),
+            _ => (serde_json::Value::Null, image),
+        };
+        serde_json::json!({
+            "schema": {"type": "struct", "optional": false, "name": "s.t.Envelope",
+                "fields": [row("before"), row("after")]},
+            "payload": {"before": before, "after": after, "op": op, "ts_ms": 5, "transaction": null}
+        })
+        .to_string()
+    }
+
+    /// Reads a topic holding `messages` until the dataset is ready, `batch_size` messages
+    /// at a time. Returns each change as `op id v`.
+    async fn changes_of(
+        id_type: DataType,
+        batch_size: usize,
+        messages: &[(String, Option<String>)],
+    ) -> Vec<String> {
+        use arrow::util::display::{ArrayFormatter, FormatOptions};
+
+        let messages: Vec<_> = messages
+            .iter()
+            .map(|(key, payload)| (Some(key.as_str()), payload.as_deref()))
+            .collect();
+        let cluster = cluster_holding_messages(&messages);
+        let consumer = KafkaConsumer::create_for_dataset("t", None, &mock_cluster_config(&cluster))
+            .expect("consumer");
+        consumer.subscribe("t").expect("subscribe");
+        let table = DebeziumKafka::new(
+            orders_schema(id_type),
+            vec!["id".to_string()],
+            consumer,
+            (batch_size, Duration::from_millis(500)),
+            None,
+        );
+        let mut stream = table.stream_changes();
+        let mut changes = Vec::new();
+        loop {
+            let envelope = tokio::time::timeout(Duration::from_secs(60), stream.next())
+                .await
+                .expect("the dataset is ready within a minute")
+                .expect("the stream stays open")
+                .expect("no stream error");
+            let batch = envelope.change_batch().expect("change batch");
+            let data = batch.data_batch();
+            let options = FormatOptions::default().with_null("NULL");
+            let columns: Vec<_> = data
+                .columns()
+                .iter()
+                .map(|c| ArrayFormatter::try_new(c.as_ref(), &options).expect("formatter"))
+                .collect();
+            for row in 0..batch.record.num_rows() {
+                assert_eq!(batch.primary_keys(row), ["id"]);
+                changes.push(format!(
+                    "{} {} {}",
+                    batch.op(row),
+                    columns[0].value(row),
+                    columns[1].value(row)
+                ));
+            }
+            if envelope.is_dataset_ready() {
+                return changes;
+            }
+        }
+    }
+
+    /// Compaction removes the event of a delete and keeps its tombstone, so a tombstone
+    /// alone deletes the row of its key. One that follows the event of the same delete
+    /// adds nothing, and one whose key is not the table's key names no row to delete.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tombstone_deletes_the_row_of_its_key() {
+        let int64 = serde_json::json!({"type": "int64"});
+        let messages = [
+            (key("id", &int64, 1), Some(event("c", &int64, 1))),
+            (key("id", &int64, 2), Some(event("c", &int64, 2))),
+            (key("id", &int64, 1), None),
+            (key("id", &int64, 2), Some(event("d", &int64, 2))),
+            (key("id", &int64, 2), None),
+            (key("other", &int64, 3), None),
+            (key("id", &int64, 3), Some(event("c", &int64, 3))),
+        ];
+        let expected = ["c 1 x", "c 2 x", "d 1 NULL", "d 2 x", "c 3 x"];
+        assert_eq!(changes_of(DataType::Int64, 100, &messages).await, expected);
+
+        // A batch that ends between a delete and its tombstone deletes the key again,
+        // which changes nothing.
+        let expected = ["c 1 x", "c 2 x", "d 1 NULL", "d 2 x", "d 2 NULL", "c 3 x"];
+        assert_eq!(changes_of(DataType::Int64, 1, &messages).await, expected);
+    }
+
+    /// A key inserted again after its delete is stored: the tombstone applies in the
+    /// order of the topic.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_inserted_after_its_tombstone_is_kept() {
+        let int64 = serde_json::json!({"type": "int64"});
+        let messages = [
+            (key("id", &int64, 1), None),
+            (key("id", &int64, 1), Some(event("c", &int64, 1))),
+        ];
+        assert_eq!(
+            changes_of(DataType::Int64, 100, &messages).await,
+            ["d 1 NULL", "c 1 x"]
+        );
+    }
+
+    /// A tombstone's key is read in the unit its schema gives, as an event's row is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tombstone_reads_a_timestamp_key_as_an_event_does() {
+        let micros = serde_json::json!(
+            {"type": "int64", "name": "io.debezium.time.MicroTimestamp", "version": 1}
+        );
+        let at = 1_700_000_000_123_456;
+        let messages = [
+            (key("id", &micros, at), Some(event("c", &micros, at))),
+            (key("id", &micros, at), None),
+        ];
+        assert_eq!(
+            changes_of(
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                100,
+                &messages
+            )
+            .await,
+            [
+                "c 2023-11-14T22:13:20.123456 x",
+                "d 2023-11-14T22:13:20.123456 NULL"
+            ]
+        );
+    }
 
     /// Regression test for #17751 on the Kafka path: an event whose value its
     /// column cannot hold decodes to no batch, so it is skipped and reported,
