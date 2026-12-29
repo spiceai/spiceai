@@ -17,7 +17,12 @@
 //! both answer the previous version. A query reads the scan view and the
 //! searcher at once.
 //!
-//! Controls: `view-before-load` publishes the scan view as soon as the replica
+//! The replica also caches search answers. The switch tells the cache, so an
+//! answer read before a version is not served once the scan view shows it.
+//!
+//! Controls: `cache-not-told` switches without telling the cache, so a query's
+//! scan reads the new version while its search is answered from before it;
+//! `view-before-load` publishes the scan view as soon as the replica
 //! confirms a version and moves search only once the version's runs are in, so
 //! SQL and search answer different versions; `skip-unloadable` treats a run
 //! that failed to load as done, as the switch treats a lookup run (SQL then
@@ -90,6 +95,10 @@ pub(crate) struct State {
     served_while_loading: bool,
     /// A query read a version whose files were all in loaded runs.
     served_from_runs: bool,
+    /// The version the replica's cached search answer was read at, if it holds one.
+    cached: Option<u8>,
+    /// A query's search was answered from the cache.
+    served_from_cache: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +111,8 @@ pub(crate) enum Action {
     Skip(usize),
     PublishView,
     PublishSearch,
+    /// The replica caches the answer a search reads now.
+    Cache,
     Read(usize),
 }
 
@@ -181,6 +192,7 @@ impl Protocol {
             Action::PublishSearch => {
                 self.has("view-before-load") && s.search < s.confirmed && Self::switch_done(s)
             }
+            Action::Cache => s.cached.is_none(),
             Action::Read(q) => s.queries[q].is_none(),
         }
     }
@@ -203,6 +215,8 @@ impl Model for Protocol {
             published_uncovered: false,
             served_while_loading: false,
             served_from_runs: false,
+            cached: None,
+            served_from_cache: false,
         }]
     }
 
@@ -214,6 +228,7 @@ impl Model for Protocol {
             Action::Confirm,
             Action::PublishView,
             Action::PublishSearch,
+            Action::Cache,
         ]);
         for f in 0..COMMITS {
             a.extend([
@@ -242,6 +257,10 @@ impl Model for Protocol {
             Action::Skip(f) => next.status[f] = Status::Skipped,
             Action::PublishView => {
                 next.view = s.confirmed;
+                // The switch tells the cache: an answer read before it is not served after.
+                if !self.has("cache-not-told") {
+                    next.cached = None;
+                }
                 // The protocol publishes the scan view and the searcher
                 // together; the control moves the searcher on its own.
                 if !self.has("view-before-load") {
@@ -259,13 +278,20 @@ impl Model for Protocol {
                 next.search = s.confirmed;
                 next.searchable = Self::searchable_files(s);
             }
+            Action::Cache => next.cached = Some(s.search),
             Action::Read(q) => {
-                let missing = Self::files_of(s.view) & !s.searchable != 0;
+                // A cached answer holds the files of the version it was read at.
+                let (search, searched) = match s.cached {
+                    Some(version) => (version, Self::files_of(version) & s.searchable),
+                    None => (s.search, s.searchable),
+                };
+                let missing = Self::files_of(s.view) & !searched != 0;
                 next.queries[q] = Some(Query {
                     scan: s.view,
-                    search: s.search,
+                    search,
                     missing,
                 });
+                next.served_from_cache |= s.cached.is_some();
                 next.served_while_loading |= s.view < s.confirmed;
                 next.served_from_runs |= s.view > 0
                     && s.view == s.search
@@ -293,6 +319,7 @@ impl Model for Protocol {
             Action::Skip(f) => format!("the replica skips the run over file {f}"),
             Action::PublishView => "the replica publishes the confirmed version".into(),
             Action::PublishSearch => "the replica moves search to the confirmed version".into(),
+            Action::Cache => "the replica caches the answer a search reads now".into(),
             Action::Read(q) => format!("query {q} reads the scan view and the searcher"),
         }
     }
@@ -321,6 +348,10 @@ impl Model for Protocol {
             Property::sometimes(
                 "a query answers a version whose files are all in loaded runs",
                 |_, s: &State| s.served_from_runs,
+            ),
+            Property::sometimes(
+                "a query's search is answered from the cache",
+                |_, s: &State| s.served_from_cache,
             ),
         ]
     }

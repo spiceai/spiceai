@@ -123,6 +123,7 @@ pub mod changes;
 mod deletion;
 mod latest_by_time;
 mod publication;
+pub(crate) use publication::FollowedVersions;
 mod published_append;
 mod slow_refresh;
 mod source_schema;

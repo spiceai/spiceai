@@ -607,6 +607,14 @@ same way; see
   the confirmed version, even if a newer version is already loading. G limits
   the confirming GET and serves as the run's idle window.
   Bounding the switch by the freshness target is a possible follow-up.
+  The switch also tells what the instance keeps outside the table about the
+  version it shows, such as its caches of search results. From before a reader
+  can see the followed version until it can, or until the switch has failed,
+  those caches neither serve nor store an answer read from the table, and an
+  answer read before the switch is not served after it. Model: `search-runs`
+  holds; `search-runs-cache-not-told` (the switch does not tell the cache)
+  finds a query whose scan reads the new version while its search is answered
+  from before it.
   A query reuses a scan view whose head read was sent at most S before the query arrived, or
   else waits for the first view whose head read was sent after it arrived, and
   shares that read with the queries around it. S is the lag a read-only

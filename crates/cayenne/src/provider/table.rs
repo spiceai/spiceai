@@ -49784,6 +49784,10 @@ impl CayenneTableProvider {
         followed: crate::catalog::FollowedCommits,
         runs: Option<super::lookup_index::PreparedFollowedRuns>,
     ) -> Result<()> {
+        // What this instance keeps outside the table about the version it shows
+        // moves with the switch: its followers are held from before a reader can
+        // see the followed version until it can, or the reload has failed.
+        let _switching = self.publication_slot.switching();
         // A table that may write again changes its caches itself.
         let kept_view = view.filter(|_| self.only_follows());
         let _structural_guard = self.structural_version.begin_mutation();

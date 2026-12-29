@@ -804,6 +804,14 @@ pub fn runs() -> Vec<Run> {
             failure: "search finds every file the scan reads",
         },
         Run {
+            name: "search-runs-cache-not-told",
+            family: "search-runs",
+            mode: "search-runs-cache-not-told",
+            bound: 0,
+            seed: None,
+            failure: "a query's scan and search answer one version",
+        },
+        Run {
             name: "standby",
             family: "standby",
             mode: "standby",

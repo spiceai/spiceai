@@ -1123,6 +1123,24 @@ impl Refresher {
 
     pub fn caching(&mut self, caching: &Option<Arc<Caching>>) -> &mut Self {
         self.caching = caching.as_ref().map(Arc::downgrade);
+        // On an instance that follows this dataset instead of writing it, the engine
+        // table switches to each committed version on its own. The caches hear of
+        // each switch through the table.
+        if let (Some(caching), Some(store)) = (
+            &self.caching,
+            data_accelerator_api::find_engine_store(
+                self.accelerator.as_ref(),
+                spice_table::LayerWalk::Write,
+            ),
+        ) {
+            store.publication_slot().follow(
+                "caches",
+                Arc::new(super::refresh_task::FollowedVersions::new(
+                    Weak::clone(caching),
+                    self.dataset_name.clone(),
+                )),
+            );
+        }
         self
     }
 

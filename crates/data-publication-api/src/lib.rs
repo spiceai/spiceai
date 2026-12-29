@@ -155,6 +155,8 @@ struct SlotState {
     attached: Option<Attachment>,
     /// How many [`Suspended`] guards are alive.
     suspended: usize,
+    /// The table's followers, by the name each was registered under.
+    followers: Vec<(&'static str, Arc<dyn VersionFollower>)>,
 }
 
 #[derive(Debug)]
@@ -258,6 +260,58 @@ impl PublicationSlot {
     fn resume(&self) {
         let mut state = self.state.lock();
         state.suspended = state.suspended.saturating_sub(1);
+    }
+}
+
+/// State an instance keeps outside a table about what the table shows, such as a
+/// cache of answers read from it.
+///
+/// A write's participants cover the instance that writes a table. An instance
+/// that follows the table instead (a replica) makes no write: its copy of the
+/// table switches to each version the writer committed. The table tells its
+/// followers of every such switch, so a reader that sees a followed version finds
+/// their state already moved.
+pub trait VersionFollower: Send + Sync + Debug {
+    /// The table is about to show another committed version. The table holds the
+    /// answer from before its readers can see that version until they can, or
+    /// until the switch has failed, and drops it then.
+    fn switching(&self) -> Box<dyn Send + Sync>;
+}
+
+/// What a table's followers answered for one version switch. The table drops it
+/// when the switch ends.
+#[must_use = "the followers take the switch as ended when this drops"]
+pub struct VersionSwitch {
+    _held: Vec<Box<dyn Send + Sync>>,
+}
+
+impl PublicationSlot {
+    /// Registers `follower` under `name` for the table's life, in place of the one
+    /// registered under that name before.
+    pub fn follow(&self, name: &'static str, follower: Arc<dyn VersionFollower>) {
+        let mut state = self.state.lock();
+        state
+            .followers
+            .retain(|(registered, _)| *registered != name);
+        state.followers.push((name, follower));
+    }
+
+    /// Tells every follower that the table is about to show another committed
+    /// version. Hold the answer until the table shows it or the switch has failed.
+    pub fn switching(&self) -> VersionSwitch {
+        let followers: Vec<Arc<dyn VersionFollower>> = self
+            .state
+            .lock()
+            .followers
+            .iter()
+            .map(|(_, follower)| Arc::clone(follower))
+            .collect();
+        VersionSwitch {
+            _held: followers
+                .iter()
+                .map(|follower| follower.switching())
+                .collect(),
+        }
     }
 }
 
@@ -674,6 +728,68 @@ mod tests {
         assert_eq!(
             log.entries(),
             ["publish only", "publish a", "publish b", "publish c"]
+        );
+    }
+
+    /// A follower that records when a switch begins and when its answer is dropped.
+    #[derive(Debug)]
+    struct Following {
+        name: &'static str,
+        log: Arc<Log>,
+    }
+
+    struct Switching {
+        name: &'static str,
+        log: Arc<Log>,
+    }
+
+    impl Drop for Switching {
+        fn drop(&mut self) {
+            self.log.push(format!("switched {}", self.name));
+        }
+    }
+
+    impl VersionFollower for Following {
+        fn switching(&self) -> Box<dyn Send + Sync> {
+            self.log.push(format!("switching {}", self.name));
+            Box::new(Switching {
+                name: self.name,
+                log: Arc::clone(&self.log),
+            })
+        }
+    }
+
+    /// Every follower is told before a switch and holds its answer until the switch
+    /// ends; one registered again under a name replaces the earlier one; and a slot
+    /// with no follower answers nothing.
+    #[test]
+    fn a_switch_holds_every_followers_answer_until_it_ends() {
+        let log = Arc::new(Log::default());
+        let follower = |name| {
+            Arc::new(Following {
+                name,
+                log: Arc::clone(&log),
+            })
+        };
+        let slot = PublicationSlot::default();
+        drop(slot.switching());
+        assert_eq!(log.entries(), Vec::<String>::new(), "no follower");
+
+        slot.follow("caches", follower("old caches"));
+        slot.follow("index", follower("index"));
+        slot.follow("caches", follower("caches"));
+        let switch = slot.switching();
+        log.push("the table shows the version".to_string());
+        drop(switch);
+        assert_eq!(
+            log.entries(),
+            [
+                "switching index",
+                "switching caches",
+                "the table shows the version",
+                "switched index",
+                "switched caches",
+            ]
         );
     }
 }

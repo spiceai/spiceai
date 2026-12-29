@@ -98,6 +98,31 @@ impl PublicationFence {
     }
 }
 
+/// The caches of an instance that follows `table` instead of writing it.
+///
+/// Such an instance runs no refresh: its copy of the table switches to each version
+/// the writer committed, and nothing else tells its caches. Each switch keeps the
+/// table out of the caches while it runs and records the change when it ends, as a
+/// refresh's publication does on the writer, so a result cached before a version
+/// is not served once that version's rows are readable.
+#[derive(Debug)]
+pub(crate) struct FollowedVersions {
+    caching: Weak<Caching>,
+    table: TableReference,
+}
+
+impl FollowedVersions {
+    pub(crate) fn new(caching: Weak<Caching>, table: TableReference) -> Self {
+        Self { caching, table }
+    }
+}
+
+impl spice_table::data_publication_api::VersionFollower for FollowedVersions {
+    fn switching(&self) -> Box<dyn Send + Sync> {
+        Box::new(begin(Some(&self.caching), &self.table))
+    }
+}
+
 /// Begins a publication of `table` in `caching`, if it is still there.
 fn begin(caching: Option<&Weak<Caching>>, table: &TableReference) -> Option<RefreshPublication> {
     caching
