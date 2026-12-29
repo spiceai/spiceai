@@ -6,7 +6,8 @@ description: >
   comma, as this server's do. Two drives read with different tokens each return
   their own rows. A file replaced between two reads of one scan fails the query,
   whichever of the scan's downloads it is replaced before.
-  Of two datasets that read one drive form with different tokens, one is refused.
+  Of two CSV datasets that read one drive form with different tokens, one is
+  refused. Two text datasets with different tokens each return their own text.
   The server stands in for Microsoft Graph behind an HTTPS proxy; `spiced` trusts
   its certificate through `SSL_CERT_FILE`, which macOS does not read, so run this
   script on Linux.
@@ -44,7 +45,7 @@ sources:
         ROOT = '/srv/graph'
         TOKENS = {'me': ['token-me', 'token-me-2'], 'drives/b!d1': ['token-d1']}
         for path, text in {'me/reports/a.csv': 'id,Name\n1,ann\n2,bob\n', 'me/reports/b.csv': 'id,Name\n3,cat\n',
-                           'me/pair/p.csv': 'x,y\n1,2\n', 'drives/b!d1/reports/a.csv': 'id,Name\n7,dan\n'}.items():
+                           'me/pair/p.csv': 'x,y\n1,2\n', 'me/notes/n.txt': 'first account', 'me-2/notes/n.txt': 'second account', 'drives/b!d1/reports/a.csv': 'id,Name\n7,dan\n'}.items():
             os.makedirs(os.path.dirname(f'{ROOT}/{path}'), exist_ok=True)
             with open(f'{ROOT}/{path}', 'w') as f: f.write(text)
         with open('/tmp/graph.pem', 'w') as f: f.write(os.environ['GRAPH_CERT'] + os.environ['GRAPH_KEY'])
@@ -83,7 +84,8 @@ sources:
                 drive = m[1].removesuffix('/drive')
                 if (self.headers['Authorization'] or '').removeprefix('Bearer ') not in TOKENS.get(drive, []):
                     return self.answer(401, {'error': {'code': 'InvalidAuthenticationToken', 'message': 'wrong token'}})
-                target = f'{ROOT}/{drive}/{(m[2] or "").strip("/")}'.rstrip('/')
+                token = self.headers['Authorization'].removeprefix('Bearer ')
+                target = f'{ROOT}/{"me-2" if token == "token-me-2" else drive}/{(m[2] or "").strip("/")}'.rstrip('/')
                 if not os.path.exists(target): return self.answer(404, {'error': {'code': 'itemNotFound', 'message': path}})
                 if m[3] == '/children':
                     return self.answer(200, {'value': [item(f'{target}/{name}') for name in sorted(os.listdir(target))]})
@@ -118,6 +120,12 @@ variants:
         - from: sharepoint://me/reports/
           name: second
           params: { sharepoint_bearer_token: token-me-2, file_format: csv }
+        - from: sharepoint://me/notes/
+          name: text_first
+          params: { sharepoint_bearer_token: token-me, file_format: txt }
+        - from: sharepoint://me/notes/
+          name: text_second
+          params: { sharepoint_bearer_token: token-me-2, file_format: txt }
 
 spicepod:
   version: v1
@@ -202,5 +210,13 @@ steps:
   - start: { ready: false }
     only: two-accounts
   - assert-log: { count: { 'already registered under': 1 } }
+    eventually: 20s
+    only: two-accounts
+  - query: SELECT content FROM text_first
+    expect: { rows: [[first account]] }
+    eventually: 20s
+    only: two-accounts
+  - query: SELECT content FROM text_second
+    expect: { rows: [[second account]] }
     eventually: 20s
     only: two-accounts

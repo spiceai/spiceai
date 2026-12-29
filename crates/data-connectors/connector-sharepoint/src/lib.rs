@@ -218,22 +218,6 @@ impl Sharepoint {
             params.insert("file_format".to_string(), SecretString::from(ext));
         }
 
-        // Datasets load concurrently, so checking for a store with other credentials and
-        // registering this one is a single step.
-        if let Some(session_context) = &self.datafusion_session_context {
-            register_sharepoint_store(
-                &session_context.runtime_env(),
-                &store_url,
-                Arc::new(SharepointObjectStore::new(
-                    Arc::clone(&self.client),
-                    kind,
-                    config,
-                )),
-                store_fingerprint(&self.params, kind, &config),
-                dataset,
-            )?;
-        }
-
         Ok(SharepointListingConnector {
             client: Arc::clone(&self.client),
             store_url,
@@ -253,9 +237,31 @@ impl Sharepoint {
         dataset: &DatasetSpec,
     ) -> DataConnectorResult<Arc<dyn TableProvider>> {
         let connector = self.listing_connector(dataset)?;
+        if connector
+            .get_file_format_and_extension(dataset)
+            .await?
+            .0
+            .is_none()
+        {
+            // A text table reads through the store it holds.
+            return connector.read_provider(context, dataset).await;
+        }
+
+        let store = connector.build_object_store();
+        // Datasets load concurrently, so checking for a store with other credentials and
+        // registering this one is a single step.
+        if let Some(session_context) = &self.datafusion_session_context {
+            register_sharepoint_store(
+                &session_context.runtime_env(),
+                &connector.store_url,
+                Arc::clone(&store),
+                store_fingerprint(&self.params, connector.kind, &connector.config),
+                dataset,
+            )?;
+        }
         let layer = StoreRegistrationLayer {
             url: registry_key_for(&connector.store_url),
-            store: connector.build_object_store(),
+            store,
         };
         let table = connector.read_provider(context, dataset).await?;
         Ok(SpiceTable::over(Arc::new(layer), table))
@@ -992,7 +998,7 @@ impl ListingTableConnector for SharepointListingConnector {
         use datafusion::execution::context::SessionContext;
         use runtime_object_store::registry::default_runtime_env;
 
-        // `Sharepoint::listing_connector` registered the store with the runtime's session.
+        // `Sharepoint::listing_provider` registered the store with the runtime's session.
         if let Some(ctx) = &self.datafusion_session_context {
             return (**ctx).clone();
         }
