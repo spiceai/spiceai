@@ -409,28 +409,31 @@ async fn apply_held_update(
     // The change has committed, so its publishes run to the end in their own
     // task even if this UPDATE is cancelled: dropped, they would leave the
     // committed rows hidden from readers.
-    // A task that ends before its publishes finish (a panic, or the runtime
-    // shutting down) marks the table's outcome unknown before the fences let
-    // a scan list the snapshot: `outcome` drops before `fences`.
-    let publisher = table.clone_for_write();
+    let publish = CommittedPublish {
+        table: table.clone_for_write(),
+        fences,
+        done: false,
+    };
     let publishing = tokio::spawn(async move {
-        let outcome = super::table::CommitOutcomeGuard::arm(&publisher);
-        publisher
-            .run_under_publish_fences(&fences, after_commit.run())
+        let mut publish = publish;
+        publish
+            .table
+            .run_under_publish_fences(&publish.fences, after_commit.run())
             .await;
         #[cfg(test)]
         if PANIC_AFTER_HELD_PUBLISH
             .lock()
-            .remove(publisher.table_name())
+            .remove(publish.table.table_name())
         {
             panic!("a panic a test injected after a held UPDATE published");
         }
-        outcome.disarm();
-        drop(fences);
+        publish.done = true;
     });
+    #[cfg(test)]
+    if ABORT_HELD_PUBLISH_UNRUN.lock().remove(table.table_name()) {
+        publishing.abort();
+    }
     if let Err(source) = publishing.await {
-        // A task cancelled before it first ran never armed `outcome`.
-        table.mark_publication_outcome_unknown();
         return Err(super::Error::UpdateCommittedUnpublished {
             table: table.table_name().to_string(),
             source,
@@ -450,6 +453,24 @@ async fn apply_held_update(
         );
     }
     Ok(HeldAttempt::Committed(matched))
+}
+
+/// A held UPDATE's committed change still to publish, with the scan fences
+/// its publishes run under. Dropped before they finish (a panic, or its task
+/// dropped unrun at shutdown), it marks the table's outcome unknown before
+/// the fences, which drop after it, let a scan list the snapshot.
+struct CommittedPublish {
+    table: CayenneTableProvider,
+    fences: super::table::DeletePublishFences,
+    done: bool,
+}
+
+impl Drop for CommittedPublish {
+    fn drop(&mut self) {
+        if !self.done {
+            self.table.mark_publication_outcome_unknown();
+        }
+    }
 }
 
 /// The UPDATE's result: the number of rows its predicate matched.
@@ -549,6 +570,13 @@ async fn apply_legs(
 /// have run.
 #[cfg(test)]
 pub(crate) static PANIC_AFTER_HELD_PUBLISH: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Tables whose next held UPDATE's publishing task is aborted as soon as it
+/// is spawned: on a current-thread runtime, before it first runs.
+#[cfg(test)]
+pub(crate) static ABORT_HELD_PUBLISH_UNRUN: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashSet<String>>,
 > = std::sync::LazyLock::new(Default::default);
 

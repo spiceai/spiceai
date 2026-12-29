@@ -4430,19 +4430,50 @@ async fn a_held_update_refused_once_applies_on_its_second_attempt() {
     );
 }
 
-/// A held UPDATE whose publishing task fails after its change committed
+/// A held UPDATE whose publishing task panics after its change committed
 /// reports that the UPDATE committed and must not run again, rather than a
-/// bare task error a client would retry. The table refuses work from before
-/// its fences release until it is reloaded, so no scan reads its view in
-/// between, running the statement again applies nothing, and the reloaded
-/// table holds the UPDATE applied once.
+/// bare task error a client would retry
+/// ([`publish_failed_after_commit_says_it_committed`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_update_whose_publish_fails_after_its_commit_says_it_committed() {
-    use crate::provider::update_exec::{ON_HELD_FENCES_RELEASE, PANIC_AFTER_HELD_PUBLISH};
-    let placed = Placed::seeded("held_update_publish_failed").await;
-    PANIC_AFTER_HELD_PUBLISH
-        .lock()
-        .insert(placed.name.to_string());
+    use crate::provider::update_exec::PANIC_AFTER_HELD_PUBLISH;
+    publish_failed_after_commit_says_it_committed(
+        "held_update_publish_failed",
+        &PANIC_AFTER_HELD_PUBLISH,
+        tokio::task::JoinError::is_panic,
+    )
+    .await;
+}
+
+/// As [`a_held_update_whose_publish_fails_after_its_commit_says_it_committed`],
+/// for a publishing task dropped before it first ran, as a runtime shutting
+/// down drops it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_held_update_whose_publish_is_dropped_unrun_says_it_committed() {
+    use crate::provider::update_exec::ABORT_HELD_PUBLISH_UNRUN;
+    publish_failed_after_commit_says_it_committed(
+        "held_update_publish_unrun",
+        &ABORT_HELD_PUBLISH_UNRUN,
+        tokio::task::JoinError::is_cancelled,
+    )
+    .await;
+}
+
+/// Run `UPDATE ... SET v = v + 1 WHERE id < 10` on a seeded table `name`
+/// whose publishing task the fault in `faults` ends after the change
+/// committed, its failure matching `failure`. The UPDATE reports that it
+/// committed. The table refuses work from before its fences release until it
+/// is reloaded, so no scan reads its view in between and running the
+/// statement again applies nothing, and the reloaded table holds the UPDATE
+/// applied once.
+async fn publish_failed_after_commit_says_it_committed(
+    name: &'static str,
+    faults: &parking_lot::Mutex<std::collections::HashSet<String>>,
+    failure: fn(&tokio::task::JoinError) -> bool,
+) {
+    use crate::provider::update_exec::ON_HELD_FENCES_RELEASE;
+    let placed = Placed::seeded(name).await;
+    faults.lock().insert(placed.name.to_string());
     let marked_at_release = Arc::new(parking_lot::Mutex::new(None));
     let outcome_unknown = Arc::clone(placed.provider.publication_outcome_flag());
     let seen = Arc::clone(&marked_at_release);
@@ -4454,8 +4485,8 @@ async fn a_held_update_whose_publish_fails_after_its_commit_says_it_committed() 
         .await
         .expect_err("the UPDATE reports its failed publish");
     assert!(
-        !PANIC_AFTER_HELD_PUBLISH.lock().contains(placed.name),
-        "precondition: the publishing task panicked"
+        !faults.lock().contains(placed.name),
+        "precondition: the fault ended the publishing task"
     );
     assert_eq!(
         *marked_at_release.lock(),
@@ -4471,11 +4502,11 @@ async fn a_held_update_whose_publish_fails_after_its_commit_says_it_committed() 
         panic!("the committed-UPDATE error: {error:?}");
     };
     assert_eq!(table, placed.name, "the dataset it names");
-    assert!(source.is_panic(), "the publishing task's failure: {source}");
+    assert!(failure(source), "the publishing task's failure: {source}");
     assert_eq!(
         error.to_string(),
         format!(
-            "External error: Failed to show the committed UPDATE of dataset 'held_update_publish_failed' to queries: {source}. The UPDATE committed, so do not run it again. The dataset reloads before it serves queries again. Report this at https://github.com/spiceai/spiceai/issues"
+            "External error: Failed to show the committed UPDATE of dataset '{name}' to queries: {source}. The UPDATE committed, so do not run it again. The dataset reloads before it serves queries again. Report this at https://github.com/spiceai/spiceai/issues"
         ),
         "the error text"
     );
@@ -4484,9 +4515,9 @@ async fn a_held_update_whose_publish_fails_after_its_commit_says_it_committed() 
         .expect_err("the table refuses the statement run again until it reloads")
         .to_string();
     assert!(
-        retry.contains(
-            "Table 'held_update_publish_failed' may be in an inconsistent state: an earlier write could not confirm whether it committed"
-        ),
+        retry.contains(&format!(
+            "Table '{name}' may be in an inconsistent state: an earlier write could not confirm whether it committed"
+        )),
         "the refusal: {retry}"
     );
     let mut expected: Vec<(i64, i64)> = (0..10).map(|id| (id, id * 10 + 1)).collect();
