@@ -2740,7 +2740,8 @@ lose the head: its swap rides in the writer's next record.
    (`TakeMerge` on the internal `PublisherService`), and runs one at a time. It
    asks every writer again after each merge that commits, and none while it
    merges.
-2. **Hand out.** The writer chooses inputs as for a merge of its own, claims
+2. **Hand out.** The writer chooses inputs as for a merge of its own, or for its
+   own [bake](#the-bake-on-another-instance) when one is due, claims
    them in memory, commits what it holds buffered, and then answers with the
    inputs, their files and deletion thresholds, the id of the merged snapshot,
    and the merge's *cutoff*: the
@@ -2784,10 +2785,39 @@ Returned merges have places of their own in the writer's queue of commits, so
 merges that wait for storage never keep a staged batch waiting.
 
 Only the merges of protected snapshots of tables that delete by key are handed
-out. The bake, merges of the current snapshot's small files, and tables with a
-lookup or full-text index stay on the writer.
+out, the bake included. Merges of the current snapshot's small files, and tables
+with a lookup or full-text index, stay on the writer.
 
 Model: `compaction-handout-protected`, `compaction-handout-protected-reached`, `compaction-handout-protected-no-input-guard`, `compaction-handout-protected-checks-committed`, `compaction-handout-protected-cutoff-ignores-memory`, `compaction-handout-protected-cutoff-at-landing`, `compaction-handout-protected-hands-out-above-cutoff`, `compaction-handout-protected-reads-older-head`; the holds, the sweep and lost answers: `compaction-handout-keyed`, `compaction-handout-sweep-ignores-hold`, `compaction-handout-holds-retired-output`, `compaction-handout-delete-on-refusal`.
+
+#### The bake on another instance
+
+An object-native table links no file into a snapshot, so its bake is a merge of
+the oldest protected snapshots, followed by a prune of the deletes that merge
+applied from the writer's in-memory index. The other instance runs the merge, and
+the writer prunes.
+
+- **Hand out.** A bake that is due goes out before any other merge. The writer
+  chooses it as it chooses its own: the oldest snapshots but the newest few, up to
+  the pass budget, below any delete still only in its memory, and only when every
+  other live snapshot has applied the deletes up to the *prefix*, the newest row
+  in the inputs, or holds no row that old. The inputs also end before the first
+  snapshot that another merge holds. The writer keeps the prefix in its record.
+- **Commit.** As for any merge, but with the compaction lock held alone, as the
+  writer holds it for a bake of its own: no merge of its own or another
+  instance commits between the check below and the prune.
+- **Prune.** The writer checks the live snapshots against the prefix again, with
+  those of the time of the commit. If they pass, it prunes the deletes up to the
+  lowest of the prefix, the merge's cutoff, the oldest datalake file and the
+  sequence below the oldest inline row. If they do not, the merge stands and
+  nothing is pruned.
+- **When none comes back.** The writer leaves a due bake while an instance runs
+  it, and otherwise for one interval, as for a merge. Then it bakes itself. It does
+  not leave one when the index is over its memory ceiling. An instance runs one
+  bake at a time, its own included.
+
+The model needs no run of its own for this: it hands out any two snapshots, and
+its prune can come at any step, right after a bake's swap included.
 
 ### Lost races
 

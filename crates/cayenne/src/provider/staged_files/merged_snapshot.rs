@@ -52,6 +52,10 @@ pub struct HandedOutMerge {
     /// [`crate::stats::schema_identity`] of the dataset's schema.
     #[prost(uint64, optional, tag = "6")]
     pub(in crate::provider) schema: Option<u64>,
+    /// Whether the merge is a seq-prefix bake, after which the writer prunes the
+    /// deletes it applied.
+    #[prost(bool, tag = "7")]
+    pub(in crate::provider) bake: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -127,6 +131,7 @@ impl HandedOutMerge {
         cutoff: i64,
         newest_delete: Option<i64>,
         schema: Option<u64>,
+        bake: bool,
     ) -> Self {
         Self {
             format: FORMAT,
@@ -135,6 +140,7 @@ impl HandedOutMerge {
             cutoff,
             newest_delete,
             schema,
+            bake,
         }
     }
 

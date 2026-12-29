@@ -19,7 +19,7 @@ limitations under the License.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicI64, AtomicUsize};
 
 use arrow::array::Int64Array;
 use arrow_schema::{DataType, Field, Schema};
@@ -143,6 +143,26 @@ impl Pair {
 
     /// `interval_ms` is the periodic compactor's, 0 for none.
     async fn compacting_every(name: &'static str, batches: i64, interval_ms: u64) -> Self {
+        let config = VortexConfig {
+            compaction_background_interval_ms: interval_ms,
+            ..VortexConfig::default()
+        };
+        Self::configured(name, batches, config).await
+    }
+
+    /// A table whose bake is due once its index holds 100 deletes.
+    async fn with_a_bake_due(name: &'static str, interval_ms: u64) -> Self {
+        let config = VortexConfig {
+            compaction_background_interval_ms: interval_ms,
+            bake_deletion_index_trigger: 100,
+            ..VortexConfig::default()
+        };
+        let pair = Self::configured(name, 9, config).await;
+        assert!(pair.writer.table.bake_owed_now(), "a bake is due");
+        pair
+    }
+
+    async fn configured(name: &'static str, batches: i64, config: VortexConfig) -> Self {
         let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let catalog = open_catalog(&bucket, Access::Writer).await;
         let data_url = format!(
@@ -167,8 +187,7 @@ impl Pair {
                 vortex_config: VortexConfig {
                     inline_max_rows: 0,
                     inline_max_bytes: 0,
-                    compaction_background_interval_ms: interval_ms,
-                    ..VortexConfig::default()
+                    ..config
                 },
             })
             .await
@@ -324,12 +343,20 @@ impl Pair {
     }
 
     fn replica_outcomes(&self) -> Vec<CompactionOutcome> {
+        self.outcomes(CompactionKind::ProtectedSubset)
+    }
+
+    fn outcomes(&self, of: CompactionKind) -> Vec<CompactionOutcome> {
         recorded_compactions::take(self.name)
             .into_iter()
-            .filter(|(kind, _)| *kind == CompactionKind::ProtectedSubset)
+            .filter(|(kind, _)| *kind == of)
             .map(|(_, outcome)| outcome)
             .filter(|outcome| !outcome.as_str().starts_with("declined_"))
             .collect()
+    }
+
+    fn deletes_held(&self) -> usize {
+        self.writer.table.pk_deletion_snapshot().delete_len()
     }
 }
 
@@ -568,6 +595,7 @@ async fn a_merge_that_does_not_match_its_inputs_or_files_is_refused() {
                 claim: None,
                 input_ids,
                 cutoff,
+                bake_prefix: None,
                 expires_at: Instant::now(),
                 committing: false,
             },
@@ -622,7 +650,7 @@ async fn a_return_during_the_commit_of_another_gets_no_definite_answer() {
         for assigned in handed_out.assigned.values_mut() {
             assigned.expires_at = Instant::now();
         }
-        assert_eq!(handed_out.expire(Instant::now()), 0);
+        assert_eq!(handed_out.expire(Instant::now()), []);
         assert_eq!(
             handed_out.next_expiry(),
             None,
@@ -836,5 +864,353 @@ async fn a_delete_an_input_was_exempt_from_overtakes_the_merge() {
     }
     assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Overtaken);
     assert_eq!(pair.live(), before);
+    pair.assert_rows().await;
+}
+
+/// A replica runs the bake that is due, and the writer commits it and prunes the
+/// deletes it applied. Those of the newer snapshots, and those that came
+/// meanwhile, stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replicas_bake_commits_and_the_writer_prunes() {
+    let mut pair = Pair::with_a_bake_due("handed_out_bake", 600_000).await;
+    let mut oldest_first: Vec<String> = pair.live().into_iter().collect();
+    oldest_first.truncate(oldest_first.len() - pair.writer.table.bake_keep_recent_snapshots());
+    let merge = pair.hand_out().await;
+    let inputs: Vec<String> = merge
+        .inputs
+        .iter()
+        .map(|input| input.snapshot_id.clone())
+        .collect();
+    assert_eq!(inputs, oldest_first, "the whole prefix a local bake takes");
+    let merged = pair.merge(&merge).await;
+    pair.upsert(20, 40, 100).await;
+    pair.delete(80, 89).await;
+    let held = pair.deletes_held();
+    let newest = pair.writer.table.deletion_index_max_sequence();
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    let left = pair.deletes_held();
+    assert!(left > 0 && left < held, "pruned {held} deletes to {left}");
+    assert_eq!(pair.writer.table.deletion_index_max_sequence(), newest);
+    pair.assert_rows().await;
+    assert_eq!(
+        pair.commit(&merged).await,
+        MergeCommitOutcome::AlreadyCommitted
+    );
+    assert_eq!(
+        pair.outcomes(CompactionKind::Bake),
+        [CompactionOutcome::Committed]
+    );
+}
+
+/// A bake that comes back with a live snapshot older than its prefix commits, and
+/// prunes nothing: a delete it would drop may hide a row of that snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_returned_bake_prunes_nothing_that_a_live_snapshot_may_need() {
+    let pair = Pair::with_a_bake_due("handed_out_bake_unclean", 600_000).await;
+    let merge = pair.hand_out().await;
+    let merged = pair.merge(&merge).await;
+    let table = &pair.writer.table;
+    let newest = table.deletion_index_max_sequence().expect("deletes");
+    for assigned in table.handed_out_merges.lock().assigned.values_mut() {
+        // Above rows of the snapshots the bake left.
+        assigned.bake_prefix = Some(newest);
+    }
+    let held = pair.deletes_held();
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    assert_eq!(pair.deletes_held(), held);
+    pair.assert_rows().await;
+}
+
+/// The writer leaves a due bake while an instance runs it, and runs it itself
+/// once it did not come back in time. A late return then changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_writer_bakes_what_was_not_returned_in_time() {
+    let pair = Pair::with_a_bake_due("handed_out_bake_expires", 600_000).await;
+    let table = &pair.writer.table;
+    pair.drain_writes_maintenance().await;
+    let trigger = || async {
+        super::super::super::compaction::CompactionRunner::run_compaction_trigger(table.as_ref())
+            .await
+            .expect("a pass")
+    };
+    let merge = pair.hand_out().await;
+    let merged = pair.merge(&merge).await;
+    let held = pair.deletes_held();
+    // Due for long: only the running bake keeps the writer from its own.
+    table.handed_out_merges.lock().bake_due_since = Instant::now().checked_sub(LONGEST_CLAIM);
+    trigger().await;
+    assert_eq!(pair.outcomes(CompactionKind::Bake), []);
+    assert_eq!(pair.deletes_held(), held);
+    for assigned in table.handed_out_merges.lock().assigned.values_mut() {
+        assigned.expires_at = Instant::now();
+    }
+    trigger().await;
+    assert!(pair.deletes_held() < held, "the writer baked and pruned");
+    let live = pair.live();
+    assert!(
+        merge
+            .inputs
+            .iter()
+            .all(|input| !live.contains(&input.snapshot_id))
+    );
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Overtaken);
+    pair.assert_rows().await;
+    assert_eq!(
+        pair.outcomes(CompactionKind::Bake),
+        [CompactionOutcome::Expired, CompactionOutcome::Committed]
+    );
+}
+
+/// With too few snapshots for a merge, no timer and no write, the writer still
+/// runs a bake that an instance took and did not return.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_without_a_timer_takes_a_lost_bake_back() {
+    let config = VortexConfig {
+        compaction_background_interval_ms: 0,
+        bake_deletion_index_trigger: 100,
+        ..VortexConfig::default()
+    };
+    let pair = Pair::configured("handed_out_bake_no_timer", 6, config).await;
+    let table = &pair.writer.table;
+    assert!(table.bake_owed_now());
+    pair.drain_writes_maintenance().await;
+    assert!(!table.post_write_compaction_due(), "no merge is due");
+    let merge = pair.hand_out().await;
+    assert!(merge.bake);
+    let soon = Instant::now() + Duration::from_millis(500);
+    for assigned in table.handed_out_merges.lock().assigned.values_mut() {
+        assigned.expires_at = soon;
+    }
+    table.wake_for_handed_out_merges(soon);
+    pair.assert_leaves(&merge).await;
+    pair.assert_rows().await;
+}
+
+/// The commit of a returned bake waits for a merge that runs beside it: one that
+/// committed between the bake's check and its prune would escape the check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_returned_bake_commits_alone() {
+    let pair = Pair::with_a_bake_due("handed_out_bake_alone", 600_000).await;
+    pair.drain_writes_maintenance().await;
+    {
+        let _writers_own = pair.writer.table.compaction_lock.lock.write().await;
+        assert!(
+            pair.writer.table.choose_bake().await.is_none(),
+            "the writer runs a bake of its own"
+        );
+    }
+    let merge = pair.hand_out().await;
+    let merged = pair.merge(&merge).await;
+    let table = &pair.writer.table;
+    let beside = table.compaction_lock.lock.read().await;
+    let commit = tokio::spawn({
+        let (table, merged) = (Arc::clone(table), merged.clone());
+        async move { table.commit_handed_out_merge(&merged).await }
+    });
+    // A queued exclusive wait refuses every later hold.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while table.compaction_lock.lock.try_read().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the commit waits for the lock alone");
+    assert!(!pair.live().contains(&merged.id));
+    drop(beside);
+    let outcome = commit.await.expect("join").expect("a definite outcome");
+    assert_eq!(outcome, MergeCommitOutcome::Committed);
+    pair.assert_rows().await;
+}
+
+/// An instance runs one bake at a time, its own and other writers' alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_waits_for_its_bake_slot() {
+    let pair = Pair::with_a_bake_due("handed_out_bake_slot", 600_000).await;
+    let slot = Arc::new(tokio::sync::Semaphore::new(0));
+    *pair.replica.table.compaction_lock.bake_slot_override.lock() = Some(Arc::clone(&slot));
+    let merge = pair.hand_out().await;
+    let run = pair.replica.table.run_handed_out_merge(merge.clone());
+    tokio::pin!(run);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut run)
+            .await
+            .is_err(),
+        "another bake holds the slot"
+    );
+    slot.add_permits(1);
+    let merged = run.await.expect("bake").expect("the inputs are live");
+    assert_eq!(slot.available_permits(), 1);
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    pair.assert_rows().await;
+}
+
+/// A bake takes no snapshot that another instance is merging.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bake_ends_before_a_snapshot_another_merge_holds() {
+    let pair = Pair::with_a_bake_due("handed_out_bake_claimed", 600_000).await;
+    let ids: Vec<String> = pair.live().into_iter().collect();
+    let table = &pair.writer.table;
+    let claim = |id: &String| {
+        ProtectedMergeClaimGuard::try_claim(
+            &table.protected_merge_claims,
+            vec![id.clone()],
+            u32::MAX,
+            0,
+            None,
+            |_| true,
+        )
+        .expect("claim")
+    };
+    let held = claim(&ids[3]);
+    let merge = pair.hand_out().await;
+    let inputs: Vec<&String> = merge
+        .inputs
+        .iter()
+        .map(|input| &input.snapshot_id)
+        .collect();
+    assert!(merge.bake);
+    assert_eq!(inputs, ids[..3].iter().collect::<Vec<_>>());
+    drop(held);
+    let merged = pair.merge(&merge).await;
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    pair.assert_rows().await;
+}
+
+/// A seeded generator, `splitmix64`.
+struct SplitMix(u64);
+
+impl SplitMix {
+    /// A number from `from` up to, and without, `to`.
+    fn range(&mut self, from: i64, to: i64) -> i64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        from + i64::try_from((mixed ^ (mixed >> 31)) % to.abs_diff(from)).expect("in range")
+    }
+}
+
+/// Random upserts and deletes before and during each merge a replica runs, bakes
+/// and size-tier merges alike: every instance serves what a map of the writes holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_writes_beside_replica_bakes_keep_every_row() {
+    let seed: u64 = std::env::var("BAKE_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or(0x16250);
+    println!("BAKE_SEED={seed}");
+    let mut rng = SplitMix(seed);
+    let config = VortexConfig {
+        compaction_background_interval_ms: 600_000,
+        compaction_trigger_protected_snapshots: 5,
+        bake_deletion_index_trigger: 60,
+        ..VortexConfig::default()
+    };
+    let mut pair = Pair::configured("handed_out_bake_random", 2, config).await;
+    let (mut bakes, mut merges) = (0, 0);
+    for round in 0..12 {
+        for step in 0..rng.range(1, 4) {
+            random_write(&mut pair, &mut rng, round * 10 + step).await;
+        }
+        let Some(merge) = pair.writer.table.hand_out_merge().await.expect("hand out") else {
+            continue;
+        };
+        let merged = pair.merge(&merge).await;
+        for step in 4..4 + rng.range(0, 3) {
+            random_write(&mut pair, &mut rng, round * 10 + step).await;
+        }
+        assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+        if merge.bake {
+            bakes += 1;
+        } else {
+            merges += 1;
+        }
+        pair.assert_rows().await;
+    }
+    println!("{bakes} bakes, {merges} merges");
+    assert!(bakes > 0);
+}
+
+async fn random_write(pair: &mut Pair, rng: &mut SplitMix, v: i64) {
+    let first = rng.range(0, 400);
+    let last = first + rng.range(0, 80);
+    if rng.range(0, 4) > 0 {
+        pair.upsert(first, last, v).await;
+    } else {
+        pair.delete(first, last).await;
+    }
+}
+
+/// A prune can drop the delete that an input was exempt from before the merge
+/// comes back. It is still in storage, where it would hide the merged rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pruned_delete_an_input_was_exempt_from_overtakes_the_merge() {
+    let pair = Pair::with_batches("handed_out_exempt_pruned", 9).await;
+    let merge = pair.hand_out().await;
+    let mut merged = pair.merge(&merge).await;
+    let table = &pair.writer.table;
+    let oldest = merge.inputs.iter().map(|input| input.threshold).min();
+    let oldest = oldest.expect("inputs");
+    merged.cutoff = oldest;
+    for assigned in table.handed_out_merges.lock().assigned.values_mut() {
+        assigned.cutoff = oldest;
+    }
+    table.prune_deletion_index_at_or_below(i64::MAX);
+    let outcome = pair.commit(&merged).await;
+    let ctx = SessionContext::new();
+    let catalog = open_catalog(&pair.bucket, Access::Replica).await;
+    let opened = builder(&pair.bucket, &pair.data_url, &catalog, &ctx)
+        .open(pair.name)
+        .await
+        .expect("open the location again");
+    let opened = Instance::new(pair.name, ctx, opened);
+    let expected: Vec<(i64, i64)> = pair.expected.iter().map(|(id, v)| (*id, *v)).collect();
+    assert_eq!(opened.rows(pair.name).await, expected, "a new instance");
+    assert_eq!(outcome, MergeCommitOutcome::Overtaken);
+}
+
+/// A merge handed out while a bake prunes takes its cutoff from the pruned index
+/// or the floor, so the floor rises first. A cutoff below a pruned delete, whose
+/// vector is still in storage, would hide the rows of a key written again since.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_floor_of_later_cutoffs_rises_before_a_bake_prunes() {
+    let config = VortexConfig {
+        compaction_background_interval_ms: 600_000,
+        compaction_trigger_protected_snapshots: 4,
+        bake_deletion_index_trigger: 100,
+        ..VortexConfig::default()
+    };
+    let mut pair = Pair::configured("handed_out_bake_floor", 6, config).await;
+    // New keys record no delete, so the bake applies every one there is.
+    for batch in 0..4 {
+        let first = 10_000 + batch * 100;
+        pair.upsert(first, first + 99, 50).await;
+    }
+    let table = Arc::clone(&pair.writer.table);
+    let newest = table.deletion_index_max_sequence().expect("deletes");
+    let merge = pair.hand_out().await;
+    assert!(merge.bake);
+    let merged = pair.merge(&merge).await;
+    let floor = Arc::new(AtomicI64::new(-1));
+    *table.test_pre_bake_prune_publish_hook.lock() = Some(Box::new({
+        let (table, floor) = (Arc::clone(&table), Arc::clone(&floor));
+        move || {
+            Box::pin(async move {
+                let raised = table.pruned_delete_sequence.load(Ordering::SeqCst);
+                floor.store(raised, Ordering::SeqCst);
+            })
+        }
+    }));
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    assert_eq!(pair.deletes_held(), 0);
+    assert_eq!(floor.load(Ordering::SeqCst), newest);
+    for batch in 4..6 {
+        let first = 10_000 + batch * 100;
+        pair.upsert(first, first + 99, 50).await;
+    }
+    let merge = pair.hand_out().await;
+    assert_eq!(merge.cutoff, newest);
+    let merged = pair.merge(&merge).await;
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
     pair.assert_rows().await;
 }

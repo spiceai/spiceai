@@ -7,7 +7,8 @@ description: >
   replicates it and merges files for A while the source inserts, updates and
   deletes rows. B is killed while it holds a merge: A takes the merge back and
   merges the files itself. Started again, B merges and A commits the results.
-  B merges for a dataset whose name needs quotes as well.
+  B merges for a dataset whose name needs quotes as well, and runs a bake, after
+  which A drops the deletes the bake applied.
   When B loses the location it says once that A merges the files. Both
   instances answer as the source does.
 
@@ -52,6 +53,8 @@ spicepod:
         refresh_mode: changes
         primary_key: o_id
         params:
+          # Reached only by the updates of a step that means to.
+          cayenne_bake_deletion_index_trigger: '20000'
           cayenne_cdc_mem_tier_min_flush_bytes: '0'
           cayenne_inline_flush_max_segments: '1'
     - from: postgres:public.quoted
@@ -159,6 +162,27 @@ steps:
     only: a
 
   - stop-background: { id: churn }
+    only: a
+  - <<: *same_rows
+    only: [a, b]
+
+  # Enough deletes for a bake, which B runs while the source changes more rows.
+  - source-exec:
+      src: INSERT INTO orders SELECT 3000000 + i, 'B', i FROM generate_series(1, 12000) AS i
+    only: a
+  - background:
+      id: churn_bake
+      source-exec:
+        src: |
+          UPDATE orders SET o_status = 'C', o_total = o_total + 1 WHERE o_id > 3000000 AND o_id % 4 = ${round} % 4;
+          DELETE FROM orders WHERE o_id % 107 = ${round} % 107;
+      every: 500ms
+    only: a
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders, kind: bake, outcome: committed, ran_on: replica }, above: 1, timeout: 90s }
+    only: a
+  - wait-metric: { name: cayenne_compaction_merged_bytes_count, labels: { table: orders, kind: bake, ran_on: replica }, above: 1, timeout: 10s }
+    only: b
+  - stop-background: { id: churn_bake }
     only: a
   - <<: *same_rows
     only: [a, b]
