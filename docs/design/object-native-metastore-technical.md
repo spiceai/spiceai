@@ -2794,9 +2794,9 @@ waits for the commits under way and holds back others until it has pruned. A
 dataset has one bake out at a time, since every bake takes the oldest snapshots.
 While merges that are out hold those, a due bake waits for them and no other
 merge goes out. An instance without room for a due bake is given a merge of the
-snapshots the bake does not need. An instance that lost a merge asks for none of
-that dataset for as long as the writer waits for the lost one, so one that cannot
-reach the location does not take every merge.
+snapshots the bake does not need. After a merge failed, an instance asks for none
+of that dataset for as long as the writer waits for one that size, and at least 30
+seconds, so one that cannot reach the location does not take every merge.
 
 Returned merges have places of their own in the writer's queue of commits, so
 merges that wait for storage never keep a staged batch waiting.

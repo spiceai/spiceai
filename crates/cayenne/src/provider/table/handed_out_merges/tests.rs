@@ -1792,23 +1792,39 @@ async fn a_due_bake_goes_out_before_later_merges() {
     pair.assert_rows().await;
 }
 
-/// The snapshots past those a due bake needs still go out in other merges.
+/// The snapshots past those a due bake needs still go out to an instance that
+/// cannot take the bake.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_bake_reserves_its_own_snapshots_only() {
+async fn a_due_bake_reserves_its_own_snapshots_only() {
     let config = VortexConfig {
         compaction_background_interval_ms: 600_000,
         compaction_trigger_protected_snapshots: 5,
+        bake_deletion_index_trigger: 100,
         ..VortexConfig::default()
     };
-    let pair = Pair::configured("handed_out_reserved", 12, config).await;
+    let pair = Pair::configured("handed_out_reserved", 16, config).await;
     let table = &pair.writer.table;
-    let mut oldest: Vec<String> = table.protected_snapshots.load().keys().cloned().collect();
-    oldest.sort();
-    let reserved: HashSet<String> = oldest.into_iter().take(4).collect();
-    let merge = table.choose_subset_merge(None, &reserved).await;
-    let inputs = merge.expect("a merge of the others").inputs;
-    assert!(inputs.len() >= 5);
-    assert!(inputs.iter().all(|(id, _)| !reserved.contains(id)));
+    // One pass, and so the bake, reads less than half of the snapshots.
+    let all = table.choose_subset_merge(None, &HashSet::new()).await;
+    let all = all.expect("a merge is due");
+    let each = all.bytes / u64::try_from(all.inputs.len()).expect("a few");
+    let budget = &table.compaction_lock.pass_budget;
+    budget.store(each * 6, Ordering::Relaxed);
+    let merge = table.hand_out_merge(None, false).await.expect("hand out");
+    let merge = merge.expect("a merge of the others");
+    assert!(!merge.bake);
+    let bake = pair.hand_out().await;
+    assert!(bake.bake);
+    let ids = |merge: &HandedOutMerge| -> HashSet<String> {
+        let inputs = merge.inputs.iter();
+        inputs.map(|input| input.snapshot_id.clone()).collect()
+    };
+    assert!(ids(&merge).is_disjoint(&ids(&bake)));
+    for merge in [&merge, &bake] {
+        let merged = pair.merge(merge).await;
+        assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    }
+    pair.assert_rows().await;
 }
 
 /// The snapshots of a lost merge are the writer's, and the others still go out.

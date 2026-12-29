@@ -6647,6 +6647,9 @@ pub(crate) struct CompactionLock {
     /// Puts the deletion index over its memory ceiling.
     #[cfg(test)]
     over_memory_ceiling: std::sync::atomic::AtomicBool,
+    /// A pass budget lower than the pool's, or 0 for that one.
+    #[cfg(test)]
+    pass_budget: std::sync::atomic::AtomicU64,
     /// Test-only seam a compaction trigger's bake runs as it chooses, before it
     /// takes the bake slot, with whether it waits for a busy slot (`true`) or
     /// skips it. A bake run directly, which always waits, does not run it.
@@ -24300,6 +24303,10 @@ impl CayenneTableProvider {
 
     fn protected_merge_input_budget_bytes(&self) -> Option<u64> {
         use datafusion::execution::memory_pool::MemoryPool;
+        #[cfg(test)]
+        if let budget @ 1.. = self.compaction_lock.pass_budget.load(Ordering::Relaxed) {
+            return Some(budget);
+        }
         let env = super::compaction::compaction_runtime_env()
             .unwrap_or_else(|| Arc::clone(self.context.runtime_env()));
         let limit = MemoryPool::memory_limit(&*env.memory_pool);
