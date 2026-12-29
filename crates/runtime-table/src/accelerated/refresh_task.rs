@@ -86,13 +86,14 @@ use runtime_datafusion::refresh_sql;
 use runtime_datafusion::schema_provider::ensure_schema_exists;
 use runtime_datafusion::session_config::get_df_default_config;
 use runtime_datafusion_index::analyzer::{
-    IndexTableScanExtensionPlanner, IndexTableScanOptimizerRule,
+    IndexTableScanExtensionPlanner, IndexTableScanOptimizerRule, index_stream,
 };
 use runtime_metrics::acceleration as metrics;
 use runtime_metrics::telemetry::track_bytes_processed;
 use runtime_object_store::registry::default_runtime_env;
 use runtime_request_context::{AsyncMarker, RequestContext};
 use runtime_status as status;
+use runtime_table_partition::provider::PartitionTableProvider;
 use snafu::{OptionExt, ResultExt};
 use spice_table::{LayerWalk, SpiceTable};
 use spicepod::metric::Metrics;
@@ -182,6 +183,32 @@ fn metadata_enriched_table_provider_preserving_indexes(
 struct RefreshStat {
     pub num_rows: usize,
     pub memory_size: usize,
+}
+
+/// The scan rule computes the indexes on the top layer. Leave it the
+/// indexes that supply columns, keeping the original provider intact for
+/// searches and concurrent reads.
+fn without_external_indexes(source: Arc<dyn TableProvider>) -> Arc<dyn TableProvider> {
+    let Some(table) = source.downcast_ref::<SpiceTable>() else {
+        return source;
+    };
+    if !table
+        .indexes()
+        .iter()
+        .any(|index| index.requires_external_sync())
+    {
+        return source;
+    }
+    let scan_indexes = table
+        .indexes()
+        .iter()
+        .filter(|index| !index.requires_external_sync())
+        .cloned()
+        .collect();
+    SpiceTable::over(
+        Arc::new(spice_table::IndexLayer::with_indexes(scan_indexes)),
+        Arc::clone(table.below()),
+    )
 }
 
 /// Collects the indexes attached anywhere in a dataset's stack.
@@ -1103,16 +1130,13 @@ impl RefreshTask {
                     Ok(pinned) => {
                         let source = pinned.as_ref().map(|read| Arc::clone(&read.provider));
                         append_cursor_to_save = pinned.map(|read| read.cursor);
-                        match self
-                            .get_full_or_incremental_append_update_from(refresh, None, source)
-                            .await
-                        {
-                            Ok(update) if refresh.versions_by_time.is_some() => {
-                                self.select_latest_by_time(refresh, update, StoredRowsFrom::None)
-                                    .await
-                            }
-                            other => other,
-                        }
+                        self.get_full_or_incremental_append_update_from(
+                            refresh,
+                            None,
+                            source,
+                            StoredRowsFrom::None,
+                        )
+                        .await
                     }
                     Err(e) => Err(e),
                 }
@@ -1627,8 +1651,13 @@ impl RefreshTask {
             time,
             partition: PartitionMark::Unbounded,
         });
-        self.get_full_or_incremental_append_update_from(refresh, mark, None)
-            .await
+        self.get_full_or_incremental_append_update_from(
+            refresh,
+            mark,
+            None,
+            StoredRowsFrom::from_mark(overwrite_timestamp_in_nano),
+        )
+        .await
     }
 
     /// [`Self::get_full_or_incremental_append_update`] reading from `source` instead of
@@ -1639,6 +1668,7 @@ impl RefreshTask {
         refresh: &Refresh,
         mark: Option<AppendMark>,
         source: Option<Arc<dyn TableProvider>>,
+        stored_from: StoredRowsFrom,
     ) -> Result<StreamingDataUpdate, RetryError<super::Error>> {
         let dataset_name = self.dataset_name.clone();
         let filter_converter = self.get_filter_converter(refresh);
@@ -1697,7 +1727,7 @@ impl RefreshTask {
             Some(source) => source,
             None => self.source_provider().await,
         };
-        self.get_data_update(filters, &refresh, update_type, source)
+        self.get_data_update(filters, &refresh, update_type, source, stored_from)
             .await
     }
 
@@ -1839,18 +1869,14 @@ impl RefreshTask {
                 // saved, since the next refresh could not tell a crash apart.
                 let replaying = saved.write_may_have_landed()
                     || self.save_pending_cursor(store, &read.cursor).await.is_err();
-                let update = self
-                    .get_data_update(vec![], refresh, UpdateType::Append, read.provider)
-                    .await?;
                 let from = read
                     .seed
                     .map_or(StoredRowsFrom::All, StoredRowsFrom::from_seed);
-                let update = if self.keeps_newest(refresh) {
-                    // Keep-newest compares every incoming row with its key's stored
-                    // version, which drops a replayed row or an overwrite's copy of a
-                    // stored row as a re-read.
-                    self.select_latest_by_time(refresh, update, from).await?
-                } else if replaying {
+                let update = self
+                    .get_data_update(vec![], refresh, UpdateType::Append, read.provider, from)
+                    .await?;
+                // Version selection already drops a replay of a stored row.
+                let update = if replaying && !self.keeps_newest(refresh) {
                     self.except_existing_records_from(refresh, update, from)
                         .await?
                 } else {
@@ -2046,30 +2072,17 @@ impl RefreshTask {
                     other => other,
                 };
 
-                match self
-                    .get_full_or_incremental_append_update_from(refresh, mark, source)
-                    .await
-                {
-                    // Ordering versions by time replaces the exact-row dedupe: it is
-                    // seeded with the stored keys and times from the same window start.
-                    // A refresh that keeps the last arrival still needs the dedupe, or
-                    // every append re-adds its whole overlap window.
+                let data = self
+                    .get_full_or_incremental_append_update_from(refresh, mark, source, stored_from)
+                    .await?;
+                // Version selection already compares against the stored rows.
+                // Last-arrival refreshes still need exact-row deduplication
+                // against the very same mark the source filter used (#12492).
+                if self.keeps_newest(refresh) {
                     Ok(data)
-                        if refresh.versions_by_time.is_some()
-                            && self.version_ordering(refresh).is_some() =>
-                    {
-                        self.select_latest_by_time(refresh, data, stored_from).await
-                    }
-                    // Reuse `timestamp`: the dedupe must compare against the same mark the
-                    // source filter just used, not a freshly read one (#12492).
-                    Ok(data) => match self
-                        .except_existing_records_from(refresh, data, stored_from)
+                } else {
+                    self.except_existing_records_from(refresh, data, stored_from)
                         .await
-                    {
-                        Ok(data) => Ok(data),
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(e),
                 }
             }
             Err(e) => {
@@ -2087,16 +2100,21 @@ impl RefreshTask {
     /// switching the dataset to the last arrival.
     fn version_ordering(&self, refresh: &Refresh) -> Option<(Vec<String>, String)> {
         let time_column = refresh.time_column.clone()?;
-        let accelerator_schema = self.accelerator.schema();
-        let key_columns = self
-            .accelerator
-            .constraints()
-            .map_or_else(Vec::new, |constraints| {
-                data_accelerator_api::get_primary_keys_from_constraints(
-                    constraints,
-                    &accelerator_schema,
-                )
-            });
+        // A table stored in child tables enforces its key in each partition.
+        // Read the stored key even before the first partition exists, without
+        // advertising a global uniqueness constraint to the query planner.
+        let key_columns = if let Some(partitioned) = spice_table::find_concrete::<
+            PartitionTableProvider,
+        >(
+            self.accelerator.as_ref(), LayerWalk::Write
+        ) {
+            partitioned.creator().primary_key().to_vec()
+        } else {
+            data_accelerator_api::get_primary_keys_from_constraints(
+                self.accelerator.constraints()?,
+                &self.accelerator.schema(),
+            )
+        };
         // A table without a primary key keeps every row, and one whose key holds the
         // time column gives every version a key of its own.
         if key_columns.is_empty() || key_columns.contains(&time_column) {
@@ -2116,6 +2134,8 @@ impl RefreshTask {
         refresh: &Refresh,
         update: StreamingDataUpdate,
         stored_from: StoredRowsFrom,
+        (key_columns, time_column): (Vec<String>, String),
+        resolve_after_write: bool,
     ) -> Result<StreamingDataUpdate, RetryError<super::Error>> {
         let dataset = self.dataset_name.to_string();
         let not_applied = |error: &DataFusionError| {
@@ -2124,11 +2144,7 @@ impl RefreshTask {
                     .unwrap_or_else(|| error.to_string()),
             })
         };
-        let Some((key_columns, time_column)) = self.version_ordering(refresh) else {
-            return Ok(update);
-        };
         let accelerator_schema = self.accelerator.schema();
-        let dedup = refresh.versions_by_time.unwrap_or_default();
         // Synchronized copies read the rows the accelerator kept.
         // The accelerator orders a key's copies by version only against the copies one
         // write holds: a write that replaces the table, or an append it takes as a first
@@ -2136,7 +2152,7 @@ impl RefreshTask {
         // one, and it confirms that again as it writes, refusing the append otherwise.
         // An append with no high-water mark reads the whole source, so into an empty
         // acceleration it is such a load.
-        if dedup.versions_resolved_after_write
+        if resolve_after_write
             && stored_from == StoredRowsFrom::None
             && match update.update_type {
                 UpdateType::Overwrite => true,
@@ -2762,9 +2778,57 @@ impl RefreshTask {
         }
     }
 
+    /// Keep the index write in the sink's write window, but after version
+    /// selection. Otherwise a rejected row can replace a stored row's search
+    /// terms (#18536). Indexes computing columns still run during the scan.
+    async fn get_data_update(
+        &self,
+        filters: Vec<Expr>,
+        refresh: &Refresh,
+        update_type: UpdateType,
+        source: Arc<dyn TableProvider>,
+        stored_from: StoredRowsFrom,
+    ) -> Result<StreamingDataUpdate, RetryError<super::Error>> {
+        let Some((versions, ordering)) =
+            refresh.versions_by_time.zip(self.version_ordering(refresh))
+        else {
+            return self
+                .read_update(filters, refresh, update_type, source)
+                .await;
+        };
+
+        // A pinned read can be a bare provider. Use the dataset's indexes,
+        // which receive the sink's lifecycle hooks even on a pinned read.
+        let mut indexes = indexes_from_federated(&self.federated);
+        indexes.retain(|index| index.requires_external_sync());
+        let source = if indexes.is_empty() {
+            source
+        } else {
+            without_external_indexes(source)
+        };
+        let update = self
+            .read_update(filters, refresh, update_type, source)
+            .await?;
+        // Resolving conflicts inside the accelerator would send the losing
+        // versions to the external index on full and first loads.
+        let mut selected = self
+            .select_latest_by_time(
+                refresh,
+                update,
+                stored_from,
+                ordering,
+                indexes.is_empty() && versions.versions_resolved_after_write,
+            )
+            .await?;
+        if !indexes.is_empty() {
+            selected.data = index_stream(selected.data.schema(), selected.data, indexes);
+        }
+        Ok(selected)
+    }
+
     /// Reads the rows of one refresh from `federated_provider`, registered under the
     /// dataset's name so its `refresh_sql` resolves against it, written as `update_type`.
-    async fn get_data_update(
+    async fn read_update(
         &self,
         mut filters: Vec<Expr>,
         refresh: &Refresh,

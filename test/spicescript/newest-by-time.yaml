@@ -6,7 +6,8 @@ description: >
   the row with the greatest time, whatever order the versions arrive in (a
   newer version first, the older one hundreds of thousands of rows later), a
   NULL time being the oldest: under full and append refresh (a late, older
-  row does not replace a stored newer one; a newer one does), with
+  row does not replace a stored newer one; a newer one does), including
+  partitioned tables and full-text search, with
   retention_sql, with `cayenne_pk_conflict_detection: none`, after every row
   is deleted, and in a localpod child; in memory and file mode.
 
@@ -23,6 +24,9 @@ matrix:
 # with the data in an S3 state location too.
 variants:
   as-written: federated
+  partitioned:
+    when: { mode: file }
+    datasets: { e_app: { acceleration: { partition_by: ['bucket(2, id)'] } } }
   object-native: object-native
   object-native-s3: object-native-s3
 
@@ -46,13 +50,27 @@ spicepod:
       name: e_app
       params: ${sources.src.params}
       time_column: occurred_at
-      acceleration:
+      acceleration: &append
         enabled: true
         engine: cayenne
         mode: '${matrix.mode}'
         refresh_mode: append
         refresh_append_overlap: 7d
         primary_key: id
+    - from: postgres:public.app_src
+      name: e_search
+      params: ${sources.src.params}
+      time_column: occurred_at
+      acceleration: *append
+      columns: &search
+        - name: v
+          full_text_search: { enabled: true, row_id: [id] }
+    - from: postgres:public.app_src
+      name: e_search_full
+      params: ${sources.src.params}
+      time_column: occurred_at
+      acceleration: { <<: *append, refresh_mode: full }
+      columns: *search
     - from: postgres:public.ret_src
       name: e_ret
       params: ${sources.src.params}
@@ -138,16 +156,44 @@ steps:
 
   # Append: a late row older than the stored version does not replace it; a
   # newer one does; a new key arrives.
+  - &stored
+    query: SELECT id, v FROM text_search(e_search, 'stored')
+    expect: { rows: [['1', 'stored-jan10']] }
   - source-exec: { src: "INSERT INTO app_src VALUES (1, '2026-01-08', 'late-jan8'), (10, '2026-01-09', 'new-key')" }
   - refresh: e_app
   - query: SELECT id, v FROM e_app
     expect: { rows: [['1', 'stored-jan10'], ['9', 'other-key'], ['10', 'new-key']] }
     eventually: 30s
+  # The table and search index must choose the same versions (#18536).
+  - refresh: e_search
+  - &docs
+    query: SELECT id, occurred_at, v FROM e_search
+    oracle-sql: &latest SELECT DISTINCT ON (id) id, occurred_at, v FROM app_src ORDER BY id, occurred_at DESC NULLS LAST
+  - *stored
+  - query: SELECT id, v FROM text_search(e_search, 'late')
+    expect: { rows: [] }
+    expect-empty: true
+  # A replacing write sees both versions in the source scan too.
+  - refresh: e_search_full
+  - query: SELECT id, occurred_at, v FROM e_search_full
+    oracle-sql: *latest
+  - query: SELECT id, v FROM text_search(e_search_full, 'stored')
+    expect: { rows: [['1', 'stored-jan10']] }
+  - query: SELECT id, v FROM text_search(e_search_full, 'late')
+    expect: { rows: [] }
+    expect-empty: true
   - source-exec: { src: "INSERT INTO app_src VALUES (1, '2026-01-12', 'newer-jan12')" }
   - refresh: e_app
   - query: SELECT id, v FROM e_app
     expect: { rows: [['1', 'newer-jan12'], ['9', 'other-key'], ['10', 'new-key']] }
     eventually: 30s
+  - refresh: e_search
+  - *docs
+  - query: SELECT id, v FROM text_search(e_search, 'newer')
+    expect: { rows: [['1', 'newer-jan12']] }
+  - query: SELECT id, v FROM text_search(e_search, 'stored')
+    expect: { rows: [] }
+    expect-empty: true
 
   # Append with retention_sql: a key whose newest version matches goes, in the
   # first load and in a later append.
