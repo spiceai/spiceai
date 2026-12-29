@@ -1910,6 +1910,44 @@ async fn a_deferred_forget_is_retried(name: &'static str, deferral: Deferral) {
     }
 }
 
+/// Two observers that read the retired set on either side of a commit can
+/// finish in the other order. The older read, applied last, leaves the timers
+/// of the files that commit retired as they are, so their retention is not
+/// restarted. A newer read that no longer names a file stops timing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_retired_set_observed_last_keeps_the_newer_sets_timers() {
+    let (provider, _, _) = create_in("older_retired_set_last", Keys::Keyed).await;
+    let kept = "kept_00000.vortex".to_string();
+    let retired_between = "retired_between_00000.vortex".to_string();
+
+    provider
+        .observe_retired_files(&[kept.clone(), retired_between.clone()], Some(2))
+        .await;
+    let started = provider
+        .retired_file_timer(&retired_between)
+        .expect("the newer set times the file its commit retired");
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    provider
+        .observe_retired_files(std::slice::from_ref(&kept), Some(1))
+        .await;
+    assert_eq!(
+        provider.retired_file_timer(&retired_between),
+        Some(started),
+        "an older retired set observed last restarted the retention of a file a later commit retired"
+    );
+
+    provider
+        .observe_retired_files(std::slice::from_ref(&kept), Some(3))
+        .await;
+    assert_eq!(
+        provider.retired_file_timer(&retired_between),
+        None,
+        "a newer retired set that no longer names a file stops timing it"
+    );
+    assert!(provider.retired_file_timer(&kept).is_some());
+}
+
 /// A retired-file sweep that comes due while another holder has the deletion
 /// claim runs once the claim is free: with no further write and no sweep asked
 /// for, the retired files are deleted and leave the retirement record.
