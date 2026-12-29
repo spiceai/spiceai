@@ -141,6 +141,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] [DuckLake Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/ducklake/README.md)
      - [ ] [MSSQL Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/mssql/README.md)
      - [ ] [MySQL Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/mysql/README.md)
+     - [ ] [Oracle Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/oracle/README.md)
      - [ ] [PostgreSQL Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/postgres/README.md)
      - [ ] [PostgreSQL Catalog CDC](https://github.com/spiceai/cookbook/blob/trunk/catalogs/postgres-cdc/README.md)
 
@@ -263,14 +264,15 @@ For release lines 2.4 and earlier, follow the release steps in that branch's cop
 
 In these steps, `{version}` is the version in `version.txt` on the release branch, without a leading `v` (for example `1.0.0-rc.1`).
 
-- [ ] Cherry-pick the release notes (`docs/release_notes/v{version}.md`) onto the release branch. Without them, `publish_release` publishes a stable version as a pre-release.
+- [ ] Cherry-pick the release notes (`docs/release_notes/v{version}.md`) onto the release branch. Without them, `publish_release` prints a command that publishes a stable version as a pre-release.
 - [ ] Check the release branch head has a green `trunk-tests` status, the full post-merge suite. If it has none yet, run `gh workflow run trunk_tests.yml --ref release/{major.minor} -f branch=release/{major.minor}` and wait for it.
-- [ ] Run [build_release](https://github.com/spiceai/spiceai/actions/workflows/build_release.yml) on the release branch with `release_version` set to `{version}`. Don't create or push the release tag: `publish_release` creates it. Its `Release health` job refuses a commit without a green `trunk-tests` status; set `unhealthy_reason` only for a known flake or infrastructure fault.
+- [ ] Run [build_release](https://github.com/spiceai/spiceai/actions/workflows/build_release.yml) on the release branch with `release_version` set to `{version}`. Don't create or push the release tag: the command that `publish_release` prints creates it. Its `Release health` job refuses a commit without a green `trunk-tests` status; set `unhealthy_reason` only for a known flake or infrastructure fault.
   - [ ] Wait for the [build_release run](https://github.com/spiceai/spiceai/actions/workflows/build_release.yml) to finish successfully.
-- [ ] Create a [draft GitHub Release](https://github.com/spiceai/spiceai/releases/new) with the new tag `v{version}`, targeting the release branch. Leave the description empty to use the checked-in release notes, or paste the notes. Don't set the pre-release or latest options: `publish_release` sets them when it publishes.
+- [ ] Create a [draft GitHub Release](https://github.com/spiceai/spiceai/releases/new) with the new tag `v{version}`, targeting the release branch. Leave the description empty to use the checked-in release notes, or paste the notes. Don't set the pre-release or latest options: the command that `publish_release` prints sets them.
 - [ ] Run [publish_release](https://github.com/spiceai/spiceai/actions/workflows/publish_release.yml) on the release branch with `release_version` set to `{version}`. If commits that don't change the release were merged to the release branch after the build, set `commit` to the full SHA that `build_release` built.
-  - [ ] Have a release approver other than the person who started the run approve the `publish` job. It publishes the release and marks it automatically: an RC as a pre-release, and a stable version as the latest release when it's the highest stable version released.
-  - [ ] Check the [GitHub Release](https://github.com/spiceai/spiceai/releases) has its binaries and is marked as described above. There is nothing to mark by hand.
+  - [ ] Wait for the `upload` job. It needs no approval. It attaches the binaries to the draft release and leaves it a draft. Its log and job summary show the `gh release edit` command for this release, with the pre-release and latest options and the built commit.
+  - [ ] Run that command. It publishes the release and creates the tag at the built commit. It marks an RC as a pre-release, and a stable version as the latest release when it's the highest stable version released.
+  - [ ] Have a release approver other than the person who started the run approve the `publish` job. Approve it only after the command was run: approving means that the release is published. The job changes nothing. It checks that the release is published, has the correct pre-release and latest options, has its tag at the built commit, and holds exactly the assets of the build. If it fails, its message lists every problem and how to fix it. Fix them, then re-run the failed jobs.
   - [ ] Monitor the [publish_release run](https://github.com/spiceai/spiceai/actions/workflows/publish_release.yml) for the Docker image builds. When they finish, approve the Docker image publish job. It pushes the `{version}` image tag, and moves `latest` automatically when the release is the latest release. Open source releases publish no CUDA image.
   - [ ] Check the [Docker Hub](https://hub.docker.com/r/spiceai/spiceai/tags) and [GHCR](https://github.com/spiceai/spiceai/pkgs/container/spiceai) image tags.
   - If a job fails, re-run the failed jobs of the same run.

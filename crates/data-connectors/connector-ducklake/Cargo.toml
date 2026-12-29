@@ -14,7 +14,6 @@ async-trait.workspace = true
 data_components = { path = "../../data_components", features = ["adbc"] }
 datafusion.workspace = true
 datafusion-table-providers = { workspace = true, features = ["adbc-federation"] }
-adbc_driver_manager.workspace = true
 runtime-component = { path = "../../runtime-component" }
 runtime-datafusion = { path = "../../runtime-datafusion" }
 runtime-parameters = { path = "../../runtime-parameters" }
