@@ -220,10 +220,10 @@ impl Default for MultipartUpload {
 const STANDARD_ANALYZER_ID: &str = "tantivy-simple-lowercase-v1";
 
 impl FullTextWrite {
-    /// Index text with the default analyzer for native search.
+    /// Index text with the shared default analyzer.
     #[must_use]
     pub fn for_local_search(column: String) -> Self {
-        Self::for_local_search_with_analyzer(column, Analyzer::Standard)
+        Self::for_local_search_with_analyzer(column, Analyzer::default())
     }
 
     /// Index text with a built-in analyzer and store its identity with the runs.

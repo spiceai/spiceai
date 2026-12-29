@@ -24,9 +24,10 @@ use tantivy::tokenizer::{
 };
 
 /// The rules for turning text into searchable terms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Analyzer {
     /// Tantivy's English stemmer and built-in token length limit.
+    #[default]
     English,
     /// Lowercase Unicode alphanumeric tokens without stemming.
     Standard,

@@ -83,7 +83,7 @@ fn needs_unique_field(primary_key: &[String], search_fields: &[String]) -> bool 
 /// A [`TextOptions`] for the default English analyzer.
 /// The `text_match` in-memory fallback uses these default options.
 pub(crate) fn tokenized_text_options() -> TextOptions {
-    text_options(Analyzer::English)
+    text_options(Analyzer::default())
 }
 
 fn text_options(analyzer: Analyzer) -> TextOptions {
