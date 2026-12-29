@@ -5570,6 +5570,68 @@ async fn a_case_in_a_nested_loop_join_protects_its_branches() {
     }
 }
 
+/// spiceai/datafusion#389. A subquery inside a boolean `CASE` is answered, and a join key
+/// inside one makes a hash join. A `CASE` that guards a division stays. The rows are those of
+/// the fork's `case_boolean.slt`, which takes them from `DuckDB` and `PostgreSQL`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boolean_case_answers_its_subqueries_and_guards_its_divisions() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE guarded(n INT) AS VALUES (2), (10), (0), (NULL)",
+            "CREATE TABLE case_outer(k INT) AS VALUES (1), (2), (3), (NULL)",
+            "CREATE TABLE case_inner(k INT, v INT) AS VALUES \
+             (1, 10), (1, NULL), (2, NULL), (NULL, 20)",
+            "CREATE TABLE guarded_l(id INT, ok BOOLEAN, s VARCHAR) AS VALUES \
+             (1, true, '1'), (2, false, 'abc'), (3, NULL, 'abc'), (4, true, NULL), \
+             (5, true, '2'), (6, false, '1')",
+            "CREATE TABLE guarded_r(k INT) AS VALUES (1), (2), (3), (NULL)",
+        ],
+    )
+    .await;
+    let guarded = |part: &str| {
+        format!("SELECT n FROM guarded WHERE CASE WHEN n <> 0 THEN {part} ELSE false END")
+    };
+    let join = "SELECT id, k FROM guarded_l JOIN guarded_r \
+                ON CASE WHEN ok THEN CAST(s AS INT) = k ELSE false END";
+    let mut answers = Vec::new();
+    let mut expected = Vec::new();
+    for (sql, rows) in [
+        (
+            "SELECT k FROM case_outer o WHERE CASE WHEN k > 0 \
+             THEN k IN (SELECT max(i.k) AS m FROM case_inner i WHERE i.k = o.k) ELSE false END"
+                .to_string(),
+            &["1", "2"][..],
+        ),
+        (guarded("10 / n IN (SELECT v / 2 FROM case_inner)"), &["2"]),
+        (guarded("10 / n > ANY (SELECT k FROM case_inner)"), &["2"]),
+        (
+            guarded("10 / n > ALL (SELECT k FROM case_inner WHERE k > 0)"),
+            &["2"],
+        ),
+        (
+            guarded("10 / n NOT IN (SELECT k FROM case_inner WHERE k > 0)"),
+            &["2"],
+        ),
+        (guarded("10 / n = 5"), &["2"]),
+        (join.to_string(), &["1,1", "5,2"]),
+    ] {
+        answers.push((sql.clone(), sorted_answer(&ctx, &sql).await));
+        expected.push((sql, Ok(owned(rows))));
+    }
+    let plan = ctx.sql(join).await.expect("plan the join");
+    let plan = plan.create_physical_plan().await.expect("plan the join");
+    let text = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert_eq!(
+        (answers, text.contains("HashJoinExec")),
+        (expected, true),
+        "{text}"
+    );
+}
+
 /// apache/datafusion#27597. The unique key of a grouped subquery stays on its own column in
 /// the outer query. `ORDER BY` drops the sort keys after a unique column, but `c` is not one.
 #[tokio::test(flavor = "multi_thread")]
