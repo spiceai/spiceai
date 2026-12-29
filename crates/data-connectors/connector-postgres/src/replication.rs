@@ -1513,6 +1513,49 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
         );
     }
 
+    /// The connection pool reads `pg_sslrootcert` itself, and it takes the
+    /// certificate's text too. Nothing listens on the port, so a pool that
+    /// accepts the text gets as far as the connection, and one that takes the
+    /// text for a path fails before it. Guards the table-providers patch.
+    #[tokio::test]
+    async fn the_pool_accepts_an_inline_pem_sslrootcert() {
+        use datafusion_table_providers::sql::db_connection_pool::postgrespool::{
+            Error, PostgresConnectionPool,
+        };
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port")
+            .port();
+        let error_for = async |certificate: &str| {
+            let params = [
+                ("host", "127.0.0.1"),
+                ("port", &port.to_string()),
+                ("user", "spice"),
+                ("db", "myapp"),
+                ("sslmode", "verify-full"),
+                ("sslrootcert", certificate),
+            ]
+            .map(|(key, value)| (key.to_string(), SecretString::from(value)));
+            PostgresConnectionPool::new(params.into())
+                .await
+                .expect_err("nothing listens on the port")
+        };
+
+        for certificate in [TEST_CA_PEM, &TEST_CA_PEM.replace('\n', "\\n")] {
+            let error = error_for(certificate).await;
+            assert!(
+                matches!(error, Error::InvalidHostOrPortError { .. }),
+                "{error}"
+            );
+        }
+        let error = error_for("/no/such/ca.pem").await;
+        assert!(
+            matches!(error, Error::InvalidRootCertPathError { .. }),
+            "{error}"
+        );
+    }
+
     #[test]
     fn path_sslrootcert_reaches_replication_params_as_a_path() {
         let repl = replication_params_from_connector_params(
