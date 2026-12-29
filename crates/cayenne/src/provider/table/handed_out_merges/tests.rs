@@ -1447,6 +1447,7 @@ async fn a_replica_does_not_wait_for_long_to_start() {
         assert!(run.await.expect("no error").is_none());
         assert_eq!(started.elapsed().as_secs(), waits.as_secs(), "{name}");
         drop(busy);
+        assert!(crate::provider::compaction_budget().available_permits() > 0);
         let slot = Arc::new(tokio::sync::Semaphore::new(0));
         *pair.replica.table.compaction_lock.bake_slot_override.lock() = Some(slot);
         let started = Instant::now();
@@ -1792,6 +1793,9 @@ async fn an_ask_that_lost_its_merge_plans_again() {
         let inputs = merge.inputs.iter();
         inputs.map(|input| input.snapshot_id.clone()).collect()
     };
+    for given in [&merge, &other] {
+        assert!(given.inputs.len() >= 2 && given.input_bytes() <= each);
+    }
     assert!(ids(&merge).is_disjoint(&ids(&other)));
 }
 
@@ -1833,7 +1837,9 @@ async fn a_due_bake_goes_out_before_later_merges() {
     assert!(matches!(without_room, BakeChoice::Reserved(_)));
     let bake = pair.hand_out().await;
     assert!(bake.bake);
-    table.handed_out_merges.lock().bake_due_since = Instant::now().checked_sub(LONGEST_CLAIM);
+    let long_ago = Instant::now().checked_sub(LONGEST_CLAIM);
+    assert!(long_ago.is_some());
+    table.handed_out_merges.lock().bake_due_since = long_ago;
     assert!(
         table.leaves_bake_to_other_instances(),
         "for as long as an instance runs it"
