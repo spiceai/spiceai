@@ -82,6 +82,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] [AWS RDS Aurora (MySQL Compatible)](https://github.com/spiceai/cookbook/blob/trunk/mysql/rds-aurora/README.md)
      - [ ] [AWS RDS PostgreSQL](https://github.com/spiceai/cookbook/blob/trunk/postgres/rds/README.md)
      - [ ] [Azure Blob Storage (ABFS)](https://github.com/spiceai/cookbook/blob/trunk/abfs/README.md)
+     - [ ] [Azure Cosmos DB](https://github.com/spiceai/cookbook/blob/trunk/cosmosdb/README.md)
      - [ ] [Clickhouse](https://github.com/spiceai/cookbook/blob/trunk/clickhouse/README.md)
      - [ ] [Databricks](https://github.com/spiceai/cookbook/blob/trunk/databricks/README.md)
      - [ ] [Delta Lake](https://github.com/spiceai/cookbook/blob/trunk/delta-lake/README.md)

@@ -1,0 +1,162 @@
+name: cosmosdb-emulator
+duration: 30s
+description: >
+  A `cosmosdb:` dataset on Microsoft's Cosmos DB emulator answers as PostgreSQL
+  does over the same rows, federated (filters pushed down) and accelerated:
+  strings, integers, floats and booleans that are null or missing in some
+  documents, and a container of 1,200 documents. Nested objects and arrays read
+  back as written. Changed and deleted documents show up at once, or after a
+  refresh when accelerated. While the emulator is down a federated query fails
+  instead of returning no rows, an accelerated one keeps its rows, and both
+  recover without a restart of Spice. The emulator accepts any key, so refused
+  credentials are not covered.
+
+sources:
+  cosmos:
+    kind: docker
+    image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-EN20261123
+    ports: [8081]
+    command: [--enable-explorer, 'false']
+    ready: curl -sf http://localhost:8081/
+  ref: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cosmosdb-emulator
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: cosmosdb:${sources.cosmos.namespace}.people
+      name: people
+      params: &account
+        cosmosdb_account_endpoint: http://127.0.0.1:${sources.cosmos.port.8081}/
+        cosmosdb_account_key: c3BpY2U=
+    - from: cosmosdb:${sources.cosmos.namespace}.people
+      name: people_loaded
+      params: *account
+      acceleration: &loaded { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+    - from: cosmosdb:${sources.cosmos.namespace}.many
+      name: many
+      params: *account
+    - from: cosmosdb:${sources.cosmos.namespace}.many
+      name: many_loaded
+      params: *account
+      acceleration: *loaded
+
+defaults:
+  expect: { oracle: ref }
+
+steps:
+  # `api` sends one request; `put` writes one document under its partition key.
+  - source-exec:
+      cosmos: |
+        cat > /tmp/api.sh <<'EOF'
+        DB=http://localhost:8081/dbs/${sources.cosmos.namespace}
+        api() {
+          curl -s --max-time 20 --fail-with-body -X "$@" -H 'x-ms-date: Tue, 29 Dec 2026 20:00:00 GMT' -H 'x-ms-version: 2018-12-31' \
+            -H 'authorization: type%3dmaster%26ver%3d1.0%26sig%3dspice' -H 'content-type: application/json' >/tmp/out || { cat /tmp/out; exit 1; }
+        }
+        put() { api POST "$DB/colls/$1/docs" -H "x-ms-documentdb-partitionkey: [\"$2\"]" -H 'x-ms-documentdb-is-upsert: true' -d "$3"; }
+        EOF
+        . /tmp/api.sh
+        # The emulator answers shortly before it can create a database.
+        for i in $(seq 30); do (api POST http://localhost:8081/dbs -d '{"id":"${sources.cosmos.namespace}"}') && break; sleep 1; done
+        for c in people many; do api POST "$DB/colls" -d '{"id":"'$c'","partitionKey":{"paths":["/pk"],"kind":"Hash"}}'; done
+        put people a '{"id":"1","pk":"a","name":"alice","age":30,"score":1.5,"vip":true,"size":{"kg":2.4,"box":{"cm":55}},"tags":["x","y"]}'
+        put people a '{"id":"2","pk":"a","name":"bob","age":null,"score":2.5,"vip":false}'
+        put people b '{"id":"3","pk":"b","name":"carol","status":null,"score":0.25,"size":{"kg":1.0,"box":null}}'
+        put people b '{"id":"4","pk":"b","name":"dave","age":40,"score":null,"vip":true,"tags":[]}'
+        put people c '{"id":"5","pk":"c","name":null,"age":25,"score":-0.5,"status":"active","tags":["z",null]}'
+        put people c '{"id":"6","pk":"c","age":35,"status":"active","score":-2.0}'
+        put people d '{"id":"7","pk":"d","name":"élan","age":0,"status":"inactive","score":1e-9}'
+        put people d '{"id":"8","pk":"d","name":"a%b","age":-3,"status":"active","vip":false}'
+        put people e '{"id":"9","pk":"e","name":"ac_t","age":9007199254740991,"score":7.0}'
+        for n in $(seq 1200); do
+          printf 'next\nurl = "%s/colls/many/docs"\nmax-time = 20\nfail-with-body\noutput = /dev/null\n' "$DB"
+          printf 'header = "%s"\n' 'x-ms-date: Tue, 29 Dec 2026 20:00:00 GMT' 'x-ms-version: 2018-12-31' 'authorization: type%3dmaster%26ver%3d1.0%26sig%3dspice' 'content-type: application/json'
+          printf 'header = "x-ms-documentdb-partitionkey: [\\"p%s\\"]"\n' $((n % 7))
+          printf 'data = "{\\"id\\":\\"%s\\",\\"pk\\":\\"p%s\\",\\"n\\":%s,\\"half\\":%s.5}"\n' $n $((n % 7)) $n $n
+        done | sed 1d > /tmp/many
+        curl -s --fail-early -K /tmp/many
+  - source-exec:
+      ref: |
+        CREATE TABLE people (id text, pk text, name text, age bigint, score double precision, vip boolean, status text);
+        INSERT INTO people VALUES
+          ('1', 'a', 'alice', 30, 1.5, true, NULL), ('2', 'a', 'bob', NULL, 2.5, false, NULL), ('3', 'b', 'carol', NULL, 0.25, NULL, NULL),
+          ('4', 'b', 'dave', 40, NULL, true, NULL), ('5', 'c', NULL, 25, -0.5, NULL, 'active'), ('6', 'c', NULL, 35, -2.0, NULL, 'active'),
+          ('7', 'd', 'élan', 0, 1e-9, NULL, 'inactive'), ('8', 'd', 'a%b', -3, NULL, false, 'active'), ('9', 'e', 'ac_t', 9007199254740991, 7.0, NULL, NULL);
+        CREATE TABLE many AS SELECT g::text AS id, 'p' || g % 7 AS pk, g::bigint AS n, g + 0.5::double precision AS half FROM generate_series(1, 1200) g;
+        CREATE VIEW people_loaded AS SELECT * FROM people;
+        CREATE VIEW many_loaded AS SELECT * FROM many;
+  - start: {}
+
+  - query: SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_name = 'people' ORDER BY column_name
+    expect:
+      rows:
+        - [people, age, Int64]
+        - [people, id, Utf8]
+        - [people, name, Utf8]
+        - [people, pk, Utf8]
+        - [people, score, Float64]
+        - [people, size, 'Struct("kg": Float64, "box": Struct("cm": Int64))']
+        - [people, status, Utf8]
+        - [people, tags, List(Utf8)]
+        - [people, vip, Boolean]
+  - query: SELECT id, pk, name, age, score, vip, status FROM people
+  - query: SELECT id, pk, name, age, score, vip, status FROM people_loaded
+  - query: SELECT id, size['kg'] AS kg, size['box']['cm'] AS cm, tags[1] AS first, array_length(tags) AS tags FROM people WHERE id < '6' ORDER BY id
+    expect: &nested { rows: [['1', 2.4, 55, x, 2], ['2', null, null, null, null], ['3', 1.0, null, null, null], ['4', null, null, null, null], ['5', null, null, z, 2]] }
+  - query: SELECT id, size['kg'] AS kg, size['box']['cm'] AS cm, tags[1] AS first, array_length(tags) AS tags FROM people_loaded WHERE id < '6' ORDER BY id
+    expect: *nested
+
+  # Every condition below reaches Cosmos DB, which this plan shows for one.
+  - explain: SELECT id FROM people WHERE status = 'active' AND age > 0
+    contains: [CosmosDBExec, 'WHERE', 'c["status"]', 'c["age"]']
+  - query: SELECT id FROM people WHERE status = 'active' AND age > 0
+  - query: SELECT id FROM people WHERE status <> 'active'
+  - query: SELECT id FROM people WHERE status IS NULL
+  - query: SELECT id FROM people WHERE name IS NOT NULL
+  - query: SELECT id FROM people WHERE name = 'élan'
+  - query: SELECT id FROM people WHERE name LIKE 'a\%%'
+  - query: SELECT id FROM people WHERE name LIKE 'ac\_%'
+  - query: SELECT id FROM people WHERE age IN (30, 40)
+  - query: SELECT id FROM people WHERE age BETWEEN -3 AND 25
+  - query: SELECT id FROM people WHERE age = 9007199254740991
+  - query: SELECT id FROM people WHERE score <= 0.25
+  - query: SELECT id FROM people WHERE vip
+  - query: SELECT id FROM people WHERE NOT vip
+  - query: SELECT id FROM people WHERE pk = 'a' OR age = 40
+  - query: SELECT pk, count(*) AS n, count(age) AS ages, sum(score) AS s FROM people GROUP BY pk
+
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(n) AS s, sum(half) AS h FROM many
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(n) AS s, sum(half) AS h FROM many_loaded
+  - query: SELECT pk, count(*) AS c, min(n) AS lo, max(n) AS hi FROM many WHERE n > 1000 GROUP BY pk
+  - query: SELECT p.id, m.half FROM people p JOIN many m ON m.n = p.age WHERE p.age < 1000
+
+  # A document changes, one goes and one is added.
+  - source-exec:
+      cosmos: |
+        . /tmp/api.sh
+        put people a '{"id":"1","pk":"a","name":"alicia","age":31,"score":1.5,"vip":false}'
+        api DELETE "$DB/colls/people/docs/4" -H 'x-ms-documentdb-partitionkey: ["b"]'
+        put people f '{"id":"10","pk":"f","name":"fay","age":50,"score":3.5,"vip":true,"status":"active"}'
+  - query: SELECT count(*) AS n, sum(age) AS ages FROM people_loaded WHERE id IN ('1', '4', '10')
+  - source-exec:
+      ref: |
+        UPDATE people SET name = 'alicia', age = 31, vip = false WHERE id = '1';
+        DELETE FROM people WHERE id = '4';
+        INSERT INTO people VALUES ('10', 'f', 'fay', 50, 3.5, true, 'active');
+  - query: SELECT id, pk, name, age, score, vip, status FROM people
+  - refresh: people_loaded
+  - query: SELECT id, pk, name, age, score, vip, status FROM people_loaded
+
+  - stop-source: cosmos
+  - query: SELECT id FROM people
+    expect-error: "in database '${sources.cosmos.namespace}': failed to execute `reqwest` request"
+  - query: SELECT id, pk, name, age, score, vip, status FROM people_loaded
+  - start-source: cosmos
+  - query: SELECT id, pk, name, age, score, vip, status FROM people
+    eventually: 60s
+  - refresh: people_loaded
+  - query: SELECT id, pk, name, age, score, vip, status FROM people_loaded
