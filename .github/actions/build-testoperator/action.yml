@@ -105,6 +105,8 @@ runs:
           echo "found=false" >> $GITHUB_OUTPUT
         fi
 
+    # Restores the binary, not only looks it up: a hit skips the build, and MinIO can lack a
+    # binary that the cache has.
     - name: Cache testoperator binary
       if: inputs.force_rebuild != 'true' && steps.minio-download.outputs.found != 'true' && env.CI_ROLE_FULL != 'true'
       id: cache-testoperator
@@ -113,7 +115,6 @@ runs:
         path: |
           target/release/testoperator${{ steps.detect-os.outputs.ext }}
         key: testoperator-${{ steps.detect-os.outputs.os }}-${{ steps.commit-sha.outputs.sha }}
-        lookup-only: true
 
     - name: Setup Rust
       if: inputs.force_rebuild == 'true' || (steps.minio-download.outputs.found != 'true' && steps.cache-testoperator.outputs.cache-hit != 'true')
@@ -176,7 +177,7 @@ runs:
         key: testoperator-${{ steps.detect-os.outputs.os }}-${{ steps.commit-sha.outputs.sha }}
 
     - name: Upload testoperator to MinIO
-      if: inputs.download_from_minio == 'true' && steps.minio-download.outputs.found != 'true' && (inputs.force_rebuild == 'true' || steps.cache-testoperator.outputs.cache-hit != 'true') && env.CI_STORE_READ_ONLY != 'true'
+      if: inputs.download_from_minio == 'true' && steps.minio-download.outputs.found != 'true' && env.CI_STORE_READ_ONLY != 'true'
       shell: bash
       env:
         DETECT_OS_EXT: ${{ steps.detect-os.outputs.ext }}

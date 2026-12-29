@@ -20,6 +20,7 @@ limitations under the License.
 //! `INFORMATION_SCHEMA` queries and provides them as `DataFusion` catalog/schema providers.
 
 use crate::catalog_filter::TableSelector;
+use crate::skipped_table::SkippedTable;
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::common::TableReference;
@@ -56,6 +57,7 @@ const SYSTEM_SCHEMAS: &[&str] = &["INFORMATION_SCHEMA", "sys", "guest"];
 /// A catalog provider for MSSQL that discovers schemas and tables
 /// by querying `INFORMATION_SCHEMA`.
 pub struct MssqlCatalogProvider {
+    catalog_name: String,
     pool: Arc<SqlServerConnectionPool>,
     schemas: RwLock<HashMap<String, Arc<MssqlSchemaProvider>>>,
     selector: TableSelector,
@@ -70,8 +72,13 @@ impl std::fmt::Debug for MssqlCatalogProvider {
 
 impl MssqlCatalogProvider {
     #[must_use]
-    pub fn new(pool: Arc<SqlServerConnectionPool>, selector: TableSelector) -> Self {
+    pub fn new(
+        catalog_name: String,
+        pool: Arc<SqlServerConnectionPool>,
+        selector: TableSelector,
+    ) -> Self {
         Self {
+            catalog_name,
             pool,
             schemas: RwLock::new(HashMap::new()),
             selector,
@@ -84,6 +91,7 @@ impl MssqlCatalogProvider {
         let mut schemas = HashMap::new();
         for schema_name in schema_names {
             let schema_provider = MssqlSchemaProvider::new(
+                self.catalog_name.clone(),
                 Arc::clone(&self.pool),
                 schema_name.clone(),
                 self.selector.clone(),
@@ -164,6 +172,7 @@ impl RefreshableCatalogProvider for MssqlCatalogProvider {
 
 /// A schema provider for MSSQL that discovers tables within a schema.
 pub struct MssqlSchemaProvider {
+    catalog_name: String,
     pool: Arc<SqlServerConnectionPool>,
     schema_name: String,
     tables: RwLock<HashMap<String, Arc<dyn TableProvider>>>,
@@ -181,11 +190,13 @@ impl std::fmt::Debug for MssqlSchemaProvider {
 impl MssqlSchemaProvider {
     #[must_use]
     pub fn new(
+        catalog_name: String,
         pool: Arc<SqlServerConnectionPool>,
         schema_name: String,
         selector: TableSelector,
     ) -> Self {
         Self {
+            catalog_name,
             pool,
             schema_name,
             tables: RwLock::new(HashMap::new()),
@@ -214,10 +225,15 @@ impl MssqlSchemaProvider {
                 }
                 Err(e) => {
                     tracing::warn!(
-                        schema = %self.schema_name,
-                        table = %table_name,
-                        error = %e,
-                        "Failed to create table provider for MSSQL table {schema_with_table}, skipping"
+                        "{}",
+                        SkippedTable {
+                            source: "SQL Server",
+                            catalog: &self.catalog_name,
+                            schema: &self.schema_name,
+                            table: &table_name,
+                            docs_page: "mssql",
+                        }
+                        .warning(&e.to_string())
                     );
                 }
             }

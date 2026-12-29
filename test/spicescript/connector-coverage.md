@@ -38,7 +38,7 @@ coverage is redundant.
 
 | Integration behavior | Existing scenario coverage | Remaining gap |
 | --- | --- | --- |
-| General CSV/Parquet reads and projection | `files-coverage.yaml`, `file-tables-refresh.yaml` | Fixed datatype Parquet fixture's exact Arrow schema is not asserted by those scenarios |
+| General CSV/Parquet reads and projection | `files-coverage.yaml`, `file-tables-refresh.yaml`; `file-parquet-types.yaml` reads each Parquet type as DuckDB reads the same file, with the Arrow type each logical type names | The fixed datatype fixture's string, binary and nested Arrow types are not asserted; a UUID column cannot be accelerated (`known-failing/cayenne/file-parquet-uuid-acceleration.yaml`) |
 | Partition-only listing, aliases and computed aliases, filter handling | `hive-null-partition.yaml`, `hive-null-partition-upgrade.yaml` cover Hive NULL semantics | Exact partition-only scan path, aliased data column and computed alias need dedicated plan checks |
 | First-record probe on partitioned JSON | `json-projection.yaml` covers unpartitioned JSON projections | Empty/nonempty files under Hive directories and first-record probing remain integration coverage |
 | Metadata columns and projection | General projection in `files-coverage.yaml` | Metadata-only, data-only and mixed projection need exact rows and metadata column checks |
