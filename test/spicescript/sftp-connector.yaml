@@ -50,8 +50,8 @@ variants:
     env: { HOME: '${sources.home.path}' }
 
 defaults:
-  # Below the 20 s that `client_timeout` defaults to, so a query that waits that long fails here.
-  query-timeout: 15s
+  # Shorter than the 5 s that a query waits for the paused server.
+  query-timeout: 3s
 
 spicepod:
   version: v1
@@ -146,15 +146,25 @@ steps:
     expect: { rows: [['7', '230']] }
 
   - pause-source: sftp
-  # Each of these waits 5 s for the server, so the next query runs while all of them wait.
-  - background: { id: waiting, query: SELECT count(*) AS n FROM orders, concurrency: 8 }
+  # Each of these waits 5 s for the server, and `loaded` has to answer before they do. They
+  # have failed when the server goes on: with the default wait of 20 s they would succeed.
+  - http: { method: POST, path: /v1/sql, body: SELECT count(*) AS n FROM orders, background: waiting-1 }
+    expect: { status: 400, body-contains: Timed out waiting on socket }
+  - http: { method: POST, path: /v1/sql, body: SELECT count(*) AS n FROM orders, background: waiting-2 }
+    expect: { status: 400, body-contains: Timed out waiting on socket }
+  - http: { method: POST, path: /v1/sql, body: SELECT count(*) AS n FROM orders, background: waiting-3 }
+    expect: { status: 400, body-contains: Timed out waiting on socket }
+  - http: { method: POST, path: /v1/sql, body: SELECT count(*) AS n FROM orders, background: waiting-4 }
+    expect: { status: 400, body-contains: Timed out waiting on socket }
   - sleep: 1s
   - query: SELECT count(*) AS n FROM loaded
     expect: { rows: [['7']] }
-  - query: SELECT count(*) AS n FROM orders
-    expect-error: Timed out waiting on socket
-  - stop-background: { id: waiting, allow: Timed out waiting on socket }
+  - sleep: 6s
   - unpause-source: sftp
+  - stop-background: waiting-1
+  - stop-background: waiting-2
+  - stop-background: waiting-3
+  - stop-background: waiting-4
   - query: SELECT count(*) AS n FROM orders
     eventually: 30s
     expect: { rows: [['7']] }
