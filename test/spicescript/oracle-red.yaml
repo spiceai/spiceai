@@ -1,0 +1,116 @@
+name: oracle-red
+duration: 300s
+tags: [long]
+description: >
+  An `oracle:` dataset streams, and it survives an outage. Oracle fails on the
+  middle row of a view of 2,000,000: a query that the first rows answer returns
+  them, and one that needs every row fails with Oracle's error. A dataset whose
+  database is down when Spice starts loads by itself once the database answers.
+  When the database stops later, a federated query fails instead of returning no
+  rows, an accelerated table keeps serving the rows it holds, and after the
+  database returns the same Spice process serves its rows, changed ones included.
+
+sources:
+  oracle:
+    kind: docker
+    image: docker.io/gvenzl/oracle-free:23.26.4
+    ports: [1521]
+    env: { ORACLE_PASSWORD: S3cret_Pass123 }
+    ready: healthcheck.sh
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: oracle-red
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: 'oracle:"NUMBERED"'
+      name: numbered
+      params: &params
+        oracle_host: ${sources.oracle.host}
+        oracle_port: '${sources.oracle.port.1521}'
+        oracle_username: system
+        oracle_password: S3cret_Pass123
+        oracle_service_name: FREEPDB1
+    - from: 'oracle:"T"'
+      name: federated
+      params: *params
+    - from: 'oracle:"T"'
+      name: accelerated
+      params: *params
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+
+steps:
+  - source-exec:
+      oracle: |
+        sqlplus -S -L system/S3cret_Pass123@//localhost/FREEPDB1 <<'SQL'
+        WHENEVER SQLERROR EXIT FAILURE
+        CREATE TABLE t (id NUMBER(10) PRIMARY KEY, v VARCHAR2(20));
+        INSERT INTO t VALUES (1, 'one'), (2, NULL), (3, 'three');
+        COMMIT;
+        CREATE VIEW numbered AS
+          SELECT id, CAST(TO_NUMBER(CASE id WHEN 1000 THEN 'broken' ELSE '1' END) AS NUMBER(10)) AS v, RPAD('x', 200, 'x') AS pad
+          FROM (
+            SELECT CAST(ROWNUM AS NUMBER(10)) AS id
+            FROM (SELECT 1 FROM dual CONNECT BY LEVEL <= 2000), (SELECT 1 FROM dual CONNECT BY LEVEL <= 1000)
+          );
+        SQL
+
+  # The database is down when Spice first starts. The container stays up: stopping it
+  # would leave Docker to kill a server that takes long to exit.
+  - source-exec: &stop-database
+      oracle: |
+        printf 'WHENEVER SQLERROR EXIT FAILURE\nSHUTDOWN ABORT\n' | sqlplus -S / as sysdba
+  - start: { ready: false }
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+    consistently: 5s
+  - source-exec: &start-database
+      oracle: |
+        printf 'WHENEVER SQLERROR EXIT FAILURE\nSTARTUP\n' | sqlplus -S / as sysdba
+        for i in $(seq 120); do healthcheck.sh && exit 0; sleep 1; done; exit 1
+  - query: SELECT "ID", "V" FROM federated
+    expect: { rows: [['1', one], ['2', null], ['3', three]] }
+    eventually: 240s
+  - query: SELECT "ID", "V" FROM accelerated
+    expect: { rows: [['1', one], ['2', null], ['3', three]] }
+    eventually: 240s
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+    eventually: 240s
+
+  # Spice evaluates regexp_match itself, so the limit stays out of the SQL that Oracle runs.
+  - explain: &first-rows SELECT CAST("V" AS BIGINT) FROM numbered WHERE regexp_match("PAD", '^x') IS NOT NULL LIMIT 2
+    contains: [FilterExec, OracleExec]
+    omits: [FETCH FIRST, WHERE]
+  - query: *first-rows
+    expect: { rows: [[1], [1]] }
+  # The same rows, all of them.
+  - query: SELECT sum("V") FROM numbered WHERE regexp_match("PAD", '^x') IS NOT NULL
+    expect-error: ORA-01722
+  # Every row before the broken one is there.
+  - query: SELECT count(*), CAST(sum("V") AS BIGINT), CAST(max("ID") AS BIGINT) FROM numbered WHERE "ID" < 1000000
+    expect: { rows: [[999999, 999999, 999999]] }
+
+  # The database stops while the datasets are loaded.
+  - source-exec: *stop-database
+  - query: SELECT "ID", "V" FROM federated
+    expect-error: "@@DOWN@@"
+  - query: SELECT "ID", "V" FROM accelerated
+    expect: { rows: [['1', one], ['2', null], ['3', three]] }
+
+  # It comes back changed. Spice is not restarted.
+  - source-exec: *start-database
+  - source-exec:
+      oracle: |
+        sqlplus -S -L system/S3cret_Pass123@//localhost/FREEPDB1 <<'SQL'
+        WHENEVER SQLERROR EXIT FAILURE
+        UPDATE t SET v = 'uno' WHERE id = 1;
+        DELETE FROM t WHERE id = 3;
+        INSERT INTO t VALUES (4, 'four');
+        COMMIT;
+        SQL
+  - query: SELECT "ID", "V" FROM federated
+    expect: { rows: [['1', uno], ['2', null], ['4', four]] }
+    eventually: 60s
