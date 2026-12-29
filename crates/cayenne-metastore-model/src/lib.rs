@@ -5458,7 +5458,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 19] = [
+    const TEXT_ONLY: [&str; 20] = [
         "action-compatibility",
         "checkpoint-packs",
         "commit-joining",
@@ -5476,6 +5476,7 @@ mod explorer_tests {
         "replace-in-place-keyed",
         "rewrite-statistics",
         "schema",
+        "search-runs",
         "state-rules",
         "unknown-outcome",
     ];
@@ -5576,7 +5577,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 46, "{:?}", render.families);
+        assert_eq!(render.families.len(), 47, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",
