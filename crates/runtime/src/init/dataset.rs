@@ -319,10 +319,9 @@ impl Runtime {
         self.dataset_loads.refuse(&ds.name);
     }
 
-    /// Whether the last load of the dataset the spicepod names `dataset` was refused and no
-    /// load of it is running ([`DatasetLoads::refuses`]), so it does not load until its
-    /// definition changes; or its name is not one a dataset can take. A definition rejected
-    /// before any load is [`Self::rejects`].
+    /// Whether the installed declaration was refused, the last load was refused
+    /// with no retry running ([`DatasetLoads::refuses`]), or the name is invalid.
+    /// A definition rejected before any load is [`Self::rejects`].
     ///
     /// The refusal is kept apart from the dataset's status, which other components set
     /// `Ready` (a write to the table an edit left serving, a health check): that says nothing
@@ -690,8 +689,9 @@ impl Runtime {
         app: &Arc<App>,
         log_errors: LogErrors,
     ) -> Vec<Arc<Dataset>> {
-        self.datasets_iter(app)
-            .zip(&app.datasets)
+        app.datasets
+            .iter()
+            .map(|ds| (self.dataset_from_spicepod(app, ds), ds))
             .filter_map(|(ds, spicepod_ds)| match ds {
                 Ok(ds) => {
                     warn_about_acceleration_block(
@@ -764,23 +764,18 @@ impl Runtime {
         crate::dataconnector::sink::accelerated_checkpoint_schema(&dataset).await
     }
 
-    fn datasets_iter(self: Arc<Self>, app: &Arc<App>) -> impl Iterator<Item = Result<Dataset>> {
-        app.datasets
-            .clone()
-            .into_iter()
-            .map(DatasetBuilder::try_from)
-            .map(move |ds_builder_result| {
-                ds_builder_result.and_then(|ds_builder| {
-                    let dataset_name = ds_builder.name.to_string();
-                    ds_builder
-                        .with_app(Arc::clone(app))
-                        .with_runtime(Arc::clone(&self))
-                        .build()
-                        .context(UnableToBuildDatasetSnafu {
-                            dataset: dataset_name,
-                        })
-                })
-            })
+    fn dataset_from_spicepod(
+        self: &Arc<Self>,
+        app: &Arc<App>,
+        declaration: &spicepod::component::dataset::Dataset,
+    ) -> Result<Dataset> {
+        let builder = DatasetBuilder::try_from(declaration.clone())?;
+        let dataset = builder.name.to_string();
+        builder
+            .with_app(Arc::clone(app))
+            .with_runtime(Arc::clone(self))
+            .build()
+            .context(UnableToBuildDatasetSnafu { dataset })
     }
 
     async fn load_dataset_connector(&self, ds: Arc<Dataset>) -> Result<Arc<dyn DataConnector>> {
@@ -3713,6 +3708,22 @@ impl Runtime {
         Ok(())
     }
 
+    /// An installed declaration may have been refused. Use the definition
+    /// that still stands when deciding which tables depend on a resource.
+    fn standing_dataset(
+        self: &Arc<Self>,
+        app: &Arc<App>,
+        name: &TableReference,
+    ) -> Option<Arc<Dataset>> {
+        let definition = app
+            .datasets
+            .iter()
+            .find(|ds| Dataset::parse_table_reference(&ds.name).is_ok_and(|n| n == *name))?;
+        self.dataset_from_spicepod(app, definition)
+            .ok()
+            .map(Arc::new)
+    }
+
     /// Unloads the datasets of `app` that embed with one of `models`.
     /// [`Self::apply_dataset_diff`] loads again the ones that are valid in the new app.
     pub(crate) async fn unload_datasets_using_embeddings(
@@ -3723,7 +3734,20 @@ impl Runtime {
         if models.is_empty() {
             return;
         }
-        for ds in Arc::clone(self).get_valid_datasets(app, LogErrors(false)) {
+        for declaration in &app.datasets {
+            let Ok(name) = Dataset::parse_table_reference(&declaration.name) else {
+                continue;
+            };
+            let ds = match self.dataset_loads.standing(&name) {
+                Some(standing) => self.standing_dataset(&standing, &name),
+                None => self
+                    .dataset_from_spicepod(app, declaration)
+                    .ok()
+                    .map(Arc::new),
+            };
+            let Some(ds) = ds else {
+                continue;
+            };
             if !uses_embedding_model(&ds, models) {
                 continue;
             }
@@ -3762,36 +3786,25 @@ impl Runtime {
     ) -> HashSet<ResolvedTableReference> {
         let valid_datasets = Arc::clone(&self).get_valid_datasets(new_app, LogErrors(true));
 
-        let existing_datasets = Arc::clone(&self).get_valid_datasets(current_app, LogErrors(false));
         self.refuse_invalid_datasets(new_app, &valid_datasets).await;
-        for ds in &existing_datasets {
-            let defined = new_app.datasets.iter().any(|new| {
-                Dataset::parse_table_reference(&new.name).is_ok_and(|name| name == ds.name)
-            });
-            if defined && !valid_datasets.iter().any(|valid| valid.name == ds.name) {
-                self.dataset_loads.stands(&ds.name, current_app);
-            }
-        }
-
-        // Only the datasets this diff loads or updates are initialized: `mode: file_create`
-        // deletes the acceleration state on init, and an unchanged dataset keeps serving from
-        // the `AcceleratedTable` it already has. The exceptions read through something this
-        // diff replaces, so they reload too: a dataset that embeds with a changed embedding
-        // model, which fixed its vector size and chunker when it loaded, and a `localpod`
-        // dataset whose parent this diff reloads, after its parent.
-        let changed_embeddings = crate::init::embedding::changed_embeddings(current_app, new_app);
-        let changed_datasets: Vec<Arc<Dataset>> = valid_datasets
-            .iter()
-            .filter(|ds| {
-                existing_datasets
-                    .iter()
-                    .find(|current| current.name == ds.name)
-                    .is_none_or(|current| current != *ds)
-                    || uses_embedding_model(ds, &changed_embeddings)
-            })
+        let mut existing_datasets: HashMap<_, _> = Arc::clone(&self)
+            .get_valid_datasets(current_app, LogErrors(false))
+            .into_iter()
+            .map(|ds| (ds.name.clone(), ds))
+            .collect();
+        // Use the same declaration for initialization and registration, in
+        // Spicepod order, even when two spellings parse to the same name.
+        let requested: indexmap::IndexMap<_, _> = valid_datasets
+            .into_iter()
+            .map(|ds| (ds.name.clone(), ds))
+            .collect();
+        // Compare declarations before substituting the last accepted definitions.
+        // A refused edit stays in the installed app until the user corrects it.
+        let edits: Vec<_> = requested
+            .values()
+            .filter(|ds| existing_datasets.get(&ds.name) != Some(*ds))
             .map(Arc::clone)
             .collect();
-        let datasets_to_apply = with_localpod_dependents(changed_datasets, &valid_datasets);
 
         // A load of a configuration this diff replaces or removes may still be
         // retrying, and its first successful attempt would register that
@@ -3812,22 +3825,12 @@ impl Runtime {
             .filter(|ds| !new_app.datasets.iter().any(|d| d.name == ds.name))
             .filter_map(|ds| Dataset::parse_table_reference(&ds.name).ok())
             .collect::<Vec<_>>();
-        let reloaded: HashSet<ResolvedTableReference> = datasets_to_apply
-            .iter()
-            .map(|ds| ds.name.clone())
-            .chain(removed_datasets.iter().cloned())
-            .map(resolve_table_reference)
-            .collect();
         let mut still_loading = HashSet::new();
-        for name in datasets_to_apply
-            .iter()
-            .map(|ds| ds.name.clone())
-            .chain(removed_datasets.iter().cloned())
-        {
-            if self.dataset_loads.supersede(&name).await {
+        for name in edits.iter().map(|ds| &ds.name).chain(&removed_datasets) {
+            if self.dataset_loads.supersede(name).await {
                 still_loading.insert(name.clone());
             }
-            self.cancel_snapshot_bootstrap(&name).await;
+            self.cancel_snapshot_bootstrap(name).await;
         }
 
         // Before any dataset below loads, so one added in a removed dataset's
@@ -3836,9 +3839,80 @@ impl Runtime {
             self.http_rate_control_registry.release_dataset(name).await;
         }
 
-        let init_results = self
-            .initialize_datasets_accelerators(&datasets_to_apply)
-            .await;
+        // An edit can be refused during accelerator initialization. Resolve
+        // the edits before walking dependencies: a refused parent must not
+        // recreate a child's `file_create` acceleration, and a refused child
+        // may still have to follow a parent replaced by this same apply.
+        let mut init_results = self.initialize_datasets_accelerators(&edits).await;
+        let changed_embeddings = crate::init::embedding::changed_embeddings(current_app, new_app);
+        let mut changed_datasets = Vec::new();
+        let mut dependents = Vec::with_capacity(new_app.datasets.len());
+        let mut retained = HashSet::new();
+        let mut seen = HashSet::new();
+        for declaration in &new_app.datasets {
+            let Ok(name) = Dataset::parse_table_reference(&declaration.name) else {
+                continue;
+            };
+            // Different spellings can resolve to the same SQL name.
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let standing = self.dataset_loads.standing(&name);
+            if let Some(app) = &standing {
+                // A correction replaces a registration even when the refused
+                // declaration could not be built. A never-loaded table still
+                // needs the background load path.
+                if let Some(previous) = self.standing_dataset(app, &name) {
+                    existing_datasets.insert(name.clone(), previous);
+                    if !self.df.table_exists(&name) && !self.df.awaits_first_use(&name).await {
+                        still_loading.insert(name.clone());
+                    }
+                } else {
+                    existing_datasets.remove(&name);
+                }
+            }
+            let init = init_results.get(&name);
+            let refused = matches!(init, Some(Err(err)) if !retries_initialization(err));
+            if refused && (!existing_datasets.contains_key(&name) || !self.df.table_exists(&name)) {
+                self.accelerator_engine_registry
+                    .dataset_will_not_open(&name)
+                    .await;
+            }
+            let (ds, edited) = if let Some(ds) = requested.get(&name)
+                && !refused
+                && (init.is_some() || standing.is_none())
+            {
+                (Arc::clone(ds), init.is_some())
+            } else {
+                if refused || (standing.is_none() && existing_datasets.contains_key(&name)) {
+                    self.dataset_loads.stands(
+                        &name,
+                        current_app,
+                        matches!(init, Some(Err(Error::PermanentDatasetFailure { .. }))),
+                    );
+                }
+                let Some(previous) = existing_datasets.get(&name) else {
+                    continue;
+                };
+                retained.insert(name);
+                (Arc::clone(previous), false)
+            };
+            if edited || uses_embedding_model(&ds, &changed_embeddings) {
+                changed_datasets.push(Arc::clone(&ds));
+            }
+            dependents.push(ds);
+        }
+        let datasets_to_apply = with_localpod_dependents(changed_datasets, &dependents);
+        let parents: HashSet<_> = datasets_to_apply
+            .iter()
+            .filter_map(|ds| localpod_parent(ds))
+            .collect();
+        let mut previous_tables = HashMap::new();
+        let mut reloaded: HashSet<ResolvedTableReference> = removed_datasets
+            .iter()
+            .cloned()
+            .map(resolve_table_reference)
+            .collect();
 
         // Added datasets are loaded on spawned tasks rather than awaited inline:
         // `load_dataset` retries a transient failure with unbounded Fibonacci
@@ -3872,13 +3946,54 @@ impl Runtime {
             self.df.revoke_reload_claim(name);
         }
         for ds in &datasets_to_apply {
+            let name = resolve_table_reference(ds.name.clone());
+            if parents.contains(&name) && self.df.table_exists(&ds.name) {
+                previous_tables
+                    .insert(name.clone(), self.df.capture_table_instance(&ds.name).await);
+            }
+            // A retained child needs its own bootstrap, never the refused
+            // edit's. Wait for the parent's turn before initializing it:
+            // even an edit that passes initialization may leave the old
+            // table serving if the new connector cannot be built.
+            if retained.contains(&ds.name) || !init_results.contains_key(&ds.name) {
+                if let Some(parent) = localpod_parent(ds)
+                    && !uses_embedding_model(ds, &changed_embeddings)
+                    && !added_futures.contains_key(&parent)
+                    && !is_queued_localpod(&localpod_by_parent, &parent)
+                    && let Some(previous) = previous_tables.get(&parent)
+                    && self.df.table_instance_is_current(previous).await
+                {
+                    continue;
+                }
+                if !init_results.contains_key(&ds.name) {
+                    if self.dataset_loads.supersede(&ds.name).await {
+                        still_loading.insert(ds.name.clone());
+                    }
+                    self.cancel_snapshot_bootstrap(&ds.name).await;
+                }
+                init_results.extend(
+                    self.initialize_datasets_accelerators(std::slice::from_ref(ds))
+                        .await,
+                );
+            }
+            reloaded.insert(name);
             // A refused definition leaves the dataset as it was.
             if let Some(Err(err)) = init_results.get(&ds.name)
                 && !retries_initialization(err)
             {
-                self.dataset_loads.stands(&ds.name, current_app);
+                if !retained.contains(&ds.name) {
+                    self.dataset_loads.stands(
+                        &ds.name,
+                        current_app,
+                        matches!(err, Error::PermanentDatasetFailure { .. }),
+                    );
+                }
             } else {
-                self.dataset_loads.replaced(&ds.name);
+                // Rebinding a child replaces its table, but its definition
+                // must still stand for later parent and writer changes.
+                if !retained.contains(&ds.name) {
+                    self.dataset_loads.replaced(&ds.name);
+                }
                 // An accelerated definition already has, by taking its generation.
                 self.df.revoke_reload_claim(&ds.name);
             }
@@ -3889,9 +4004,7 @@ impl Runtime {
                 // registration until the replacement can initialize.
                 Some(Err(err)) => {
                     if !retries_initialization(err) {
-                        if !existing_datasets
-                            .iter()
-                            .any(|current| current.name == ds.name)
+                        if !existing_datasets.contains_key(&ds.name)
                             || !self.df.table_exists(&ds.name)
                         {
                             self.accelerator_engine_registry
@@ -3913,7 +4026,7 @@ impl Runtime {
                 }
             };
 
-            if existing_datasets.iter().any(|d| d.name == ds.name)
+            if existing_datasets.contains_key(&ds.name)
                 && !still_loading.contains(&ds.name)
                 && !bootstrap_status.needs_reinitialization()
             {
@@ -3960,8 +4073,7 @@ impl Runtime {
                     self.df.clear_cached_plans().await;
                     self.invalidate_cached_results_for(&ds.name).await;
                     let current_acceleration = existing_datasets
-                        .iter()
-                        .find(|current| current.name == ds.name)
+                        .get(&ds.name)
                         .and_then(|current| current.acceleration.clone());
                     if !Arc::clone(&self)
                         .remove_dataset_with_bootstrap(
@@ -3992,6 +4104,16 @@ impl Runtime {
                 }
 
                 if !bootstrap_status.is_pending() {
+                    // A failed correction can leave the same provider in
+                    // place. Its accepted parent must still stand.
+                    let correcting = if !retained.contains(&ds.name)
+                        && self.dataset_loads.standing(&ds.name).is_some()
+                        && self.df.table_exists(&ds.name)
+                    {
+                        Some(self.df.capture_table_instance(&ds.name).await)
+                    } else {
+                        None
+                    };
                     if let Some(bootstrap_status) = Arc::clone(&self)
                         .update_dataset_with_bootstrap(Arc::clone(ds), bootstrap_status)
                         .await
@@ -4007,6 +4129,14 @@ impl Runtime {
                                     .load_dataset(ds_clone, bootstrap_status, load_semaphore, load)
                                     .await;
                             }),
+                        );
+                    } else if let Some(previous) = correcting
+                        && self.df.table_instance_is_current(&previous).await
+                    {
+                        self.dataset_loads.stands(
+                            &ds.name,
+                            current_app,
+                            self.dataset_loads.is_refused(&ds.name),
                         );
                     }
                     continue;
@@ -4056,11 +4186,8 @@ impl Runtime {
                 );
             }
 
-            let retains_registration = retrying
-                && serving
-                && existing_datasets
-                    .iter()
-                    .any(|current| current.name == ds.name);
+            let retains_registration =
+                retrying && serving && existing_datasets.contains_key(&ds.name);
             if let Some(parent) = localpod_parent(ds)
                 && self.status.dataset_read_replica(&ds.name).is_none()
             {
