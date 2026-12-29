@@ -2519,6 +2519,13 @@ impl AcceleratedTable {
         self.read_replica_of.as_ref()
     }
 
+    /// Whether this table takes this instance's writes to an acceleration shared through
+    /// one location, which one built as a replica never does. `None` if it is not shared.
+    #[must_use]
+    pub fn takes_shared_writes(&self) -> Option<bool> {
+        self.shared_writes.as_ref().map(|writes| *writes.borrow())
+    }
+
     fn refuse_read_replica_refresh(&self) -> Result<()> {
         if let Some(recorded_address) = &self.read_replica_of {
             return Err(Error::RefreshOnReadReplica {

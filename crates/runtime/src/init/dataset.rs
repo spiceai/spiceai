@@ -2492,15 +2492,18 @@ impl Runtime {
                     recreate,
                 };
                 let again = Kept::after(delay, served, Some(unloaded));
+                let role = role.clone();
                 kept.insert(name.clone(), Kept { role, ..again });
             }
             // Requests for this dataset that arrived during its reload were
             // made by the table it replaced (a table still serving the wrong
             // role asks again), so they are answered; a table that still
-            // serves the wrong role asks again later.
+            // serves the wrong role asks again later. One opened just before
+            // this instance became the writer has asked already.
             while let Ok(next) = changes.try_recv() {
                 if let WriterRoleChange::Dataset(dataset) = &next
-                    && (*dataset == name
+                    && ((*dataset == name
+                        && !this.opened_before_writing(&name, role.as_ref()).await)
                         || queued.iter().any(|change| {
                             matches!(change, WriterRoleChange::Dataset(queued) if queued == dataset)
                         }))
@@ -3305,6 +3308,32 @@ impl Runtime {
             spice_table::LayerWalk::Read,
         )
         .is_some_and(|accelerated| accelerated.refresher().initial_load_completed())
+    }
+
+    /// Whether this instance writes `dataset` since a change of `role`, and the table
+    /// registered for it was opened as a replica before that.
+    async fn opened_before_writing(
+        &self,
+        dataset: &TableReference,
+        role: Option<&data_accelerator_api::WriterRole>,
+    ) -> bool {
+        if !role
+            .is_some_and(|role| role.writes.has_changed().unwrap_or(false) && *role.writes.borrow())
+        {
+            return false;
+        }
+        let Ok(table) = self
+            .df
+            .get_accelerated_table_provider(&dataset.to_string())
+            .await
+        else {
+            return false;
+        };
+        spice_table::find_layer::<runtime_table::accelerated::AcceleratedTable>(
+            table.as_ref(),
+            spice_table::LayerWalk::Read,
+        )
+        .is_some_and(|accelerated| accelerated.takes_shared_writes() == Some(false))
     }
 
     /// Resolve a deferral schema for `ds` without contacting the
@@ -10320,30 +10349,25 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             runtime.status.mark_shutdown();
         }
 
-        /// A failed reload of `orders`, which waits to be tried again.
-        struct FailedReload {
+        /// `orders` in a shared state location, with its reloads for a change of writer.
+        struct Reloads {
             runtime: Arc<crate::Runtime>,
             reopening: Arc<Reopening>,
             writes: tokio::sync::watch::Sender<bool>,
             reopens: tokio::sync::watch::Sender<u64>,
             _writer: tokio::sync::watch::Sender<Option<Arc<str>>>,
-            _changes: tokio::sync::mpsc::UnboundedSender<WriterRoleChange>,
             _location: tempfile::TempDir,
-            /// Before the reload that failed began.
+            /// Before the last reload asked for here began.
             asked: tokio::time::Instant,
         }
 
-        impl FailedReload {
-            /// The state of `orders` stays unreadable. This instance `writes` it or
-            /// does not.
+        impl Reloads {
+            /// This instance `writes` `orders` or does not, from its next reload on.
             async fn new(writes: bool) -> Self {
                 // The registry is shared by every test of the process.
                 static CONNECTORS: AtomicUsize = AtomicUsize::new(0);
                 let location = tempfile::tempdir().expect("state location");
-                let connector = format!(
-                    "failed_reload_{}",
-                    CONNECTORS.fetch_add(1, Ordering::Relaxed)
-                );
+                let connector = format!("reloads_{}", CONNECTORS.fetch_add(1, Ordering::Relaxed));
                 let app = app_with_shared_orders(&format!("{connector}:any"), location.path());
                 let (runtime, reopening) = serving_app(&connector, app).await;
                 let accelerator = count_initializations(&runtime).await;
@@ -10356,29 +10380,69 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                     writer,
                     reopens: reopens_rx,
                 });
-                let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
                 tokio::spawn(crate::Runtime::reload_on_writer_changes(
                     Arc::downgrade(&runtime),
-                    requests,
+                    runtime
+                        .df
+                        .take_writer_role_changes()
+                        .expect("nothing else handles the changes of writer"),
                 ));
-                reopening.unreadable.store(true, Ordering::SeqCst);
-                let this = Self {
+                Self {
                     runtime,
                     reopening,
                     writes,
                     reopens,
                     _writer: writer_tx,
-                    _changes: changes.clone(),
                     _location: location,
                     asked: tokio::time::Instant::now(),
-                };
-                let tries = this.tries();
-                changes
-                    .send(WriterRoleChange::Dataset(orders()))
-                    .expect("the reload loop runs");
-                assert!(this.tried_since(tries).await, "premise: the reload runs");
+                }
+            }
+
+            /// As [`Self::new`], once a reload has failed: the state stays unreadable.
+            async fn failed(writes: bool) -> Self {
+                let mut this = Self::new(writes).await;
+                this.reopening.unreadable.store(true, Ordering::SeqCst);
+                this.begin().await;
                 this.settled().await;
                 this
+            }
+
+            /// Asks for a reload, as the table does, and returns once it runs.
+            async fn begin(&mut self) {
+                let tries = self.tries();
+                self.asked = tokio::time::Instant::now();
+                self.ask();
+                assert!(self.tried_since(tries).await, "premise: the reload runs");
+            }
+
+            fn ask(&self) {
+                self.runtime
+                    .df
+                    .writer_role_changes()
+                    .send(WriterRoleChange::Dataset(orders()))
+                    .expect("the reload loop runs");
+            }
+
+            /// The reloads that follow one during which this instance starts and stops
+            /// writing `orders`, after its new table was opened as a replica's.
+            async fn after_one_with(turns: &[bool]) -> usize {
+                let mut this = Self::new(false).await;
+                let reopening = Arc::clone(&this.reopening);
+                let setup = reopening.setup.lock().await;
+                this.begin().await;
+                let tries = this.tries();
+                // As the table that is being replaced may still do.
+                this.ask();
+                for writes in turns {
+                    this.writes.send_replace(*writes);
+                }
+                drop(setup);
+                if *this.writes.borrow() {
+                    this.tried_since(tries).await;
+                }
+                let reloads = this.settled().await - tries;
+                this.runtime.status.mark_shutdown();
+                reloads
             }
 
             fn tries(&self) -> usize {
@@ -10414,7 +10478,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         #[tokio::test]
         async fn a_failed_reopen_is_tried_again_once_the_state_can_be_read() {
             for writes_again in [true, false] {
-                let reload = FailedReload::new(!writes_again).await;
+                let reload = Reloads::failed(!writes_again).await;
                 let tries = reload.tries();
                 if writes_again {
                     reload.writes.send_replace(true);
@@ -10439,7 +10503,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         /// for its next try.
         #[tokio::test]
         async fn a_failed_reopen_without_a_signal_waits_for_the_next_retry() {
-            let reload = FailedReload::new(true).await;
+            let reload = Reloads::failed(true).await;
             let tries = reload.tries();
             while reload.tries() == tries && reload.asked.elapsed() < WRITER_ROLE_RELOAD_RETRY * 2 {
                 tokio::time::pause();
@@ -10464,7 +10528,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         /// instance writes it again, and not when it stops writing it.
         #[tokio::test]
         async fn a_failed_reopen_is_tried_once_each_time_this_instance_writes_again() {
-            let reload = FailedReload::new(true).await;
+            let reload = Reloads::failed(true).await;
             for _ in 0..3 {
                 let tries = reload.settled().await;
                 reload.writes.send_replace(false);
@@ -10474,6 +10538,24 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 assert_eq!(reload.settled().await, tries + 1, "one try");
             }
             reload.runtime.status.mark_shutdown();
+        }
+
+        /// A table opened as a replica's takes no write, so a dataset that this instance
+        /// writes again while it reopens is opened once more at once, and only once.
+        #[tokio::test]
+        async fn a_dataset_written_here_again_while_it_reopens_is_opened_once_more() {
+            for turns in [&[true][..], &[true, false, true]] {
+                assert_eq!(Reloads::after_one_with(turns).await, 1, "{turns:?}");
+            }
+        }
+
+        /// What the replaced table asked for during the reload is answered by it, also if
+        /// this instance wrote the dataset for a moment meanwhile.
+        #[tokio::test]
+        async fn a_reload_answers_what_was_asked_for_during_it() {
+            for turns in [&[][..], &[true, false]] {
+                assert_eq!(Reloads::after_one_with(turns).await, 0, "{turns:?}");
+            }
         }
 
         /// Counts the initializations of accelerations from here on.
