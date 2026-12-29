@@ -127,13 +127,13 @@ fn find_part_body(part: &ParsedMail, mimetype: &str) -> Option<String> {
         .find_map(|sub| find_part_body(sub, mimetype))
 }
 
-/// Whether a part is an attachment rather than text to display. An unknown
-/// disposition counts as one ([RFC 2183 §2.8](https://www.rfc-editor.org/rfc/rfc2183#section-2.8)).
+/// Whether the sender marked a part as an attachment
+/// ([RFC 2183 §2.2](https://www.rfc-editor.org/rfc/rfc2183#section-2.2)).
+///
+/// `mailparse` reports `inline (a comment)` as an unknown disposition, so an
+/// unknown one is not taken for an attachment: that could drop the message's text.
 fn is_attachment(part: &ParsedMail) -> bool {
-    matches!(
-        part.get_content_disposition().disposition,
-        DispositionType::Attachment | DispositionType::Extension(_)
-    )
+    part.get_content_disposition().disposition == DispositionType::Attachment
 }
 
 /// Extract the human-readable text body from a raw RFC822 message.
@@ -573,24 +573,19 @@ mod tests {
     }
 
     #[test]
-    fn extract_text_body_follows_rfc_2183_dispositions() {
-        let html = ("Content-Type: text/html", "<p>the body</p>");
-        let inline = (
-            "Content-Type: text/plain\r\nContent-Disposition: inline; filename=\"a.txt\"",
-            "inline text",
-        );
-        let unknown = (
-            "Content-Type: text/plain\r\nContent-Disposition: x-other",
-            "attached file",
-        );
-        assert_eq!(
-            extract_text_body(&mixed(&[html, inline])).trim(),
-            "inline text"
-        );
-        assert_eq!(
-            extract_text_body(&mixed(&[unknown, html])).trim(),
-            "<p>the body</p>"
-        );
+    fn extract_text_body_keeps_text_not_marked_as_an_attachment() {
+        for disposition in [
+            "inline; filename=\"a.txt\"",
+            "inline (a comment)",
+            "x-other",
+        ] {
+            let headers = format!("Content-Type: text/plain\r\nContent-Disposition: {disposition}");
+            assert_eq!(
+                extract_text_body(&mixed(&[(&headers, "the body")])).trim(),
+                "the body",
+                "{disposition}"
+            );
+        }
     }
 
     #[test]
