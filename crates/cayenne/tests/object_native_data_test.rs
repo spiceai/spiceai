@@ -29,7 +29,7 @@ use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use async_trait::async_trait;
 use bytes::Bytes;
 use cayenne::metadata::{
-    CdcDurability, CreateTableOptions, DeletionMode, ObjectStoreConfig, VortexConfig,
+    CdcDurability, CreateTableOptions, DeleteFile, DeletionMode, ObjectStoreConfig, VortexConfig,
 };
 use cayenne::metastore::object_native::{
     Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
@@ -3948,6 +3948,123 @@ async fn a_first_keyed_load_with_repeated_keys_names_only_the_files_it_keeps() {
         survivors,
         "a restart reads the same rows"
     );
+}
+
+/// Refreshes a dataset that deletes by position twice, from rows `0..4000`, of
+/// which `repeated` arrive a second time with a higher `v`, and returns the
+/// deletion vectors that hide the first copies. One row per key, the last to
+/// arrive, is read after each refresh, after a restart, after a full compaction,
+/// and after another restart.
+async fn refresh_with_repeated_keys(
+    repeated: std::ops::Range<i64>,
+    deletion_vectors: InlineDeletionVectors,
+) -> Vec<DeleteFile> {
+    let (mut setup, catalog, _table, _ctx) = create("anchor").await;
+    setup.deletion_vectors = deletion_vectors;
+    let config = VortexConfig {
+        deletion_mode: DeletionMode::Position,
+        compaction_trigger_files: 1_000_000,
+        compaction_trigger_protected_snapshots: 1_000_000,
+        compaction_trigger_snapshot_age_ms: 0,
+        compaction_background_interval_ms: 0,
+        ..vortex_config()
+    };
+    let (data_url, _, table, ctx) =
+        add_dataset_with_config(&setup, &catalog, "refreshed", &["id"], config).await;
+    let table_id = catalog
+        .get_table("refreshed")
+        .await
+        .expect("table")
+        .table_id;
+    let rows = |ids: std::ops::Range<i64>, add: i64| {
+        rows_batch(&ids.map(|id| (id, id * 10 + add)).collect::<Vec<_>>())
+    };
+    let mut expected = (0, 0);
+    for add in [10_000, 20_000] {
+        let input = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+            &[vec![rows(0..4000, 0), rows(repeated.clone(), add)]],
+            schema(),
+            None,
+        )
+        .expect("input");
+        let insert = table
+            .insert_into(
+                &ctx.state(),
+                input,
+                datafusion_expr::dml::InsertOp::Overwrite,
+            )
+            .await
+            .expect("plan the refresh");
+        datafusion::physical_plan::collect(insert, ctx.task_ctx())
+            .await
+            .expect("refresh");
+        expected = (
+            4000,
+            expected_sum(0, 3999) + add * (repeated.end - repeated.start),
+        );
+        assert_eq!(
+            count_and_sum(&ctx, "refreshed").await,
+            expected,
+            "refreshed, {add} added"
+        );
+    }
+    let vectors = catalog
+        .get_table_delete_files(&table_id)
+        .await
+        .expect("deletion vectors");
+    table.drain_in_flight_maintenance().await.expect("drain");
+    drop((table, ctx, catalog));
+
+    let (catalog, table, ctx) = reopen_in(&setup.store, &data_url, "refreshed").await;
+    assert_eq!(
+        count_and_sum(&ctx, "refreshed").await,
+        expected,
+        "restarted"
+    );
+    assert!(
+        table.force_full_compaction().await.expect("compact"),
+        "it rewrote the files"
+    );
+    assert_eq!(
+        count_and_sum(&ctx, "refreshed").await,
+        expected,
+        "compacted"
+    );
+    table.drain_in_flight_maintenance().await.expect("drain");
+    drop((table, ctx, catalog));
+
+    let (_catalog, _table, ctx) = reopen_in(&setup.store, &data_url, "refreshed").await;
+    assert_eq!(
+        count_and_sum(&ctx, "refreshed").await,
+        expected,
+        "restarted after the compaction"
+    );
+    vectors
+}
+
+/// A refresh that hides repeated keys in one data file records one deletion
+/// vector.
+#[tokio::test]
+async fn a_refresh_with_a_repeated_key_in_one_file_keeps_its_last_row() {
+    let vectors = refresh_with_repeated_keys(0..1, InlineDeletionVectors::default()).await;
+    assert_eq!(vectors.len(), 1);
+}
+
+/// A refresh that hides repeated keys in several data files records a deletion
+/// vector for each, all in its one commit.
+#[tokio::test]
+async fn a_refresh_with_repeated_keys_in_several_files_keeps_their_last_rows() {
+    let vectors = refresh_with_repeated_keys(0..4000, InlineDeletionVectors::default()).await;
+    assert!(vectors.len() > 1, "the refresh wrote several data files");
+    assert!(vectors.iter().all(DeleteFile::is_inline));
+}
+
+/// The same with the deletion vectors in objects instead of in the record.
+#[tokio::test]
+async fn a_refresh_with_repeated_keys_and_vector_objects_keeps_their_last_rows() {
+    let vectors = refresh_with_repeated_keys(0..4000, InlineDeletionVectors::Never).await;
+    assert!(vectors.len() > 1, "the refresh wrote several data files");
+    assert!(!vectors.iter().any(DeleteFile::is_inline));
 }
 
 /// A dataset's data path is recorded relative to the location and read back
