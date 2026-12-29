@@ -522,9 +522,10 @@ impl TableProvider for DebeziumKafka {
 #[cfg(test)]
 mod tests {
     use super::{DebeziumKafka, decode_one_change, skipped_change_event_log};
+    use crate::cdc::CommitError;
     use crate::debezium::{arrow::ColumnDefaults, change_event::ChangeEvent};
     use crate::kafka::{
-        KafkaConsumer,
+        KafkaConsumer, KafkaOffset, KafkaOffsetCommitHook,
         tests::{cluster_holding_messages, mock_cluster_config},
     };
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -675,6 +676,69 @@ mod tests {
                 "batches of {batch_size}"
             );
         }
+    }
+
+    /// Records the offsets each commit acknowledges.
+    #[derive(Default)]
+    struct RecordedCommits(parking_lot::Mutex<Vec<Vec<i64>>>);
+
+    #[async_trait::async_trait]
+    impl KafkaOffsetCommitHook for RecordedCommits {
+        async fn commit_offsets(&self, offsets: &[KafkaOffset]) -> Result<(), CommitError> {
+            self.0
+                .lock()
+                .push(offsets.iter().map(|o| o.offset).collect());
+            Ok(())
+        }
+    }
+
+    /// A refused delete is acknowledged with the partition's next message, so a restart
+    /// between it and its tombstone reads both again and the tombstone still deletes
+    /// nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_delete_is_acknowledged_with_the_message_after_it() {
+        let int64 = serde_json::json!({"type": "int64"});
+        let refused = |id| event("d", &int64, id).replace(r#""v":"x""#, r#""v":5"#);
+        let messages = [
+            (key("id", &int64, 1), Some(refused(1))),
+            (key("id", &int64, 1), None),
+            (key("id", &int64, 2), Some(event("c", &int64, 2))),
+            (key("id", &int64, 2), Some(event("d", &int64, 2))),
+            (key("id", &int64, 3), Some(refused(3))),
+        ];
+        let messages: Vec<_> = messages
+            .iter()
+            .map(|(key, payload)| (Some(key.as_str()), payload.as_deref()))
+            .collect();
+        let cluster = cluster_holding_messages(&messages);
+        let consumer = KafkaConsumer::create_for_dataset("t", None, &mock_cluster_config(&cluster))
+            .expect("consumer");
+        consumer.subscribe("t").expect("subscribe");
+        let commits = Arc::new(RecordedCommits::default());
+        let table = DebeziumKafka::new(
+            orders_schema(DataType::Int64),
+            vec!["id".to_string()],
+            consumer,
+            (1, Duration::from_millis(500)),
+            None,
+        )
+        .with_offset_commit_hook(Arc::clone(&commits) as Arc<dyn KafkaOffsetCommitHook>);
+        let mut stream = table.stream_changes();
+        loop {
+            let envelope = tokio::time::timeout(Duration::from_secs(60), stream.next())
+                .await
+                .expect("the dataset is ready within a minute")
+                .expect("the stream stays open")
+                .expect("no stream error");
+            envelope.commit().await.expect("commit");
+            if envelope.is_dataset_ready() {
+                break;
+            }
+        }
+        assert_eq!(
+            *commits.0.lock(),
+            [vec![], vec![1], vec![2], vec![3], vec![]]
+        );
     }
 
     /// A key inserted again after its delete is stored: the tombstone applies in the
