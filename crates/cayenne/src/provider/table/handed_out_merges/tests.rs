@@ -1013,7 +1013,8 @@ async fn a_writer_without_a_timer_takes_a_lost_bake_back() {
     let next = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let next = table.handed_out_merges.lock().wakes_at;
-            if let Some(next) = next.filter(|next| *next > soon) {
+            let skipped = table.bake_slot_skips.load(Ordering::Relaxed) > 0;
+            if let Some(next) = next.filter(|next| skipped && *next > soon) {
                 break next;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1372,16 +1373,92 @@ async fn a_merge_lost_long_ago_is_forgotten() {
 /// An instance busy with other merges gives up a merge the writer takes back.
 #[tokio::test]
 async fn a_replica_does_not_wait_for_long_to_start() {
-    let pair = Pair::with_a_bake_due("handed_out_no_permit", 0).await;
-    let merge = pair.hand_out().await;
-    let budget = crate::provider::compaction_budget();
-    let permits = u32::try_from(budget.available_permits()).expect("few permits");
-    let _busy = budget.acquire_many_owned(permits).await.expect("permits");
-    tokio::time::pause();
-    let started = Instant::now();
-    let merged = pair.replica.table.run_handed_out_merge(merge).await;
-    assert!(merged.expect("no error").is_none());
-    assert_eq!(started.elapsed().as_secs(), SHORTEST_INTERVAL.as_secs());
+    let hour = Duration::from_hours(1).as_secs() * 1000;
+    for (name, interval_ms, waits) in [
+        ("handed_out_no_permit", 0, SHORTEST_INTERVAL),
+        ("handed_out_no_permit_hour", hour, LONGEST_CLAIM),
+    ] {
+        let pair = Pair::with_a_bake_due(name, interval_ms).await;
+        let merge = pair.hand_out().await;
+        let budget = crate::provider::compaction_budget();
+        let permits = u32::try_from(budget.available_permits()).expect("few permits");
+        let busy = budget.acquire_many_owned(permits).await.expect("permits");
+        tokio::time::pause();
+        let started = Instant::now();
+        let merged = pair.replica.table.run_handed_out_merge(merge).await;
+        assert!(merged.expect("no error").is_none());
+        assert_eq!(started.elapsed().as_secs(), waits.as_secs(), "{name}");
+        tokio::time::resume();
+        drop(busy);
+    }
+}
+
+/// Without a timer, a due bake that is turned away is tried again, whether a
+/// return was refused after its wake passed or no instance took the bake.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_without_a_timer_tries_a_bake_again() {
+    for (name, taken) in [
+        ("handed_out_bake_refused", true),
+        ("handed_out_bake_untaken", false),
+    ] {
+        let config = VortexConfig {
+            compaction_background_interval_ms: 0,
+            bake_deletion_index_trigger: 100,
+            ..VortexConfig::default()
+        };
+        let pair = Pair::configured(name, 6, config).await;
+        let table = &pair.writer.table;
+        pair.drain_writes_maintenance().await;
+        let slot = Arc::new(tokio::sync::Semaphore::new(0));
+        *table.compaction_lock.bake_slot_override.lock() = Some(Arc::clone(&slot));
+        if taken {
+            let merge = pair.hand_out().await;
+            let mut merged = pair.merge(&merge).await;
+            merged.cutoff += 1;
+            table.handed_out_merges.lock().wakes_at = None;
+            refused(&pair.commit(&merged).await);
+        } else {
+            {
+                let mut handed_out = table.handed_out_merges.lock();
+                handed_out.last_asked = Some(Instant::now());
+                handed_out.bake_due_since = Instant::now().checked_sub(LONGEST_CLAIM);
+            }
+            pair.trigger().await;
+        }
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while table.bake_slot_skips.load(Ordering::Relaxed) == 0
+                || table.handed_out_merges.lock().wakes_at.is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("another dataset's bake is in the way, so the writer tries again");
+        let held = pair.deletes_held();
+        slot.add_permits(1);
+        table.wake_for_handed_out_merges(Instant::now());
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while pair.deletes_held() == held {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the writer bakes");
+        pair.assert_rows().await;
+    }
+}
+
+/// A plan made before a bake was lost does not take it from the writer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bake_chosen_before_another_was_lost_is_not_handed_out() {
+    let pair = Pair::with_a_bake_due("handed_out_bake_stale_plan", 600_000).await;
+    let table = &pair.writer.table;
+    pair.drain_writes_maintenance().await;
+    let chosen = table.choose_bake().await.expect("a bake is due");
+    drop(table.claim_chosen(&chosen).expect("no merge holds them"));
+    pair.lose_a_bake().await;
+    assert!(table.claim_chosen(&chosen).is_none());
+    assert!(table.protected_merge_claims.lock().is_empty());
 }
 
 /// The writer waits for no bake whose snapshots left, and says so when it returns.

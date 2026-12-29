@@ -272,6 +272,20 @@ impl CayenneTableProvider {
         });
     }
 
+    /// Whether a due bake that did not start must be tried again: this table may
+    /// have left it to an instance that is gone, and no timer runs its compactor.
+    pub(super) fn tries_bake_again(&self) -> bool {
+        self.context.compaction_background_interval().is_none()
+            && self.merges_on_other_instances()
+            && self.bake_owed_now()
+    }
+
+    pub(super) fn try_bake_again_later(&self) {
+        if self.tries_bake_again() {
+            self.wake_for_handed_out_merges(Instant::now() + SHORTEST_INTERVAL);
+        }
+    }
+
     /// Runs the pass that takes a merge back at `at`, on a table whose compactor
     /// no timer runs: without a write after that, nothing else would.
     fn wake_for_handed_out_merges(&self, at: Instant) {
@@ -305,14 +319,7 @@ impl CayenneTableProvider {
                 }
                 table.expire_handed_out_merges();
                 table.schedule_returned_merge();
-                let bake_owed = table.bake_owed_now();
-                let next = {
-                    let handed_out = table.handed_out_merges.lock();
-                    // The pass can be turned away, as by another dataset's bake.
-                    let retry = (bake_owed && !handed_out.writers.bake.is_empty())
-                        .then(|| Instant::now() + SHORTEST_INTERVAL);
-                    handed_out.next_expiry().into_iter().chain(retry).min()
-                };
+                let next = table.handed_out_merges.lock().next_expiry();
                 if let Some(next) = next {
                     table.wake_for_handed_out_merges(next);
                 }
@@ -324,10 +331,7 @@ impl CayenneTableProvider {
     /// instance: one asks for merges, and the merge has not been due for longer
     /// than one compaction interval.
     pub(super) fn leaves_merge_to_other_instances(&self) -> bool {
-        self.leaves_to_other_instances(
-            |handed_out| &mut handed_out.due_since,
-            |handed_out| handed_out.writers.snapshots.is_empty(),
-        )
+        self.leaves_to_other_instances(CompactionKind::ProtectedSubset)
     }
 
     /// [`Self::leaves_merge_to_other_instances`] for a due bake, which the writer
@@ -344,7 +348,7 @@ impl CayenneTableProvider {
                 return false;
             }
         }
-        self.leaves_to_other_instances(|handed_out| &mut handed_out.bake_due_since, |_| true)
+        self.leaves_to_other_instances(CompactionKind::Bake)
     }
 
     /// Ends the wait for another instance's bake and the writer's own turn: no bake
@@ -366,12 +370,8 @@ impl CayenneTableProvider {
         true
     }
 
-    /// `may_leave` says whether the writer has none of its own to run first.
-    fn leaves_to_other_instances(
-        &self,
-        due_since_of: fn(&mut HandedOutMerges) -> &mut Option<Instant>,
-        may_leave: fn(&HandedOutMerges) -> bool,
-    ) -> bool {
+    fn leaves_to_other_instances(&self, kind: CompactionKind) -> bool {
+        let bake = kind == CompactionKind::Bake;
         self.expire_handed_out_merges();
         let interval = self.merge_hand_out_interval();
         let now = Instant::now();
@@ -395,16 +395,24 @@ impl CayenneTableProvider {
         if silent_for > interval * 2 {
             return false;
         }
-        if !may_leave(&handed_out) {
+        if !bake && !handed_out.writers.snapshots.is_empty() {
             return false;
         }
-        let due_since = *due_since_of(&mut handed_out).get_or_insert(now);
+        let due = if bake {
+            &mut handed_out.bake_due_since
+        } else {
+            &mut handed_out.due_since
+        };
+        let due_since = *due.get_or_insert(now);
         if now.duration_since(due_since) < interval {
             drop(handed_out);
             self.wake_for_handed_out_merges(due_since + interval);
             return true;
         }
-        *due_since_of(&mut handed_out) = None;
+        // A bake can be turned away yet, and is then the writer's to try again.
+        if !bake {
+            *due = None;
+        }
         false
     }
 
@@ -483,30 +491,39 @@ impl CayenneTableProvider {
         let input_ids: Vec<String> = chosen.inputs.iter().map(|(id, _)| id.clone()).collect();
         // A bake is chosen by age and not by size, so it runs beside a merge of any
         // tier.
-        let tier = if chosen.bake_prefix.is_some() {
-            None
-        } else {
-            let writers = &self.handed_out_merges.lock().writers;
-            if input_ids
-                .iter()
-                .any(|id| writers.snapshots.contains(id) || writers.bake.contains(id))
-            {
-                return None;
-            }
-            Some(protected_snapshot_size_tier(
+        let tier = chosen.bake_prefix.is_none().then(|| {
+            protected_snapshot_size_tier(
                 chosen.largest_input_bytes,
                 PROTECTED_TIER_BASE_BYTES,
                 PROTECTED_TIER_GROWTH,
-            ))
-        };
-        ProtectedMergeClaimGuard::try_claim(
+            )
+        });
+        let claim = ProtectedMergeClaimGuard::try_claim(
             &self.protected_merge_claims,
-            input_ids,
+            input_ids.clone(),
             tier,
             chosen.bytes,
             chosen.max_pass_bytes,
             |id| self.protected_snapshots.load().contains_key(id),
-        )
+        )?;
+        // Read after the claim: a merge that lost these inputs since they were
+        // chosen gave them to the writer as it released its own.
+        let writers_own = {
+            let writers = &self.handed_out_merges.lock().writers;
+            if chosen.bake_prefix.is_some() {
+                !writers.bake.is_empty()
+            } else {
+                input_ids
+                    .iter()
+                    .any(|id| writers.snapshots.contains(id) || writers.bake.contains(id))
+            }
+        };
+        if writers_own {
+            drop(claim);
+            self.ask_for_held_back_pass_if_owed();
+            return None;
+        }
+        Some(claim)
     }
 
     /// Chooses and claims the bake that is due, or else a merge.
@@ -668,7 +685,7 @@ impl CayenneTableProvider {
         merge: HandedOutMerge,
     ) -> Result<Option<MergedSnapshot>> {
         // The writer takes the merge back about then.
-        let start_by = Instant::now() + self.merge_hand_out_interval();
+        let start_by = Instant::now() + self.merge_hand_out_interval().min(LONGEST_CLAIM);
         let permit = crate::provider::compaction_budget().acquire_owned();
         let Ok(Ok(permit)) = tokio::time::timeout_at(start_by, permit).await else {
             return Ok(None);

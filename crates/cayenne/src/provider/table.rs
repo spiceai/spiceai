@@ -35315,7 +35315,9 @@ impl CayenneTableProvider {
                     }
                     // A pass that committed has reset the file credit, so a request
                     // it already served runs nothing.
-                    due = table.post_write_compaction_due() || table.held_back_pass_owed();
+                    due = table.post_write_compaction_due()
+                        || table.held_back_pass_owed()
+                        || table.tries_bake_again();
                 }
             },
         );
@@ -70517,6 +70519,10 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                     Err(e) => return Err(e.to_string()),
                 }
             }
+        }
+        // Left to another instance, put off, or turned away.
+        if bake_owed && !bake_read_held_back {
+            self.try_bake_again_later();
         }
         self.retire_bake_note_if_answered(
             bake_note_at_start,
