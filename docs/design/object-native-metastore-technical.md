@@ -1833,7 +1833,13 @@ same commit on every instance. No action, object kind, or sweep is added.
   (the publication contract in `data-publication-api`). The writer therefore
   never shows rows that search cannot find. With the SQLite metastore and in
   memory mode, there are no replicas. There the writer keeps a local Tantivy
-  index and commits it inside the same flip.
+  index. In file mode it commits the index inside the same flip. A memory-mode
+  scan takes no fence, so there the rows and the index entries do not flip
+  together: an overwrite stores the rows and then publishes the commit it
+  prepared, and an append commits its index after the write. In both, a search
+  can miss a row SQL returns until that commit is published, and never shows a
+  row, or drops one, ahead of SQL. A fence that memory-mode scans take would
+  close both. It is not built.
 
 The `index-runs` model checks the run rules this section reuses. Its control
 `index-runs-register-before-upload` registers the data commit's run before the

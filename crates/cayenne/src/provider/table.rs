@@ -56754,15 +56754,17 @@ impl CayenneTableProvider {
                     segment_index,
                 );
             // A memory-mode scan reads the tier without a lock, so nothing holds a
-            // reader back while the index publishes. Publish it first: search may
-            // find the new rows a moment before SQL does, never after. Every step
-            // that can fail is behind us, so the rows the index now shows are
-            // stored next.
-            super::publication::publish(self.table_name(), publication).await;
+            // reader back while the index publishes, and the rows and the index's
+            // entries cannot flip together. The rows are stored first, and the
+            // commit the index prepared before this lock is published straight
+            // after: until it is, a search can miss a row a scan returns, and it
+            // never shows a row, or drops one, ahead of a scan. Every step that
+            // can fail is behind us.
             self.mem_tier.shard(0).store(Arc::new(next));
             // Memory-mode overwrite swaps the entire tier without a structural-epoch
             // bump, so advance the scan-input version (the next capture re-keys over the new tier).
             self.notify_scan_input_change();
+            super::publication::publish(self.table_name(), publication).await;
         }
 
         // The replaced tier's keys are gone and the replacement's are not recorded,

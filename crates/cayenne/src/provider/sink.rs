@@ -2532,8 +2532,9 @@ mod tests {
     ];
 
     /// A participant attached for a write is prepared while the table still shows the old
-    /// rows, and published before any reader can see the new ones: under the listing fence
-    /// in file mode, before the tier swap in memory mode.
+    /// rows. In file mode it is published before any reader can see the new ones, under the
+    /// listing fence. In memory mode, whose scans take no fence, it is published straight
+    /// after the tier swap, so it never shows before the rows do.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_write_publishes_its_participants_inside_the_flip_that_shows_its_rows() {
         for (memory_mode, op) in PUBLISHING_WRITES {
@@ -2579,8 +2580,8 @@ mod tests {
             if memory_mode {
                 assert_eq!(
                     seen.rows_at_publish,
-                    Some(2),
-                    "{case}: published before the tier swap shows the new rows"
+                    Some(3),
+                    "{case}: published once the tier swap shows the new rows"
                 );
             } else {
                 assert_eq!(

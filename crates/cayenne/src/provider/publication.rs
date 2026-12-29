@@ -25,7 +25,9 @@ limitations under the License.
 //! publishing that state after the write, through the index's own lifecycle.
 //!
 //! Only the overwrite, the staged plain append, the grouped append commit and
-//! the memory-mode writes call these. A segmented append commits once per
+//! the memory-mode overwrite call these. A memory-mode scan takes no fence, so
+//! the memory-mode overwrite stores its rows and publishes straight after:
+//! until then a search can miss a row a scan returns. A segmented append commits once per
 //! segment and suspends the slot for its whole write (see
 //! [`data_publication_api::PublicationSlot::suspend`]).
 
