@@ -4954,7 +4954,6 @@ dependencies = [
  "serde_json",
  "snafu",
  "tokio",
- "tokio-stream",
  "tracing",
  "util",
 ]

@@ -23,6 +23,7 @@ limitations under the License.
 //! incremental builds - changes to this connector only require rebuilding
 //! this crate, not the entire runtime.
 
+mod batching;
 mod changes;
 pub mod stream;
 
