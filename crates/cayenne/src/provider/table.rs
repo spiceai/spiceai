@@ -6645,6 +6645,9 @@ pub(crate) struct CompactionLock {
     /// can hold it without touching other tests' bakes.
     #[cfg(test)]
     bake_slot_override: ParkingMutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// Puts the deletion index over its memory ceiling.
+    #[cfg(test)]
+    over_memory_ceiling: std::sync::atomic::AtomicBool,
     /// Test-only seam a compaction trigger's bake runs as it chooses, before it
     /// takes the bake slot, with whether it waits for a busy slot (`true`) or
     /// skips it. A bake run directly, which always waits, does not run it.
@@ -24231,6 +24234,14 @@ impl CayenneTableProvider {
     /// never changes behavior on an infinite pool.
     fn deletion_index_over_memory_ceiling(&self) -> bool {
         use datafusion::execution::memory_pool::MemoryPool;
+        #[cfg(test)]
+        if self
+            .compaction_lock
+            .over_memory_ceiling
+            .load(Ordering::Relaxed)
+        {
+            return true;
+        }
         let limit = MemoryPool::memory_limit(&*self.context.runtime_env().memory_pool);
         deletion_bytes_over_ceiling(self.pk_deletion_strategy.approx_resident_bytes(), &limit)
     }
@@ -35234,9 +35245,10 @@ impl CayenneTableProvider {
 
     /// Start the write-driven compaction pass if `owed` says one is owed, or
     /// record the request on the pass already running. After a pass, it runs
-    /// again for a request raised meanwhile while a pass is due or a held-back
-    /// pass is owed ([`Self::held_back_pass_owed`]), which every request that
-    /// can raise one implies.
+    /// again for a request raised meanwhile while a pass is due, a held-back
+    /// pass is owed ([`Self::held_back_pass_owed`]) or a bake must be tried again
+    /// ([`Self::tries_bake_again`]), one of which every request that can raise
+    /// one implies.
     fn schedule_compaction_pass_if(&self, owed: fn(&Self) -> bool) {
         // A request raised while a pass runs is recorded on it rather than
         // dropped: it is usually the append that aborts that pass.
@@ -45612,7 +45624,12 @@ impl CayenneTableProvider {
             Ok(plan) => plan,
             Err(declined) => {
                 maintenance_metrics::track_compaction(table_name, CompactionKind::Bake, declined);
-                if declined == CompactionOutcome::DeclinedSizingFailed {
+                // Either can be a read that failed.
+                if matches!(
+                    declined,
+                    CompactionOutcome::DeclinedSizingFailed
+                        | CompactionOutcome::DeclinedNoCleanPrefix
+                ) {
                     self.try_bake_again_later();
                 }
                 return Ok(false);

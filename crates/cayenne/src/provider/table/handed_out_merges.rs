@@ -395,7 +395,9 @@ impl CayenneTableProvider {
         if silent_for > interval * 2 {
             return false;
         }
-        if !bake && !handed_out.writers.snapshots.is_empty() {
+        // It hands out no merge of these either.
+        let writers = &handed_out.writers;
+        if !bake && !(writers.snapshots.is_empty() && writers.bake.is_empty()) {
             return false;
         }
         let due = if bake {
@@ -684,8 +686,8 @@ impl CayenneTableProvider {
         &self,
         merge: HandedOutMerge,
     ) -> Result<Option<MergedSnapshot>> {
-        // The writer takes the merge back about then.
-        let start_by = Instant::now() + self.merge_hand_out_interval().min(LONGEST_CLAIM);
+        // Leaves the rest of the writer's claim for the merge.
+        let start_by = Instant::now() + self.merge_hand_out_interval().min(LONGEST_CLAIM / 2);
         let permit = crate::provider::compaction_budget().acquire_owned();
         let Ok(Ok(permit)) = tokio::time::timeout_at(start_by, permit).await else {
             return Ok(None);

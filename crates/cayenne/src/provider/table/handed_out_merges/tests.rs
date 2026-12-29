@@ -1298,9 +1298,15 @@ async fn a_bake_the_writer_put_off_goes_out_again() {
 /// The writer's turn lasts while another dataset bakes, and ends with the bake.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_bake_stays_the_writers_until_it_bakes() {
-    let pair = Pair::with_a_bake_due("handed_out_bake_turn", 600_000).await;
+    let config = VortexConfig {
+        compaction_background_interval_ms: 600_000,
+        bake_deletion_index_trigger: 100,
+        ..VortexConfig::default()
+    };
+    let pair = Pair::configured("handed_out_bake_turn", 6, config).await;
     let table = &pair.writer.table;
     pair.drain_writes_maintenance().await;
+    assert!(!table.post_write_compaction_due(), "no merge is due");
     let slot = Arc::new(tokio::sync::Semaphore::new(0));
     *table.compaction_lock.bake_slot_override.lock() = Some(Arc::clone(&slot));
     let held = pair.deletes_held();
@@ -1315,6 +1321,31 @@ async fn a_lost_bake_stays_the_writers_until_it_bakes() {
     pair.trigger().await;
     assert!(pair.deletes_held() < held, "the writer baked and pruned");
     assert!(table.handed_out_merges.lock().writers.bake.is_empty());
+    pair.assert_rows().await;
+}
+
+/// While another dataset bakes, the writer merges the snapshots of a lost bake
+/// that a merge is due for, and the bake then goes out again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_merges_beside_a_lost_bake() {
+    let pair = Pair::with_a_bake_due("handed_out_bake_beside", 600_000).await;
+    let table = &pair.writer.table;
+    pair.drain_writes_maintenance().await;
+    let slot = Arc::new(tokio::sync::Semaphore::new(0));
+    *table.compaction_lock.bake_slot_override.lock() = Some(Arc::clone(&slot));
+    let held = pair.deletes_held();
+    let lost = pair.lose_a_bake().await;
+    pair.trigger().await;
+    let live = pair.live();
+    assert!(
+        lost.inputs
+            .iter()
+            .any(|input| !live.contains(&input.snapshot_id)),
+        "the writer merged"
+    );
+    assert_eq!(pair.deletes_held(), held, "no bake ran");
+    assert!(table.bake_owed_now());
+    assert!(table.leaves_bake_to_other_instances());
     pair.assert_rows().await;
 }
 
@@ -1382,7 +1413,7 @@ async fn a_replica_does_not_wait_for_long_to_start() {
     let hour = Duration::from_hours(1).as_secs() * 1000;
     for (name, interval_ms, waits) in [
         ("handed_out_no_permit", 0, SHORTEST_INTERVAL),
-        ("handed_out_no_permit_hour", hour, LONGEST_CLAIM),
+        ("handed_out_no_permit_hour", hour, LONGEST_CLAIM / 2),
     ] {
         let pair = Pair::with_a_bake_due(name, interval_ms).await;
         let merge = pair.hand_out().await;
@@ -1531,4 +1562,25 @@ async fn a_bake_whose_snapshots_left_is_not_waited_for() {
         pair.outcomes(CompactionKind::Bake),
         [CompactionOutcome::AbortedConcurrentChange]
     );
+}
+
+/// Over its memory ceiling the writer bakes at once, whoever else is baking.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_over_its_memory_ceiling_bakes_what_it_handed_out() {
+    let pair = Pair::with_a_bake_due("handed_out_bake_ceiling", 600_000).await;
+    let table = &pair.writer.table;
+    pair.drain_writes_maintenance().await;
+    let merge = pair.hand_out().await;
+    let merged = pair.merge(&merge).await;
+    let held = pair.deletes_held();
+    pair.trigger().await;
+    assert_eq!(pair.deletes_held(), held, "left to the other instance");
+    table
+        .compaction_lock
+        .over_memory_ceiling
+        .store(true, Ordering::Relaxed);
+    pair.trigger().await;
+    assert!(pair.deletes_held() < held, "the writer baked and pruned");
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Overtaken);
+    pair.assert_rows().await;
 }

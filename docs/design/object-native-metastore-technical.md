@@ -2775,7 +2775,8 @@ least 30 seconds, and the time to merge its bytes at 16 MiB/s, at most 20
 minutes, well within the orphan sweep's age floor. Past it the writer merges
 those snapshots itself, as it does a merge that no replica takes within one
 interval, and one it refused. A late result still commits if the writer has not
-merged its inputs yet. The record is lost with the writer: its successor hands
+merged its inputs yet, for up to 20 minutes more, when the writer drops its
+record. The record is also lost with the writer: its successor hands
 out anew and takes no merge the old writer handed out, whose files the orphan
 sweep removes. A return the writer has no record of, or that comes while an
 earlier one of the same merge commits, gets an error, not a refusal, since the
