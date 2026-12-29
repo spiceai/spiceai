@@ -1317,7 +1317,11 @@ mod tests {
             let watch_until = std::time::Instant::now() + WATCH;
             loop {
                 assert_eq!(
-                    table_ids(&table).await,
+                    within(
+                        "a read of the table while the write waits for its input",
+                        table_ids(&table),
+                    )
+                    .await,
                     before,
                     "{name}: the {write} must publish nothing before its input ends"
                 );
@@ -1332,7 +1336,11 @@ mod tests {
                 .await
                 .expect("the write task should not panic")
                 .unwrap_or_else(|error| panic!("{name}: {write} failed: {error:?}"));
-            assert_eq!(table_ids(&table).await, after, "{name}: {write} published");
+            assert_eq!(
+                within("a read of the table after the write", table_ids(&table)).await,
+                after,
+                "{name}: {write} published"
+            );
         }
     }
 
