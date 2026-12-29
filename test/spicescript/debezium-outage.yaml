@@ -4,11 +4,11 @@ tags: [long]
 description: >
   Two datasets follow Debezium topics on one Kafka broker (`from: debezium:`),
   one of them a table of 1,600 columns, the most PostgreSQL allows, and answer
-  as PostgreSQL does, each value under its own column. While the broker is down they stay ready and
-  answer with the rows they hold. Once it is back they apply the changes
-  PostgreSQL made meanwhile, each once, without a restart of spiced. A spiced
-  that starts while the broker is down is not ready, and becomes ready with
-  the current rows once the broker is back.
+  as PostgreSQL does, each value under its own column. While the broker is down
+  they stay ready and answer with the rows they hold. Once it is back they
+  catch up with the changes PostgreSQL made meanwhile, without a restart of
+  spiced. A spiced that starts while the broker is down is still not ready ten
+  seconds later, and becomes ready and catches up once the broker is back.
 
 sources:
   src: { kind: postgres }
