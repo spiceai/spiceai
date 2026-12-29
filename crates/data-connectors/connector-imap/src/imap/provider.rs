@@ -130,10 +130,18 @@ fn find_part_body(part: &ParsedMail, mimetype: &str) -> Option<String> {
 /// Whether the sender marked a part as an attachment
 /// ([RFC 2183 §2.2](https://www.rfc-editor.org/rfc/rfc2183#section-2.2)).
 ///
-/// `mailparse` reports `inline (a comment)` as an unknown disposition, so an
-/// unknown one is not taken for an attachment: that could drop the message's text.
+/// `mailparse` keeps a comment as part of the disposition, which makes
+/// `attachment (a comment)` an unknown one, so the comment is dropped here. Text
+/// with any other unknown disposition is kept: it could be the message's own.
 fn is_attachment(part: &ParsedMail) -> bool {
-    part.get_content_disposition().disposition == DispositionType::Attachment
+    match part.get_content_disposition().disposition {
+        DispositionType::Attachment => true,
+        DispositionType::Extension(value) => value
+            .split('(')
+            .next()
+            .is_some_and(|word| word.trim().eq_ignore_ascii_case("attachment")),
+        DispositionType::Inline | DispositionType::FormData => false,
+    }
 }
 
 /// Extract the human-readable text body from a raw RFC822 message.
@@ -570,6 +578,20 @@ mod tests {
             extract_text_body(&mixed(&[attached, html])).trim(),
             "<p>the body</p>"
         );
+    }
+
+    #[test]
+    fn extract_text_body_skips_every_spelling_of_attachment() {
+        let html = ("Content-Type: text/html", "<p>the body</p>");
+        for disposition in ["ATTACHMENT", "attachment (a comment); filename=\"a.txt\""] {
+            let headers = format!("Content-Type: text/plain\r\nContent-Disposition: {disposition}");
+            let attached = (headers.as_str(), "attached file");
+            assert_eq!(
+                extract_text_body(&mixed(&[attached, html])).trim(),
+                "<p>the body</p>",
+                "{disposition}"
+            );
+        }
     }
 
     #[test]
