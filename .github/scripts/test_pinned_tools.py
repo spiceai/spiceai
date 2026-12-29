@@ -131,7 +131,7 @@ class PinnedToolsTest(unittest.TestCase):
         s = step(action, name)
         action_path = self.tmp / ".github" / "actions" / action
         action_path.mkdir(parents=True, exist_ok=True)
-        base = {k: v for k, v in os.environ.items() if not k.startswith(("CI_", "ACTIONS_ID_TOKEN", "RUNNER_", "GITHUB_"))}
+        base = {k: v for k, v in os.environ.items() if not k.startswith(("CI_", "ACTIONS_ID_TOKEN", "RUNNER_", "GITHUB_", "SCCACHE_"))}
         base.update(
             {
                 "PATH": f"{self.planted}:{os.environ['PATH']}",
@@ -207,6 +207,26 @@ class PinnedToolsTest(unittest.TestCase):
         self.assertEqual(self.calls(), ["pinned-mc alias set spice-minio http://store:9000 a b"])
         (bin_dir,) = self.path_dirs()
         self.assertTrue(bin_dir.is_relative_to(self.runner_temp), bin_dir)
+
+    def test_sccache_compile_defaults_preserve_job_settings(self):
+        step_name = "Set sccache environment variables"
+        job_env = self.tmp / "github_env"
+        cases = [
+            ({}, ["SCCACHE_BASEDIRS_GIT_ROOT=1", "SCCACHE_ALLOW_INCREMENTAL=cache"]),
+            ({"RUNNER_OS": "macOS", "SPICEIO_ENDPOINT": "http://localhost:8333"}, []),
+            ({"SCCACHE_BASEDIRS": "/checkout"}, ["SCCACHE_ALLOW_INCREMENTAL=cache"]),
+            ({"SCCACHE_ALLOW_INCREMENTAL": "1"}, ["SCCACHE_BASEDIRS_GIT_ROOT=1"]),
+            ({"SCCACHE_BASEDIRS_GIT_ROOT": "0", "SCCACHE_ALLOW_INCREMENTAL": ""}, []),
+        ]
+        for settings, expected in cases:
+            with self.subTest(settings=settings):
+                job_env.write_text("")
+                r = self.run_step("setup-sccache", step_name, settings)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                lines = job_env.read_text().splitlines()
+                self.assertIn("SCCACHE_SETUP=true", lines)
+                knobs = ("SCCACHE_BASEDIRS", "SCCACHE_ALLOW_INCREMENTAL=", "SCCACHE_CACHE_PROC_MACROS=", "CARGO_INCREMENTAL=")
+                self.assertEqual([line for line in lines if line.startswith(knobs)], expected)
 
     def test_setup_sccache_wraps_rustc_only_in_its_pinned_sccache(self):
         archive = tar_gz_of({"sccache-v1/sccache": (recorder(self.log, "pinned-sccache"), 0o755)})

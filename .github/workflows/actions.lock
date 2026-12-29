@@ -43,7 +43,7 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'github/codeql-action@33d7b85da1a04171e211befe2c739303b9a4c066'
-        - 'spiceai/spiceio@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc'
+        - 'spiceai/spiceio@22be861fa7ef4e0d2fc6f07a7be670cb6876a16d'
     '.github/workflows/codeql-upload.yml':
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'github/codeql-action@33d7b85da1a04171e211befe2c739303b9a4c066'
@@ -69,7 +69,7 @@ workflows:
         - 'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550'
         - 'dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d'
         - 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093'
-        - 'spiceai/spiceio@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc'
+        - 'spiceai/spiceio@22be861fa7ef4e0d2fc6f07a7be670cb6876a16d'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/e2e_test_release_install.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -89,7 +89,7 @@ workflows:
         - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-        - 'spiceai/spiceio@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc'
+        - 'spiceai/spiceio@22be861fa7ef4e0d2fc6f07a7be670cb6876a16d'
     '.github/workflows/generate-openapi.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
@@ -154,6 +154,7 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+        - 'spiceai/spiceio@22be861fa7ef4e0d2fc6f07a7be670cb6876a16d'
         - 'spiceai/spiceio@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc'
     '.github/workflows/integration_models_aws.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -192,7 +193,7 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d'
-        - 'spiceai/spiceio@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc'
+        - 'spiceai/spiceio@22be861fa7ef4e0d2fc6f07a7be670cb6876a16d'
     '.github/workflows/pr.yml':
         - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -200,7 +201,7 @@ workflows:
         - 'actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d'
-        - 'spiceai/spiceio@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc'
+        - 'spiceai/spiceio@22be861fa7ef4e0d2fc6f07a7be670cb6876a16d'
     '.github/workflows/publish_release.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
@@ -224,7 +225,7 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/signoff.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'spiceai/spiceio@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc'
+        - 'spiceai/spiceio@22be861fa7ef4e0d2fc6f07a7be670cb6876a16d'
     '.github/workflows/signoff_cancelled_correction_test.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/signoff_disk_guard_test.yml':
@@ -286,7 +287,7 @@ workflows:
     '.github/workflows/substrait_compliance.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-        - 'spiceai/spiceio@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc'
+        - 'spiceai/spiceio@22be861fa7ef4e0d2fc6f07a7be670cb6876a16d'
     '.github/workflows/testoperator_build_and_release.yml':
         - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -541,6 +542,11 @@ dependencies:
         commit: 'sha1-61ef22e4a17be07209f0811fbfe4f0deb2e490a4'
         owner_id: 73862742
         repo_id: 959343354
+    'spiceai/spiceio@22be861fa7ef4e0d2fc6f07a7be670cb6876a16d':
+        ref: 'perf/setup-sccache-defaults'
+        commit: 'sha1-22be861fa7ef4e0d2fc6f07a7be670cb6876a16d'
+        owner_id: 73862742
+        repo_id: 1196309935
     'spiceai/spiceio@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc':
         ref: 'trunk'
         commit: 'sha1-6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc'
