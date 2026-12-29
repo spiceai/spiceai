@@ -620,14 +620,22 @@ impl GithubFilesScan {
 
         // `buffered` keeps the files' order; the client's request limit bounds how many
         // of these are in flight at once.
-        let results: Vec<_> = futures::stream::iter(files)
-            .map(|node| {
-                self.client
-                    .fetch_file_commits(&self.owner, &self.repo, &self.git_ref, &node.path)
-            })
-            .buffered(NUM_FILE_CONTENT_DOWNLOAD_WORKERS)
-            .collect()
-            .await;
+        // Each future owns its path, so the stream does not borrow `files` with a lifetime
+        // the scan's `Send` stream cannot name.
+        let results: Vec<_> = futures::stream::iter(
+            files
+                .iter()
+                .map(|node| node.path.clone())
+                .collect::<Vec<String>>(),
+        )
+        .map(|path| async move {
+            self.client
+                .fetch_file_commits(&self.owner, &self.repo, &self.git_ref, &path)
+                .await
+        })
+        .buffered(NUM_FILE_CONTENT_DOWNLOAD_WORKERS)
+        .collect()
+        .await;
 
         for result in results {
             let commits = result.unwrap_or_default();
@@ -662,20 +670,30 @@ impl GithubFilesScan {
         let tree_sha = self.git_ref.as_ref();
 
         // Each download holds its own charge until the column is built from it.
-        let results: Vec<_> = futures::stream::iter(files)
-            .map(|node| {
-                self.client.fetch_file_content(
-                    owner,
-                    repo,
-                    tree_sha,
-                    &node.path,
-                    reservation.new_empty(),
-                    &self.dataset_name,
-                )
-            })
-            .buffered(NUM_FILE_CONTENT_DOWNLOAD_WORKERS)
-            .collect()
-            .await;
+        let results: Vec<_> = futures::stream::iter(
+            files
+                .iter()
+                .map(|node| node.path.clone())
+                .collect::<Vec<String>>(),
+        )
+        .map(|path| {
+            let file_reservation = reservation.new_empty();
+            async move {
+                self.client
+                    .fetch_file_content(
+                        owner,
+                        repo,
+                        tree_sha,
+                        &path,
+                        file_reservation,
+                        &self.dataset_name,
+                    )
+                    .await
+            }
+        })
+        .buffered(NUM_FILE_CONTENT_DOWNLOAD_WORKERS)
+        .collect()
+        .await;
 
         let mut contents = Vec::with_capacity(files.len());
         for (node, result) in files.iter().zip(results) {
