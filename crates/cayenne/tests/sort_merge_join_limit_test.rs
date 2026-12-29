@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! A `LIMIT` must survive `CayenneAntiJoinSortMergeRewriter`.
+//! A `LIMIT` and an `ORDER BY` must survive `CayenneAntiJoinSortMergeRewriter`.
 //!
 //! `LimitPushdown` folds a `LIMIT` above a hash join into the join's `fetch`
 //! and drops the limit node when nothing above the join merges partitions, so
@@ -28,7 +28,6 @@ limitations under the License.
 
 use crate::common;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::array::{Float64Array, Int32Array, RecordBatch, StringArray};
@@ -131,15 +130,22 @@ fn customer_batch() -> TestResult<RecordBatch> {
     )?)
 }
 
+/// Some orders have no customer: their `o_c_id` is `NULL` or matches none.
 fn orders_batch() -> TestResult<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("o_id", DataType::Int32, false),
-        Field::new("o_c_id", DataType::Int32, false),
-        Field::new("o_total", DataType::Float64, false),
+        Field::new("o_c_id", DataType::Int32, true),
+        Field::new("o_total", DataType::Float64, true),
     ]));
     let ids: Vec<i32> = (1..=ORDERS).collect();
-    let customers: Vec<i32> = ids.iter().map(|id| id % CUSTOMERS + 1).collect();
-    let totals: Vec<f64> = ids.iter().map(|id| f64::from(id % 1_000) / 8.0).collect();
+    let customers: Vec<Option<i32>> = ids
+        .iter()
+        .map(|id| (id % 50 != 0).then_some(id % (CUSTOMERS + 20) + 1))
+        .collect();
+    let totals: Vec<Option<f64>> = ids
+        .iter()
+        .map(|id| (id % 7 != 0).then_some(f64::from(id % 1_000) / 8.0))
+        .collect();
     Ok(RecordBatch::try_new(
         schema,
         vec![
@@ -150,14 +156,20 @@ fn orders_batch() -> TestResult<RecordBatch> {
     )?)
 }
 
-/// One partition and a memory gate every build side here exceeds, with or
-/// without the rewriter.
-fn session(with_rewriter: bool) -> SessionContext {
+/// `partitions` partitions and a memory gate every build side here exceeds, with
+/// or without the rewriter.
+fn session(with_rewriter: bool, partitions: usize) -> SessionContext {
     let mut cayenne = CayenneOptimizerConfig::default();
     cayenne.sort_merge_memory_pool_bytes = Some(1_024);
-    let config = SessionConfig::new()
-        .with_target_partitions(1)
+    let mut config = SessionConfig::new()
+        .with_target_partitions(partitions)
         .with_option_extension(cayenne);
+    if partitions > 1 {
+        // The rewriter leaves joins that broadcast their small build side alone.
+        let optimizer = &mut config.options_mut().optimizer;
+        optimizer.hash_join_single_partition_threshold = 0;
+        optimizer.hash_join_single_partition_threshold_rows = 0;
+    }
     let mut builder = SessionStateBuilder::new()
         .with_config(config)
         .with_default_features();
@@ -192,48 +204,110 @@ async fn a_limit_survives_the_sort_merge_rewrite_impl(fixture: TestFixture) -> T
     let customer = file_backed_table(&fixture, "customer", customer_batch()?).await?;
     let orders = file_backed_table(&fixture, "orders", orders_batch()?).await?;
 
-    let with_rewriter = session(true);
-    let reference = session(false);
-    for ctx in [&with_rewriter, &reference] {
-        ctx.register_table("customer", Arc::clone(&customer) as Arc<dyn TableProvider>)?;
-        ctx.register_table("orders", Arc::clone(&orders) as Arc<dyn TableProvider>)?;
-    }
+    for partitions in [1, 4] {
+        let with_rewriter = session(true, partitions);
+        let reference = session(false, partitions);
+        for ctx in [&with_rewriter, &reference] {
+            ctx.register_table("customer", Arc::clone(&customer) as Arc<dyn TableProvider>)?;
+            ctx.register_table("orders", Arc::clone(&orders) as Arc<dyn TableProvider>)?;
+        }
 
-    for &(sql, unlimited_sql, expected) in CASES {
-        // The rewrite must be in play for the comparison to mean anything.
-        let plan = plan_of(&with_rewriter, sql).await?;
-        assert!(
-            plan.contains("SortMergeJoin"),
-            "precondition: the rewriter must turn this join into a sort-merge join: {sql}\n{plan}"
-        );
-
-        let all_rows: HashSet<String> =
-            rows(&reference, unlimited_sql).await?.into_iter().collect();
-        assert!(
-            all_rows.len() > expected,
-            "precondition: {unlimited_sql} must return more rows than the limit, got {}",
-            all_rows.len()
-        );
-        assert_eq!(
-            rows(&reference, sql).await?.len(),
-            expected,
-            "precondition: without the rewriter {sql} returns {expected} rows"
-        );
-
-        let got = rows(&with_rewriter, sql).await?;
-        assert_eq!(
-            got.len(),
-            expected,
-            "the sort-merge rewrite changed how many rows {sql} returns:\n{plan}"
-        );
-        for row in &got {
+        for &(sql, unlimited_sql, expected) in CASES {
+            // The rewrite must be in play for the comparison to mean anything.
+            let plan = plan_of(&with_rewriter, sql).await?;
             assert!(
-                all_rows.contains(row),
-                "{sql} returned {row}, which the query without its LIMIT does not:\n{plan}"
+                plan.contains("SortMergeJoin"),
+                "precondition: the rewriter must turn this join into a sort-merge join: {sql}\n{plan}"
             );
+
+            let mut all_rows = rows(&reference, unlimited_sql).await?;
+            assert!(
+                all_rows.len() > expected,
+                "precondition: {unlimited_sql} must return more rows than the limit, got {}",
+                all_rows.len()
+            );
+            assert_eq!(
+                rows(&reference, sql).await?.len(),
+                expected,
+                "precondition: without the rewriter {sql} returns {expected} rows"
+            );
+
+            let got = rows(&with_rewriter, sql).await?;
+            assert_eq!(
+                got.len(),
+                expected,
+                "the sort-merge rewrite changed how many rows {sql} returns:\n{plan}"
+            );
+            for row in &got {
+                let Some(position) = all_rows.iter().position(|candidate| candidate == row) else {
+                    panic!(
+                        "{sql} returned {row} more often than the query without its LIMIT:\n{plan}"
+                    );
+                };
+                all_rows.swap_remove(position);
+            }
         }
     }
     Ok(())
 }
 
 test_on_data_store!(a_limit_survives_the_sort_merge_rewrite_impl);
+
+/// Queries with one possible answer order. `DataFusion` pushes their `ORDER BY`
+/// into the join's probe side, so the join itself has to keep it.
+const ORDERED: &[&str] = &[
+    "SELECT c_id FROM customer WHERE NOT EXISTS \
+     (SELECT 1 FROM orders WHERE o_c_id = c_id AND o_c_id % 3 <> 0) ORDER BY c_id DESC",
+    "SELECT c_id FROM customer WHERE EXISTS \
+     (SELECT 1 FROM orders WHERE o_c_id = c_id AND o_c_id % 3 <> 0) ORDER BY c_id DESC",
+    "SELECT o_id, o_total FROM orders WHERE EXISTS \
+     (SELECT 1 FROM customer WHERE c_id = o_c_id) ORDER BY o_total DESC, o_id",
+    "SELECT o_id, o_c_id FROM orders WHERE EXISTS \
+     (SELECT 1 FROM customer WHERE c_id = o_c_id) ORDER BY o_c_id, o_id DESC LIMIT 25",
+    "SELECT o_id, o_total FROM orders WHERE EXISTS \
+     (SELECT 1 FROM customer WHERE c_id = o_c_id) ORDER BY o_total NULLS FIRST, o_id LIMIT 25",
+    "SELECT o_id, o_total FROM orders WHERE NOT EXISTS \
+     (SELECT 1 FROM customer WHERE c_id = o_c_id) ORDER BY o_total DESC NULLS LAST, o_id",
+    "SELECT o_id, c_name FROM customer JOIN orders ON c_id = o_c_id ORDER BY o_id DESC",
+    "SELECT o_id, c_name FROM customer RIGHT JOIN orders ON c_id = o_c_id \
+     ORDER BY o_id DESC LIMIT 25",
+];
+
+async fn an_order_survives_the_sort_merge_rewrite_impl(fixture: TestFixture) -> TestResult<()> {
+    let customer = file_backed_table(&fixture, "customer", customer_batch()?).await?;
+    let orders = file_backed_table(&fixture, "orders", orders_batch()?).await?;
+
+    for partitions in [1, 4] {
+        let with_rewriter = session(true, partitions);
+        let reference = session(false, partitions);
+        for ctx in [&with_rewriter, &reference] {
+            ctx.register_table("customer", Arc::clone(&customer) as Arc<dyn TableProvider>)?;
+            ctx.register_table("orders", Arc::clone(&orders) as Arc<dyn TableProvider>)?;
+        }
+
+        for &sql in ORDERED {
+            let plan = plan_of(&with_rewriter, sql).await?;
+            assert!(
+                plan.contains("SortMergeJoin"),
+                "precondition: the rewriter must turn this join into a sort-merge join: {sql}\n{plan}"
+            );
+            if sql.contains("LIMIT 25") {
+                let above_join = plan.split("SortMergeJoin").next().unwrap_or_default();
+                assert!(
+                    above_join.contains("TopK(fetch=25)"),
+                    "the restored order must stop at the limit: {sql}\n{plan}"
+                );
+            }
+            let expected = rows(&reference, sql).await?;
+            assert!(expected.len() >= 25, "precondition: {sql} returns rows");
+            assert_eq!(
+                rows(&with_rewriter, sql).await?,
+                expected,
+                "the sort-merge rewrite changed the rows or their order: {sql}\n{plan}"
+            );
+        }
+    }
+    Ok(())
+}
+
+test_on_data_store!(an_order_survives_the_sort_merge_rewrite_impl);
