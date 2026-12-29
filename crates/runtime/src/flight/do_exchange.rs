@@ -28,10 +28,13 @@ use datafusion::common::{Constraint, Constraints};
 use datafusion::datasource::TableProvider;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::prelude::SessionContext;
 use futures::StreamExt;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::broadcast::error::RecvError;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::datafusion::query::request_session_state;
 use crate::datafusion::request_context_extension::get_current_datafusion;
 use crate::dataupdate::{DataUpdateReceiver, UpdateType};
 use runtime_acceleration::dataupdate::SequencedDataUpdate;
@@ -261,6 +264,12 @@ pub(crate) async fn open_subscription(
     table_provider: Arc<dyn TableProvider>,
     data_path: TableReference,
 ) -> Result<futures::stream::BoxStream<'static, Result<FlightData, Status>>, Status> {
+    // Wait for a query slot before taking the snapshot fence so admission
+    // cannot block commits. Shutdown follows the same admission as SQL queries.
+    let snapshot_admission = match datafusion.query_admission_semaphore() {
+        Some(semaphore) => semaphore.acquire_owned().await.ok(),
+        None => None,
+    };
     // Subscribe and open the snapshot while no fenced commit runs, so the
     // snapshot holds exactly the commits up to the sequence number read, and
     // every later commit reaches the subscription.
@@ -286,6 +295,7 @@ pub(crate) async fn open_subscription(
     Ok(do_exchange_response_stream(
         rx,
         snapshot,
+        snapshot_admission,
         snapshot_position,
         table_provider,
         data_path,
@@ -302,6 +312,7 @@ struct SnapshotPosition {
 fn do_exchange_response_stream(
     mut rx: DataUpdateReceiver,
     mut initial_snapshot_stream: SendableRecordBatchStream,
+    snapshot_admission: Option<OwnedSemaphorePermit>,
     snapshot_position: SnapshotPosition,
     table_provider_stream: Arc<dyn TableProvider>,
     data_path_stream: TableReference,
@@ -383,6 +394,9 @@ fn do_exchange_response_stream(
                 InitialSnapshotEvent::SnapshotBatch(None) => break,
             }
         }
+
+        // Live updates wait for commits without running a query.
+        drop(snapshot_admission);
 
         // The snapshot is complete: mark its end with the last commit it holds.
         if let Some(flight) =
@@ -472,8 +486,8 @@ async fn initial_snapshot_stream(
     datafusion: &Arc<crate::datafusion::DataFusion>,
     table_provider: Arc<dyn TableProvider>,
 ) -> Result<SendableRecordBatchStream, Status> {
-    let df = datafusion
-        .ctx
+    let context = RequestContext::current(AsyncMarker::new().await);
+    let df = SessionContext::new_with_state(request_session_state(datafusion, &context))
         .read_table(table_provider)
         .map_err(|source| Status::internal(format!("Unable to read initial snapshot: {source}")))?;
 
@@ -822,9 +836,15 @@ mod tests {
             sequence: fence.sequence,
         };
         drop(fence);
-        let response_stream =
-            do_exchange_response_stream(rx, snapshot, position, table_provider, data_path.clone())
-                .map_err(|status| FlightError::Tonic(Box::new(status)));
+        let response_stream = do_exchange_response_stream(
+            rx,
+            snapshot,
+            None,
+            position,
+            table_provider,
+            data_path.clone(),
+        )
+        .map_err(|status| FlightError::Tonic(Box::new(status)));
 
         broadcaster
             .publish(&data_path, test_data_update(vec![2], UpdateType::Append))
@@ -893,9 +913,15 @@ mod tests {
             sequence: fence.sequence,
         };
         drop(fence);
-        let response_stream =
-            do_exchange_response_stream(rx, snapshot, position, table_provider, data_path.clone())
-                .map_err(|status| FlightError::Tonic(Box::new(status)));
+        let response_stream = do_exchange_response_stream(
+            rx,
+            snapshot,
+            None,
+            position,
+            table_provider,
+            data_path.clone(),
+        )
+        .map_err(|status| FlightError::Tonic(Box::new(status)));
         broadcaster
             .publish(&data_path, test_data_update(vec![2], UpdateType::Append))
             .await;

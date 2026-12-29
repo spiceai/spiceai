@@ -4078,6 +4078,20 @@ fn is_dml_extension(plan: &LogicalPlan) -> bool {
     )
 }
 
+/// Selects the caller's session and attaches its request context for provider
+/// scans that run outside the normal query entry point.
+pub(crate) fn request_session_state(
+    df: &DataFusion,
+    context: &Arc<RequestContext>,
+) -> SessionState {
+    let mut session = match owned_flight_session(context) {
+        Some(flight_session) => flight_session.session_context().state(),
+        None => df.ctx.state(),
+    };
+    session.config_mut().set_extension(Arc::clone(context));
+    session
+}
+
 /// The Flight SQL session on this request, when the current principal
 /// may use it. The session is selected from a client-controlled
 /// `x-session-id` header before authentication runs; binding it to the
