@@ -1189,6 +1189,8 @@ impl Query {
             }
         };
 
+        tracker = tracker.map(|t| t.writes(plan_runs_dml(&plan)));
+
         // Validate query operations
         if let Err(e) = validate_sql_query_operations(&plan, &self.df) {
             let e = find_datafusion_root(e);
@@ -1689,6 +1691,8 @@ impl Query {
 
                 Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
 
+                tracker = tracker.map(|t| t.writes(plan_runs_dml(&plan)));
+
                 if let Err(e) = validate_sql_query_operations(&plan, &ctx.df) {
                     let e = find_datafusion_root(e);
                     handle_error!(
@@ -1719,7 +1723,7 @@ impl Query {
                 //   pre-mutation answers
                 // - plans cache must be cleared so future queries re-resolve table
                 //   providers with up-to-date in-memory state.
-                if let Some(dml_table) = extract_dml_target_table(&plan)
+                if let Some(dml_table) = written_table(&plan)
                     && let Err(e) = ctx
                         .df
                         .caching()
@@ -1832,6 +1836,37 @@ impl Query {
                     };
 
                     Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
+                    if matches!(
+                        &*plan,
+                        LogicalPlan::Statement(datafusion::logical_expr::Statement::Execute(_))
+                    ) {
+                        let prepared = dataframe.logical_plan();
+                        let writes = plan_runs_dml(prepared);
+                        tracker = tracker.map(|t| t.writes(writes));
+                        // What the prepared statement may do is decided when it runs:
+                        // the access of its tables can have changed since PREPARE.
+                        if let Err(e) = validate_sql_query_operations(prepared, &ctx.df) {
+                            let e = find_datafusion_root(e);
+                            handle_error!(
+                                tracker,
+                                &request_context,
+                                ErrorCode::QueryPlanningError,
+                                e,
+                                UnableToExecuteQuery
+                            )
+                        }
+                        if let Some(dml_table) = written_table(prepared)
+                            && let Err(e) = ctx
+                                .df
+                                .caching()
+                                .invalidate_for_table(dml_table.clone())
+                                .await
+                        {
+                            tracing::warn!(
+                                "Failed to invalidate caches for table {dml_table} before DML: {e}",
+                            );
+                        }
+                    }
                     // An EXECUTEd write reads each table as it is now; the DataFrame owns a
                     // copy of the session state, so the session's own state stays unmarked.
                     let dataframe = if plan_writes(dataframe.logical_plan()) {
@@ -4024,6 +4059,69 @@ fn extract_dml_target_table(plan: &LogicalPlan) -> Option<TableReference> {
             })
         }
         _ => None,
+    }
+}
+
+/// The table that running `plan` writes with an `INSERT`, `UPDATE`, `DELETE`,
+/// `MERGE` or `TRUNCATE`, wherever that sits in the plan: `EXPLAIN ANALYZE`
+/// runs the statement it wraps. `EXPLAIN` plans one and `PREPARE` stores one
+/// without running it. An `EXECUTE` is asked through the plan it resolves to.
+fn written_table(plan: &LogicalPlan) -> Option<TableReference> {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::logical_expr::Statement;
+    if matches!(
+        plan,
+        LogicalPlan::Explain(_) | LogicalPlan::Statement(Statement::Prepare(_))
+    ) {
+        return None;
+    }
+    let mut table = None;
+    let _ = plan.apply(|node| {
+        table = extract_dml_target_table(node);
+        Ok(if table.is_some() {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    table
+}
+
+/// Whether running `plan` writes a table. See [`written_table`].
+fn plan_runs_dml(plan: &LogicalPlan) -> bool {
+    written_table(plan).is_some()
+}
+
+/// [`plan_runs_dml`] from the text of a statement that has no plan to ask,
+/// because it failed before it was planned or while it was. SQL that does not
+/// parse is not counted as a write.
+fn sql_runs_dml(sql: &str) -> bool {
+    use datafusion::sql::parser::DFParser;
+    use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+    crate::datafusion::sql_depth_guard::ensure_data_types_within_depth_limit(
+        sql,
+        &PostgreSqlDialect {},
+    )
+    .and_then(|()| DFParser::parse_sql_with_dialect(sql, &PostgreSqlDialect {}))
+    .is_ok_and(|statements| statements.iter().any(statement_runs_dml))
+}
+
+fn statement_runs_dml(statement: &datafusion::sql::parser::Statement) -> bool {
+    use datafusion::sql::parser::Statement;
+    use datafusion::sql::sqlparser::ast::Statement as SqlStatement;
+    match statement {
+        Statement::Statement(sql) => matches!(
+            **sql,
+            SqlStatement::Insert { .. }
+                | SqlStatement::Update { .. }
+                | SqlStatement::Delete { .. }
+                | SqlStatement::Merge { .. }
+                | SqlStatement::Truncate { .. }
+        ),
+        Statement::Explain(explain) => {
+            explain.options.analyze && statement_runs_dml(&explain.statement)
+        }
+        _ => false,
     }
 }
 
@@ -7475,6 +7573,8 @@ mod tests {
             query_execution_duration_secs: None,
             rows_produced: 0,
             results_cache_hit: Some(true),
+            writes: None,
+            sql: None,
             is_accelerated: None,
             error_message: None,
             error_code: None,
@@ -7537,6 +7637,8 @@ mod tests {
             query_execution_duration_secs: None,
             rows_produced: 0,
             results_cache_hit: Some(true),
+            writes: None,
+            sql: None,
             is_accelerated: None,
             error_message: None,
             error_code: None,
@@ -7606,6 +7708,8 @@ mod tests {
             query_execution_duration_secs: None,
             rows_produced: 0,
             results_cache_hit: Some(true),
+            writes: None,
+            sql: None,
             is_accelerated: None,
             error_message: None,
             error_code: None,
@@ -7740,6 +7844,8 @@ mod tests {
             query_execution_duration_secs: None,
             rows_produced: 0,
             results_cache_hit: None,
+            writes: None,
+            sql: None,
             is_accelerated: None,
             error_message: None,
             error_code: None,
@@ -8313,6 +8419,108 @@ mod placeholder_type_inference {
         );
         // A bound parameter may be NULL whatever the column says.
         assert!(field.is_nullable());
+    }
+}
+
+#[cfg(test)]
+mod runs_dml_tests {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::MemTable;
+    use datafusion::prelude::SessionContext;
+
+    use super::{plan_runs_dml, sql_runs_dml, written_table};
+
+    /// The answer from the plan and the answer from the text, which must agree.
+    async fn runs_dml(sql: &str) -> bool {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let ctx = SessionContext::new();
+        for name in ["s", "t"] {
+            let table = MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                .expect("memtable should build");
+            ctx.register_table(name, Arc::new(table))
+                .expect("table should register");
+        }
+        let plan = ctx
+            .state()
+            .create_logical_plan(sql)
+            .await
+            .expect("statement should plan");
+        let from_plan = plan_runs_dml(&plan);
+        assert_eq!(from_plan, sql_runs_dml(sql), "{sql}");
+        from_plan
+    }
+
+    #[tokio::test]
+    async fn marks_only_statements_that_run_dml() {
+        assert!(runs_dml("INSERT INTO t VALUES (1)").await);
+        assert!(runs_dml("INSERT INTO t SELECT * FROM s").await);
+        assert!(runs_dml("EXPLAIN ANALYZE INSERT INTO t VALUES (1)").await);
+        assert!(runs_dml("DELETE FROM t WHERE id = 1").await);
+        assert!(runs_dml("UPDATE t SET id = 2 WHERE id = 1").await);
+        assert!(runs_dml("TRUNCATE TABLE t").await);
+        assert!(!runs_dml("EXPLAIN INSERT INTO t VALUES (1)").await);
+        assert!(!runs_dml("PREPARE p AS INSERT INTO t VALUES ($1)").await);
+        assert!(!runs_dml("SELECT * FROM s").await);
+        assert!(!runs_dml("EXPLAIN ANALYZE SELECT * FROM s").await);
+        assert!(!runs_dml("CREATE TABLE u AS SELECT * FROM s").await);
+    }
+
+    #[tokio::test]
+    async fn names_the_table_a_wrapped_write_targets() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let ctx = SessionContext::new();
+        let table =
+            MemTable::try_new(Arc::clone(&schema), vec![vec![]]).expect("memtable should build");
+        ctx.register_table("t", Arc::new(table))
+            .expect("table should register");
+        for (sql, table) in [
+            ("INSERT INTO t VALUES (1)", Some("t")),
+            ("EXPLAIN ANALYZE INSERT INTO t VALUES (1)", Some("t")),
+            ("EXPLAIN INSERT INTO t VALUES (1)", None),
+            ("PREPARE p AS INSERT INTO t VALUES ($1)", None),
+            ("SELECT * FROM t", None),
+        ] {
+            let plan = ctx
+                .state()
+                .create_logical_plan(sql)
+                .await
+                .expect("statement should plan");
+            assert_eq!(
+                written_table(&plan),
+                table.map(datafusion::common::TableReference::bare),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_statements_that_do_not_plan() {
+        for write in [
+            "INSERT INTO missing VALUES (1)",
+            "UPDATE missing SET id = 2 WHERE id = 1",
+            "DELETE FROM missing WHERE id = 1",
+            "MERGE INTO missing USING s ON missing.id = s.id WHEN MATCHED THEN DELETE",
+            "TRUNCATE TABLE missing",
+            "EXPLAIN ANALYZE DELETE FROM missing WHERE id = 1",
+        ] {
+            assert!(sql_runs_dml(write), "{write}");
+        }
+        // A request of several statements is refused whole, wherever its write is.
+        assert!(sql_runs_dml("SELECT 1; INSERT INTO missing VALUES (1)"));
+        assert!(sql_runs_dml("INSERT INTO missing VALUES (1); SELECT 1"));
+        for other in [
+            "SELECT 1; SELECT 2",
+            "EXPLAIN DELETE FROM missing WHERE id = 1",
+            "SELECT * FROM missing",
+            "EXECUTE p(1)",
+            "CREATE TABLE missing (id INT)",
+            "INSERT INTO",
+            "",
+        ] {
+            assert!(!sql_runs_dml(other), "{other}");
+        }
     }
 }
 
