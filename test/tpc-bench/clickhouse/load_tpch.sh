@@ -31,15 +31,18 @@ client --multiquery --query "DROP DATABASE IF EXISTS $db SYNC; CREATE DATABASE $
 client --database "$db" --multiquery < "$here/tpch.sql"
 
 for table in region nation customer supplier part partsupp orders lineitem; do
-  # ClickHouse's CSV reader accepts the '|' dbgen ends every row with.
-  client --database "$db" --format_csv_delimiter '|' --query "INSERT INTO $table FORMAT CSV" \
-    < "$data/$table.tbl"
-  expected="$(wc -l < "$data/$table.tbl" | tr -d '[:space:]')"
-  loaded="$(client --database "$db" --query "SELECT count() FROM $table" | tr -d '[:space:]')"
-  if [ "$loaded" != "$expected" ] || [ "$loaded" = 0 ]; then
-    echo "$table holds $loaded rows after the load, but $table.tbl has $expected." >&2
+  # ClickHouse's CSV reader accepts the '|' dbgen ends every row with. It trims unquoted text by
+  # default, and dbgen's comments can start or end with a space.
+  client --database "$db" --format_csv_delimiter '|' --input_format_csv_trim_whitespaces 0 \
+    --query "INSERT INTO $table FORMAT CSV" < "$data/$table.tbl"
+  # Rows, and bytes of the comment column, which is the last one of every table.
+  expected="$(LC_ALL=C awk -F'|' '{ n += length($(NF - 1)) } END { printf "%d %d", NR, n }' "$data/$table.tbl")"
+  loaded="$(client --database "$db" --format TSV \
+    --query "SELECT count(), sum(length(COLUMNS('_comment\$'))) FROM $table" | tr '\t' ' ')"
+  if [ "$loaded" != "$expected" ] || [ "${loaded%% *}" = 0 ]; then
+    echo "$table holds '$loaded' (rows, comment bytes) after the load, but $table.tbl has '$expected'." >&2
     exit 1
   fi
-  echo "Loaded $table: $loaded rows"
+  echo "Loaded $table: ${loaded%% *} rows"
 done
 echo "$db is ready."
