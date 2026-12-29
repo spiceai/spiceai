@@ -2503,7 +2503,8 @@ impl Runtime {
             while let Ok(next) = changes.try_recv() {
                 if let WriterRoleChange::Dataset(dataset) = &next
                     && ((*dataset == name
-                        && !this.opened_before_writing(&name, role.as_ref()).await)
+                        && !(loaded == LoadedAgain::Done
+                            && this.opened_before_writing(&name, role.as_ref()).await))
                         || queued.iter().any(|change| {
                             matches!(change, WriterRoleChange::Dataset(queued) if queued == dataset)
                         }))
