@@ -636,13 +636,36 @@ mod tests {
             (key("other", &int64, 3), None),
             (key("id", &int64, 3), Some(event("c", &int64, 3))),
         ];
-        let expected = ["c 1 x", "c 2 x", "d 1 NULL", "d 2 x", "c 3 x"];
-        assert_eq!(changes_of(DataType::Int64, 100, &messages).await, expected);
+        for batch_size in [1, 100] {
+            assert_eq!(
+                changes_of(DataType::Int64, batch_size, &messages).await,
+                ["c 1 x", "c 2 x", "d 1 NULL", "d 2 x", "c 3 x"],
+                "batches of {batch_size}"
+            );
+        }
+    }
 
-        // A batch that ends between a delete and its tombstone deletes the key again,
-        // which changes nothing.
-        let expected = ["c 1 x", "c 2 x", "d 1 NULL", "d 2 x", "d 2 NULL", "c 3 x"];
-        assert_eq!(changes_of(DataType::Int64, 1, &messages).await, expected);
+    /// The tombstone after a delete event that is refused does not delete by the key
+    /// alone what the event was refused for: by its key, the event can name another row
+    /// than the one the source deleted (see
+    /// `a_delete_whose_before_image_cannot_be_read_is_skipped_with_its_cause`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tombstone_after_a_refused_delete_deletes_nothing() {
+        let int64 = serde_json::json!({"type": "int64"});
+        let refused = event("d", &int64, 1).replace(r#""v":"x""#, r#""v":5"#);
+        let messages = [
+            (key("id", &int64, 1), Some(event("c", &int64, 1))),
+            (key("id", &int64, 1), Some(refused)),
+            (key("id", &int64, 1), None),
+            (key("id", &int64, 2), Some(event("c", &int64, 2))),
+        ];
+        for batch_size in [1, 100] {
+            assert_eq!(
+                changes_of(DataType::Int64, batch_size, &messages).await,
+                ["c 1 x", "c 2 x"],
+                "batches of {batch_size}"
+            );
+        }
     }
 
     /// A key inserted again after its delete is stored: the tombstone applies in the
