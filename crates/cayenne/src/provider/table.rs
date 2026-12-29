@@ -32972,6 +32972,24 @@ impl CayenneTableProvider {
         }))
     }
 
+    /// The order a full rewrite writes a table whose files record a layout in, with its
+    /// columns: that layout, or the one that should replace it. A layout the files record
+    /// outlives this process's filter counts.
+    async fn layout_kept_by_full_rewrite(&self) -> Result<Option<(RewriteOrder, Vec<String>)>> {
+        if !self.lays_out_in_place() {
+            return Ok(None);
+        }
+        let Some(table) = self.table_layout(&self.get_current_snapshot_id()).await? else {
+            return Ok(None);
+        };
+        let layout = self
+            .observed_layout_replacing(Some(&table.layout))
+            .unwrap_or(table.layout);
+        Ok(self
+            .rewrite_order_of(&layout)
+            .map(|order| (order, layout.columns)))
+    }
+
     /// The order a pass writes `layout` in where [`Self::lays_out_in_place`]: the inferred
     /// one when no file records a layout.
     fn in_place_layout_order(&self, layout: Option<&FileLayout>) -> RewriteOrder {
@@ -40951,24 +40969,10 @@ impl CayenneTableProvider {
             explicit_curve_indices
         };
         let order = RewriteOrder::new(curve_indices, rewrite_sort_columns.clone());
-        // A layout its files record outlives this process's filter counts, so the
-        // rewrite keeps it unless the counts call for another.
-        let kept = if self.lays_out_in_place() {
-            self.table_layout(&self.get_current_snapshot_id())
-                .await?
-                .filter(|table| {
-                    self.observed_layout_replacing(Some(&table.layout))
-                        .is_none()
-                })
-        } else {
-            None
-        };
-        let (order, rewrite_sort_columns) = match kept
-            .and_then(|table| Some((self.rewrite_order_of(&table.layout)?, table.layout.columns)))
-        {
-            Some(kept) => kept,
-            None => (order, rewrite_sort_columns),
-        };
+        let (order, rewrite_sort_columns) = self
+            .layout_kept_by_full_rewrite()
+            .await?
+            .unwrap_or((order, rewrite_sort_columns));
         let rewrite_is_sorted = order.is_ordered();
         match &order {
             RewriteOrder::Column(_) | RewriteOrder::Curve(_) => {

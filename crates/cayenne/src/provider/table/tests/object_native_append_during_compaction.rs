@@ -1173,6 +1173,20 @@ async fn small_file_pass(
     + Sync
     + 'static,
 ) -> bool {
+    let default_target = small_files_are_due(provider).await;
+    due_small_file_pass(provider, default_target, during).await
+}
+
+/// [`small_file_pass`] with the picker as the caller set it, then the target file size set
+/// back to `default_target`.
+async fn due_small_file_pass(
+    provider: &CayenneTableProvider,
+    default_target: i64,
+    during: impl FnOnce(CayenneTableProvider) -> futures::future::BoxFuture<'static, ()>
+    + Send
+    + Sync
+    + 'static,
+) -> bool {
     let ran = Arc::new(AtomicBool::new(false));
     let hook_ran = Arc::clone(&ran);
     let racer = provider.clone_for_write();
@@ -1182,7 +1196,6 @@ async fn small_file_pass(
             hook_ran.store(true, Ordering::SeqCst);
         })
     }));
-    let default_target = small_files_are_due(provider).await;
     let committed = provider
         .compact_current_snapshot_small_files()
         .await
@@ -4362,6 +4375,65 @@ async fn an_inferred_sort_table_is_laid_out_in_place_beside_an_append() {
     reads_the_same_until_folded(&placed, &expected).await;
 }
 
+/// A layout pass takes the files too large for an ordinary pass as well, beside an append
+/// that finishes while it encodes: none is left in the old layout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layout_pass_takes_the_files_an_ordinary_pass_leaves() {
+    let placed = inferred_sort_table("layout_settled_file").await;
+    let provider = &placed.provider;
+    insert_batch(provider, descending_rows(10_000, 50_000)).await;
+    assert!(provider.force_full_compaction().await.expect("rewrite"));
+    assert_eq!(recorded_layouts(provider).await, [Some(sorted_by("id"))]);
+    let list = async || {
+        provider
+            .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
+            .await
+            .expect("list the current snapshot")
+    };
+    let settled = list().await[0].0.clone();
+    insert_batch(provider, descending_rows(60_000, 100)).await;
+    insert_batch(provider, descending_rows(60_100, 100)).await;
+
+    let files = list().await;
+    let small: u64 = files
+        .iter()
+        .filter(|(path, _)| *path != settled)
+        .map(|(_, size)| *size)
+        .sum();
+    let default_target = i64::try_from(provider.context.target_file_size_bytes()).expect("fits");
+    provider
+        .context
+        .set_compaction_picker(2, i64::try_from(small * 4).expect("fits"));
+    let picked = provider
+        .pick_small_file_candidates(&files, &provider.context.compaction_picker_config())
+        .expect("premise: the small files are due");
+    assert_eq!(picked.paths.len(), 2, "premise");
+    assert!(!picked.paths.contains(&settled.as_str()), "premise");
+
+    filter_on(provider, "v", MIN_HITS_TO_REPLACE_LAYOUT);
+    let source = provider.get_current_snapshot_id();
+    let committed = due_small_file_pass(provider, default_target, |racer| {
+        Box::pin(async move { insert_batch(&racer, racing_rows()).await })
+    })
+    .await;
+    assert!(committed);
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    assert!(
+        list().await.iter().all(|(path, _)| *path != settled),
+        "the settled file was rewritten"
+    );
+    let layouts = recorded_layouts(provider).await;
+    assert_eq!(
+        layouts.iter().filter(|layout| layout.is_none()).count(),
+        1,
+        "only the append's: {layouts:?}"
+    );
+    assert!(!layouts.contains(&Some(sorted_by("id"))), "{layouts:?}");
+    let mut expected = rows_in(0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE);
+    expected.extend((10_000..60_200).map(|id| (id, -id)));
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
 /// The files record the table's layout, so after a restart, before any query, a merge
 /// and a full rewrite both keep it, rather than return to the inferred order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4412,6 +4484,13 @@ async fn a_layout_yields_only_to_a_column_filtered_on_often() {
             order: FileOrder::Hilbert,
         }),
         "both columns, filtered on as often"
+    );
+    assert!(
+        reopened
+            .cluster_column_bounds(&[0, 1])
+            .iter()
+            .all(Option::is_some),
+        "a reopened table has the bounds its curve is scaled by"
     );
 
     insert_batch(&reopened, descending_rows(400, 100)).await;
@@ -4512,8 +4591,11 @@ async fn lays_out_beside_deletes(
     );
     let reopened = placed.reopen().await;
     assert_eq!(sorted_rows(&reopened).await, expected, "after a reopen");
-    // Folds the protected snapshots and drops the tombstones, where there is a row to write.
-    reopened.force_full_compaction().await.expect("rewrite");
+    assert_eq!(
+        reopened.force_full_compaction().await.expect("rewrite"),
+        !expected.is_empty(),
+        "folds the protected snapshots and drops the tombstones, where there is a row to write"
+    );
     assert_eq!(sorted_rows(&reopened).await, expected, "after a rewrite");
     let again = placed.reopen().await;
     assert_eq!(sorted_rows(&again).await, expected, "and a reopen of it");
