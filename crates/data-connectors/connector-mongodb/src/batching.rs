@@ -63,7 +63,7 @@ struct ChunkState<S, T> {
     stream: Pin<Box<S>>,
     /// An item taken from `stream` that would have pushed the previous chunk over
     /// [`ChunkLimits::bytes`]; it starts the next chunk, preserving source order.
-    carry: Option<T>,
+    carry: Option<(T, usize, Instant)>,
     done: bool,
 }
 
@@ -88,15 +88,19 @@ where
         done: false,
     };
     futures::stream::unfold(state, move |mut state| async move {
-        let first = match state.carry.take() {
+        let (first, mut bytes, received_at) = match state.carry.take() {
             Some(item) => item,
             None if state.done => return None,
-            None => state.stream.next().await?,
+            None => {
+                let item = state.stream.next().await?;
+                let received_at = Instant::now();
+                let bytes = item_size(&item);
+                (item, bytes, received_at)
+            }
         };
         // `None` when the duration is too large to represent as a deadline, which
         // means the chunk never closes on time.
-        let deadline = Instant::now().checked_add(limits.duration);
-        let mut bytes = item_size(&first);
+        let deadline = received_at.checked_add(limits.duration);
         let mut chunk = vec![first];
 
         while !state.done
@@ -110,9 +114,11 @@ where
             };
             match next {
                 Ok(Some(item)) => {
-                    let total = bytes.saturating_add(item_size(&item));
+                    let received_at = Instant::now();
+                    let item_bytes = item_size(&item);
+                    let total = bytes.saturating_add(item_bytes);
                     if total > limits.bytes {
-                        state.carry = Some(item);
+                        state.carry = Some((item, item_bytes, received_at));
                         break;
                     }
                     bytes = total;
@@ -210,7 +216,9 @@ pub(crate) fn document_retained_bytes(document: &Document) -> usize {
             }
             Bson::Array(elements) => {
                 values.extend(elements.iter());
-                elements.len().saturating_mul(ARRAY_ELEMENT_OVERHEAD_BYTES)
+                elements
+                    .capacity()
+                    .saturating_mul(ARRAY_ELEMENT_OVERHEAD_BYTES)
             }
             // Fixed-size values live inline in the `Bson` counted with their field
             // or array element.
@@ -319,6 +327,27 @@ mod tests {
         ));
         let first = chunks.next().await;
         assert_eq!(first, Some(vec![7]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_carried_event_keeps_its_deadline_while_the_previous_batch_is_consumed() {
+        use futures::FutureExt;
+
+        let stream = futures::stream::iter([7_usize, 8]).chain(futures::stream::pending());
+        let mut chunks = Box::pin(bounded_chunks(
+            stream,
+            ChunkLimits {
+                items: 10,
+                bytes: 10,
+                duration: Duration::from_secs(1),
+            },
+            |size: &usize| *size,
+        ));
+        assert_eq!(chunks.next().await, Some(vec![7]));
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+
+        assert_eq!(chunks.next().now_or_never(), Some(Some(vec![8])));
     }
 
     #[tokio::test]
