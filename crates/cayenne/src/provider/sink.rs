@@ -2474,6 +2474,17 @@ mod tests {
         temp: &tempfile::TempDir,
         ctx: &SessionContext,
     ) -> (CayenneTableProvider, Arc<CayenneContext>, Arc<Schema>) {
+        seeded_publication_table_keyed(config, None, temp, ctx).await
+    }
+
+    /// [`seeded_publication_table_with`], keyed on `id` when `on_conflict` says what a row
+    /// for a key the table holds does.
+    async fn seeded_publication_table_keyed(
+        config: VortexConfig,
+        on_conflict: Option<OnConflict>,
+        temp: &tempfile::TempDir,
+        ctx: &SessionContext,
+    ) -> (CayenneTableProvider, Arc<CayenneContext>, Arc<Schema>) {
         let metadata_dir = temp.path().join("metadata");
         std::fs::create_dir_all(&metadata_dir).expect("metadata dir");
         let catalog = Arc::new(
@@ -2491,8 +2502,8 @@ mod tests {
             .create(CreateTableOptions {
                 table_name: "published_with_rows".to_string(),
                 schema: Arc::clone(&schema),
-                primary_key: Vec::new(),
-                on_conflict: None,
+                primary_key: on_conflict.iter().map(|_| "id".to_string()).collect(),
+                on_conflict,
                 base_path: temp.path().join("data").display().to_string(),
                 partition_column: None,
                 vortex_config: config,
@@ -2642,6 +2653,132 @@ mod tests {
                 "{case}: the write did not commit"
             );
         }
+    }
+
+    /// A participant whose publication says that it has started and never ends.
+    #[derive(Debug)]
+    struct NeverPublishes {
+        entered: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl data_publication_api::PublicationParticipant for NeverPublishes {
+        fn name(&self) -> &'static str {
+            "never_publishes"
+        }
+
+        async fn prepare(
+            &self,
+        ) -> Result<
+            Option<Box<dyn data_publication_api::PreparedPublication>>,
+            data_publication_api::BoxError,
+        > {
+            Ok(Some(Box::new(NeverPublished {
+                entered: Arc::clone(&self.entered),
+            })))
+        }
+    }
+
+    struct NeverPublished {
+        entered: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl data_publication_api::PreparedPublication for NeverPublished {
+        fn name(&self) -> &'static str {
+            "never_publishes"
+        }
+
+        async fn publish(self: Box<Self>) -> Result<(), data_publication_api::BoxError> {
+            self.entered.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    /// The rows a keyed memory-mode table shows after an overwrite was cancelled once it
+    /// had stored its rows, while a participant still published, and the next write then
+    /// wrote a row for a key the overwrite removed (1) and one for a key it introduced (3).
+    async fn rows_after_a_memory_overwrite_cancelled_while_it_publishes(
+        on_conflict: OnConflict,
+    ) -> Vec<(i64, i64)> {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let temp = tempfile::tempdir().expect("temp dir");
+        let ctx = SessionContext::new();
+        let config = VortexConfig {
+            memory_mode: true,
+            ..VortexConfig::default()
+        };
+        // Seeded by an append, which records the keys 1 and 2.
+        let (provider, context, schema) =
+            seeded_publication_table_keyed(config, Some(on_conflict), &temp, &ctx).await;
+        let entered = Arc::new(Notify::new());
+        let attached = provider
+            .publication_slot()
+            .attach(vec![Arc::new(NeverPublishes {
+                entered: Arc::clone(&entered),
+            })
+                as Arc<dyn data_publication_api::PublicationParticipant>])
+            .expect("an idle slot accepts the write's participants");
+
+        let sink = CayenneDataSink::new(
+            provider.clone_for_write(),
+            InsertOp::Overwrite,
+            Arc::clone(&schema),
+            Arc::clone(&context),
+        );
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter([Ok(keyed_batch(&schema, &[(3, 30)]))]),
+        ));
+        let write_context = refresh_write_context(&ctx);
+        let overwrite = tokio::spawn(async move { sink.write_all(stream, &write_context).await });
+        tokio::time::timeout(WAIT, entered.notified())
+            .await
+            .expect("the overwrite reaches its participant's publication");
+        assert_eq!(
+            keyed_rows(&ctx, &provider).await,
+            [(3, 30)],
+            "the replacement rows are stored before the participant publishes"
+        );
+        overwrite.abort();
+        assert!(
+            tokio::time::timeout(WAIT, overwrite)
+                .await
+                .expect("the cancelled overwrite stops")
+                .is_err_and(|error| error.is_cancelled()),
+            "the overwrite was cancelled while its participant published"
+        );
+        drop(attached);
+
+        append_rows(
+            &provider,
+            &context,
+            &schema,
+            &ctx,
+            vec![keyed_batch(&schema, &[(1, 11), (3, 31)])],
+        )
+        .await
+        .expect("the next write");
+        keyed_rows(&ctx, &provider).await
+    }
+
+    /// A memory-mode overwrite that is cancelled after it stored its rows, while a participant
+    /// still publishes, keeps no record of the keys it replaced: the next write checks its
+    /// keys against the rows the table shows. Key 1 left with the replaced rows, so its row
+    /// is new. Key 3 came with the replacement, so its row replaces the one the table holds:
+    /// a keyed table keeps the last row to arrive for a key. With the replaced keys kept,
+    /// key 3 is read as new and stored twice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_memory_overwrite_cancelled_while_it_publishes_keeps_no_keys_of_the_replaced_rows() {
+        let rows = rows_after_a_memory_overwrite_cancelled_while_it_publishes(OnConflict::Upsert(
+            ColumnReference::new(vec!["id".to_string()]),
+        ))
+        .await;
+        assert_eq!(
+            rows,
+            [(1, 11), (3, 31)],
+            "the next write's keys are checked against the rows the table shows"
+        );
     }
 
     /// An overwrite written to data files that a participant rejects removes the snapshot
