@@ -2186,7 +2186,8 @@ impl Refresher {
         .with_cdc_param_overrides(self.cdc_param_overrides.clone())
         .with_reload_requests(reload_requests)
         .with_change_sink(self.change_sink.clone())
-        .with_cache_write_sender(self.cache_write_sender.clone());
+        .with_cache_write_sender(self.cache_write_sender.clone())
+        .with_caching(self.caching.clone());
 
         let caching = self.caching.clone();
         let refresh = Arc::clone(&self.refresh);
