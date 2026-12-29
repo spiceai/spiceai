@@ -26,14 +26,14 @@ inputs:
       step sets.
     required: false
 
-# Only a run on trunk reads and writes the cache's shared keys. Any other run keeps its cache
-# under `sccache/untrusted/<repository id>/<ref>/` (.github/actions/ci-store-prefix), the only
-# keys the CI object store lets it write. The macOS spiceio endpoint is an SMB share that store
-# policy does not cover: any `ci` job can write any key there, so the prefix only separates
-# refs. There, merge-queue runs share one prefix, `merge-queue-v1/<repository id>/`, so each entry
-# starts from what earlier entries compiled; trunk builds never read it. A job with the full CI
-# roles does not mount the share (the `Set up spiceio` steps of the `*_aws.yml` workflows);
-# trunk's own share, writable from trunk alone, is planned.
+# In the CI object store, only a run on trunk reads and writes the cache's shared keys. Any other
+# run keeps its cache under `sccache/untrusted/<repository id>/<ref>/`
+# (.github/actions/ci-store-prefix), the only keys that store lets it write. The macOS spiceio
+# endpoint is an SMB share that store policy does not cover: any `ci` job can write any key there,
+# so its prefixes are not a security boundary. Runs of trunk's merge queue share one,
+# `merge-queue-v1/<repository id>/`, so each entry starts from what earlier entries compiled; every
+# other run keeps its own. Trunk builds and jobs with the full CI roles do not mount the share (the
+# `Set up spiceio` steps); trunk's own share, writable from trunk alone, is planned.
 runs:
   using: 'composite'
   steps:
@@ -65,6 +65,7 @@ runs:
           # job's CARGO_HOME, and sccache keys hold absolute paths. A crate that embeds a path with
           # `env!` must stay cached per path, so each such variable is listed here. OUT_DIR is only
           # used to `include!` files, whose contents are hashed.
+          # C and C++ objects have no such list, so `__FILE__` may name another runner's path.
           echo "SCCACHE_BASEDIRS=$(dirname "${RUNNER_TEMP}")" >> "$GITHUB_ENV"
           echo "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,LLAMA_CPP_VOCABULARIES,PDFIUM_LIB_DIR" >> "$GITHUB_ENV"
         fi
