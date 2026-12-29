@@ -28,6 +28,16 @@ const LOCATION: &str = "s3://bucket/state/cayenne/v1";
 
 async fn placed(name: &str) -> (Arc<ObjectNativeCatalog>, CayenneTableProvider) {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    placed_with_data_path(name, Arc::clone(&bucket), bucket).await
+}
+
+/// [`placed`] in `bucket`, with the table's data files read and written through
+/// `data_path`.
+async fn placed_with_data_path(
+    name: &str,
+    bucket: Arc<dyn ObjectStore>,
+    data_path: Arc<dyn ObjectStore>,
+) -> (Arc<ObjectNativeCatalog>, CayenneTableProvider) {
     let catalog = Arc::new(
         ObjectNativeCatalog::open_or_create_at(
             Arc::clone(&bucket),
@@ -50,7 +60,7 @@ async fn placed(name: &str) -> (Arc<ObjectNativeCatalog>, CayenneTableProvider) 
     )
     .with_object_store(ObjectStoreConfig {
         url: url::Url::parse(&data_url).expect("data url"),
-        store: bucket,
+        store: data_path,
     })
     .create(CreateTableOptions {
         table_name: name.to_string(),
@@ -214,6 +224,87 @@ async fn a_change_that_fails_while_the_lease_is_confirmed_asks_for_no_reopen() {
     assert!(
         !reopens.has_changed().expect("the log is open"),
         "no reopen was asked for"
+    );
+    provider.quiesce().await;
+}
+
+/// A change whose data file the location did not take, in an outage shorter than
+/// the writer lease, failed because of the location and not because of the
+/// change: a reopened table stores it once the location answers. The table asks
+/// for the reopen, and its failed close is forgiven.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_the_location_did_not_take_asks_for_a_reopen_while_the_lease_is_confirmed() {
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data_path = Arc::new(CutStore {
+        inner: Arc::clone(&bucket),
+        cut: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (catalog, provider) = placed_with_data_path(
+        "orders",
+        bucket,
+        Arc::clone(&data_path) as Arc<dyn ObjectStore>,
+    )
+    .await;
+    let mut reopens = catalog
+        .reopen_watch("orders")
+        .expect("the dataset's log follows reopen requests");
+    let ctx = SessionContext::new();
+    // More rows than one change record holds inline, so they need a data file.
+    let change = || -> SendableRecordBatchStream {
+        let schema = provider.table_schema();
+        let rows = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..2_000))],
+        )
+        .expect("rows of the change");
+        Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                schema,
+                futures::stream::iter([Ok(rows)]),
+            ),
+        )
+    };
+
+    data_path
+        .cut
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let stored = match provider
+        .write_cdc_append_stream(change(), &ctx.task_ctx())
+        .await
+    {
+        Ok(write) => write.finish().await,
+        Err(error) => Err(error),
+    };
+    let error = stored.expect_err("the change cannot be stored during the outage");
+    assert!(
+        error.to_string().contains("connection refused"),
+        "premise: the change failed because the location did not answer: {error}"
+    );
+    data_path
+        .cut
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        provider.table_writes.after_suspension(),
+        crate::catalog::AfterSuspension::Resumed,
+        "premise: the lease stayed confirmed"
+    );
+    assert!(
+        !provider.refuses_work_until_reload(),
+        "premise: nothing of the change was committed or in doubt"
+    );
+
+    assert!(
+        provider.reload_after_failed_change(),
+        "a change the location did not take asks for a reopen"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), reopens.changed())
+        .await
+        .expect("the table asks for a reopen once the location answers")
+        .expect("the log is open");
+    assert_eq!(*reopens.borrow_and_update(), 1, "one request");
+    assert!(
+        provider.settle_before_replacement().await,
+        "its failed close is forgiven, so a reopened table can replace it"
     );
     provider.quiesce().await;
 }
