@@ -133,8 +133,8 @@ jobs:
       - name: Build the model
         run: cargo build --locked --release -p cayenne-metastore-model
       # The checker defaults to 6 threads and stops any check that runs past its
-      # 540-second watchdog. On the dev runners 6 threads are too slow for the
-      # largest exhaustive checks, so use every CPU the job's cgroup quota allows.
+      # watchdog. On the dev runners 6 threads are too slow for the largest
+      # exhaustive checks, so use every CPU the job's cgroup quota allows.
       # Results do not depend on the thread count. `nproc` counts the host's CPUs,
       # not the quota.
       - name: Size the checker threads to the job's CPU quota

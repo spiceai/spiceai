@@ -1069,7 +1069,7 @@ neither is checked for liveness. Reclaiming every copy the source deleted is a
 reachable witness, not a bounded-growth property under fairness. Results are symbolic protocol
 evidence, not observations of the Spice engine or a storage provider.
 
-All checkers use a 540-second watchdog. Incomplete budget probes establish no
+Every checker has a watchdog. Incomplete budget probes establish no
 exhaustive outcome; sampled results mean no violation found, not exhaustive safety.
 
 `dataset-prepare-cutoff-cap` caps delete application/clearing below the oldest unresolved sequence across that table. Ordinary writes reserve prepared logical keys. Abort applies no prepared mutation and changes no coverage; allocated sequence gaps remain.
