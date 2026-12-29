@@ -114,7 +114,7 @@ jobs:
       - name: Validate datafusion-table-providers commit
         run: bash .github/scripts/validate_table_providers_commit.sh
         env:
-          BRANCH: spiceai-55
+          BRANCH: spiceai-56
 
       - name: Show sccache stats
         if: always() && (runner.os == 'macOS' && steps.setup-spiceio.outputs.endpoint != '')
