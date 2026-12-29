@@ -1,0 +1,44 @@
+name: postgres-catalog-statements
+duration: 5s
+description: >
+  A PostgreSQL catalog asks the server for its version once and reads the
+  columns of all its tables in one query, however many tables it has.
+
+sources:
+  src:
+    kind: docker
+    image: postgres:18
+    ports: [5432]
+    env: { POSTGRES_PASSWORD: postgres }
+    command: [postgres, -c, shared_preload_libraries=pg_stat_statements]
+    ready: pg_isready -h 127.0.0.1 -U postgres
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-catalog-statements
+  catalogs:
+    - from: pg:postgres
+      name: pg
+      include: ['public.t*']
+      params:
+        pg_host: 127.0.0.1
+        pg_port: '${sources.src.port.5432}'
+        pg_user: postgres
+        pg_pass: postgres
+        pg_db: postgres
+        pg_sslmode: disable
+
+steps:
+  - source-exec:
+      src: |
+        psql -U postgres -qc 'CREATE EXTENSION pg_stat_statements' -c "DO \$\$ BEGIN FOR i IN 1..20 LOOP EXECUTE format('CREATE TABLE t%s (id int, v text)', i); END LOOP; END \$\$" -c 'SELECT pg_stat_statements_reset()'
+  - start: {}
+  - query: SELECT count(*) AS n FROM information_schema.tables WHERE table_catalog = 'pg' AND table_schema = 'public'
+    expect: { rows: [['20']] }
+  # One line per statement kind: the server's version, and the query that reads the columns.
+  - source-query:
+      src: >-
+        psql -U postgres -Atc "SELECT kind, sum(calls) FROM (SELECT calls, CASE WHEN query ILIKE '%version()%' THEN 'version'
+        WHEN query LIKE '%custom_type_details%' THEN 'schemas' END AS kind FROM pg_stat_statements) s WHERE kind IS NOT NULL GROUP BY kind ORDER BY kind"
+    expect: { rows: [['schemas|1'], ['version|1']] }
