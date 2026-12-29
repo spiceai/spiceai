@@ -125,16 +125,15 @@ impl Assigned {
 #[derive(Default)]
 struct WritersOwn {
     snapshots: HashSet<String>,
-    /// Whether the next bake is the writer's to try. It is not kept by snapshot:
-    /// the writer can put its bake off, and every later bake has the same oldest
-    /// snapshots.
-    bake: bool,
+    /// The inputs of a lost bake: the next bake is the writer's to try, until it
+    /// tried, put it off for its writes, or an input left the dataset.
+    bake: HashSet<String>,
 }
 
 impl WritersOwn {
     fn take(&mut self, bake_prefix: Option<i64>, input_ids: &[String]) {
         if bake_prefix.is_some() {
-            self.bake = true;
+            self.bake.extend(input_ids.iter().cloned());
         } else {
             self.snapshots.extend(input_ids.iter().cloned());
         }
@@ -186,10 +185,17 @@ impl HandedOutMerges {
     /// no longer live by `now`. Says whether it released a claim.
     fn retain_live(&mut self, live: &HashMap<String, i64>, now: Instant) -> bool {
         self.writers.snapshots.retain(|id| live.contains_key(id));
+        if !self.writers.bake.iter().all(|id| live.contains_key(id)) {
+            self.writers.bake.clear();
+        }
         let mut released = false;
         self.assigned.retain(|_, assigned| {
-            if assigned.committing || assigned.input_ids.iter().all(|id| live.contains_key(id)) {
+            if assigned.committing {
                 return true;
+            }
+            if assigned.input_ids.iter().all(|id| live.contains_key(id)) {
+                // The inputs can stay for good, and be handed out again and again.
+                return assigned.expires_at + LONGEST_CLAIM > now;
             }
             released |= assigned.claim.take().is_some();
             // Until then its return is told that another change overtook it.
@@ -299,7 +305,14 @@ impl CayenneTableProvider {
                 }
                 table.expire_handed_out_merges();
                 table.schedule_returned_merge();
-                let next = table.handed_out_merges.lock().next_expiry();
+                let bake_owed = table.bake_owed_now();
+                let next = {
+                    let handed_out = table.handed_out_merges.lock();
+                    // The pass can be turned away, as by another dataset's bake.
+                    let retry = (bake_owed && !handed_out.writers.bake.is_empty())
+                        .then(|| Instant::now() + SHORTEST_INTERVAL);
+                    handed_out.next_expiry().into_iter().chain(retry).min()
+                };
                 if let Some(next) = next {
                     table.wake_for_handed_out_merges(next);
                 }
@@ -323,21 +336,34 @@ impl CayenneTableProvider {
     pub(super) fn leaves_bake_to_other_instances(&self) -> bool {
         self.expire_handed_out_merges();
         {
-            let mut handed_out = self.handed_out_merges.lock();
+            let handed_out = self.handed_out_merges.lock();
             if handed_out.holds_bake() {
                 return true;
             }
-            if std::mem::take(&mut handed_out.writers.bake) {
-                handed_out.bake_due_since = None;
+            if !handed_out.writers.bake.is_empty() {
                 return false;
             }
         }
         self.leaves_to_other_instances(|handed_out| &mut handed_out.bake_due_since, |_| true)
     }
 
-    /// Forgets since when a bake is due, once none is.
-    pub(super) fn no_bake_left_to_other_instances(&self) {
-        self.handed_out_merges.lock().bake_due_since = None;
+    /// Ends the wait for another instance's bake and the writer's own turn: no bake
+    /// is due, or the writer puts its own off.
+    pub(super) fn end_bake_turn(&self) {
+        let mut handed_out = self.handed_out_merges.lock();
+        handed_out.bake_due_since = None;
+        handed_out.writers.bake.clear();
+    }
+
+    /// Takes the writer's turn to bake, with the compaction lock held alone. `false`
+    /// when another instance took the bake while this one waited for its slot.
+    pub(super) fn begin_own_bake(&self) -> bool {
+        if self.handed_out_merges.lock().holds_bake() && !self.deletion_index_over_memory_ceiling()
+        {
+            return false;
+        }
+        self.end_bake_turn();
+        true
     }
 
     /// `may_leave` says whether the writer has none of its own to run first.
@@ -388,7 +414,7 @@ impl CayenneTableProvider {
         // Over the ceiling the writer bakes at once.
         if !self.bake_owed_now()
             || self.deletion_index_over_memory_ceiling()
-            || self.handed_out_merges.lock().writers.bake
+            || !self.handed_out_merges.lock().writers.bake.is_empty()
         {
             return None;
         }
@@ -461,7 +487,10 @@ impl CayenneTableProvider {
             None
         } else {
             let writers = &self.handed_out_merges.lock().writers;
-            if input_ids.iter().any(|id| writers.snapshots.contains(id)) {
+            if input_ids
+                .iter()
+                .any(|id| writers.snapshots.contains(id) || writers.bake.contains(id))
+            {
                 return None;
             }
             Some(protected_snapshot_size_tier(
@@ -638,7 +667,10 @@ impl CayenneTableProvider {
         &self,
         merge: HandedOutMerge,
     ) -> Result<Option<MergedSnapshot>> {
-        let Ok(permit) = crate::provider::compaction_budget().acquire_owned().await else {
+        // The writer takes the merge back about then.
+        let start_by = Instant::now() + self.merge_hand_out_interval();
+        let permit = crate::provider::compaction_budget().acquire_owned();
+        let Ok(Ok(permit)) = tokio::time::timeout_at(start_by, permit).await else {
             return Ok(None);
         };
         let table = self.clone_for_write();
@@ -649,9 +681,8 @@ impl CayenneTableProvider {
             };
             // As for a bake of this instance's own: one at a time in the process, and
             // the slot after the permit, since a pass that waits for it holds one.
-            // Every claim lasts this long besides the time for its bytes.
             let _bake_slot = if merge.bake {
-                let slot = tokio::time::timeout(SHORTEST_INTERVAL, table.wait_for_bake_slot());
+                let slot = tokio::time::timeout_at(start_by, table.wait_for_bake_slot());
                 let Ok(Some(slot)) = slot.await else {
                     return Ok(None);
                 };

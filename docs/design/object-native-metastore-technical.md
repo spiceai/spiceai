@@ -2814,11 +2814,14 @@ the writer prunes.
   sequence below the oldest inline row. If they do not, the merge stands and
   nothing is pruned.
 - **When none comes back.** The writer leaves a due bake while an instance runs
-  it, and otherwise for one interval, as for a merge. Then it bakes itself. A bake
-  that ran out of time or was not valid gives the writer the next turn, and later
-  ones go out again. It does not leave one when the index is over its memory
-  ceiling. An instance runs one bake at a time, its own included, and gives a
-  handed-out one back when it cannot start it within the shortest interval.
+  it, and otherwise for one interval, as for a merge. Then it bakes itself. After
+  a bake that ran out of time or was not valid, the next is the writer's: it hands
+  out none, and no merge of those snapshots, until it has tried, or has put its
+  bake off because its writes are behind. A table without a periodic compactor
+  tries again on a timer until then. The writer does not leave a bake when the
+  index is over its memory ceiling. An instance runs one bake at a time, its own
+  included, and drops a handed-out merge that it cannot start within one interval,
+  when the writer takes it back.
 
 The model needs no run of its own for this: it hands out any two snapshots, and
 its prune can come at any step, right after a bake's swap included.

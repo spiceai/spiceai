@@ -355,6 +355,31 @@ impl Pair {
             .collect()
     }
 
+    async fn trigger(&self) {
+        super::super::super::compaction::CompactionRunner::run_compaction_trigger(
+            self.writer.table.as_ref(),
+        )
+        .await
+        .expect("a pass");
+    }
+
+    /// Runs the merges handed out so far out of time.
+    fn expire_all(&self) {
+        let table = &self.writer.table;
+        for assigned in table.handed_out_merges.lock().assigned.values_mut() {
+            assigned.expires_at = Instant::now();
+        }
+        table.expire_handed_out_merges();
+    }
+
+    /// Hands out a bake that no instance returns in time.
+    async fn lose_a_bake(&self) -> HandedOutMerge {
+        let merge = self.hand_out().await;
+        assert!(merge.bake);
+        self.expire_all();
+        merge
+    }
+
     fn deletes_held(&self) -> usize {
         self.writer.table.pk_deletion_snapshot().delete_len()
     }
@@ -982,7 +1007,23 @@ async fn a_writer_without_a_timer_takes_a_lost_bake_back() {
     for assigned in table.handed_out_merges.lock().assigned.values_mut() {
         assigned.expires_at = soon;
     }
+    let slot = Arc::new(tokio::sync::Semaphore::new(0));
+    *table.compaction_lock.bake_slot_override.lock() = Some(Arc::clone(&slot));
     table.wake_for_handed_out_merges(soon);
+    let next = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let next = table.handed_out_merges.lock().wakes_at;
+            if let Some(next) = next.filter(|next| *next > soon) {
+                break next;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("another dataset's bake is in the way, so the writer tries again");
+    assert!(next <= Instant::now() + SHORTEST_INTERVAL);
+    slot.add_permits(1);
+    table.wake_for_handed_out_merges(Instant::now());
     pair.assert_leaves(&merge).await;
     pair.assert_rows().await;
 }
@@ -1217,24 +1258,27 @@ async fn the_floor_of_later_cutoffs_rises_before_a_bake_prunes() {
     pair.assert_rows().await;
 }
 
-/// The writer may put off the bake that an instance did not return, and every
-/// later bake has the same oldest snapshots: it goes out again.
+/// A lost bake is the writer's to run at its next pass, and goes out again when
+/// that pass puts it off for the writes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bake_the_writer_put_off_goes_out_again() {
     let pair = Pair::with_a_bake_due("handed_out_bake_again", 600_000).await;
     let table = &pair.writer.table;
     pair.drain_writes_maintenance().await;
-    let lost = pair.hand_out().await;
-    for assigned in table.handed_out_merges.lock().assigned.values_mut() {
-        assigned.expires_at = Instant::now();
-    }
-    table.expire_handed_out_merges();
+    let lost = pair.lose_a_bake().await;
     assert!(
-        table.choose_bake().await.is_none(),
-        "the writer has a turn first"
+        table.hand_out_merge().await.expect("answer").is_none(),
+        "no merge of the snapshots the writer is to bake"
     );
-    assert!(!table.leaves_bake_to_other_instances());
-    // Its turn passed without a bake.
+    for _ in 0..crate::provider::tuning::WARMUP_BATCHES * 3 {
+        let apply = Duration::from_millis(200);
+        table.context.record_ingest(100, 0, 10_000, apply, None);
+    }
+    pair.trigger().await;
+    assert_eq!(
+        pair.outcomes(CompactionKind::Bake),
+        [CompactionOutcome::Expired]
+    );
     assert!(table.leaves_bake_to_other_instances());
     let merge = pair.hand_out().await;
     assert!(merge.bake);
@@ -1244,21 +1288,117 @@ async fn a_bake_the_writer_put_off_goes_out_again() {
     pair.assert_rows().await;
 }
 
-/// The writer waits for no bake whose snapshots left, and says so when it returns.
+/// The writer's turn lasts while another dataset bakes, and ends with the bake.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_bake_whose_snapshots_left_is_not_waited_for() {
-    let pair = Pair::with_a_bake_due("handed_out_bake_left", 600_000).await;
+async fn a_lost_bake_stays_the_writers_until_it_bakes() {
+    let pair = Pair::with_a_bake_due("handed_out_bake_turn", 600_000).await;
+    let table = &pair.writer.table;
+    pair.drain_writes_maintenance().await;
+    let slot = Arc::new(tokio::sync::Semaphore::new(0));
+    *table.compaction_lock.bake_slot_override.lock() = Some(Arc::clone(&slot));
+    let held = pair.deletes_held();
+    pair.lose_a_bake().await;
+    for _ in 0..2 {
+        pair.trigger().await;
+        assert_eq!(pair.deletes_held(), held, "another dataset bakes");
+        assert!(table.choose_bake().await.is_none());
+        assert!(!table.leaves_bake_to_other_instances());
+    }
+    slot.add_permits(1);
+    pair.trigger().await;
+    assert!(pair.deletes_held() < held, "the writer baked and pruned");
+    assert!(table.handed_out_merges.lock().writers.bake.is_empty());
+    pair.assert_rows().await;
+}
+
+/// A late return that commits leaves the writer no turn at the next bake.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_bake_ends_the_writers_turn() {
+    let pair = Pair::with_a_bake_due("handed_out_bake_late", 600_000).await;
     let table = &pair.writer.table;
     pair.drain_writes_maintenance().await;
     let merge = pair.hand_out().await;
     let merged = pair.merge(&merge).await;
-    // As with the index over its memory ceiling.
+    pair.expire_all();
+    assert!(!table.handed_out_merges.lock().writers.bake.is_empty());
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    table.expire_handed_out_merges();
+    assert!(table.handed_out_merges.lock().writers.bake.is_empty());
+    pair.assert_rows().await;
+}
+
+/// A bake handed out while the writer waited for its bake slot is not run twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_writer_runs_no_bake_another_instance_took() {
+    let pair = Pair::with_a_bake_due("handed_out_bake_taken", 600_000).await;
+    let table = &pair.writer.table;
+    pair.drain_writes_maintenance().await;
+    let slot = Arc::new(tokio::sync::Semaphore::new(0));
+    *table.compaction_lock.bake_slot_override.lock() = Some(Arc::clone(&slot));
+    let bake = table.bake_seq_prefix_protected_snapshots();
+    tokio::pin!(bake);
     assert!(
-        table
-            .bake_seq_prefix_protected_snapshots()
+        tokio::time::timeout(Duration::from_millis(300), &mut bake)
             .await
-            .expect("the writer bakes")
+            .is_err(),
+        "another bake holds the slot"
     );
+    let merge = pair.hand_out().await;
+    assert!(merge.bake);
+    slot.add_permits(1);
+    assert!(!bake.await.expect("the writer's pass"));
+    let merged = pair.merge(&merge).await;
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    pair.assert_rows().await;
+}
+
+/// A bake that every instance loses keeps no more records than the last ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_lost_long_ago_is_forgotten() {
+    let pair = Pair::with_a_bake_due("handed_out_bake_forgotten", 600_000).await;
+    let table = &pair.writer.table;
+    pair.drain_writes_maintenance().await;
+    pair.lose_a_bake().await;
+    assert_eq!(table.handed_out_merges.lock().assigned.len(), 1);
+    for assigned in table.handed_out_merges.lock().assigned.values_mut() {
+        assigned.expires_at = Instant::now()
+            .checked_sub(LONGEST_CLAIM)
+            .expect("the machine is up for longer");
+    }
+    table.expire_handed_out_merges();
+    assert!(table.handed_out_merges.lock().assigned.is_empty());
+}
+
+/// An instance busy with other merges gives up a merge the writer takes back.
+#[tokio::test]
+async fn a_replica_does_not_wait_for_long_to_start() {
+    let pair = Pair::with_a_bake_due("handed_out_no_permit", 0).await;
+    let merge = pair.hand_out().await;
+    let budget = crate::provider::compaction_budget();
+    let permits = u32::try_from(budget.available_permits()).expect("few permits");
+    let _busy = budget.acquire_many_owned(permits).await.expect("permits");
+    tokio::time::pause();
+    let started = Instant::now();
+    let merged = pair.replica.table.run_handed_out_merge(merge).await;
+    assert!(merged.expect("no error").is_none());
+    assert_eq!(started.elapsed().as_secs(), SHORTEST_INTERVAL.as_secs());
+}
+
+/// The writer waits for no bake whose snapshots left, and says so when it returns.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bake_whose_snapshots_left_is_not_waited_for() {
+    let mut pair = Pair::with_a_bake_due("handed_out_bake_left", 600_000).await;
+    let table = Arc::clone(&pair.writer.table);
+    pair.drain_writes_maintenance().await;
+    let merge = pair.hand_out().await;
+    let merged = pair.merge(&merge).await;
+    pair.writer
+        .run(&format!(
+            "INSERT OVERWRITE {} SELECT value AS id, 7 AS v FROM generate_series(1, 5)",
+            pair.name
+        ))
+        .await;
+    pair.expected = (1..=5).map(|id| (id, 7)).collect();
     table.expire_handed_out_merges();
     assert!(!table.handed_out_merges.lock().holds_bake());
     assert_eq!(table.protected_merge_claims.lock().view().len(), 0);
@@ -1267,9 +1407,6 @@ async fn a_bake_whose_snapshots_left_is_not_waited_for() {
     pair.assert_rows().await;
     assert_eq!(
         pair.outcomes(CompactionKind::Bake),
-        [
-            CompactionOutcome::Committed,
-            CompactionOutcome::AbortedConcurrentChange
-        ]
+        [CompactionOutcome::AbortedConcurrentChange]
     );
 }

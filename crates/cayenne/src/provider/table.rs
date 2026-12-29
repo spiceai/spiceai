@@ -45596,6 +45596,14 @@ impl CayenneTableProvider {
         if !self.maintenance_still_admitted() {
             return Ok(false);
         }
+        if !self.begin_own_bake() {
+            maintenance_metrics::track_compaction(
+                table_name,
+                CompactionKind::Bake,
+                CompactionOutcome::DeclinedLockBusy,
+            );
+            return Ok(false);
+        }
 
         let compaction_start = std::time::Instant::now();
         let plan = match Box::pin(self.plan_bake(None, read_held_back)).await {
@@ -70436,7 +70444,7 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         }
         let bake_owed = key_mode && (deletion_index_len >= bake_trigger || over_mem_ceiling);
         if !bake_owed || over_mem_ceiling {
-            self.no_bake_left_to_other_instances();
+            self.end_bake_turn();
         }
         if bake_owed {
             maintenance_metrics::track_trigger(
@@ -70472,6 +70480,7 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                     CompactionKind::Bake,
                     CompactionOutcome::DeclinedApplyBackpressure,
                 );
+                self.end_bake_turn();
                 tracing::debug!(
                     target: "cayenne::compaction",
                     table = self.table_metadata.table_name.as_str(),
