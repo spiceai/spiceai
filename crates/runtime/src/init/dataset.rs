@@ -2884,7 +2884,7 @@ impl Runtime {
                 // A failed correction leaves its previous definition serving.
                 // A successful correction can bind to the same provider through
                 // another localpod alias, so provider identity cannot decide this.
-                self.retain_after_failed_correction(&ds.name, cause);
+                self.retain_after_failed_correction(&ds.name, cause).await;
                 // `load_dataset_connector` set the error status for this failure.
                 // Only the hot-reload context it cannot know is added here (#12365).
                 tracing::error!("Unable to update dataset {}: {e}", ds.name);
@@ -2894,11 +2894,12 @@ impl Runtime {
     }
 
     /// If a correction stops before unregistering the old table, future
-    /// changes must still follow the definition of that table.
-    fn retain_after_failed_correction(&self, name: &TableReference, cause: ReloadCause) {
+    /// changes must still follow its definition. A sink can also be
+    /// registered for its first write without a table in the catalog.
+    async fn retain_after_failed_correction(&self, name: &TableReference, cause: ReloadCause) {
         if cause == ReloadCause::Configuration
             && let Some(app) = self.dataset_loads.standing(name)
-            && self.df.table_exists(name)
+            && (self.df.table_exists(name) || self.df.awaits_first_use(name).await)
         {
             self.dataset_loads
                 .stands(name, &app, self.dataset_loads.is_refused(name));
@@ -2933,7 +2934,7 @@ impl Runtime {
                 )
                 .await
             {
-                self.retain_after_failed_correction(&ds.name, cause);
+                self.retain_after_failed_correction(&ds.name, cause).await;
                 return None;
             }
             // The dataset is removed now, so a failed initialization
@@ -2965,7 +2966,7 @@ impl Runtime {
             )
             .await
         {
-            self.retain_after_failed_correction(&ds.name, cause);
+            self.retain_after_failed_correction(&ds.name, cause).await;
             return None;
         }
 
