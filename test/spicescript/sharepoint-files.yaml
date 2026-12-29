@@ -135,6 +135,21 @@ variants:
         - from: sharepoint://me/50%25%20%231/plan%25231.txt
           name: percent_sign
           params: { sharepoint_bearer_token: token-me, file_format: txt }
+  # Text datasets read through stores of their own, so an executor starts with two accounts.
+  text-accounts-cluster:
+    cluster: { executors: 1 }
+    env: *graph
+    spicepod:
+      datasets:
+        - from: sharepoint://me/notes.v1/
+          name: text_first
+          params: { sharepoint_bearer_token: token-me, file_format: txt }
+        - from: sharepoint://me/notes.v1/
+          name: text_second
+          params: { sharepoint_bearer_token: token-me-2, file_format: txt }
+        - from: sharepoint://drives/b!d1/reports/
+          name: other_drive
+          params: { sharepoint_bearer_token: token-d1, file_format: csv }
 
 spicepod:
   version: v1
@@ -245,3 +260,14 @@ steps:
     expect: { rows: [[percent sign]] }
     eventually: 20s
     only: two-accounts
+  - start: {}
+    only: text-accounts-cluster
+  - query: SELECT content FROM text_first
+    expect: { rows: [[first account]] }
+    only: text-accounts-cluster
+  - query: SELECT content FROM text_second
+    expect: { rows: [[second account]] }
+    only: text-accounts-cluster
+  - query: SELECT id, "Name" FROM other_drive
+    expect: { rows: [[7, dan]] }
+    only: text-accounts-cluster
