@@ -19,8 +19,6 @@ limitations under the License.
 //! Opening a named pipe that nobody writes to blocks its thread for good, as a
 //! DNS lookup does for as long as no name server answers.
 
-#![cfg(unix)]
-
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener};
@@ -47,20 +45,42 @@ fn wait_or_kill(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
     None
 }
 
-#[test]
-fn sigterm_ends_spiced_while_a_dataset_file_cannot_be_opened() {
+/// Collects the lines of `spiced`'s log until one contains `text`.
+fn wait_for(child: &mut Child, lines: &mpsc::Receiver<String>, log: &mut String, text: &str) {
+    let deadline = Instant::now() + Duration::from_mins(1);
+    while !log.contains(text) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(line) => writeln!(log, "{line}").expect("write to a string"),
+            Err(error) => {
+                let status = wait_or_kill(child, Duration::ZERO);
+                panic!("no '{text}' ({error}); exit status: {status:?}; spiced's log:\n{log}");
+            }
+        }
+    }
+}
+
+/// Starts `spiced` on one file dataset, whose file a named pipe replaces once the
+/// log contains `replace_after`, or before the start without it. Expects a clean
+/// exit after a SIGTERM sent while the dataset is opening the pipe.
+fn exits_while_opening_a_pipe(acceleration: &str, replace_after: Option<&str>) {
     let dir = tempfile::tempdir().expect("creates the spicepod directory");
-    let pipe = dir.path().join("rows.csv");
+    let file = dir.path().join("rows.csv");
+    let pipe = dir.path().join("pipe");
     let made = Command::new("mkfifo")
         .arg(&pipe)
         .status()
         .expect("run mkfifo");
     assert!(made.success(), "mkfifo: {made}");
+    std::fs::write(&file, "id\n1\n").expect("writes the dataset's file");
+    if replace_after.is_none() {
+        std::fs::rename(&pipe, &file).expect("replaces the file by the pipe");
+    }
     std::fs::write(
         dir.path().join("spicepod.yaml"),
         format!(
-            "version: v1\nkind: Spicepod\nname: exit-with-blocking-work\nruntime:\n  telemetry:\n    enabled: false\ndatasets:\n  - from: file:{}\n    name: rows\n    params:\n      file_format: csv\n",
-            pipe.display()
+            "version: v1\nkind: Spicepod\nname: exit-with-blocking-work\ndatasets:\n  - from: file:{}\n    name: rows\n    params: {{ file_format: csv }}\n    acceleration: {acceleration}\n",
+            file.display()
         ),
     )
     .expect("writes the spicepod");
@@ -87,20 +107,14 @@ fn sigterm_ends_spiced_while_a_dataset_file_cannot_be_opened() {
     });
 
     let mut log = String::new();
-    let deadline = Instant::now() + Duration::from_mins(1);
-    while !log.contains("Dataset rows initializing") {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match lines.recv_timeout(left) {
-            Ok(line) => writeln!(log, "{line}").expect("write to a string"),
-            Err(error) => {
-                let status = wait_or_kill(&mut child, Duration::ZERO);
-                panic!("spiced did not start ({error}); exit status: {status:?}; its log:\n{log}");
-            }
-        }
+    wait_for(&mut child, &lines, &mut log, "Dataset rows initializing");
+    if let Some(text) = replace_after {
+        wait_for(&mut child, &lines, &mut log, text);
+        std::fs::rename(&pipe, &file).expect("replaces the file by the pipe");
     }
-    // The load opens the file right after that line. Nothing reports an open that
-    // blocks; the last assertion fails if SIGTERM came before it.
-    std::thread::sleep(Duration::from_secs(2));
+    // Nothing reports an open that blocks. If SIGTERM came before it, the last
+    // assertion fails.
+    std::thread::sleep(Duration::from_secs(3));
 
     let pid = i32::try_from(child.id()).expect("a pid fits in pid_t");
     // SAFETY: `kill` has no memory-safety preconditions; `pid` is our own child.
@@ -112,7 +126,7 @@ fn sigterm_ends_spiced_while_a_dataset_file_cannot_be_opened() {
         std::io::Error::last_os_error()
     );
     let status = wait_or_kill(&mut child, Duration::from_secs(20));
-    for line in lines.iter() {
+    for line in lines {
         writeln!(log, "{line}").expect("write to a string");
     }
     assert!(
@@ -122,5 +136,19 @@ fn sigterm_ends_spiced_while_a_dataset_file_cannot_be_opened() {
     assert!(
         log.contains("was still running"),
         "the log must say that blocking work was cut off:\n{log}"
+    );
+}
+
+#[test]
+fn sigterm_ends_spiced_while_a_dataset_is_loading() {
+    exits_while_opening_a_pipe("{ enabled: false }", None);
+}
+
+/// Refreshes run on a Tokio runtime of their own.
+#[test]
+fn sigterm_ends_spiced_while_an_acceleration_is_refreshing() {
+    exits_while_opening_a_pipe(
+        "{ enabled: true, refresh_mode: full, refresh_check_interval: 1s }",
+        Some("All components are loaded"),
     );
 }

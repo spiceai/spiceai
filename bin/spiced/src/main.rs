@@ -257,7 +257,8 @@ fn load_and_run(
 /// shutdown is done.
 const BLOCKING_WORK_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Stops the main runtime. Blocking work, such as a DNS lookup, cannot be
+/// Stops the main runtime and, with it, the dedicated ones that
+/// [`spiced::run`] leaves to it. Blocking work, such as a DNS lookup, cannot be
 /// cancelled and can wait for as long as whatever it waits for stays silent, so
 /// what still runs after [`BLOCKING_WORK_EXIT_TIMEOUT`] ends with the process.
 fn stop_runtime(runtime: Runtime) {
