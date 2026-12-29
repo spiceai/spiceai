@@ -1,0 +1,56 @@
+# Known failing: a Parquet UUID column (16 fixed bytes) cannot be accelerated
+# into Cayenne. Without a setting the dataset fails and tells the user to set
+# `unsupported_type_action: string`; the `file` connector refuses that
+# parameter, and Cayenne's own `cayenne_unsupported_type_action: string` fails
+# the load with a cast error. Move this script to test/spicescript/ once it
+# passes.
+name: file-parquet-uuid-acceleration
+duration: 32s
+description: >
+  A Parquet file with a UUID column loads into a Cayenne acceleration once the
+  dataset is configured as the error for the unconfigured dataset says, with
+  `unsupported_type_action: string`, or with Cayenne's own
+  `cayenne_unsupported_type_action: string`: the rows, their NULL and the
+  number of distinct UUIDs are those DuckDB reads from the same file.
+
+sources:
+  src: { kind: duckdb }
+
+variants:
+  dataset-setting:
+    datasets: { ids: { unsupported_type_action: string } }
+  cayenne-setting:
+    datasets: { ids: { acceleration: { params: { cayenne_unsupported_type_action: string } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: file-parquet-uuid-acceleration
+  datasets:
+    - from: 'file:${instance.dir}/ids.parquet'
+      name: ids
+      params: { file_format: parquet }
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        COPY (
+          SELECT * FROM (VALUES
+            (1, '123e4567-e89b-12d3-a456-426614174000'::UUID), (2, '00000000-0000-0000-0000-000000000000'),
+            (3, 'ffffffff-ffff-ffff-ffff-ffffffffffff'), (4, NULL)
+          ) AS v("Id", t_uuid)
+        ) TO '${instance.dir}/ids.parquet' (FORMAT parquet);
+        CREATE VIEW ids AS SELECT * FROM read_parquet('${instance.dir}/ids.parquet');
+  # The dataset fails to load today; wait only for HTTP, so the failure is
+  # each check's own.
+  - start: { ready: false }
+  - assert-status: { dataset: ids, status: Ready }
+    eventually: 5s
+  - query: SELECT "Id", t_uuid IS NULL AS z FROM ids ORDER BY "Id"
+    eventually: 5s
+  - query: SELECT count(*) AS n, count(DISTINCT t_uuid) AS d FROM ids
+    eventually: 5s

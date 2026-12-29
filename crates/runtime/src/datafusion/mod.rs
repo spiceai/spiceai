@@ -325,6 +325,9 @@ pub enum Error {
         source: DataFusionError,
     },
 
+    #[snafu(display("Dataset '{dataset_name}' was changed while it was being loaded"))]
+    DatasetChanged { dataset_name: String },
+
     #[snafu(display("Unable to parse SQL: {}", format_datafusion_error(source)))]
     UnableToParseSql { source: DataFusionError },
 
@@ -924,7 +927,11 @@ pub(super) fn check_scanned_schemas(
                 matches = scan_matches_schema(scan, &raw.schema());
             }
             if !matches {
-                return Err(DataFusionError::Plan(format!("Table '{}' changed schema while planning the query, so no result rows were returned.", scan.table_name)));
+                return Err(DataFusionError::External(
+                    error::SpiceExternalError::schema_changed_during_planning(
+                        scan.table_name.to_string(),
+                    ),
+                ));
             }
         }
         Ok(TreeNodeRecursion::Continue)
@@ -1165,12 +1172,16 @@ pub struct AcceleratorBootstrap {
 #[derive(Default)]
 struct BootstrapOwner {
     state: ParkingMutex<BootstrapOwnerState>,
+    /// Made by [`DataFusion::claim_for_reload`].
+    claim: bool,
 }
 
 #[derive(Default)]
 struct BootstrapOwnerState {
     generation: Option<PreparedGeneration<BootstrapStatus>>,
     revoked: bool,
+    /// The accelerator was initialized for this owner, whatever became of it since.
+    initialized: bool,
 }
 
 impl BootstrapOwner {
@@ -1203,6 +1214,26 @@ impl AcceleratorBootstrap {
             let state = owner.state.lock();
             state.revoked || state.generation.is_none()
         })
+    }
+
+    /// A later lifecycle change of the dataset took its storage over, so nothing
+    /// can be registered with this bootstrap.
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.state.lock().revoked)
+    }
+
+    pub(crate) fn was_initialized(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.state.lock().initialized)
+    }
+
+    /// [`Self::is_revoked`], for a claim of [`DataFusion::claim_for_reload`]: what
+    /// revoked it reports the dataset's status and load errors.
+    pub(crate) fn is_revoked_claim(&self) -> bool {
+        self.is_revoked() && self.owner.as_ref().is_some_and(|owner| owner.claim)
     }
 
     pub(crate) fn is_bootstrapped(&self) -> bool {
@@ -1371,8 +1402,9 @@ mod bootstrap_generation_tests {
             owner: Some(Arc::new(BootstrapOwner {
                 state: ParkingMutex::new(BootstrapOwnerState {
                     generation: Some(generation),
-                    revoked: false,
+                    ..BootstrapOwnerState::default()
                 }),
+                claim: false,
             })),
             unowned: BootstrapStatus::None,
         }
@@ -1670,6 +1702,13 @@ pub struct TableInstance {
     /// `None` when nothing resolved under the name at capture time, which leaves
     /// the instance with no identity to compare against.
     provider: Option<Weak<dyn TableProvider>>,
+}
+
+impl TableInstance {
+    /// Whether a table was registered under the name when it was captured.
+    pub(crate) fn was_registered(&self) -> bool {
+        self.provider.is_some()
+    }
 }
 
 /// The identity of a registered accelerated view and when it can run its cron.
@@ -2597,9 +2636,6 @@ impl DataFusion {
     }
 
     pub fn mark_catalog_writable(&self, catalog_name: &str) -> Result<()> {
-        tracing::warn!(
-            "Access mode 'read_write' is enabled for catalog {catalog_name}. This feature is currently in preview."
-        );
         self.writable_catalogs
             .write()
             .map_err(|_| Error::UnableToLockWritableCatalogs {})?
@@ -2694,9 +2730,6 @@ impl DataFusion {
     }
 
     pub fn mark_dataset_writable(&self, dataset_name: &TableReference) -> Result<()> {
-        tracing::warn!(
-            "Access mode 'read_write' is enabled for dataset {dataset_name}. This feature is currently in preview."
-        );
         self.data_writers
             .write()
             .map_err(|_| Error::UnableToLockDataWriters {})?
@@ -3616,6 +3649,22 @@ impl DataFusion {
         slot.as_ref().map(|pending| pending.stores)
     }
 
+    /// Whether `table` has loaded and is registered by its first write or query.
+    pub(crate) async fn awaits_first_use(&self, table: &TableReference) -> bool {
+        let resolved = resolve_table_reference(table.clone());
+        self.pending_sink_tables
+            .read()
+            .await
+            .keys()
+            .any(|name| resolve_table_reference(name.clone()) == resolved)
+            || self
+                .deferred_tables
+                .read()
+                .await
+                .values()
+                .any(|deferred| resolve_table_reference(deferred.dataset.name.clone()) == resolved)
+    }
+
     /// With `signal`, a parked sink that does not store it is refused before anything is
     /// registered ([`Self::ensure_sink_dataset_storing`]).
     async fn ensure_sink_dataset_with_generation(
@@ -4436,7 +4485,6 @@ impl DataFusion {
         dataset: Arc<Dataset>,
         accelerator: Arc<dyn dataaccelerator::DataAccelerator>,
     ) -> Result<AcceleratorBootstrap> {
-        let name = dataset.name.to_string();
         accelerator
             .validate_init(dataset.as_ref())
             .await
@@ -4446,13 +4494,52 @@ impl DataFusion {
             .drain_previous()
             .await
             .context(UnableToDrainChangesSnafu {
-                dataset_name: name.clone(),
+                dataset_name: dataset.name.to_string(),
             })?;
         let owner = Arc::new(BootstrapOwner::default());
         self.bootstrap_owners.lock().insert(
             resolve_table_reference(dataset.name.clone()),
             Arc::downgrade(&owner),
         );
+        self.initialize_accelerator_as(dataset, accelerator, permit, owner)
+            .await
+    }
+
+    /// [`Self::initialize_accelerator`] under `claim` ([`Self::claim_for_reload`]).
+    pub(crate) async fn initialize_claimed_accelerator(
+        &self,
+        dataset: Arc<Dataset>,
+        accelerator: Arc<dyn dataaccelerator::DataAccelerator>,
+        claim: &AcceleratorBootstrap,
+    ) -> Result<AcceleratorBootstrap> {
+        let (Some(owner), Some(lease)) = (claim.owner.clone(), claim.borrow(&dataset.name)?) else {
+            return DatasetChangedSnafu {
+                dataset_name: dataset.name.to_string(),
+            }
+            .fail();
+        };
+        let drained = UnableToDrainChangesSnafu {
+            dataset_name: dataset.name.to_string(),
+        };
+        // Before the check: after a failure the claim must still need initializing.
+        let (_, mut permit) = lease.into_parts().context(drained.clone())?;
+        accelerator
+            .validate_init(dataset.as_ref())
+            .await
+            .context(AcceleratorInitializationSnafu)?;
+        permit.drain_previous().await.context(drained)?;
+        self.initialize_accelerator_as(dataset, accelerator, permit, owner)
+            .await
+    }
+
+    async fn initialize_accelerator_as(
+        &self,
+        dataset: Arc<Dataset>,
+        accelerator: Arc<dyn dataaccelerator::DataAccelerator>,
+        permit: GenerationPermit,
+        owner: Arc<BootstrapOwner>,
+    ) -> Result<AcceleratorBootstrap> {
+        let name = dataset.name.to_string();
         let registry = self.accelerator_engine_registry();
         let initialized = permit
             .construct(&self.io_runtime, async move {
@@ -4488,6 +4575,7 @@ impl DataFusion {
             })?;
         {
             let mut state = owner.state.lock();
+            state.initialized = true;
             if state.revoked {
                 return Err(Error::UnableToDrainChanges {
                     dataset_name: name,
@@ -4521,7 +4609,11 @@ impl DataFusion {
         let owner = Arc::new(BootstrapOwner::default());
         let mut owners = self.bootstrap_owners.lock();
         let resolved = resolve_table_reference(name.clone());
-        if owners.get(&resolved).and_then(Weak::upgrade).is_some() {
+        let live = owners.get(&resolved).and_then(Weak::upgrade);
+        if let Some(claim) = live.as_ref().filter(|live| live.claim) {
+            // A Spicepod change takes the dataset from its full reload.
+            claim.revoke();
+        } else if live.is_some() {
             owner.revoke();
             return AcceleratorBootstrap {
                 owner: Some(owner),
@@ -4544,6 +4636,115 @@ impl DataFusion {
         {
             owner.revoke();
         }
+    }
+
+    /// Ends a claim of [`Self::claim_for_reload`], if one is held.
+    pub(crate) fn revoke_reload_claim(&self, name: &TableReference) {
+        if let Some(claim) = self
+            .bootstrap_owners
+            .lock()
+            .get(&resolve_table_reference(name.clone()))
+            .and_then(Weak::upgrade)
+            .filter(|owner| owner.claim)
+        {
+            claim.revoke();
+        }
+    }
+
+    /// The permit to replace `table`, or `None` if it is no longer the one
+    /// registered or something else holds the permit. Nothing else replaces or
+    /// removes the table while the permit is held.
+    ///
+    /// Unlike [`Self::generation_lock`], this revokes no bootstrap: one that a
+    /// Spicepod change is loading with is not this caller's to end, and none has
+    /// begun a generation while the permit is free. A Spicepod change can hold the
+    /// permit until it has applied to other datasets too, so the wait is short.
+    pub(crate) async fn permit_to_replace(
+        &self,
+        name: &TableReference,
+        table: &TableInstance,
+    ) -> Result<Option<GenerationPermit>> {
+        let locked = tokio::time::timeout(REPLACE_PERMIT_WAIT, self.change_generations.lock(name));
+        let Ok(permit) = locked.await else {
+            return Ok(None);
+        };
+        let permit = permit.context(UnableToDrainChangesSnafu {
+            dataset_name: name.to_string(),
+        })?;
+        let current = self.table_instance_is_current(table).await;
+        Ok(current.then_some(permit))
+    }
+
+    /// Claims `name` for a full reload and drains its table. Returns `None` if
+    /// something else holds or claims the dataset, or `wanted` is false.
+    ///
+    /// A later lifecycle change of the dataset revokes the claim without waiting for
+    /// the reload's source. A table built with a revoked claim is refused by the
+    /// synchronous step that would publish it, so the claim is compared and the table
+    /// registered as one.
+    pub(crate) async fn claim_for_reload<Wanted>(
+        &self,
+        name: &TableReference,
+        wanted: impl Fn() -> Wanted,
+    ) -> Result<Option<AcceleratorBootstrap>>
+    where
+        Wanted: Future<Output = bool>,
+    {
+        let drained = UnableToDrainChangesSnafu {
+            dataset_name: name.to_string(),
+        };
+        let locked = tokio::time::timeout(REPLACE_PERMIT_WAIT, self.change_generations.lock(name));
+        let Ok(permit) = locked.await else {
+            return Ok(None);
+        };
+        let mut permit = permit.context(drained.clone())?;
+        // Its bootstrap was used, as the permit is free, unless a load is still to use it,
+        // which is then not `wanted`.
+        let resolved = resolve_table_reference(name.clone());
+        let used = self.bootstrap_owners.lock().get(&resolved).cloned();
+        if !wanted().await {
+            return Ok(None);
+        }
+        let claim = Arc::new(BootstrapOwner {
+            claim: true,
+            ..BootstrapOwner::default()
+        });
+        {
+            let mut owners = self.bootstrap_owners.lock();
+            if let Some(owner) = owners.get(&resolved).and_then(Weak::upgrade) {
+                if used.is_none_or(|used| !std::ptr::eq(used.as_ptr(), Arc::as_ptr(&owner))) {
+                    return Ok(None);
+                }
+                owner.revoke();
+            }
+            owners.insert(resolved, Arc::downgrade(&claim));
+        }
+        let claim = AcceleratorBootstrap {
+            owner: Some(claim),
+            unowned: BootstrapStatus::None,
+        };
+        // Asked again: a change that began before the claim could be revoked is seen by
+        // `wanted`, and one that begins after it revokes it.
+        if !wanted().await || claim.is_revoked() {
+            return Ok(None);
+        }
+        permit.drain_previous().await.context(drained.clone())?;
+        let generation = permit
+            .construct(&self.io_runtime, async {
+                Ok(GenerationOwner::new(BootstrapStatus::None, || {
+                    runtime_acceleration::change_sink::Publication::Ready
+                }))
+            })
+            .await
+            .context(drained)?;
+        if let Some(owner) = &claim.owner {
+            let mut state = owner.state.lock();
+            if state.revoked {
+                return Ok(None);
+            }
+            state.generation = Some(generation);
+        }
+        Ok(Some(claim))
     }
 
     async fn generation_lock(&self, name: &TableReference) -> Result<GenerationPermit> {
@@ -4679,7 +4880,8 @@ impl DataFusion {
         Ok(())
     }
 
-    pub async fn create_accelerated_table(
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn create_accelerated_table(
         &self,
         dataset: &Dataset,
         source: Arc<dyn DataConnector>,
@@ -4687,6 +4889,7 @@ impl DataFusion {
         secrets: Arc<TokioRwLock<Secrets>>,
         bootstrap_status: AcceleratorBootstrap,
         initial_partition_filters: Option<Vec<datafusion_expr::Expr>>,
+        replaces: Option<&TableInstance>,
     ) -> Result<PreparedAcceleratedTable> {
         self.prepare_accelerated_table(
             Arc::new(dataset.clone()),
@@ -4696,6 +4899,7 @@ impl DataFusion {
             bootstrap_status,
             initial_partition_filters,
             None,
+            replaces,
             false,
             None,
         )
@@ -4712,10 +4916,13 @@ impl DataFusion {
         bootstrap: AcceleratorBootstrap,
         initial_partition_filters: Option<Vec<datafusion_expr::Expr>>,
         permit: Option<GenerationPermit>,
+        replaces: Option<&TableInstance>,
         registration_hook: bool,
         rebind: Option<SchemaRebind>,
     ) -> Result<PreparedAcceleratedTable> {
-        let bootstrap_lease = bootstrap.borrow(&dataset.name)?;
+        // Not leased meanwhile: the setup can wait for the source, and a lifecycle
+        // change that revokes the bootstrap waits for its lease.
+        drop(bootstrap.borrow(&dataset.name)?);
         let mut setup = self
             .acceleration_setup(&dataset, &source, federated_read_table)
             .await?;
@@ -4724,6 +4931,7 @@ impl DataFusion {
         if let Some(rebind) = &rebind {
             setup.stores = rebind.stores;
         }
+        let bootstrap_lease = bootstrap.borrow(&dataset.name)?;
         let (bootstrap_status, mut permit) = if let Some(lease) = bootstrap_lease {
             if permit.is_some() {
                 return Err(Error::UnableToDrainChanges {
@@ -4741,7 +4949,15 @@ impl DataFusion {
                 bootstrap.unowned,
                 match permit {
                     Some(permit) => permit,
-                    None => self.generation_lock(&dataset.name).await?,
+                    None => match replaces {
+                        Some(table) => self
+                            .permit_to_replace(&dataset.name, table)
+                            .await?
+                            .context(DatasetChangedSnafu {
+                                dataset_name: dataset.name.to_string(),
+                            })?,
+                        None => self.generation_lock(&dataset.name).await?,
+                    },
                 },
             )
         };
@@ -7076,6 +7292,7 @@ impl DataFusion {
                 bootstrap_status,
                 initial_partition_filters,
                 permit,
+                None,
                 true,
                 rebind,
             )
@@ -7217,10 +7434,6 @@ impl DataFusion {
         }
         if let Some(writers) = &mut writers {
             if takes_writes {
-                tracing::warn!(
-                    "Access mode 'read_write' is enabled for dataset {}. This feature is currently in preview.",
-                    dataset.name,
-                );
                 writers.insert(dataset.name.clone());
             } else {
                 withdraw_write_access(writers, &dataset.name);
@@ -7615,9 +7828,19 @@ impl DataFusion {
         &self,
         dataset_name: &str,
     ) -> Result<Arc<dyn TableProvider>> {
+        self.get_accelerated_table_provider_of(&TableReference::from(dataset_name))
+            .await
+    }
+
+    /// [`Self::get_accelerated_table_provider`] for a table a plan names, which
+    /// keeps the catalog and schema the plan resolved it in.
+    pub async fn get_accelerated_table_provider_of(
+        &self,
+        dataset_name: &TableReference,
+    ) -> Result<Arc<dyn TableProvider>> {
         let mut table = self
             .ctx
-            .table_provider(dataset_name)
+            .table_provider(dataset_name.clone())
             .await
             .map_err(find_datafusion_root)
             .context(UnableToGetTableSnafu)?;
@@ -7670,10 +7893,52 @@ impl DataFusion {
             return TableAlreadyExistsSnafu.fail();
         }
 
-        let federated_table_provider = federated_read_table.table_provider().await;
+        let read_provider = federated_read_table.table_provider().await;
+        let source_table_provider =
+            Self::federated_provider(dataset, &source, read_provider).await?;
 
+        self.register_metadata_table(dataset, Arc::clone(&source))
+            .await?;
+
+        self.ctx
+            .register_table(dataset.name.clone(), source_table_provider)
+            .map_err(find_datafusion_root)
+            .context(UnableToRegisterTableToDataFusionSnafu)?;
+
+        Ok(())
+    }
+
+    /// Register `read_provider` for `dataset` in place of `instance`, so that no
+    /// query finds the dataset missing. Returns `false`, and changes nothing, once
+    /// `instance` is no longer the table registered for it.
+    pub(crate) async fn replace_federated_table(
+        &self,
+        instance: &TableInstance,
+        dataset: &Dataset,
+        source: &Arc<dyn DataConnector>,
+        read_provider: Arc<dyn TableProvider>,
+    ) -> Result<bool> {
+        let provider = Self::federated_provider(dataset, source, read_provider).await?;
+        let _permit = self.change_generations.lock(&dataset.name).await.context(
+            UnableToDrainChangesSnafu {
+                dataset_name: dataset.name.to_string(),
+            },
+        )?;
+        if !instance.was_registered() || !self.table_instance_is_current(instance).await {
+            return Ok(false);
+        }
+        self.replace_table(&dataset.name, provider)?;
+        Ok(true)
+    }
+
+    /// The table a dataset without an acceleration is served from.
+    async fn federated_provider(
+        dataset: &Dataset,
+        source: &Arc<dyn DataConnector>,
+        read_provider: Arc<dyn TableProvider>,
+    ) -> Result<Arc<dyn TableProvider>> {
         let source_table_provider: Arc<dyn TableProvider> = match dataset.access() {
-            AccessMode::Read => federated_table_provider,
+            AccessMode::Read => read_provider,
             AccessMode::ReadWrite | AccessMode::ReadWriteCreate => source
                 .read_write_provider(&RuntimeConnectorContext::for_dataset(dataset), dataset)
                 .await
@@ -7686,21 +7951,11 @@ impl DataFusion {
                 .context(UnableToResolveTableProviderSnafu)?,
         };
 
-        self.register_metadata_table(dataset, Arc::clone(&source))
-            .await?;
-
-        let source_table_provider = table_provider_with_spicepod_metadata(
+        Ok(table_provider_with_spicepod_metadata(
             source_table_provider,
             &dataset.metadata,
             &dataset.columns,
-        );
-
-        self.ctx
-            .register_table(dataset.name.clone(), source_table_provider)
-            .map_err(find_datafusion_root)
-            .context(UnableToRegisterTableToDataFusionSnafu)?;
-
-        Ok(())
+        ))
     }
 
     /// Register a metadata table to the `DataFusion` context if supported by the underlying data connector.
@@ -9056,6 +9311,7 @@ async fn measure_append_with(
         Ok(Ok(measured)) => measured,
         Ok(Err(_)) | Err(_) => append_coalescer::MeasuredAppend {
             keys: append_coalescer::RowKeys::Alone,
+            partition: None,
             bytes: usize::MAX,
         },
     }
@@ -9349,6 +9605,9 @@ async fn reload_when_shared_sink_is_recorded(
         }
     }
 }
+
+/// How long a change of writer waits for the permit to replace a table.
+const REPLACE_PERMIT_WAIT: Duration = Duration::from_secs(1);
 
 /// How often a table that serves the wrong writer role asks again for its
 /// dataset to be reloaded, after a reload that did not replace it.

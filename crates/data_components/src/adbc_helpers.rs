@@ -34,6 +34,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use util::sql_string_literal::{BackslashEscapedStrings, QuoteEscape};
 
+use crate::adbc_database::AdbcDatabase;
 use crate::{FieldMetadata, metadata_enriched_table_provider};
 
 /// The `DuckDB` driver name used by ADBC connectors.
@@ -554,7 +555,7 @@ pub fn skip_bigquery_query_result_tables(
 /// `INFORMATION_SCHEMA` views. For non-BigQuery drivers this is a no-op.
 pub async fn enrich_with_bigquery_metadata(
     driver_name: &str,
-    pool: &Arc<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: &Arc<ADBCPool<AdbcDatabase>>,
     table_reference: &TableReference,
     provider: Arc<dyn TableProvider>,
 ) -> Arc<dyn TableProvider> {
@@ -590,7 +591,7 @@ pub async fn enrich_with_bigquery_metadata(
 }
 
 async fn bigquery_schema_metadata(
-    pool: &Arc<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: &Arc<ADBCPool<AdbcDatabase>>,
     table_reference: &TableReference,
 ) -> std::result::Result<
     (HashMap<String, String>, FieldMetadata),
@@ -666,7 +667,7 @@ async fn bigquery_schema_metadata(
 }
 
 async fn first_string_result(
-    pool: &Arc<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: &Arc<ADBCPool<AdbcDatabase>>,
     sql: String,
 ) -> std::result::Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
     let conn = Arc::clone(pool).connect().await?;
@@ -686,7 +687,7 @@ async fn first_string_result(
 }
 
 async fn string_column_results(
-    pool: &Arc<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: &Arc<ADBCPool<AdbcDatabase>>,
     sql: String,
     column_count: usize,
 ) -> std::result::Result<Vec<Vec<Option<String>>>, Box<dyn std::error::Error + Send + Sync>> {
