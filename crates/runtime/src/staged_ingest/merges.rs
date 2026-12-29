@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use data_accelerator_api::{
-    AcceleratedStore, MergeCommitOutcome, MergeRoom, MergeToRun, PublishOutcome,
+    AcceleratedStore, MergeCommitOutcome, MergeNeeds, MergeRoom, PublishOutcome,
 };
 use datafusion::common::TableReference;
 use parking_lot::Mutex;
@@ -43,6 +43,11 @@ use crate::otlp_staging::staged_name;
 
 /// How often this instance asks each writer for files to merge.
 const ASK_EVERY: Duration = Duration::from_secs(5);
+
+/// How long this instance asks for no merge of a dataset after it lost one, or its
+/// writer did not answer: as long as the shortest claim, so that an instance that
+/// cannot merge does not hold every file that is due.
+const REST_AFTER_FAULT: Duration = Duration::from_secs(30);
 
 /// How long a writer may take to answer an ask.
 const ASK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -83,17 +88,9 @@ pub(super) async fn hand_out(
         df.ingest_runtime().spawn(choose).await.map_err(|error| {
             Status::internal(format!("choosing files to merge stopped: {error}"))
         })??;
-    Ok(match merge {
-        Some(MergeToRun { merge, bytes, bake }) => TakeMergeReply {
-            format: FORMAT,
-            merge: Some(merge),
-            bytes,
-            bake,
-        },
-        None => TakeMergeReply {
-            format: FORMAT,
-            ..TakeMergeReply::default()
-        },
+    Ok(TakeMergeReply {
+        format: FORMAT,
+        merge,
     })
 }
 
@@ -128,6 +125,8 @@ pub(super) async fn commit(
 /// What came of asking a writer for files to merge.
 #[derive(Debug, PartialEq, Eq)]
 enum Asked {
+    /// Nothing, for now.
+    Not,
     /// The writer had none to hand out, or cannot hand any out.
     Nothing,
     /// The writer committed a merge.
@@ -164,6 +163,7 @@ impl Reported {
                 *self = Self::default();
                 return None;
             }
+            Asked::Not => return None,
             Asked::Nothing => {
                 self.unreachable_since = None;
                 return None;
@@ -195,6 +195,8 @@ struct Merger {
     /// Held while one loop asks, so that no two count on the same room.
     asking: tokio::sync::Mutex<()>,
     running: Mutex<Running>,
+    /// Until when each dataset's writer is not asked, by any loop.
+    rests: Mutex<HashMap<String, Instant>>,
     reported: Mutex<HashMap<TableReference, Reported>>,
 }
 
@@ -224,8 +226,7 @@ struct RunningMerge<'a> {
 }
 
 impl<'a> RunningMerge<'a> {
-    fn start(running: &'a Mutex<Running>, merge: &TakenMerge) -> Self {
-        let TakenMerge { bytes, bake, .. } = *merge;
+    fn start(running: &'a Mutex<Running>, MergeNeeds { bytes, bake }: MergeNeeds) -> Self {
         {
             let mut running = running.lock();
             running.bytes = running.bytes.saturating_add(bytes);
@@ -245,13 +246,6 @@ impl Drop for RunningMerge<'_> {
         running.bytes = running.bytes.saturating_sub(self.bytes);
         running.bakes = running.bakes.saturating_sub(usize::from(self.bake));
     }
-}
-
-struct TakenMerge {
-    merge: Vec<u8>,
-    bytes: u64,
-    bake: bool,
-    at: Instant,
 }
 
 /// Asks the writer of each dataset this instance replicates for files to
@@ -281,12 +275,13 @@ impl Merger {
                     self.reported.lock().remove(&table);
                     continue;
                 };
-                let Ok(store) = staging_store(df, &dataset, None).await else {
-                    continue;
+                let store = match staging_store(df, &dataset, None).await {
+                    Ok(store) if store.merges_on_other_instances() => store,
+                    _ => {
+                        self.reported.lock().remove(&table);
+                        continue;
+                    }
                 };
-                if !store.merges_on_other_instances() {
-                    continue;
-                }
                 let (taken_at, asked) = self.merge_once(df, &dataset, store.as_ref()).await;
                 more |= asked == Asked::Merged;
                 let cause = self
@@ -304,6 +299,8 @@ impl Merger {
             self.reported
                 .lock()
                 .retain(|table, _| loaded.contains(table));
+            let now = Instant::now();
+            self.rests.lock().retain(|_, until| *until > now);
         }
     }
 
@@ -315,24 +312,57 @@ impl Merger {
         dataset: &str,
         store: &dyn AcceleratedStore,
     ) -> (Instant, Asked) {
-        let (merge, _running) = {
+        let (merge, taken_at, _running) = {
             let _asking = self.asking.lock().await;
+            if self.rests(dataset, Instant::now()) {
+                return (Instant::now(), Asked::Not);
+            }
             let Some(room) = self.running.lock().room(store.merge_budget_bytes()) else {
-                return (Instant::now(), Asked::Nothing);
+                return (Instant::now(), Asked::Not);
             };
-            match take(df, dataset, room).await {
-                Ok(Some(merge)) => {
-                    let running = RunningMerge::start(&self.running, &merge);
-                    (merge, running)
+            let taken = take(df, dataset, room).await;
+            let now = Instant::now();
+            let asked = match taken {
+                // Read from the merge: the reply of a writer on an earlier version
+                // cannot say what it takes.
+                Ok(Some(merge)) => match store.merge_needs(&merge) {
+                    Ok(needs) => Ok((merge, now, RunningMerge::start(&self.running, needs))),
+                    Err(error) => Err(Asked::Failed(error.to_string())),
+                },
+                Ok(None) => Err(Asked::Nothing),
+                Err(cause) => Err(Asked::Unreachable(cause)),
+            };
+            match asked {
+                Ok(taken) => taken,
+                Err(asked) => {
+                    let rest = if asked == Asked::Nothing {
+                        ASK_EVERY
+                    } else {
+                        REST_AFTER_FAULT
+                    };
+                    self.rest(dataset, now + rest);
+                    return (now, asked);
                 }
-                Ok(None) => return (Instant::now(), Asked::Nothing),
-                Err(cause) => return (Instant::now(), Asked::Unreachable(cause)),
             }
         };
-        (
-            merge.at,
-            run_and_return(df, dataset, store, &merge.merge).await,
-        )
+        let asked = run_and_return(df, dataset, store, &merge).await;
+        if !matches!(asked, Asked::Merged | Asked::Overtaken) {
+            self.rest(dataset, Instant::now() + REST_AFTER_FAULT);
+        }
+        (taken_at, asked)
+    }
+
+    fn rests(&self, dataset: &str, now: Instant) -> bool {
+        self.rests
+            .lock()
+            .get(dataset)
+            .is_some_and(|until| *until > now)
+    }
+
+    fn rest(&self, dataset: &str, until: Instant) {
+        let mut rests = self.rests.lock();
+        let rest = rests.entry(dataset.to_string()).or_insert(until);
+        *rest = until.max(*rest);
     }
 }
 
@@ -375,11 +405,7 @@ async fn run_and_return(
 }
 
 /// Takes files to merge from `dataset`'s writer, or says why it did not answer.
-async fn take(
-    df: &DataFusion,
-    dataset: &str,
-    room: MergeRoom,
-) -> Result<Option<TakenMerge>, String> {
+async fn take(df: &DataFusion, dataset: &str, room: MergeRoom) -> Result<Option<Vec<u8>>, String> {
     let cause = |error: Error| match error {
         Error::NotSent { cause, .. } => cause,
         other => other.to_string(),
@@ -395,17 +421,7 @@ async fn take(
         can_bake: room.can_bake,
     };
     match tokio::time::timeout(ASK_TIMEOUT, client.take_merge(request)).await {
-        Ok(Ok(reply)) => {
-            let TakeMergeReply {
-                merge, bytes, bake, ..
-            } = reply.into_inner();
-            Ok(merge.map(|merge| TakenMerge {
-                merge,
-                bytes,
-                bake,
-                at: Instant::now(),
-            }))
-        }
+        Ok(Ok(reply)) => Ok(reply.into_inner().merge),
         // A writer still on an earlier version merges its own files.
         Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => Ok(None),
         Ok(Err(status)) => Err(format!("its writer '{id}' answered: {status}")),
@@ -487,17 +503,35 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_ask_does_not_end_a_fault() {
+        let lost = || Asked::Unreachable("refused".to_string());
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut reported = Reported::default();
+        assert_eq!(reported.after(lost(), at(0), at(0)), None);
+        assert_eq!(reported.after(Asked::Not, at(30), at(30)), None);
+        assert_eq!(
+            reported.after(lost(), at(60), at(60)),
+            Some("refused".to_string())
+        );
+    }
+
+    #[test]
+    fn a_dataset_rests_for_the_longest_of_its_rests() {
+        let start = Instant::now();
+        let merger = Merger::default();
+        assert!(!merger.rests("orders", start));
+        merger.rest("orders", start + REST_AFTER_FAULT);
+        merger.rest("orders", start + ASK_EVERY);
+        assert!(merger.rests("orders", start + ASK_EVERY));
+        assert!(!merger.rests("orders", start + REST_AFTER_FAULT));
+        assert!(!merger.rests("lines", start));
+    }
+
+    #[test]
     fn a_running_merge_takes_its_room_until_it_ends() {
         let running = Mutex::new(Running::default());
-        let start = |bytes, bake| {
-            let merge = TakenMerge {
-                merge: Vec::new(),
-                bytes,
-                bake,
-                at: Instant::now(),
-            };
-            RunningMerge::start(&running, &merge)
-        };
+        let start = |bytes, bake| RunningMerge::start(&running, MergeNeeds { bytes, bake });
         let room = |max_bytes, can_bake| {
             Some(MergeRoom {
                 max_bytes,

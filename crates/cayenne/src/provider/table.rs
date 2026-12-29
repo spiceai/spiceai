@@ -43781,7 +43781,10 @@ impl CayenneTableProvider {
             let protected = self.protected_snapshots.load_full();
             let mut in_flight = self.protected_merge_claims.lock().view();
             if matches!(purpose, MergePlanPurpose::HandOut { .. }) {
-                in_flight = in_flight.for_another_instance();
+                // Read after the claims: a lost merge gives its inputs to the
+                // writer as it releases its claim.
+                let handed_out = self.handed_out_merges.lock();
+                in_flight = in_flight.for_another_instance(handed_out.writers.ids());
             }
             if protected.len() < 2 {
                 return Err(ProtectedMergeDecline::NoCandidates);

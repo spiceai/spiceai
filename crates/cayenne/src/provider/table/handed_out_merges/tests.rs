@@ -1770,7 +1770,59 @@ async fn a_due_bake_goes_out_before_later_merges() {
     assert!(held.is_none(), "the bake waits for the merge that is out");
     let merged = pair.merge(&merge).await;
     assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
-    let small = table.hand_out_merge(None, false).await.expect("hand out");
-    assert!(small.is_none_or(|merge| !merge.bake));
+    let merge = table.hand_out_merge(None, false).await.expect("hand out");
+    let merge = merge.expect("a merge for an instance that cannot bake");
+    assert!(!merge.bake);
+    // Gives its snapshots back.
+    *table.handed_out_merges.lock() = HandedOutMerges::default();
+    let bake = pair.hand_out().await;
+    assert!(bake.bake);
+    let baked = pair.merge(&bake).await;
+    assert_eq!(pair.commit(&baked).await, MergeCommitOutcome::Committed);
     pair.assert_rows().await;
+}
+
+/// A due bake that the asking instance has no room for goes out before the merges
+/// that would fit it, which could take the snapshots the bake needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_bake_waits_for_room() {
+    let pair = Pair::with_a_bake_due("handed_out_bake_room", 600_000).await;
+    let table = &pair.writer.table;
+    let small = table.hand_out_merge(Some(1), true).await.expect("hand out");
+    assert!(small.is_none());
+    assert!(matches!(
+        table.choose_bake(Some(1)).await,
+        BakeChoice::Blocked
+    ));
+    let bake = pair.hand_out().await;
+    assert!(bake.bake);
+    assert_eq!(
+        pair.commit(&pair.merge(&bake).await).await,
+        MergeCommitOutcome::Committed
+    );
+    pair.assert_rows().await;
+}
+
+/// The snapshots of a lost merge are the writer's, and the others still go out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_merge_leaves_the_others_to_other_instances() {
+    let config = VortexConfig {
+        compaction_background_interval_ms: 600_000,
+        compaction_trigger_protected_snapshots: 5,
+        ..VortexConfig::default()
+    };
+    let mut pair = Pair::configured("handed_out_beside_lost", 6, config).await;
+    let lost = pair.hand_out().await;
+    for batch in 0..6 {
+        let first = 1000 + batch * 50;
+        pair.upsert(first, first + 99, 10 + batch).await;
+    }
+    pair.expire_all();
+    let _writer_waits = pair.writer.table.compaction_lock.lock.read().await;
+    let next = pair.hand_out().await;
+    assert!(next.inputs.iter().all(|input| {
+        lost.inputs
+            .iter()
+            .all(|own| own.snapshot_id != input.snapshot_id)
+    }));
 }

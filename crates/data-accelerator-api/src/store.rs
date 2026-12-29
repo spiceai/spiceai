@@ -92,11 +92,9 @@ pub struct MergeRoom {
     pub can_bake: bool,
 }
 
-/// A merge for another instance to run ([`AcceleratedStore::hand_out_merge`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergeToRun {
-    /// As the engine encodes it.
-    pub merge: Vec<u8>,
+/// What a merge takes of the [`MergeRoom`] of the instance that runs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeNeeds {
     pub bytes: u64,
     pub bake: bool,
 }
@@ -278,13 +276,20 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     ///
     /// # Errors
     /// Returns an error if the state the merge reads cannot be committed.
-    async fn hand_out_merge(&self, room: MergeRoom) -> Result<Option<MergeToRun>, BoxError>;
+    async fn hand_out_merge(&self, room: MergeRoom) -> Result<Option<Vec<u8>>, BoxError>;
 
     /// On another instance: the most bytes of files that the merges it runs at
     /// once may read together. `None` when nothing bounds them.
     fn merge_budget_bytes(&self) -> Option<u64>;
 
-    /// On another instance: merges [`MergeToRun::merge`] into
+    /// On another instance: what a merge that [`Self::hand_out_merge`] returned
+    /// takes to run.
+    ///
+    /// # Errors
+    /// Returns an error if this instance cannot read `merge`.
+    fn merge_needs(&self, merge: &[u8]) -> Result<MergeNeeds, BoxError>;
+
+    /// On another instance: merges what [`Self::hand_out_merge`] returned into
     /// new files nothing reads yet, encoded for
     /// [`Self::commit_handed_out_merge`]. `None` when the dataset changed so
     /// that the merge could not commit.

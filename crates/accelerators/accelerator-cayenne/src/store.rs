@@ -27,8 +27,8 @@ use cayenne::CayenneTransaction;
 use cayenne::{CayenneStagedAppend, CayenneTableProvider, transform_schema_for_vortex};
 use data_accelerator_api::store::BoxError;
 use data_accelerator_api::{
-    AcceleratedStore, AccelerationSource, EngineTransaction, MergeCommitOutcome, MergeRoom,
-    MergeToRun, PublishOutcome, StageBatchAs, StagedAppend, StagedBatch, StagedBatchForm,
+    AcceleratedStore, AccelerationSource, EngineTransaction, MergeCommitOutcome, MergeNeeds,
+    MergeRoom, PublishOutcome, StageBatchAs, StagedAppend, StagedBatch, StagedBatchForm,
     StagedRowsBound, TransactionCommitError,
 };
 use datafusion::catalog::TableProvider;
@@ -169,13 +169,17 @@ impl AcceleratedStore for CayenneStore {
         self.0.merges_on_other_instances()
     }
 
-    async fn hand_out_merge(&self, room: MergeRoom) -> Result<Option<MergeToRun>, BoxError> {
+    async fn hand_out_merge(&self, room: MergeRoom) -> Result<Option<Vec<u8>>, BoxError> {
         let merge = self.0.hand_out_merge(room.max_bytes, room.can_bake).await?;
-        Ok(merge.map(|merge| MergeToRun {
-            merge: merge.to_bytes(),
+        Ok(merge.map(|merge| merge.to_bytes()))
+    }
+
+    fn merge_needs(&self, merge: &[u8]) -> Result<MergeNeeds, BoxError> {
+        let merge = cayenne::HandedOutMerge::from_bytes(self.0.table_name(), merge)?;
+        Ok(MergeNeeds {
             bytes: merge.input_bytes(),
             bake: merge.is_bake(),
-        }))
+        })
     }
 
     fn merge_budget_bytes(&self) -> Option<u64> {

@@ -31,7 +31,7 @@ use tokio::time::Instant;
 use super::{
     BakeOutput, BakePlan, CayenneTableProvider, CommitOutcomeGuard, MaintenanceTickRunning,
     MergePlanPurpose, PkDeletionSnapshot, ProtectedMergePlan, ProtectedRewrite, file_name_of,
-    unresolved_commit_error,
+    least_bytes, unresolved_commit_error,
 };
 use crate::catalog::SnapshotManifest;
 use crate::provider::maintenance_metrics::{self, CompactionKind, CompactionOutcome, RanOn};
@@ -104,8 +104,8 @@ const PLANS_PER_ASK: usize = 4;
 
 enum BakeChoice {
     Due(ChosenMerge),
-    /// Merges that are out hold the oldest snapshots, so it waits for them, and
-    /// nothing else goes out before it.
+    /// Merges that run hold the oldest snapshots, or the room that it needs, so it
+    /// waits for them, and nothing else goes out before it.
     Blocked,
     NotDue,
 }
@@ -130,7 +130,7 @@ impl Assigned {
 
 /// What other instances did not merge, or not validly, and the writer does.
 #[derive(Default)]
-struct WritersOwn {
+pub(super) struct WritersOwn {
     snapshots: HashSet<String>,
     /// The inputs of a lost bake: the next bake is the writer's to try, until it
     /// tried, put it off for its writes, or an input left the dataset.
@@ -138,6 +138,10 @@ struct WritersOwn {
 }
 
 impl WritersOwn {
+    pub(super) fn ids(&self) -> impl Iterator<Item = &String> {
+        self.snapshots.iter().chain(&self.bake)
+    }
+
     fn take(&mut self, bake_prefix: Option<i64>, input_ids: &[String]) {
         if bake_prefix.is_some() {
             self.bake.extend(input_ids.iter().cloned());
@@ -151,7 +155,7 @@ impl WritersOwn {
 #[derive(Default)]
 pub(crate) struct HandedOutMerges {
     assigned: HashMap<String, Assigned>,
-    writers: WritersOwn,
+    pub(super) writers: WritersOwn,
     last_asked: Option<Instant>,
     /// Since when a merge is due that no instance took.
     due_since: Option<Instant>,
@@ -454,6 +458,13 @@ impl CayenneTableProvider {
         } = match plan {
             Ok(plan) => plan,
             Err(CompactionOutcome::DeclinedLockBusy) => return BakeChoice::Blocked,
+            // The instance that asks has less room than a pass here.
+            Err(CompactionOutcome::DeclinedOverPassBudget)
+                if least_bytes(max_bytes, self.merge_budget_bytes())
+                    != self.merge_budget_bytes() =>
+            {
+                return BakeChoice::Blocked;
+            }
             Err(_) => return BakeChoice::NotDue,
         };
         BakeChoice::Due(ChosenMerge {
@@ -508,9 +519,7 @@ impl CayenneTableProvider {
             if chosen.bake_prefix.is_some() {
                 !writers.bake.is_empty()
             } else {
-                input_ids
-                    .iter()
-                    .any(|id| writers.snapshots.contains(id) || writers.bake.contains(id))
+                writers.ids().any(|id| input_ids.contains(id))
             }
         };
         if writers_own {

@@ -2792,8 +2792,10 @@ all, protect the encoders and the memory of one process, so a merge that another
 instance runs is outside them. They commit in any order, except that a bake
 waits for the commits under way and holds back others until it has pruned. A
 dataset has one bake out at a time, since every bake takes the oldest snapshots.
-While merges that are out hold those, a due bake waits for them and no other
-merge goes out to an instance that can bake.
+While merges that are out hold those, or the room it needs on the instance that
+asks, a due bake waits for them and no other merge goes out to that instance. An
+instance that lost a merge asks that writer for nothing for 30 seconds, so one
+that cannot reach the location does not take every merge.
 
 Returned merges have places of their own in the writer's queue of commits, so
 merges that wait for storage never keep a staged batch waiting.
