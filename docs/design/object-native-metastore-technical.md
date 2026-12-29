@@ -1784,10 +1784,14 @@ recorded in the commit that makes its rows live, so SQL and search answer the
 same commit on every instance. No action, object kind, or sweep is added.
 
 Until it is built, each instance that searches through Tantivy keeps an index
-of its own. The writer publishes it with a write's rows (the last item below).
-A replica rebuilds it from the table after each version switch, so on a replica
-search trails SQL for the time of that rebuild. The `search-runs` model checks
-the designed switch. It does not cover that rebuild.
+of its own. The writer publishes it with a write's rows on the write paths the
+last item below names. A replica checks the table's version about once a second
+and, when it has moved, rebuilds the index from the table. One rebuild can cover
+several versions, and a rebuild that fails is tried again at the next check. So
+on a replica search trails SQL by that check and the rebuild.
+`dataset_acceleration_replica_lag_ms` reports the table's version and not that
+gap. The `search-runs` model checks the designed switch. It does not cover that
+rebuild.
 
 - **A segment is one run.** A write builds one Tantivy segment over the rows it
   writes to data files, and stores each document's row address (the data file
@@ -1850,7 +1854,13 @@ the designed switch. It does not cover that rebuild.
   (the publication contract in `data-publication-api`). The writer therefore
   never shows rows that search cannot find. With the SQLite metastore and in
   memory mode, there are no replicas. There the writer keeps a local Tantivy
-  index. In file mode it commits the index inside the same flip. A memory-mode
+  index. In file mode it commits the index inside the same flip for a refresh's
+  overwrite and for a refresh's append, which is written as one write. Other
+  writes keep the order they had: a partitioned table commits each partition on
+  its own and an append written in segments commits once for each segment, so
+  both commit the index after the write, and a write through SQL updates the
+  index after its rows. An overwrite small enough to be kept inline is readable
+  from its catalog commit, a moment before that flip. A memory-mode
   scan takes no fence, so there the rows and the index entries do not flip
   together: an overwrite stores the rows and then publishes the commit it
   prepared, and an append commits its index after the write. In both, a search
