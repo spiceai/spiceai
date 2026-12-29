@@ -470,16 +470,9 @@ impl ObjectStore for SharepointObjectStore {
             .boxed()
     }
 
-    /// Lists objects recursively below `prefix`, matching the `ObjectStore`
-    /// trait contract: "all objects whose key starts with `prefix`"
-    /// (S3/GCS semantics), not "all objects inside a folder". Since
-    /// `object_store::Path` drops trailing slashes, we can't tell whether
-    /// the last segment of `prefix` is a folder name or a partial file
-    /// name — so we walk the parent folder, apply the last segment as a
-    /// name-prefix filter at that level only, and let the full-path
-    /// `starts_with` check drive the yield decision. Folders that match
-    /// the name-prefix are descended into recursively (BFS), with no
-    /// further name filtering at deeper levels.
+    /// Lists objects recursively below `prefix`, which matches whole path segments:
+    /// `notes` lists `notes/a.txt`, and not `notes-old/a.txt`. `prefix` can also name one
+    /// file, so the walk starts at its parent folder.
     ///
     /// Uses `async_stream::stream!` for readability: the generator has
     /// multiple early-exit branches on errors and a nested page loop,
@@ -490,12 +483,10 @@ impl ObjectStore for SharepointObjectStore {
         let client = Arc::clone(&self.client);
         let kind = self.kind;
         let full_prefix = prefix.cloned().unwrap_or_else(|| Path::from(""));
-        let (parent, name_filter) = split_prefix(&full_prefix, kind);
+        let parent = listing_root(&full_prefix, kind);
         Box::pin(async_stream::stream! {
-            let mut queue: std::collections::VecDeque<(Path, Option<String>)> =
-                std::collections::VecDeque::new();
-            queue.push_back((parent, name_filter));
-            while let Some((current, filter)) = queue.pop_front() {
+            let mut queue = std::collections::VecDeque::from([parent]);
+            while let Some(current) = queue.pop_front() {
                 let (drive, in_drive) = match resolve_static(kind, &current) {
                     Ok(r) => r,
                     Err(e) => { yield Err(e); return; }
@@ -505,20 +496,13 @@ impl ObjectStore for SharepointObjectStore {
                     match page {
                         Ok(batch) => {
                             for item in batch {
-                                if let Some(f) = filter.as_deref()
-                                    && !item.name.starts_with(f)
-                                {
+                                let child = child_location(&current, &item.name);
+                                if !child.prefix_matches(&full_prefix) {
                                     continue;
                                 }
-                                let child = child_location(&current, &item.name);
                                 if item.is_folder {
-                                    // Once we've descended past the name-
-                                    // filter level, the full-path starts_with
-                                    // check below is all we need.
-                                    queue.push_back((child, None));
-                                } else if child.as_ref().starts_with(full_prefix.as_ref())
-                                    && let Some(meta) = item.into_object_meta(&current)
-                                {
+                                    queue.push_back(child);
+                                } else if let Some(meta) = item.into_object_meta(&current) {
                                     yield Ok(meta);
                                 }
                             }
@@ -615,34 +599,19 @@ fn payload_to_bytes(payload: &PutPayload, max_put_bytes: usize) -> ObjectStoreRe
     Ok(buf)
 }
 
-/// Split an `ObjectStore::list` prefix into `(parent_folder, name_filter)`
-/// so the driver can walk the parent and apply a starts-with filter on
-/// the first-level children. Empty prefix returns `(root, None)`.
-///
-/// For kinded stores (`DriveKind::Drives`/`Sites`/`Users`/`Groups`), the
-/// first path segment is the drive/site/etc. id — it's not a filterable
-/// name. Listing `Path::from("{drive-id}")` (a single segment that *is*
-/// the drive root) must yield `(parent="{drive-id}", filter=None)` so
-/// `resolve_static` can find the drive id; otherwise the drive root
-/// would resolve as "missing drive id".
-fn split_prefix(prefix: &Path, kind: Option<DriveKind>) -> (Path, Option<String>) {
-    let parts: Vec<String> = prefix.parts().map(|p| p.as_ref().to_string()).collect();
-    let reserved_segments = usize::from(kind.is_some());
-    if parts.len() <= reserved_segments {
-        // Prefix is at or above the drive-root level — list everything
-        // under that drive (or under root for `Me`).
-        let parent: Path = parts.iter().map(String::as_str).collect();
-        return (parent, None);
-    }
-    let Some((last, head)) = parts.split_last() else {
-        // Unreachable: `parts.len() > reserved_segments >= 0` above
-        // guarantees at least one element, but avoid `expect()` to
-        // satisfy `clippy::expect_used`.
-        let parent: Path = parts.iter().map(String::as_str).collect();
-        return (parent, None);
+/// The folder an `ObjectStore::list` of `prefix` starts at: the parent of its last segment,
+/// or `prefix` itself at the root of a drive. For kinded stores
+/// (`DriveKind::Drives`/`Sites`/`Users`/`Groups`), the first segment is the id of the drive,
+/// which `resolve_static` needs.
+fn listing_root(prefix: &Path, kind: Option<DriveKind>) -> Path {
+    let segments = prefix.parts().count();
+    let drive_segments = usize::from(kind.is_some());
+    let kept = if segments > drive_segments {
+        segments - 1
+    } else {
+        segments
     };
-    let parent: Path = head.iter().map(String::as_str).collect();
-    (parent, Some(last.clone()))
+    prefix.parts().take(kept).collect()
 }
 
 fn resolve_range(range: &GetRange, total_size: u64) -> std::ops::Range<u64> {

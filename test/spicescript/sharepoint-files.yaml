@@ -45,6 +45,7 @@ sources:
         ROOT = '/srv/graph'
         TOKENS = {'me': ['token-me', 'token-me-2'], 'drives/b!d1': ['token-d1']}
         for path, text in {'me/reports/a.csv': 'id,Name\n1,ann\n2,bob\n', 'me/reports/b.csv': 'id,Name\n3,cat\n',
+                           'me/reports-old/z.csv': 'id,Name\n9,old\n', 'me/notes-old/z.txt': 'another folder',
                            'me/pair/p.csv': 'x,y\n1,2\n', 'me/notes/n.txt': 'first account', 'me-2/notes/n.txt': 'second account', 'drives/b!d1/reports/a.csv': 'id,Name\n7,dan\n'}.items():
             os.makedirs(os.path.dirname(f'{ROOT}/{path}'), exist_ok=True)
             with open(f'{ROOT}/{path}', 'w') as f: f.write(text)
