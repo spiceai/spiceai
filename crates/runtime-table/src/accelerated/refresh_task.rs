@@ -2920,13 +2920,9 @@ impl RefreshTask {
 
     /// The `refresh_data_window` filter of a load that replaces every stored row, so none
     /// of them bounds the partition column.
-    pub(super) fn refresh_window_filter(
-        refresh: &Refresh,
-        source: &SchemaRef,
-        accelerator: &SchemaRef,
-    ) -> Option<Expr> {
+    pub(super) fn refresh_window_filter(refresh: &Refresh, source: &SchemaRef) -> Option<Expr> {
         let period = refresh.period?;
-        let converter = Self::build_high_water_converter(source, accelerator, refresh)?;
+        let converter = Self::build_filter_converter(source, refresh)?;
         Some(window_filter(
             &converter,
             get_timestamp(SystemTime::now() - period),
@@ -2936,14 +2932,16 @@ impl RefreshTask {
     }
 
     fn get_filter_converter(&self, refresh: &Refresh) -> Option<TimestampFilterConvert> {
-        Self::build_high_water_converter(&self.source_schema(), &self.accelerator.schema(), refresh)
+        let schema = self.source_schema();
+        self.build_high_water_converter(&schema, refresh)
     }
 
     fn get_accelerator_filter_converter(
         &self,
         refresh: &Refresh,
     ) -> Option<TimestampFilterConvert> {
-        Self::build_high_water_converter(&self.accelerator.schema(), &self.source_schema(), refresh)
+        let schema = self.accelerator.schema();
+        self.build_high_water_converter(&schema, refresh)
     }
 
     /// Build a converter for one side of the append high-water comparison.
@@ -2951,12 +2949,11 @@ impl RefreshTask {
     /// Both sides go through here so they cannot be given different day-granularity: the
     /// flags come from [`Self::day_granular_high_water_columns`], which reads both schemas.
     fn build_high_water_converter(
+        &self,
         schema: &SchemaRef,
-        other_schema: &SchemaRef,
         refresh: &Refresh,
     ) -> Option<TimestampFilterConvert> {
-        let (time, partition) =
-            Self::day_granular_high_water_columns([schema, other_schema], refresh);
+        let (time, partition) = self.day_granular_high_water_columns(refresh);
         Self::build_filter_converter(schema, refresh)
             .map(|converter| converter.with_day_granular_columns(time, partition))
     }
@@ -2975,10 +2972,8 @@ impl RefreshTask {
     ///
     /// Either side being day-granular is enough. Widening the dedupe side only ever adds
     /// rows to the comparison set, so it cannot cause duplication; leaving it narrow can.
-    fn day_granular_high_water_columns(
-        schemas: [&SchemaRef; 2],
-        refresh: &Refresh,
-    ) -> (bool, bool) {
+    fn day_granular_high_water_columns(&self, refresh: &Refresh) -> (bool, bool) {
+        let schemas = [self.source_schema(), self.accelerator.schema()];
         let any_day_granular = |column: Option<&str>| {
             let Some(column) = column else { return false };
             schemas.iter().any(|schema| {
@@ -8702,7 +8697,7 @@ mod tests {
         let refresh = Refresh::new(RefreshMode::Append).time_column("day".to_string());
 
         assert_eq!(
-            RefreshTask::day_granular_high_water_columns([&src, &acc], &refresh),
+            task.day_granular_high_water_columns(&refresh),
             (true, false),
             "a Date32 on either side must make both converters day-granular"
         );

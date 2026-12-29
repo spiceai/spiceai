@@ -133,7 +133,6 @@ impl MultiSink {
             filters.extend(RefreshTask::refresh_window_filter(
                 &refresh,
                 &parent.schema(),
-                &accelerator.schema(),
             ));
             let sql = refresh.sql.map(|sql| {
                 sql.extend_effective_partition_filters(&mut filters);

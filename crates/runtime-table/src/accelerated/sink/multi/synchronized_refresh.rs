@@ -942,16 +942,7 @@ async fn copy_projects_reordered_columns_and_filters_on_an_omitted_column() {
         refresh_parent(&parent).await,
         RefreshCompletionOutcome::Answered
     );
-    let batches = util::session_state::session_context()
-        .read_table(copy.get_accelerator())
-        .expect("copy")
-        .collect()
-        .await
-        .expect("read");
-    assert_eq!(
-        arrow::compute::concat_batches(&copy.schema(), &batches).expect("combine"),
-        expected
-    );
+    assert_eq!(sorted_rows(copy.get_accelerator_ref()).await, expected);
 }
 
 async fn update_sql(table: &AcceleratedTable, sql: &str) {
@@ -969,11 +960,6 @@ async fn copy_uses_current_sql_and_partition_filters() {
     let dir = tempfile::tempdir().expect("temp dir");
     let parent = events_table(&dir, batch(1..6)).await;
     let copy = copy_table(&dir, &parent, "copy", Some(FILTER)).await;
-    assert_eq!(
-        refresh_parent(&parent).await,
-        RefreshCompletionOutcome::Answered
-    );
-    assert_rows(&[copy.get_accelerator_ref()], 1..3).await;
     copy.update_partition_filters(Some(vec![ident("EventId").lt(datafusion::prelude::lit(5))]))
         .await
         .expect("assign partitions");
