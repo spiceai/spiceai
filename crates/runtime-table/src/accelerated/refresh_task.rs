@@ -237,7 +237,8 @@ pub(crate) fn collect_all_indexes(
         .collect()
 }
 
-/// Whether a successful refresh changed the accelerator's contents.
+/// How a refresh that did not fail ended, and whether it changed the accelerator's
+/// contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshOutcome {
     /// The refresh may have written to or reloaded the accelerator.
@@ -245,6 +246,20 @@ pub enum RefreshOutcome {
     /// The accelerator already matched the source, so nothing was written:
     /// the source reported unchanged data, or no newer snapshot was available.
     UpToDate,
+    /// The refresh failed while the runtime was shutting down. It may have written
+    /// to the accelerator, but it must not be recorded or acknowledged as a load.
+    Interrupted,
+}
+
+impl RefreshOutcome {
+    /// Whether the accelerator holds everything the refresh was to load.
+    #[must_use]
+    pub fn completed(self) -> bool {
+        match self {
+            Self::Refreshed | Self::UpToDate => true,
+            Self::Interrupted => false,
+        }
+    }
 }
 
 pub struct RefreshTaskBuilder {
@@ -1149,9 +1164,8 @@ impl RefreshTask {
             Err(e) => {
                 // During runtime shutdown, refresh tasks are canceled resulting in acceleration error.
                 // This is expected and should not be logged as an error.
-                // Report `Refreshed` so a canceled refresh never keeps cached results.
                 if self.runtime_status.is_shutdown() {
-                    return Ok(RefreshOutcome::Refreshed);
+                    return Ok(RefreshOutcome::Interrupted);
                 }
                 self.log_refresh_error(
                     inner_err_from_retry_ref(&e),
@@ -1194,9 +1208,8 @@ impl RefreshTask {
         {
             // During runtime shutdown, refresh tasks are canceled resulting in acceleration error.
             // This is expected and should not be logged as an error.
-            // Report `Refreshed` so a canceled refresh never keeps cached results.
             if self.runtime_status.is_shutdown() {
-                return Ok(RefreshOutcome::Refreshed);
+                return Ok(RefreshOutcome::Interrupted);
             }
             tracing::warn!(
                 "Failed to load data for {} {}: {}",
