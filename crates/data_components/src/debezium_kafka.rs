@@ -280,12 +280,20 @@ impl ChunkSchemas {
     }
 }
 
-/// The key of the message read last from each partition, where that is a delete event.
+/// The message read last from each partition, where that is a delete event.
 ///
 /// Debezium follows a delete event with a tombstone for the same key, which has nothing
 /// to add: the event deleted the row, or was refused. A refused one can name, by its key,
 /// another row than the one the source deleted, so its tombstone must not delete either.
-type LastDeletes = HashMap<i32, serde_json::Value>;
+type LastDeletes = HashMap<i32, LastDelete>;
+
+struct LastDelete {
+    key: serde_json::Value,
+    offset: i64,
+    /// A refused delete is acknowledged only with the partition's next message, so that a
+    /// restart between it and its tombstone reads both again.
+    refused: bool,
+}
 
 struct DecodeChunk<'a> {
     dataset_name: &'a str,
@@ -429,19 +437,27 @@ fn decode_debezium_chunk(
         let deleted = deletes.remove(&message.partition());
         let batch = match (message.value(), message.key()) {
             (Some(change), key) => {
-                if let (Op::Delete, Some(key)) = (change.payload.op, key) {
-                    deletes.insert(message.partition(), key.payload.clone());
-                }
-                decode_one_change(
+                let batch = decode_one_change(
                     &ctx.schemas.table,
                     ctx.primary_keys,
                     change,
                     ctx.projection,
                     ctx.column_defaults,
-                )
+                );
+                if let (Op::Delete, Some(key)) = (change.payload.op, key) {
+                    deletes.insert(
+                        message.partition(),
+                        LastDelete {
+                            key: key.payload.clone(),
+                            offset: message.offset(),
+                            refused: batch.is_err(),
+                        },
+                    );
+                }
+                batch
             }
             (None, Some(key))
-                if deleted.as_ref() != Some(&key.payload)
+                if deleted.is_none_or(|delete| delete.key != key.payload)
                     && key_identifies_rows(key, ctx.primary_keys) =>
             {
                 decode_tombstone(ctx.schemas, ctx.primary_keys, key, ctx.projection)
@@ -471,8 +487,14 @@ fn decode_debezium_chunk(
         ctx.projection,
         decoded,
     )?;
+    let awaits_its_tombstone = |partition: i32, offset: i64| {
+        deletes
+            .get(&partition)
+            .is_some_and(|delete| delete.refused && delete.offset == offset)
+    };
     let positions = messages
         .iter()
+        .filter(|message| !awaits_its_tombstone(message.partition(), message.offset()))
         .map(|message| {
             (
                 message.topic().to_string(),
