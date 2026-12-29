@@ -3483,13 +3483,15 @@ mod tests {
         let index = open(&analyzers).expect("open persisted index");
         assert_eq!(search_ids_on(&index, "EnglishText", "order").await, [1]);
         assert_eq!(search_ids_on(&index, "UnicodeText", "orders").await, [1]);
-        assert!(
-            search_ids_on(&index, "UnicodeText", "order")
-                .await
-                .is_empty()
+        assert_eq!(
+            search_ids_on(&index, "UnicodeText", "order").await,
+            Vec::<i32>::new()
         );
         assert_eq!(search_ids_on(&index, "UnicodeText", "café").await, [2]);
-        assert!(search_ids_on(&index, "UnicodeText", "caf").await.is_empty());
+        assert_eq!(
+            search_ids_on(&index, "UnicodeText", "caf").await,
+            Vec::<i32>::new()
+        );
         assert_eq!(search_ids_on(&index, "AsciiText", "caf").await, [2]);
         assert_eq!(search_ids_on(&index, "AsciiText", "cafe").await, [3]);
         assert_eq!(search_ids_on(&index, "AsciiText", &hash).await, [4]);
