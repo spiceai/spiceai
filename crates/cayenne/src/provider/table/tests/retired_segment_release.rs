@@ -279,6 +279,13 @@ async fn write_and_warm(provider: &Arc<CayenneTableProvider>) -> String {
     for k in 0..WRITES {
         upsert_write(provider, k).await;
     }
+    // The maintenance after a write records the table's statistics, and a later
+    // record retires the blob of the one before it. Finished here, it retires
+    // no file while a test waits for those its merge retired.
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the writes' maintenance");
     assert_eq!(
         provider.protected_snapshots.load().len(),
         usize::try_from(WRITES).expect("writes fit usize"),
@@ -1825,6 +1832,52 @@ async fn a_forget_deferred_by_a_prepared_transaction_is_retried_after_it_resolve
     a_deferred_forget_is_retried("forget_deferred_reserved", Deferral::PreparedTransaction).await;
 }
 
+/// Runs the passes a merge leaves behind until one is left: the follow-up that
+/// sweeps the retired files once their retention ends. The replaced snapshots
+/// are forgotten by then, and no retired file is due.
+///
+/// The merge asks for a sweep after the cleanup grace, which this has run at
+/// once, and a pass under way may still arm a follow-up for the time it read
+/// before, so every turn ends those waits again.
+async fn leave_only_the_retention_follow_up(provider: &CayenneTableProvider) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let claim = provider.claim_file_deletions();
+        let replaced = provider
+            .catalog
+            .replaced_snapshots(&provider.table_metadata.table_id)
+            .await
+            .expect("read the replaced snapshots");
+        let forget_waits = provider.replaced_snapshot_follow_up.lock().is_some();
+        let sweep_in = provider
+            .retired_snapshot_follow_up
+            .due()
+            .map(|due| due.saturating_duration_since(tokio::time::Instant::now()));
+        let waits_for_retention =
+            sweep_in.is_some_and(|wait| wait > CayenneTableProvider::SNAPSHOT_CLEANUP_GRACE);
+        if claim.is_some()
+            && replaced.as_ref().is_some_and(Vec::is_empty)
+            && !forget_waits
+            && waits_for_retention
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "precondition: within 30s only the follow-up for the files' retention is left: deletion claim free {}, replaced {replaced:?}, follow-up for them waits {forget_waits}, next sweep in {sweep_in:?}",
+            claim.is_some()
+        );
+        drop(claim);
+        provider.elapse_replaced_snapshot_retention();
+        if !waits_for_retention {
+            provider
+                .retired_snapshot_follow_up
+                .hasten(tokio::time::Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn a_deferred_forget_is_retried(name: &'static str, deferral: Deferral) {
     let (provider, _, _) = create_in(name, Keys::Keyed).await;
     let root = write_and_warm(&provider).await;
@@ -1845,29 +1898,7 @@ async fn a_deferred_forget_is_retried(name: &'static str, deferral: Deferral) {
     // The first pass starts the files' timers and is not due: it would run the
     // hooks with nothing deleted, so they are installed after it.
     provider.sweep_retired_files_now().await;
-    // The follow-up waiting for the replaced snapshots forgets them while the
-    // files are not due, and arms no other.
-    provider.elapse_replaced_snapshot_retention();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let replaced = provider
-            .catalog
-            .replaced_snapshots(&table_id)
-            .await
-            .expect("read the replaced snapshots");
-        let follow_up_waits = provider.replaced_snapshot_follow_up.lock().is_some();
-        if replaced.as_ref().is_some_and(Vec::is_empty)
-            && !follow_up_waits
-            && provider.claim_file_deletions().is_some()
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "precondition: within 30s the replaced snapshots are forgotten, no follow-up for them waits, and no pass holds the deletion claim: replaced {replaced:?}, follow-up waits {follow_up_waits}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    leave_only_the_retention_follow_up(&provider).await;
     assert_eq!(
         retired().await,
         before,
@@ -1935,31 +1966,7 @@ async fn a_sweep_due_while_the_deletion_claim_is_held_runs_once_it_is_free() {
     // The first pass starts the files' timers and is not due, and arms the
     // follow-up for when they come due.
     provider.sweep_retired_files_now().await;
-    assert!(
-        provider.retired_snapshot_follow_up.is_running(),
-        "precondition: the first pass armed a follow-up sweep"
-    );
-    // The replaced snapshots are forgotten while the files are not due, so the
-    // follow-up sweep is the only pass left.
-    provider.elapse_replaced_snapshot_retention();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let replaced = provider
-            .catalog
-            .replaced_snapshots(&table_id)
-            .await
-            .expect("read the replaced snapshots");
-        if replaced.as_ref().is_some_and(Vec::is_empty)
-            && provider.replaced_snapshot_follow_up.lock().is_none()
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "precondition: within 30s the replaced snapshots are forgotten and no follow-up for them waits: {replaced:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    leave_only_the_retention_follow_up(&provider).await;
 
     let deadline = Instant::now() + Duration::from_secs(30);
     let held = loop {
