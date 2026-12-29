@@ -1864,7 +1864,10 @@ mod tests {
     }
 
     mod config_endpoint_override {
-        use super::super::{ConfigEndpointGuard, get_rest_catalog};
+        use super::super::{
+            ConfigEndpointGuard, catalog_transport::CatalogHosts, configured_catalog_endpoints,
+            get_rest_catalog,
+        };
         use super::vended_storage_endpoint::{LOOPBACK, ResolverOverride, start_sentinel};
         use std::collections::HashMap;
         use std::net::{IpAddr, Ipv4Addr};
@@ -2106,10 +2109,9 @@ mod tests {
                 vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))],
                 false,
             );
-            let guard = ConfigEndpointGuard::new(
-                &HashMap::from([("uri".to_string(), "http://127.0.0.1:8181".to_string())]),
-                "catalog 'ice'".to_string(),
-            );
+            let props = HashMap::from([("uri".to_string(), "http://127.0.0.1:8181".to_string())]);
+            let hosts = CatalogHosts::new(&configured_catalog_endpoints(&props));
+            let guard = ConfigEndpointGuard::new(&props, "catalog 'ice'".to_string(), hosts);
             for (key, endpoint) in [
                 ("uri", "https://public.config.test/catalog"),
                 ("uri", "https://93.184.216.34/catalog"),

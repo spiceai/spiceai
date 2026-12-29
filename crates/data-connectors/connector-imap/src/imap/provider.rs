@@ -890,17 +890,6 @@ mod tests {
         raw.into_bytes()
     }
 
-    /// A multipart message with `parts` children: attachments, then one
-    /// `text/plain` part last.
-    fn wide_message(parts: usize) -> Vec<u8> {
-        let mut raw = String::from("Content-Type: multipart/mixed; boundary=w\r\n\r\n");
-        for _ in 1..parts {
-            raw.push_str("--w\r\nContent-Type: application/octet-stream\r\n\r\nx\r\n");
-        }
-        raw.push_str("--w\r\nContent-Type: text/plain\r\n\r\nlast\r\n--w--\r\n");
-        raw.into_bytes()
-    }
-
     #[test]
     fn extract_text_body_matches_mailparse_on_edge_cases() {
         let corpus: &[&[u8]] = &[

@@ -515,6 +515,7 @@ mod tests {
         let messages = AnthropicMessages {
             http: reqwest::Client::new(),
             max_response_bytes: usize::MAX,
+            max_stream_bytes: usize::MAX,
             config: HostedModelConfig::from_url(&format!("http://{address}")),
             model: "model".to_string(),
             model_from_default: false,

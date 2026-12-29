@@ -27,8 +27,6 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-#[cfg(test)]
-mod allocation;
 mod archive;
 mod docx;
 mod pdf;
