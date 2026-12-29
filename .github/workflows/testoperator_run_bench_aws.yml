@@ -864,8 +864,11 @@ jobs:
       - name: Commit benchmark snapshots
         id: snapshot_commit
         # Writes nothing to the repository, so it runs with either CI role: the caller's
-        # push-snapshots job pushes the commit.
-        if: steps.determine_update_snapshots.outputs.update_snapshots == 'always'
+        # push-snapshots job pushes the commit. It also runs when some queries failed: a
+        # failed query writes no results snapshot, and the snapshots of the queries that
+        # passed are still recorded (configs whose known out-of-memory queries always fail
+        # otherwise never get snapshots).
+        if: ${{ !cancelled() && steps.determine_update_snapshots.outputs.update_snapshots == 'always' }}
         run: |
           git add '*.snap'
           if git diff --cached --quiet; then
@@ -883,7 +886,7 @@ jobs:
           SPICEPOD: ${{ inputs.spicepod_path }}
 
       - name: Upload the snapshot commit
-        if: steps.snapshot_commit.outputs.committed == 'true'
+        if: ${{ !cancelled() && steps.snapshot_commit.outputs.committed == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benchmark-snapshots
