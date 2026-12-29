@@ -781,7 +781,10 @@ mod tests {
 
     #[test]
     fn content_pages_of_no_uids_is_nothing_to_fetch() {
-        assert!(content_pages(&[], &HashMap::new(), 256, 100).is_empty());
+        assert_eq!(
+            content_pages(&[], &HashMap::new(), 256, 100),
+            Vec::<Vec<u32>>::new()
+        );
     }
 
     #[test]
