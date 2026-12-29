@@ -3442,7 +3442,9 @@ impl Runtime {
         >(table.as_ref(), spice_table::LayerWalk::Read) else {
             return QueriesUntilReopen::MayBeStale;
         };
-        if cayenne_refuses_work_until_reload(&accelerated.get_accelerator()).await {
+        if accelerated.not_ready_error().is_some()
+            || cayenne_refuses_work_until_reload(&accelerated.get_accelerator()).await
+        {
             QueriesUntilReopen::Refused
         } else {
             QueriesUntilReopen::MayBeStale
@@ -5489,13 +5491,13 @@ enum QueriesUntilReopen {
     /// The rows its table last loaded, or an error while that table cannot
     /// confirm them at the state location.
     MayBeStale,
-    /// An error: no table is registered, or a write could not learn whether it
-    /// committed, so the table refuses work until it is replaced.
+    /// An error: no table is registered, its table has not loaded, or a write could
+    /// not learn whether it committed, so the table refuses work until it is replaced.
     Refused,
 }
 
 /// Why a dataset whose shared acceleration has to be opened again, for a change
-/// of writer, still has the table it had, and what its `queries` get meanwhile.
+/// of writer, has not reopened, and what its `queries` get meanwhile.
 fn dataset_reopen_warning(
     dataset_name: &TableReference,
     queries: QueriesUntilReopen,
@@ -11838,6 +11840,31 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 runtime.queries_until_reopen(&orders()).await,
                 QueriesUntilReopen::Refused
             );
+        }
+
+        #[tokio::test]
+        async fn queries_of_a_table_that_has_not_loaded_fail_until_it_reopens() {
+            let (runtime, _reopening) = serving_orders().await;
+            let table = runtime
+                .df
+                .get_accelerated_table_provider("orders")
+                .await
+                .expect("an accelerated table");
+            let refresher =
+                spice_table::find_layer::<runtime_table::accelerated::AcceleratedTable>(
+                    table.as_ref(),
+                    spice_table::LayerWalk::Read,
+                )
+                .expect("orders is accelerated")
+                .refresher();
+            for (loaded, queries) in [
+                (true, QueriesUntilReopen::MayBeStale),
+                (false, QueriesUntilReopen::Refused),
+            ] {
+                refresher.set_initial_load_completed(loaded);
+                assert_eq!(ids(&runtime).await.is_ok(), loaded);
+                assert_eq!(runtime.queries_until_reopen(&orders()).await, queries);
+            }
         }
 
         #[test]

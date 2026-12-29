@@ -750,6 +750,13 @@ mod tests {
         ) -> Option<datafusion::error::DataFusionError> {
             None
         }
+
+        fn search_not_ready_error(
+            &self,
+            _tbl: &Arc<dyn datafusion::datasource::TableProvider>,
+        ) -> Option<datafusion::error::DataFusionError> {
+            None
+        }
     }
 
     fn fields(names: &[&str]) -> Vec<String> {
