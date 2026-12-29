@@ -1,7 +1,8 @@
 name: git-references
 duration: 15s
 description: >
-  A Git dataset reads the commit its reference names on the remote now. A branch
+  A Git dataset reads the commit its reference names on the remote now, also when
+  that is the default branch, by name or because the dataset names none. A branch
   or tag named with hex digits (a date) is not read as a commit, a tag moved on
   the remote and a rewritten branch are read at their new commit, and a file
   whose name is not UTF-8 keeps its row, content and history. A name Spice
@@ -41,10 +42,16 @@ spicepod:
     - { from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@2024', name: year_branch, params: *params }
     - { from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@stable', name: moving_tag, params: *params }
     - { from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@dev', name: dev_branch, params: *params }
+    - { from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@main', name: main_branch, params: *params }
+    - { from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git', name: no_reference, params: *params }
     - { from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@latin', name: latin, params: *params }
     - { from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@20991231', name: missing, params: *params }
     - from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@stable'
       name: accelerated
+      params: *params
+      acceleration: { enabled: true, engine: cayenne }
+    - from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git'
+      name: accelerated_no_reference
       params: *params
       acceleration: { enabled: true, engine: cayenne }
 
@@ -83,7 +90,16 @@ steps:
   - query: SELECT path, content FROM dev_branch
     eventually: 60s
     expect: { rows: [[a.txt, "one\n"]] }
+  - query: SELECT path, content FROM main_branch
+    eventually: 60s
+    expect: { rows: [[a.txt, "one\n"]] }
+  - query: SELECT path, content FROM no_reference
+    eventually: 60s
+    expect: { rows: [[a.txt, "one\n"]] }
   - query: SELECT path, content FROM accelerated
+    eventually: 60s
+    expect: { rows: [[a.txt, "one\n"]] }
+  - query: SELECT path, content FROM accelerated_no_reference
     eventually: 60s
     expect: { rows: [[a.txt, "one\n"]] }
   # Git's own listing of the names, then Spice's. U+FFFD stands for each byte that is not UTF-8.
@@ -105,7 +121,7 @@ steps:
   - explain: SELECT path, content FROM latin WHERE name = 'in.txt'
     contains: ['GitExec:', 'filter=name@0 = in.txt']
 
-  # Rewrite `dev` and move `stable` to a commit that does not descend from the old one.
+  # Rewrite `main` and `dev`, and move `stable`, to a commit that does not descend from the old one.
   - source-exec:
       remote: |
         set -e
@@ -116,10 +132,17 @@ steps:
         git add -A
         git commit -q -m two
         git tag -f stable
-        git push -q -f /srv/git/${sources.remote.namespace}.git rewritten:dev stable
+        git push -q -f /srv/git/${sources.remote.namespace}.git rewritten:main rewritten:dev stable
   - query: SELECT path, content FROM dev_branch
     expect: { rows: [[b.txt, "two\n"]] }
   - query: SELECT path, content FROM moving_tag
+    expect: { rows: [[b.txt, "two\n"]] }
+  - query: SELECT path, content FROM main_branch
+    expect: { rows: [[b.txt, "two\n"]] }
+  - query: SELECT path, content FROM no_reference
+    expect: { rows: [[b.txt, "two\n"]] }
+  - refresh: accelerated_no_reference
+  - query: SELECT path, content FROM accelerated_no_reference
     expect: { rows: [[b.txt, "two\n"]] }
 
   # An outage: the acceleration still holds the first commit's rows, and moves on after it.
