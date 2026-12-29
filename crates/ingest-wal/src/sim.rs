@@ -143,6 +143,7 @@ impl SimDisk {
 }
 
 impl Storage for SimDisk {
+    const READ_ONLY: bool = false;
     type File = SimFile;
 
     fn root(&self) -> PathBuf {

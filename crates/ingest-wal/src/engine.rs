@@ -241,16 +241,10 @@ fn only_released(image: &[u8], expected: u64, log_id: &LogId) -> bool {
 
 /// The copy kept beside the segment in `image`: the frames of it that were read, at `read`, where
 /// they are in the segment. `read` also has the header of each frame that was not read and whose
-/// stated length led to one that was. At the next block or in the header, a witness states that
+/// stated length led to one that was. A witness in the header states that
 /// every record before `next` was acknowledged, so that a log that goes on from the copy numbers
 /// no record as one the segment held.
-fn kept_copy(
-    header: &SegmentHeader,
-    image: &[u8],
-    read: &[(usize, usize)],
-    pos: usize,
-    next: u64,
-) -> Vec<u8> {
+fn kept_copy(header: &SegmentHeader, image: &[u8], read: &[(usize, usize)], next: u64) -> Vec<u8> {
     let mut copy = vec![0u8; image.len()];
     let mut block = [0u8; BLOCK];
     header.encode(&mut block);
@@ -268,16 +262,9 @@ fn kept_copy(
         0,
         &[],
     );
-    // Recovery searches block boundaries after a damaged frame. Its
-    // length and the lengths of the frames that follow cannot be trusted.
-    let pos = pos.next_multiple_of(BLOCK);
-    if let Some(place) = copy.get_mut(pos..pos + witness.len()) {
-        place.copy_from_slice(&witness);
-    } else {
-        // A readable final frame may leave no space after it. The copy
-        // still needs evidence of the gap when the original is moved out.
-        copy[FULL_WITNESS..BLOCK].copy_from_slice(&witness);
-    }
+    // The header is discoverable even after a damaged frame, and never
+    // consumes the last free block the writer may need to make progress.
+    copy[FULL_WITNESS..BLOCK].copy_from_slice(&witness);
     copy
 }
 
@@ -409,7 +396,9 @@ impl<S: Storage> Engine<S> {
                 };
                 let mut block = [0u8; BLOCK];
                 header.encode(&mut block);
-                overwrite(&storage, copy.slot, 0, &block[..FULL_WITNESS])?;
+                if !S::READ_ONLY {
+                    overwrite(&storage, copy.slot, 0, &block[..FULL_WITNESS])?;
+                }
                 valid.insert(
                     no,
                     Found {
@@ -576,7 +565,7 @@ impl<S: Storage> Engine<S> {
                 }
                 // The segment has been read through.
                 let broken_here = unreadable.as_ref().is_some_and(|(broken, _)| *broken == no);
-                if broken_here {
+                if broken_here && !S::READ_ONLY {
                     // The copy holds what the file holds now: a file put back with other
                     // records unreadable is reported, and gone on from, as it was last read.
                     let header = SegmentHeader {
@@ -585,7 +574,7 @@ impl<S: Storage> Engine<S> {
                         first_seq: segment.first_seq,
                         kind: Kind::Kept,
                     };
-                    let copy = kept_copy(&header, &image, &read, pos, expected);
+                    let copy = kept_copy(&header, &image, &read, expected);
                     let current = match kept.get(&no) {
                         Some(earlier) => {
                             other.resize(size, 0);
@@ -636,11 +625,14 @@ impl<S: Storage> Engine<S> {
                 }
             );
         }
-        if let Some((_, unreadable)) = unreadable {
-            // Nothing of the log is changed: the segment's file may be put right.
-            image.fill(0);
-            for slot in replaced {
-                clear_segment(&storage, slot, &image)?;
+        if S::READ_ONLY || unreadable.is_some() {
+            // A follower reads under a shared lock. Only a writer repairs,
+            // adopts or clears files, even if the old owner has exited.
+            if !S::READ_ONLY {
+                image.fill(0);
+                for slot in replaced {
+                    clear_segment(&storage, slot, &image)?;
+                }
             }
             return Ok(Self {
                 storage,
@@ -657,7 +649,7 @@ impl<S: Storage> Engine<S> {
                 unwitnessed: false,
                 failed: true,
                 buf: Vec::new(),
-                unreadable: Some(unreadable),
+                unreadable: unreadable.map(|(_, record)| record),
                 skipped,
             });
         }

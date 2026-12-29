@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use crate::format::wide;
 
 pub(crate) trait Storage: Send + 'static {
+    const READ_ONLY: bool;
     type File: SegmentFile;
 
     fn root(&self) -> PathBuf;
@@ -40,19 +41,20 @@ pub(crate) trait SegmentFile: Send + 'static {
     fn sync(&mut self) -> io::Result<()>;
 }
 
-pub(crate) struct Directory(pub PathBuf);
+pub(crate) struct Directory<const READ_ONLY: bool>(pub PathBuf);
 
 const EXTENSION: &str = "seg";
 const IN_PROGRESS: &str = "tmp";
 
-impl Directory {
+impl<const READ_ONLY: bool> Directory<READ_ONLY> {
     /// Where a segment file is written until it is complete.
     pub(crate) fn in_progress(&self, slot: u32) -> PathBuf {
         self.0.join(format!("{slot:06}.{EXTENSION}.{IN_PROGRESS}"))
     }
 }
 
-impl Storage for Directory {
+impl<const READ_ONLY: bool> Storage for Directory<READ_ONLY> {
+    const READ_ONLY: bool = READ_ONLY;
     type File = File;
 
     fn root(&self) -> PathBuf {
@@ -67,9 +69,10 @@ impl Storage for Directory {
         let mut slots = Vec::new();
         for entry in std::fs::read_dir(&self.0)? {
             let path = entry?.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == IN_PROGRESS)
+            if !READ_ONLY
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == IN_PROGRESS)
                 && let Some(slot) = path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -96,7 +99,7 @@ impl Storage for Directory {
     fn open(&self, slot: u32) -> io::Result<(File, u64)> {
         let file = OpenOptions::new()
             .read(true)
-            .write(true)
+            .write(!READ_ONLY)
             .open(self.path(slot))?;
         let len = file.metadata()?.len();
         Ok((file, len))
@@ -117,7 +120,7 @@ impl Storage for Directory {
     }
 }
 
-impl Directory {
+impl<const READ_ONLY: bool> Directory<READ_ONLY> {
     fn create_from<'a>(
         &self,
         slot: u32,

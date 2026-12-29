@@ -323,6 +323,53 @@ fn max_segments(dir: &Path) -> usize {
         .clamp(2, MAX_SEGMENTS)
 }
 
+/// When another instance restarts on the same directory after a crash,
+/// its lease can still name the dead writer. Read that writer's synced
+/// suffix before readiness, without admitting writes or advancing the log.
+/// A live writer retains the exclusive lock and owns its pending exports.
+pub(super) async fn read_inactive(
+    home: data_accelerator_api::IngestLogHome,
+    after: u64,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let dir = &home.dir;
+        if !dir.try_exists().map_err(|error| error.to_string())? {
+            return Ok(());
+        }
+        let mut records = Vec::new();
+        let options = ingest_wal::Options::new(SEGMENT_BYTES, MAX_SEGMENTS);
+        let observed = ingest_wal::Log::inspect(dir, options, after + 1, &mut |id, payload| {
+            records.push((id, decode(payload)));
+        });
+        match observed {
+            Err(ingest_wal::Error::InUse { .. }) => return Ok(()),
+            Err(error) => return Err(format!("its ingest log could not be opened: {error}")),
+            Ok(Some(found)) => {
+                return Err(format!(
+                    "record {} of its ingest log is unreadable",
+                    found.seq
+                ));
+            }
+            Ok(None) => {}
+        }
+        // Install nothing until the entire snapshot has decoded.
+        let records = records
+            .into_iter()
+            .map(|(id, decoded)| {
+                decoded.map(|(_, batches)| (id, batches)).map_err(|error| {
+                    format!("record {id} of its ingest log does not hold an export: {error}")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, batches) in records {
+            home.held.hold(id, batches);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("opening its ingest log stopped: {error}"))?
+}
+
 /// The log of `stager`'s dataset, opened and replayed, with the task that commits it started;
 /// `None` when the dataset keeps none.
 ///
@@ -342,6 +389,9 @@ pub(super) async fn attach(
     let Some(home) = staged_ingest::ingest_log(df, &dataset, signal).await? else {
         return Ok(None);
     };
+    if home.follow_after.is_some() {
+        return Ok(None);
+    }
     let clustered = df.cluster_config.effective_role().is_some();
     if clustered && !tokio::fs::try_exists(&home.dir).await.unwrap_or(true) {
         return Ok(None);

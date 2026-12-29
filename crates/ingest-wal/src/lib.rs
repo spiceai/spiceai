@@ -217,6 +217,44 @@ impl Ack {
 }
 
 impl Log {
+    /// Read an inactive log without creating or repairing anything. Multiple
+    /// followers may inspect the same directory. A live writer excludes them.
+    /// The caller must discard the collected records if inspection fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InUse`] when a writer owns the log, or an error
+    /// if the files cannot be read or do not belong to one log.
+    pub fn inspect(
+        dir: &Path,
+        options: Options,
+        from_seq: u64,
+        on_record: &mut dyn FnMut(u64, &[u8]),
+    ) -> Result<Option<Unreadable>> {
+        let path = dir.join(LOCK_FILE);
+        let guard = std::fs::File::open(&path).context(IoSnafu {
+            action: "open",
+            path: &path,
+        })?;
+        match guard.try_lock_shared() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return InUseSnafu { path: dir }.fail(),
+            Err(std::fs::TryLockError::Error(source)) => {
+                return Err(source).context(IoSnafu {
+                    action: "lock",
+                    path,
+                });
+            }
+        }
+        let engine = Engine::open(
+            Directory::<true>(dir.to_path_buf()),
+            options,
+            from_seq,
+            on_record,
+        )?;
+        Ok(engine.unreadable().cloned())
+    }
+
     /// Opens the log in `dir`, creating it when absent, and passes every record numbered
     /// `from_seq` or later that can be read to `on_record`, in order. Blocks on file I/O.
     ///
@@ -241,7 +279,12 @@ impl Log {
         let io = |action| IoSnafu { action, path: dir };
         std::fs::create_dir_all(dir).context(io("create"))?;
         let lock = lock(dir)?;
-        let engine = Engine::open(Directory(dir.to_path_buf()), options, from_seq, on_record)?;
+        let engine = Engine::open(
+            Directory::<false>(dir.to_path_buf()),
+            options,
+            from_seq,
+            on_record,
+        )?;
         let first_new = engine.next_seq();
         let skipped = engine.skipped();
         if let Some(unreadable) = engine.unreadable().cloned() {

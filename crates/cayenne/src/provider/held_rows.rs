@@ -302,6 +302,11 @@ impl TableHeldRows {
         }
     }
 
+    /// The prefix already represented by this table's listing at open.
+    pub(crate) fn published_through(&self) -> u64 {
+        self.published.read().through
+    }
+
     pub(crate) fn rows(&self) -> &Arc<HeldRows> {
         &self.rows
     }

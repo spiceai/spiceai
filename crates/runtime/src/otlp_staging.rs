@@ -297,7 +297,7 @@ pub(crate) use ingest_log::logged;
 
 /// How long a dataset's answer that it keeps no ingest log, or the failure to open its log,
 /// stands before it is asked again.
-const LOG_RECHECK: Duration = Duration::from_secs(5);
+pub(crate) const LOG_RECHECK: Duration = Duration::from_secs(5);
 
 /// Whether a stager's dataset keeps an ingest log ([`ingest_log`]), as far as the stager knows.
 enum LogState {
@@ -472,6 +472,12 @@ pub(crate) async fn replay_ingest_log(
     // The table is new: a log that an export opened while the table before it was going
     // away is closed, and opened for this one.
     close_ingest_log(df, table).await;
+    let name = staged_name(table);
+    if let Some(home) = staged_ingest::ingest_log(df, &name, store.signal).await?
+        && let Some(after) = home.follow_after
+    {
+        return ingest_log::read_inactive(home, after).await;
+    }
     stager(df, table, store.signal)
         .ingest_log(df, store.signal)
         .await
@@ -1027,6 +1033,12 @@ impl Stager {
     fn queue(&self, export: Export) {
         {
             let mut waiting = self.waiting.lock();
+            // Check under the same lock the last lane takes before
+            // exiting. Dropping the unanswered sender reports a stopped
+            // stager to an export that crossed the shutdown boundary.
+            if self.stopping.is_cancelled() {
+                return;
+            }
             waiting.rows += export.rows;
             waiting.bytes += export.bytes;
             waiting.exports.push_back(export);
@@ -1260,7 +1272,7 @@ async fn run_lane(
             biased;
             () = stager.stopping.cancelled(), if state.staging.is_none()
                 && state.in_flight.is_empty() && state.waiting.is_empty()
-                && stager.waiting.lock().exports.is_empty() => return,
+                && (lane != 0 || stager.waiting.lock().exports.is_empty()) => return,
             outcome = front_outcome(&mut state.in_flight) => state.answer_front(outcome),
             batch = staged_batch(&mut state.staging) => state.sent_staged(batch),
             () = changed.as_mut(), if room => {}
@@ -2580,6 +2592,10 @@ mod tests {
         let stopped = commit_ingest_logs(&right, tokio::time::Instant::now()).await;
         assert!(stopped.is_empty(), "{stopped:?}");
         assert!(right_queue.stopping.is_cancelled());
+        let (late, answer) = awaited_export(&right_queue, 1);
+        right_queue.queue(late);
+        assert_eq!(right_queue.observe().queue_exports, 0);
+        assert!(answer.await.is_err());
     }
 
     /// A batch of `lane` sent and never answered.

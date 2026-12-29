@@ -152,9 +152,15 @@ impl AcceleratedStore for CayenneStore {
     }
 
     fn ingest_log(&self) -> Option<IngestLogHome> {
-        let (dir, held) = self.0.ingest_log()?;
+        let (dir, held, follow_after) = if let Some((dir, held)) = self.0.ingest_log() {
+            (dir, held, None)
+        } else {
+            let (dir, held, position) = self.0.followed_ingest_log()?;
+            (dir, held, Some(position))
+        };
         Some(IngestLogHome {
             dir,
+            follow_after,
             checkpoint: cayenne::provider::INGEST_LOG_CHECKPOINT.to_string(),
             held: Arc::new(Held {
                 rows: held,

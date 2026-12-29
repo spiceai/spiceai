@@ -32,6 +32,7 @@ pub struct State {
     ready: bool,
     visible: usize,
     replayed: bool,
+    follower: bool,
     sent: Option<(usize, usize)>,
     retry: Option<(usize, usize)>,
 }
@@ -39,6 +40,7 @@ pub struct State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Open,
+    Inspect,
     SyncAndAcknowledge,
     Send,
     Retry,
@@ -61,7 +63,12 @@ impl Model for Protocol {
         if !s.rows.iter().copied().eq(1..=s.checkpoint) {
             return;
         }
-        if s.ready {
+        if s.follower {
+            // Only the writer opens for append. Pending sends from before
+            // the crash can still commit while the follower is reading.
+            actions.push(Action::Open);
+            actions.push(Action::Restart);
+        } else if s.ready {
             if s.synced < self.bound {
                 actions.push(Action::SyncAndAcknowledge);
             }
@@ -77,6 +84,9 @@ impl Model for Protocol {
             }
         } else {
             actions.push(Action::Open);
+            if s.marked {
+                actions.push(Action::Inspect);
+            }
         }
         if s.sent.is_some() {
             actions.push(Action::DeliverOriginal);
@@ -89,7 +99,13 @@ impl Model for Protocol {
     fn next_state(&self, last: &State, action: Action) -> Option<State> {
         let mut s = last.clone();
         match action {
+            Action::Inspect => {
+                s.visible = s.synced;
+                s.follower = true;
+                s.ready = true;
+            }
             Action::Open => {
+                s.follower = false;
                 s.replayed = s.synced > s.checkpoint;
                 s.marked = true;
                 s.visible = s.synced;
@@ -128,6 +144,7 @@ impl Model for Protocol {
             }
             Action::Restart | Action::Close => {
                 s.replayed = false;
+                s.follower = false;
                 s.visible = 0;
                 s.ready = matches!(action, Action::Restart) && self.mode == "early-ready";
                 if matches!(action, Action::Close) {
@@ -153,6 +170,12 @@ impl Model for Protocol {
             Property::sometimes("an unresolved send races a retry", |_, s: &State| {
                 s.sent.is_some() && s.retry.is_some()
             }),
+            Property::sometimes(
+                "a follower sees the suffix before takeover",
+                |_, s: &State| {
+                    s.follower && s.ready && s.visible > s.checkpoint && s.sent.is_some()
+                },
+            ),
             Property::sometimes("a restart replays a pending suffix", |_, s: &State| {
                 s.replayed && s.ready && s.visible > s.checkpoint
             }),

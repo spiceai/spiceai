@@ -136,6 +136,9 @@ pub struct StagedRowsBound {
 /// with a [`StagedCheckpoint`] named `checkpoint` that covers that position.
 #[derive(Debug, Clone)]
 pub struct IngestLogHome {
+    /// On a follower only, the position already in its committed listing.
+    /// It may inspect later records at registration, never open a writer.
+    pub follow_after: Option<u64>,
     /// The log's local directory.
     pub dir: std::path::PathBuf,
     /// The name of the checkpoint the log's writes commit with.
@@ -287,8 +290,8 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
 
     /// The table's ingest write-ahead log, when the table can keep one
     /// ([`IngestLogHome`]). `None` when it keeps none (its data is not in a
-    /// local directory, it does not write its dataset, or it takes no staged
-    /// batches), and its writes are acknowledged at their commit. No default,
+    /// local directory or it takes no staged batches). Followers only inspect
+    /// an inactive log and acknowledge at the dataset commit. No default,
     /// so every implementation answers for itself.
     fn ingest_log(&self) -> Option<IngestLogHome>;
 

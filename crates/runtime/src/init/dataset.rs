@@ -2506,6 +2506,26 @@ impl Runtime {
                     kept.insert(name.clone(), Kept::after(delay, served, Some(unloaded)));
                 }
             }
+            // Installing a takeover table precedes replay. A busy log can
+            // therefore leave a new table in place while the usual retry
+            // still names the old one. Follow the installed identity only
+            // while the same definition is wanted. A concurrent edit, removal
+            // or independent load owns its own retry.
+            if !matches!(loaded, LoadedAgain::Loading)
+                && this.status.dataset_recovery_pending(&name)
+                && this.df.table_exists(&name)
+                && this.dataset_loads.replacements(&name) == replacements
+            {
+                let current = this.df.capture_table_instance(&name).await;
+                if this.still_wanted(&dataset, Some(&current)).await
+                    && this.status.dataset_recovery_pending(&name)
+                {
+                    kept.insert(
+                        name.clone(),
+                        Kept::after(crate::otlp_staging::LOG_RECHECK, Some(current), None),
+                    );
+                }
+            }
             // Requests for this dataset that arrived during its reload were
             // made by the table it replaced (a table still serving the wrong
             // role asks again), so they are answered; a table that still

@@ -1261,9 +1261,19 @@ failure leaves an acknowledged gap, preserve the affected segment, serve
 the readable records and refuse new writes pending repair. When the log
 fills, the last group can store its checksummed witness in the reserved
 end of the header block. Clear released segment contents before clearing
-the header so a torn cleanup retains the log identity.
+the header so a torn cleanup retains the log identity. A recovery copy
+uses the reserved header space even when a partial block remains.
 
-The two-record model covers replay, a delayed original declaration racing
+A different instance may start on the same directory after a crash while
+the lease still names the previous writer. Before readiness it takes a
+shared lock on the inactive log and reads the suffix after its table's
+checkpoint. It cannot repair files, change the head feature or admit
+writes to that log. If the writer still owns the exclusive lock, it
+retains responsibility for its pending exports. A takeover that installs
+a new table but fails to acquire the log retries against that table
+while the same dataset definition remains installed.
+
+The two-record model covers writer and follower replay, a delayed original declaration racing
 a retry, and downgrade eligibility. It abstracts a successful local sync as
 one step. It does not model media damage, lease transfer, or query planning.
 

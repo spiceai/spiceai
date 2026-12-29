@@ -4180,6 +4180,22 @@ impl CayenneTableProvider {
         Some((self.ingest_log_place()?, Arc::clone(held.rows())))
     }
 
+    /// The log a follower may inspect after the previous writer exits,
+    /// and the committed prefix of this table, before the follower takes
+    /// over the lease. Inspection never authorizes appends or cleanup.
+    #[must_use]
+    pub fn followed_ingest_log(&self) -> Option<(std::path::PathBuf, Arc<HeldRows>, u64)> {
+        if self.writes_dataset() {
+            return None;
+        }
+        let held = self.held_rows()?;
+        Some((
+            self.ingest_log_place()?,
+            Arc::clone(held.rows()),
+            held.published_through(),
+        ))
+    }
+
     /// Record in the dataset's location whether its ingest log may hold writes the dataset has
     /// not committed, durably before this returns. While it may, the head of the dataset's log
     /// lists the feature [`object_store_occ::headlog::INGEST_LOG`], and a build that keeps no

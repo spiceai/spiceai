@@ -800,7 +800,7 @@ fn a_segment_file_whose_creation_was_interrupted_does_not_stop_the_log() {
     for name in others {
         std::fs::write(dir.path().join(name), name).expect("unrelated temporary file");
     }
-    let interrupted = crate::storage::Directory(dir.path().to_path_buf()).in_progress(1);
+    let interrupted = crate::storage::Directory::<false>(dir.path().to_path_buf()).in_progress(1);
     std::fs::write(&interrupted, vec![0u8; BLOCK]).expect("a file one block long");
 
     let mut replayed = Records::new();
@@ -1333,4 +1333,94 @@ fn shutdown_reports_a_failed_final_witness() {
         ),
         "{result:?}"
     );
+}
+
+#[test]
+fn followers_read_an_inactive_log_without_taking_over_or_repairing_it() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let dir = dir.path();
+    let options = Options::new(16 * BLOCK, 4);
+    let log = Log::open(dir, options, 1, &mut |_, _| {}).expect("writer");
+    for record in 1..=2 {
+        assert_eq!(
+            log.append(payload(record, 70))
+                .wait_blocking()
+                .expect("sync"),
+            record
+        );
+    }
+    assert!(matches!(
+        Log::inspect(dir, options, 1, &mut |_, _| panic!(
+            "inspected a live writer"
+        )),
+        Err(Error::InUse { .. })
+    ));
+    drop(log);
+    let temp = dir.join("000001.seg.tmp");
+    std::fs::write(&temp, b"unfinished").expect("leave an unfinished write");
+    let segment = dir.join("000000.seg");
+    let mut image = std::fs::read(&segment).expect("read log");
+    image[48] ^= 0x40;
+    std::fs::write(&segment, &image).expect("damage header");
+    let mut rows = Vec::new();
+    let damage = Log::inspect(dir, options, 2, &mut |seq, data| {
+        rows.push((seq, data.to_vec()));
+        assert!(matches!(
+            Log::open(dir, options, 1, &mut |_, _| panic!("overlapping writer")),
+            Err(Error::InUse { .. })
+        ));
+        let mut other = Vec::new();
+        let result = Log::inspect(dir, options, 1, &mut |id, bytes| {
+            other.push((id, bytes.to_vec()))
+        });
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(other, vec![(1, payload(1, 70)), (2, payload(2, 70))]);
+    })
+    .expect("inspect");
+    assert!(damage.is_none());
+    assert_eq!(rows, vec![(2, payload(2, 70))]);
+    assert_eq!(std::fs::read(&segment).expect("read again"), image);
+    assert_eq!(
+        std::fs::read(&temp).expect("unmodified temporary file"),
+        b"unfinished"
+    );
+    let next = Log::open(dir, options, 2, &mut |_, _| {}).expect("next writer");
+    assert_eq!(next.first_new_record(), 3);
+    assert!(!temp.exists());
+    assert_ne!(std::fs::read(&segment).expect("repaired"), image);
+}
+
+#[test]
+fn adopting_two_damaged_segments_leaves_room_to_continue() {
+    let disk = SimDisk::default();
+    let opts = options(4, 2);
+    let mut engine = open(&disk, opts, 1).0.expect("open");
+    for (id, len) in [(1, 9000), (2, 100)] {
+        assert_eq!(engine.append(&[&payload(id, len)]).expect("append"), 1);
+    }
+    idle(&mut engine);
+    drop(engine);
+    for slot in 0..=1 {
+        disk.flip(slot, BLOCK + 32);
+    }
+    for slot in 0..=1 {
+        let (opened, rows) = open(&disk, opts, 1);
+        assert!(rows.is_empty());
+        let engine = opened.expect("open with damaged segment");
+        assert_eq!(
+            engine.unreadable().map(|u| u.seq),
+            Some(u64::from(slot) + 1)
+        );
+        drop(engine);
+        disk.remove(slot).expect("move damaged segment out");
+    }
+    let (opened, rows) = open(&disk, opts, 1);
+    assert!(rows.is_empty());
+    let mut engine = opened.expect("recover copies");
+    assert_eq!(engine.next_seq(), 3);
+    assert_eq!(engine.append(&[&payload(3, 100)]).expect("continue"), 1);
+    drop(engine);
+    let (opened, rows) = open(&disk, opts, 1);
+    assert_eq!(opened.expect("reopen").next_seq(), 4);
+    assert_eq!(rows, vec![(3, payload(3, 100))]);
 }

@@ -678,6 +678,16 @@ impl RuntimeStatus {
         }
     }
 
+    /// Whether registration still owes replay for the installed dataset.
+    #[must_use]
+    pub fn dataset_recovery_pending(&self, dataset: &TableReference) -> bool {
+        self.dataset_ready_hold
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recovering
+            .contains_key(dataset)
+    }
+
     /// A new registration without an ingest log supersedes any failed
     /// recovery for this name. Never publish the previous table's refresh.
     pub fn clear_dataset_recovery(&self, dataset: &TableReference) {
@@ -2304,6 +2314,7 @@ mod tests {
         let cancelled = status.begin_dataset_recovery(&logs);
         status.update_dataset(&logs, ComponentStatus::Ready);
         drop(cancelled);
+        assert!(status.dataset_recovery_pending(&logs));
         assert_eq!(
             status.get_dataset_status(&logs),
             Some(ComponentStatus::Refreshing)
@@ -2321,6 +2332,7 @@ mod tests {
         status.update_dataset(&logs, ComponentStatus::Ready);
         status.update_dataset(&logs, ComponentStatus::Refreshing);
         retried.finish();
+        assert!(!status.dataset_recovery_pending(&logs));
         assert_eq!(
             status.get_dataset_status(&logs),
             Some(ComponentStatus::Refreshing)
