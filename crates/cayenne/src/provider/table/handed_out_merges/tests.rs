@@ -201,7 +201,7 @@ impl Pair {
         assert!(
             writer
                 .table
-                .hand_out_merge()
+                .hand_out_merge(None, true)
                 .await
                 .expect("ask while empty")
                 .is_none(),
@@ -256,7 +256,7 @@ impl Pair {
         let merge = self
             .writer
             .table
-            .hand_out_merge()
+            .hand_out_merge(None, true)
             .await
             .expect("hand out")
             .expect("a merge is due");
@@ -497,7 +497,7 @@ async fn the_writer_merges_what_was_not_returned_in_time() {
     assert!(
         pair.writer
             .table
-            .hand_out_merge()
+            .hand_out_merge(None, true)
             .await
             .expect("ask again")
             .is_none(),
@@ -825,8 +825,8 @@ async fn a_replica_with_an_old_view_merges_the_writers_latest_deletes() {
 async fn two_instances_never_take_the_same_snapshot() {
     let pair = Pair::with_batches("handed_out_twice", 9).await;
     let (first, second) = tokio::join!(
-        pair.writer.table.hand_out_merge(),
-        pair.writer.table.hand_out_merge()
+        pair.writer.table.hand_out_merge(None, true),
+        pair.writer.table.hand_out_merge(None, true)
     );
     let taken: Vec<String> = [first, second]
         .into_iter()
@@ -845,7 +845,13 @@ async fn each_side_refuses_the_others_part() {
     let merge = pair.hand_out().await;
     let merged = pair.merge(&merge).await;
     let replica = &pair.replica.table;
-    assert!(replica.hand_out_merge().await.expect("ask").is_none());
+    assert!(
+        replica
+            .hand_out_merge(None, true)
+            .await
+            .expect("ask")
+            .is_none()
+    );
     assert_eq!(
         replica
             .commit_handed_out_merge(&merged)
@@ -1044,7 +1050,10 @@ async fn a_returned_bake_commits_alone() {
     {
         let _writers_own = pair.writer.table.compaction_lock.lock.write().await;
         assert!(
-            pair.writer.table.choose_bake().await.is_none(),
+            !matches!(
+                pair.writer.table.choose_bake(None).await,
+                BakeChoice::Due(_)
+            ),
             "the writer runs a bake of its own"
         );
     }
@@ -1161,7 +1170,13 @@ async fn random_writes_beside_replica_bakes_keep_every_row() {
         for step in 0..rng.range(1, 4) {
             random_write(&mut pair, &mut rng, round * 10 + step).await;
         }
-        let Some(merge) = pair.writer.table.hand_out_merge().await.expect("hand out") else {
+        let Some(merge) = pair
+            .writer
+            .table
+            .hand_out_merge(None, true)
+            .await
+            .expect("hand out")
+        else {
             continue;
         };
         let merged = pair.merge(&merge).await;
@@ -1273,7 +1288,11 @@ async fn a_bake_the_writer_put_off_goes_out_again() {
     pair.drain_writes_maintenance().await;
     let lost = pair.lose_a_bake().await;
     assert!(
-        table.hand_out_merge().await.expect("answer").is_none(),
+        table
+            .hand_out_merge(None, true)
+            .await
+            .expect("answer")
+            .is_none(),
         "no merge of the snapshots the writer is to bake"
     );
     for _ in 0..crate::provider::tuning::WARMUP_BATCHES * 3 {
@@ -1313,7 +1332,7 @@ async fn a_lost_bake_stays_the_writers_until_it_bakes() {
     for _ in 0..2 {
         pair.trigger().await;
         assert_eq!(pair.deletes_held(), held, "another dataset bakes");
-        assert!(table.choose_bake().await.is_none());
+        assert!(!matches!(table.choose_bake(None).await, BakeChoice::Due(_)));
         assert!(!table.leaves_bake_to_other_instances());
     }
     slot.add_permits(1);
@@ -1529,7 +1548,9 @@ async fn a_bake_chosen_before_another_was_lost_is_not_handed_out() {
     let pair = Pair::with_a_bake_due("handed_out_bake_stale_plan", 600_000).await;
     let table = &pair.writer.table;
     pair.drain_writes_maintenance().await;
-    let chosen = table.choose_bake().await.expect("a bake is due");
+    let BakeChoice::Due(chosen) = table.choose_bake(None).await else {
+        panic!("a bake is due");
+    };
     drop(table.claim_chosen(&chosen).expect("no merge holds them"));
     pair.lose_a_bake().await;
     assert!(table.claim_chosen(&chosen).is_none());
@@ -1657,8 +1678,18 @@ async fn random_writes_beside_several_merges_keep_every_row() {
         for step in 0..rng.range(1, 5) {
             random_write(&mut pair, &mut rng, round * 10 + step).await;
         }
-        let first = pair.writer.table.hand_out_merge().await.expect("hand out");
-        let second = pair.writer.table.hand_out_merge().await.expect("hand out");
+        let first = pair
+            .writer
+            .table
+            .hand_out_merge(None, true)
+            .await
+            .expect("hand out");
+        let second = pair
+            .writer
+            .table
+            .hand_out_merge(None, true)
+            .await
+            .expect("hand out");
         let run = async |merge: Option<HandedOutMerge>| {
             let merge = merge?;
             let merged = pair.replica.table.run_handed_out_merge(merge.clone()).await;
@@ -1683,26 +1714,63 @@ async fn random_writes_beside_several_merges_keep_every_row() {
     assert!(bakes > 0 && merges > 0 && most_out > 1);
 }
 
-/// Merges run at once only within the budget, and one beyond it runs alone.
-#[tokio::test]
-async fn merges_run_at_once_within_the_pass_budget() {
-    static RUNNING: RunningMerges = RunningMerges {
-        bytes: parking_lot::Mutex::new(0),
-        ended: tokio::sync::Notify::const_new(),
+/// Instances that ask at the same time are each given a merge that fits them.
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_at_the_same_time_each_get_a_merge_that_fits() {
+    let config = VortexConfig {
+        compaction_background_interval_ms: 600_000,
+        // The third ask is left with the last five.
+        compaction_trigger_protected_snapshots: 5,
+        ..VortexConfig::default()
     };
-    let waits = async |bytes| {
-        tokio::time::timeout(Duration::from_millis(50), RUNNING.admit(bytes, Some(100)))
-            .await
-            .is_err()
+    let pair = Pair::configured("handed_out_together", 15, config).await;
+    let table = &pair.writer.table;
+    let all = pair.hand_out().await;
+    let each = all.input_bytes() / 3 + 1;
+    pair.expire_all();
+    *table.handed_out_merges.lock() = HandedOutMerges::default();
+    let ask = || table.hand_out_merge(Some(each), true);
+    let (first, second, third) = tokio::join!(ask(), ask(), ask());
+    let merges: Vec<HandedOutMerge> = [first, second, third]
+        .into_iter()
+        .map(|merge| merge.expect("hand out").expect("a merge for each"))
+        .collect();
+    assert!(merges.iter().all(|merge| merge.input_bytes() <= each));
+    let inputs: Vec<&String> = merges
+        .iter()
+        .flat_map(|merge| merge.inputs.iter().map(|input| &input.snapshot_id))
+        .collect();
+    assert_eq!(inputs.iter().collect::<BTreeSet<_>>().len(), inputs.len());
+    for merge in &merges {
+        let merged = pair.merge(merge).await;
+        assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    }
+    pair.assert_rows().await;
+}
+
+/// A bake that becomes due while a merge holds the oldest snapshots goes out
+/// next, before any other merge, and not to an instance that cannot bake.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_bake_goes_out_before_later_merges() {
+    let config = VortexConfig {
+        compaction_background_interval_ms: 600_000,
+        compaction_trigger_protected_snapshots: 5,
+        bake_deletion_index_trigger: 400,
+        ..VortexConfig::default()
     };
-    let first = RUNNING.admit(60, Some(100)).await;
-    let second = RUNNING.admit(40, Some(100)).await;
-    assert!(waits(1).await);
-    drop(first);
-    assert!(!waits(60).await);
-    assert!(waits(101).await);
-    let (waited, ()) = tokio::join!(RUNNING.admit(101, Some(100)), async { drop(second) });
-    assert!(waits(1).await);
-    drop(waited);
-    assert_eq!(*RUNNING.bytes.lock(), 0);
+    let mut pair = Pair::configured("handed_out_bake_first", 6, config).await;
+    let table = Arc::clone(&pair.writer.table);
+    let merge = pair.hand_out().await;
+    assert!(!merge.bake);
+    for batch in 0..8 {
+        pair.upsert(batch * 50, batch * 50 + 99, 100 + batch).await;
+    }
+    assert!(table.bake_owed_now());
+    let held = table.hand_out_merge(None, true).await.expect("hand out");
+    assert!(held.is_none(), "the bake waits for the merge that is out");
+    let merged = pair.merge(&merge).await;
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    let small = table.hand_out_merge(None, false).await.expect("hand out");
+    assert!(small.is_none_or(|merge| !merge.bake));
+    pair.assert_rows().await;
 }

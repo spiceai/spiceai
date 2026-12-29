@@ -125,6 +125,22 @@ fn check_format(table: &str, format: u32) -> Result<()> {
 }
 
 impl HandedOutMerge {
+    /// Whether it is a seq-prefix bake.
+    #[must_use]
+    pub fn is_bake(&self) -> bool {
+        self.bake
+    }
+
+    /// The bytes of the files it reads.
+    #[must_use]
+    pub fn input_bytes(&self) -> u64 {
+        self.inputs
+            .iter()
+            .flat_map(|input| &input.files)
+            .map(|file| file.size)
+            .sum()
+    }
+
     pub(in crate::provider) fn new(
         id: String,
         inputs: Vec<MergeInput>,

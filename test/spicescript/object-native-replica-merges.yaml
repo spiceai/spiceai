@@ -9,9 +9,8 @@ description: >
   merges the files itself. Started again, B merges and A commits the results.
   B merges for a dataset whose name needs quotes as well, and runs a bake, after
   which A drops the deletes the bake applied.
-  When B loses the location it says once that A merges the files, and C, started
-  then, merges others while B's are still out. The instances answer as the
-  source does.
+  When B loses the location it says once that A merges the files, and C
+  merges others while B's are still out. The instances answer as the source does.
 
 sources:
   src: { kind: postgres, shared: true }
@@ -210,17 +209,42 @@ steps:
       contains: "Dataset 'orders' \\(cayenne\\) could not merge files for instance '[^']+', so that instance merges the files it did not get back\\. Queries and writes are not affected\\. Cause: "
     eventually: 60s
     only: b
-  # B still holds the merges it lost, and C merges other files of the dataset.
-  - start: {}
-    only: c
-  - wait-metric: { name: cayenne_compaction_merged_bytes_count, labels: { table: orders, ran_on: replica }, above: 1, timeout: 90s }
-    only: c
-  - assert-log: { contains: "Handed out a protected-snapshot merge to another instance.*outstanding=[2-9]" }
-    only: a
   - stop-background: { id: churn_warn }
     only: a
-  - <<: *same_rows
-    only: [a, c]
+  - *same_rows
   - assert-log:
       count: { "could not merge files for instance": 1 }
     only: b
+
+  # C merges while a merge B took is still out: with B gone, a merge that comes
+  # back is C's, and one that expires after it is B's.
+  - start: {}
+    only: c
+  - query: SELECT count(*) AS n, sum(o_total) AS total FROM orders
+    eventually: 60s
+    only: c
+  - background:
+      id: churn_two
+      source-exec: { src: "INSERT INTO orders SELECT 4000000 + ${round} * 20 + i, 'X', i FROM generate_series(1, 20) AS i" }
+      every: 100ms
+    only: a
+  - mark-metrics: two
+    only: a
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders, kind: subset, outcome: expired, ran_on: replica }, increases: true, since: two, timeout: 120s }
+    only: a
+  - kill-spiced: {}
+    only: b
+  - mark-metrics: b_gone
+    only: a
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders, outcome: committed, ran_on: replica }, increases: true, since: b_gone, timeout: 30s }
+    only: a
+  - mark-metrics: c_merged
+    only: a
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders, outcome: expired, ran_on: replica }, increases: true, since: c_merged, timeout: 90s }
+    only: a
+  - wait-metric: { name: cayenne_compaction_merged_bytes_count, labels: { table: orders, ran_on: replica }, above: 1, timeout: 60s }
+    only: c
+  - stop-background: { id: churn_two }
+    only: a
+  - <<: *same_rows
+    only: [a, c]

@@ -968,6 +968,10 @@ impl CpuBudget {
                 self.cayenne_compaction_merge_groups(),
             ),
             (
+                "cayenne_merges_for_other_instances",
+                self.cayenne_merges_for_other_instances(),
+            ),
+            (
                 "cayenne_upload_concurrency",
                 self.cayenne_upload_concurrency(),
             ),
@@ -2884,6 +2888,7 @@ mod tests {
                 ("max_concurrent_queries", 12),
                 ("cayenne_encode_permits", 1),
                 ("cayenne_compaction_merge_groups", 1),
+                ("cayenne_merges_for_other_instances", 1),
                 ("warm_tier_reader_threads", 16),
             ],
             "a pool that stops tracking `cores` belongs in this list, and any message \
@@ -3557,6 +3562,7 @@ mod tests {
             "cayenne_write_concurrency_ceiling",
             "cayenne_compaction_permits",
             "cayenne_compaction_merge_groups",
+            "cayenne_merges_for_other_instances",
             "cayenne_upload_concurrency",
             "cayenne_max_concurrent_file_scans",
             "metastore_pool_connections",

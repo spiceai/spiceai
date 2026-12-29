@@ -2738,9 +2738,10 @@ lose the head: its swap rides in the writer's next record.
 
 1. **Ask.** Each replica asks each dataset's writer for a merge every 5 seconds
    (`TakeMerge` on the internal `PublisherService`), and runs up to four at a
-   time, one for each six of its cores and at least one. Their inputs together
-   stay within the budget of one compaction pass. Each asks every writer again
-   after a merge of its own commits, and none while it merges.
+   time, one for each six of its cores and at least one. An ask says how many
+   bytes of files the instance can merge now, so that its merges together stay
+   within the budget of one compaction pass, and whether it can bake, so that it
+   runs one handed-out bake at a time. It asks again after each merge that commits.
 2. **Hand out.** The writer chooses inputs as for a merge of its own, or for its
    own [bake](#the-bake-on-another-instance) when one is due, claims
    them in memory, commits what it holds buffered, and then answers with the
@@ -2791,6 +2792,8 @@ all, protect the encoders and the memory of one process, so a merge that another
 instance runs is outside them. They commit in any order, except that a bake
 waits for the commits under way and holds back others until it has pruned. A
 dataset has one bake out at a time, since every bake takes the oldest snapshots.
+While merges that are out hold those, a due bake waits for them and no other
+merge goes out to an instance that can bake.
 
 Returned merges have places of their own in the writer's queue of commits, so
 merges that wait for storage never keep a staged batch waiting.

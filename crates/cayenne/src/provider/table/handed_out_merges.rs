@@ -55,55 +55,6 @@ const SLOWEST_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
 /// The longest a claim lasts, well within the orphan sweep's age floor.
 const LONGEST_CLAIM: Duration = Duration::from_mins(20);
 
-/// The merges this process runs for other instances.
-static RUNNING_MERGES: RunningMerges = RunningMerges {
-    bytes: parking_lot::Mutex::new(0),
-    ended: tokio::sync::Notify::const_new(),
-};
-
-/// Keeps the input bytes of merges that run at once within one pass budget, which
-/// bounds the encode memory that the pool does not account.
-struct RunningMerges {
-    bytes: parking_lot::Mutex<u64>,
-    ended: tokio::sync::Notify,
-}
-
-struct RunningMerge {
-    of: &'static RunningMerges,
-    bytes: u64,
-}
-
-impl RunningMerges {
-    /// Waits until a merge of `bytes` fits beside the running ones. One larger
-    /// than the budget runs alone, since the writer chose it within its own.
-    async fn admit(&'static self, bytes: u64, budget: Option<u64>) -> RunningMerge {
-        loop {
-            let ended = self.ended.notified();
-            tokio::pin!(ended);
-            ended.as_mut().enable();
-            {
-                let mut running = self.bytes.lock();
-                let together = running.saturating_add(bytes);
-                if *running == 0 || budget.is_none_or(|budget| together <= budget) {
-                    *running = together;
-                    return RunningMerge { of: self, bytes };
-                }
-            }
-            ended.await;
-        }
-    }
-}
-
-impl Drop for RunningMerge {
-    fn drop(&mut self) {
-        {
-            let mut running = self.of.bytes.lock();
-            *running = running.saturating_sub(self.bytes);
-        }
-        self.of.ended.notify_waiters();
-    }
-}
-
 /// What the writer did with a merge another instance returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeCommitOutcome {
@@ -146,6 +97,17 @@ fn kind_of(bake_prefix: Option<i64>) -> CompactionKind {
     } else {
         CompactionKind::ProtectedSubset
     }
+}
+
+/// How often one ask plans again when another took what its plan chose.
+const PLANS_PER_ASK: usize = 4;
+
+enum BakeChoice {
+    Due(ChosenMerge),
+    /// Merges that are out hold the oldest snapshots, so it waits for them, and
+    /// nothing else goes out before it.
+    Blocked,
+    NotDue,
 }
 
 /// The inputs of a merge the writer hands out, chosen and not yet claimed.
@@ -465,23 +427,23 @@ impl CayenneTableProvider {
 
     /// The bake that is due, chosen as the writer chooses its own, but without
     /// the snapshots other merges hold.
-    async fn choose_bake(&self) -> Option<ChosenMerge> {
+    async fn choose_bake(&self, max_bytes: Option<u64>) -> BakeChoice {
         // Over the ceiling the writer bakes at once.
-        if !self.bake_owed_now()
-            || self.deletion_index_over_memory_ceiling()
-            || !self.handed_out_merges.lock().writers.bake.is_empty()
+        if !self.bake_owed_now() || self.deletion_index_over_memory_ceiling() {
+            return BakeChoice::NotDue;
+        }
         {
-            return None;
+            let handed_out = self.handed_out_merges.lock();
+            if handed_out.holds_bake() || !handed_out.writers.bake.is_empty() {
+                return BakeChoice::NotDue;
+            }
         }
         // The writer's own bake claims no snapshot, but holds this lock alone.
         if self.compaction_lock.lock.try_read().is_err() {
-            return None;
+            return BakeChoice::NotDue;
         }
-        let claimed = self
-            .protected_merge_claims
-            .lock()
-            .view()
-            .for_another_instance();
+        let claimed = self.protected_merge_claims.lock().view();
+        let plan = Box::pin(self.plan_bake(Some((&claimed, max_bytes)), &mut false)).await;
         let BakePlan {
             selected,
             prefix_cutoff,
@@ -489,10 +451,12 @@ impl CayenneTableProvider {
             deletion_snapshot,
             input_bytes,
             ..
-        } = Box::pin(self.plan_bake(Some(&claimed), &mut false))
-            .await
-            .ok()?;
-        Some(ChosenMerge {
+        } = match plan {
+            Ok(plan) => plan,
+            Err(CompactionOutcome::DeclinedLockBusy) => return BakeChoice::Blocked,
+            Err(_) => return BakeChoice::NotDue,
+        };
+        BakeChoice::Due(ChosenMerge {
             inputs: selected,
             bytes: input_bytes,
             cutoff: fence_max_delete_seq,
@@ -501,7 +465,7 @@ impl CayenneTableProvider {
         })
     }
 
-    async fn choose_subset_merge(&self) -> Option<ChosenMerge> {
+    async fn choose_subset_merge(&self, max_bytes: Option<u64>) -> Option<ChosenMerge> {
         if self.protected_snapshots.load().len() < self.protected_merge_min_inputs() {
             return None;
         }
@@ -512,7 +476,7 @@ impl CayenneTableProvider {
             deletion_snapshot,
             ..
         } = self
-            .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::HandOut)
+            .plan_protected_snapshot_merge(usize::MAX, MergePlanPurpose::HandOut { max_bytes })
             .await
             .ok()?;
         Some(ChosenMerge {
@@ -558,24 +522,49 @@ impl CayenneTableProvider {
     }
 
     /// Chooses and claims the bake that is due, or else a merge.
-    async fn choose_merge(&self) -> Option<(ChosenMerge, ProtectedMergeClaimGuard)> {
-        if let Some(bake) = self.choose_bake().await
-            && let Some(claim) = self.claim_chosen(&bake)
-        {
-            return Some((bake, claim));
+    async fn choose_merge(
+        &self,
+        max_bytes: Option<u64>,
+        can_bake: bool,
+    ) -> Option<(ChosenMerge, ProtectedMergeClaimGuard)> {
+        for _ in 0..PLANS_PER_ASK {
+            let bake = if can_bake {
+                self.choose_bake(max_bytes).await
+            } else {
+                BakeChoice::NotDue
+            };
+            let chosen = match bake {
+                BakeChoice::Due(bake) => bake,
+                BakeChoice::Blocked => return None,
+                BakeChoice::NotDue => self.choose_subset_merge(max_bytes).await?,
+            };
+            if let Some(claim) = self.claim_chosen(&chosen) {
+                return Some((chosen, claim));
+            }
         }
-        let merge = self.choose_subset_merge().await?;
-        let claim = self.claim_chosen(&merge)?;
-        Some((merge, claim))
+        None
+    }
+
+    /// The most bytes of files that the merges this process runs for other
+    /// instances may read together: the budget of one pass, which bounds the
+    /// encode memory that the pool does not account.
+    #[must_use]
+    pub fn merge_budget_bytes(&self) -> Option<u64> {
+        self.protected_merge_input_budget_bytes()
     }
 
     /// Chooses and claims protected snapshots for an instance that asks for a
-    /// merge. `None` when no merge is due or this instance cannot hand one out.
+    /// merge and can read `max_bytes` for it. `None` when no merge that fits is due
+    /// or this instance cannot hand one out.
     ///
     /// # Errors
     ///
     /// The catalog's error, when what the merge needs is not committed.
-    pub async fn hand_out_merge(&self) -> Result<Option<HandedOutMerge>> {
+    pub async fn hand_out_merge(
+        &self,
+        max_bytes: Option<u64>,
+        can_bake: bool,
+    ) -> Result<Option<HandedOutMerge>> {
         let _running = MaintenanceTickRunning::enter(&self.maintenance_ticks_running);
         if !self.maintenance_still_admitted()
             || !self.table_writes.allows()
@@ -597,7 +586,7 @@ impl CayenneTableProvider {
             );
         }
         self.expire_handed_out_merges();
-        let Some((chosen, claim)) = self.choose_merge().await else {
+        let Some((chosen, claim)) = self.choose_merge(max_bytes, can_bake).await else {
             return Ok(None);
         };
         let ChosenMerge {
@@ -714,8 +703,9 @@ impl CayenneTableProvider {
 
     /// Merges the protected snapshots the dataset's writer handed out, into
     /// files no commit names yet, or into none when every row was deleted. `None`
-    /// when the dataset changed so that the merge could not commit. Nothing uploaded is deleted here: a merge that is sent may
-    /// commit at any time later, and the writer's orphan sweep takes the rest.
+    /// when the dataset changed so that the merge could not commit. Nothing uploaded
+    /// is deleted here: a merge that is sent may commit at any time later, and the
+    /// writer's orphan sweep takes the rest.
     ///
     /// # Errors
     ///
@@ -726,25 +716,13 @@ impl CayenneTableProvider {
     ) -> Result<Option<MergedSnapshot>> {
         // Leaves the rest of the writer's claim for the merge.
         let start_by = Instant::now() + self.merge_hand_out_interval().min(LONGEST_CLAIM / 2);
-        let bytes = merge
-            .inputs
-            .iter()
-            .flat_map(|input| &input.files)
-            .map(|file| file.size)
-            .sum();
-        let start = async {
-            let running = RUNNING_MERGES
-                .admit(bytes, self.protected_merge_input_budget_bytes())
-                .await;
-            let permit = crate::provider::compaction_budget().acquire_owned().await;
-            permit.ok().map(|permit| (running, permit))
-        };
-        let Ok(Some(started)) = tokio::time::timeout_at(start_by, start).await else {
+        let permit = crate::provider::compaction_budget().acquire_owned();
+        let Ok(Ok(permit)) = tokio::time::timeout_at(start_by, permit).await else {
             return Ok(None);
         };
         let table = self.clone_for_write();
         crate::provider::compaction::spawn_compaction(async move {
-            let _started = started;
+            let _permit = permit;
             let Some(_pass) = crate::provider::compaction::try_track_compaction_pass() else {
                 return Ok(None);
             };
@@ -797,12 +775,7 @@ impl CayenneTableProvider {
             .iter()
             .map(|input| (input.snapshot_id.clone(), input.threshold))
             .collect();
-        let input_bytes = merge
-            .inputs
-            .iter()
-            .flat_map(|input| &input.files)
-            .map(|file| file.size)
-            .sum();
+        let input_bytes = merge.input_bytes();
         let snapshot_id = &merge.id;
         let rewrite = if merge.bake {
             let ctx = self.create_compaction_session_context();

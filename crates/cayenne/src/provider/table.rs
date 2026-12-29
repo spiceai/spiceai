@@ -7074,9 +7074,9 @@ enum MergePlanPurpose {
     /// The write-driven task's check before it waits for `write_lock`. The merge
     /// it then runs plans again, so only that plan may retire the merge note.
     Check,
-    /// Another instance runs the merge, so the merges that run here leave it their
-    /// tiers and the whole pass budget.
-    HandOut,
+    /// Another instance runs the merge and can read `max_bytes` for it: the merges
+    /// that run here leave it their tiers and the whole pass budget.
+    HandOut { max_bytes: Option<u64> },
 }
 
 /// What a table refuses after a write that could not learn whether it
@@ -7323,6 +7323,11 @@ const COLD_TIER_BASE_BYTES: u64 = 4 * 1024 * 1024;
 /// GC (see [`Self::manifest_file_relative_path`]). That is the change that would
 /// make this path fast rather than merely bounded; it is out of scope here.
 const PROTECTED_MERGE_INPUT_BYTES_PER_POOL_BYTE: u64 = 4;
+
+/// The lower of two bounds, where `None` is none.
+fn least_bytes(one: Option<u64>, other: Option<u64>) -> Option<u64> {
+    one.into_iter().chain(other).min()
+}
 
 /// Per-pass merge-input budget for a pool of `pool_limit` (extracted for unit
 /// testing).
@@ -43775,7 +43780,7 @@ impl CayenneTableProvider {
             let snapshot_at_capture = self.get_current_snapshot_id();
             let protected = self.protected_snapshots.load_full();
             let mut in_flight = self.protected_merge_claims.lock().view();
-            if purpose == MergePlanPurpose::HandOut {
+            if matches!(purpose, MergePlanPurpose::HandOut { .. }) {
                 in_flight = in_flight.for_another_instance();
             }
             if protected.len() < 2 {
@@ -43878,7 +43883,10 @@ impl CayenneTableProvider {
 
         // Resolved before sizing: under a finite budget an unsizeable candidate must be
         // DROPPED, not counted as free (see the per-candidate arm below).
-        let max_pass_bytes = self.protected_merge_input_budget_bytes();
+        let mut max_pass_bytes = self.protected_merge_input_budget_bytes();
+        if let MergePlanPurpose::HandOut { max_bytes } = purpose {
+            max_pass_bytes = least_bytes(max_pass_bytes, max_bytes);
+        }
         let selection_budget_bytes = in_flight.remaining_budget(max_pass_bytes);
         let min_runs = self.context.compaction_trigger_protected_snapshots().max(2);
 
@@ -45310,11 +45318,14 @@ impl CayenneTableProvider {
     }
 
     /// Chooses the inputs of a seq-prefix bake, or says why none is due. With
-    /// `claimed`, the runs other merges hold, the prefix ends before the first of
-    /// them and within the budget they leave.
+    /// `hand_out`, for a bake another instance runs, the prefix ends before the
+    /// first run in the claims and within the bytes that instance can read.
     async fn plan_bake(
         &self,
-        claimed: Option<&super::protected_merge_claims::ProtectedMergeClaimsView>,
+        hand_out: Option<(
+            &super::protected_merge_claims::ProtectedMergeClaimsView,
+            Option<u64>,
+        )>,
         read_held_back: &mut bool,
     ) -> std::result::Result<BakePlan, CompactionOutcome> {
         let keep_recent = self.bake_keep_recent_snapshots();
@@ -45402,10 +45413,10 @@ impl CayenneTableProvider {
         // budget, and those sizes are reused for the encode fan-out below. On an
         // unbounded pool the encode sizing stays after the clean-prefix gate, so a
         // blocked bake pays no listings.
-        let max_pass_bytes = self.protected_merge_input_budget_bytes();
-        let budget_bytes = claimed.map_or(max_pass_bytes, |claimed| {
-            claimed.remaining_budget(max_pass_bytes)
-        });
+        let max_pass_bytes = least_bytes(
+            self.protected_merge_input_budget_bytes(),
+            hand_out.and_then(|(_, max_bytes)| max_bytes),
+        );
         let mut selected_input_bytes: u64 = 0;
         let mut selected_input_files: usize = 0;
         // Why the prefix stopped short, for the skip log below. A budget stop is
@@ -45413,7 +45424,7 @@ impl CayenneTableProvider {
         // masquerade as one.
         let mut stopped_early: Option<&'static str> = None;
         for id in candidate_ids {
-            if claimed.is_some_and(|claimed| claimed.is_claimed(id)) {
+            if hand_out.is_some_and(|(claimed, _)| claimed.is_claimed(id)) {
                 stopped_early = Some("claimed");
                 break;
             }
@@ -45448,7 +45459,7 @@ impl CayenneTableProvider {
                 break;
             };
             let next = selected_input_bytes.saturating_add(candidate_bytes);
-            if budget_bytes.is_some_and(|budget| next > budget) {
+            if max_pass_bytes.is_some_and(|budget| next > budget) {
                 // Stop here. `cutoff` has only accumulated over already-selected
                 // snapshots, so T matches the truncated set; the next tick bakes
                 // the rest.

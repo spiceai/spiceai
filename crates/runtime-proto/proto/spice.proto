@@ -700,6 +700,11 @@ message PublishRequest {
 message TakeMergeRequest {
     uint32 format = 1;
     string dataset = 2;
+    // The most bytes of files the instance that asks can merge now. Absent when
+    // nothing bounds them.
+    optional uint64 max_bytes = 3;
+    // Whether it can run a bake now.
+    bool can_bake = 4;
 }
 
 message TakeMergeReply {
@@ -708,6 +713,10 @@ message TakeMergeReply {
     // record). Absent when none is due or the instance asked does not write
     // the dataset.
     optional bytes merge = 2;
+    // The bytes of files the merge reads.
+    uint64 bytes = 3;
+    // Whether the merge is a bake.
+    bool bake = 4;
 }
 
 // What the publisher did with a change. Each outcome is definite; a failure
