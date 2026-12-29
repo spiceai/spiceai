@@ -512,8 +512,7 @@ async fn stream_ftp_data(
                 let _ = sender.send(Err(error)).await;
             }
             Download::Stopped => {
-                // Whatever the consumer was sent is already complete or no longer wanted.
-                drop(sender);
+                // Keep the response open until the transfer has been released.
                 match tokio::time::timeout(reply_timeout, client.abort(download)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {

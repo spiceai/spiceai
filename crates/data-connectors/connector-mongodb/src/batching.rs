@@ -93,13 +93,17 @@ where
             None if state.done => return None,
             None => state.stream.next().await?,
         };
-        let mut bytes = item_size(&first);
-        let mut chunk = vec![first];
         // `None` when the duration is too large to represent as a deadline, which
         // means the chunk never closes on time.
         let deadline = Instant::now().checked_add(limits.duration);
+        let mut bytes = item_size(&first);
+        let mut chunk = vec![first];
 
-        while !state.done && chunk.len() < limits.items && bytes < limits.bytes {
+        while !state.done
+            && chunk.len() < limits.items
+            && bytes < limits.bytes
+            && deadline.is_none_or(|deadline| Instant::now() < deadline)
+        {
             let next = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, state.stream.next()).await,
                 None => Ok(state.stream.next().await),

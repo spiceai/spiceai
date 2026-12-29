@@ -297,10 +297,16 @@ struct MailboxScan {
 }
 
 impl MailboxScan {
-    /// Fetch the matching messages page by page, passing each page's rows to
-    /// `emit` before the next page is fetched. Stops early once `emit` returns
-    /// `false`, which it does when the consumer has gone away.
-    fn run(&self, mut emit: impl FnMut(RecordBatch) -> bool) -> DataFusionResult<()> {
+    /// Fetch pages until the consumer closes or the scan has returned its row limit.
+    fn run(
+        &self,
+        is_closed: impl Fn() -> bool,
+        mut emit: impl FnMut(RecordBatch) -> bool,
+    ) -> DataFusionResult<()> {
+        let mut remaining = self.limit;
+        if remaining == Some(0) || is_closed() {
+            return Ok(());
+        }
         let mut session = self.provider.session.connect()?;
         let uids = self.candidate_uids(&mut session)?;
 
@@ -311,6 +317,9 @@ impl MailboxScan {
         };
 
         'chunks: for chunk in uids.chunks(chunk_len) {
+            if remaining == Some(0) || is_closed() {
+                break;
+            }
             let pages = if self.provider.fetch_content {
                 let sizes = message_sizes(&mut session, chunk)?;
                 content_pages(chunk, &sizes, MAX_PAGE_MESSAGES, MAX_PAGE_BYTES)
@@ -319,11 +328,23 @@ impl MailboxScan {
             };
 
             for page in pages {
-                let Some(batch) = self.fetch_page(&mut session, &page)? else {
-                    continue;
-                };
-                if !emit(batch) {
-                    break 'chunks;
+                let mut unread = page.as_slice();
+                while !unread.is_empty() {
+                    if remaining == Some(0) || is_closed() {
+                        break 'chunks;
+                    }
+                    let count = unread.len().min(remaining.unwrap_or(usize::MAX));
+                    let (requested, rest) = unread.split_at(count);
+                    unread = rest;
+                    // Messages can disappear after UID SEARCH. Count only the rows
+                    // returned so the next request can replace any missing rows.
+                    let Some(batch) = self.fetch_page(&mut session, requested)? else {
+                        continue;
+                    };
+                    remaining = remaining.map(|limit| limit.saturating_sub(batch.num_rows()));
+                    if !emit(batch) {
+                        break 'chunks;
+                    }
                 }
             }
         }
@@ -338,8 +359,7 @@ impl MailboxScan {
     /// Messages are addressed by UID: a concurrent `EXPUNGE` renumbers sequence
     /// numbers, so a set resolved up front could name different messages by the
     /// time a later page is fetched. UIDs never change. Ascending UID order is
-    /// also mailbox order, so the first `limit` UIDs are the first `limit`
-    /// messages.
+    /// also mailbox order.
     fn candidate_uids(&self, session: &mut MailboxSession) -> Result<Vec<u32>, Error> {
         let criteria = self.criteria.as_deref().unwrap_or(search::ALL_MESSAGES);
         let mut uids: Vec<u32> = session
@@ -348,18 +368,6 @@ impl MailboxScan {
             .into_iter()
             .collect();
         uids.sort_unstable();
-
-        // With filters, `limit` is deliberately ignored. Reporting the filters
-        // as `Inexact` leaves a filter above this scan, so some of the messages
-        // fetched will be discarded — capping the fetch at `limit` could then
-        // yield fewer rows than the query asked for while matching messages
-        // were left in the mailbox. The scan streams instead, so a satisfied
-        // limit above it stops the fetching early.
-        if self.criteria.is_none()
-            && let Some(limit) = self.limit
-        {
-            uids.truncate(limit);
-        }
 
         Ok(uids)
     }
@@ -419,7 +427,12 @@ impl PartitionStream for MailboxScan {
 
         // The `imap` client is synchronous, so the scan runs on a blocking
         // thread. A failed send means the stream was dropped, so it stops.
-        builder.spawn_blocking(move || scan.run(|batch| tx.blocking_send(Ok(batch)).is_ok()));
+        builder.spawn_blocking(move || {
+            scan.run(
+                || tx.is_closed(),
+                |batch| tx.blocking_send(Ok(batch)).is_ok(),
+            )
+        });
 
         builder.build()
     }
@@ -510,6 +523,9 @@ impl TableProvider for ImapTableProvider {
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let schema = self.schema();
+        // Inexact filters run again above the scan. A limit here could drop
+        // messages that those filters would keep.
+        let limit = if filters.is_empty() { limit } else { None };
         let mailbox_scan = MailboxScan {
             provider: self.clone(),
             schema: Arc::clone(&schema),
