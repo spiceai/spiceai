@@ -388,8 +388,8 @@ fn last_row_per_key(
 ///
 /// Answers on `prepared` once the commit is prepared, then waits: a message on `decision`
 /// commits it and reloads the reader, answering on `published`; a dropped sender means the
-/// table did not commit the write, so the window is rolled back. Runs on a blocking thread
-/// for the whole wait, because the prepared commit borrows the writer.
+/// table did not commit the write, so the window is rolled back. Runs on one thread for the
+/// whole wait, because the prepared commit borrows the writer.
 fn hold_window_commit(
     writer: &Mutex<tantivy::IndexWriter>,
     pending_null_key_doc: &parking_lot::Mutex<PendingNullKeyDoc>,
@@ -558,19 +558,24 @@ impl Index for FullTextDatabaseIndex {
         let writer = Arc::clone(&self.writer);
         let pending_null_key_doc = Arc::clone(&self.pending_null_key_doc);
         let reader = self.reader.clone();
-        // The prepared commit borrows the writer, so it stays on this blocking thread, holding
-        // the writer's lock, until the table commits the write or abandons it. That wait is the
-        // table's commit, which follows straight after this prepare.
-        tokio::task::spawn_blocking(move || {
-            hold_window_commit(
-                &writer,
-                &pending_null_key_doc,
-                &reader,
-                prepared_tx,
-                decision_rx,
-                published_tx,
-            );
-        });
+        // The prepared commit borrows the writer, so one thread holds it, with the writer's
+        // lock, until the table commits the write or abandons it. That thread is the index's
+        // own and not one of the runtime's blocking pool: the table's commit, which this wait
+        // is for, runs blocking work on that pool, and would wait for the thread held here.
+        let held = std::thread::Builder::new()
+            .name("full-text-publish".to_string())
+            .spawn(move || {
+                hold_window_commit(
+                    &writer,
+                    &pending_null_key_doc,
+                    &reader,
+                    prepared_tx,
+                    decision_rx,
+                    published_tx,
+                );
+            });
+        // A thread that cannot start drops its channels, which the wait below reports.
+        drop(held);
         match prepared_rx.await {
             Ok(Ok(())) => Ok(Some(Box::new(PreparedWindowCommit {
                 decision: decision_tx,
@@ -2840,6 +2845,42 @@ mod tests {
             .await
             .expect("on_write_complete after a publish must succeed");
         assert!(finds_apple(&index).await);
+    }
+
+    /// A prepared window waits for the table off the runtime's blocking pool, so the table's
+    /// own blocking work runs while the commit is held, even on a pool of one thread.
+    #[test]
+    fn test_a_prepared_window_does_not_hold_a_blocking_pool_thread() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let index = index_with_a_staged_window().await;
+            let prepared = index
+                .prepare_publish()
+                .await
+                .expect("prepare_publish failed")
+                .expect("an open window holds its entries back for the table");
+
+            // What a table does between the prepare and the publish: blocking file work.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::task::spawn_blocking(|| ()),
+            )
+            .await
+            .expect("the pool's one thread runs the table's work while the commit is held")
+            .expect("the blocking task");
+
+            prepared.publish().await.expect("publish failed");
+            assert!(finds_apple(&index).await);
+            index
+                .on_write_complete()
+                .await
+                .expect("on_write_complete after a publish must succeed");
+        });
     }
 
     /// A table that does not commit the write drops what it prepared. The window must be rolled
