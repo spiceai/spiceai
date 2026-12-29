@@ -511,6 +511,79 @@ mod tests {
         );
     }
 
+    /// A `multipart/mixed` message with one part for each `(headers, text)`.
+    fn mixed(parts: &[(&str, &str)]) -> Vec<u8> {
+        let mut raw = String::from("Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n");
+        for (headers, text) in parts {
+            raw.push_str("--b\r\n");
+            raw.push_str(headers);
+            raw.push_str("\r\n\r\n");
+            raw.push_str(text);
+            raw.push_str("\r\n");
+        }
+        raw.push_str("--b--\r\n");
+        raw.into_bytes()
+    }
+
+    const TEXT_ATTACHMENT: (&str, &str) = (
+        "Content-Type: text/plain\r\nContent-Disposition: attachment; filename=\"a.txt\"",
+        "attached file",
+    );
+
+    #[test]
+    fn extract_text_body_never_returns_a_text_attachment() {
+        let html = ("Content-Type: text/html", "<p>the body</p>");
+        let plain = ("Content-Type: text/plain", "the body");
+
+        assert_eq!(
+            extract_text_body(&mixed(&[html, TEXT_ATTACHMENT])).trim(),
+            "<p>the body</p>"
+        );
+        assert_eq!(
+            extract_text_body(&mixed(&[TEXT_ATTACHMENT, plain])).trim(),
+            "the body"
+        );
+        assert_eq!(
+            extract_text_body(&mixed(&[plain, TEXT_ATTACHMENT])).trim(),
+            "the body"
+        );
+        assert_eq!(extract_text_body(&mixed(&[TEXT_ATTACHMENT])), "");
+    }
+
+    #[test]
+    fn extract_text_body_skips_the_parts_of_an_attached_multipart() {
+        let attached = (
+            "Content-Type: multipart/mixed; boundary=\"c\"\r\nContent-Disposition: attachment",
+            "--c\r\nContent-Type: text/plain\r\n\r\nattached file\r\n--c--",
+        );
+        let html = ("Content-Type: text/html", "<p>the body</p>");
+        assert_eq!(
+            extract_text_body(&mixed(&[attached, html])).trim(),
+            "<p>the body</p>"
+        );
+    }
+
+    #[test]
+    fn extract_text_body_follows_rfc_2183_dispositions() {
+        let html = ("Content-Type: text/html", "<p>the body</p>");
+        let inline = (
+            "Content-Type: text/plain\r\nContent-Disposition: inline; filename=\"a.txt\"",
+            "inline text",
+        );
+        let unknown = (
+            "Content-Type: text/plain\r\nContent-Disposition: x-other",
+            "attached file",
+        );
+        assert_eq!(
+            extract_text_body(&mixed(&[html, inline])).trim(),
+            "inline text"
+        );
+        assert_eq!(
+            extract_text_body(&mixed(&[unknown, html])).trim(),
+            "<p>the body</p>"
+        );
+    }
+
     #[test]
     fn extract_text_body_handles_single_part_plain() {
         // A simple non-multipart message decodes to its body.
