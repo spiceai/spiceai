@@ -109,6 +109,9 @@ struct Shape {
     picks_two: bool,
     /// Maintains [`count_and_sum_spec`], current once the seed is written.
     aggregate: bool,
+    /// Its catalog uploads each record as an object of its own before the
+    /// head that names it, retrying a failed upload twice.
+    spills_records: bool,
 }
 
 /// `COUNT(*), SUM(v)` over the whole table.
@@ -218,7 +221,27 @@ impl Placed {
 
     /// As [`Self::seeded_with`], in `bucket`.
     async fn seeded_on(name: &'static str, shape: Shape, bucket: Arc<dyn ObjectStore>) -> Self {
-        let catalog = Self::open_catalog(&bucket).await;
+        let catalog = if shape.spills_records {
+            ObjectNativeCatalog::open_or_create_at_with_config(
+                Arc::clone(&bucket),
+                ObjectStorePath::from(CATALOG_PREFIX),
+                LOCATION,
+                crate::metastore::object_native::NativeCatalogConfig {
+                    log: object_store_occ::headlog::HeadLogConfig {
+                        spill_above_bytes: 256,
+                        newest_payload_max_bytes: 0,
+                        ..object_store_occ::headlog::HeadLogConfig::default()
+                    },
+                    publish_attempts: 2,
+                    retry_delay: Duration::from_millis(10),
+                    ..crate::metastore::object_native::NativeCatalogConfig::default()
+                },
+            )
+            .await
+            .expect("open the object-native catalog")
+        } else {
+            Self::open_catalog(&bucket).await
+        };
         catalog.init().await.expect("init the catalog");
         let data_url = format!(
             "s3://bucket/{}/{}/data",
@@ -2736,6 +2759,7 @@ async fn datalake_move_with_a_late_write(name: &'static str, late: LateWrite) {
             inline: matches!(late, LateWrite::Inline),
             picks_two: false,
             aggregate: false,
+            spills_records: false,
         },
     )
     .await;
@@ -2828,6 +2852,7 @@ async fn a_move_to_the_datalake_lands_over_a_protected_snapshot_it_read() {
             inline: false,
             picks_two: false,
             aggregate: false,
+            spills_records: false,
         },
     )
     .await;
@@ -5078,5 +5103,242 @@ async fn a_keyed_pass_in_a_deferred_scope_leaves_the_scopes_change_awaited() {
         commits,
         (0, 1),
         "(commits before the acknowledgement, commits once it returned)"
+    );
+}
+
+/// Run `UPDATE <provider> SET v = v + 1` over every row, answering the counts it
+/// reports or its error's text.
+async fn increment_every_row(
+    provider: &CayenneTableProvider,
+) -> std::result::Result<Vec<u64>, String> {
+    let ctx = SessionContext::new();
+    let plan = provider
+        .update(
+            &ctx.state(),
+            vec![(
+                "v".to_string(),
+                datafusion::prelude::col("v") + datafusion::prelude::lit(1_i64),
+            )],
+            Vec::new(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    collect(plan, ctx.task_ctx())
+        .await
+        .map(|batches| reported_counts(&batches))
+        .map_err(|error| error.to_string())
+}
+
+/// A held UPDATE that runs while a keyed table's pass waits to join a commit
+/// applies once: every row gains exactly 1, now and after a reopen, and the
+/// table serves without a reload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_update_beside_a_keyed_pass_waiting_to_join_applies_once() {
+    let placed = picks_two("held_update_beside_joining_pass").await;
+    let provider = &placed.provider;
+    let before = last_commit(provider).await;
+    let (committed, update) = pass_with_a_joining_record(provider, JOINS_UNTIL_CARRIED, |writer| {
+        Box::pin(async move { increment_every_row(&writer).await })
+    })
+    .await;
+    assert!(committed, "the pass committed");
+    assert_eq!(
+        last_commit(provider).await - before,
+        1,
+        "one commit carried the pass and the UPDATE"
+    );
+    let seeded = SEEDED_WRITES * ROWS_PER_WRITE;
+    assert_eq!(
+        update,
+        Ok(vec![u64::try_from(seeded).expect("fits")]),
+        "the UPDATE matched every row"
+    );
+    let expected: Vec<(i64, i64)> = rows_in(0..seeded)
+        .into_iter()
+        .map(|(id, v)| (id, v + 1))
+        .collect();
+    assert!(
+        provider.ensure_publication_outcome_known().is_ok(),
+        "the table serves without a reload"
+    );
+    assert_eq!(
+        sorted_rows(provider).await,
+        expected,
+        "the UPDATE applied once"
+    );
+    assert_eq!(
+        sorted_rows(&placed.reopen().await).await,
+        expected,
+        "and so it is in the store"
+    );
+}
+
+/// A held UPDATE whose legs ran while a keyed table's pass waited to join a
+/// commit applies once after that pass's own commit is known not to have
+/// landed and its record is taken back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_update_applies_once_after_a_joining_pass_is_taken_back() {
+    use crate::provider::update_exec::BEFORE_HELD_COMMIT;
+    use object_store_sim::Op;
+    use object_store_sim::fault::FaultStore;
+
+    let faults = Arc::new(FaultStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
+    ));
+    let placed = Placed::seeded_on(
+        "held_update_after_pass_taken_back",
+        Shape {
+            picks_two: true,
+            spills_records: true,
+            ..Shape::default()
+        },
+        Arc::clone(&faults) as Arc<dyn ObjectStore>,
+    )
+    .await;
+    let provider = &placed.provider;
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the seed's maintenance");
+    *provider.test_in_place_commit_joins_for.lock() = Some(Duration::from_millis(500));
+
+    let (pass_done_tx, pass_done_rx) = tokio::sync::watch::channel(false);
+    let hold = {
+        let faults = Arc::clone(&faults);
+        let mut pass_done = pass_done_rx.clone();
+        Box::pin(async move {
+            for op in [Op::Create, Op::Put] {
+                faults.fail_while(op, |path: &ObjectStorePath| {
+                    path.as_ref().contains("/records/")
+                });
+            }
+            tokio::time::timeout(Duration::from_secs(60), pass_done.wait_for(|done| *done))
+                .await
+                .expect("the pass ends")
+                .expect("the pass reports its end");
+            faults.clear_rules();
+        }) as futures::future::BoxFuture<'static, ()>
+    };
+    BEFORE_HELD_COMMIT
+        .lock()
+        .insert(placed.name.to_string(), vec![hold]);
+
+    let writer = provider.clone_for_write();
+    let update = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !native(&writer).test_joining(writer.table_id()).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the pass leaves its record to join");
+        increment_every_row(&writer).await
+    });
+    let racer = provider.clone_for_write();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            drop(racer.admit_write().expect("a write beside the pass"));
+        })
+    }));
+    let default_target = small_files_are_due(provider).await;
+    let pass = provider.compact_current_snapshot_small_files().await;
+    provider
+        .context
+        .set_compaction_picker(1_000, default_target);
+    pass_done_tx
+        .send(true)
+        .expect("the UPDATE waits on the pass");
+    let update = update.await.expect("the UPDATE task");
+    BEFORE_HELD_COMMIT.lock().remove(placed.name);
+    assert!(
+        pass.is_err(),
+        "precondition: the pass's commit did not land"
+    );
+
+    let seeded = SEEDED_WRITES * ROWS_PER_WRITE;
+    let expected: Vec<(i64, i64)> = rows_in(0..seeded)
+        .into_iter()
+        .map(|(id, v)| (id, v + 1))
+        .collect();
+    assert_eq!(
+        update,
+        Ok(vec![u64::try_from(seeded).expect("fits")]),
+        "the UPDATE matched every row"
+    );
+    assert!(
+        provider.ensure_publication_outcome_known().is_ok(),
+        "the table serves without a reload"
+    );
+    assert_eq!(
+        sorted_rows(provider).await,
+        expected,
+        "the UPDATE applied once"
+    );
+    assert_eq!(
+        sorted_rows(&placed.reopen().await).await,
+        expected,
+        "and so it is in the store"
+    );
+}
+
+/// A keyed table's pass whose own commit is known not to have landed, with no
+/// write beside it, is taken back: the table reads its seed, now and after a
+/// reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joining_pass_taken_back_alone_leaves_the_seed() {
+    use object_store_sim::Op;
+    use object_store_sim::fault::FaultStore;
+
+    let faults = Arc::new(FaultStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
+    ));
+    let placed = Placed::seeded_on(
+        "pass_taken_back_alone",
+        Shape {
+            picks_two: true,
+            spills_records: true,
+            ..Shape::default()
+        },
+        Arc::clone(&faults) as Arc<dyn ObjectStore>,
+    )
+    .await;
+    let provider = &placed.provider;
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the seed's maintenance");
+    *provider.test_in_place_commit_joins_for.lock() = Some(Duration::from_millis(500));
+    let racer = provider.clone_for_write();
+    let arm = Arc::clone(&faults);
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            drop(racer.admit_write().expect("a write beside the pass"));
+            for op in [Op::Create, Op::Put] {
+                arm.fail_while(op, |path: &ObjectStorePath| {
+                    path.as_ref().contains("/records/")
+                });
+            }
+        })
+    }));
+    let default_target = small_files_are_due(provider).await;
+    let pass = provider.compact_current_snapshot_small_files().await;
+    provider
+        .context
+        .set_compaction_picker(1_000, default_target);
+    faults.clear_rules();
+    assert!(
+        pass.is_err(),
+        "precondition: the pass's commit did not land"
+    );
+    let seeded = SEEDED_WRITES * ROWS_PER_WRITE;
+    assert!(
+        provider.ensure_publication_outcome_known().is_ok(),
+        "the table serves without a reload"
+    );
+    assert_eq!(sorted_rows(provider).await, rows_in(0..seeded), "the seed");
+    assert_eq!(
+        sorted_rows(&placed.reopen().await).await,
+        rows_in(0..seeded),
+        "and so it is in the store"
     );
 }
