@@ -384,6 +384,14 @@ fn last_row_per_key(
         .collect()
 }
 
+/// The error of a write whose entries the index could not prepare because the thread
+/// that holds them until the table commits could not be started.
+fn publish_thread_not_started(source: &std::io::Error) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "The full-text index could not start the thread that prepares the write's entries: {source}"
+    ))
+}
+
 /// Prepares the open window's commit and holds it until the table decides.
 ///
 /// Answers on `prepared` once the commit is prepared, then waits: a message on `decision`
@@ -574,8 +582,9 @@ impl Index for FullTextDatabaseIndex {
                     published_tx,
                 );
             });
-        // A thread that cannot start drops its channels, which the wait below reports.
-        drop(held);
+        if let Err(source) = held {
+            return Err(publish_thread_not_started(&source));
+        }
         match prepared_rx.await {
             Ok(Ok(())) => Ok(Some(Box::new(PreparedWindowCommit {
                 decision: decision_tx,
@@ -2820,6 +2829,16 @@ mod tests {
 
     /// The table's flip publishes a window's entries: hidden while the table commits, searchable
     /// once the flip publishes them, before the sink's `on_write_complete` runs.
+    /// A thread the operating system refuses is reported with its reason.
+    #[test]
+    fn a_publication_thread_that_cannot_start_is_reported_with_its_cause() {
+        let refused = std::io::Error::other("Resource temporarily unavailable (os error 35)");
+        assert_eq!(
+            publish_thread_not_started(&refused).to_string(),
+            "Execution error: The full-text index could not start the thread that prepares the write's entries: Resource temporarily unavailable (os error 35)"
+        );
+    }
+
     #[tokio::test]
     async fn test_prepared_window_is_searchable_once_published() {
         let index = index_with_a_staged_window().await;
