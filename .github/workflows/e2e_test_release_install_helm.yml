@@ -217,12 +217,14 @@ jobs:
       # Install Spice using Helm (from local chart)
       - name: Install Spice with Helm (local chart)
         if: steps.chart-version.outputs.source == 'local'
+        env:
+          IMAGE_TAG: ${{ steps.chart-version.outputs.image_tag }}
         run: |
-          helm install spice-test ./deploy/chart/${{ env.CHART_FILE }} \
+          helm install spice-test "./deploy/chart/${CHART_FILE}" \
             --namespace spice-system \
             --create-namespace \
             --set image.repository=ghcr.io/spiceai/spiceai \
-            --set image.tag=${{ steps.chart-version.outputs.image_tag }} \
+            --set image.tag="$IMAGE_TAG" \
             --set replicaCount=1 \
             --set service.type=ClusterIP \
             --wait \
@@ -231,6 +233,8 @@ jobs:
       # Install Spice using Helm (from GitHub release)
       - name: Install Spice with Helm (GitHub release)
         if: steps.chart-version.outputs.source == 'github-release'
+        env:
+          IMAGE_TAG: ${{ steps.chart-version.outputs.image_tag }}
         run: |
           # For released versions, we would use the Helm repository
           # For now, package the local chart and override the image tag
@@ -243,7 +247,7 @@ jobs:
             --namespace spice-system \
             --create-namespace \
             --set image.repository=ghcr.io/spiceai/spiceai \
-            --set image.tag=${{ steps.chart-version.outputs.image_tag }} \
+            --set image.tag="$IMAGE_TAG" \
             --set replicaCount=1 \
             --set service.type=ClusterIP \
             --wait \
@@ -380,6 +384,8 @@ jobs:
 
       # Test Helm upgrade (verify chart can be upgraded)
       - name: Test Helm upgrade
+        env:
+          IMAGE_TAG: ${{ steps.chart-version.outputs.version }}
         run: |
           echo "Testing Helm upgrade..."
 
@@ -387,7 +393,7 @@ jobs:
           helm upgrade spice-test ./deploy/chart \
             --namespace spice-system \
             --set image.repository=ghcr.io/spiceai/spiceai \
-            --set image.tag=${{ steps.chart-version.outputs.version }} \
+            --set image.tag="$IMAGE_TAG" \
             --set replicaCount=1 \
             --set service.type=ClusterIP \
             --wait \
