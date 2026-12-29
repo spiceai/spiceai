@@ -68,6 +68,13 @@ Docker must be running. The `aws` CLI is needed for object-store sources, and
 fetch the DuckDB release they use into `~/.cache/spicescript/` (see
 **DuckDB releases** below).
 
+Every container a script starts, a source's or an executor's, runs from an
+image pinned in `test/container_images.json`: it is pulled and run as
+`registry/repository:tag@sha256:<digest>`, with the digest recorded for that
+tag, so a tag that moves cannot change what a run starts. An image the file
+does not pin is refused before Docker is asked for it, here as in CI; record
+one with `.github/scripts/pin_container_images.py --write <image>`.
+
 Under a rootless Docker daemon, every running container holds one kernel key
 charged to the daemon's uid. That uid's quota (`kernel.keys.maxkeys` and
 `kernel.keys.maxbytes`, 200 keys and 20000 bytes by default) is shared with
@@ -106,7 +113,7 @@ this run's other combinations have reserved does not count toward that.
 | `--keep` | Leave source containers running after the run, for debugging. |
 | `--spice-cli PATH` | The `spice` CLI that `spice` steps run. |
 | `--record-failures` | Rewrite each run script's entries in its directory's `recordings/expected-failures.json` with the failures this run saw (see [Expected failures](#expected-failures)). |
-| `--duckdb-version VERSION` | The DuckDB release `duckdb` and `ducklake` sources use when their spec names no `version` (also `SPICESCRIPT_DUCKDB_VERSION`); defaults to the newest in `test/duckdb_versions.json`. `--record-failures` refuses any other, since the ledger is recorded at the default. |
+| `--duckdb-version VERSION` | The DuckDB release `duckdb` and `ducklake` sources use when their spec names no `version` (also `SPICESCRIPT_DUCKDB_VERSION`); defaults to the newest in `test/duckdb_versions.json`. A release that file lists under `below_minimum` is refused. `--record-failures` refuses any other, since the ledger is recorded at the default. |
 | `--require-all-env` | Fail the run when a selected script is not run because a variable its `requires-env` names is unset. Without it such a script is listed as not run (in the output and under `not_run` in `--results`), never counted as passed, and does not change the exit status. For CI jobs meant to hold every credential. |
 | `--check` | Parse every script, including its corpora, and stop. Also fails on an `avoid:` whose defect no longer fails anywhere. |
 
@@ -257,7 +264,18 @@ release as a combination of its own), else `--duckdb-version`, else the
 newest release `test/duckdb_versions.json` lists. `spiced` loads one DuckDB
 library, so the `duckdb` and `ducklake` sources of one run must resolve to
 the same release; the runner refuses the run before starting any source
-otherwise. The CLI and library are downloaded once into `~/.cache/spicescript/duckdb-<version>/`;
+otherwise. The CLI and library are downloaded once into `~/.cache/spicescript/duckdb-<version>/`.
+Each archive is checked against the SHA-256 `test/duckdb_versions.json` records for it
+(`cli_sha256` and `sha256`, by platform) before anything is unpacked from it, and is kept
+beside what was taken from it; a later run hashes the kept archive again and takes the
+file from it afresh, so a file or archive changed in the cache between runs is never run.
+That does not cover a change made while a run is using the file: another job on the same
+host, as the same user, can still replace it then. A release or platform with no recorded
+checksum is refused. A release older than the minimum Spice accepts, which a script starts
+only to show that Spice refuses it, is recorded under `below_minimum` in the same file: it
+is checked the same way, and only a source that names it starts it (`--duckdb-version`
+refuses it). Download and unpack directories that a killed run left behind are
+removed once they are older than four times the longest a download may take.
 `SPICESCRIPT_DUCKDB_CLI` (`duckdb` sources), `SPICESCRIPT_DUCKLAKE_DUCKDB`
 (`ducklake` sources) and `SPICESCRIPT_DUCKDB_LIBRARY` name local builds
 instead.
@@ -373,6 +391,7 @@ the connection fail, as it would posting to `spiced` directly.
 | `upgrade: {}` | Like `restart`, but starts the binary under test (see [Upgrades](#upgrades)). |
 | `downgrade: {}` | Like `restart`, but starts the binary the instance started on, the release `from:` or `--from` names: a rollback after an `upgrade`. |
 | `wait-ready: { timeout }` | Wait for `/v1/ready`. |
+| `pause-spiced: {}`, `resume-spiced: {}` | Freeze `spiced` where it is (SIGSTOP, or `docker pause` for a container), as a long pause in the process would: it keeps its connections, locks and leases and does nothing until `resume-spiced`. A `stop` lets a paused `spiced` go first; `kill-spiced` kills it where it stopped. `pause-spiced: { while-locked: <path>, timeout }` freezes it at a moment a matching file is locked, by pausing and resuming until an outside lock attempt is refused (2 minutes by default); `while-unlocked: <path>` at a moment none is. The path is absolute and `*` matches within one component. The attempt cannot see who holds the lock, only that it stays held for half a second, so name a file no other process locks for that long. In a cluster this pauses the scheduler. |
 | `edit-spicepod: <patch>` | Rewrite the running instance's spicepod (for `--pods-watcher-enabled`). |
 | `start-source`, `stop-source`, `pause-source`, `unpause-source: <name>` | Control a source container; it keeps its host port across a stop. On a `rustfs` source with `latency:`, a stop and start take its proxy with it, configured again; a pause freezes the store alone, so connections through the proxy open and get no answer. Each may also be a `load` fault. |
 | `partition-source`, `heal-source: <name>` | Partition or restore a `partitionable` source's connector path; see the MySQL source description above. |
@@ -384,7 +403,7 @@ the connection fail, as it would posting to `spiced` directly.
 | `dbgen: { scale, into: [<source>…] }` | Load TPC-H, generated with the `duckdb` CLI and cached. |
 | `query: <sql>` | Run SQL over Flight and check the answer (see Checking answers). |
 | `spice-exec: <sql>` | Run a statement through `/v1/sql` (accepts `BEGIN; …; COMMIT;`); `expect-error`. `times: n` runs it n times in a row, `${i}` in it the run's number from 1, and prints the [latency](#latency). |
-| `flight-put: { dataset, rows \| from-source }` | Write rows with Flight `DoPut`; `times: n` repeats it. |
+| `flight-put: { dataset, rows \| from-source }` | Write rows with Flight `DoPut`; `times: n` repeats it. `dataset` takes placeholders, for a catalog's table (`ice.${sources.ice.namespace}.t`). |
 | `flight-exec: <sql>` | Flight SQL `ExecuteUpdate`; `count: n` affected rows. `times: n` as for `spice-exec`, with `count` checked on each run. |
 | `http: { path, method, query, headers, body, body-hex, api-key }` | One request; `query:` maps URL parameters, which are encoded and appended to `path`. `body-hex:` gives a body that is not text (protobuf, for one) as hexadecimal digits, two per byte, with white space allowed between them; it is sent as it is, with no placeholder expanded, in place of `body:`. `expect: { status, headers, headers-match, lacks-headers, body-contains, body-matches, body-lacks, body-hex, json }`; an expected header holds when a value of it contains the text given (placeholders expanded), so `''` requires only that it is sent; `headers-match: { <name>: <pattern> }` requires a value matching the pattern (`'^1$'` for an exact value); `body-hex` requires the body to be exactly the bytes given, as hexadecimal digits like the request's `body-hex`, for a body that is not text: the other body checks read a byte that is not text as U+FFFD, whichever byte it is. The body is the response's content, so a response sent with `Content-Encoding: gzip` is checked as the bytes it inflates to; `json` checks the body as JSON (see [JSON responses](#json-responses)). `expect: { refused: true }` requires that nothing accepts the connection. `capture: { <name>: <JSON Pointer> }` keeps one value of the JSON body, once the expectations hold, for later steps to use as `${captured.<name>}` in a path, query, header or body: `capture: { id: /queries/0/query_id }`, then `path: '/v1/queries/${captured.id}/cancel'`. `background: <id>` sends the request once and goes on without waiting for the response, so later steps can act while it is outstanding (kill the instance it waits on, for one); `stop-background: <id>` then waits for the response (up to 10 min) and checks `expect` (no `eventually`, `consistently`, `refused` or `capture`). |
 | `spice: [args…]` | Run the `spice` CLI against the instance, in the instance's directory (so `spice dataset configure` edits its `spicepod.yaml`); `input` is written to its standard input, for an interactive command's prompts; `output-contains`, `expect-error`. A spicepod the command changes becomes that of the tier the step reaches (the upstream's, or the sidecar's on `on: sidecar`), so a later `start` or `restart` keeps the change. |
@@ -498,26 +517,48 @@ steps:
 ```
 
 `from:` names the release a script's instances start on, as `X.Y.Z` or `X.Y.x`,
-the newest published X.Y release on GitHub with a `spiced` build for this host.
-Before running, spicescript lists the releases once (with `GITHUB_TOKEN` or
-`GH_TOKEN` if set, for the API's rate limit) and caches the list for an hour in
-`~/.cache/spicescript/releases.json`, which records what each `X.Y.x` resolved
-to and when; if GitHub can't be reached, an older cached list is used with a
-warning. It then downloads each release the selected runs need
-(`spiced_<os>_<arch>.tar.gz` from the GitHub release) once into
-`~/.cache/spicescript/spiced-<version>/` and checks its `--version`. The output
-names the release behind each `from:`, and each run the release it starts on:
+the newest X.Y release with a `spiced` build for this host that
+[`.github/release-digests.json`](../../.github/release-digests.json) records.
+That file holds the digest of each recorded release's `spiced` archives; only a
+reviewed trunk change edits it, and `publish_release.yml` opens that change when
+it publishes a release. spicescript downloads each release the selected runs
+need (`spiced_<os>_<arch>.tar.gz` from the GitHub release) once into
+`~/.cache/spicescript/verified/v<version>/`, and runs it only once the archive
+is verified:
+
+- the archive must match the digest the file records;
+- a release that publishes `SHA256SUMS` must also be listed in it with the same
+  digest, and `SHA256SUMS` and the archive must each carry a build attestation
+  from `build_release.yml` on a release branch, for the commit the tag names
+  (`gh attestation verify`, so the GitHub CLI must be installed);
+- off trunk, outside a job with the full CI roles, an exact release the file
+  does not record may run on its `SHA256SUMS` and those attestations alone. A
+  GitHub Actions run on trunk, or with `CI_ROLE_FULL=true`, refuses it.
+
+A cached archive is verified again each time, and `spiced` is unpacked from it
+into a new directory of the run's own under `RUNNER_TEMP` (or the system
+temporary directory), with a random name that only this run creates, readable
+by its user alone. spicescript trusts the path to that temporary directory as
+it trusts the checkout, so `RUNNER_TEMP` and `TMPDIR` must not be on a path
+where other users can rename entries. The directory is removed when the run
+ends, on SIGINT or SIGTERM too. A second signal exits at once, or within 2
+seconds when a directory is being removed at that moment; if the removal has
+not finished by then, part of the directory can remain. A run killed outright
+(SIGKILL) always leaves it behind. An older cache,
+`~/.cache/spicescript/spiced-<version>/`, is never used. The binary's
+`--version` is checked too. The output names the release behind each `from:`,
+and each run the release it starts on:
 
 ```
-from 2.3.x: v2.3.3 (newest published), ~/.cache/spicescript/spiced-2.3.3/spiced
-from 2.4.x: v2.4.0 (newest published), ~/.cache/spicescript/spiced-2.4.0/spiced
+from 2.3.x: v2.3.4 (newest recorded), $RUNNER_TEMP/spicescript-<random>/spiced-2.3.4/spiced
+from 2.4.x: v2.4.3 (newest recorded), $RUNNER_TEMP/spicescript-<random>/spiced-2.4.3/spiced
 == orders-upgrade[from=2.3.x]: …
-   from   v2.3.3 (2.3.x)
+   from   v2.3.4 (2.3.x)
 ```
 
 Executors start on the release too, and `upgrade` moves the scheduler and
-executors to the binary under test. Because `X.Y.x` follows the releases, a
-new patch release changes what the same commit upgrades from.
+executors to the binary under test. Because `X.Y.x` follows the recorded
+releases, recording a new patch release changes what the same commit upgrades from.
 
 - Without `from:`, instances start on the binary under test and `upgrade` is a
   restart. A `from:` on a script with no `upgrade` step is rejected.
@@ -846,7 +887,7 @@ selects their key (default `id`); replace mode clears the existing collection,
 topic or table first. `${sources.src.from_prefix}t${sources.src.from_suffix}`
 selects a table for any of these built-in kinds, including across a matrix.
 Their `source-exec` and `source-query` steps run container shell commands.
-`version` overrides the image tag.
+`version` overrides the image tag, which must be pinned in `test/container_images.json`.
 
 The mirror statement commits before target application. A target failure fails
 the step and reports that the mirror has committed; there is no cross-source

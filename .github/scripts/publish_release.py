@@ -1,6 +1,6 @@
 """Publish a release from the artifacts of its build_release run.
 
-Used by publish_release.yml:
+Used by publish_release.yml and spiced_docker.yml:
 
   find-build  Prints the id of the latest successful release build of a
               version, dispatched on a branch at its head or at another
@@ -9,12 +9,20 @@ Used by publish_release.yml:
               to the tag's draft release (created when there is none), checks
               every asset against its sha256, and publishes the release at the
               built commit, which creates the tag there.
+  upload      Does what publish does, except that the release stays a draft.
+              Prints the `gh release edit` command that publishes it.
+  verify      Checks that a person published the release as that command
+              does: not a draft, the right pre-release flag and latest
+              release, the tag at the built commit, and exactly the assets of
+              the build. It changes nothing.
   is-latest   Writes whether the tag's published release is the latest
               release, by is_latest, from the releases as they are when it
               runs. Image push jobs ask it right before they move a `latest`
               tag, so a re-run after a newer release never moves it back.
 
-The tag is created only by publishing.
+The tag is created only by publishing. publish_release.yml does not publish:
+the job token gets HTTP 403 when it publishes, so a person runs the command
+that upload prints.
 A published release is never changed. An asset that already exists is accepted
 only when its sha256 matches, so re-running a failed job resumes the upload.
 """
@@ -24,6 +32,7 @@ import hashlib
 import os
 import re
 import sys
+from dataclasses import dataclass
 
 import requests
 
@@ -183,16 +192,24 @@ def require_tag_free_or_at(api, repo, tag, sha):
         )
 
 
+def manifest_digests(sums_path):
+    """{asset name: sha256} of a release of this build: every file sums_path lists, and the manifest itself."""
+    sums = read_sums(sums_path)
+    if SUMS_ASSET in sums:
+        raise PublishError(f"{sums_path} lists {SUMS_ASSET}, its own asset name")
+    return {**sums, SUMS_ASSET: sha256_file(sums_path)}
+
+
 def release_files(directory, sums_path):
     """{asset name: (path, sha256)} for every file sums_path lists, and for the manifest itself.
 
     Every listed file must be in directory with the sha256 the manifest records.
     """
-    sums = read_sums(sums_path)
-    if SUMS_ASSET in sums:
-        raise PublishError(f"{sums_path} lists {SUMS_ASSET}, its own asset name")
     files = {}
-    for name, sha in sums.items():
+    for name, sha in manifest_digests(sums_path).items():
+        if name == SUMS_ASSET:
+            files[name] = (sums_path, sha)
+            continue
         path = os.path.join(directory, name)
         if not os.path.isfile(path):
             raise PublishError(f"{name} is listed in {sums_path} but was not downloaded")
@@ -200,7 +217,6 @@ def release_files(directory, sums_path):
         if actual != sha:
             raise PublishError(f"{name} has sha256 {actual}, but the build recorded {sha}")
         files[name] = (path, sha)
-    files[SUMS_ASSET] = (sums_path, sha256_file(sums_path))
     return files
 
 
@@ -317,11 +333,11 @@ def release_is_latest(api, repo, tag):
     return latest_among(releases, tag, release["prerelease"])
 
 
-def publish(api, repo, tag, sha, files, notes, prerelease):
-    """Attach `files` ({name: (path, sha256)}) to the tag's release and publish it at sha.
+def upload_release(api, repo, tag, sha, files, notes, prerelease):
+    """Attach `files` ({name: (path, sha256)}) to the tag's release, creating a draft when there is none.
 
-    Publishing the draft creates the tag. Returns whether the release was made
-    the latest release.
+    Checks every asset against its sha256. A draft stays a draft. Returns the
+    release as found or created.
     """
     release = find_release(api, repo, tag)
     title, body = title_and_body(truncate_body(notes, repo, tag), tag)
@@ -386,6 +402,28 @@ def publish(api, repo, tag, sha, files, notes, prerelease):
         if tag_commit(api, repo, tag) != sha:
             raise PublishError(f"Release {tag} is already published, but not at the built commit {sha}.")
         print(f"Release {tag} is already published with every asset of this build.")
+    return release
+
+
+def missing_text(release, notes, repo, tag):
+    """The title and notes a draft lacks, from the checked-in notes. A draft written during the endgame keeps its own."""
+    title, body = title_and_body(truncate_body(notes, repo, tag), tag)
+    update = {}
+    if not (release.get("body") or "").strip():
+        update["body"] = body
+    if not (release.get("name") or "").strip():
+        update["name"] = title
+    return update
+
+
+def publish(api, repo, tag, sha, files, notes, prerelease):
+    """Attach `files` to the tag's release and publish it at sha.
+
+    Publishing the draft creates the tag. Returns whether the release was made
+    the latest release.
+    """
+    release = upload_release(api, repo, tag, sha, files, notes, prerelease)
+    if not release["draft"]:
         return is_latest(api, repo, tag, release["prerelease"])
 
     latest = is_latest(api, repo, tag, prerelease)
@@ -397,18 +435,105 @@ def publish(api, repo, tag, sha, files, notes, prerelease):
         "target_commitish": sha,
         "prerelease": prerelease,
         "make_latest": "true" if latest else "false",
+        **missing_text(release, notes, repo, tag),
     }
-    # A draft written during the endgame keeps its own title and notes.
-    if not (release.get("body") or "").strip():
-        update["body"] = body
-    if not (release.get("name") or "").strip():
-        update["name"] = title
     api.patch(f"repos/{repo}/releases/{release['id']}", update)
 
     created = tag_commit(api, repo, tag)
     if created != sha:
         raise PublishError(f"Published release {tag}, but the tag points at {created}, not at the built commit {sha}.")
     print(f"Published release {tag} at {sha} (pre-release: {prerelease}, latest: {latest})")
+    return latest
+
+
+def flag(value):
+    return "true" if value else "false"
+
+
+@dataclass(frozen=True)
+class ReleaseEdit:
+    """The `gh release edit` command that publishes a draft release at the built commit."""
+
+    repo: str
+    tag: str
+    sha: str
+    prerelease: bool
+    latest: bool
+
+    def command(self):
+        return (
+            f"gh release edit {self.tag} -R {self.repo} --draft=false "
+            f"--prerelease={flag(self.prerelease)} --latest={flag(self.latest)} --target {self.sha}"
+        )
+
+
+def announce_edit(edit):
+    """Print the publish command in the job log, the job summary, and a notice."""
+    command = edit.command()
+    print(f"Release {edit.tag} is ready and is still a draft. To publish it, run:\n\n  {command}\n")
+    summary = os.getenv("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write(
+                f"## Publish {edit.tag}\n\n"
+                "The release is a draft. Every asset of the build is attached and checked. "
+                "Run this command, then approve the `publish` job of this run:\n\n"
+                f"```bash\n{command}\n```\n"
+            )
+    print(f"::notice title=Publish {edit.tag}::Run `{command}`, then approve the publish job of this run.")
+
+
+def verify_release(api, repo, tag, sha, expected, prerelease):
+    """Fail unless the release of tag is published as `ReleaseEdit` publishes it, with exactly the assets in `expected`.
+
+    `expected` is {asset name: sha256}. Changes nothing. Reports every problem
+    at once. Returns whether the release is the latest release.
+    """
+    latest = is_latest(api, repo, tag, prerelease)
+    command = ReleaseEdit(repo, tag, sha, prerelease, latest).command()
+    release = find_release(api, repo, tag)
+    problems = []
+    if release is None or release["draft"]:
+        # A token that cannot read drafts sees a draft as no release.
+        problems.append(f"Release {tag} is not published: it is a draft, or it does not exist.")
+        problems.append(f"Run `{command}`, then re-run the failed jobs of this run.")
+    else:
+        if release["prerelease"] != prerelease:
+            problems.append(
+                f"Release {tag} has pre-release {flag(release['prerelease'])}, but it must be {flag(prerelease)}. "
+                f"Run `gh release edit {tag} -R {repo} --prerelease={flag(prerelease)}`."
+            )
+        newest = (api.get(f"repos/{repo}/releases/latest") or {}).get("tag_name")
+        if latest and newest != tag:
+            problems.append(
+                f"Release {tag} must be the latest release, but the latest release is {newest}. "
+                f"Run `gh release edit {tag} -R {repo} --latest=true`."
+            )
+        elif not latest and newest == tag:
+            problems.append(
+                f"Release {tag} is the latest release, but it must not be: it is a pre-release or a higher "
+                f"stable release exists. Mark the highest stable release with `gh release edit <tag> -R {repo} --latest=true`."
+            )
+        created = tag_commit(api, repo, tag)
+        if created != sha:
+            problems.append(
+                f"Tag {tag} points at {created}, not at the built commit {sha}. A release tag is never moved: "
+                f"ask the release owner before you change it."
+            )
+        attached = {
+            a["name"]: asset_sha256(a) if a.get("state") == "uploaded" else None
+            for a in api.get_all(f"repos/{repo}/releases/{release['id']}/assets")
+        }
+        for name in sorted(set(expected) - set(attached)):
+            problems.append(f"Release {tag} has no asset {name}.")
+        for name in sorted(set(attached) - set(expected)):
+            problems.append(f"Release {tag} has asset {name}, which is not in this build.")
+        for name in sorted(set(expected) & set(attached)):
+            if attached[name] != expected[name]:
+                problems.append(f"Asset {name} has sha256 {attached[name]}, but this build's is {expected[name]}.")
+    if problems:
+        raise PublishError(f"Release {tag} is not as this run expects:\n- " + "\n- ".join(problems))
+    print(f"Release {tag} is published at {sha} with every asset of this build (pre-release: {prerelease}, latest: {latest}).")
     return latest
 
 
@@ -432,12 +557,18 @@ def main(argv=None):
     find.add_argument("--head", required=True, help="Commit at the head of the branch")
     find.add_argument("--commit", default="", help="Commit of the branch to publish, instead of its head")
 
-    pub = sub.add_parser("publish")
-    pub.add_argument("--dir", required=True, help="Directory holding the downloaded artifacts")
-    pub.add_argument("--sums", required=True, help="SHA256SUMS manifest of the build_release run")
-    pub.add_argument("--notes-file", help="Release notes, used when the draft has none")
-    pub.add_argument("--prerelease", choices=["true", "false"], required=True)
-    pub.add_argument("--sha", required=True, help="Commit the build was made from, where the tag is created")
+    for name in ("publish", "upload"):
+        pub = sub.add_parser(name)
+        pub.add_argument("--dir", required=True, help="Directory holding the downloaded artifacts")
+        pub.add_argument("--sums", required=True, help="SHA256SUMS manifest of the build_release run")
+        pub.add_argument("--notes-file", help="Release notes, used when the draft has none")
+        pub.add_argument("--prerelease", choices=["true", "false"], required=True)
+        pub.add_argument("--sha", required=True, help="Commit the build was made from, where the tag is created")
+
+    ver = sub.add_parser("verify")
+    ver.add_argument("--sums", required=True, help="SHA256SUMS manifest of the build_release run")
+    ver.add_argument("--prerelease", choices=["true", "false"], required=True)
+    ver.add_argument("--sha", required=True, help="Commit the build was made from, where the tag must point")
 
     sub.add_parser("is-latest", help="Write latest=true when the tag's published release is the latest release")
 
@@ -462,6 +593,12 @@ def main(argv=None):
             write_output("latest", "true" if release_is_latest(api, args.repo, args.tag) else "false")
             return 0
 
+        if args.action == "verify":
+            expected = manifest_digests(args.sums)
+            latest = verify_release(api, args.repo, args.tag, args.sha, expected, args.prerelease == "true")
+            write_output("make_latest", flag(latest))
+            return 0
+
         files = release_files(args.dir, args.sums)
         notes = None
         if args.notes_file and os.path.isfile(args.notes_file):
@@ -470,8 +607,18 @@ def main(argv=None):
         if not notes:
             notes = f"This is the release candidate {args.tag[1:]}"
         require_tag_free_or_at(api, args.repo, args.tag, args.sha)
-        latest = publish(api, args.repo, args.tag, args.sha, files, notes, args.prerelease == "true")
-        write_output("make_latest", "true" if latest else "false")
+        prerelease = args.prerelease == "true"
+        if args.action == "upload":
+            release = upload_release(api, args.repo, args.tag, args.sha, files, notes, prerelease)
+            if release["draft"]:
+                text = missing_text(release, notes, args.repo, args.tag)
+                if text:
+                    api.patch(f"repos/{args.repo}/releases/{release['id']}", text)
+                latest = is_latest(api, args.repo, args.tag, prerelease)
+                announce_edit(ReleaseEdit(args.repo, args.tag, args.sha, prerelease, latest))
+            return 0
+        latest = publish(api, args.repo, args.tag, args.sha, files, notes, prerelease)
+        write_output("make_latest", flag(latest))
         return 0
     except PublishError as e:
         print(f"::error::{e}")

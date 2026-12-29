@@ -26,6 +26,18 @@ pub enum MetadataDatabase {
     Mysql,
 }
 
+impl MetadataDatabase {
+    /// The `DuckDB` extension that reaches the database, which is also the type
+    /// of the secret that holds its password.
+    #[must_use]
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Mysql => "mysql",
+        }
+    }
+}
+
 /// A `DuckLake` metadata connection string, as `ducklake_connection_string`
 /// sets it, with its password held apart.
 #[derive(PartialEq, Eq)]

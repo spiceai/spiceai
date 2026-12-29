@@ -490,9 +490,9 @@ impl Node {
     }
 
     /// The data files of `table` in the location, by object path.
-    async fn data_files(&self, table: &CayenneTableProvider, data_url: &str) -> Vec<(Path, u64)> {
+    async fn data_files(&self, table: &CayenneTableProvider) -> Vec<(Path, u64)> {
         let prefix = cayenne::dataset_storage::object_key_of_url(
-            &url::Url::parse(data_url).expect("data url"),
+            &url::Url::parse(table.table_path_str()).expect("data url"),
         )
         .expect("data prefix")
         .join(table.table_id());
@@ -600,7 +600,7 @@ async fn restart_serves_from_disk_cache_on_data_store() {
         for (first, last) in [(1, 100), (101, 200), (201, 300)] {
             write(&table, rows(first, last), InsertOp::Append).await;
         }
-        let files = node.data_files(&table, &data_url).await;
+        let files = node.data_files(&table).await;
         assert_eq!(files.len(), 3, "one data file a write: {files:?}");
         read_through(&node, &cache, &files).await;
         cache.close().await.expect("close the cache");
@@ -640,7 +640,7 @@ async fn file_removed_while_the_cache_was_off_is_evicted_at_the_next_open() {
         data_url = node.data_url("orders");
         let table = node.create("orders", &data_url).await;
         write(&table, rows(1, 100), InsertOp::Append).await;
-        let files = node.data_files(&table, &data_url).await;
+        let files = node.data_files(&table).await;
         assert_eq!(files.len(), 1, "{files:?}");
         (old_path, old_size) = files[0].clone();
         read_through(&node, &cache, &files).await;
@@ -695,7 +695,7 @@ async fn retired_file_evicted_at_next_reconcile() {
     let data_url = writer.data_url("orders");
     let written = writer.create("orders", &data_url).await;
     write(&written, rows(1, 100), InsertOp::Append).await;
-    let old = writer.data_files(&written, &data_url).await;
+    let old = writer.data_files(&written).await;
     assert_eq!(old.len(), 1);
     let (old_path, old_size) = old[0].clone();
     let old_bytes = objects
@@ -720,7 +720,7 @@ async fn retired_file_evicted_at_next_reconcile() {
 
     write(&written, rows(1_000, 1_049), InsertOp::Overwrite).await;
     assert_eq!(replica.sum("orders").await, expected(1_000, 1_049));
-    let new = writer.data_files(&written, &data_url).await;
+    let new = writer.data_files(&written).await;
     assert_eq!(new.len(), 1);
     let (new_path, new_size) = new[0].clone();
     read_through(&replica, &cache, &new).await;
@@ -774,7 +774,7 @@ async fn partitioned_table_keeps_live_files_and_evicts_retired_ones() {
     let data_url = writer.data_url("orders");
     let written = writer.create_keyed("orders", &data_url).await;
     write(&written, rows(1, 99), InsertOp::Append).await;
-    let old = writer.data_files(&written, &data_url).await;
+    let old = writer.data_files(&written).await;
     assert_eq!(old.len(), 3, "a data file under each key: {old:?}");
 
     let dir = TempDir::new().expect("cache dir");
@@ -802,7 +802,7 @@ async fn partitioned_table_keeps_live_files_and_evicts_retired_ones() {
 
     write(&written, rows(1_000, 1_049), InsertOp::Overwrite).await;
     assert_eq!(replica.sum("orders").await, expected(1_000, 1_049));
-    let new = writer.data_files(&written, &data_url).await;
+    let new = writer.data_files(&written).await;
     assert_eq!(new.len(), 3, "a data file under each key: {new:?}");
     read_through(&replica, &cache, &new).await;
 
@@ -846,7 +846,7 @@ async fn delete_evicts_before_store_delete() {
     let data_url = node.data_url("orders");
     let table = node.create("orders", &data_url).await;
     write(&table, rows(1, 100), InsertOp::Append).await;
-    let (old_path, old_size) = node.data_files(&table, &data_url).await[0].clone();
+    let (old_path, old_size) = node.data_files(&table).await[0].clone();
     let old_bytes = objects
         .get(&old_path)
         .await
@@ -897,7 +897,7 @@ async fn delete_evicts_before_store_delete() {
     );
     assert!(!resident(&node, &old_path, 0..old_size).await);
 
-    let live = node.data_files(&table, &data_url).await;
+    let live = node.data_files(&table).await;
     assert_eq!(live.len(), 1);
     node.data_store
         .get_range(&live[0].0, 0..live[0].1)
@@ -956,14 +956,16 @@ async fn reconcile_leaves_other_datasets_alone() {
     write(&lines, rows(1, 100), InsertOp::Append).await;
 
     // A data file in each folder that no commit names, cached by a read.
-    let stray = |table: &CayenneTableProvider, url: &str| {
-        cayenne::dataset_storage::object_key_of_url(&url::Url::parse(url).expect("url"))
-            .expect("prefix")
-            .join(table.table_id())
-            .join("stray.vortex")
+    let stray = |table: &CayenneTableProvider| {
+        cayenne::dataset_storage::object_key_of_url(
+            &url::Url::parse(table.table_path_str()).expect("url"),
+        )
+        .expect("prefix")
+        .join(table.table_id())
+        .join("stray.vortex")
     };
-    let orders_stray = stray(&orders, &orders_url);
-    let lines_stray = stray(&lines, &lines_url);
+    let orders_stray = stray(&orders);
+    let lines_stray = stray(&lines);
     let mut cached = Vec::new();
     for path in [&orders_stray, &lines_stray] {
         objects
@@ -972,8 +974,8 @@ async fn reconcile_leaves_other_datasets_alone() {
             .expect("put");
         cached.push((path.clone(), 1000));
     }
-    cached.extend(node.data_files(&orders, &orders_url).await);
-    cached.extend(node.data_files(&lines, &lines_url).await);
+    cached.extend(node.data_files(&orders).await);
+    cached.extend(node.data_files(&lines).await);
     for (path, size) in &cached {
         node.data_store
             .get_range(path, 0..*size)
@@ -1014,7 +1016,7 @@ async fn outage_serves_resident_working_set() {
         for (first, last) in [(1, 100), (101, 200)] {
             write(&table, rows(first, last), InsertOp::Append).await;
         }
-        let files = node.data_files(&table, &data_url).await;
+        let files = node.data_files(&table).await;
         read_through(&node, &cache, &files).await;
         cache.close().await.expect("close");
     }
@@ -1125,9 +1127,10 @@ async fn deletion_vector_stays_cached_across_rounds() {
         .await
         .expect("files")
         .expect("settled");
-    let data_prefix =
-        cayenne::dataset_storage::object_key_of_url(&url::Url::parse(&data_url).expect("url"))
-            .expect("prefix");
+    let data_prefix = cayenne::dataset_storage::object_key_of_url(
+        &url::Url::parse(written.table_path_str()).expect("url"),
+    )
+    .expect("prefix");
     assert_eq!(files.deletions.len(), 1, "one deletion vector");
     let dv_key = files.deletions[0].key.clone();
     let dv_path = Path::parse(format!("{data_prefix}/{dv_key}")).expect("deletion vector path");
