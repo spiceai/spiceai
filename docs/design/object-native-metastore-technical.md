@@ -868,8 +868,10 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   digest, optional ETag from the write, and the footer statistics its writer
   recorded (`FileEntry`). Reads use `If-Match` when the ETag is present, except
   on read-only copies or with `cayenne_integrity_checksums: false`.
-  `AddFiles` adds them under a snapshot, and `RemoveFiles` removes a snapshot's
-  files. A file's statistics live only in its entry: no scan saves any apart
+  `AddFiles` adds them under a snapshot, `RemoveFiles` removes a snapshot's
+  files, and `ReplaceFiles` swaps a compaction's inputs for its outputs in the
+  current snapshot ([Compaction in place](#compaction-in-place)). A file's
+  statistics live only in its entry: no scan saves any apart
   from it, so they leave with the entry. A file recorded without them (its
   statistics failed to serialize, or a rebuild listed a file this process did
   not write) reads its footer.
@@ -966,11 +968,15 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   `RemoveInlinedDeletes`, `AddInsertRecords`, `ClearInsertRecords`), carried
   over from the SQLite tables until decision S2 retires the inline tier
   ([Small writes](#small-writes)).
-- **Retired files:** the keys of data files and deletion vectors that left the
-  live set and are not deleted yet. `apply` retires every key that was live
-  before a record and is not after it, so no action has to name them;
-  `RetireFiles` adds orphans the sweep found, and `ForgetRetired` removes keys
-  once they are deleted. No record may make a retired key live again
+- **Retired files:** the keys of data files, deletion vectors and blobs that
+  left the live set and are not deleted yet, each with its size in bytes.
+  `apply` retires every key that was live before a record and is not after it,
+  at the size its entry, deletion vector or blob reference recorded, so no
+  action has to name them; `RetireFiles` adds orphans the sweep found and
+  lookup-index run files, at the size the writer knows (the store's listing, or
+  the run's registration; 0 for a run kept after it was unregistered), and
+  `ForgetRetired` removes keys once they are deleted. No record may make a
+  retired key live again
   ([Data files: retirement and orphans](#data-files-retirement-and-orphans)).
 - **Source positions,** keyed by (source, partition): `AdvanceSourcePosition`,
   in the same record as the state it covers (decision L5). The connectors'
@@ -978,19 +984,18 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   API does not change.
 
 Every guarded operation is actions plus guards in one record: a compaction
-removes its inputs' snapshots and adds its outputs, and a full compaction
-replaces the table's statistics with them ([Statistics](#statistics) has the
-one exception); an overwrite removes every
+replaces its inputs with its outputs in the current snapshot, and a full
+compaction replaces the table's statistics with them ([Statistics](#statistics)
+has the one exception); an overwrite removes every
 live file and adds the new ones; on-conflict deletions add deletion vectors and
 files together; a schema change that invalidates statistics sets the schema and
 clears them together.
 
-**Where it is going: file-level actions** (decision S3). Today's actions are
-scoped by snapshot, as the SQLite catalog is. Running maintenance beside the
-writer needs actions that name files, such as replacing a
-compaction's input files with its outputs guarded by the inputs being live, and
-per-file group membership and applied cutoffs, so that a compaction conflicts
-only with commits that touch its inputs.
+**Where it is going: file-level actions** (decision S3). Most actions are
+scoped by snapshot, as the SQLite catalog is. A compaction's commit names files
+(`ReplaceFiles`, guarded by its inputs being live); running maintenance beside
+the writer also needs per-file group membership and applied cutoffs, so that a
+compaction conflicts only with commits that touch its inputs.
 
 Model: `delete-coverage`, `delete-coverage-no-cold`, `dataset-prepare-cutoff-cap`, `dataset-prepare-no-cutoff-cap`, `pk-index*`, `pk-index-checkpoint-no-refresh`, `cold-promotion`, `cold-promotion-no-input-removal`.
 
@@ -1021,7 +1026,7 @@ Two numbers order things, and they are kept apart (decision L4):
 | Density | Dense | Sparse: a buffer lost in a crash leaves a gap |
 | Scope | Per dataset (one head) | Per table: the parent and each partition child have their own allocator |
 | Assigned by | The CAS that accepts the record | Cayenne's allocator, while buffering |
-| Used for | Naming states in the log: batches, checkpoints, the floor, polls and unknown-outcome resolution. A table's caches track a separate in-memory revision of the catalog, not the commit number | Visibility, and compaction and bake cutoffs |
+| Used for | Naming states in the log: batches, checkpoints, the floor, polls and unknown-outcome resolution; when a retired file's cached segments may be released. A table's caches track a separate in-memory revision of the catalog, not the commit number | Visibility, and compaction and bake cutoffs |
 
 `seq`s are `i64`s drawn per write operation, per table, while buffering, and
 stamped into the mem-tier, the deletion index, the PK keyset, and file and
@@ -1048,8 +1053,8 @@ files in no file group read a reinsert `seq`, and only while the table has no
 file group. A re-inserted row is read from the newer file that holds it, so
 honoring the re-insert over an older file's version of the key would serve both.
 That rule is also why a checkpoint's insert records need not be stamped at the
-checkpoint's own `seq` (`mem-tier-late-stamp` holds within its bounds; leaving
-the insert records out fails: `mem-tier-no-insert-records`). Cross-key cutoffs
+checkpoint's own `seq` (`mem-tier-late-stamp` holds within its bounds, and so
+does `mem-tier-no-insert-records`, which leaves them out). Cross-key cutoffs
 within a table equal commit order: the bake's cutoff, compaction's "clear
 deletes at or below the cutoff", the deletion-vector sweep's floor, file-group
 fences, and the transaction begin token `sequence_high_water()`.
@@ -1320,8 +1325,10 @@ matters only for a production local mode, which is not planned.
   choice of inputs, sizing, and every manifest a write records take their files
   from committed state or from what the writer itself wrote
   (`scans_from_manifest`, `snapshot_files_from_state` in `provider/table.rs`). A
-  manifest that cannot be read fails the scan; an empty manifest is an empty
-  table. Neither falls back to a listing, and no manifest is rebuilt from one.
+  manifest that cannot be read fails the scan, as does a current or protected
+  snapshot the state no longer keeps (never written, or forgotten after T);
+  an empty manifest is an empty table. None falls back to a listing, and no
+  manifest is rebuilt from one.
 - **The writer's record.** What this process wrote and no commit names yet is
   in the table's uncommitted-files record (`provider/uncommitted_files.rs`):
   each file the Vortex sink closes, under its snapshot or under the write's own
@@ -1403,8 +1410,9 @@ write, the object-native placement did not show the file. The same test counted
   same snapshot (an inline flush, a mem-tier checkpoint) never commits them. A
   retry after an unknown outcome writes new keys.
 - **Other writes write once too.** Overwrites, compaction outputs and
-  deletion vectors write under new names. A compaction names the files it
-  carries unchanged in place, so nothing is copied.
+  deletion vectors write under new names. A compaction names only the files it
+  read and wrote ([Compaction in place](#compaction-in-place)), so nothing is
+  copied.
 - **A keyed write into a new protected snapshot commits once.** A write that
   may replace rows (an upsert-mode write, a CDC burst into a keyed table, or
   any write into a table that holds tombstones) goes into a new protected
@@ -1560,6 +1568,238 @@ write, the object-native placement did not show the file. The same test counted
   uploads that never complete.
 
 The model's `data-files*` runs check the rules ([Data-files model](#data-files-model)).
+
+### Compaction in place
+
+A small-file compaction of a table in the object-native location commits one
+`ReplaceFiles` action on the table's current snapshot: its inputs leave the
+snapshot's manifest, its outputs join it, and the position deletes the outputs
+already apply retire with the inputs. The snapshot id does not change, and no
+other file's entry does. A full rewrite, an overwrite, a reload and cold
+promotion still commit a new snapshot.
+
+**Why.** A compaction that committed a new snapshot restated every live file in
+it, carried the files appended during its encode into it, and held writers from
+that carry until its head CAS. Its manifest also gave every file a new
+`(snapshot, path)` key and one merged `seq` range, so most checkpoint pages
+changed at each compaction and uploaded again, and the replaced snapshot's delta
+repeated most live files (#17333). In place, the record names only the files
+the compaction read and wrote, appends commute with it, and the checkpoint
+pages of files it did not touch keep their bytes.
+
+**The action and its guards.** `ReplaceFiles { table_id, snapshot_id, inputs,
+outputs, applied_deletes }` applies only when:
+
+- `snapshot_id` is the table's current snapshot;
+- every input is a file of that snapshot's manifest, and of no protected
+  snapshot's: the applied vectors retire table-wide, so a protected snapshot
+  naming an input would lose its deletes;
+- the position deletes whose target file is an input, matched by file name, are
+  exactly `applied_deletes`: a delete that landed on an input after the
+  compaction read it names rows the outputs still hold, and a vector the
+  compaction applied that was replaced since names other rows;
+- each output is a new file, as for `AddFiles`, and is not an input, and no
+  retired file becomes live again (the guards every record keeps).
+
+Every output keeps the `seq` range its writer recorded, which covers the rows of
+its inputs only. `apply` retires the inputs and the applied vectors because
+they leave the live set, as for every record, and rebases the kept deltas of
+replaced snapshots that resolve through the current one, as any change in place
+does ([Replaced snapshots](#data-files-retirement-and-orphans)). A build that
+does not know the action refuses the record.
+
+**A race is not a corruption.** A guard that fails while a writer applies a
+record it built is otherwise a defect of the writer's own checks, and stops the
+log until the process restarts. The guards above meet ordinary races instead:
+a delete or an overwrite applied since the compaction read the table. `apply`
+reports them as lost (`ApplyError::Lost`); the writer then changes nothing,
+answers `ChangeOvertaken`, and keeps the log running. The compaction drops its
+outputs, which no record names, and a later pass picks again, so a lost replace
+leaves its inputs live and none of its outputs. Only these race guards, and the
+writer's source-live check of a delete below, report lost; every other guard,
+of this record or any other, still stops the log.
+
+**A position delete names a live file.** A delete is planned against the files
+a scan listed. If a compaction retired its target file since, the rows are in
+the compaction's outputs, and a vector on the retired file would leave them
+visible. So the writer refuses a record whose new deletion vector, in an object
+or inline, targets a file that no live snapshot names, as lost, and the delete
+is planned again against the outputs. A `Prepare`'s deletes are checked at the
+`Prepare`: its tables stay reserved until the `Resolve`, which must then
+commit. The check is the writer's, not `apply`'s. `apply` also replays the log
+and loads checkpoints, where a refusal fails the dataset's open: a record an
+older build committed, or a checkpoint that keeps a vector whose file has gone,
+must still load. A committed record passed the check when its writer applied
+it. The model checks the same split: the writer refuses the delete, and
+replaying the committed log, where an older build's vector on a retired file
+may sit, accepts it and reaches the writer's rows. Remapping a lost delete onto the outputs instead of planning it again is
+the next step ([Lost races](#lost-races)).
+
+**The commit.** The pass encodes its outputs at final keys with no table lock
+held, as before; the files stay in the writer's uncommitted set, so the orphan
+sweep keeps away from them. Then it holds the table's writers (the write lock,
+then the visibility lock) and checks: the snapshot it read is still current,
+its inputs are still listed, the picked files' delete vectors have the lengths
+it applied, the catalog's delete rows for them are those vectors, no
+earlier commit's outcome is unknown, and the table has no protected snapshot.
+A protected snapshot can name a file under an input's path, and retiring the
+applied vectors table-wide would drop its deletes. A table without a primary
+key publishes none (its staged writes clone into a new snapshot, which the
+first check catches), and the pass is not picked while one exists; the last
+check keeps that true if a write path ever publishes one during an encode. A
+table with a primary key differs in what it holds and checks (*With a primary
+key*, below). It withdraws the sorted-run claim, but not the maintained
+aggregates, since the outputs hold the rows the inputs showed. Then it buffers
+the record and commits it by its own head CAS. Without a primary key it holds
+the writers through the commit, as the snapshot commit did: a delete that
+planned against an input while the CAS was in flight would be refused as lost, and the delete path does not yet plan
+again on that error. Accepted, it publishes the change to the in-memory
+listing under the listing fence: the inputs out, the outputs in, a new listing
+generation, the applied vectors retired. Refused as lost, it drops the outputs:
+the guard ran on the writer's state before anything was sent, so no copy of
+the record can land. Any other failure is an unknown outcome, even a refusal
+that follows a lost answer.
+An unknown outcome is read back once the log has recovered: the recovery takes
+the log over at a new generation, so no copy of the record still in flight can
+land after the read. The record landed if the head names the outputs; it did
+not if the head still names every input, and the pass then deletes its
+outputs, which the head does not name. Anything else (outputs and inputs both
+gone, as when a later replace by another writer retired the outputs) leaves
+the table reloading from its catalog, with the outputs kept.
+
+**With a primary key.** The deletes of such a table name keys, not files. A scan
+hides a row of the current snapshot when any key tombstone names its key, so a
+tombstone recorded during the encode hides the row in the output as it did in the
+input, and the pass has no delete to check or retire:
+
+- *It retires no tombstone.* The output lacks the rows the tombstones hid at the
+  capture, but a file the pass left may still hold a row that one of them hides.
+  A tombstone goes only with a bake or a full rewrite.
+- *Its outputs keep the `seq` range of their inputs.* A bake prunes a tombstone
+  only when every row of the current snapshot was written after it, which it reads
+  from those ranges. An output that recorded a range starting at its landing would
+  let a bake prune the tombstone of a delete that landed during the encode, and the
+  output still holds that row.
+- *It commits beside protected snapshots and leaves them.* An upsert publishes its
+  row as one, under a tombstone for the version it replaces. The pass changes only
+  the files it names, and the guard on an input that a protected snapshot names
+  still applies.
+- *It holds neither the writers nor the listing fence through the commit.* The pass
+  does not wait for a write in flight to finish, commits beside an append that finished
+  during its encode, and takes the fence only to publish, so no scan waits on its storage
+  requests, and a write waits for the pass only when it needs a commit while one that the
+  pass began is in flight. The record's guards refuse it if the snapshot was replaced or an
+  input is gone. A scan that lists the snapshot between the commit and the publish reads
+  the inputs or the outputs, which show the same rows. An overwrite that lands in between
+  has replaced the snapshot by then, and the publish only expires its listing.
+- *It leaves its record for a write's commit to carry.* The log commits one record at a
+  time, so a commit of the pass's own makes a write that arrives meanwhile wait for one
+  more round trip. When a write ran beside the pass, it buffers its record and waits up
+  to a second for another commit of the dataset to take it, then commits it itself; with
+  no write beside it, it commits at once. Until then a write whose own changes have
+  committed acknowledges without waiting for that record or beginning a commit for it,
+  since nothing it acknowledges depends on it; a write whose changes are still buffered
+  carries the record along. One that asks in the instant between the buffering and the
+  wait does wait for the record, which can cost it a round trip. A table without a
+  primary key holds its writers, so no such commit can come and the pass commits at
+  once. Model: `commit-joining-ordered-3-exhaust` holds;
+  `commit-joining-marks-scope-2-exhaust` (a pass run in a write's scope lets that
+  write's change join as well) finds a write acknowledged before its change commits, and
+  `commit-joining-keeps-dependents-2-exhaust` (a failed commit leaves the changes
+  buffered on top of it) finds one committed without what it was applied on.
+
+A table with a primary key that holds position deletes does not compact in place:
+its key tombstones and position deletes cannot be retired apart.
+
+**Which pass runs.** The small-file pass rewrites the files it picked, in place, and
+takes the full rewrite only for a table clustered or sorted as a whole, for a keyed
+table with position deletes, and for a pick of every file of a keyed table while key
+deletes are pending: the full rewrite encodes the same rows and drops those deletes.
+The full rewrite also runs on its own trigger, to drop the key deletes of rows in the
+current snapshot, which no bake reaches and no pass in place frees: once their vectors
+pile up, or once they hold more than a quarter of the query memory pool. On a
+`deletion_mode: key` table those runs take at most a tenth of the time, except that an
+index over its share of the pool waits only after a run that left it there. A pass in
+place leaves the protected snapshots, so the trigger that ran it goes on to merge them.
+
+**Index runs.** A full-text search reads every run its scan captured and fails
+when a live file has no run covering it, so the record that makes the outputs
+live also registers their runs: the outputs' full-text and lookup-index runs,
+uploaded during the encode, are `AddIndexRun` actions in the same record as
+`ReplaceFiles`, and land or are lost with it. The writer stages the full-text
+runs over exactly the files the outputs' manifest rows were built from, so the
+pass fails when any of them has no full-text observation, and it refuses to
+buffer the record unless the runs index as many rows as those manifest rows
+hold. The inputs' full-text runs stay registered, as after a compaction that
+commits a new snapshot; a search reads only the rows of live files, so they
+cost storage, not results. Full-text runs are never retired while a reader can
+reach a view that needs them: retiring one needs every file it covers gone from
+the current and every protected snapshot, and no reachable scan view that
+captured it. That rule is the same for both compaction paths and is not part of
+this record.
+
+**Readers capture their version.** A snapshot id names a logical version of the
+table, not a file set: a compaction in place changes the files under the same
+id. A scan's consistency comes from the state it captured. Its listing reads
+each snapshot's manifest rows, and for a table with a full-text index the
+table's index runs, from one committed state of the log, and the scan view
+carries them with each file. The view also captures whether those files are
+one sorted run: it reads the sorted-run claim after the listing, and a write
+that adds files withdraws the claim before the catalog names them, so a claim
+still naming the snapshot then describes the listed files. Everything the scan
+reads afterwards (row counts, runs, statistics, deletes, the sorted-run claim)
+comes from that capture, never from a second read by snapshot id, which can
+name other files. Caches that outlive a view are keyed
+by immutable objects (a data file, a run) or by the listing generation an
+in-place commit bumps. The release of a retired input's cached segments waits
+for every view whose files were listed before the commit that retired it,
+whatever snapshot the view names
+([Data files: retirement and orphans](#data-files-retirement-and-orphans)).
+
+With a primary key, model: `replace-in-place-keyed` holds;
+`replace-in-place-keyed-no-tombstones-kept` (the pass retires the tombstones it
+applied, and a row in a file it left comes back) and
+`replace-in-place-keyed-range-from-landing` (a bake prunes the tombstone of a delete
+that landed during the encode) each find a violation.
+`replace-in-place-keyed-range-from-capture` holds: an output may record that it starts
+above every sequence at its capture, whose deletes it applied. The engine records the
+inputs' lower range, so a bake prunes less than it could.
+
+Model: `replace-in-place`, `replace-in-place-overwrite`,
+`replace-in-place-two-passes`, `replace-in-place-carry-switch` hold;
+`replace-in-place-two-passes-no-input-guard` (two passes over one file both
+land), `replace-in-place-no-applied-deletes-guard` (a delete that landed during
+the pass comes back), `replace-in-place-delete-no-source-live-guard` (a delete
+on a retired input leaves its row in the output),
+`replace-in-place-carry-switch-no-snapshot-guard` (after a switch that carries
+the inputs, the replace edits the replaced snapshot's manifest and its output
+is stranded), `replace-in-place-readback-ignores-head` (a pass deletes a
+live output), `replace-in-place-readback-unfenced` (a read-back runs while
+a copy of the record is in flight, which then lands over the deleted output)
+and `replace-in-place-refused-resend-deletes` (after a lost answer, a refusal of
+a later copy is taken to mean the record did not land, though the first copy
+did) each find a violation. `replace-in-place-overwrite-no-snapshot-guard`
+holds: an overwrite retires every input, so the input guard alone refuses the
+replace; the snapshot guard is needed only once a snapshot switch carries files
+while a compaction runs, which no switch does today (cold promotion and full
+rewrites hold the compaction lock). `replace-in-place-no-output-name-guard`
+holds: a resent record's inputs were retired by its first copy.
+`replace-in-place-legacy-log` holds with an older build's deletion vector on a
+retired file in the log; `replace-in-place-legacy-log-check-in-replay`, which
+applies the source-live check in replay too, finds a committed log that no
+longer replays. With a scan that captures the head in one read,
+`replace-in-place-reader` holds, and so does
+`replace-in-place-reader-retire-runs-after-readers`, which retires a run only
+once no snapshot names its file and no scan holds a capture naming it, and
+retires a run a scan captured once that scan has finished. No engine path
+retires a full-text run yet: this run checks the rule that retirement must keep,
+with one scan; the change that adds retirement models it with several.
+`replace-in-place-reader-rereads-manifest` (the scan reads its files back by
+the captured snapshot id, which a replace has since changed),
+`replace-in-place-reader-no-output-runs` (a replace lands without its output's
+run, and a later scan finds a live file no run covers) and
+`replace-in-place-reader-retire-input-runs` (a replaced file's run is retired
+while a scan that captured it can still reach it) each find a violation.
 
 ### Deletion vectors under CDC
 
@@ -1910,12 +2150,15 @@ their own (decision D2). The sweeps run in the writer's process.
   rule of their own. Delta Lake (`remove` tombstones), DuckLake (`end_snapshot`,
   then scheduled for deletion) and Iceberg ("the snapshot in which it was
   deleted") retire files the same way.
-- Checkpoints carry the retired set. `ForgetRetired` takes keys out of it: the
+- Checkpoints carry the retired set, each key with its size: forgetting a file
+  can forget the replaced snapshots whose entries named other retired files,
+  and the sweep still counts their bytes. `ForgetRetired` takes keys out of it: the
   sweep commits it after deleting them, in one record with the removal of their
   entries and statistics. `apply` does not check that the files are gone; the
   sweep's order does.
-- A retired file keeps its entry until it is forgotten, so a scan that captured
-  it just before the commit still reads it.
+- A retired file keeps its entry while a kept replaced snapshot names it, so a
+  scan that captured it just before the commit still reads it. Forgetting the
+  file forgets those snapshots (see the replaced snapshots below).
 
 **The retention.**
 
@@ -1932,8 +2175,54 @@ their own (decision D2). The sweeps run in the writer's process.
   T; a durable removal time is deferred.
 - Scans hold nothing back: T alone protects a query, on the sweeping instance as
   on any other. A restore point holds the table's file deletions.
-- **Snapshots share files.** A compaction keeps a file it carries in place, so
-  several snapshots can name one file. Per-file retirement needs nothing more:
+- **A retired file leaves the process's caches at its retirement, not at its
+  deletion,** once no scan that may still open it runs (#17365). Released while
+  such a scan runs, the file is read from the store again and its segments are
+  cached again until it is deleted. The rule uses the log's commit numbers.
+  Each state the catalog serves carries the commit of the last record it
+  holds: a writer's state the commit its last accepted record carries (records
+  joined into one commit arrive as one), a replica's the last entry it followed,
+  a copy's the version it switched to, and a reload or takeover the last record
+  it replayed. Each table's state also carries the commit at which its retired
+  set last changed; commits that leave the set alone, of appends, positions or
+  other tables, do not move it. A listing of a snapshot carries the commit of
+  the state it was read from, taken from the same state as its files, and only
+  when that state holds the snapshot live: a state can still resolve a
+  snapshot it replaced, and that listing carries none. A scan, or a cached scan
+  view, pins the lowest commit of the listings it captured, or none if one
+  carries none. A release carries the commit at which the retired set changed,
+  read with the retired keys. A file retired by commit c is in no listing of a
+  live snapshot read at c or later, since a later state holds every record of
+  an earlier one and a retired file is never live again. So the release waits
+  only for pins below c or without a commit, whatever snapshot they name: a
+  compaction committed in place retires files from a snapshot that stays
+  current ([Compaction in place](#compaction-in-place)). Every in-memory
+  source a capture can read from holds the release the same way, at its
+  stamp: the listing cached for reuse at the commit it was read at, a
+  replica's adopted state at its commit, and a current or protected snapshot
+  memory names that is not live in the state unstamped, as between a commit
+  and its publish. A capture takes its pin when it starts, unstamped until it
+  records what it listed, and a replica's reload of a table holds unstamped
+  from before it reads the catalog until it has published what it read, as
+  does a writer's recovery of a commit whose in-memory publication was cut
+  short. That recovery publishes what it read only if memory's protected
+  snapshots have not changed since it read them, and otherwise reads them
+  again. Otherwise a merge that committed and published in between would
+  have the snapshots it retired put back in memory, and scans would read
+  them after their files are deleted at T.
+  The release is due once no holder is below c. Scans and
+  views listed at c or later never hold the release, so a steady query load
+  does not defer it. A release with no commit, of a retired snapshot directory
+  on local disk, keeps the pin order: it fixes a boundary, the next pin
+  number, under the listing fence, and waits for the pins before it that name a
+  snapshot neither current nor protected. Either way the release is made at T
+  at the latest. Only what the caches hold waits; query results do not depend
+  on it, and deletion at T is unchanged, so the protocol model does not cover
+  it.
+- **Snapshots share files.** A record that makes a new snapshot keeps the files
+  it carries in place, so several snapshots can name one file. A compaction
+  committed in place makes no snapshot ([Compaction in place](#compaction-in-place)).
+  Per-file retirement needs nothing more:
   a carried file is never removed, so it is never retired. A snapshot-level rule
   that keeps only the files live snapshots reference is not enough once files
   are shared ([Data-files model](#data-files-model)).
@@ -1944,9 +2233,11 @@ A query captures a snapshot and resolves its manifest (each file's entry and the
 commit-sequence range the snapshot tags it with) for up to T. So the state keeps
 a snapshot a record replaces until T has passed. Keeping it as a full manifest
 grows the state, and every checkpoint, with replaced snapshots times live files
-(#17333): a compaction carries most files into its new snapshot and stamps one
-merged range on all of them, so each replaced snapshot repeats nearly every
-live file's entry with an older range. And since only files are retired,
+(#17333): a compaction that made a new snapshot carried most files into it and
+stamped one merged range on all of them, so each replaced snapshot repeated
+nearly every live file's entry with an older range. A compaction committed in
+place replaces no snapshot ([Compaction in place](#compaction-in-place)), but
+overwrites, full rewrites and cold promotion still do. And since only files are retired,
 nothing ever forgot a replaced snapshot's entries for files still live.
 
 - **Live snapshots keep full manifests.** A record that replaces snapshot S
@@ -2012,9 +2303,23 @@ nothing ever forgot a replaced snapshot's entries for files still live.
   `ForgetSnapshots`, for a snapshot still kept under the generation it timed.
   A table whose files the sweep does not delete by name still forgets them. `apply` also forgets every kept
   snapshot that resolves through a forgotten one, so no delta names a missing
-  snapshot; with one timer per pass that cascade never fires, because a
-  snapshot that resolves through S was replaced before S. Forgetting a retired
-  file removes it from every delta's `own`. A replaced
+  snapshot. The snapshot pass alone never needs that cascade, because a
+  snapshot that resolves through S was replaced before S. The sweep forgets
+  retired files in a separate pass with its own timers, which may come due
+  before the snapshot pass observes a snapshot whose delta names the file.
+  Forgetting a retired file therefore also forgets every kept snapshot whose
+  `own` names it, with the snapshots that resolve through it (a file an
+  in-place change retired may be named only by a later snapshot's delta, which
+  earlier ones resolve through, so here the cascade is required): without the file
+  it would resolve to a manifest it never had, and a scan of it would miss
+  rows. That is safe, because a query of such a snapshot started before the
+  file was retired, more than T ago. `apply` refuses a record that forgets a
+  file of a snapshot the same record changes or makes live, and the writer
+  commits the forget only while no change to the table is buffered, so the
+  forget is never joined to one. The rule applies when a log is replayed; a
+  checkpoint written by a build without it already states the snapshot
+  without the file, and nothing can tell. No release has that format: 2.5.0
+  is the first stable object-native one. A replaced
   snapshot keeps its own entries (the files only it names) without their
   recorded statistics, which were most of a checkpoint's bytes: the files it
   shares with its successor resolve with the successor's. A scan plans on a
@@ -2039,8 +2344,8 @@ Model: `snapshot-deltas`, `snapshot-deltas-revival`,
 `snapshot-deltas-forget-ignores-retention`, `snapshot-deltas-drops-ranges`,
 `snapshot-deltas-drops-changed`, `snapshot-deltas-no-rebase`,
 `snapshot-deltas-carry-no-version-check`, `snapshot-deltas-timer-by-id`,
-`snapshot-deltas-no-cascade` and `snapshot-deltas-no-cascade-revival` (hold:
-the cascade is not required).
+`snapshot-deltas-file-forget-keeps-snapshot`,
+`snapshot-deltas-no-cascade` and `snapshot-deltas-no-cascade-revival`.
 
 **The retirement sweep.**
 
@@ -2048,7 +2353,12 @@ the cascade is not required).
   retirement record is not settled: the log is stopped, a change to the table
   is not committed yet, or a transaction across datasets reserves the table.
 - It deletes only the files that the retired set names, by name, never by a
-  listing or a prefix.
+  listing or a prefix, and counts each deleted file at the size the retired set
+  holds for it (`cayenne_maintenance_reclaimed_bytes_total`), not from entries a
+  snapshot forget may already have taken. A file it deleted whose forget did
+  not commit (a failed delete in its batch, a deferred forget) is deleted again
+  by a later pass but counted once, by the process that deleted it; a restart
+  in between counts it again.
 - **Deletes are batched.** They go through `delete_stream`, which an S3 store
   sends as `DeleteObjects` requests of up to 250 keys (`DELETE_BATCH`,
   `dataset_storage.rs`). The sweep forgets each batch in one record.
@@ -2080,6 +2390,27 @@ the cascade is not required).
   deletes a folder that no name refers to once its marker is older than an
   hour, comparing the marker's store time with the registry head's
   `LastModified`, so no machine's clock is involved.
+- A folder holds one log ever. A create mints the folder it uses, whatever data
+  path its caller gives, because that path may have been read before a drop. So a
+  replica that still follows a dropped log never finds another at its path.
+  Nor does a log take a table again once its dataset is dropped: a create on an
+  opened log commits only while the log's state still holds the dataset. An
+  instance that opened the log before another one dropped it then forgets the log,
+  and opens the dataset's new one or creates it in a new folder. A registered log
+  without its dataset is one whose drop stopped before it unregistered the name:
+  the next create marks the folder and unregisters the name first. An unregistration
+  commits only while the registry still names the folder that was dropped. A
+  dropped folder that the instance dropping it does not delete is deleted by a later
+  open. The `dataset-drop` run drops and creates a dataset on two instances while its
+  log and the registry move between them and drops stop halfway: no deletion removes
+  the dataset, and the registry names the log that holds it. Its controls let a
+  dropped log take the table again (`dataset-drop-takes-a-table-again`: the deletion
+  removes it) and unregister the name whatever folder it names
+  (`dataset-drop-unregisters-any-folder`: the new dataset loses its name). A drop that
+  finds no dataset on the log an instance has open drops the one the registry names,
+  so a load that starts over starts empty; its control
+  (`dataset-drop-misses-the-new-dataset`) reports that there is none. An open that
+  finds a registered log missing unregisters the name under the same check.
 
 **Orphans.**
 
@@ -2384,9 +2715,18 @@ H.
   `SetFileStats` (9) and `RemoveFileStats` (10) as no-ops because per-file
   statistics come from the file entry or its [footer](#statistics).
 - **Upgrade compatibility:** a feature is read by release N and
-  written from N+1.
+  written from N+1. Before the format freezes at 2.5.0, a new action may be
+  read and written from the same release: `ReplaceFiles` (49) is, so a build
+  without it refuses a dataset a newer build compacted, with the message above.
+- **A new check on an existing action runs where a writer builds records, not
+  in `apply`.** `apply` replays logs older builds wrote and loads checkpoints,
+  and must accept every record they committed; a record that fails the newer
+  check there would make the dataset fail to open. The writer checks each
+  record it builds, so no record it commits fails the check
+  ([Compaction in place](#compaction-in-place)).
 
-Model: `unknown-action-refusal`, `unknown-action-skip`.
+Model: `unknown-action-refusal`, `unknown-action-skip`, `unknown-action-upgrade`,
+`unknown-action-upgrade-check-in-apply`.
 
 ## Concurrent writers
 
@@ -2450,8 +2790,8 @@ target committed earlier:
 |---|---|---|---|---|
 | append | commute | commute | commute | commute |
 | keyed write | commute | blind upserts: commute (the later commit's `seq`s win); a write whose form depended on a read: retryable | commute (outputs inherit input sequences) | commute |
-| maintenance | commute | commute | conflict iff inputs intersect | rebasable: remap its positions onto my outputs |
-| position delete | commute | commute | rebasable: remap onto its outputs | commute |
+| maintenance | commute | commute | conflict iff inputs intersect | retryable: the applied-deletes guard refuses me and I re-plan; later rebasable (remap its positions onto my outputs) |
+| position delete | commute | commute | retryable: the live-target check refuses me and I am planned again; later rebasable (remap onto its outputs) | commute |
 
 A position delete that leaves no row in a file takes the file out of the
 snapshot in the same record instead of writing a vector for it. Against
@@ -2469,7 +2809,10 @@ is a conflict, never a silent success. If the delete commits first, the
 compaction applies it or re-plans. Compactions keep mappings while any position
 delete planned before them can still retry.
 
-Model: `position-delete*`.
+A compaction committed in place takes the retryable class today, both ways
+([Compaction in place](#compaction-in-place)).
+
+Model: `position-delete*`, `replace-in-place*`.
 
 ### Concurrent ingest writers
 

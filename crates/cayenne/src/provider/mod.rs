@@ -100,6 +100,7 @@ pub(crate) mod hand_over;
 pub(crate) mod inline_flush;
 pub(crate) mod inlined_cache;
 pub(crate) mod key_conflicts;
+pub(crate) mod left_keys;
 pub(crate) mod lookup_index;
 pub(crate) mod maintenance;
 pub(crate) mod maintenance_metrics;
@@ -199,7 +200,7 @@ pub use table::{
     BeforeBatch, CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder,
     FileDeletionHold, IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath,
     LookupIndexSnapshotHold, PartlyVisibleBatch, PreparedAppendSnapshotPublish, ScanViewReuse,
-    SnapshotDirPins, replica_lags, sort_fits_one_merge,
+    SnapshotDirPins, TextQueryHold, replica_lags, sort_fits_one_merge,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{

@@ -663,7 +663,7 @@ async fn a_transaction_resolves_each_statement_and_commits_them_together() {
             let token = table.transaction_write_token().await;
             txn.register(
                 table.table_id().to_string(),
-                token,
+                token.clone(),
                 table.clone_for_write_operations(),
             );
             let staged = table
@@ -751,7 +751,7 @@ async fn a_failed_transaction_commit_is_resolved_by_its_durable_outcome() {
                     let token = table.transaction_write_token().await;
                     txn.register(
                         table.table_id().to_string(),
-                        token,
+                        token.clone(),
                         table.clone_for_write_operations(),
                     );
                     let stream = Box::pin(RecordBatchStreamAdapter::new(

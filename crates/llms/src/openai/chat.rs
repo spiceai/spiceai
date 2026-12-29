@@ -80,7 +80,7 @@ impl<C: Config + Send + Sync + Clone> Chat for Openai<C> {
                     let (first, second) = split_reasoning(s);
                     (Ok(first), second.map(Ok))
                 }
-                Err(e) => (Err(e), None),
+                Err(e) => (Err(crate::error_body::read_stream_error(e)), None),
             };
             futures::stream::iter(std::iter::once(first).chain(second))
         })))

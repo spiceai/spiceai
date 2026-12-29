@@ -46,7 +46,7 @@ use runtime_request_context::{AsyncMarker, RequestContext};
 use async_openai::types::chat::ReasoningEffort;
 use futures::StreamExt;
 use llms::chat::{
-    Chat,
+    Chat, endpoint_failure_message,
     nsql::{FailedAttempt, QueryGenerationContext, default::DefaultSqlGeneration},
 };
 use serde::{Deserialize, Serialize};
@@ -726,7 +726,8 @@ async fn handle_nsql_query(
             Err(e) => {
                 record_nsql_error(&span, &format!("Error running NSQL model: {e}"));
                 tracing::error!(target: "runtime::http::v1::nsql", "Error running NQL model: {}", super::loggable_error(zero_data_retention, &e));
-                return (StatusCode::INTERNAL_SERVER_ERROR, headers, e.to_string());
+                let message = endpoint_failure_message(&model, &e).unwrap_or_else(|| e.to_string());
+                return (StatusCode::INTERNAL_SERVER_ERROR, headers, message);
             }
         };
 
