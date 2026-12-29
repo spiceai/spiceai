@@ -431,7 +431,8 @@ impl CayenneTableProvider {
         }
         // It hands out no merge of these either.
         let writers = &handed_out.writers;
-        if !bake && !(writers.snapshots.is_empty() && writers.bake.is_empty()) {
+        let held_for_writer = !writers.snapshots.is_empty() || !writers.bake.is_empty();
+        if !bake && held_for_writer {
             return false;
         }
         let due = if bake {

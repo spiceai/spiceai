@@ -1165,7 +1165,7 @@ async fn random_writes_beside_replica_bakes_keep_every_row() {
         ..VortexConfig::default()
     };
     let mut pair = Pair::configured("handed_out_bake_random", 2, config).await;
-    let (mut bakes, mut merges) = (0, 0);
+    let (mut bakes, mut others) = (0, 0);
     for round in 0..12 {
         for step in 0..rng.range(1, 4) {
             random_write(&mut pair, &mut rng, round * 10 + step).await;
@@ -1187,11 +1187,11 @@ async fn random_writes_beside_replica_bakes_keep_every_row() {
         if merge.bake {
             bakes += 1;
         } else {
-            merges += 1;
+            others += 1;
         }
         pair.assert_rows().await;
     }
-    println!("{bakes} bakes, {merges} merges");
+    println!("{bakes} bakes, {others} other merges");
     assert!(bakes > 0);
 }
 
@@ -1683,7 +1683,7 @@ async fn random_writes_beside_several_merges_keep_every_row() {
     };
     let mut pair = Pair::configured("handed_out_several_random", 2, config).await;
     let mut returned: Vec<(bool, MergedSnapshot)> = Vec::new();
-    let (mut bakes, mut merges, mut most_out) = (0, 0, 0);
+    let (mut bakes, mut others, mut most_out) = (0, 0, 0);
     for round in 0..24 {
         for step in 0..rng.range(1, 5) {
             random_write(&mut pair, &mut rng, round * 10 + step).await;
@@ -1714,14 +1714,14 @@ async fn random_writes_beside_several_merges_keep_every_row() {
             let (bake, merged) = returned.swap_remove(usize::try_from(at).expect("in range"));
             match pair.commit(&merged).await {
                 MergeCommitOutcome::Committed if bake => bakes += 1,
-                MergeCommitOutcome::Committed => merges += 1,
+                MergeCommitOutcome::Committed => others += 1,
                 outcome => assert_eq!(outcome, MergeCommitOutcome::Overtaken),
             }
             pair.assert_rows().await;
         }
     }
-    println!("{bakes} bakes, {merges} merges, {most_out} out at once");
-    assert!(bakes > 0 && merges > 0 && most_out > 1);
+    println!("{bakes} bakes, {others} other merges, {most_out} out at once");
+    assert!(bakes > 0 && others > 0 && most_out > 1);
 }
 
 /// Instances that ask at the same time are each given a merge that fits them.
@@ -1741,17 +1741,17 @@ async fn asks_at_the_same_time_each_get_a_merge_that_fits() {
     *table.handed_out_merges.lock() = HandedOutMerges::default();
     let ask = || table.hand_out_merge(Some(each), true);
     let (first, second, third) = tokio::join!(ask(), ask(), ask());
-    let merges: Vec<HandedOutMerge> = [first, second, third]
+    let given: Vec<HandedOutMerge> = [first, second, third]
         .into_iter()
         .map(|merge| merge.expect("hand out").expect("a merge for each"))
         .collect();
-    assert!(merges.iter().all(|merge| merge.input_bytes() <= each));
-    let inputs: Vec<&String> = merges
+    assert!(given.iter().all(|merge| merge.input_bytes() <= each));
+    let inputs: Vec<&String> = given
         .iter()
         .flat_map(|merge| merge.inputs.iter().map(|input| &input.snapshot_id))
         .collect();
     assert_eq!(inputs.iter().collect::<BTreeSet<_>>().len(), inputs.len());
-    for merge in &merges {
+    for merge in &given {
         let merged = pair.merge(merge).await;
         assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
     }
