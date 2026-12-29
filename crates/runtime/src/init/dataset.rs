@@ -3312,7 +3312,7 @@ impl Runtime {
             table.as_ref(),
             spice_table::LayerWalk::Read,
         )
-        .map(|accelerated| accelerated.refresher())
+        .map(runtime_table::accelerated::AcceleratedTable::refresher)
     }
 
     /// Resolve a deferral schema for `ds` without contacting the
