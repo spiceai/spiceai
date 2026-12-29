@@ -26,7 +26,8 @@ use datafusion::{
 };
 use futures::Stream;
 use rdkafka::{
-    ClientConfig, Message, Offset,
+    ClientConfig, ClientContext, Message, Offset,
+    client::DefaultClientContext,
     config::RDKafkaLogLevel,
     consumer::{BaseConsumer, CommitMode, Consumer, RebalanceProtocol, StreamConsumer},
     error::KafkaError,
@@ -496,7 +497,16 @@ impl KafkaMetrics {
     }
 }
 
-impl rdkafka::ClientContext for KafkaConsumerContext {
+impl ClientContext for KafkaConsumerContext {
+    fn error(&self, error: KafkaError, reason: &str) {
+        // The consumer stream uses partition EOF to track catch-up.
+        if matches!(error, KafkaError::Global(RDKafkaErrorCode::PartitionEOF)) {
+            tracing::debug!(target: "rdkafka::client", "librdkafka: {error}: {reason}");
+        } else {
+            DefaultClientContext.error(error, reason);
+        }
+    }
+
     #[expect(clippy::cast_sign_loss)]
     fn stats(&self, statistics: rdkafka::Statistics) {
         // Calculate total consumer lag from all topic partitions
