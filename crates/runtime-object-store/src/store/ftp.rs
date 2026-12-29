@@ -36,7 +36,7 @@ use snafu::Snafu;
 use suppaftp::tokio::AsyncFtpStream;
 use suppaftp::types::FileType;
 use suppaftp::{FtpError, Status};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::sync::OnceCell;
 
 use super::common::{
@@ -56,7 +56,8 @@ const DEFAULT_POOL_SIZE: u32 = 4;
 /// calls even once the server recovers. 20s leaves the attempt failing inside the
 /// window the pool is already willing to wait.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long a server may stay silent after login, while it owes a reply or file data.
+/// How long to wait for a server after login: for one reply, for the next bytes of a transfer, or
+/// for a transfer to open (the data port, the connection to it and the first reply together).
 ///
 /// The same as curl's default for a server's reply (`CURLOPT_SERVER_RESPONSE_TIMEOUT`). A
 /// `client_timeout` above it raises it; a lower one bounds only the connection attempt, as
@@ -69,7 +70,9 @@ const POOL_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The server stopped answering a session that had logged in.
 #[derive(Debug, Snafu)]
-#[snafu(display("{action}: the server sent nothing for {limit:?}"))]
+#[snafu(display(
+    "{action}: the server did not answer within {limit:?}. If it is only slow, set `client_timeout` to a longer time"
+))]
 struct ServerSilentError {
     action: String,
     limit: Duration,
@@ -513,31 +516,27 @@ async fn list_names(
     )
     .await?;
     let mut stream = match opened {
-        Ok((_, stream)) => BufReader::new(stream),
+        Ok((_, stream)) => stream,
         Err(e) => return Ok(Err(e)),
     };
 
-    let mut names = Vec::new();
-    let mut line = Vec::new();
+    let mut listing = Vec::new();
     let read = loop {
-        line.clear();
-        match within_silence_limit(silence_limit, action, stream.read_until(b'\n', &mut line))
-            .await?
-        {
+        match within_silence_limit(silence_limit, action, stream.read_buf(&mut listing)).await? {
             Ok(0) => break Ok(()),
-            Ok(_) => {
-                let name = line.strip_suffix(b"\n").unwrap_or(&line);
-                let name = name.strip_suffix(b"\r").unwrap_or(name);
-                if !name.is_empty() {
-                    names.push(String::from_utf8_lossy(name).into_owned());
-                }
-            }
+            Ok(_) => {}
             Err(e) => break Err(FtpError::ConnectionError(e)),
         }
     };
-    let finished =
-        within_silence_limit(silence_limit, action, stream.into_inner().finish()).await?;
-    Ok(finished.and(read).map(|()| names))
+    let finished = within_silence_limit(silence_limit, action, stream.finish()).await?;
+    Ok(finished.and(read).map(|()| {
+        listing
+            .split(|byte| *byte == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .filter(|line| !line.is_empty())
+            .map(|line| String::from_utf8_lossy(line).into_owned())
+            .collect()
+    }))
 }
 
 fn listing_error(path: &str, error: &FtpError) -> object_store::Error {
@@ -1195,9 +1194,10 @@ mod tests {
     }
 
     /// A server with one folder of two files that stops answering at `stall`: a command, or
-    /// `NLST+` and `RETR+` for halfway through the data. An empty `stall` never does.
+    /// `NLST+` and `RETR+` for halfway through the data. With `slow` it sends each transfer in
+    /// five parts, 300 ms apart.
     async fn stalling_server(stall: &'static str) -> (FTPObjectStore, tokio::task::JoinHandle<()>) {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
         async fn session(socket: tokio::net::TcpStream, stall: &str) -> std::io::Result<()> {
@@ -1238,12 +1238,15 @@ mod tests {
                             (_, "") => b"d\r\n".to_vec(),
                             _ => b"d/a.csv\r\nd/b.csv\r\n".to_vec(),
                         };
-                        let (first, rest) = body.split_at(body.len() / 2);
-                        stream.write_all(first).await?;
-                        if stall.strip_suffix('+') == Some(verb) {
-                            std::future::pending::<()>().await;
+                        for part in body.chunks(body.len().div_ceil(5)) {
+                            stream.write_all(part).await?;
+                            if stall.strip_suffix('+') == Some(verb) {
+                                std::future::pending::<()>().await;
+                            }
+                            if stall == "slow" {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
                         }
-                        stream.write_all(rest).await?;
                         "226 done".to_string()
                     }
                     _ => "550 unavailable".to_string(),
@@ -1272,7 +1275,7 @@ mod tests {
             port.to_string(),
             Some(Duration::from_secs(5)),
         );
-        config.silence_limit = Duration::from_millis(500);
+        config.silence_limit = Duration::from_secs(1);
         let store = FTPObjectStore {
             inner: Arc::new(FTPInner::new(Arc::new(config))),
         };
@@ -1305,7 +1308,7 @@ mod tests {
     async fn a_silent_server_fails_the_listing_and_the_read() {
         // (stops at, the listing fails, the read fails)
         for (stall, listing_fails, read_fails) in [
-            ("", false, false),
+            ("slow", false, false),
             ("NLST", true, false),
             ("NLST+", true, false),
             ("SIZE", true, true),
