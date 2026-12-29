@@ -556,7 +556,9 @@ async fn a_model_larger_than_memory_says_what_to_do() {
     }
 }
 
-/// The memory counts once, not a second time for the layers that fit on no other device.
+/// The memory counts once, not a second time for the layers that fit on no other device. A build
+/// with a GPU feature may load the model on the GPU, whose memory is counted by itself.
+#[cfg(not(any(feature = "metal", feature = "cuda")))]
 #[tokio::test]
 async fn a_model_of_one_and_a_half_times_the_memory_does_not_fit() {
     let available = mistralrs_core::MemoryUsage
