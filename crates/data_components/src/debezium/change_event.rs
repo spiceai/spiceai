@@ -127,6 +127,39 @@ fn serialize_shared_schema<S: Serializer>(
 }
 
 impl ChangeEvent {
+    /// The delete a tombstone for `key` stands for. Its `before` image holds only
+    /// the key's fields, which its schema describes as the key's schema does.
+    #[must_use]
+    pub fn delete_of_key(key: &ChangeEventKey) -> Self {
+        let image = |name: &str| Field {
+            field_type: "struct".to_string(),
+            fields: Some(key.schema.fields.clone()),
+            optional: true,
+            name: None,
+            field: Some(name.to_string()),
+            version: None,
+            parameters: None,
+            items: None,
+            default: None,
+        };
+        Self {
+            schema: Some(Arc::new(Schema {
+                schema_type: "struct".to_string(),
+                fields: vec![image("before"), image("after")],
+                optional: false,
+                name: key.schema.name.clone(),
+            })),
+            payload: Payload {
+                before: Some(key.payload.clone()),
+                after: serde_json::Value::Null,
+                source: Source::default(),
+                op: Op::Delete,
+                ts_ms: 0,
+                transaction: None,
+            },
+        }
+    }
+
     pub fn from_bytes(bytz: &[u8]) -> Result<Self, serde_json::Error> {
         serde_json::from_slice(bytz)
     }

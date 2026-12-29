@@ -22,10 +22,12 @@ use crate::kafka::{
     rdkafka::error::KafkaError,
 };
 use crate::{
-    cdc::{self, ChangeBatch, ChangeEnvelope, ChangesStream},
+    cdc::{
+        self, ChangeBatch, ChangeEnvelope, ChangesStream, changes_schema, nullable_table_schema,
+    },
     debezium::{
         arrow::{ColumnDefaults, changes},
-        change_event::{ChangeEvent, ChangeEventKey},
+        change_event::{ChangeEvent, ChangeEventKey, Op},
     },
     kafka::{Error, KafkaConsumer},
     schema_projection::SchemaProjection,
@@ -152,7 +154,7 @@ impl DebeziumKafka {
     }
 
     pub fn stream_changes(&self) -> ChangesStream {
-        let schema = Arc::clone(&self.schema);
+        let schemas = ChunkSchemas::new(&self.schema);
         let primary_keys = self.primary_keys.clone();
         let consumer = self.consumer;
         let offset_commit_hook = self.offset_commit_hook.clone();
@@ -163,9 +165,9 @@ impl DebeziumKafka {
         let runtime_status = self.runtime_status.clone();
         runtime_metrics::acceleration::seed_cdc_decode_errors(&dataset_name);
         changes_after_catch_up(consumer, Arc::clone(&self.schema), move |mut catch_up| {
-            let signal_schema = Arc::clone(&schema);
+            let signal_schema = Arc::clone(&schemas.table);
             let batches = consumer
-                .stream_json::<ChangeEventKey, ChangeEvent>()
+                .stream_json_and_tombstones::<ChangeEventKey, ChangeEvent>()
                 .chunks_timeout(batching.0, batching.1);
             // The consumer's fetch position has moved past every message in a batch,
             // so each one is delivered here or never again. Receive errors go out
@@ -209,7 +211,7 @@ impl DebeziumKafka {
                                 items.push(decode_debezium_chunk(
                                     DecodeChunk {
                                         dataset_name: dataset_name.as_str(),
-                                        schema: &schema,
+                                        schemas: &schemas,
                                         primary_keys: &primary_keys,
                                         projection: projection.as_ref(),
                                         column_defaults: &column_defaults,
@@ -232,7 +234,7 @@ impl DebeziumKafka {
                     items.push(decode_debezium_chunk(
                         DecodeChunk {
                             dataset_name: dataset_name.as_str(),
-                            schema: &schema,
+                            schemas: &schemas,
                             primary_keys: &primary_keys,
                             projection: projection.as_ref(),
                             column_defaults: &column_defaults,
@@ -252,9 +254,31 @@ impl DebeziumKafka {
     }
 }
 
+/// The schemas a change stream decodes with. A tombstone gives a deleted row's key and
+/// no other column, so every batch of the stream declares its columns nullable: batches
+/// are concatenated downstream, which needs one schema.
+struct ChunkSchemas {
+    /// The dataset's schema, which every event with a row is checked against.
+    table: SchemaRef,
+    nullable_table: SchemaRef,
+    /// The change-event schema of `nullable_table`.
+    changes: SchemaRef,
+}
+
+impl ChunkSchemas {
+    fn new(table: &SchemaRef) -> Self {
+        let nullable_table = Arc::new(nullable_table_schema(table));
+        Self {
+            table: Arc::clone(table),
+            changes: Arc::new(changes_schema(&nullable_table)),
+            nullable_table,
+        }
+    }
+}
+
 struct DecodeChunk<'a> {
     dataset_name: &'a str,
-    schema: &'a SchemaRef,
+    schemas: &'a ChunkSchemas,
     primary_keys: &'a [String],
     projection: Option<&'a SchemaProjection>,
     column_defaults: &'a ColumnDefaults,
@@ -325,6 +349,33 @@ fn decode_one_change(
     .map_err(|e| e.skip_cause())
 }
 
+/// Whether the fields of `key` are exactly the `primary_keys` rows are stored by. Only
+/// then does a tombstone name the rows to delete: a key with fewer or other fields can
+/// match rows the source still has.
+fn key_identifies_rows(key: &ChangeEventKey, primary_keys: &[String]) -> bool {
+    let fields = key.get_primary_key();
+    !primary_keys.is_empty()
+        && fields.len() == primary_keys.len()
+        && primary_keys.iter().all(|column| fields.contains(column))
+}
+
+/// Decodes the delete a tombstone for `key` stands for, as [`decode_one_change`] decodes
+/// an event.
+fn decode_tombstone(
+    schemas: &ChunkSchemas,
+    primary_keys: &[String],
+    key: &ChangeEventKey,
+    projection: Option<&SchemaProjection>,
+) -> Result<ChangeBatch, Cow<'static, str>> {
+    changes::to_change_batch(
+        &schemas.nullable_table,
+        primary_keys,
+        &ChangeEvent::delete_of_key(key),
+        projection,
+    )
+    .map_err(|e| e.skip_cause())
+}
+
 fn concat_decoded_change_batches(
     schema: &SchemaRef,
     primary_keys: &[String],
@@ -357,20 +408,43 @@ fn concat_decoded_change_batches(
 
 fn decode_debezium_chunk(
     ctx: DecodeChunk<'_>,
-    messages: &[KafkaMessage<'static, ChangeEventKey, ChangeEvent>],
+    messages: &[KafkaMessage<'static, ChangeEventKey, Option<ChangeEvent>>],
     extra_offsets: &[(String, i32, i64)],
     catch_up: &mut CatchUp,
 ) -> Result<ChangeEnvelope, cdc::StreamError> {
     let mut decoded = Vec::with_capacity(messages.len());
+    // The key of the delete decoded last. Debezium follows each delete with a tombstone
+    // for the same key, which has nothing left to delete.
+    let mut just_deleted: Option<&serde_json::Value> = None;
     for message in messages {
-        match decode_one_change(
-            ctx.schema,
-            ctx.primary_keys,
-            message.value(),
-            ctx.projection,
-            ctx.column_defaults,
-        ) {
-            Ok(batch) => decoded.push(batch),
+        let deleted = just_deleted.take();
+        let batch = match (message.value(), message.key()) {
+            (Some(change), key) => {
+                let batch = decode_one_change(
+                    &ctx.schemas.table,
+                    ctx.primary_keys,
+                    change,
+                    ctx.projection,
+                    ctx.column_defaults,
+                );
+                if batch.is_ok() && matches!(change.payload.op, Op::Delete) {
+                    just_deleted = key.map(|key| &key.payload);
+                }
+                batch
+            }
+            (None, Some(key))
+                if deleted != Some(&key.payload) && key_identifies_rows(key, ctx.primary_keys) =>
+            {
+                decode_tombstone(ctx.schemas, ctx.primary_keys, key, ctx.projection)
+            }
+            (None, _) => continue,
+        };
+        match batch {
+            Ok(batch) => decoded.push(
+                batch
+                    .with_nullable_data(&ctx.schemas.changes)
+                    .map_err(|e| cdc::StreamError::Arrow(e.to_string()))?,
+            ),
             Err(cause) => report_skipped_change_event(
                 ctx.dataset_name,
                 message.topic(),
@@ -382,8 +456,12 @@ fn decode_debezium_chunk(
         }
     }
 
-    let change_batch =
-        concat_decoded_change_batches(ctx.schema, ctx.primary_keys, ctx.projection, decoded)?;
+    let change_batch = concat_decoded_change_batches(
+        &ctx.schemas.nullable_table,
+        ctx.primary_keys,
+        ctx.projection,
+        decoded,
+    )?;
     let positions = messages
         .iter()
         .map(|message| {

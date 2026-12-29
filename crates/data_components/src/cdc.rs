@@ -30,7 +30,9 @@ pub use config::{
 
 use arrow::error::ArrowError;
 use arrow::{
-    array::{Array, ArrayRef, BooleanArray, ListArray, RecordBatch, StringArray, StructArray},
+    array::{
+        Array, ArrayRef, AsArray, BooleanArray, ListArray, RecordBatch, StringArray, StructArray,
+    },
     compute::kernels::nullif::nullif,
     datatypes::{DataType, Field, Fields, Schema, SchemaRef},
 };
@@ -1547,6 +1549,16 @@ pub fn changes_schema(table_schema: &Schema) -> Schema {
     ])
 }
 
+/// `table_schema` with every column nullable, so that a delete known only by its key
+/// can be carried in the same schema as every other change of the table.
+#[must_use]
+pub(crate) fn nullable_table_schema(table_schema: &Schema) -> Schema {
+    Schema::new_with_metadata(
+        nullable_fields(table_schema.fields()),
+        table_schema.metadata().clone(),
+    )
+}
+
 /// The change-event schema extended with the row's **before-image**: the values
 /// the row held prior to an `UPDATE`/`DELETE`.
 ///
@@ -1802,6 +1814,29 @@ impl ChangeBatch {
             unreachable!("The schema is validated to have a 'data' field which is a StructArray");
         };
         data_col.slice(row, 1).into()
+    }
+
+    /// The same changes in `schema`, the [`changes_schema`] of the table with every
+    /// column nullable ([`nullable_table_schema`]).
+    ///
+    /// # Errors
+    /// Returns an error if `schema` differs from this batch's in more than that.
+    pub(crate) fn with_nullable_data(mut self, schema: &SchemaRef) -> Result<Self, ArrowError> {
+        let mut columns = self.record.columns().to_vec();
+        let DataType::Struct(fields) = schema.field(self.data_idx).data_type() else {
+            return Err(ArrowError::SchemaError(
+                "the 'data' field of a changes schema is not a struct".to_string(),
+            ));
+        };
+        let data = columns[self.data_idx].as_struct();
+        let data = StructArray::try_new(
+            fields.clone(),
+            data.columns().to_vec(),
+            data.nulls().cloned(),
+        )?;
+        columns[self.data_idx] = Arc::new(data);
+        self.record = RecordBatch::try_new(Arc::clone(schema), columns)?;
+        Ok(self)
     }
 
     #[must_use]

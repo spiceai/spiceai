@@ -1076,49 +1076,48 @@ impl KafkaConsumer {
         }
     }
 
-    /// Stream JSON messages from the Kafka topic.
+    /// Stream JSON messages from the Kafka topic, without its tombstones.
     pub fn stream_json<K: DeserializeOwned, V: DeserializeOwned>(
         &self,
     ) -> impl Stream<Item = Result<KafkaMessage<'_, K, V>>> {
-        self.consumer.stream().filter_map(move |msg| {
-            let msg = match msg {
-                Ok(msg) => msg,
-                Err(e) => return Some(Err(Error::UnableToReceiveMessage { source: e })),
-            };
+        self.stream_json_and_tombstones::<K, V>()
+            .filter_map(|message| match message {
+                Ok(KafkaMessage { msg, key, value }) => {
+                    value.map(|value| Ok(KafkaMessage::new(msg, key, value)))
+                }
+                Err(e) => Some(Err(e)),
+            })
+    }
+
+    /// Stream JSON messages from the Kafka topic. A tombstone, which is a message
+    /// with a key and no payload, has the value `None`.
+    pub fn stream_json_and_tombstones<K: DeserializeOwned, V: DeserializeOwned>(
+        &self,
+    ) -> impl Stream<Item = Result<KafkaMessage<'_, K, Option<V>>>> {
+        self.consumer.stream().map(move |msg| {
+            let msg = msg.context(UnableToReceiveMessageSnafu)?;
 
             let topic = msg.topic().to_string();
             let partition = msg.partition();
             let offset = msg.offset();
 
-            let key = match msg.key() {
-                Some(key_bytes) => match serde_json::from_slice(key_bytes) {
-                    Ok(key) => Some(key),
-                    Err(e) => {
-                        return Some(Err(Error::UnableToDeserializeJsonMessage {
-                            topic,
-                            partition,
-                            offset,
-                            source: e,
-                        }));
-                    }
-                },
-                None => None,
+            let not_json = UnableToDeserializeJsonMessageSnafu {
+                topic,
+                partition,
+                offset,
             };
+            let key = msg
+                .key()
+                .map(serde_json::from_slice)
+                .transpose()
+                .context(not_json.clone())?;
+            let value = msg
+                .payload()
+                .map(serde_json::from_slice)
+                .transpose()
+                .context(not_json)?;
 
-            let payload = msg.payload()?;
-            let value = match serde_json::from_slice(payload) {
-                Ok(value) => value,
-                Err(e) => {
-                    return Some(Err(Error::UnableToDeserializeJsonMessage {
-                        topic,
-                        partition,
-                        offset,
-                        source: e,
-                    }));
-                }
-            };
-
-            Some(Ok(KafkaMessage::new(msg, key, value)))
+            Ok(KafkaMessage::new(msg, key, value))
         })
     }
 
