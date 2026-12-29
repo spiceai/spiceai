@@ -2751,7 +2751,7 @@ lose the head: its swap rides in the writer's next record.
 3. **Merge.** The replica reads the head after the answer arrived, so its state
    holds every delete up to the cutoff that is still in the location. It merges
    the inputs only if it holds exactly the files named, and the newest delete the
-   writer saw when that one can hide a row of theirs. The writer drops a delete
+   writer saw when that one is at or below the cutoff and can hide a row of theirs. The writer drops a delete
    from the location once no live file needs it, and can keep it in memory for
    longer. The replica uploads the outputs with create-only `PUT`s, and
    returns their names, sizes and statistics (`Publish` with `replace_files`).

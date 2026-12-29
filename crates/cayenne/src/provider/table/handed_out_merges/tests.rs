@@ -1839,6 +1839,12 @@ async fn a_replica_merges_after_the_writer_retired_its_deletes() {
     let mut pair = Pair::configured("handed_out_retired_deletes", 6, config).await;
     let table = Arc::clone(&pair.writer.table);
     let merge = pair.hand_out().await;
+    let newest = table.deletion_index_max_sequence();
+    assert_eq!(merge.newest_delete, newest);
+    let mut ahead = merge.clone();
+    ahead.newest_delete = newest.map(|newest| newest + 1);
+    let refused = pair.replica.table.run_handed_out_merge(ahead).await;
+    assert!(refused.expect("run").is_none(), "it lacks that delete");
     let merged = pair.merge(&merge).await;
     assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
     table.sweep_orphaned_deletion_vectors(1, 1000).await;
@@ -1851,6 +1857,8 @@ async fn a_replica_merges_after_the_writer_retired_its_deletes() {
         pair.upsert(first, first + 99, 50 + batch).await;
     }
     let merge = pair.hand_out().await;
+    assert_eq!(table.deletion_index_max_sequence(), newest);
+    assert_eq!(merge.newest_delete, None);
     let merged = pair.merge(&merge).await;
     assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
     pair.assert_rows().await;

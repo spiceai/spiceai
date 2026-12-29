@@ -46,8 +46,8 @@ pub struct HandedOutMerge {
     /// committed when the writer sends this.
     #[prost(int64, tag = "4")]
     pub(in crate::provider) cutoff: i64,
-    /// The newest delete the writer's index held, absent when none can hide a row
-    /// of the inputs.
+    /// The newest delete the writer's index held, absent when it hides no row
+    /// of the inputs, or is above the cutoff.
     #[prost(int64, optional, tag = "5")]
     pub(in crate::provider) newest_delete: Option<i64>,
     /// [`crate::stats::schema_identity`] of the dataset's schema.

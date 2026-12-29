@@ -170,7 +170,8 @@ steps:
   - <<: *same_rows
     only: [a, b]
 
-  # Enough deletes for a bake, which B runs while the source changes more rows.
+  # Enough deletes for a bake, which B runs while the source changes more rows. The
+  # index holds a key once however often it changes, so the rows outnumber the trigger.
   - source-exec:
       src: INSERT INTO orders SELECT 3000000 + i, 'B', i FROM generate_series(1, 40000) AS i
     only: a
