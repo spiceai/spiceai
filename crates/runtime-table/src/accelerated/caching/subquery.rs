@@ -26,18 +26,25 @@ use datafusion::{
     catalog::Session,
     common::{
         DFSchemaRef,
-        tree_node::{Transformed, TreeNode, TreeNodeRecursion},
+        tree_node::{Transformed, TreeNodeRecursion},
     },
+    config::ConfigOptions,
     datasource::DefaultTableSource,
     error::{DataFusionError, Result},
-    execution::{SendableRecordBatchStream, SessionState, TaskContext},
+    execution::{
+        SendableRecordBatchStream, SessionState, TaskContext,
+        memory_pool::{MemoryConsumer, MemoryReservation},
+    },
     logical_expr::{
-        Expr, Extension, Filter, LogicalPlan, Operator, Subquery, UserDefinedLogicalNode,
+        Expr, Extension, Filter, LogicalPlan, LogicalPlanBuilder, Operator, UserDefinedLogicalNode,
         UserDefinedLogicalNodeCore, lit,
         physical_planning_context::PhysicalPlanningContext,
         utils::{conjunction, split_conjunction},
     },
-    optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule},
+    optimizer::{
+        AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerContext, OptimizerRule,
+        push_down_filter::PushDownFilter,
+    },
     physical_expr::EquivalenceProperties,
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PhysicalExpr, PlanProperties,
@@ -48,7 +55,7 @@ use datafusion::{
     physical_planner::{ExtensionPlanner, PhysicalPlanner},
     scalar::ScalarValue,
 };
-use datafusion_optimizer_rules::physical_plan::http_subquery_pushdown::materialize_string_values;
+use datafusion_optimizer_rules::physical_plan::http_subquery_pushdown::try_materialize_string_values;
 use futures::TryStreamExt;
 
 use super::super::{AcceleratedTable, RefreshMode};
@@ -64,6 +71,14 @@ fn caching_scan(mut plan: &LogicalPlan) -> Option<&AcceleratedTable> {
         return None;
     };
     let source = scan.source.downcast_ref::<DefaultTableSource>()?;
+    if !scan
+        .source
+        .schema()
+        .metadata()
+        .contains_key(arrow_tools::metadata_keys::HTTP_RESPONSE_STATUS_METADATA_KEY)
+    {
+        return None;
+    }
     // The federation analyzer can already have pushed a request expression
     // into the scan. That scan already handles or rejects the expression.
     if scan
@@ -80,45 +95,99 @@ fn caching_scan(mut plan: &LogicalPlan) -> Option<&AcceleratedTable> {
     .filter(|table| table.refresh_mode == RefreshMode::Caching)
 }
 
+// On a scheduler, capture the request before the partition analyzer replaces
+// the accelerated table with Flight SQL scans. Those scans remain inputs, so
+// the scheduler sends literal constraints to the assigned executors.
+impl AnalyzerRule for RequestSubqueries {
+    fn name(&self) -> &'static str {
+        "partitioned_caching_request_subqueries"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+        let config = OptimizerContext::new();
+        Ok(plan
+            .transform_down_with_subqueries(|p| self.rewrite(p, &config))?
+            .data)
+    }
+}
+
+// Let DataFusion translate column names through projection and alias layers
+// before taking ownership of any part of the request.
+fn request_below(mut plan: &LogicalPlan, mut subquery: bool) -> bool {
+    loop {
+        match plan {
+            LogicalPlan::Projection(p) => plan = &p.input,
+            LogicalPlan::SubqueryAlias(a) => plan = &a.input,
+            LogicalPlan::Filter(f) => {
+                subquery |= util::expr::cannot_be_evaluated_at_scan(&f.predicate);
+                plan = &f.input;
+            }
+            _ => return subquery && caching_scan(plan).is_some(),
+        }
+    }
+}
+
 impl OptimizerRule for RequestSubqueries {
     fn name(&self) -> &'static str {
         "caching_request_subqueries"
     }
 
     fn apply_order(&self) -> Option<ApplyOrder> {
-        Some(ApplyOrder::BottomUp)
+        Some(ApplyOrder::TopDown)
     }
 
     fn rewrite(
         &self,
         plan: LogicalPlan,
-        _: &dyn OptimizerConfig,
+        config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
         let LogicalPlan::Filter(filter) = &plan else {
             return Ok(Transformed::no(plan));
         };
-        if !util::expr::cannot_be_evaluated_at_scan(&filter.predicate)
-            || caching_scan(&filter.input).is_none()
-        {
+        let subquery = util::expr::cannot_be_evaluated_at_scan(&filter.predicate);
+        if !subquery && !super::names_request_column(&filter.predicate) {
             return Ok(Transformed::no(plan));
         }
-        // Leave response predicates to normal decorrelation. Every part of
-        // the request, including literal path/body constraints, belongs to
-        // the same lookup.
+        if !request_below(&filter.input, subquery) {
+            return Ok(Transformed::no(plan));
+        }
+        if let LogicalPlan::Filter(inner) = filter.input.as_ref() {
+            let predicate = inner.predicate.clone().and(filter.predicate.clone());
+            return self.rewrite(
+                LogicalPlan::Filter(Filter::try_new(predicate, Arc::clone(&inner.input))?),
+                config,
+            );
+        }
+        if caching_scan(&filter.input).is_none() {
+            return PushDownFilter::new().rewrite(plan, config);
+        }
+
+        // Keep ordinary response filters with the lookup. A conditional
+        // request can simplify to TRUE, leaving just those filters. Response
+        // subqueries still go through DataFusion's normal decorrelation.
         let (request, residual): (Vec<_>, Vec<_>) = split_conjunction(&filter.predicate)
             .into_iter()
             .cloned()
-            .partition(super::names_request_column);
+            .partition(|e| {
+                !util::expr::cannot_be_evaluated_at_scan(e) || super::names_request_column(e)
+            });
         let Some(predicate) = conjunction(request) else {
             return Ok(Transformed::no(plan));
         };
-        let mut inputs = vec![Arc::clone(&filter.input)];
-        collect_inputs(&predicate, &mut inputs)?;
-        if inputs.len() == 1 {
+        if !util::expr::cannot_be_evaluated_at_scan(&predicate) {
             return Ok(Transformed::no(plan));
         }
+        let mut parts = Parts::default();
+        let condition = parts.parse(&predicate)?;
+        let mut inputs = vec![Arc::clone(&filter.input)];
+        inputs.extend(parts.sources);
         let node = LogicalPlan::Extension(Extension {
-            node: Arc::new(Request { predicate, inputs }),
+            node: Arc::new(Request {
+                condition,
+                parameters: parts.parameters,
+                expressions: parts.expressions,
+                inputs,
+            }),
         });
         let plan = if let Some(rest) = conjunction(residual) {
             LogicalPlan::Filter(Filter::try_new(rest, Arc::new(node))?)
@@ -135,34 +204,103 @@ fn unsupported() -> DataFusionError {
     )
 }
 
-// Only positive membership tests permit dropping NULLs from the list: FALSE
-// and UNKNOWN both fail a WHERE condition composed of AND and OR.
-fn collect_inputs(expr: &Expr, inputs: &mut Vec<Arc<LogicalPlan>>) -> Result<()> {
-    if !util::expr::cannot_be_evaluated_at_scan(expr) {
-        return Ok(());
+// Keep ordinary expressions visible for parameter substitution (PREPARE).
+// Only the shape of AND/OR and the source of each parameter are opaque to
+// decorrelation. Each leaf indexes either a static expression or a subquery.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
+enum Condition {
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+    Static(usize),
+    Parameter(usize),
+}
+
+impl Condition {
+    fn resolve(&self, expressions: &[Expr], values: &[Expr]) -> Result<Expr> {
+        match self {
+            Self::And(l, r) => Ok(l
+                .resolve(expressions, values)?
+                .and(r.resolve(expressions, values)?)),
+            Self::Or(l, r) => Ok(l
+                .resolve(expressions, values)?
+                .or(r.resolve(expressions, values)?)),
+            Self::Static(i) => expressions.get(*i).cloned().ok_or_else(unsupported),
+            Self::Parameter(i) => values.get(*i).cloned().ok_or_else(unsupported),
+        }
     }
-    let query: &Subquery = match expr {
-        Expr::BinaryExpr(binary) if matches!(binary.op, Operator::And | Operator::Or) => {
-            collect_inputs(&binary.left, inputs)?;
-            return collect_inputs(&binary.right, inputs);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
+enum Parameter {
+    In(Expr),
+    Exists { negated: bool },
+    Equal(Expr),
+}
+
+#[derive(Default)]
+struct Parts {
+    expressions: Vec<Expr>,
+    parameters: Vec<Parameter>,
+    sources: Vec<Arc<LogicalPlan>>,
+}
+
+impl Parts {
+    fn parse(&mut self, expr: &Expr) -> Result<Condition> {
+        if !util::expr::cannot_be_evaluated_at_scan(expr) {
+            self.expressions.push(expr.clone());
+            return Ok(Condition::Static(self.expressions.len() - 1));
         }
-        Expr::Exists(exists) => &exists.subquery,
-        Expr::InSubquery(list) if !list.negated && request_column(&list.expr).is_some() => {
-            &list.subquery
-        }
-        Expr::BinaryExpr(binary) if binary.op == Operator::Eq => {
-            match (binary.left.as_ref(), binary.right.as_ref()) {
-                (column, Expr::ScalarSubquery(query)) if request_column(column).is_some() => query,
-                _ => return Err(unsupported()),
+        let (parameter, query) = match expr {
+            Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or) => {
+                let left = Box::new(self.parse(&b.left)?);
+                let right = Box::new(self.parse(&b.right)?);
+                return Ok(if b.op == Operator::And {
+                    Condition::And(left, right)
+                } else {
+                    Condition::Or(left, right)
+                });
             }
+            Expr::Exists(exists) => (
+                Parameter::Exists {
+                    negated: exists.negated,
+                },
+                &exists.subquery,
+            ),
+            Expr::InSubquery(list) if !list.negated => (
+                Parameter::In(request_column(&list.expr).ok_or_else(unsupported)?.clone()),
+                &list.subquery,
+            ),
+            Expr::BinaryExpr(b) if b.op == Operator::Eq => {
+                let ((column, Expr::ScalarSubquery(query)) | (Expr::ScalarSubquery(query), column)) =
+                    (b.left.as_ref(), b.right.as_ref())
+                else {
+                    return Err(unsupported());
+                };
+                (
+                    Parameter::Equal(request_column(column).ok_or_else(unsupported)?.clone()),
+                    query,
+                )
+            }
+            _ => return Err(unsupported()),
+        };
+        if !query.outer_ref_columns.is_empty() {
+            return Err(unsupported());
         }
-        _ => return Err(unsupported()),
-    };
-    if !query.outer_ref_columns.is_empty() {
-        return Err(unsupported());
+        // EXISTS needs only cardinality. Let projection pruning discard
+        // unused expressions while preserving grouping, LIMIT and OFFSET.
+        let source = if matches!(parameter, Parameter::Exists { .. }) {
+            Arc::new(
+                LogicalPlanBuilder::new_from_arc(Arc::clone(&query.subquery))
+                    .project([lit(true)])?
+                    .build()?,
+            )
+        } else {
+            Arc::clone(&query.subquery)
+        };
+        self.sources.push(source);
+        self.parameters.push(parameter);
+        Ok(Condition::Parameter(self.parameters.len() - 1))
     }
-    inputs.push(Arc::clone(&query.subquery));
-    Ok(())
 }
 
 fn request_column(expr: &Expr) -> Option<&Expr> {
@@ -175,7 +313,9 @@ fn request_column(expr: &Expr) -> Option<&Expr> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
 struct Request {
-    predicate: Expr,
+    condition: Condition,
+    parameters: Vec<Parameter>,
+    expressions: Vec<Expr>,
     // The scan stays visible to dependency tracking. Subsequent inputs are
     // the parameter sources, in expression traversal order.
     inputs: Vec<Arc<LogicalPlan>>,
@@ -192,7 +332,7 @@ impl UserDefinedLogicalNodeCore for Request {
         self.inputs[0].schema()
     }
     fn expressions(&self) -> Vec<Expr> {
-        Vec::new()
+        self.expressions.clone()
     }
 
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -204,13 +344,15 @@ impl UserDefinedLogicalNodeCore for Request {
     }
 
     fn with_exprs_and_inputs(&self, exprs: Vec<Expr>, inputs: Vec<LogicalPlan>) -> Result<Self> {
-        if !exprs.is_empty() || inputs.len() != self.inputs.len() {
+        if exprs.len() != self.expressions.len() || inputs.len() != self.inputs.len() {
             return Err(DataFusionError::Internal(
                 "Invalid caching request inputs".into(),
             ));
         }
         Ok(Self {
-            predicate: self.predicate.clone(),
+            condition: self.condition.clone(),
+            parameters: self.parameters.clone(),
+            expressions: exprs,
             inputs: inputs.into_iter().map(Arc::new).collect(),
         })
     }
@@ -241,8 +383,6 @@ impl ExtensionPlanner for RequestSubqueries {
             .ok_or_else(|| {
                 DataFusionError::Internal("Missing session for caching request".into())
             })?;
-        let table = caching_scan(&request.inputs[0]).ok_or_else(unsupported)?;
-        let source = table.get_federated_table_ref().table_provider().await;
         let properties = PlanProperties::new(
             EquivalenceProperties::new(scan.schema()),
             Partitioning::UnknownPartitioning(1),
@@ -251,9 +391,10 @@ impl ExtensionPlanner for RequestSubqueries {
         );
         Ok(Some(Arc::new(RequestExec {
             plan: Arc::clone(&request.inputs[0]),
-            predicate: request.predicate.clone(),
+            condition: request.condition.clone(),
+            parameters: request.parameters.clone(),
+            expressions: request.expressions.clone(),
             sources: sources.to_vec(),
-            request_limit: super::RequestEntryRestriction::request_limit(source.as_ref()),
             state: Arc::new(state.clone()),
             properties: Arc::new(properties),
         })))
@@ -263,9 +404,10 @@ impl ExtensionPlanner for RequestSubqueries {
 #[derive(Clone)]
 struct RequestExec {
     plan: Arc<LogicalPlan>,
-    predicate: Expr,
+    condition: Condition,
+    parameters: Vec<Parameter>,
+    expressions: Vec<Expr>,
     sources: Vec<Arc<dyn ExecutionPlan>>,
-    request_limit: usize,
     state: Arc<SessionState>,
     properties: Arc<PlanProperties>,
 }
@@ -330,49 +472,24 @@ impl ExecutionPlan for RequestExec {
             ));
         }
         let request = self.clone();
-        let stream = futures::stream::once(async move {
-            let mut sources = request.sources.iter();
-            let mut bindings = Vec::new();
-            request.predicate.apply(|expr| {
-                if matches!(
-                    expr,
-                    Expr::Exists(_) | Expr::InSubquery(_) | Expr::ScalarSubquery(_)
-                ) {
-                    let source = sources.next().ok_or_else(|| {
-                        DataFusionError::Internal("Missing request parameter source".into())
-                    })?;
-                    bindings.push(bind(
-                        expr.clone(),
-                        Arc::clone(source),
-                        Arc::clone(&context),
-                        request.request_limit,
-                    ));
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })?;
-            let values = futures::future::try_join_all(bindings).await?;
-            let mut values = values.into_iter();
-            let predicate = request
-                .predicate
-                .transform_down(|expr| {
-                    if matches!(
-                        expr,
-                        Expr::Exists(_) | Expr::InSubquery(_) | Expr::ScalarSubquery(_)
-                    ) {
-                        return Ok(Transformed::yes(values.next().ok_or_else(unsupported)?));
-                    }
-                    Ok(Transformed::no(expr))
-                })?
-                .data;
-            // Plan the literal predicate through the normal cache path. This
-            // preserves method selection, TTL, residual filters and limits.
-            let plan = LogicalPlan::Filter(Filter::try_new(predicate, request.plan)?);
-            let mut state = Arc::unwrap_or_clone(request.state);
-            *state.config_mut() = context.session_config().clone();
-            let physical = state.create_physical_plan(&plan).await?;
-            execute_stream(physical, context)
-        })
-        .try_flatten();
+        let stream =
+            futures::stream::once(async move {
+                let memory =
+                    MemoryConsumer::new("HTTP request parameters").register(context.memory_pool());
+                let bindings = request.parameters.into_iter().zip(request.sources).map(
+                    |(parameter, source)| bind(parameter, source, Arc::clone(&context), &memory),
+                );
+                let values = futures::future::try_join_all(bindings).await?;
+                let predicate = request.condition.resolve(&request.expressions, &values)?;
+                // Plan the literal predicate through the normal cache path. This
+                // preserves method selection, TTL, residual filters and limits.
+                let plan = LogicalPlan::Filter(Filter::try_new(predicate, request.plan)?);
+                let mut state = Arc::unwrap_or_clone(request.state);
+                *state.config_mut() = context.session_config().clone();
+                let physical = state.create_physical_plan(&plan).await?;
+                execute_stream(physical, context)
+            })
+            .try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
             stream,
@@ -381,33 +498,35 @@ impl ExecutionPlan for RequestExec {
 }
 
 async fn bind(
-    expr: Expr,
+    parameter: Parameter,
     source: Arc<dyn ExecutionPlan>,
     context: Arc<TaskContext>,
-    request_limit: usize,
+    memory: &MemoryReservation,
 ) -> Result<Expr> {
-    match expr {
-        Expr::InSubquery(list) => {
-            let column = request_column(&list.expr).ok_or_else(unsupported)?;
-            let values = materialize_string_values(&source, &context, 0, request_limit).await?;
+    match parameter {
+        Parameter::In(column) => {
+            // Raw values are not request counts. Only the connector can
+            // enforce the configured bound after normalization and combining
+            // all request columns. Charge distinct values while building IN.
+            let values = try_materialize_string_values(&source, &context, 0, |_, value| {
+                memory.try_grow(value.len().saturating_add(size_of::<Expr>()))
+            })
+            .await?;
             if values.is_empty() {
                 return Ok(lit(false));
             }
-            Ok(column
-                .clone()
-                .in_list(values.into_iter().map(lit).collect(), false))
+            Ok(column.in_list(values.into_iter().map(lit).collect(), false))
         }
-        Expr::Exists(exists) => {
+        Parameter::Exists { negated } => {
             let mut rows = execute_stream(source, context)?;
             while let Some(batch) = rows.try_next().await? {
                 if batch.num_rows() > 0 {
-                    return Ok(lit(!exists.negated));
+                    return Ok(lit(!negated));
                 }
             }
-            Ok(lit(exists.negated))
+            Ok(lit(negated))
         }
-        Expr::ScalarSubquery(_) => {
-            let schema = source.schema();
+        Parameter::Equal(column) => {
             let mut rows = execute_stream(source, context)?;
             let mut value = None;
             while let Some(batch) = rows.try_next().await? {
@@ -421,10 +540,12 @@ async fn bind(
                 }
                 value = Some(ScalarValue::try_from_array(batch.column(0), 0)?);
             }
-            Ok(lit(value.unwrap_or(ScalarValue::try_from(
-                schema.field(0).data_type(),
-            )?)))
+            // Positive comparisons under AND/OR can replace UNKNOWN with
+            // FALSE in WHERE. In particular, never open a scan on NULL.
+            Ok(match value {
+                Some(value) if !value.is_null() => column.eq(lit(value)),
+                _ => lit(false),
+            })
         }
-        _ => Err(unsupported()),
     }
 }

@@ -1122,6 +1122,7 @@ impl DataFusionBuilder {
 
 
                 // Rules only for distributed query
+                ctx.add_analyzer_rule(Arc::new(RequestSubqueries));
                 // Accelerated tables
                 ctx.add_analyzer_rule(Arc::new(PartitionedTableScanRewrite::new(
                     Arc::new(AcceleratedPartitionProvider::from_registry(

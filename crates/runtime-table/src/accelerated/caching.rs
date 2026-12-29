@@ -712,17 +712,14 @@ impl RequestEntryRestriction {
         Self::with_bound(filters, DEFAULT_MAX_REQUEST_PARTITIONS)
     }
 
-    fn request_limit(source: &dyn TableProvider) -> usize {
-        (source as &dyn std::any::Any)
+    pub(super) fn for_lookup(filters: &[Expr], source: &dyn TableProvider) -> Self {
+        let bound = (source as &dyn std::any::Any)
             .downcast_ref::<HttpTableProvider>()
             .map_or(
                 DEFAULT_MAX_REQUEST_PARTITIONS,
                 HttpTableProvider::max_request_partitions,
-            )
-    }
-
-    pub(super) fn for_lookup(filters: &[Expr], source: &dyn TableProvider) -> Self {
-        Self::with_bound(filters, Self::request_limit(source))
+            );
+        Self::with_bound(filters, bound)
     }
 
     fn with_bound(filters: &[Expr], bound: usize) -> Self {

@@ -672,7 +672,7 @@ impl ExecutionPlan for HttpWithDeferredParamsExec {
 
         let stream = futures::stream::once(async move {
             // 1. Materialize build side (fully async).
-            let values = materialize_string_values(&build_side, &ctx, build_col_index, MAX_MATERIALIZED_VALUES).await?;
+            let values = materialize_string_values(&build_side, &ctx, build_col_index).await?;
 
             build_side_values.add(values.len());
 
@@ -718,21 +718,37 @@ impl ExecutionPlan for HttpWithDeferredParamsExec {
     }
 }
 
+async fn materialize_string_values(
+    plan: &Arc<dyn ExecutionPlan>,
+    context: &Arc<TaskContext>,
+    col_index: usize,
+) -> Result<Vec<String>, DataFusionError> {
+    try_materialize_string_values(plan, context, col_index, |count, _| {
+        if count >= MAX_MATERIALIZED_VALUES {
+            return Err(DataFusionError::Plan(format!(
+                "HttpWithDeferredParamsExec: subquery produced more than {MAX_MATERIALIZED_VALUES} unique values, aborting pushdown"
+            )));
+        }
+        Ok(())
+    }).await
+}
+
 /// Execute the build-side plan asynchronously and collect all unique non-null,
 /// deduplicated string values from the specified column. NULLs are skipped
 /// (SQL `IN` never matches NULL), but empty strings are preserved — they are
 /// valid SQL values and downstream `HttpExec`/provider validation decides
-/// whether they are acceptable for the target column.
+/// whether they are acceptable for the target column. Before allocating each
+/// distinct string, call `reserve` with the current count and the new value.
 ///
 /// # Errors
 ///
 /// Returns an error if execution fails, the requested column is missing or
-/// not a string, or the number of distinct values exceeds the HTTP limit.
-pub async fn materialize_string_values(
+/// not a string, or the caller refuses the next value.
+pub async fn try_materialize_string_values(
     plan: &Arc<dyn ExecutionPlan>,
     context: &Arc<TaskContext>,
     col_index: usize,
-    limit: usize,
+    mut reserve: impl FnMut(usize, &str) -> Result<(), DataFusionError>,
 ) -> Result<Vec<String>, DataFusionError> {
     // Retain distinct parameters in arrival order, without retaining each
     // source batch (including duplicates) for the life of the request.
@@ -765,11 +781,7 @@ pub async fn materialize_string_values(
 
         for val in string_iter.flatten() {
             if !values.contains(val) {
-                if values.len() >= limit {
-                    return Err(DataFusionError::Plan(format!(
-                        "HttpWithDeferredParamsExec: subquery produced more than {limit} unique values, aborting pushdown"
-                    )));
-                }
+                reserve(values.len(), val)?;
                 values.insert(val.to_string());
             }
         }
@@ -1214,7 +1226,7 @@ mod tests {
         );
         let ctx = Arc::new(TaskContext::default());
 
-        let values = materialize_string_values(&plan, &ctx, 0, MAX_MATERIALIZED_VALUES)
+        let values = materialize_string_values(&plan, &ctx, 0)
             .await
             .expect("materialize should succeed");
 
@@ -1233,7 +1245,7 @@ mod tests {
         );
         let ctx = Arc::new(TaskContext::default());
 
-        let values = materialize_string_values(&plan, &ctx, 0, MAX_MATERIALIZED_VALUES)
+        let values = materialize_string_values(&plan, &ctx, 0)
             .await
             .expect("materialize should succeed");
 
@@ -1245,7 +1257,7 @@ mod tests {
         let plan = make_memory_exec("val", &[]);
         let ctx = Arc::new(TaskContext::default());
 
-        let values = materialize_string_values(&plan, &ctx, 0, MAX_MATERIALIZED_VALUES)
+        let values = materialize_string_values(&plan, &ctx, 0)
             .await
             .expect("materialize should succeed");
 
@@ -1257,7 +1269,7 @@ mod tests {
         let plan = make_memory_exec("val", &[None, None, None]);
         let ctx = Arc::new(TaskContext::default());
 
-        let values = materialize_string_values(&plan, &ctx, 0, MAX_MATERIALIZED_VALUES)
+        let values = materialize_string_values(&plan, &ctx, 0)
             .await
             .expect("materialize should succeed");
 
