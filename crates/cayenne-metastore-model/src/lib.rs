@@ -4423,9 +4423,12 @@ where
     // broker closure as evidence that the search exhausted its graph.
     let (finished, watch) = std::sync::mpsc::channel::<()>();
     let name = run.name;
-    // Retirement composes local scans and restore points with the retention clock.
-    // Keep the complete graph's bounds while allowing its extra interleavings.
-    let timeout = if run.family == "data-files" && run.mode.contains("retire") {
+    // Retirement composes local scans and restore points with the retention clock,
+    // the byte window composes query expiry with prepared transactions.
+    // Keep the complete graphs' bounds while allowing their extra interleavings.
+    let timeout = if run.family == "data-files" && run.mode.contains("retire")
+        || run.name == "dataset-prepare-query-expiry-byte-window"
+    {
         std::time::Duration::from_mins(30)
     } else {
         std::time::Duration::from_mins(9)
