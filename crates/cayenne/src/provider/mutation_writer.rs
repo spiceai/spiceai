@@ -299,6 +299,17 @@ struct PreparedStagedAppendTarget {
     final_key_write: Option<super::uncommitted_files::FinalKeyWriteGuard>,
 }
 
+/// The error of a held change whose new rows replaced existing rows on
+/// conflict, which become visible when applied, before the change commits.
+fn held_conflict_deletions_refused(table: &str) -> super::Error {
+    super::Error::Internal {
+        table: table.to_string(),
+        message: format!(
+            "Failed to update dataset '{table}': its new rows replaced existing rows before the UPDATE committed, so nothing was changed. Report this at https://github.com/spiceai/spiceai/issues"
+        ),
+    }
+}
+
 pub(super) fn take_post_validation(
     post_validation: &Arc<ParkingMutex<Option<PostValidationState>>>,
 ) -> PostValidationState {
@@ -1762,10 +1773,7 @@ impl<'a> AppendMutationWriter<'a> {
                 .as_ref()
                 .is_some_and(|state| !state.on_conflict_deletions.is_empty())
         {
-            return Err(super::Error::Internal {
-                table: self.table.table_name().to_string(),
-                message: "a held UPDATE's new rows replaced existing rows on conflict, which it cannot keep hidden until it commits".to_string(),
-            });
+            return Err(held_conflict_deletions_refused(self.table.table_name()));
         }
         let (rows, writer_ops, stats_acc, append_sequence) =
             self.publish_staged_plain_append(staged).await?;
@@ -1955,13 +1963,7 @@ impl<'a> AppendMutationWriter<'a> {
         // (`CayenneTableProvider::for_update_replacements`).
         if left_to_owner && !on_conflict_deletions.is_empty() {
             self.table.uncommitted_files().forget(new_snapshot_id);
-            return Err(super::Error::Internal {
-                table: self.table.table_name().to_string(),
-                message: format!(
-                    "Failed to update dataset '{}': its new rows replaced existing rows before the UPDATE committed, so nothing was changed. Report this at https://github.com/spiceai/spiceai/issues",
-                    self.table.table_name()
-                ),
-            });
+            return Err(held_conflict_deletions_refused(self.table.table_name()));
         }
         // A refused index upload must precede any durable conflict deletion.
         let files = self.table.uncommitted_files().files(new_snapshot_id);
