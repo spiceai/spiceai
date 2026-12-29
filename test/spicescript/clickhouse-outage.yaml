@@ -38,7 +38,7 @@ steps:
   - http: { path: /v1/ready }
     expect: { status: 503 }
     consistently: 5s
-  - assert-status: { dataset: federated, status: Error, message-contains: Unable to connect to ClickHouse }
+  - assert-status: { dataset: federated, status: Error, message-contains: Cannot connect to the dataset federated (clickhouse) }
     eventually: 30s
   - start-source: src
   - query: SELECT id, v FROM federated ORDER BY id
@@ -55,7 +55,7 @@ steps:
   # a query that hangs until the runner gives up does not pass.
   - stop-source: src
   - query: SELECT id, v FROM federated ORDER BY id
-    expect-error: Failed to connect to ClickHouse
+    expect-error: Failed to execute ClickHouse query
   - query: SELECT id, v FROM accelerated ORDER BY id
     expect: { rows: [['1', one], ['2', null], ['3', three]] }
 
