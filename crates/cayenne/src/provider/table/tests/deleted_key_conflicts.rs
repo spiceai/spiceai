@@ -366,9 +366,15 @@ impl Table {
 
     /// A transaction that has read `read`, on a table whose keys are indexed.
     async fn begin(&self, read: Read) -> CayenneTransaction {
+        let txn = CayenneTransaction::new();
+        self.read_in(&txn, read).await;
+        txn
+    }
+
+    /// Makes `txn` read `read` of this table too.
+    async fn read_in(&self, txn: &CayenneTransaction, read: Read) {
         self.provider.warm_pk_index().await.expect("index the keys");
         let table_id = self.provider.table_id().to_string();
-        let txn = CayenneTransaction::new();
         txn.register(
             table_id.clone(),
             self.provider.transaction_write_token().await,
@@ -388,7 +394,16 @@ impl Table {
         } else {
             txn.mark_footprint_incomplete(&table_id);
         }
-        txn
+    }
+
+    /// Opens the provider a reload of the dataset replaces this one with.
+    async fn reload(&self) -> CayenneTableProvider {
+        let ctx = SessionContext::new();
+        CayenneTableProviderBuilder::new(Arc::clone(self.provider.catalog()), ctx.runtime_env())
+            .with_snapshot_dir_pins(self.provider.snapshot_dir_pins())
+            .open(TABLE)
+            .await
+            .expect("reload the table")
     }
 
     async fn row(&self, id: i64) -> Vec<(i64, i64)> {
@@ -421,6 +436,15 @@ impl Table {
 
     /// Whether `txn`, which also writes a row, commits.
     async fn commits(&self, txn: CayenneTransaction) -> bool {
+        self.stage_write(&txn).await;
+        match txn.commit().await {
+            Ok(_) => true,
+            Err(Error::WriteConflict { .. }) => false,
+            Err(error) => panic!("{:?}: unexpected error: {error}", self.rows),
+        }
+    }
+
+    async fn stage_write(&self, txn: &CayenneTransaction) {
         let table_id = self.provider.table_id();
         let token = txn.take_token(table_id).expect("a registered table");
         let batch = id_value_batch(schema(), &[WRITTEN], &[1]);
@@ -430,11 +454,6 @@ impl Table {
             .await
             .expect("stage the upsert");
         txn.set_staged(table_id, staged);
-        match txn.commit().await {
-            Ok(_) => true,
-            Err(Error::WriteConflict { .. }) => false,
-            Err(error) => panic!("{:?}: unexpected error: {error}", self.rows),
-        }
     }
 }
 
@@ -872,4 +891,49 @@ async fn a_delete_that_waited_for_the_write_lock_conflicts() {
         assert!(deleted && !table.has(READ).await);
         assert!(!Box::pin(table.commits(txn)).await, "upsert={upsert}");
     }
+}
+
+/// After a reload, a change of the table reaches only the provider the reload
+/// opened, not the one the transaction read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_that_read_a_table_reloaded_since_conflicts() {
+    for rows in [Rows::Inline, Rows::Files, Rows::Datalake] {
+        let read = Box::pin(Table::create(rows, true, None)).await;
+        let written = Box::pin(Table::create(Rows::Files, true, None)).await;
+        let txn = written.begin(Read::Key(NEVER)).await;
+        read.read_in(&txn, Read::Key(READ)).await;
+        let reloaded = read.reload().await;
+        delete_through(&reloaded, col("id").eq(lit_i64(READ))).await;
+        let left = scan_id_values(&reloaded).await;
+        assert!(left.len() == 19 && !left.iter().any(|(id, _)| *id == READ));
+        assert!(!Box::pin(written.commits(txn)).await, "{rows:?}");
+    }
+}
+
+/// So no change can commit between the check of a table the transaction only
+/// read and the end of the commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_waits_for_the_commit_of_a_transaction_that_read_the_table() {
+    let read = Box::pin(Table::create(Rows::Files, true, None)).await;
+    let written = Box::pin(Table::create(Rows::Files, true, None)).await;
+    let txn = written.begin(Read::Key(NEVER)).await;
+    read.read_in(&txn, Read::Key(READ)).await;
+    written.stage_write(&txn).await;
+    // Holds the commit between its checks and its publication.
+    let publication = written.provider.visibility_lock_arc().lock_owned().await;
+    let commit = async {
+        txn.commit().await.expect("commit");
+        assert!(written.has(WRITTEN).await);
+    };
+    let reload = async {
+        while written.provider.admitted_writes_running() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let mut reload = std::pin::pin!(read.reload());
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut reload).await;
+        assert!(early.is_err(), "reloaded during the commit");
+        drop(publication);
+        reload.await;
+    };
+    tokio::join!(commit, reload);
 }

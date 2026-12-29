@@ -234,8 +234,8 @@ impl CayenneTransaction {
     ///    written tables, then
     ///    per-key OCC re-check **every** participant — read-only tables by their
     ///    read footprint, written tables by footprint ∪ write-set. Any table
-    ///    committed to since the transaction began aborts with a retryable
-    ///    [`Error::WriteConflict`].
+    ///    committed to, or reloaded, since the transaction began aborts with a
+    ///    retryable [`Error::WriteConflict`].
     /// 3. `prepare_commit` each written table (reserve sequences + write
     ///    deletion-vector files) **before** opening the shared metastore
     ///    transaction — the sequence allocator autocommits, which would deadlock
@@ -291,14 +291,13 @@ impl CayenneTransaction {
         //    mem-tier checkpoint of every written one.
         let commit_locks = CommitLocks::acquire(&participants).await;
 
-        // The commit is a write of each written table until it returns
+        // The commit is a write of each participant until it returns
         // (`super::hand_over`): refused, before anything changed, once a
-        // provider opened over a participant's pins has taken it over.
+        // provider opened over a participant's pins has taken it over. That
+        // includes a table the transaction only read: later changes reach the
+        // provider that took it over, and this one cannot tell of them.
         let mut permits = Vec::with_capacity(participants.len());
         for p in &participants {
-            if p.stage.is_none() {
-                continue;
-            }
             match p.provider.admit_write() {
                 Ok(permit) => permits.push(permit),
                 Err(e) => {
