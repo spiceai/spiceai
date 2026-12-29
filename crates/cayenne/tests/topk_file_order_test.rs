@@ -38,6 +38,7 @@ use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -140,11 +141,29 @@ fn file_scans(plan: &Arc<dyn ExecutionPlan>) -> Vec<&FileScanConfig> {
         .collect()
 }
 
+/// The partitions of the coalesces in `plan`.
+fn coalesced_partitions(plan: &Arc<dyn ExecutionPlan>) -> usize {
+    let own = plan
+        .downcast_ref::<CoalescePartitionsExec>()
+        .map_or(0, |exec| {
+            exec.input().output_partitioning().partition_count()
+        });
+    own + plan
+        .children()
+        .into_iter()
+        .map(coalesced_partitions)
+        .sum::<usize>()
+}
+
 test_on_data_store!(a_top_k_opens_only_the_files_that_can_hold_its_rows);
 /// Forty files hold ten consecutive times each, so one file answers either end of
-/// `ORDER BY ts LIMIT 5`. The scan opens a file for each partition before the first
-/// one is read, and few after it: also when a file has no bounds, and beside rows
-/// still in memory, which put a union between the sort and the files.
+/// `ORDER BY ts LIMIT 5`. The scan reads ahead of the heap that sets its filter, and
+/// opens no file after that: also when a file has no bounds, and beside rows still in
+/// memory, which put a union between the sort and the files.
+///
+/// What it reads ahead is a batch in each scan partition, one in each slot of the
+/// coalesce's channel (a slot for each partition it reads), and the one the heap has
+/// received. A file without bounds sets no filter, so it adds one more.
 async fn a_top_k_opens_only_the_files_that_can_hold_its_rows(
     fixture: common::TestFixture,
 ) -> TestResult<()> {
@@ -184,10 +203,17 @@ async fn a_top_k_opens_only_the_files_that_can_hold_its_rows(
             let sql =
                 format!("SELECT ts, id FROM {TABLE} ORDER BY ts {direction} NULLS LAST LIMIT 5");
             let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+            let coalesced = coalesced_partitions(&plan);
+            assert!(coalesced >= PARTITIONS, "{step}: one heap reads a coalesce");
             footers.clear();
             let rows = collect(plan, ctx.task_ctx()).await?;
             let files = footers.list_entries().len();
-            opened.push((step, direction, files, 2 * PARTITIONS + unbounded));
+            opened.push((
+                step,
+                direction,
+                files,
+                PARTITIONS + coalesced + 1 + unbounded,
+            ));
             let first = rows[0].column(1).as_any().downcast_ref::<Int64Array>();
             let first = first.expect("id").value(0);
             assert!(

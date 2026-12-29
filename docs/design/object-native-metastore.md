@@ -541,7 +541,13 @@ scoped by snapshot (`AddFiles`, `RemoveFiles`, `AddDeleteFiles`,
 `SetCurrentSnapshot`), which is enough for one writer. Maintenance beside the writer
 needs file-level actions, such as replacing a compaction's input files with its
 outputs, guarded by the inputs being live, so that compaction can run beside
-other writers and conflict only with commits that touch its inputs.
+other writers and conflict only with commits that touch its inputs. A
+compaction commits this way: `ReplaceFiles` swaps its inputs for its outputs in
+the current snapshot, appends commute with it, and it does not restate the
+table's other files. It holds a table's writers for the commit alone, and on a
+table with a primary key, whose deletes name keys rather than files, it holds
+neither writers nor scans through its commit.
+*Details:* [Compaction in place](object-native-metastore-technical.md#compaction-in-place).
 
 ## Data files
 
@@ -556,7 +562,8 @@ the file is its commit, and a keyed write, such as an upsert or a CDC burst,
 commits its files, the deletes that hide the rows it replaces, and its source
 position in that one record. A crash leaves the whole write or none of it, so
 recovery has nothing to finish. A retry after an unknown outcome writes new
-keys, so no key is written twice. A compaction names the files it carries
+keys, so no key is written twice. A compaction names only its inputs and
+outputs, and a record that makes a new snapshot names the files it carries
 unchanged, so snapshots share files. Delta Lake, Iceberg, Hudi, Lance, DuckLake
 and SlateDB all write data files this way.
 *Details:* [Writing at final keys](object-native-metastore-technical.md#writing-at-final-keys).
@@ -740,6 +747,10 @@ deleted object or a query within the retention fails.
   are not deleted until it stays up for T. A durable removal time is deferred.
 - *Every instance polls its heads,* so a query on any instance, the writer's or
   another's, reads its files for at least T − max(S, G).
+- *A retired file leaves an instance's caches before its delete,* once every
+  scan that listed its files from a state before the commit that retired it
+  has ended, whatever snapshot the scan reads: a compaction committed in place
+  retires files from a snapshot that stays current. Deletion at T is unchanged.
 - *Orphans* follow decision D2, not T_O.
 - *Why about an hour.* Delta Lake keeps removed files for 7 days and Iceberg
   keeps snapshots for 5 days by default, because both serve time travel. Here

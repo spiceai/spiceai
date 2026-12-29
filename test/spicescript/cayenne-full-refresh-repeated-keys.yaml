@@ -1,8 +1,3 @@
-# Known failing: a full refresh whose source repeats every primary key, on a
-# Cayenne dataset with position deletes in the object-native metastore, is
-# refused by the dataset's own state ('deletion vector id  is new'); the
-# dataset stops accepting changes, reloads, and then serves the rows from
-# before the refresh until the next one. Issue #17902.
 name: cayenne-full-refresh-repeated-keys
 duration: 24s
 description: >
@@ -10,9 +5,9 @@ description: >
   object-native local state location, loads 4000 distinct keys from a folder of
   two Parquet files with a full refresh. Each file then holds every key with
   the same new value, and the dataset is refreshed: it keeps one row per key,
-  with the new value, without the dataset refusing the change. The files then
-  hold distinct keys again, and a refresh still applies them. The one-cpu
-  variant runs the same steps with one declared CPU.
+  with the new value, without the dataset refusing the change, and after a
+  restart too. The files then hold distinct keys again, and a refresh still
+  applies them. The one-cpu variant runs the same steps with one declared CPU.
 
 variants:
   default: {}
@@ -70,8 +65,12 @@ steps:
   - refresh: items
   - query: SELECT id, val FROM items ORDER BY id
     oracle-sql: SELECT DISTINCT id, val FROM items ORDER BY id
-  # The refresh applies without the dataset refusing its own change.
+  # The refresh applies without the dataset refusing its own change (#17902).
   - assert-log: { lacks: ['stopped accepting changes', 'deletion vector id .* is new'] }
+
+  - restart: {}
+  - query: SELECT id, val FROM items ORDER BY id
+    oracle-sql: SELECT DISTINCT id, val FROM items ORDER BY id
 
   # Distinct keys again: the dataset still takes a refresh.
   - source-exec:

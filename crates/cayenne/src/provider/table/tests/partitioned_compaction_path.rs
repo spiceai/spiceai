@@ -381,8 +381,16 @@ async fn merges_only_the_keys_that_hold_two_files_in_order(
     );
 
     // Some keys gain a second file.
+    let snapshot_before = table.provider.get_current_snapshot_id();
     let second = more_of(GAINING, ROWS_PER_KEY);
     table.insert_and_settle(&second).await;
+    if matches!(keyed_rows, Rows::AppendOnly) {
+        assert_eq!(
+            table.provider.get_current_snapshot_id(),
+            snapshot_before,
+            "a table without a primary key commits its pass, every merge group's files in one record, in place in the current snapshot"
+        );
+    }
 
     let gaining = usize::try_from(GAINING.end - GAINING.start).expect("gaining keys");
     let after = table.files().await;
@@ -1135,8 +1143,15 @@ async fn a_key_larger_than_a_merge_groups_share_is_cut_into_parts() {
         vec![usize::try_from(writes).expect("writes"), 1],
         "premise: key 0 holds one file per write and key 1 one file: {before:?}"
     );
+    let snapshot_before = table.provider.get_current_snapshot_id();
 
     table.settle().await;
+
+    assert_eq!(
+        table.provider.get_current_snapshot_id(),
+        snapshot_before,
+        "the pass committed its three groups' files in one record, in place in the current snapshot"
+    );
 
     assert_eq!(
         (
@@ -1155,4 +1170,72 @@ async fn a_key_larger_than_a_merge_groups_share_is_cut_into_parts() {
         expected,
         "every row once"
     );
+}
+
+/// A file that merges wrote back and that sits out picks counts for nothing in
+/// its key: the file beside it is a lone file, so the pass takes the other key's
+/// files alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_written_back_leaves_its_neighbour_a_lone_file_of_the_key() {
+    /// Rows of each key in a write, at 24 bytes a row one file of the Mid tier.
+    const ROWS: i64 = 15_000;
+    let table = keyed_table_of(
+        "written_back_keyed",
+        Layout::Unordered,
+        Rows::AppendOnly,
+        DeletionMode::Key,
+        schema(),
+        2,
+    )
+    .await;
+    let provider = &table.provider;
+    let held = provider.hold_compaction().await;
+    for write in 0..3 {
+        let ids: Vec<i64> = (write * 2 * ROWS..(write + 1) * 2 * ROWS).collect();
+        insert_batch(provider, rows(&ids)).await;
+    }
+    let snapshot = provider.get_current_snapshot_id();
+    let files = provider
+        .list_snapshot_files_with_sizes(&snapshot)
+        .await
+        .expect("list the files");
+    let cfg = crate::provider::compaction::CompactionPickerConfig::new(2, 8, 1 << 20);
+    let tags = provider
+        .snapshot_file_partition_tags(&snapshot)
+        .await
+        .expect("the files' keys");
+    let (first, second): (Vec<&str>, Vec<&str>) = files
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .partition(|name| tags[*name] == tags[&files[0].0]);
+    let mid = super::super::mid_file_names(&files, &cfg.tiers);
+    assert_eq!(
+        (first.len(), second.len(), mid.len()),
+        (3, 3, 6),
+        "{files:?}"
+    );
+
+    let pick = async |offered: &[(String, u64)]| {
+        let (_, candidate) = provider
+            .small_file_merge_set(&snapshot, offered, &cfg)
+            .await
+            .expect("pick")
+            .expect("a key's files qualify");
+        let mut paths: Vec<String> = candidate.paths.iter().map(ToString::to_string).collect();
+        paths.sort_unstable();
+        paths
+    };
+    assert_eq!(
+        pick(&files).await.len(),
+        6,
+        "without a wait both keys merge"
+    );
+    provider.returned_files.lock().record_merge(
+        [("read", (1, 1)), ("too", (2, 2))],
+        [(first[0], (1, 1)), (first[1], (2, 2))],
+    );
+    let offered = provider.files_offered_to_pick(&files, &mid);
+    assert_eq!(offered.len(), 4);
+    assert_eq!(pick(&offered).await, second);
+    drop(held);
 }
