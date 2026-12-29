@@ -384,6 +384,25 @@ fn last_row_per_key(
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Set by a test to have the next publication thread refused, as the operating
+    /// system refuses one at its thread limit.
+    static PUBLISH_THREAD_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Starts the thread that holds a window's prepared commit.
+fn start_publish_thread(hold: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    #[cfg(test)]
+    if PUBLISH_THREAD_REFUSED.with(std::cell::Cell::get) {
+        return Err(std::io::Error::other("refused by the test"));
+    }
+    std::thread::Builder::new()
+        .name("full-text-publish".to_string())
+        .spawn(hold)
+        .map(drop)
+}
+
 /// The error of a write whose entries the index could not prepare because the thread
 /// that holds them until the table commits could not be started.
 fn publish_thread_not_started(source: &std::io::Error) -> DataFusionError {
@@ -570,18 +589,16 @@ impl Index for FullTextDatabaseIndex {
         // lock, until the table commits the write or abandons it. That thread is the index's
         // own and not one of the runtime's blocking pool: the table's commit, which this wait
         // is for, runs blocking work on that pool, and would wait for the thread held here.
-        let held = std::thread::Builder::new()
-            .name("full-text-publish".to_string())
-            .spawn(move || {
-                hold_window_commit(
-                    &writer,
-                    &pending_null_key_doc,
-                    &reader,
-                    prepared_tx,
-                    decision_rx,
-                    published_tx,
-                );
-            });
+        let held = start_publish_thread(move || {
+            hold_window_commit(
+                &writer,
+                &pending_null_key_doc,
+                &reader,
+                prepared_tx,
+                decision_rx,
+                published_tx,
+            );
+        });
         if let Err(source) = held {
             return Err(publish_thread_not_started(&source));
         }
@@ -2827,18 +2844,43 @@ mod tests {
             .contains("apple banana")
     }
 
-    /// The table's flip publishes a window's entries: hidden while the table commits, searchable
-    /// once the flip publishes them, before the sink's `on_write_complete` runs.
-    /// A thread the operating system refuses is reported with its reason.
-    #[test]
-    fn a_publication_thread_that_cannot_start_is_reported_with_its_cause() {
-        let refused = std::io::Error::other("Resource temporarily unavailable (os error 35)");
+    /// A write whose publication thread the operating system refuses is refused with the
+    /// reason and publishes nothing. The writer is not held: the window prepares and publishes
+    /// when asked again.
+    #[tokio::test]
+    async fn a_write_whose_publication_thread_cannot_start_is_refused_and_publishes_nothing() {
+        let index = index_with_a_staged_window().await;
+
+        PUBLISH_THREAD_REFUSED.with(|refused| refused.set(true));
+        let refused = index.prepare_publish().await;
+        PUBLISH_THREAD_REFUSED.with(|refused| refused.set(false));
+        let Err(error) = refused else {
+            panic!("a window whose publication thread did not start must not be prepared");
+        };
         assert_eq!(
-            publish_thread_not_started(&refused).to_string(),
-            "Execution error: The full-text index could not start the thread that prepares the write's entries: Resource temporarily unavailable (os error 35)"
+            error.to_string(),
+            "Execution error: The full-text index could not start the thread that prepares the write's entries: refused by the test"
         );
+        assert!(
+            !finds_apple(&index).await,
+            "a refused window must publish nothing"
+        );
+
+        let prepared = index
+            .prepare_publish()
+            .await
+            .expect("prepare_publish failed")
+            .expect("an open window holds its entries back for the table");
+        prepared.publish().await.expect("publish failed");
+        assert!(finds_apple(&index).await);
+        index
+            .on_write_complete()
+            .await
+            .expect("on_write_complete after a publish must succeed");
     }
 
+    /// The table's flip publishes a window's entries: hidden while the table commits, searchable
+    /// once the flip publishes them, before the sink's `on_write_complete` runs.
     #[tokio::test]
     async fn test_prepared_window_is_searchable_once_published() {
         let index = index_with_a_staged_window().await;
