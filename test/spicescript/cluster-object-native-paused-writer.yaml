@@ -68,14 +68,30 @@ steps:
   - pause-executor: { writer: acct, as: frozen }
   - wait-writer: { dataset: acct, not: { named: frozen }, timeout: 3m }
   - sleep: 5s
-  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(bal) AS total FROM acct
+  # While the source keeps changing, a sentinel row records the newest id the
+  # source holds. Rows the background inserted are never updated, so the
+  # sentinel and every row from the first insert up to that id are fixed, and
+  # Spice must answer them exactly as the source does without racing the
+  # writes. Until the copy has the sentinel, Spice answers no rows.
+  - source-exec: { src: "INSERT INTO acct (id, bal) SELECT 1000000, max(id) FROM acct WHERE id < 1000000" }
+  - query: >-
+      SELECT id, bal FROM acct
+      WHERE id = 1000000 OR (id > 1000 AND id <= (SELECT bal FROM acct WHERE id = 1000000))
     eventually: 120s
-
-  # The old writer resumes while the source still changes, and is fenced.
-  - resume-executors: {}
-  - sleep: 10s
+  # Every row, against the source, before the old writer resumes.
   - stop-background: { id: inserts }
   - stop-background: { id: updates }
+  - query: SELECT id, bal FROM acct
+    eventually: 120s
+
+  # The old writer resumes while the source changes again, and is fenced.
+  - background: { id: inserts-after, source-exec: { src: "INSERT INTO acct (bal) VALUES (${round})" }, every: 50ms }
+  - background: { id: updates-after, source-exec: { src: "UPDATE acct SET bal = bal + 1 WHERE id = 1 + (${round} % 1000)" }, every: 50ms }
+  - sleep: 3s
+  - resume-executors: {}
+  - sleep: 10s
+  - stop-background: { id: inserts-after }
+  - stop-background: { id: updates-after }
   - wait-writer: { dataset: acct, not: { named: frozen }, timeout: 5s }
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(bal) AS total FROM acct
     eventually: 120s
