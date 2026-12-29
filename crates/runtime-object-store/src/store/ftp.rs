@@ -33,6 +33,7 @@ use object_store::{
 };
 use suppaftp::tokio::AsyncFtpStream;
 use suppaftp::types::FileType;
+use suppaftp::{FtpError, Status};
 use tokio::io::AsyncReadExt;
 use tokio::sync::OnceCell;
 
@@ -336,7 +337,6 @@ impl FTPObjectStore {
                 continue;
             }
 
-            // Check if it's a directory by listing it
             let children =
                 conn.nlst(Some(&item))
                     .await
@@ -345,36 +345,43 @@ impl FTPObjectStore {
                         source: e.into(),
                     })?;
 
-            if children.is_empty() {
+            if children.first().is_some_and(|child| child != &item) {
+                entries.push(DirEntry::directory(name.to_string()));
                 continue;
             }
 
-            if children[0] == item {
-                // It's a file
-                let size = conn
-                    .size(&item)
+            // Some servers return no names for NLST of a regular file. SIZE
+            // distinguishes that case from a directory with an empty listing.
+            let size = match conn.size(&item).await {
+                Ok(size) => size,
+                Err(error) => {
+                    if children.is_empty()
+                        && matches!(&error, FtpError::UnexpectedResponse(response) if response.status == Status::FileUnavailable)
+                        && conn
+                            .list(Some(&item))
+                            .await
+                            .is_ok_and(|list| list.is_empty())
+                    {
+                        continue;
+                    }
+                    return Err(object_store::Error::NotFound {
+                        path: item,
+                        source: error.into(),
+                    });
+                }
+            };
+            let last_modified =
+                conn.mdtm(&item)
                     .await
                     .map_err(|e| object_store::Error::NotFound {
                         path: item.clone(),
                         source: e.into(),
                     })?;
-                let last_modified =
-                    conn.mdtm(&item)
-                        .await
-                        .map_err(|e| object_store::Error::NotFound {
-                            path: item.clone(),
-                            source: e.into(),
-                        })?;
-
-                entries.push(DirEntry::file(
-                    name.to_string(),
-                    u64::try_from(size).unwrap_or(0),
-                    last_modified.and_utc(),
-                ));
-            } else {
-                // It's a directory
-                entries.push(DirEntry::directory(name.to_string()));
-            }
+            entries.push(DirEntry::file(
+                name.to_string(),
+                u64::try_from(size).unwrap_or(0),
+                last_modified.and_utc(),
+            ));
         }
 
         Ok(entries)
