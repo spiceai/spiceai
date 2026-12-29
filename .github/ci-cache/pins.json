@@ -51,13 +51,13 @@
     }
   },
   "sccache": {
-    "version": "0.21.0",
+    "version": "0.22.0",
     "url": "https://github.com/mozilla/sccache/releases/download/v{version}/sccache-v{version}-{target}",
     "sha256": {
-      "x86_64-unknown-linux-musl.tar.gz": "178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80",
-      "x86_64-pc-windows-msvc.zip": "1a2b19e68170ce500784a9d252c2a63eeca37fe5649bccb6a6bc681072241a34",
-      "aarch64-apple-darwin.tar.gz": "64d017986906adbec6cadbae46d3c43ede9ce9a330c5a79fc4f00aaa80abecb1",
-      "x86_64-apple-darwin.tar.gz": "6147262d206bc0ab3ceff0bae4abdcbc22e9e0ff9993aea1f1d56217b84157de"
+      "x86_64-unknown-linux-musl.tar.gz": "4b3f16ecc0fb2062961848ec79443fe1a925be80b9d1f9a6985a4fbd839e357c",
+      "x86_64-pc-windows-msvc.zip": "4a66f4175d9492f1b8912113713a4656521f90b9b3cd0189e2ce0f5ccd16ce7d",
+      "aarch64-apple-darwin.tar.gz": "6dc66b4708994e0fae454f290ec010cb54eb3e1d409580c1c4bd5e99aad0d2ab",
+      "x86_64-apple-darwin.tar.gz": "7120b3b0e8e61736a561d72049f2590baa6c19fddabea7b6f99325a008e48a98"
     }
   },
   "protoc": {

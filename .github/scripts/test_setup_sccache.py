@@ -66,6 +66,9 @@ class SetupSccacheTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(name, verbatim)
 
+    def test_proc_macros_are_cached(self):
+        self.assertEqual(self.configure(QUEUE, "merge_group")[1]["SCCACHE_CACHE_PROC_MACROS"], "1")
+
     def test_a_missing_repository_id_is_refused(self):
         self.assertEqual(self.configure(QUEUE, "merge_group", repository_id="")[0].returncode, 1)
 

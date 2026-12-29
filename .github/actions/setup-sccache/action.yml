@@ -68,6 +68,9 @@ runs:
           # C and C++ objects have no such list, so `__FILE__` may name another runner's path.
           echo "SCCACHE_BASEDIRS=$(dirname "${RUNNER_TEMP}")" >> "$GITHUB_ENV"
           echo "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,LLAMA_CPP_VOCABULARIES,PDFIUM_LIB_DIR" >> "$GITHUB_ENV"
+          # Each work directory links a proc macro to different bytes, which are part of the keys of
+          # every crate that uses it.
+          echo "SCCACHE_CACHE_PROC_MACROS=1" >> "$GITHUB_ENV"
         fi
 
         echo "SCCACHE_DIRECT=true" >> $GITHUB_ENV
