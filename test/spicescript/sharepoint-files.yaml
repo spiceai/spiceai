@@ -46,9 +46,9 @@ sources:
         ROOT = '/srv/graph'
         TOKENS = {'me': ['token-me', 'token-me-2'], 'drives/b!d1': ['token-d1']}
         for path, text in {'me/reports/a.csv': 'id,Name\n1,ann\n2,bob\n', 'me/reports/b.csv': 'id,Name\n3,cat\n',
-                           'me/reports-old/z.csv': 'id,Name\n9,old\n', 'me/notes-old/z.txt': 'another folder',
+                           'me/reports-old/z.csv': 'id,Name\n9,old\n', 'me/notes.v1-old/z.txt': 'another folder',
                            'me/50% #1/plan#1.txt': 'number sign', 'me/50% #1/plan%231.txt': 'percent sign',
-                           'me/pair/p.csv': 'x,y\n1,2\n', 'me/notes/n.txt': 'first account', 'me-2/notes/n.txt': 'second account', 'drives/b!d1/reports/a.csv': 'id,Name\n7,dan\n'}.items():
+                           'me/pair/p.csv': 'x,y\n1,2\n', 'me/notes.v1/n.txt': 'first account', 'me-2/notes.v1/n.txt': 'second account', 'drives/b!d1/reports/a.csv': 'id,Name\n7,dan\n'}.items():
             os.makedirs(os.path.dirname(f'{ROOT}/{path}'), exist_ok=True)
             with open(f'{ROOT}/{path}', 'w') as f: f.write(text)
         with open('/tmp/graph.pem', 'w') as f: f.write(os.environ['GRAPH_CERT'] + os.environ['GRAPH_KEY'])
@@ -123,10 +123,10 @@ variants:
         - from: sharepoint://me/reports/
           name: second
           params: { sharepoint_bearer_token: token-me-2, file_format: csv }
-        - from: sharepoint://me/notes/
+        - from: sharepoint://me/notes.v1/
           name: text_first
           params: { sharepoint_bearer_token: token-me, file_format: txt }
-        - from: sharepoint://me/notes/
+        - from: sharepoint://me/notes.v1/
           name: text_second
           params: { sharepoint_bearer_token: token-me-2, file_format: txt }
         - from: sharepoint://me/50%25%20%231/plan%231.txt
