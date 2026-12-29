@@ -1,0 +1,54 @@
+name: file-dataset-selection
+duration: 2s
+description: >
+  A text dataset whose `from` names one file reads that file only: not one whose
+  name contains it, one of the same name in a subfolder, or one that its name
+  matches as a regular expression. Its metadata table lists only that file, and
+  returns the columns a query names. A dataset on the folder reads every `.txt`
+  file below it.
+
+sources:
+  lake: { kind: files }
+
+variants:
+  federated: federated
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: file-dataset-selection
+  datasets:
+    - from: 'file:${sources.lake.path}/notes/n.txt'
+      name: one
+      has_metadata_table: true
+      params: { file_format: txt }
+    - from: 'file:${sources.lake.path}/notes/report(1).txt'
+      name: parentheses
+      params: { file_format: txt }
+    - from: 'file:${sources.lake.path}/notes/'
+      name: folder
+      params: { file_format: txt }
+
+steps:
+  - source-exec:
+      lake: |
+        notes/n.txt: the file
+        notes/xn.txt: longer name
+        notes/nXtxt: matches as a pattern
+        notes/archive/n.txt: subfolder
+        notes/report(1).txt: with parentheses
+        notes/report1.txt: without parentheses
+  - start: {}
+  - query: SELECT content FROM one
+    expect: { rows: [['the file']] }
+  - query: SELECT count(*) AS files, sum(size) AS bytes FROM metadata.one
+    expect: { rows: [[1, 8]] }
+  - query: SELECT size, location LIKE '%/notes/n.txt' AS is_the_file FROM metadata.one WHERE size > 7
+    expect: { rows: [[8, true]] }
+  - query: SELECT size FROM metadata.one
+    expect: { rows: [[8]] }
+  - query: SELECT content FROM parentheses
+    expect: { rows: [['with parentheses']] }
+  - query: SELECT content FROM folder ORDER BY content
+    expect: { rows: [['longer name'], ['subfolder'], ['the file'], ['with parentheses'], ['without parentheses']] }

@@ -137,7 +137,7 @@ impl ObjectStoreTextTable {
 
             let filtered = filter_object_meta(filters, &metas)?
                 .into_iter()
-                .filter(|meta| self.ctx.filename_in_scan(meta))
+                .filter(|meta| self.ctx.in_scan(meta))
                 .collect::<Vec<_>>();
             all_metas.extend(filtered);
         }

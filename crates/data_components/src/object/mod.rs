@@ -20,7 +20,7 @@ pub mod filter;
 pub mod metadata;
 pub mod text;
 
-use object_store::{ObjectMeta, ObjectStore};
+use object_store::{ObjectMeta, ObjectStore, path::Path};
 use regex::Regex;
 use snafu::ResultExt;
 use url::Url;
@@ -32,9 +32,18 @@ pub(crate) struct ObjectStoreContext {
     // Directory-like prefix to filter objects in the store.
     prefix: Option<String>,
 
-    // Filename filter to apply to post-[`Scan`].
-    // [`object_store.list(`] does not support filtering by filename, or filename regex.
-    filename_regex: Option<Regex>,
+    selection: Selection,
+}
+
+/// Which of the objects below the prefix a scan reads. [`ObjectStore::list`] does not filter
+/// by name.
+#[derive(Debug, Clone)]
+enum Selection {
+    All,
+    /// The one object the URL names.
+    Object(Path),
+    /// The objects whose file name matches.
+    FileName(Regex),
 }
 
 impl ObjectStoreContext {
@@ -43,44 +52,23 @@ impl ObjectStoreContext {
         url: &Url,
         extension: Option<String>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let (prefix, filename_regex_opt) = parse_prefix_and_regex(url, extension)?;
-        let filename_regex = filename_regex_opt
-            .map(|regex| {
-                // The Rust `regex` crate uses a finite automaton approach that guarantees
-                // linear time complexity and is immune to catastrophic backtracking (ReDoS).
-                // However, we still limit regex length to prevent resource exhaustion during
-                // compilation and to catch obviously malicious patterns.
-                const MAX_REGEX_LENGTH: usize = 100;
-                if regex.len() > MAX_REGEX_LENGTH {
-                    return Err(format!(
-                        "Regex pattern too long ({} chars). Maximum allowed: {MAX_REGEX_LENGTH}",
-                        regex.len()
-                    )
-                    .into());
-                }
-
-                Regex::new(&regex).boxed()
-            })
-            .transpose()?;
-
+        let (prefix, selection) = parse_prefix_and_selection(url, extension)?;
         Ok(Self {
             store,
             prefix: Some(prefix),
-            filename_regex,
+            selection,
         })
     }
 
-    fn filename_in_scan(&self, meta: &ObjectMeta) -> bool {
-        if let Some(regex) = &self.filename_regex {
-            if let Some(filename) = meta.location.filename() {
-                if !regex.is_match(filename) {
-                    return false;
-                }
-            } else {
-                return false; // Could not get the filename as a valid UTF-8 string
-            }
+    fn in_scan(&self, meta: &ObjectMeta) -> bool {
+        match &self.selection {
+            Selection::All => true,
+            Selection::Object(path) => meta.location == *path,
+            Selection::FileName(regex) => meta
+                .location
+                .filename()
+                .is_some_and(|filename| regex.is_match(filename)),
         }
-        true
     }
 }
 
@@ -99,75 +87,91 @@ pub(crate) fn get_prefix(url: &Url) -> Result<PathBuf, Box<dyn std::error::Error
     }
 }
 
-pub(crate) fn parse_prefix_and_regex(
+fn parse_prefix_and_selection(
     url: &Url,
     extension: Option<String>,
-) -> Result<(String, Option<String>), Box<dyn std::error::Error + Send + Sync>> {
-    let prefix = get_prefix(url)?;
+) -> Result<(String, Selection), Box<dyn std::error::Error + Send + Sync>> {
+    let path = get_prefix(url)?;
+    let prefix = path.to_string_lossy().to_string();
 
-    if let Some(_ext) = prefix.extension() {
-        // Prefix is not collection, but a single file
-        let filename = prefix
-            .file_name()
+    if path.extension().is_some() {
+        // The URL names a file, not a collection.
+        let filename = path.file_name().unwrap_or_default().to_string_lossy();
+        let folder = prefix
+            .strip_suffix(filename.as_ref())
             .unwrap_or_default()
-            .to_string_lossy()
             .to_string();
-        Ok((
-            prefix
-                .to_string_lossy()
-                .to_string()
-                .strip_suffix(filename.as_str())
-                .unwrap_or_default()
-                .to_string(),
-            Some(filename.clone()),
-        ))
-    } else if let Some(ext) = extension {
-        Ok((
-            prefix.to_string_lossy().to_string(),
-            Some(format!(r"^.*\{ext}$")),
-        ))
-    } else {
-        Ok((prefix.to_string_lossy().to_string(), None))
+        let object = Path::parse(&prefix).unwrap_or_else(|_| Path::from(prefix.as_str()));
+        return Ok((folder, Selection::Object(object)));
     }
+    let Some(extension) = extension else {
+        return Ok((prefix, Selection::All));
+    };
+
+    // The Rust `regex` crate uses a finite automaton approach that guarantees
+    // linear time complexity and is immune to catastrophic backtracking (ReDoS).
+    // However, we still limit regex length to prevent resource exhaustion during
+    // compilation and to catch obviously malicious patterns.
+    const MAX_REGEX_LENGTH: usize = 100;
+    let regex = format!(r"^.*\{extension}$");
+    if regex.len() > MAX_REGEX_LENGTH {
+        return Err(format!(
+            "Regex pattern too long ({} chars). Maximum allowed: {MAX_REGEX_LENGTH}",
+            regex.len()
+        )
+        .into());
+    }
+    Ok((prefix, Selection::FileName(Regex::new(&regex).boxed()?)))
 }
 
 #[cfg(test)]
 mod tests {
 
     #[test]
-    fn parse_prefix_and_regex() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    fn selects_by_folder_and_file_url() {
         use super::*;
 
-        let url = Url::parse("file:///tmp/")?;
-        let (prefix, regex) = parse_prefix_and_regex(&url, None)?;
-        assert_eq!(prefix, "tmp");
-        assert_eq!(regex, None);
+        let select = |url: &str, extension: Option<&str>| {
+            let url = Url::parse(url).expect("valid url");
+            let (prefix, selection) =
+                parse_prefix_and_selection(&url, extension.map(str::to_string)).expect("parses");
+            let selection = match selection {
+                Selection::All => "all".to_string(),
+                Selection::Object(path) => format!("object {path}"),
+                Selection::FileName(regex) => format!("name {regex}"),
+            };
+            (prefix, selection)
+        };
+        let expected = |prefix: &str, selection: &str| (prefix.to_string(), selection.to_string());
 
-        let url = Url::parse("file:///tmp/")?;
-        let (prefix, regex) = parse_prefix_and_regex(&url, Some("txt".to_string()))?;
-        assert_eq!(prefix, "tmp");
-        assert_eq!(regex, Some(r"^.*\txt$".to_string()));
-
-        let url = Url::parse("sftp://username:password@sftp.example.com:22/path/to/file.txt")?;
-        let (prefix, regex) = parse_prefix_and_regex(&url, None)?;
-        assert_eq!(prefix, "/path/to/");
-        assert_eq!(regex, Some("file.txt".to_string()));
-
-        let url = Url::parse("ftp://username:password@ftp.example.com:21/path/to/file")?;
-        let (prefix, regex) = parse_prefix_and_regex(&url, Some("txt".to_string()))?;
-        assert_eq!(prefix, "/path/to/file");
-        assert_eq!(regex, Some(r"^.*\txt$".to_string()));
-
-        let url = Url::parse("sharepoint://drives/b!d1/Shared%20Documents/")?;
-        let (prefix, regex) = parse_prefix_and_regex(&url, Some(".txt".to_string()))?;
-        assert_eq!(prefix, "b!d1/Shared Documents");
-        assert_eq!(regex, Some(r"^.*\.txt$".to_string()));
-
-        let url = Url::parse("sharepoint://me/notes/n.txt")?;
-        let (prefix, regex) = parse_prefix_and_regex(&url, None)?;
-        assert_eq!(prefix, "notes/");
-        assert_eq!(regex, Some("n.txt".to_string()));
-        Ok(())
+        assert_eq!(select("file:///tmp/", None), expected("tmp", "all"));
+        assert_eq!(
+            select("file:///tmp/", Some(".txt")),
+            expected("tmp", r"name ^.*\.txt$")
+        );
+        assert_eq!(
+            select("s3://bucket/notes/report(1).txt", Some(".txt")),
+            expected("notes/", "object notes/report(1).txt")
+        );
+        assert_eq!(
+            select("sftp://user:pw@sftp.example.com:22/path/to/file.txt", None),
+            expected("/path/to/", "object path/to/file.txt")
+        );
+        assert_eq!(
+            select(
+                "ftp://user:pw@ftp.example.com:21/path/to/file",
+                Some(".txt")
+            ),
+            expected("/path/to/file", r"name ^.*\.txt$")
+        );
+        assert_eq!(
+            select("sharepoint://drives/b!d1/Shared%20Documents/", Some(".txt")),
+            expected("b!d1/Shared Documents", r"name ^.*\.txt$")
+        );
+        assert_eq!(
+            select("sharepoint://me/notes/n.txt", None),
+            expected("notes/", "object notes/n.txt")
+        );
     }
 
     #[test]
