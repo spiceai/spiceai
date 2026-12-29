@@ -34254,12 +34254,14 @@ impl CayenneTableProvider {
                 None,
             ) else {
                 lost("the catalog holds a delete of a file it picked that it did not read");
-                self.retry_small_file_pass_after_concurrent_change();
                 // The reload releases the writers; the outputs are deleted after,
                 // so writers do not wait on the store's deletes.
                 let reloaded = self
                     .reload_deletes_unless_sealed(guards, rows_listed, picked_names, &no_carried)
                     .await;
+                if matches!(reloaded, Ok(false)) {
+                    self.retry_small_file_pass_after_concurrent_change();
+                }
                 self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                     .await;
                 return reloaded;
