@@ -94,6 +94,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] [Git](https://github.com/spiceai/cookbook/blob/trunk/git/README.md)
      - [ ] [GitHub](https://github.com/spiceai/cookbook/blob/trunk/github/README.md)
      - [ ] [Glue](https://github.com/spiceai/cookbook/tree/trunk/glue/README.md)
+     - [ ] [Google Cloud Storage (GCS)](https://github.com/spiceai/cookbook/blob/trunk/gcs/README.md)
      - [ ] [GraphQL](https://github.com/spiceai/cookbook/blob/trunk/graphql/README.md)
      - [ ] [HTTP](https://github.com/spiceai/cookbook/blob/trunk/http/README.md)
      - [ ] [Hugging Face Datasets](https://github.com/spiceai/cookbook/blob/trunk/huggingface/README.md)
@@ -130,6 +131,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] Update accelerator status per [Accelerator RC Criteria](https://github.com/spiceai/spiceai/blob/trunk/docs/criteria/accelerators/rc.md)
 
    - **Catalog Connectors**
+     - [ ] [ADBC Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/adbc/README.md)
      - [ ] [Databricks Unity Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/databricks/README.md)
      - [ ] [Spice.ai Cloud Platform Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/spiceai/README.md)
      - [ ] [Unity Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/unity_catalog/README.md)
@@ -159,6 +161,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] [xAI Model](https://github.com/spiceai/cookbook/blob/trunk/models/xai/README.md)
      - [ ] [Filesystem Model](https://github.com/spiceai/cookbook/blob/trunk/models/filesystem/README.md)
      - [ ] [Local Embedding Model](https://github.com/spiceai/cookbook/blob/trunk/embeddings/filesystem/README.md)
+     - [ ] [Spice.ai Embedding Model](https://github.com/spiceai/cookbook/blob/trunk/embeddings/spiceai/README.md)
      - [ ] [OpenAI Responses API](https://github.com/spiceai/cookbook/blob/trunk/openai-responses-api/README.md)
      - [ ] [MCP Server](https://github.com/spiceai/cookbook/blob/trunk/mcp-server/README.md)
      - [ ] [LLM Judge](https://github.com/spiceai/cookbook/blob/trunk/llm-judge/README.md)
