@@ -4569,7 +4569,6 @@ dependencies = [
 name = "connector-duckdb"
 version = "2.5.0-unstable"
 dependencies = [
- "adbc_driver_manager",
  "async-trait",
  "data-connector-api",
  "data_components",
@@ -4589,7 +4588,6 @@ dependencies = [
 name = "connector-ducklake"
 version = "2.5.0-unstable"
 dependencies = [
- "adbc_driver_manager",
  "async-trait",
  "data-connector-api",
  "data_components",
