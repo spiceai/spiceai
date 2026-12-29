@@ -133,14 +133,18 @@ fn find_part_body(part: &ParsedMail, mimetype: &str) -> Option<String> {
 /// Text with an unknown disposition is kept: it could be the message's own.
 fn is_attachment(part: &ParsedMail) -> bool {
     part.get_headers()
-        .get_first_value("Content-Disposition")
-        .is_some_and(|value| first_word(&value).trim().eq_ignore_ascii_case("attachment"))
+        .get_first_header("Content-Disposition")
+        .is_some_and(|header| {
+            let value = String::from_utf8_lossy(header.get_value_raw());
+            first_word(&value).trim().eq_ignore_ascii_case("attachment")
+        })
 }
 
-/// A structured header's value up to its parameters, without comments, which can
+/// A structured header's raw value up to its parameters, without comments, which can
 /// stand anywhere, nest, and hold escaped characters
 /// ([RFC 5322 §3.2.2](https://www.rfc-editor.org/rfc/rfc5322#section-3.2.2)).
-/// `mailparse` keeps them in the value.
+/// `mailparse` keeps them in the value, and decodes encoded words in them, which
+/// can add a parenthesis.
 fn first_word(value: &str) -> String {
     let mut word = String::new();
     let mut depth = 0_usize;
@@ -603,6 +607,7 @@ mod tests {
             "ATTACHMENT",
             "attachment (a comment); filename=\"a.txt\"",
             "(a comment) attachment",
+            "attachment\r\n (=?UTF-8?Q?a_=29?=)",
             "(a; (nested\\) one)) attachment; filename=\"a.txt\"",
         ] {
             let headers = format!("Content-Type: text/plain\r\nContent-Disposition: {disposition}");
