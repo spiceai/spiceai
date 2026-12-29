@@ -1981,8 +1981,10 @@ pub trait ListingTableConnector: DataConnector {
                 get_last_modified(
                     format!("{self}"),
                     dataset,
-                    extension,
-                    &displayed_extension,
+                    FileExtension {
+                        matched: extension,
+                        displayed: &displayed_extension,
+                    },
                     &sensitive_table_path,
                     &ctx,
                     &object_store,
@@ -2004,8 +2006,10 @@ pub trait ListingTableConnector: DataConnector {
                 let schema_infer_meta = verify_schema_source_path(
                     format!("{self}"),
                     dataset,
-                    extension,
-                    &displayed_extension,
+                    FileExtension {
+                        matched: extension,
+                        displayed: &displayed_extension,
+                    },
                     &schema_infer_url,
                     &ctx,
                     &object_store,
@@ -2019,8 +2023,10 @@ pub trait ListingTableConnector: DataConnector {
                 let last_modified_or_added = get_last_modified(
                     format!("{self}"),
                     dataset,
-                    extension,
-                    &displayed_extension,
+                    FileExtension {
+                        matched: extension,
+                        displayed: &displayed_extension,
+                    },
                     &sensitive_table_path,
                     &ctx,
                     &object_store,
@@ -2896,6 +2902,13 @@ fn unknown_file_format_fallback_warning(
     )
 }
 
+/// The file extension a dataset lists by, and the text errors show for it.
+#[derive(Clone, Copy)]
+struct FileExtension<'a> {
+    matched: &'a str,
+    displayed: &'a str,
+}
+
 // 1024³
 const BYTES_PER_GIB: f64 = 1_073_741_824.0;
 
@@ -2909,8 +2922,10 @@ const BYTES_PER_GIB: f64 = 1_073_741_824.0;
 async fn get_last_modified(
     dataconnector: String,
     dataset: &DatasetSpec,
-    extension: &str,
-    displayed_extension: &str,
+    FileExtension {
+        matched: extension,
+        displayed: displayed_extension,
+    }: FileExtension<'_>,
     table_path: &SensitiveListingTableUrl,
     ctx: &SessionContext,
     object_store: &Arc<dyn ObjectStore>,
@@ -2999,8 +3014,10 @@ async fn get_last_modified(
 async fn verify_schema_source_path(
     dataconnector: String,
     dataset: &DatasetSpec,
-    extension: &str,
-    displayed_extension: &str,
+    FileExtension {
+        matched: extension,
+        displayed: displayed_extension,
+    }: FileExtension<'_>,
     schema_source_path: &SensitiveListingTableUrl,
     ctx: &SessionContext,
     object_store: &Arc<dyn ObjectStore>,
@@ -6217,8 +6234,10 @@ mod tests {
         let last_modified = get_last_modified(
             "TestConnector".to_string(),
             &dataset,
-            ".orc",
-            ".orc",
+            FileExtension {
+                matched: ".orc",
+                displayed: ".orc",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &store,
@@ -6855,8 +6874,10 @@ mod tests {
         let last_modified = get_last_modified(
             "TestListingConnector".to_string(),
             &dataset,
-            ".parquet",
-            ".parquet",
+            FileExtension {
+                matched: ".parquet",
+                displayed: ".parquet",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
@@ -8533,8 +8554,10 @@ mod tests {
         let last_modified = get_last_modified(
             "TestListingConnector".to_string(),
             &dataset,
-            "*.orc",
-            "*.orc",
+            FileExtension {
+                matched: "*.orc",
+                displayed: "*.orc",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
@@ -8562,8 +8585,10 @@ mod tests {
         let err = get_last_modified(
             "TestListingConnector".to_string(),
             &dataset,
-            "*.orc",
-            "*.orc",
+            FileExtension {
+                matched: "*.orc",
+                displayed: "*.orc",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
@@ -8608,8 +8633,10 @@ mod tests {
         let err = get_last_modified(
             "TestListingConnector".to_string(),
             &dataset,
-            ".parquet",
-            ".parquet",
+            FileExtension {
+                matched: ".parquet",
+                displayed: ".parquet",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
@@ -8660,8 +8687,10 @@ mod tests {
         let last_modified = get_last_modified(
             "TestListingConnector".to_string(),
             &dataset,
-            ".csv.gz",
-            ".csv.gz",
+            FileExtension {
+                matched: ".csv.gz",
+                displayed: ".csv.gz",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
@@ -9655,8 +9684,10 @@ mod tests {
         let result = get_last_modified(
             "TestListingConnector".to_string(),
             &dataset,
-            ".csv",
-            ".csv",
+            FileExtension {
+                matched: ".csv",
+                displayed: ".csv",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
@@ -9703,8 +9734,10 @@ mod tests {
         let result = get_last_modified(
             "TestListingConnector".to_string(),
             &dataset,
-            ".parquet",
-            ".parquet",
+            FileExtension {
+                matched: ".parquet",
+                displayed: ".parquet",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
@@ -9741,8 +9774,10 @@ mod tests {
         let result = verify_schema_source_path(
             "TestListingConnector".to_string(),
             &dataset,
-            ".parquet",
-            ".parquet",
+            FileExtension {
+                matched: ".parquet",
+                displayed: ".parquet",
+            },
             &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
@@ -9770,8 +9805,10 @@ mod tests {
         let result = verify_schema_source_path(
             "TestListingConnector".to_string(),
             &dataset,
-            ".csv.gz",
-            ".csv.gz",
+            FileExtension {
+                matched: ".csv.gz",
+                displayed: ".csv.gz",
+            },
             &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
@@ -9799,8 +9836,10 @@ mod tests {
         let result = verify_schema_source_path(
             "TestListingConnector".to_string(),
             &dataset,
-            ".parquet",
-            ".parquet",
+            FileExtension {
+                matched: ".parquet",
+                displayed: ".parquet",
+            },
             &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
@@ -9857,8 +9896,10 @@ mod tests {
         let err = verify_schema_source_path(
             "TestListingConnector".to_string(),
             &dataset,
-            ".parquet",
-            ".parquet",
+            FileExtension {
+                matched: ".parquet",
+                displayed: ".parquet",
+            },
             &schema_source_path,
             &ctx,
             &test_store,
@@ -9941,8 +9982,10 @@ mod tests {
         let result = verify_schema_source_path(
             "TestListingConnector".to_string(),
             &dataset,
-            ".parquet",
-            ".parquet",
+            FileExtension {
+                matched: ".parquet",
+                displayed: ".parquet",
+            },
             &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
