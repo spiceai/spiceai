@@ -39,13 +39,13 @@ use std::sync::Arc;
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
 use tantivy::directory::{
-    DirectoryLock, FileHandle, FileSlice, Lock, ManagedDirectory, OwnedBytes, RamDirectory, TerminatingWrite,
-    WatchCallback, WatchHandle, WritePtr,
+    DirectoryLock, FileHandle, FileSlice, Lock, ManagedDirectory, OwnedBytes, RamDirectory,
+    TerminatingWrite, WatchCallback, WatchHandle, WritePtr,
 };
 use tantivy::index::{SegmentComponent, SegmentId, SegmentMeta};
-use tantivy_common::BitSet;
 use tantivy::schema::Schema;
 use tantivy::{Directory, Index, IndexMeta, IndexSettings};
+use tantivy_common::BitSet;
 
 /// The last eight bytes of every run: names the encoding below.
 pub const MAGIC: &[u8; 8] = b"SPTVRUN1";
@@ -160,7 +160,7 @@ impl SegmentRun {
     /// # Errors
     ///
     /// Fails if `bytes` is not a run in this encoding.
-    pub fn decode(bytes: OwnedBytes) -> Result<Self> {
+    pub fn decode(bytes: &OwnedBytes) -> Result<Self> {
         let total = bytes.len();
         ensure!(
             total >= FOOTER && &bytes.as_slice()[total - MAGIC.len()..] == MAGIC,
@@ -170,9 +170,11 @@ impl SegmentRun {
         );
         let length_at = total - FOOTER;
         let directory_length = read_usize(bytes.as_slice(), length_at)?;
-        let directory_start = length_at.checked_sub(directory_length).context(MalformedSnafu {
-            reason: "its directory is longer than the run".to_string(),
-        })?;
+        let directory_start = length_at
+            .checked_sub(directory_length)
+            .context(MalformedSnafu {
+                reason: "its directory is longer than the run".to_string(),
+            })?;
         let mut reader = Reader {
             bytes: &bytes.as_slice()[directory_start..length_at],
             at: 0,
@@ -250,11 +252,7 @@ impl<'a> From<&'a SegmentRun> for OpenRun<'a> {
 ///
 /// Fails if two runs hold the same segment, an alive set does not match its segment, or
 /// Tantivy cannot open the result.
-pub fn open_runs(
-    schema: &Schema,
-    settings: &IndexSettings,
-    runs: &[OpenRun<'_>],
-) -> Result<Index> {
+pub fn open_runs(schema: &Schema, settings: &IndexSettings, runs: &[OpenRun<'_>]) -> Result<Index> {
     // A scratch index only to mint the segment metas `meta.json` lists: Tantivy tracks them
     // through the index that creates them.
     let scratch = Index::builder()
@@ -280,7 +278,7 @@ pub fn open_runs(
             ensure!(
                 alive.max_value() == run.max_doc,
                 AliveSetSizeSnafu {
-                    segment: segment.clone(),
+                    segment,
                     covers: alive.max_value(),
                     max_doc: run.max_doc,
                 }
@@ -536,7 +534,7 @@ mod tests {
             .iter()
             .map(|segment| {
                 let bytes = encode_segment(index, segment).expect("encode");
-                SegmentRun::decode(OwnedBytes::new(bytes)).expect("decode")
+                SegmentRun::decode(&OwnedBytes::new(bytes)).expect("decode")
             })
             .collect()
     }
@@ -550,7 +548,13 @@ mod tests {
         assert_eq!(runs.len(), 2, "one run per committed segment");
         let open: Vec<OpenRun<'_>> = runs.iter().map(OpenRun::from).collect();
         let opened = open_runs(&schema, index.settings(), &open).expect("open runs");
-        for query in ["apple", "banana", "\"cherry apple\"", "fig OR grape", "-apple date"] {
+        for query in [
+            "apple",
+            "banana",
+            "\"cherry apple\"",
+            "fig OR grape",
+            "-apple date",
+        ] {
             let expected = hits(&index, query);
             assert!(!expected.is_empty(), "'{query}' matches something");
             assert_eq!(hits(&opened, query), expected, "'{query}'");
@@ -569,8 +573,11 @@ mod tests {
             .expect("the first commit's segment");
         let opened =
             open_runs(&schema, index.settings(), &[OpenRun::from(first)]).expect("open one run");
-        let ids: Vec<u64> = hits(&opened, "apple").into_iter().map(|(_, id)| id).collect();
-        let mut sorted = ids.clone();
+        let ids: Vec<u64> = hits(&opened, "apple")
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        let mut sorted = ids;
         sorted.sort_unstable();
         assert_eq!(sorted, [0, 2], "only the first commit's apple documents");
     }
@@ -589,14 +596,14 @@ mod tests {
         let mut no_magic = bytes.clone();
         let last = no_magic.len() - 1;
         no_magic[last] ^= 0xff;
-        let error = SegmentRun::decode(OwnedBytes::new(no_magic)).expect_err("bad magic");
+        let error = SegmentRun::decode(&OwnedBytes::new(no_magic)).expect_err("bad magic");
         assert_eq!(
             error.to_string(),
             "the run is malformed: it does not end with the run magic number"
         );
 
         let truncated = bytes[bytes.len() - FOOTER + 1..].to_vec();
-        let error = SegmentRun::decode(OwnedBytes::new(truncated)).expect_err("truncated");
+        let error = SegmentRun::decode(&OwnedBytes::new(truncated)).expect_err("truncated");
         assert_eq!(
             error.to_string(),
             "the run is malformed: it does not end with the run magic number"
@@ -606,7 +613,7 @@ mod tests {
         let at = long_directory.len() - FOOTER;
         long_directory[at..at + WORD].copy_from_slice(&u64::MAX.to_le_bytes());
         let error =
-            SegmentRun::decode(OwnedBytes::new(long_directory)).expect_err("directory too long");
+            SegmentRun::decode(&OwnedBytes::new(long_directory)).expect_err("directory too long");
         assert_eq!(
             error.to_string(),
             "the run is malformed: its directory is longer than the run"
@@ -621,7 +628,10 @@ mod tests {
         let error = open_runs(&schema, index.settings(), &twice).expect_err("duplicate");
         assert_eq!(
             error.to_string(),
-            format!("two runs hold segment '{}'", runs[0].segment_id().uuid_string())
+            format!(
+                "two runs hold segment '{}'",
+                runs[0].segment_id().uuid_string()
+            )
         );
     }
     /// The document ids in `index`'s segment `segment` whose `id` is in `ids`.
@@ -684,7 +694,14 @@ mod tests {
         }
         writer.commit().expect("commit the deletes");
 
-        for query in ["apple", "banana", "\"cherry apple\"", "fig OR grape", "date"] {
+        for query in [
+            "apple",
+            "banana",
+            "cherry",
+            "\"banana cherry\"",
+            "fig OR grape",
+            "date",
+        ] {
             let expected = hits(&index, query);
             assert!(!expected.is_empty(), "'{query}' matches something");
             assert_eq!(hits(&opened, query), expected, "'{query}'");

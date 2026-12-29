@@ -2496,6 +2496,17 @@ mod tests {
         (provider, context, schema)
     }
 
+    /// The task context of a refresh's write, which is the write the runtime attaches
+    /// participants for: one write, committed once its input ends
+    /// ([`datafusion_dml::InsertAsOneWrite`]). An unmarked append to a table that holds rows
+    /// is written in segments, which suspend the slot and publish after the write.
+    fn refresh_write_context(ctx: &SessionContext) -> Arc<datafusion_execution::TaskContext> {
+        let config = ctx
+            .copied_config()
+            .with_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
+        Arc::new(datafusion_execution::TaskContext::from(&ctx.state()).with_session_config(config))
+    }
+
     /// The writes whose flip publishes what the write filled outside the table. A
     /// memory-mode append still publishes it after the write.
     const PUBLISHING_WRITES: [(bool, InsertOp); 3] = [
@@ -2537,7 +2548,7 @@ mod tests {
                 Arc::clone(&schema),
                 futures::stream::iter([Ok(keyed_batch(&schema, &[(3, 30), (4, 40), (5, 50)]))]),
             ));
-            sink.write_all(stream, &ctx.task_ctx())
+            sink.write_all(stream, &refresh_write_context(&ctx))
                 .await
                 .expect("the write commits");
 
@@ -2598,7 +2609,7 @@ mod tests {
                 futures::stream::iter([Ok(keyed_batch(&schema, &[(3, 30), (4, 40), (5, 50)]))]),
             ));
             let error = sink
-                .write_all(stream, &ctx.task_ctx())
+                .write_all(stream, &refresh_write_context(&ctx))
                 .await
                 .expect_err("the participant fails the write");
 
