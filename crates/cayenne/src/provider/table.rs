@@ -14910,13 +14910,18 @@ impl CayenneTableProvider {
                             ),
                         });
                     }
-                    early.push(upload.clone());
+                    early.push((upload.clone(), vec![(key, observed.row_count() as u64)]));
                 }
                 crate::full_text_index::ObservedContent::Rows { .. } => rest.push((key, observed)),
             }
         }
         // An early run's upload can be awaited again, so a retried publication reuses it.
-        let mut records = futures::future::try_join_all(early)
+        let mut records =
+            futures::future::try_join_all(early.into_iter().map(|(upload, files)| async move {
+                upload
+                    .await
+                    .map(|record| StagedFullTextRun { record, files })
+            }))
             .await
             .map_err(|message| Error::Internal {
                 table: table.to_owned(),
@@ -34116,7 +34121,7 @@ impl CayenneTableProvider {
                     )
                     .await
                 {
-                    Ok(runs) => runs,
+                    Ok(runs) => runs.into_iter().map(|run| run.record).collect(),
                     Err(error) => {
                         self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                             .await;
