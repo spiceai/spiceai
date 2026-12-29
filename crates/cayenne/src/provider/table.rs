@@ -68504,6 +68504,17 @@ impl CayenneTableProvider {
                 .store(scan_view_instant_as_ns(Instant::now()), Ordering::Relaxed);
         }
         let mut scan_view = self.scan_view_for_query(state, reuse, confirm_head).await?;
+        // A different table may have released the final held write after
+        // this follower cached its view. Refresh only a lagging view. The
+        // coverage check below still refuses a head behind the released prefix.
+        if confirm_head
+            && let Some((released, _)) = &held
+            && !scan_view.raw.held_covered.covers_through(*released)
+        {
+            scan_view = self
+                .scan_view_for_query(state, ScanViewReuse::WithinLag(Duration::ZERO), true)
+                .await?;
+        }
         #[cfg(test)]
         {
             let hook = self.test_post_scan_view_selection_hook.lock().take();
@@ -68544,7 +68555,7 @@ impl CayenneTableProvider {
         let held = match held {
             // A receiver can lose its lease after admitting an export.
             // Until the followed version covers it, it is still readable here.
-            Some((released, writes)) if !confirm_head || !writes.is_empty() => {
+            Some((released, writes)) => {
                 let covered = &scan_view.raw.held_covered;
                 if !covered.covers_through(released) {
                     // Another table of the dataset released writes this
@@ -68559,7 +68570,7 @@ impl CayenneTableProvider {
                     .map(|(_, write)| write)
                     .collect()
             }
-            _ => Vec::new(),
+            None => Vec::new(),
         };
         let captured_schema = Arc::clone(&scan_view.raw.read_schema);
         let plan = self

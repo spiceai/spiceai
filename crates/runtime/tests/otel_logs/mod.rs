@@ -742,6 +742,48 @@ async fn start_runtime_with_ingest_log(state: &Path) -> Arc<Runtime> {
     rt
 }
 
+/// Opening a second runtime with the same dataset name must leave the first
+/// log open. Closing the first must not stop the second runtime's writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtimes_keep_separate_ingest_logs_for_the_same_dataset_name() -> Result<(), anyhow::Error>
+{
+    fn check_owner(state: &Path) -> Result<(), anyhow::Error> {
+        let logs = ingest_log_dirs(state);
+        assert_eq!(logs.len(), 1);
+        let lock = std::fs::File::open(logs[0].join("LOCK"))?;
+        assert!(matches!(
+            lock.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        Ok(())
+    }
+
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    register_test_connectors().await;
+    let left_dir = tempfile::tempdir()?;
+    let right_dir = tempfile::tempdir()?;
+    let mut rng = StdRng::seed_from_u64(0x5eed_3006);
+    let left = start_runtime_with_ingest_log(left_dir.path()).await;
+    let right = start_runtime_with_ingest_log(right_dir.path()).await;
+    let first = seeded_export(&mut rng, 1_700_000_000_000_000_000, 20);
+    let second = seeded_export(&mut rng, 1_800_000_000_000_000_000, 17);
+    let left_rows = sorted(expected_rows(&first));
+    let mut right_rows = expected_rows(&second);
+    tokio::try_join!(export(&left, first), export(&right, second))?;
+    check_owner(left_dir.path())?;
+    check_owner(right_dir.path())?;
+    assert_eq!(stored_rows(&left).await?, left_rows);
+    assert_eq!(stored_rows(&right).await?, sorted(right_rows.clone()));
+    left.shutdown().await;
+    check_owner(right_dir.path())?;
+    let third = seeded_export(&mut rng, 1_800_000_000_001_000_000, 13);
+    right_rows.extend(expected_rows(&third));
+    export(&right, third).await?;
+    assert_eq!(stored_rows(&right).await?, sorted(right_rows));
+    right.shutdown().await;
+    Ok(())
+}
+
 const INGEST_LOG_DIR: &str = "ingest-wal";
 
 /// The directories named `ingest-wal` under `dir`.

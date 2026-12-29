@@ -367,15 +367,10 @@ fn queue_held_until(
     (looked < until).then_some(until)
 }
 
-/// Stagers by the table they stage for and signal.
-type Stagers = HashMap<(ResolvedTableReference, OtlpSignal), Arc<Stager>>;
+/// Lanes send through the runtime that started them. Within that runtime,
+/// every spelling of the same table and signal must share one queue.
+type Stagers = HashMap<(String, ResolvedTableReference, OtlpSignal), Arc<Stager>>;
 
-/// The stagers of this process, by the table they stage for and signal. Each
-/// lives as long as the process.
-///
-/// Keyed by the resolved table, not by how a Spicepod spells it: the slice
-/// names of two stagers of one table and signal would repeat each other's,
-/// and the publisher would take a new batch for one it already committed.
 static STAGERS: LazyLock<parking_lot::Mutex<Stagers>> =
     LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
@@ -391,7 +386,7 @@ static GAUGES: LazyLock<Vec<ObservableGauge<u64>>> = LazyLock::new(|| {
                 let stagers: Vec<(OtlpSignal, Arc<Stager>)> = STAGERS
                     .lock()
                     .iter()
-                    .map(|((_, signal), stager)| (*signal, Arc::clone(stager)))
+                    .map(|((_, _, signal), stager)| (*signal, Arc::clone(stager)))
                     .collect();
                 for (signal, stager) in stagers {
                     observer.observe(
@@ -489,10 +484,11 @@ async fn open_ingest_logs(
     table: &TableReference,
 ) -> Vec<(Arc<Stager>, Arc<ingest_log::IngestLog>)> {
     let resolved = crate::datafusion::resolve_table_reference(table.clone());
+    let session = df.ctx.session_id();
     let stagers: Vec<Arc<Stager>> = STAGERS
         .lock()
         .iter()
-        .filter(|((name, _), _)| *name == resolved)
+        .filter(|((owner, name, _), _)| *owner == session && *name == resolved)
         .map(|(_, stager)| Arc::clone(stager))
         .collect();
     let mut logs = Vec::new();
@@ -544,7 +540,12 @@ pub(crate) async fn commit_ingest_logs(
     df: &DataFusion,
     deadline: tokio::time::Instant,
 ) -> Vec<String> {
-    let stagers: Vec<Arc<Stager>> = STAGERS.lock().values().map(Arc::clone).collect();
+    let session = df.ctx.session_id();
+    let stagers: Vec<Arc<Stager>> = STAGERS
+        .lock()
+        .extract_if(|(owner, _, _), _| *owner == session)
+        .map(|(_, stager)| stager)
+        .collect();
     let mut uncommitted = Vec::new();
     for stager in stagers {
         let log = match &*stager.log.read().await {
@@ -556,7 +557,7 @@ pub(crate) async fn commit_ingest_logs(
             log.release(&stager.name.get()).await;
             stager.forget_log(log).await;
         } else {
-            log.start_close();
+            drop(log.start_close());
             stager.forget_log(log).await;
             uncommitted.push(stager.name.get());
         }
@@ -601,6 +602,9 @@ impl Export {
 /// A dataset's lanes, and the exports waiting for them: see the module
 /// documentation.
 struct Stager {
+    /// Slice numbers restart at zero when a runtime starts, even when the
+    /// previous runtime sharing the process has committed to the same table.
+    id: uuid::Uuid,
     /// The name its lanes stage and send batches under.
     name: DatasetName,
     /// Exports waiting for a lane.
@@ -933,8 +937,7 @@ impl Stager {
         if let Some(known) = state.known(df) {
             return known;
         }
-        // A log that another runtime of this process opened closes before this one opens it:
-        // one log holds the directory at a time.
+        // Close any stale attachment before taking the directory lock again.
         if let LogState::Attached(log) = std::mem::replace(&mut *state, LogState::Unknown) {
             log.close().await;
         }
@@ -963,6 +966,7 @@ impl Stager {
 
     fn new(table: &TableReference) -> Self {
         Self {
+            id: uuid::Uuid::new_v4(),
             name: DatasetName::new(table),
             waiting: parking_lot::Mutex::new(Waiting::default()),
             changed: Notify::new(),
@@ -1021,6 +1025,7 @@ fn stager(df: &Arc<DataFusion>, table: &TableReference, signal: OtlpSignal) -> A
     // running the gauges' callbacks, which take `STAGERS`.
     LazyLock::force(&GAUGES);
     let key = (
+        df.ctx.session_id(),
         crate::datafusion::resolve_table_reference(table.clone()),
         signal,
     );
@@ -1044,14 +1049,14 @@ fn stager(df: &Arc<DataFusion>, table: &TableReference, signal: OtlpSignal) -> A
     stager
 }
 
-/// The name of a lane's slice: this process's, never reused by another run
+/// The name of a lane's slice: this stager's, never reused by another run
 /// of the instance, whose batches would otherwise be taken for ones already
 /// committed.
-fn slice_name(signal: OtlpSignal, lane: usize, generation: u64) -> String {
+fn slice_name(id: uuid::Uuid, signal: OtlpSignal, lane: usize, generation: u64) -> String {
     format!(
         "otlp-{}-{}-{}-{lane}-{generation}",
         util::instance_id::instance_id(),
-        util::instance_id::process_id().simple(),
+        id.simple(),
         signal.name()
     )
 }
@@ -1481,7 +1486,7 @@ impl Lane {
     }
 
     fn slice(&self) -> String {
-        slice_name(self.signal, self.index, self.generation)
+        slice_name(self.stager.id, self.signal, self.index, self.generation)
     }
 
     /// Start a new slice when the current one has gone [`SLICE_IDLE_ROLL`]
