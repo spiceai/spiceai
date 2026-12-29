@@ -665,6 +665,7 @@ impl Github {
         repo: &str,
         requested_ref: Option<&str>,
         dataset: &DatasetSpec,
+        memory_pool: &Arc<dyn MemoryPool>,
     ) -> DataConnectorResult<Arc<dyn TableProvider>> {
         // A files scan requests each file's content (and, with `github_include_commits`,
         // its commits) separately, so those requests share the authentication context's
@@ -697,6 +698,7 @@ impl Github {
                 include,
                 dataset.is_accelerated(),
                 include_commits,
+                Arc::clone(memory_pool),
             )
             .await
             .map_err(|e| {
@@ -1320,8 +1322,9 @@ impl DataConnector for Github {
         context: &dyn ConnectorContext,
         dataset: &DatasetSpec,
     ) -> DataConnectorResult<Arc<dyn TableProvider>> {
-        // GraphQL response bodies are held to the runtime's query memory pool, at
-        // registration as in queries.
+        // GraphQL response bodies, workflow logs and file contents are held to the
+        // runtime's query memory pool, at registration and in acceleration refreshes as
+        // in queries.
         let memory_pool = Arc::clone(
             &context
                 .datafusion_session_context()
@@ -1619,6 +1622,7 @@ impl DataConnector for Github {
                     repo,
                     parsed.remaining.as_deref(),
                     dataset,
+                    &memory_pool,
                 )
                 .await
             }

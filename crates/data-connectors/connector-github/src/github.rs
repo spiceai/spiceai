@@ -107,6 +107,8 @@ pub struct GithubFilesTableProvider {
     include: Option<Arc<GlobSet>>,
     fetch_content: bool,
     include_commits: bool,
+    /// The runtime's query memory pool, which downloaded file content is charged to.
+    memory_pool: Arc<dyn MemoryPool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +128,7 @@ impl GithubFilesTableProvider {
         include: Option<Arc<GlobSet>>,
         fetch_content: bool,
         include_commits: bool,
+        memory_pool: Arc<dyn MemoryPool>,
     ) -> Result<Self> {
         let requested_ref = requested_ref.filter(|ref_name| !ref_name.is_empty());
         let default_ref = if requested_ref.is_none() {
@@ -204,6 +207,7 @@ impl GithubFilesTableProvider {
             include,
             fetch_content,
             include_commits,
+            memory_pool,
         })
     }
 }
@@ -360,6 +364,7 @@ impl TableProvider for GithubFilesTableProvider {
                 fetch_commits: self.include_commits
                     && (projected("created_at") || projected("updated_at")),
                 schema: Arc::clone(&self.schema),
+                memory_pool: Arc::clone(&self.memory_pool),
             }),
         });
 
@@ -407,6 +412,8 @@ struct GithubFilesScan {
     include_commits: bool,
     fetch_commits: bool,
     schema: SchemaRef,
+    /// The runtime's query memory pool, which downloaded content is charged to.
+    memory_pool: Arc<dyn MemoryPool>,
 }
 
 /// The files of a scan, read as a stream of bounded batches: each batch's downloaded
@@ -422,13 +429,16 @@ impl PartitionStream for GithubFilesPartition {
         &self.scan.schema
     }
 
-    fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let scan = Arc::clone(&self.scan);
+        // Charged to the runtime's query memory pool rather than the task's: an
+        // acceleration refresh runs this scan in a session of its own, whose pool has no
+        // limit, and a refresh is when the content is read.
         let reservation = MemoryConsumer::new(format!(
             "GitHub file contents of {}/{}",
             scan.owner, scan.repo
         ))
-        .register(ctx.memory_pool());
+        .register(&scan.memory_pool);
         let state = FilesStreamState {
             scan,
             files: None,
