@@ -4430,6 +4430,62 @@ async fn a_held_update_refused_once_applies_on_its_second_attempt() {
     );
 }
 
+/// A held UPDATE whose publishing task fails after its change committed
+/// reports that the UPDATE committed and must not run again, rather than a
+/// bare task error a client would retry. The table refuses work until it is
+/// reloaded, so running the statement again applies nothing, and the reloaded
+/// table holds the UPDATE applied once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_update_whose_publish_fails_after_its_commit_says_it_committed() {
+    use crate::provider::update_exec::PANIC_AFTER_HELD_PUBLISH;
+    let placed = Placed::seeded("held_update_publish_failed").await;
+    PANIC_AFTER_HELD_PUBLISH
+        .lock()
+        .insert(placed.name.to_string());
+    let error = increment_first_ten(&placed)
+        .await
+        .expect_err("the UPDATE reports its failed publish");
+    assert!(
+        !PANIC_AFTER_HELD_PUBLISH.lock().contains(placed.name),
+        "precondition: the publishing task panicked"
+    );
+    let DataFusionError::External(source) = &error else {
+        panic!("a Cayenne error: {error:?}");
+    };
+    let Some(crate::provider::Error::UpdateCommittedUnpublished { table, source }) =
+        source.downcast_ref::<crate::provider::Error>()
+    else {
+        panic!("the committed-UPDATE error: {error:?}");
+    };
+    assert_eq!(table, placed.name, "the dataset it names");
+    assert!(source.is_panic(), "the publishing task's failure: {source}");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "External error: Failed to show the committed UPDATE of dataset 'held_update_publish_failed' to queries: {source}. The UPDATE committed, so do not run it again. The dataset reloads before it serves queries again. Report this at https://github.com/spiceai/spiceai/issues"
+        ),
+        "the error text"
+    );
+    let retry = increment_first_ten(&placed)
+        .await
+        .expect_err("the table refuses the statement run again until it reloads")
+        .to_string();
+    assert!(
+        retry.contains(
+            "Table 'held_update_publish_failed' may be in an inconsistent state: an earlier write could not confirm whether it committed"
+        ),
+        "the refusal: {retry}"
+    );
+    let mut expected: Vec<(i64, i64)> = (0..10).map(|id| (id, id * 10 + 1)).collect();
+    expected.extend(rows_in(10..SEEDED_WRITES * ROWS_PER_WRITE));
+    expected.sort_unstable();
+    assert_eq!(
+        sorted_rows(&placed.reopen().await).await,
+        expected,
+        "the reloaded table holds the UPDATE applied once"
+    );
+}
+
 /// A held UPDATE refused on each of its three attempts reports the write
 /// conflict and changes nothing: no fourth attempt runs, and the table keeps
 /// every row as it was, serving without a reload and after a reopen.

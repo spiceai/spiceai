@@ -397,7 +397,8 @@ async fn apply_held_update(
         // Something else changed the table while the legs ran (maintenance
         // that does not wait for the write lock). The held change was built
         // on the state before it, so it is dropped, unapplied, before the
-        // statement's turn ends.
+        // statement's turn ends. It never reached the log, so dropping
+        // `after_commit` marks no unknown outcome, and the fences may go first.
         drop(fences);
         drop(held);
         drop(after_commit);
@@ -413,11 +414,23 @@ async fn apply_held_update(
         publisher
             .run_under_publish_fences(&fences, after_commit.run())
             .await;
+        #[cfg(test)]
+        if PANIC_AFTER_HELD_PUBLISH
+            .lock()
+            .remove(publisher.table_name())
+        {
+            panic!("a panic a test injected after a held UPDATE published");
+        }
         drop(fences);
     });
-    publishing
-        .await
-        .map_err(|source| DataFusionError::External(Box::new(source)))?;
+    if let Err(source) = publishing.await {
+        table.mark_publication_outcome_unknown();
+        return Err(super::Error::UpdateCommittedUnpublished {
+            table: table.table_name().to_string(),
+            source,
+        }
+        .into());
+    }
     // The replacements went in without a key lookup, and the cached keys were
     // cleared. Rebuilt now, under this UPDATE's write lock, as an insert leg's
     // key lookup rebuilds them, a transaction that began before this UPDATE
@@ -525,6 +538,13 @@ async fn apply_legs(
     }
     Ok(matched)
 }
+
+/// Tables whose next held UPDATE's publishing task panics once its publishes
+/// have run.
+#[cfg(test)]
+pub(crate) static PANIC_AFTER_HELD_PUBLISH: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// A fault a test injects into an UPDATE's replacement rows, by table name.
 #[cfg(test)]
