@@ -4390,21 +4390,20 @@ impl Runtime {
             let name = ds.name.clone();
             let attempted = {
                 let _done = done.map(CancellationToken::drop_guard);
-                // A removed or replaced reader cannot give its old
-                // registration to descendants queued by the same chain.
-                if matches!(registration, LocalpodRegistration::AwaitParent(_))
-                    && load.is_superseded()
-                {
-                    return;
-                }
                 if let LocalpodRegistration::AwaitParent(previous) = registration
-                    && (!self.df.table_exists(&TableReference::parse_str(ds.path()))
+                    && (load.is_superseded()
+                        || !self.df.table_exists(&TableReference::parse_str(ds.path()))
                         || self.df.table_instance_is_current(&previous).await)
                 {
-                    // A cancelled parent swap leaves this reader in place.
-                    // A new child can still need its own first registration.
                     drop(load);
                     drop(bootstrap_status);
+                    // A cancelled swap can leave the reader serving or remove
+                    // it. Let the apply finish before starting a new child so
+                    // it binds to the surviving table or reports a missing
+                    // parent. No load attempt or semaphore permit is held.
+                    if !children.is_empty() {
+                        drop(self.apply_app_lock.lock().await);
+                    }
                     false
                 } else {
                     Arc::clone(&self)
