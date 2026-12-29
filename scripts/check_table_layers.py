@@ -70,6 +70,7 @@ ALLOWED: dict[str, str] = {
     "CountingAccelerator": "test double",
     "GatedSource": "test double",
     "HoldsAfterPublishing": "test double",
+    "GatedWriteProvider": "test double",
     "PausedWrite": "test double",
     "RefusesLike": "test double",
 }
