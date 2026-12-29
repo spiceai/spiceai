@@ -4451,7 +4451,6 @@ dependencies = [
  "linkme",
  "ns_lookup",
  "paste",
- "percent-encoding",
  "runtime",
  "runtime-component",
  "runtime-parameters",

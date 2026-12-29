@@ -42,7 +42,6 @@ use datafusion::datasource::TableProvider;
 use datafusion_table_providers::sql::db_connection_pool::Error as DbConnectionPoolError;
 use factory::ClickhouseTableFactory;
 use ns_lookup::verify_ns_lookup_and_tcp_connect;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use pool::ClickhouseConnectionPool;
 use runtime_component::dataset::DatasetSpec;
 use runtime_parameters::{ParamLookup, ParameterSpec, Parameters};
@@ -430,21 +429,27 @@ fn config_from_parts(
         .database(db)
         .connection_timeout(DEFAULT_CONNECTION_TIMEOUT);
 
-    // Datasets with the same context are queried through one connection, so the context has to
-    // tell user `a%41` from the user `aA` that a connection string writes as `a%41`.
-    let compute_context = format!(
-        "tcp://{}@{host}:{port}/{}",
-        utf8_percent_encode(user, OUTSIDE_NAMES),
-        utf8_percent_encode(db, OUTSIDE_NAMES)
-    );
-    Ok(ClickhouseConfig::new(options, db.into(), compute_context))
+    Ok(ClickhouseConfig::new(
+        options,
+        db.into(),
+        parts_compute_context(user, host, port, db),
+    ))
 }
 
-const OUTSIDE_NAMES: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
+/// Datasets with the same context are queried through one connection. Names that mean the same in
+/// a URL share the context of a connection string. Others get one that no URL has: the user `a%41`
+/// is not the user `aA`, which a connection string writes as `a%41`.
+fn parts_compute_context(user: &str, host: &str, port: u16, db: &str) -> String {
+    let plain = |name: &str| {
+        name.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+    };
+    if plain(user) && plain(db) {
+        format!("tcp://{user}@{host}:{port}/{db}")
+    } else {
+        format!("{host}:{port} user {user:?} database {db:?}")
+    }
+}
 
 /// Extracts the database name from a Clickhouse URL.
 ///
@@ -538,16 +543,21 @@ mod tests {
             parts("reader", "my-db_1.x"),
             url("tcp://reader:secret@localhost:9000/my-db_1.x")
         );
-        assert_eq!(
-            parts("a%41", "d#1"),
-            url("tcp://a%2541:secret@localhost:9000/d%231")
-        );
-        // In a connection string, `%41` is the letter `A`.
-        assert_ne!(
-            parts("a%41", "db"),
-            url("tcp://a%41:secret@localhost:9000/db")
-        );
+        // A connection string decodes its user, keeps the escapes of its database, and ends the
+        // database at `?` or `#`.
+        for (user, db, connection_string) in [
+            ("a%41", "db", "tcp://a%41:secret@localhost:9000/db"),
+            ("a", "d#1", "tcp://a:secret@localhost:9000/d%231"),
+            ("a", "d#1", "tcp://a:secret@localhost:9000/d#1"),
+            ("a", "d?x=1", "tcp://a:secret@localhost:9000/d?x=1"),
+        ] {
+            assert_ne!(parts(user, db), url(connection_string), "{user} {db}");
+        }
         assert_ne!(parts("a@localhost:9000/x", "db"), parts("a", "x"));
+        assert_ne!(
+            parts("a\" database \"b", "c d"),
+            parts("a", "b\" database \"c d")
+        );
         assert!(!parts("reader", "db").contains("secret"));
     }
 
