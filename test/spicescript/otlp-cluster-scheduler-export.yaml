@@ -1,0 +1,33 @@
+# On a cluster scheduler a store dataset's writes go only to the acceleration,
+# which the executors hold, so an OTLP export to a logs store is refused. The
+# receiver answers 501 (which exporters do not retry) with the reason, not a
+# retryable 503 with no reason.
+name: otlp-cluster-scheduler-export
+duration: 30s
+description: >
+  An OTLP logs export to a store on a cluster scheduler gets a non-retryable
+  answer that names the cluster scheduler, in place of a retryable 503.
+
+defaults:
+  cluster: { executors: 1 }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-cluster-scheduler-export
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+steps:
+  - start: {}
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","body":{"stringValue":"x"}}]}]}]}'
+    expect: { status: 501, body-contains: "is not supported on a cluster scheduler" }
