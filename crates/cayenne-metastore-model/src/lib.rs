@@ -4424,11 +4424,14 @@ where
     let (finished, watch) = std::sync::mpsc::channel::<()>();
     let name = run.name;
     // Retirement composes local scans and restore points with the retention clock,
-    // the byte window composes query expiry with prepared transactions.
-    // Keep the complete graphs' bounds while allowing their extra interleavings.
+    // the byte window query expiry with prepared transactions, and the boot clock
+    // standby reads with clocks that drift apart. Keep the complete graphs' bounds
+    // while allowing their extra interleavings.
     let timeout = if run.family == "data-files" && run.mode.contains("retire")
-        || run.name == "dataset-prepare-query-expiry-byte-window"
-    {
+        || matches!(
+            run.name,
+            "dataset-prepare-query-expiry-byte-window" | "standby-reads-boot-clock"
+        ) {
         std::time::Duration::from_mins(30)
     } else {
         std::time::Duration::from_mins(9)
