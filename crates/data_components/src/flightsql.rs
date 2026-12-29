@@ -27,7 +27,7 @@ use async_trait::async_trait;
 use flight_client::{
     MAX_DECODING_MESSAGE_SIZE, MAX_ENCODING_MESSAGE_SIZE,
     cookie::{CookieService, CookieStore},
-    tls::{new_tls_flight_channel, new_tls_flight_channel_to_addresses},
+    tls::{new_tls_flight_channel, new_tls_flight_channel_to_addresses, uses_tls},
     within_decompression_bound,
 };
 use futures::{Stream, StreamExt, TryStreamExt};
@@ -65,7 +65,9 @@ use datafusion::{
         stream::RecordBatchStreamAdapter,
     },
 };
-use runtime_request_context::resolve_request_context;
+use runtime_request_context::{
+    CLUSTER_CACHE_NAMESPACE_HEADER, CacheNamespace, resolve_request_context,
+};
 use tonic::codegen::Bytes;
 use tonic::transport::{Channel, channel};
 
@@ -78,6 +80,49 @@ use crate::Read;
 pub fn trace_parent_from_task_context(context: &TaskContext) -> Option<String> {
     let request_context = resolve_request_context(context, false)?;
     Some(request_context.trace_parent().as_ref()?.to_string())
+}
+
+/// The cache namespace of the request a scan runs for, which a scan on a Spice executor
+/// forwards in [`CLUSTER_CACHE_NAMESPACE_HEADER`]. A scan without a request context is
+/// the runtime's own work, scoped to [`CacheNamespace::System`] as a local scan is.
+fn forwarded_cache_namespace(context: &TaskContext) -> CacheNamespace {
+    resolve_request_context(context, false).map_or(CacheNamespace::System, |request_context| {
+        request_context.cache_namespace()
+    })
+}
+
+/// The client one query runs on that a [`FlightSqlExec`] on `client`, or an operator
+/// replacing it with SQL built from it, sends to the remote: `client` with the request
+/// headers every such query carries. Each operator that runs a query for a
+/// [`FlightSqlExec`] builds its client here, so none of them omits a header.
+///
+/// - `traceparent`: `trace_parent`, else the request's own, so remote spans chain back to
+///   the originating request.
+/// - [`CLUSTER_CACHE_NAMESPACE_HEADER`], for a Spice executor (`spice_sql`): the executor
+///   runs the query without the caller's credentials, so it is told whose request the
+///   query is for, and caching-mode acceleration there scopes its entries to that
+///   namespace as it would locally. An executor refuses a caching-mode scan without it.
+#[must_use]
+pub fn client_for_query(
+    client: &FlightSqlClient,
+    trace_parent: Option<&str>,
+    spice_sql: bool,
+    context: &TaskContext,
+) -> FlightSqlClient {
+    let mut client = client.clone();
+    let trace_parent = trace_parent
+        .map(str::to_string)
+        .or_else(|| trace_parent_from_task_context(context));
+    if let Some(value) = trace_parent {
+        client.set_header("traceparent", value);
+    }
+    if spice_sql {
+        client.set_header(
+            CLUSTER_CACHE_NAMESPACE_HEADER,
+            forwarded_cache_namespace(context).to_forwarded_header_value(),
+        );
+    }
+    client
 }
 
 pub mod auth;
@@ -277,6 +322,10 @@ impl FlightSQLTable {
         auth: Arc<FlightSqlAuth>,
     ) -> Result<Self> {
         let table_reference: TableReference = table_reference.into();
+        // The class of the endpoint's host is recorded as close as possible to the connection
+        // the client made to it, before the server answers anything.
+        let endpoint_locations = EndpointLocationGuard::for_endpoint(endpoint);
+        endpoint_locations.pin_endpoint_host().await;
         let schema =
             Self::get_schema_with_auth(client.clone(), table_reference.clone(), &auth).await?;
         // A server is free to declare a MAP's `entries` field nullable, which the Arrow map
@@ -294,7 +343,7 @@ impl FlightSQLTable {
             function_support: None,
             auth,
             spice_sql: false,
-            endpoint_locations: EndpointLocationGuard::for_endpoint(endpoint),
+            endpoint_locations,
         })
     }
 
@@ -1012,14 +1061,12 @@ impl ExecutionPlan for FlightSqlExec {
 
         let baseline = datafusion::common::instant::Instant::now();
 
-        let mut client = self.client.clone();
-        let trace_parent = self
-            .trace_parent
-            .clone()
-            .or_else(|| trace_parent_from_task_context(&context));
-        if let Some(value) = trace_parent {
-            client.set_header("traceparent", value);
-        }
+        let client = client_for_query(
+            &self.client,
+            self.trace_parent.as_deref(),
+            self.spice_sql,
+            &context,
+        );
 
         let inner = query_to_stream(
             client,
@@ -1386,17 +1433,36 @@ const REUSE_CONNECTION_SCHEME: &str = "arrow-flight-reuse-connection";
 /// The location schemes a query connects to over TCP.
 const TCP_LOCATION_SCHEMES: [&str; 5] = ["grpc", "grpc+tcp", "grpc+tls", "http", "https"];
 
+/// The location schemes that connect with TLS, as [`Url`] lower-cases them.
+const TLS_SCHEMES: [&str; 2] = ["grpc+tls", "https"];
+
+/// Why the configured endpoint's host is refused at a location, when it first resolved to a
+/// public address and now resolves to an internal one.
+const ENDPOINT_HOST_REFUSED: &str = "the Flight SQL data connector does not follow an endpoint \
+     location on the configured endpoint's host to a private, loopback, or link-local address \
+     when that host first resolved to a public one";
+
 /// Which `FlightEndpoint` locations a query connects to, carrying the connection's bearer token.
 ///
-/// Unless [`ssrf::ALLOW_PRIVATE_HOSTS_ENV`] allows every location, only a TCP location is
-/// followed. One on the configured endpoint's host is followed as the server names it. Any other
-/// is refused when its host is a private, loopback, or link-local address, a well-known internal
-/// name, or a name that resolves to such an address. Otherwise it connects only to the addresses
-/// that were checked, so a second lookup cannot move it to an internal address.
+/// When the configured endpoint uses TLS, a location without TLS is not followed, so the token
+/// never travels unencrypted. Unless [`ssrf::ALLOW_PRIVATE_HOSTS_ENV`] allows every location,
+/// only a TCP location is followed, and only at addresses that were checked, so a second lookup
+/// cannot move it to an internal address:
+///
+/// - One on the configured endpoint's host is pinned to the class of that host's first answer.
+///   A host that first resolved only to internal addresses is one the operator chose, and stays
+///   reachable; one that first resolved to a public address is reached only at public addresses
+///   from then on, so the name cannot be rebound to an internal address.
+/// - Any other is refused when its host is a private, loopback, or link-local address, a
+///   well-known internal name, or a name that resolves to such an address.
 #[derive(Clone, Debug, Default)]
 pub struct EndpointLocationGuard {
     /// The configured endpoint's host, as [`host_key`] keys it.
     endpoint_host: Option<String>,
+    /// Whether the configured endpoint connects with TLS.
+    endpoint_tls: bool,
+    /// What the configured endpoint's host resolved to first, shared by every clone of the guard.
+    endpoint_egress: http_egress::Egress,
     allow_private_hosts: bool,
 }
 
@@ -1411,19 +1477,37 @@ enum LocationDestination {
     Checked(Vec<IpAddr>),
     /// The connection that served the `FlightInfo`, because the location's host is internal.
     Refused { host: String },
+    /// The connection that served the `FlightInfo`, because the location does not use TLS and
+    /// the configured endpoint does.
+    Unencrypted { host: String, scheme: String },
 }
 
 impl EndpointLocationGuard {
     /// The guard for locations returned by the Flight SQL server at `endpoint`.
     #[must_use]
     pub fn for_endpoint(endpoint: &str) -> Self {
+        let url = Url::parse(endpoint).ok();
         Self {
-            endpoint_host: Url::parse(endpoint)
-                .ok()
+            endpoint_host: url
                 .as_ref()
                 .and_then(location_host)
                 .map(|host| host_key(&host)),
+            endpoint_tls: uses_tls(endpoint),
+            endpoint_egress: http_egress::Egress::for_configured_endpoint(ENDPOINT_HOST_REFUSED),
             allow_private_hosts: ssrf::allow_private_hosts(),
+        }
+    }
+
+    /// Records the class of the configured endpoint's host while the table connects to it, so
+    /// a location on that host later is held to it. A lookup that fails records nothing; the
+    /// first location on the host then records its class instead.
+    pub async fn pin_endpoint_host(&self) {
+        if self.allow_private_hosts {
+            return;
+        }
+        if let Some(host) = self.endpoint_host.as_deref() {
+            // Only the class this records matters here; a failed lookup is not an error.
+            let _ = self.endpoint_egress.resolve(host).await;
         }
     }
 
@@ -1435,6 +1519,19 @@ impl EndpointLocationGuard {
         {
             return LocationDestination::OriginalConnection;
         }
+        // The channel to a location connects with TLS exactly when `uses_tls` says so, so the
+        // same check decides here; any location it would connect to without TLS is not followed.
+        if self.endpoint_tls && !uses_tls(location) {
+            return match url
+                .as_ref()
+                .filter(|url| TCP_LOCATION_SCHEMES.contains(&url.scheme()))
+                .filter(|url| !TLS_SCHEMES.contains(&url.scheme()))
+                .and_then(|url| location_host(url).map(|host| (host, url.scheme().to_string())))
+            {
+                Some((host, scheme)) => LocationDestination::Unencrypted { host, scheme },
+                None => LocationDestination::OriginalConnection,
+            };
+        }
         if self.allow_private_hosts {
             return LocationDestination::AsNamed;
         }
@@ -1445,16 +1542,16 @@ impl EndpointLocationGuard {
         else {
             return LocationDestination::OriginalConnection;
         };
-        if self.endpoint_host.as_deref() == Some(host_key(&host).as_str()) {
-            return LocationDestination::AsNamed;
-        }
-        if ssrf::is_blocked_internal_hostname(&host) {
+        let resolved = if self.endpoint_host.as_deref() == Some(host_key(&host).as_str()) {
+            self.endpoint_egress.resolve(&host).await
+        } else if ssrf::is_blocked_internal_hostname(&host) {
             return LocationDestination::Refused { host };
-        }
-        match ssrf::connector_redirect_guard("Flight SQL")
-            .resolve(&host)
-            .await
-        {
+        } else {
+            ssrf::connector_redirect_guard("Flight SQL")
+                .resolve(&host)
+                .await
+        };
+        match resolved {
             Ok(addresses) => {
                 LocationDestination::Checked(addresses.iter().map(SocketAddr::ip).collect())
             }
@@ -1479,6 +1576,15 @@ fn location_host(url: &Url) -> Option<String> {
         url::Host::Ipv4(ip) => Some(ip.to_string()),
         url::Host::Ipv6(ip) => Some(ip.to_string()),
     }
+}
+
+fn unencrypted_location_warning(table_name: &str, host: &str, scheme: &str) -> String {
+    format!(
+        "Flight SQL table {table_name} did not connect to '{host}', an endpoint location the server returned, so it requests that endpoint's data from the configured endpoint instead, and the query fails if that endpoint cannot serve it. \
+        Cause: the location uses `{scheme}`, which does not encrypt the connection, while the configured endpoint uses TLS, and the connection's credentials are not sent unencrypted. \
+        Configure the server to return `grpc+tls` endpoint locations. \
+        See: https://spiceai.org/docs/components/data-connectors/flightsql"
+    )
 }
 
 fn refused_location_warning(table_name: &str, host: &str) -> String {
@@ -1510,6 +1616,13 @@ pub async fn get_client_for_flight_endpoint(
         LocationDestination::OriginalConnection => return Ok(client.clone()),
         LocationDestination::Refused { host } => {
             tracing::warn!("{}", refused_location_warning(table_name, &host));
+            return Ok(client.clone());
+        }
+        LocationDestination::Unencrypted { host, scheme } => {
+            tracing::warn!(
+                "{}",
+                unencrypted_location_warning(table_name, &host, &scheme)
+            );
             return Ok(client.clone());
         }
         LocationDestination::AsNamed => new_tls_flight_channel(&location.uri, None).await,
@@ -2541,6 +2654,18 @@ mod tests {
         endpoint: impl FnOnce(SocketAddr) -> String,
         allow_private_hosts: bool,
     ) -> (Vec<i64>, usize) {
+        query_through_location_guarded_as(location, endpoint, None, allow_private_hosts).await
+    }
+
+    /// Like [`query_through_location`], but the guard judges the locations as if the configured
+    /// endpoint were `guard_endpoint(its address)` when one is given, while the query still
+    /// connects to `endpoint(its address)`.
+    async fn query_through_location_guarded_as(
+        location: impl FnOnce(SocketAddr) -> String,
+        endpoint: impl FnOnce(SocketAddr) -> String,
+        guard_endpoint: Option<fn(SocketAddr) -> String>,
+        allow_private_hosts: bool,
+    ) -> (Vec<i64>, usize) {
         let second_connections = Arc::new(AtomicUsize::new(0));
         let second = TestServer::start_with_location(
             |_| String::new(),
@@ -2558,6 +2683,7 @@ mod tests {
         )
         .await;
 
+        let guarded_endpoint = guard_endpoint.map(|guard_endpoint| guard_endpoint(first.addr));
         let endpoint = endpoint(first.addr);
         let cookie_store = Arc::new(CookieStore::new());
         let channel = Channel::from_shared(endpoint.clone())
@@ -2571,7 +2697,10 @@ mod tests {
         let markers = query_markers(
             client,
             cookie_store,
-            location_guard(&endpoint, allow_private_hosts),
+            location_guard(
+                guarded_endpoint.as_deref().unwrap_or(&endpoint),
+                allow_private_hosts,
+            ),
         )
         .await;
 
@@ -2675,7 +2804,7 @@ mod tests {
         let refused = |host: &str| LocationDestination::Refused {
             host: host.to_string(),
         };
-        let guard = location_guard("grpc+tls://flight.example.com:443", false);
+        let guard = location_guard("grpc://flight.example.com:80", false);
         for (location, expected) in [
             ("grpc://127.0.0.1:1", refused("127.0.0.1")),
             ("grpc://[::1]:1", refused("::1")),
@@ -2695,10 +2824,6 @@ mod tests {
                 LocationDestination::Checked(vec!["8.8.8.8".parse().expect("an IP address")]),
             ),
             (
-                "grpc+tls://FLIGHT.example.com.:8443",
-                LocationDestination::AsNamed,
-            ),
-            (
                 "arrow-flight-reuse-connection://?",
                 LocationDestination::OriginalConnection,
             ),
@@ -2712,7 +2837,7 @@ mod tests {
             assert_eq!(guard.destination(location).await, expected, "{location}");
         }
 
-        let allowed = location_guard("grpc+tls://flight.example.com:443", true);
+        let allowed = location_guard("grpc://flight.example.com:80", true);
         assert_eq!(
             allowed.destination("grpc://127.0.0.1:1").await,
             LocationDestination::AsNamed
@@ -2722,6 +2847,156 @@ mod tests {
                 .destination("arrow-flight-reuse-connection://?")
                 .await,
             LocationDestination::OriginalConnection
+        );
+    }
+
+    /// A location on the configured endpoint's host is resolved and held to that host's first
+    /// answer like any checked location, never connected to by name. `flight.invalid` never
+    /// resolves (RFC 6761), so the location falls back to the configured endpoint.
+    #[tokio::test]
+    async fn a_location_on_the_configured_host_is_resolved_not_followed_by_name() {
+        let guard = location_guard("grpc://flight.invalid:80", false);
+        assert_eq!(
+            guard.destination("grpc+tls://FLIGHT.invalid.:8443").await,
+            LocationDestination::OriginalConnection
+        );
+    }
+
+    #[tokio::test]
+    async fn a_location_without_tls_is_not_followed_from_a_tls_endpoint() {
+        let unencrypted = |host: &str, scheme: &str| LocationDestination::Unencrypted {
+            host: host.to_string(),
+            scheme: scheme.to_string(),
+        };
+        for allow_private_hosts in [false, true] {
+            let guard = location_guard("grpc+tls://flight.example.com:443", allow_private_hosts);
+            for (location, expected) in [
+                (
+                    "grpc://flight.example.com:8815",
+                    unencrypted("flight.example.com", "grpc"),
+                ),
+                (
+                    "grpc+tcp://flight.example.com:8815",
+                    unencrypted("flight.example.com", "grpc+tcp"),
+                ),
+                ("http://8.8.8.8:80", unencrypted("8.8.8.8", "http")),
+                ("GRPC://8.8.8.8:80", unencrypted("8.8.8.8", "grpc")),
+                ("HTTP://8.8.8.8:80", unencrypted("8.8.8.8", "http")),
+                (
+                    "arrow-flight-reuse-connection://?",
+                    LocationDestination::OriginalConnection,
+                ),
+                // Leading space: the URL parser ignores it, but the channel would not see a
+                // TLS scheme, so the location is not followed.
+                (
+                    " grpc+tls://8.8.8.8:443",
+                    LocationDestination::OriginalConnection,
+                ),
+                (
+                    "unix://flight.example.com/flight.sock",
+                    LocationDestination::OriginalConnection,
+                ),
+            ] {
+                assert_eq!(
+                    guard.destination(location).await,
+                    expected,
+                    "{location} (allow_private_hosts: {allow_private_hosts})"
+                );
+            }
+        }
+        let guard = location_guard("https://flight.example.com", false);
+        assert_eq!(
+            guard.destination("grpc+tls://127.0.0.1:1").await,
+            LocationDestination::Refused {
+                host: "127.0.0.1".to_string()
+            }
+        );
+        // URI schemes are case-insensitive: an upper-case TLS location connects with TLS and is
+        // checked like any other, and an upper-case TLS endpoint still refuses plaintext.
+        for (endpoint, location, expected) in [
+            (
+                "grpc+tls://flight.example.com:443",
+                "GRPC+TLS://8.8.8.8:443",
+                LocationDestination::Checked(vec!["8.8.8.8".parse().expect("an IP address")]),
+            ),
+            (
+                "grpc+tls://flight.example.com:443",
+                "HTTPS://8.8.8.8:443",
+                LocationDestination::Checked(vec!["8.8.8.8".parse().expect("an IP address")]),
+            ),
+            (
+                "GRPC+TLS://flight.example.com:443",
+                "grpc://8.8.8.8:80",
+                unencrypted("8.8.8.8", "grpc"),
+            ),
+            (
+                "HTTPS://flight.example.com",
+                "http://8.8.8.8:80",
+                unencrypted("8.8.8.8", "http"),
+            ),
+        ] {
+            assert_eq!(
+                location_guard(endpoint, false).destination(location).await,
+                expected,
+                "{endpoint} -> {location}"
+            );
+        }
+    }
+
+    /// A location with an upper-case TLS scheme behind a TLS endpoint is connected to with TLS,
+    /// never in plaintext: the location's server here speaks only plaintext, so a TLS connection
+    /// fails and the query reads from the configured endpoint, while a plaintext one would have
+    /// read the location's marker with the connection's credentials.
+    #[tokio::test]
+    async fn an_upper_case_tls_location_is_never_connected_to_in_plaintext() {
+        let guard_endpoint: fn(SocketAddr) -> String =
+            |first| format!("grpc+tls://localhost:{}", first.port());
+        for location in [
+            (|second: SocketAddr| format!("GRPC+TLS://localhost:{}", second.port()))
+                as fn(SocketAddr) -> String,
+            |second: SocketAddr| format!("HTTPS://localhost:{}", second.port()),
+        ] {
+            for allow_private_hosts in [false, true] {
+                let (markers, _) = query_through_location_guarded_as(
+                    location,
+                    |first| format!("http://localhost:{}", first.port()),
+                    Some(guard_endpoint),
+                    allow_private_hosts,
+                )
+                .await;
+                assert_eq!(
+                    markers,
+                    [ENDPOINT_MARKER],
+                    "allow_private_hosts: {allow_private_hosts}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_location_on_a_configured_internal_name_is_followed() {
+        let (markers, location_connections) = query_through_location(
+            |second| format!("grpc://localhost:{}", second.port()),
+            |first| format!("http://localhost:{}", first.port()),
+            false,
+        )
+        .await;
+        assert_eq!(markers, [LOCATION_MARKER]);
+        assert_eq!(location_connections, 1);
+    }
+
+    #[test]
+    fn unencrypted_location_warning_names_the_host_the_scheme_and_the_fix() {
+        assert_eq!(
+            super::unencrypted_location_warning(
+                "\"sales\".\"orders\"",
+                "flight.example.com",
+                "grpc"
+            ),
+            "Flight SQL table \"sales\".\"orders\" did not connect to 'flight.example.com', an endpoint location the server returned, so it requests that endpoint's data from the configured endpoint instead, and the query fails if that endpoint cannot serve it. \
+            Cause: the location uses `grpc`, which does not encrypt the connection, while the configured endpoint uses TLS, and the connection's credentials are not sent unencrypted. \
+            Configure the server to return `grpc+tls` endpoint locations. \
+            See: https://spiceai.org/docs/components/data-connectors/flightsql"
         );
     }
 

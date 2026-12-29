@@ -19,7 +19,7 @@ use secrecy::{ExposeSecret, SecretString};
 use snafu::prelude::*;
 use std::{str::FromStr, sync::Arc};
 
-use super::{ExamineMailboxSnafu, FailedToConnectSnafu};
+use super::{ExamineMailboxSnafu, StartTlsNotOfferedSnafu};
 
 #[derive(Debug, Copy, Clone, Default)]
 pub enum ImapSSLMode {
@@ -52,7 +52,12 @@ impl From<ImapSSLMode> for imap::ConnectionMode {
             ImapSSLMode::Tls => imap::ConnectionMode::Tls,
             ImapSSLMode::StartTls => imap::ConnectionMode::StartTls,
             ImapSSLMode::Disabled => imap::ConnectionMode::Plaintext,
-            ImapSSLMode::Auto => imap::ConnectionMode::Auto,
+            // `AutoTls`, not `Auto`: off port 993, `Auto` falls back to an
+            // unencrypted connection when the server does not offer STARTTLS,
+            // and the credentials sent next would then cross the network in
+            // the clear. An unencrypted connection is only made when the
+            // dataset asks for it with `disabled`.
+            ImapSSLMode::Auto => imap::ConnectionMode::AutoTls,
         }
     }
 }
@@ -157,10 +162,20 @@ impl ImapSession {
     }
 
     pub fn connect(&self) -> Result<Session<Box<dyn ImapConnection>>, super::Error> {
-        let client = imap::ClientBuilder::new(Arc::clone(&self.host), self.port)
+        let client = match imap::ClientBuilder::new(Arc::clone(&self.host), self.port)
             .mode(self.ssl_mode.into())
             .connect()
-            .context(FailedToConnectSnafu)?;
+        {
+            Ok(client) => client,
+            Err(imap::Error::StartTlsNotAvailable) => {
+                return StartTlsNotOfferedSnafu {
+                    host: Arc::clone(&self.host),
+                    port: self.port,
+                }
+                .fail();
+            }
+            Err(source) => return Err(super::Error::FailedToConnect { source }),
+        };
 
         let mut session = match &self.auth_mode {
             ImapAuthMode::OAuth2 { .. } => client.authenticate("XOAUTH2", &self.auth_mode),

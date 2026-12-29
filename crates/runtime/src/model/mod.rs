@@ -32,6 +32,7 @@ pub mod params;
 pub(crate) mod provider_models;
 pub(crate) mod rate_limit;
 pub mod rerank;
+mod response_owners;
 mod responses;
 mod responses_tool_history;
 mod responses_via_chat;
@@ -89,6 +90,7 @@ pub struct LlmRuntimeStores {
     rate_controllers: Arc<RwLock<HashMap<String, Arc<runtime_rate_control::RateController>>>>,
     capabilities: Arc<RwLock<CapabilityStore>>,
     node_ranks: Arc<RwLock<HashMap<String, usize>>>,
+    response_owners: Arc<response_owners::ResponseOwners>,
     forwarded: Arc<parking_lot::RwLock<HashSet<String>>>,
 }
 
@@ -103,6 +105,7 @@ impl Default for LlmRuntimeStores {
             rate_controllers: Arc::new(RwLock::new(HashMap::new())),
             capabilities: Arc::new(RwLock::new(HashMap::new())),
             node_ranks: Arc::new(RwLock::new(HashMap::new())),
+            response_owners: Arc::new(response_owners::ResponseOwners::default()),
             forwarded: Arc::default(),
         }
     }
@@ -155,6 +158,12 @@ impl LlmRuntimeStores {
     #[must_use]
     pub fn node_ranks(&self) -> Arc<RwLock<HashMap<String, usize>>> {
         Arc::clone(&self.node_ranks)
+    }
+
+    /// The caller each stored Responses API response and item was returned to, shared by every
+    /// Responses model (see [`response_owners`]).
+    pub(crate) fn response_owners(&self) -> Arc<response_owners::ResponseOwners> {
+        Arc::clone(&self.response_owners)
     }
 
     /// The models a cluster scheduler forwards to the executor that holds them as rank 0, in

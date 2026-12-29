@@ -214,35 +214,35 @@ async fn downloads_into_the_layout_huggingface_hub_reads() {
     assert!(!repo.join("snapshots").join(C1).join("onnx").exists());
 }
 
-/// Every directory the cache creates under its root is `0755` and every file in it `0644`,
-/// whatever the umask Spice runs under, so a cache one account fills can be read by another
-/// and written only by its owner. The root, and `HF_HOME` above it, are `0755` narrowed by the
-/// umask when the cache creates them: their mode decides who else can read the cache.
+/// Every directory the cache creates, the root and `HF_HOME` included, is `0755` and every
+/// file `0644`, each narrowed by the umask Spice runs under and never widened: under umask
+/// `077` a download (of a private repository, say) is readable by its owner alone, as
+/// `huggingface_hub` leaves it, and under umask `000` no file is writable by another account.
 #[cfg(unix)]
 #[tokio::test]
-async fn the_cache_is_0755_and_0644_under_its_root_whatever_the_umask() {
+async fn the_cache_is_at_most_0755_and_0644_narrowed_by_the_umask() {
     use nix::sys::stat::{Mode, umask};
 
     crate::require_process_per_test("it sets the process umask");
     let files = model_files();
     let (config, onnx) = (files[0].1.etag(), files[3].1.etag());
-    let expected = |root_mode: &str| {
+    let expected = |dir: &str, file: &str| {
         let mut expected = vec![
-            (".".to_string(), root_mode),
-            ("hub".to_string(), root_mode),
-            ("hub/.locks".to_string(), "0755"),
-            ("hub/.locks/models--o--m".to_string(), "0755"),
-            (format!("hub/.locks/models--o--m/{config}.lock"), "0644"),
-            (format!("hub/.locks/models--o--m/{onnx}.lock"), "0644"),
-            ("hub/models--o--m".to_string(), "0755"),
-            ("hub/models--o--m/blobs".to_string(), "0755"),
-            (format!("hub/models--o--m/blobs/{config}"), "0644"),
-            (format!("hub/models--o--m/blobs/{onnx}"), "0644"),
-            ("hub/models--o--m/refs".to_string(), "0755"),
-            ("hub/models--o--m/refs/main".to_string(), "0644"),
-            ("hub/models--o--m/snapshots".to_string(), "0755"),
-            (format!("hub/models--o--m/snapshots/{C1}"), "0755"),
-            (format!("hub/models--o--m/snapshots/{C1}/onnx"), "0755"),
+            (".".to_string(), dir),
+            ("hub".to_string(), dir),
+            ("hub/.locks".to_string(), dir),
+            ("hub/.locks/models--o--m".to_string(), dir),
+            (format!("hub/.locks/models--o--m/{config}.lock"), file),
+            (format!("hub/.locks/models--o--m/{onnx}.lock"), file),
+            ("hub/models--o--m".to_string(), dir),
+            ("hub/models--o--m/blobs".to_string(), dir),
+            (format!("hub/models--o--m/blobs/{config}"), file),
+            (format!("hub/models--o--m/blobs/{onnx}"), file),
+            ("hub/models--o--m/refs".to_string(), dir),
+            ("hub/models--o--m/refs/main".to_string(), file),
+            ("hub/models--o--m/snapshots".to_string(), dir),
+            (format!("hub/models--o--m/snapshots/{C1}"), dir),
+            (format!("hub/models--o--m/snapshots/{C1}/onnx"), dir),
         ];
         expected.sort();
         expected
@@ -272,7 +272,10 @@ async fn the_cache_is_0755_and_0644_under_its_root_whatever_the_umask() {
     }
     assert_eq!(
         caches,
-        vec![("077", expected("0700")), ("000", expected("0755"))],
+        vec![
+            ("077", expected("0700", "0600")),
+            ("000", expected("0755", "0644"))
+        ],
         "each umask's cache, as (path, mode)"
     );
 }

@@ -22,6 +22,8 @@ pin-project.workspace = true
 http.workspace = true
 sha2.workspace = true
 x509-certificate.workspace = true
+# Identifies a verified client certificate's signer by its key.
+x509-parser = { version = "0.18", features = ["verify-aws"] }
 
 [lints]
 workspace = true

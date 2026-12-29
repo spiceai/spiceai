@@ -16,7 +16,7 @@ limitations under the License.
 use crate::checkpoint::{Checkpoint, CheckpointPosition, ShardCheckpoint};
 use crate::client_sdk::SDKClient;
 use crate::metrics::MetricsCollector;
-use crate::stream::{DynamodbStream, DynamodbStreamProducer};
+use crate::stream::{DynamodbStream, DynamodbStreamProducer, ShardPollRound};
 use crate::stream_state::initialize_state_from_checkpoint;
 use crate::{FailedToInitializeCheckpointSnafu, Metrics, Result};
 use aws_config::SdkConfig;
@@ -132,6 +132,7 @@ impl Client {
             client: Arc::clone(&self.sdk_client),
             retry_strategy,
             metrics_collector: Arc::clone(&self.metrics_collector),
+            round: ShardPollRound::default(),
         };
 
         tokio::spawn(async move {

@@ -290,6 +290,7 @@ pub mod spice_cloud;
 mod storage_location_tests;
 #[cfg(feature = "delta_lake")]
 pub mod unity_catalog;
+pub mod user_scoped;
 
 pub(crate) static CATALOG_CONNECTOR_FACTORY_REGISTRY: LazyLock<
     Mutex<HashMap<String, CatalogConnectorFactory>>,

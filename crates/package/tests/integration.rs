@@ -83,6 +83,9 @@ struct DownloadingStore {
     held: Arc<Held>,
     gets: AtomicUsize,
     list_sizes: bool,
+    /// Sends each download in chunks of this many bytes, each counted as held only once the
+    /// package reads it; `None` sends each download as one chunk.
+    chunk_bytes: Option<usize>,
 }
 
 impl fmt::Display for DownloadingStore {
@@ -120,9 +123,25 @@ impl ObjectStore for DownloadingStore {
         let meta = result.meta.clone();
         let range = result.range.clone();
         let attributes = result.attributes.clone();
-        let body = Bytes::from_owner(Download::new(result.bytes().await?.to_vec(), &self.held));
+        let data = result.bytes().await?.to_vec();
+        let payload = match self.chunk_bytes {
+            None => {
+                let body = Bytes::from_owner(Download::new(data, &self.held));
+                futures::stream::once(async { Ok(body) }).boxed()
+            }
+            Some(chunk_bytes) => {
+                let held = Arc::clone(&self.held);
+                let starts = (0..data.len()).step_by(chunk_bytes);
+                futures::stream::iter(starts.map(move |start| {
+                    let end = data.len().min(start + chunk_bytes);
+                    let chunk = data[start..end].to_vec();
+                    Ok(Bytes::from_owner(Download::new(chunk, &held)))
+                }))
+                .boxed()
+            }
+        };
         Ok(GetResult {
-            payload: GetResultPayload::Stream(futures::stream::once(async { Ok(body) }).boxed()),
+            payload: GetResultPayload::Stream(payload),
             meta,
             range,
             attributes,
@@ -187,6 +206,7 @@ async fn store_with(spicepod: &str, files: &[(&str, Vec<u8>)]) -> DownloadingSto
         held: Arc::new(Held::default()),
         gets: AtomicUsize::new(0),
         list_sizes: true,
+        chunk_bytes: None,
     };
     store
         .put(
@@ -204,9 +224,21 @@ async fn store_with(spicepod: &str, files: &[(&str, Vec<u8>)]) -> DownloadingSto
     store
 }
 
-fn archive_entries(zip: &Bytes) -> Vec<(String, Vec<u8>)> {
+/// The files of `package`, read as `POST /v1/packages/generate` sends it.
+async fn archive_entries(package: package::Package) -> Vec<(String, Vec<u8>)> {
+    let size = package.size();
+    let mut stream = package.into_stream();
+    let mut zip = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        zip.extend_from_slice(&chunk.expect("the package is read"));
+    }
+    assert_eq!(
+        u64::try_from(zip.len()).expect("a test package's size fits in u64"),
+        size,
+        "the package's size is the length of what it sends"
+    );
     let mut archive =
-        zip::ZipArchive::new(std::io::Cursor::new(zip.as_ref())).expect("a valid zip archive");
+        zip::ZipArchive::new(std::io::Cursor::new(zip.as_slice())).expect("a valid zip archive");
     let mut entries = Vec::new();
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).expect("archive entry");
@@ -245,7 +277,7 @@ async fn a_package_holds_one_downloaded_file_at_a_time() {
     let mut expected: Vec<(String, Vec<u8>)> = files;
     expected.push(("spicepod.yaml".to_string(), spicepod.as_bytes().to_vec()));
     expected.sort();
-    assert_eq!(archive_entries(&zip), expected);
+    assert_eq!(archive_entries(zip).await, expected);
 
     // The root spicepod.yaml is packaged first, and is not held while the folder's files are.
     let peak = store.held.peak.load(Ordering::SeqCst);
@@ -272,7 +304,7 @@ async fn a_file_referenced_more_than_once_is_packaged_once() {
         .expect("a file referenced more than once is packaged");
 
     assert_eq!(
-        archive_entries(&zip),
+        archive_entries(zip).await,
         vec![
             ("data/a.csv".to_string(), data),
             ("spicepod.yaml".to_string(), spicepod.as_bytes().to_vec()),
@@ -318,7 +350,7 @@ async fn a_folder_holding_a_component_file_counts_it_once() {
     )
     .await
     .expect("a package of exactly the files and bytes of its budget is built");
-    assert_eq!(archive_entries(&zip), expected);
+    assert_eq!(archive_entries(zip).await, expected);
     assert_eq!(
         store.gets.load(Ordering::SeqCst),
         package_files,
@@ -460,7 +492,7 @@ async fn a_package_within_its_budget_is_built() {
     )
     .await
     .expect("nine files and 2 MiB fit");
-    assert_eq!(archive_entries(&zip).len(), FILES + 1);
+    assert_eq!(archive_entries(zip).await.len(), FILES + 1);
 }
 
 /// A component file over the byte budget is refused for its size, even when the file with the
@@ -485,4 +517,161 @@ async fn a_component_file_over_the_budget_is_refused_for_its_size() {
         error.to_string(),
         "its files total more than 1 MiB, the most a package may hold, and 'datasets/big/dataset.yaml' alone adds 2 MiB. Make that file smaller. See https://spiceai.org/docs/api/http/packages"
     );
+}
+
+/// A file is written to the package as it downloads: a download sent in many chunks is never
+/// held whole, only a chunk of it at a time.
+#[tokio::test]
+async fn a_file_is_written_to_the_package_as_it_downloads() {
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let data = incompressible(21, 4 << 20);
+    let mut store = store_with(
+        "version: v1\nkind: Spicepod\nname: pkg\ndatasets:\n  - from: file:data/big.bin\n    name: big\n",
+        &[("data/big.bin", data.clone())],
+    )
+    .await;
+    store.chunk_bytes = Some(CHUNK_BYTES);
+
+    let zip = package::make_zip(&store, &Path::from("spicepod.yaml"))
+        .await
+        .expect("the package is built");
+
+    let entries = archive_entries(zip).await;
+    assert_eq!(
+        entries.iter().find(|(name, _)| name == "data/big.bin"),
+        Some(&("data/big.bin".to_string(), data))
+    );
+    let peak = store.held.peak.load(Ordering::SeqCst);
+    assert_eq!(
+        peak, CHUNK_BYTES,
+        "only one chunk of a download may be held at once; {peak} bytes were held together"
+    );
+    assert_eq!(store.held.now.load(Ordering::SeqCst), 0);
+}
+
+/// A package larger than the archive kept in memory (8 MiB) is built and sent whole: its archive
+/// is written to a temporary file and read back from it.
+#[tokio::test]
+async fn a_package_larger_than_kept_in_memory_is_sent_whole() {
+    let files: Vec<(String, Vec<u8>)> = (0..2u64)
+        .map(|i| {
+            (
+                format!("data/part-{i}.bin"),
+                incompressible(30 + i, 5 << 20),
+            )
+        })
+        .collect();
+    let store = parts_store(&files, true).await;
+
+    let zip = package::make_zip(&store, &Path::from("spicepod.yaml"))
+        .await
+        .expect("the package is built");
+    assert!(
+        zip.size() > 10 << 20,
+        "the archive of 10 MiB of incompressible files is larger than 10 MiB: {} bytes",
+        zip.size()
+    );
+
+    let mut expected = files;
+    expected.push((
+        "spicepod.yaml".to_string(),
+        PARTS_SPICEPOD.as_bytes().to_vec(),
+    ));
+    expected.sort();
+    assert_eq!(archive_entries(zip).await, expected);
+}
+
+/// A Spicepod file is read whole to parse it, so one larger than a Spicepod may be (16 MiB) is
+/// refused as soon as that much of it has arrived, rather than read to the package's 1 GiB budget.
+#[tokio::test]
+async fn a_spicepod_file_over_its_limit_is_refused_before_it_is_read_whole() {
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let max = usize::try_from(package::MAX_SPICEPOD_FILE_BYTES).expect("16 MiB fits in usize");
+    let mut store = store_with("", &[]).await;
+    store
+        .put(
+            &Path::from("spicepod.yaml"),
+            incompressible(40, max + (4 << 20)).into(),
+        )
+        .await
+        .expect("spicepod.yaml is stored");
+    store.chunk_bytes = Some(CHUNK_BYTES);
+
+    let error = package::make_zip(&store, &Path::from("spicepod.yaml"))
+        .await
+        .expect_err("a 20 MiB Spicepod file is over the 16 MiB a Spicepod file may be");
+    assert!(error.is_over_budget(), "not a size error: {error}");
+    assert_eq!(
+        error.to_string(),
+        "'spicepod.yaml' is larger than 16 MiB, the most a Spicepod or component file may be. Make that file smaller. See https://spiceai.org/docs/api/http/packages"
+    );
+    let peak = store.held.peak.load(Ordering::SeqCst);
+    assert!(
+        peak <= max + CHUNK_BYTES,
+        "the Spicepod file must stop being read once it passes 16 MiB; {peak} bytes were held together"
+    );
+    assert_eq!(store.held.now.load(Ordering::SeqCst), 0);
+}
+
+/// A component file is read whole to parse it, so it is held to the same limit as a Spicepod
+/// file.
+#[tokio::test]
+async fn a_component_file_over_its_limit_is_refused_before_it_is_read_whole() {
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let max = usize::try_from(package::MAX_SPICEPOD_FILE_BYTES).expect("16 MiB fits in usize");
+    let mut store = store_with(
+        "version: v1\nkind: Spicepod\nname: pkg\ndatasets:\n  - ref: datasets/big\n",
+        &[("datasets/big/dataset.yaml", incompressible(41, max + 1))],
+    )
+    .await;
+    store.chunk_bytes = Some(CHUNK_BYTES);
+
+    let error = package::make_zip(&store, &Path::from("spicepod.yaml"))
+        .await
+        .expect_err("a component file one byte over 16 MiB is refused");
+    assert!(error.is_over_budget(), "not a size error: {error}");
+    assert_eq!(
+        error.to_string(),
+        "'datasets/big/dataset.yaml' is larger than 16 MiB, the most a Spicepod or component file may be. Make that file smaller. See https://spiceai.org/docs/api/http/packages"
+    );
+    let peak = store.held.peak.load(Ordering::SeqCst);
+    assert!(
+        peak <= max + CHUNK_BYTES,
+        "the component file must stop being read once it passes 16 MiB; {peak} bytes were held together"
+    );
+}
+
+/// A Spicepod file of exactly 16 MiB is within its limit: it is read and parsed (and here fails
+/// to parse), not refused for its size.
+#[tokio::test]
+async fn a_spicepod_file_at_its_limit_is_parsed() {
+    let max = usize::try_from(package::MAX_SPICEPOD_FILE_BYTES).expect("16 MiB fits in usize");
+    let store = store_with(&"a".repeat(max), &[]).await;
+
+    let error = package::make_zip(&store, &Path::from("spicepod.yaml"))
+        .await
+        .expect_err("a plain string is not a Spicepod");
+    assert!(!error.is_over_budget(), "refused for its size: {error}");
+    assert!(
+        error
+            .to_string()
+            .starts_with("Unable to parse the provided Spicepod. "),
+        "not a parse error: {error}"
+    );
+}
+
+/// A file that is not a Spicepod is not quoted back whole in the parse error: the error is cut
+/// to its first 512 characters.
+#[tokio::test]
+async fn a_parse_error_does_not_quote_the_whole_file() {
+    let store = store_with(&"a".repeat(100_000), &[]).await;
+
+    let error = package::make_zip(&store, &Path::from("spicepod.yaml"))
+        .await
+        .expect_err("a plain string is not a Spicepod");
+    let message = error.to_string();
+    let prefix = "Unable to parse the provided Spicepod. ";
+    assert!(message.starts_with(prefix), "not a parse error: {message}");
+    assert!(message.ends_with('…'), "the error was not cut: {message}");
+    assert_eq!(message.chars().count(), prefix.chars().count() + 512 + 1);
 }

@@ -23,7 +23,7 @@ limitations under the License.
 //! truncated download, an API response cut off part way, an expired CDN URL, rate limiting, a
 //! server that ignores `Range`) are injected per test.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -1135,6 +1135,74 @@ async fn csv_files_whose_columns_disagree_fail_registration() {
             .expect("printable")
             .to_string(),
         "+----+------+------+\n| id | name | city |\n+----+------+------+\n| 1  | bob  | rome |\n| 2  | ann  | oslo |\n+----+------+------+"
+    );
+}
+
+/// The header check stops at the first file whose columns differ: it reads no more than the
+/// headers already in flight past it, however many files the repository has, so the headers it
+/// holds are bounded by its concurrency rather than by the repository.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_csv_header_check_stops_at_the_first_file_that_differs() {
+    const FILES: usize = 200;
+    const DIFFERS: usize = 10;
+    const { assert!(DIFFERS + crate::HEADER_READ_CONCURRENCY < FILES - 1) };
+    let names: Vec<String> = (0..FILES).map(|i| format!("data/f{i:03}.csv")).collect();
+    let files = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let content = if i == DIFFERS {
+                "id,city\n1,rome\n"
+            } else {
+                "id,name\n1,bob\n"
+            };
+            (name.as_str(), text(content))
+        })
+        .collect();
+    let mock = Mock::start().await;
+    mock.commit("o/csvmany", C1, files);
+    mock.branch("o/csvmany", "main", C1);
+    let connector = connector(&mock, None, &[]);
+    let dataset = DatasetSpec::new("hf://datasets/o/csvmany/data/", TableReference::bare("t"));
+    mock.clear_seen();
+    let message = connector
+        .table(&dataset, &unbounded_pool())
+        .await
+        .expect_err("a file's columns differ")
+        .to_string();
+    assert!(
+        message.starts_with(
+            "Cannot setup the dataset t (hf) with an invalid configuration. File 'data/f010.csv' of Hugging Face dataset 'o/csvmany' at commit 1111111111111111111111111111111111111111 has columns (id, city), but the dataset's columns are (id, name)."
+        ),
+        "{message}"
+    );
+
+    // Registration reads the first file to infer the schema and a byte of the last to check
+    // access; the header check reads files in order and has at most
+    // `HEADER_READ_CONCURRENCY` reads under way when the differing file's header arrives.
+    let last_header_read = DIFFERS + crate::HEADER_READ_CONCURRENCY - 1;
+    let read: BTreeSet<usize> = mock
+        .seen()
+        .iter()
+        .filter_map(|seen| {
+            let path = seen.path.split('?').next()?;
+            let (_, file) = path.split_once("/resolve/")?;
+            let (_, file) = file.split_once("/data/f")?;
+            file.strip_suffix(".csv")?.parse().ok()
+        })
+        .collect();
+    let unexpected: Vec<usize> = read
+        .iter()
+        .copied()
+        .filter(|&i| i > last_header_read && i != FILES - 1)
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "files past the first that differs were read: {unexpected:?} (all read: {read:?})"
+    );
+    assert!(
+        read.contains(&DIFFERS),
+        "the differing file was read: {read:?}"
     );
 }
 

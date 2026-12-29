@@ -19,6 +19,7 @@ use crate::model::ToolUsingResponses;
 use crate::model::params::azure::AzureModelParams;
 use crate::model::params::openai::OpenAiModelParams;
 use crate::model::params::xai::XaiModelParams;
+use crate::model::response_owners::OwnedResponses;
 use crate::model::tool_use_responses::OpenAIResponsesTools;
 use crate::model::wrapper::responses::{ResponsesRequestDefaults, ResponsesWrapper};
 use crate::tools::registry::{TOOL_EMBEDDING_MODEL_PARAM, prepare_model_tools};
@@ -113,10 +114,16 @@ pub async fn try_to_responses_model(
     let source = component.get_source().ok_or(LlmError::UnknownModelSource {
         from: component.from.clone(),
     })?;
-    Ok(Arc::new(ResponsesRequestDefaults::new(
+    let with_defaults = Arc::new(ResponsesRequestDefaults::new(
         tool_model,
         component.name.as_str(),
         get_openai_responses_request_overrides(component, source.short_name()),
+    ));
+    // Outermost, so it sees each client request and the response the client gets, never the
+    // rounds of the tool loop.
+    Ok(Arc::new(OwnedResponses::new(
+        with_defaults,
+        rt.llm_runtime_stores.response_owners(),
     )))
 }
 

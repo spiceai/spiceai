@@ -41,7 +41,6 @@ serde_json.workspace = true
 runtime-datafusion = { path = "../runtime-datafusion" }
 runtime-metrics = { path = "../runtime-metrics" }
 runtime-proto = { path = "../runtime-proto" }
-runtime-request-context = { path = "../runtime-request-context" }
 runtime-table-partition = { path = "../runtime-table-partition" }
 runtime-tls = { path = "../runtime-tls" }
 rustls.workspace = true

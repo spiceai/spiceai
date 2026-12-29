@@ -35,6 +35,7 @@ use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::project_schema;
 use datafusion::datasource::TableType;
 use datafusion::error::DataFusionError;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::TableProviderFilterPushDown;
 use datafusion::physical_expr::EquivalenceProperties;
@@ -44,7 +45,7 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
 use datafusion::prelude::Expr;
-use elasticsearch::{Elasticsearch, SearchRequest};
+use elasticsearch::{BodyLimit, Elasticsearch, SearchRequest};
 
 const ELASTICSEARCH_PAGE_SIZE: usize = 10_000;
 const ELASTICSEARCH_PIT_KEEP_ALIVE: &str = "1m";
@@ -177,17 +178,22 @@ impl ExecutionPlan for ElasticsearchQueryExec {
     fn execute(
         &self,
         _partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> datafusion::error::Result<SendableRecordBatchStream> {
         let client = Arc::clone(&self.client);
         let index = self.index.clone();
+        // Each page of hits is charged to the query memory pool while it is read and
+        // converted, so a page the pool cannot hold is refused instead of exhausting the
+        // process.
+        let reservation = MemoryConsumer::new(format!("ElasticsearchScan[{index}]"))
+            .register(context.memory_pool());
         let full_schema = Arc::clone(&self.full_schema);
         let projected_schema = Arc::clone(&self.projected_schema);
         let projection = self.projection.clone();
         let limit = self.limit;
 
         let stream = futures::stream::try_unfold(
-            ElasticsearchScanState::new(client, index, full_schema, projection, limit),
+            ElasticsearchScanState::new(client, index, full_schema, projection, limit, reservation),
             |mut state| async move {
                 state
                     .next_batch()
@@ -213,6 +219,9 @@ struct ElasticsearchScanState {
     search_after: Option<Vec<serde_json::Value>>,
     use_point_in_time: bool,
     done: bool,
+    /// Holds the charge for the page being read and converted; released once the page is
+    /// an Arrow batch.
+    reservation: MemoryReservation,
 }
 
 impl ElasticsearchScanState {
@@ -222,6 +231,7 @@ impl ElasticsearchScanState {
         full_schema: SchemaRef,
         projection: Option<Vec<usize>>,
         limit: Option<usize>,
+        reservation: MemoryReservation,
     ) -> Self {
         Self {
             client,
@@ -233,6 +243,7 @@ impl ElasticsearchScanState {
             search_after: None,
             use_point_in_time: limit.is_none_or(|limit| limit > ELASTICSEARCH_PAGE_SIZE),
             done: false,
+            reservation,
         }
     }
 
@@ -264,19 +275,25 @@ impl ElasticsearchScanState {
 
         let response = self
             .client
-            .search(&self.index, &req)
+            .search(&self.index, &req, BodyLimit::Reserve(&self.reservation))
             .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            .map_err(|e| search_error(&self.index, e));
         self.remaining = Some(0);
         self.done = true;
 
-        self.hits_to_projected_batch(&response.hits.hits).map(Some)
+        let batch = response.and_then(|response| self.hits_to_projected_batch(&response.hits.hits));
+        self.reservation.free();
+        batch.map(Some)
     }
 
     async fn fetch_next_point_in_time_batch(
         &mut self,
     ) -> Result<Option<RecordBatch>, DataFusionError> {
-        match self.fetch_next_point_in_time_batch_inner().await {
+        let result = self.fetch_next_point_in_time_batch_inner().await;
+        // The page's charge stands in for the parsed hits, which are gone once the page is a
+        // batch or has failed.
+        self.reservation.free();
+        match result {
             Ok(batch) => Ok(batch),
             Err(err) => {
                 self.close_point_in_time_best_effort().await;
@@ -311,9 +328,9 @@ impl ElasticsearchScanState {
 
         let response = self
             .client
-            .search_point_in_time(&req)
+            .search_point_in_time(&req, BodyLimit::Reserve(&self.reservation))
             .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            .map_err(|e| search_error(&self.index, e))?;
 
         if let Some(pit_id) = response.pit_id.as_ref() {
             self.pit_id = Some(pit_id.clone());
@@ -392,6 +409,23 @@ impl ElasticsearchScanState {
         } else {
             Ok(batch)
         }
+    }
+}
+
+/// The query error for a failed search of Elasticsearch `index`.
+///
+/// A response the query memory pool cannot hold is a [`DataFusionError::ResourcesExhausted`],
+/// as for any other query-memory refusal, and names the setting that raises the limit.
+pub(crate) fn search_error(index: &str, error: elasticsearch::Error) -> DataFusionError {
+    match error {
+        elasticsearch::Error::SearchResponseBody {
+            source: source @ http_body_limit::Error::MemoryLimit { .. },
+        } => DataFusionError::ResourcesExhausted(format!(
+            "Failed to search Elasticsearch index '{index}': {source}. Raise \
+             `runtime.query.memory_limit`, or ask for fewer results. See: \
+             https://spiceai.org/docs/reference/memory"
+        )),
+        error => DataFusionError::External(Box::new(error)),
     }
 }
 
@@ -983,6 +1017,7 @@ mod tests {
             &self,
             _index: &str,
             body: &SearchRequest,
+            _limit: BodyLimit<'_>,
         ) -> elasticsearch::Result<SearchResponse> {
             self.single_search_requests
                 .lock()
@@ -1016,6 +1051,7 @@ mod tests {
         async fn search_point_in_time(
             &self,
             body: &serde_json::Value,
+            _limit: BodyLimit<'_>,
         ) -> elasticsearch::Result<SearchResponse> {
             self.point_in_time_requests
                 .lock()
@@ -1596,6 +1632,46 @@ mod tests {
         assert!(
             matches!(err, DataFusionError::NotImplemented(_)),
             "expected NotImplemented, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn search_error_reports_a_memory_refusal_as_resources_exhausted() {
+        let error = search_error(
+            "docs",
+            elasticsearch::Error::SearchResponseBody {
+                source: http_body_limit::Error::MemoryLimit {
+                    source: DataFusionError::ResourcesExhausted(
+                        "Failed to allocate additional 1.0 KB".to_string(),
+                    ),
+                },
+            },
+        );
+        let message = match error {
+            DataFusionError::ResourcesExhausted(message) => message,
+            other => panic!("a memory refusal is ResourcesExhausted, got {other:?}"),
+        };
+        assert_eq!(
+            message,
+            "Failed to search Elasticsearch index 'docs': holding the decoded data would pass \
+             the query memory limit: Failed to allocate additional 1.0 KB. Raise \
+             `runtime.query.memory_limit`, or ask for fewer results. See: \
+             https://spiceai.org/docs/reference/memory"
+        );
+    }
+
+    #[test]
+    fn search_error_keeps_other_failures_external() {
+        let error = search_error(
+            "docs",
+            elasticsearch::Error::ElasticsearchError {
+                status: 400,
+                message: "bad request".to_string(),
+            },
+        );
+        assert!(
+            matches!(error, DataFusionError::External(_)),
+            "an Elasticsearch error stays External, got {error:?}"
         );
     }
 }

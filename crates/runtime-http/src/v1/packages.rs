@@ -16,8 +16,12 @@ limitations under the License.
 
 use axum::{
     Json,
+    body::Body,
     extract::rejection::JsonRejection,
-    http::{HeaderValue, StatusCode, header::CONTENT_TYPE, header::RETRY_AFTER},
+    http::{
+        HeaderValue, StatusCode,
+        header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER},
+    },
     response::{IntoResponse, Response},
 };
 use object_store::{ObjectStore, path::Path};
@@ -268,10 +272,14 @@ async fn build_package(
     match tokio::time::timeout(PACKAGE_BUILD_DEADLINE, build).await {
         Err(_elapsed) => json_error(StatusCode::GATEWAY_TIMEOUT, deadline_message(from)),
         Ok(Err(e)) => package_error_response(from, &e),
-        Ok(Ok(package_zip_bytes)) => (
+        // A large archive is in a temporary file, and is sent from it as the client reads it.
+        Ok(Ok(package)) => (
             StatusCode::OK,
-            [(CONTENT_TYPE, "application/zip")],
-            package_zip_bytes,
+            [
+                (CONTENT_TYPE, HeaderValue::from_static("application/zip")),
+                (CONTENT_LENGTH, HeaderValue::from(package.size())),
+            ],
+            Body::from_stream(package.into_stream()),
         )
             .into_response(),
     }

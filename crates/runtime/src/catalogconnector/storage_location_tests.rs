@@ -446,16 +446,20 @@ async fn unity_catalog_with_credential_vending_refuses_a_local_storage_location(
     ))
     .await;
 
-    assert_eq!(registered_tables(&runtime, "uc"), vec!["remote_table"]);
     assert_eq!(
         mock.credential_requests(),
         1,
         "credentials must be requested for the object storage table, and not for the local table"
     );
-    assert_eq!(
-        select_values(&runtime, "uc.sch.remote_table").await,
-        Ok(vec![OBJECT_STORE_ROW.to_string()]),
-        "a table stored in object storage must still load"
+    // The mock catalog refuses to vend credentials, so the object storage table is not read
+    // with the static credentials in their place: it does not load.
+    assert_eq!(registered_tables(&runtime, "uc"), Vec::<String>::new());
+    let error = select_values(&runtime, "uc.sch.remote_table")
+        .await
+        .expect_err("a table Unity Catalog vends no credentials for must not be queryable");
+    assert!(
+        error.contains("table 'uc.sch.remote_table' not found"),
+        "unexpected error: {error}"
     );
     let error = select_values(&runtime, "uc.sch.local_table")
         .await

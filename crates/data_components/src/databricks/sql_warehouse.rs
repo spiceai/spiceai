@@ -282,6 +282,13 @@ pub enum Error {
     ))]
     HttpRequestFailed { source: reqwest::Error },
 
+    #[snafu(display(
+        "Failed to send request to Databricks SQL Warehouse: {source}. A Databricks SQL Warehouse request is sent only to the workspace's own origin, so it does not follow this redirect. Set `databricks_endpoint` to the workspace host the server redirects to. See: https://spiceai.org/docs/components/data-connectors/databricks"
+    ))]
+    ApiRedirectRefused {
+        source: http_egress::RedirectRefused,
+    },
+
     #[snafu(display("Failed to acquire Databricks SQL Warehouse rate-control permit: {source}"))]
     RateControl { source: runtime_rate_control::Error },
 
@@ -318,6 +325,13 @@ pub enum Error {
         chunk_destination_refused()
     ))]
     ChunkDestinationRefused { destination: String },
+
+    #[snafu(display(
+        "Failed to download query results from Databricks SQL Warehouse: the workspace gave a link to the next part of the results that is not a path on the workspace, so it was not followed. \
+        Verify that `databricks_endpoint` is the address of the Databricks workspace, and run the query again. \
+        See: https://spiceai.org/docs/components/data-connectors/databricks"
+    ))]
+    NextChunkLinkRefused,
 
     #[snafu(display(
         "Failed to read query results from Databricks SQL Warehouse ({source}), so the query cannot return rows. \
@@ -695,6 +709,49 @@ fn chunk_request_failed(source: reqwest::Error) -> Error {
     }
 }
 
+/// The address of the next result chunk's link, which the workspace gives as a path on itself
+/// (`/api/2.0/sql/statements/{id}/result/chunks/{n}`) and which is requested with the
+/// workspace's token.
+///
+/// A link that does not begin with `/` would change the host or port once it follows the
+/// workspace's address: `https://workspace` and `@other-host/x` read as user `workspace` at
+/// `other-host`, `.other-domain/x` as another domain, and `:8443/x` as another port. Such a
+/// link, or one that leaves the workspace's origin in any other way, is refused.
+fn next_chunk_url(base_url: &str, link: &str) -> Result<String, Error> {
+    let url = format!("{base_url}{link}");
+    let same_origin = link.starts_with('/')
+        && matches!(
+            (reqwest::Url::parse(base_url), reqwest::Url::parse(&url)),
+            (Ok(base), Ok(next)) if base.origin() == next.origin()
+        );
+    ensure!(same_origin, NextChunkLinkRefusedSnafu);
+    Ok(url)
+}
+
+/// A failed statement, warehouse or result-link request: [`Error::ApiRedirectRefused`] when the
+/// workspace redirected it to another origin, which names the fix.
+fn api_request_failed(source: reqwest::Error) -> Error {
+    if let Some(refused) = http_egress::refused_redirect(&source).cloned() {
+        return Error::ApiRedirectRefused { source: refused };
+    }
+    Error::HttpRequestFailed { source }
+}
+
+/// Builds the client for statement, warehouse and result-link requests from `builder`.
+///
+/// `read_json` decodes these bodies itself, refusing decompression amplification. The requests
+/// carry the workspace token and SQL text, so they follow a redirect only within the
+/// workspace's origin: one to another host, port or scheme fails the request
+/// ([`api_request_failed`]) instead of reaching that destination.
+fn api_client(builder: ClientBuilder) -> Result<Client, Error> {
+    http_body_limit::decode_manually(http_egress::origin_bound(
+        builder,
+        "a Databricks SQL Warehouse request follows a redirect only within the workspace's origin",
+    ))
+    .build()
+    .context(ClientBuildFailedSnafu)
+}
+
 /// Redirects a result chunk download follows before it fails; `reqwest`'s default limit.
 const CHUNK_MAX_REDIRECTS: usize = 10;
 
@@ -800,10 +857,7 @@ impl SqlWarehouseApi {
             )
             .user_agent(super::user_agent())
         };
-        // `read_json` decodes these bodies itself, refusing decompression amplification.
-        let client = http_body_limit::decode_manually(builder())
-            .build()
-            .context(ClientBuildFailedSnafu)?;
+        let client = api_client(builder())?;
         let chunk_destinations = (!ssrf::allow_private_hosts()).then(ChunkDestinationGuard::new);
         let chunk_client = match &chunk_destinations {
             Some(guard) => guard.apply(builder()),
@@ -1177,7 +1231,7 @@ impl SqlWarehouseApi {
                 &self.retry_config(),
             )
             .await
-            .context(HttpRequestFailedSnafu)?;
+            .map_err(api_request_failed)?;
             let response = self
                 .check_permanent_http_error(response)
                 .error_for_status()
@@ -1217,7 +1271,7 @@ impl SqlWarehouseApi {
             &self.retry_config(),
         )
         .await
-        .context(HttpRequestFailedSnafu)?;
+        .map_err(api_request_failed)?;
         let response = self
             .check_permanent_http_error(response)
             .error_for_status()
@@ -1261,7 +1315,7 @@ impl SqlWarehouseApi {
             &self.retry_config(),
         )
         .await
-        .context(HttpRequestFailedSnafu)?;
+        .map_err(api_request_failed)?;
         let value = read_json(
             response
                 .error_for_status()
@@ -1311,7 +1365,10 @@ impl SqlWarehouseApi {
 
                 let next_link = match link.next_chunk_internal_link {
                     Some(path) => {
-                        let url = format!("{}{path}", api.base_url);
+                        let url = match next_chunk_url(&api.base_url, &path) {
+                            Ok(url) => url,
+                            Err(e) => return Some((Err(e), None)),
+                        };
 
                         if let Err(e) = api.check_permanently_disabled() {
                             return Some((Err(e), None));
@@ -1329,7 +1386,7 @@ impl SqlWarehouseApi {
                             &api.retry_config(),
                         )
                         .await
-                        .context(HttpRequestFailedSnafu)
+                        .map_err(api_request_failed)
                         {
                             Ok(resp) => {
                                 drop(rate_controller_permit);
@@ -5753,6 +5810,130 @@ mod tests {
             canary_requests.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "the internal host must receive no request"
+        );
+    }
+
+    /// The workspace gives the link to the next result chunk as a path on itself, and its
+    /// token is sent with the request for it. A link that is not such a path would name
+    /// another host once it follows the workspace's address (`https://workspace` and
+    /// `@other-host/x` read as user `workspace` at `other-host`), so it is refused before any
+    /// request is sent and the token stays with the workspace.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_next_chunk_link_that_is_not_a_workspace_path_is_refused_without_a_request() {
+        let (workspace, _) = start_chunk_server(arrow_stream_bytes(&id_batch()).to_vec()).await;
+        let (other, other_requests) = start_chunk_server(b"{}".to_vec()).await;
+        let api = Arc::new(create_test_api(workspace));
+
+        let result = json!({
+            "external_links": [{
+                "chunk_index": 0,
+                "external_link": format!("http://127.0.0.1:{workspace}/chunk.arrow"),
+                "next_chunk_internal_link": format!("@127.0.0.1:{other}/steal"),
+            }]
+        });
+        let Err(err) = Arc::clone(&api).fetch_external_links(result, None).await else {
+            panic!("the link must be refused");
+        };
+        assert_eq!(
+            err.to_string(),
+            "Failed to download query results from Databricks SQL Warehouse: the workspace gave a link to the next part of the results that is not a path on the workspace, so it was not followed. \
+             Verify that `databricks_endpoint` is the address of the Databricks workspace, and run the query again. \
+             See: https://spiceai.org/docs/components/data-connectors/databricks"
+        );
+        assert_eq!(
+            other_requests.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the other host must receive no request"
+        );
+    }
+
+    /// A statement request the workspace redirects to another origin fails with an error that
+    /// names the fix, is not retried, and the other origin receives no request: neither the
+    /// token nor the SQL text leaves the workspace's origin.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_statement_redirect_to_another_origin_is_refused() {
+        let succeeded = MockHttpResponse::json(
+            "200 OK",
+            json!({"status": {"state": "SUCCEEDED"}, "statement_id": "stmt-1"}).to_string(),
+        );
+        let (canary, canary_requests) = start_mock_http_server(vec![], succeeded).await;
+        for status_line in ["307 Temporary Redirect", "302 Found"] {
+            let redirect = MockHttpResponse {
+                status_line,
+                headers: vec![(
+                    "Location".to_string(),
+                    format!("http://127.0.0.1:{canary}/api/2.0/sql/statements/"),
+                )],
+                body: String::new(),
+            };
+            let (origin, origin_requests) = start_mock_http_server(vec![], redirect).await;
+            let api = SqlWarehouseApi {
+                client: api_client(ClientBuilder::new()).expect("should build client"),
+                ..create_test_api(origin)
+            };
+
+            let err = api
+                .execute_sql_statement("token", &json!({"statement": "SELECT 1"}))
+                .await
+                .expect_err("a redirect to another origin must be refused");
+            assert!(
+                matches!(
+                    err,
+                    Error::ApiRedirectRefused {
+                        source: http_egress::RedirectRefused::CrossOrigin { .. }
+                    }
+                ),
+                "unexpected error for a {status_line}: {err}"
+            );
+            assert!(
+                err.to_string().contains(
+                    "Set `databricks_endpoint` to the workspace host the server redirects to"
+                ),
+                "the error must name the fix: {err}"
+            );
+            assert_eq!(
+                origin_requests.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "a refused redirect is not retried"
+            );
+        }
+        assert_eq!(
+            canary_requests.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the other origin must receive no request"
+        );
+    }
+
+    /// A statement request the workspace redirects within its own origin is followed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_statement_redirect_within_the_workspace_origin_is_followed() {
+        let redirect = MockHttpResponse {
+            status_line: "307 Temporary Redirect",
+            headers: vec![(
+                "Location".to_string(),
+                "/api/2.0/sql/statements/moved".to_string(),
+            )],
+            body: String::new(),
+        };
+        let succeeded = MockHttpResponse::json(
+            "200 OK",
+            json!({"status": {"state": "SUCCEEDED"}, "statement_id": "stmt-1"}).to_string(),
+        );
+        let (origin, origin_requests) = start_mock_http_server(vec![redirect], succeeded).await;
+        let api = SqlWarehouseApi {
+            client: api_client(ClientBuilder::new()).expect("should build client"),
+            ..create_test_api(origin)
+        };
+
+        let value = api
+            .execute_sql_statement("token", &json!({"statement": "SELECT 1"}))
+            .await
+            .expect("a redirect within the workspace's origin should be followed");
+        assert_eq!(value["statement_id"], "stmt-1");
+        assert_eq!(
+            origin_requests.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the redirect and the request it names"
         );
     }
 

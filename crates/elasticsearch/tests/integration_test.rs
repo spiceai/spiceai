@@ -30,7 +30,7 @@ limitations under the License.
 
 #![allow(clippy::expect_used)]
 
-use elasticsearch::{Client, SearchRequest};
+use elasticsearch::{BodyLimit, Client, SearchRequest};
 
 fn es_url() -> String {
     std::env::var("ELASTICSEARCH_URL").unwrap_or_else(|_| "http://localhost:9200".to_string())
@@ -177,7 +177,10 @@ async fn test_search_match_all() {
         size: Some(10),
         ..Default::default()
     };
-    let resp = client.search(index, &req).await.expect("search");
+    let resp = client
+        .search(index, &req, BodyLimit::METADATA)
+        .await
+        .expect("search");
     assert_eq!(
         resp.hits
             .total
@@ -204,7 +207,10 @@ async fn test_search_text_match() {
         size: Some(10),
         ..Default::default()
     };
-    let resp = client.search(index, &req).await.expect("search");
+    let resp = client
+        .search(index, &req, BodyLimit::METADATA)
+        .await
+        .expect("search");
     assert!(
         !resp.hits.hits.is_empty(),
         "Should match at least one document"
@@ -232,7 +238,10 @@ async fn test_knn_search() {
         size: Some(3),
         ..Default::default()
     };
-    let resp = client.search(index, &req).await.expect("knn search");
+    let resp = client
+        .search(index, &req, BodyLimit::METADATA)
+        .await
+        .expect("knn search");
     assert!(!resp.hits.hits.is_empty());
     // The closest vector to [0.9, 0.8, 0.7] should be doc "2"
     assert_eq!(resp.hits.hits[0].id, "2");
@@ -272,7 +281,10 @@ async fn test_index_document_and_retrieve() {
         size: Some(10),
         ..Default::default()
     };
-    let resp = client.search(index, &req).await.expect("search");
+    let resp = client
+        .search(index, &req, BodyLimit::METADATA)
+        .await
+        .expect("search");
     assert_eq!(
         resp.hits
             .total
@@ -302,7 +314,10 @@ async fn test_multi_match_query() {
         size: Some(10),
         ..Default::default()
     };
-    let resp = client.search(index, &req).await.expect("search");
+    let resp = client
+        .search(index, &req, BodyLimit::METADATA)
+        .await
+        .expect("search");
     // "tutorial" appears in the category of docs 1 and 3
     assert!(resp.hits.hits.len() >= 2);
 }

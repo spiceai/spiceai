@@ -106,8 +106,11 @@ pub async fn execute_add_or_connect(
 
     println!("added {relative_path}");
 
-    // Name anything the new Spicepod would run on the host, which a dependency
-    // may do only once `spicepod.yaml` trusts it.
+    // Name anything the new Spicepod would run on the host or on a schedule,
+    // sign with the host's cloud identity, send the host's credentials to an
+    // endpoint it sets, or set up the Oracle client or write the Oracle wallet
+    // file on the host, which a dependency may do only once `spicepod.yaml`
+    // trusts it.
     if !trusted_in_manifest(&spicepod, &dependency_path)
         && let Ok(added) = spicepod::Spicepod::load(&download_path).await
     {
@@ -157,7 +160,10 @@ fn trusted_in_manifest(manifest: &yaml::Value, dependency: &str) -> bool {
 }
 
 /// One note for each component in `added` that runs a program on the host,
-/// with the line that trusts the dependency.
+/// runs work on a schedule, signs with the host's cloud identity, sends the
+/// host's credentials to an endpoint it sets, sets up the Oracle client or
+/// writes the Oracle wallet file on the host, or reads a secret from the
+/// host's secret stores, with the line that trusts the dependency.
 fn host_program_notes(dependency: &str, added: &spicepod::Spicepod) -> Vec<String> {
     use spicepod::host_program::{ComponentRef, HostProgram, host_program};
 
@@ -167,7 +173,12 @@ fn host_program_notes(dependency: &str, added: &spicepod::Spicepod) -> Vec<Strin
         .map(ComponentRef::Tool)
         .chain(added.datasets.iter().map(ComponentRef::Dataset))
         .chain(added.catalogs.iter().map(ComponentRef::Catalog))
-        .chain(added.functions.iter().map(ComponentRef::Function));
+        .chain(added.functions.iter().map(ComponentRef::Function))
+        .chain(added.workers.iter().map(ComponentRef::Worker))
+        .chain(added.models.iter().map(ComponentRef::Model))
+        .chain(added.embeddings.iter().map(ComponentRef::Embeddings))
+        .chain(added.rerankers.iter().map(ComponentRef::Reranker))
+        .chain(added.views.iter().map(ComponentRef::View));
     components
         .filter_map(|component| {
             let program = host_program(component)?;
@@ -185,6 +196,38 @@ fn host_program_notes(dependency: &str, added: &spicepod::Spicepod) -> Vec<Strin
                 HostProgram::BuildCommand(_) => (
                     "whose `build:` command runs a program on this host".to_string(),
                     "built",
+                ),
+                HostProgram::Schedule(cron) => (
+                    format!(
+                        "which runs SQL or a prompt on the schedule '{cron}', with write access"
+                    ),
+                    "loaded",
+                ),
+                HostProgram::KeySigning(key) => (
+                    format!("which signs with the key '{key}' using this host's cloud identity"),
+                    "loaded",
+                ),
+                HostProgram::CredentialEndpoint(endpoint) => (
+                    format!(
+                        "which sends requests, with credentials this host supplies, to the endpoint '{endpoint}' it sets"
+                    ),
+                    "loaded",
+                ),
+                HostProgram::WalletFile(path) => (
+                    format!("which writes the Oracle wallet file '{path}' on this host"),
+                    "loaded",
+                ),
+                HostProgram::OracleClient(path) => (
+                    format!(
+                        "which sets up the Oracle client that every Oracle dataset on this host shares, writing any wallet certificate this host's secrets hold to '{path}'"
+                    ),
+                    "loaded",
+                ),
+                HostProgram::SecretReference(reference) => (
+                    format!(
+                        "which reads the secret '{reference}' from this host's secret stores"
+                    ),
+                    "loaded",
                 ),
             };
             Some(format!(
@@ -214,6 +257,8 @@ fn registry_error(error: &registry::Error) -> crate::error::Error {
         | registry::Error::DirectoryNotFound { .. }
         | registry::Error::InvalidSpicepod { .. }
         | registry::Error::NestedLocalInstall { .. }
+        // A link or special file in the local Spicepod is part of the argument the caller named.
+        | registry::Error::UnsupportedLocalEntry { .. }
         | registry::Error::Io { .. } => crate::error::Error::InvalidArgument { message },
     }
 }

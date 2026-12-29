@@ -10515,7 +10515,7 @@ impl CayenneTableProvider {
 
     /// The dataset a user knows this table by, for messages: the table's own name
     /// unless it was opened as part of another (a partition).
-    fn dataset_name(&self) -> &str {
+    pub(super) fn dataset_name(&self) -> &str {
         self.dataset_name
             .as_deref()
             .unwrap_or_else(|| self.table_name())

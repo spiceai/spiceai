@@ -56,20 +56,30 @@ use std::{
 
 use runtime_auth::{
     AuthRequestContext, IdentitySource,
-    mtls::{channel_identity_from_cert, principal_from_cert},
+    mtls::{MtlsPrincipal, channel_identity_from_cert, principal_from_cert},
 };
+use runtime_tls::ClientTrustAnchors;
+use rustls::pki_types::CertificateDer;
 use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
 use tower::{Layer, Service};
 
 #[derive(Clone)]
 pub struct MtlsLayer {
     identity_source: IdentitySource,
+    trust_anchors: Option<ClientTrustAnchors>,
 }
 
 impl MtlsLayer {
+    /// `trust_anchors` are the CA certificates the Flight listener trusts
+    /// for client certificates; a certificate principal's stable id is
+    /// bound to whichever of them (or of the client's intermediates)
+    /// signed it.
     #[must_use]
-    pub fn new(identity_source: IdentitySource) -> Self {
-        Self { identity_source }
+    pub fn new(identity_source: IdentitySource, trust_anchors: Option<ClientTrustAnchors>) -> Self {
+        Self {
+            identity_source,
+            trust_anchors,
+        }
     }
 }
 
@@ -80,6 +90,7 @@ impl<S> Layer<S> for MtlsLayer {
         MtlsMiddleware {
             inner,
             identity_source: self.identity_source,
+            trust_anchors: self.trust_anchors.clone(),
         }
     }
 }
@@ -88,6 +99,7 @@ impl<S> Layer<S> for MtlsLayer {
 pub struct MtlsMiddleware<S> {
     inner: S,
     identity_source: IdentitySource,
+    trust_anchors: Option<ClientTrustAnchors>,
 }
 
 impl<S, ReqBody, ResBody> Service<http::Request<ReqBody>> for MtlsMiddleware<S>
@@ -124,7 +136,7 @@ where
             .and_then(TlsConnectInfo::peer_certs);
 
         if let Some(chain) = chain_arc.as_deref()
-            && let Some(leaf) = chain.first()
+            && let Some((leaf, intermediates)) = chain.split_first()
         {
             let leaf_der: &[u8] = leaf.as_ref();
             // Always: ChannelIdentity for audit, regardless of mode.
@@ -134,7 +146,8 @@ where
 
             // Channel mode only: promote to the request's auth principal.
             if matches!(identity_source, IdentitySource::Channel)
-                && let Some(principal) = principal_from_cert(leaf_der)
+                && let Some(principal) =
+                    certificate_principal(leaf_der, intermediates, self.trust_anchors.as_ref())
             {
                 let principal_arc: Arc<dyn runtime_auth::AuthPrincipal + Send + Sync> =
                     Arc::new(principal);
@@ -151,4 +164,25 @@ where
 
         Box::pin(async move { inner.call(req).await })
     }
+}
+
+/// The principal of the verified client certificate `leaf_der`, its stable
+/// id bound to whichever of the client's `intermediates` or the listener's
+/// `trust_anchors` signed it.
+fn certificate_principal(
+    leaf_der: &[u8],
+    intermediates: &[CertificateDer<'_>],
+    trust_anchors: Option<&ClientTrustAnchors>,
+) -> Option<MtlsPrincipal> {
+    let anchors = trust_anchors.map(ClientTrustAnchors::load);
+    let issuers = intermediates
+        .iter()
+        .map(der)
+        .chain(anchors.iter().flat_map(|set| set.iter().map(der)));
+    principal_from_cert(leaf_der, issuers)
+}
+
+/// The DER bytes of `cert`.
+fn der<'a>(cert: &'a CertificateDer<'_>) -> &'a [u8] {
+    cert.as_ref()
 }

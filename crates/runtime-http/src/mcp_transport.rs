@@ -20,7 +20,9 @@ limitations under the License.
 //! no setting for, and maps a few rmcp responses to the status codes and
 //! bodies that the MCP specification and the MCP SDKs expect.
 
-use std::{borrow::Cow, collections::HashMap, convert::Infallible, fmt::Display, sync::Arc};
+use std::{
+    borrow::Cow, cell::RefCell, collections::HashMap, convert::Infallible, fmt::Display, sync::Arc,
+};
 
 use bytes::Bytes;
 use futures::Stream;
@@ -36,7 +38,7 @@ use rmcp::{
             SessionManager, StreamableHttpService,
             session::{
                 EventStore, ServerSseMessage, SessionId,
-                local::{LocalSessionManager, LocalSessionManagerError},
+                local::{LocalSessionManager, LocalSessionManagerError, SessionError},
             },
         },
     },
@@ -204,6 +206,19 @@ struct InitializeParams {
     protocol_version: String,
 }
 
+/// The `method` of a JSON-RPC message body.
+#[derive(Deserialize)]
+struct MessageMethod {
+    method: String,
+}
+
+/// Whether `body` is an `initialize` request, which opens a legacy session
+/// when it has no `Mcp-Session-Id`.
+fn is_initialize(body: &[u8]) -> bool {
+    serde_json::from_slice::<MessageMethod>(body)
+        .is_ok_and(|message| message.method == "initialize")
+}
+
 /// Request facts read before the request moves into rmcp.
 struct RequestFacts {
     method: Method,
@@ -239,6 +254,150 @@ impl RequestFacts {
 /// session.
 const UNKNOWN_SESSION_ID: &str = "00000000-0000-0000-0000-000000000000";
 
+/// Most legacy sessions open at once, over all principals.
+///
+/// A session holds a worker task, its channels and a server instance until it
+/// is deleted or has been idle for five minutes, about 130 KiB each.
+const MAX_SESSIONS: usize = 1024;
+
+/// Most legacy sessions one principal may have open at once. Requests without
+/// credentials share one allowance.
+const MAX_SESSIONS_PER_PRINCIPAL: usize = 128;
+
+/// How many legacy sessions may be open at once.
+#[derive(Debug, Clone, Copy)]
+struct SessionLimits {
+    total: usize,
+    per_principal: usize,
+}
+
+impl Default for SessionLimits {
+    fn default() -> Self {
+        Self {
+            total: MAX_SESSIONS,
+            per_principal: MAX_SESSIONS_PER_PRINCIPAL,
+        }
+    }
+}
+
+/// The limit a refused `initialize` reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionLimit {
+    Principal(usize),
+    Total(usize),
+}
+
+impl SessionLimit {
+    fn message(self) -> String {
+        match self {
+            Self::Principal(limit) => format!(
+                "Too Many Requests: the credentials on this request already have {limit} open MCP sessions, the most allowed. End sessions that are no longer used with `DELETE /v1/mcp` (an idle session ends after 5 minutes), or use MCP protocol version 2026-07-28, which needs no session."
+            ),
+            Self::Total(limit) => format!(
+                "Too Many Requests: Spice already has {limit} open MCP sessions, the most allowed. Retry once other sessions end (an idle session ends after 5 minutes), or use MCP protocol version 2026-07-28, which needs no session."
+            ),
+        }
+    }
+}
+
+/// The principal a session belongs to: its `stable_id`, `None` for an
+/// anonymous one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct Owner(Option<String>);
+
+/// The open legacy sessions, and the principal each is bound to.
+#[derive(Debug, Default)]
+struct SessionTable {
+    owners: HashMap<SessionId, Owner>,
+    /// Sessions bound to or admitted for each principal.
+    counts: HashMap<Owner, usize>,
+    /// The sum of `counts`.
+    total: usize,
+}
+
+impl SessionTable {
+    fn admit(&mut self, owner: &Owner, limits: SessionLimits) -> Result<(), SessionLimit> {
+        let count = self.counts.get(owner).copied().unwrap_or_default();
+        if count >= limits.per_principal {
+            return Err(SessionLimit::Principal(limits.per_principal));
+        }
+        if self.total >= limits.total {
+            return Err(SessionLimit::Total(limits.total));
+        }
+        self.count(owner);
+        Ok(())
+    }
+
+    /// Counts a session for `owner` without checking the limits.
+    fn count(&mut self, owner: &Owner) {
+        *self.counts.entry(owner.clone()).or_default() += 1;
+        self.total += 1;
+    }
+
+    fn release(&mut self, owner: &Owner) {
+        if let Some(count) = self.counts.get_mut(owner) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.counts.remove(owner);
+            }
+            self.total = self.total.saturating_sub(1);
+        }
+    }
+
+    fn unbind(&mut self, id: &SessionId) {
+        if let Some(owner) = self.owners.remove(id) {
+            self.release(&owner);
+        }
+    }
+}
+
+/// A place for one new session, taken before rmcp creates it. Dropped without
+/// [`Admission::commit`], it is given back.
+struct Admission {
+    sessions: Arc<McpSessions>,
+    owner: Owner,
+    committed: bool,
+}
+
+impl Admission {
+    /// Hands the place to the session it was taken for, and returns the
+    /// session's owner.
+    fn commit(mut self) -> Owner {
+        self.committed = true;
+        std::mem::take(&mut self.owner)
+    }
+}
+
+/// What [`McpSessions::create_session`] needs to know about the request that
+/// makes rmcp create a session.
+struct NewSession {
+    sessions: Arc<McpSessions>,
+    owner: Owner,
+    /// The place [`McpTransport`] took for an `initialize` it recognized.
+    admission: Option<Admission>,
+}
+
+tokio::task_local! {
+    /// Set by [`McpTransport`] around each sessionless POST it hands to rmcp,
+    /// which calls [`SessionManager::create_session`] on the same task.
+    static NEW_SESSION: RefCell<Option<NewSession>>;
+}
+
+/// The error rmcp answers with 500 when no session may be created.
+fn session_refused(reason: &str) -> LocalSessionManagerError {
+    LocalSessionManagerError::SessionError(SessionError::Io(std::io::Error::other(
+        reason.to_string(),
+    )))
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.sessions.table.lock().release(&self.owner);
+        }
+    }
+}
+
 /// rmcp's in-memory legacy sessions, each bound to the principal that created
 /// it.
 ///
@@ -246,29 +405,54 @@ const UNKNOWN_SESSION_ID: &str = "00000000-0000-0000-0000-000000000000";
 /// session's worker exits, idle expiry included, so a binding lasts exactly as
 /// long as its session. There is no `restore_session`: a restored session
 /// would have no owner.
+///
+/// rmcp keeps every session it creates until it is deleted or idle for five
+/// minutes, so [`McpTransport`] takes a place for each `initialize` with
+/// [`McpSessions::admit`] before rmcp creates the session, and refuses it once
+/// the principal or the runtime is at its limit.
+///
+/// The place is bound to the session inside [`SessionManager::create_session`],
+/// not after rmcp answers: rmcp serves each session on a task of its own that
+/// outlives the HTTP request, so a client that closes its connection while
+/// rmcp is answering `initialize` would otherwise leave an open session that
+/// no limit counts.
 #[derive(Debug, Default)]
 pub(crate) struct McpSessions {
     inner: LocalSessionManager,
-    /// The creating principal's `stable_id`, `None` for an anonymous one.
-    owners: Mutex<HashMap<SessionId, Option<String>>>,
+    table: Mutex<SessionTable>,
+    limits: SessionLimits,
 }
 
 impl McpSessions {
-    async fn bind(&self, id: SessionId, owner: Option<String>) {
-        self.owners.lock().insert(Arc::clone(&id), owner);
-        // The session can end before its binding is recorded.
-        if !matches!(self.inner.has_session(&id).await, Ok(true)) {
-            self.owners.lock().remove(&id);
+    /// Takes a place for a session `owner` is about to create.
+    fn admit(sessions: &Arc<Self>, owner: Owner) -> Result<Admission, SessionLimit> {
+        sessions.table.lock().admit(&owner, sessions.limits)?;
+        Ok(Admission {
+            sessions: Arc::clone(sessions),
+            owner,
+            committed: false,
+        })
+    }
+
+    /// Binds session `id` to the principal `admission` took a place for.
+    fn bind(&self, id: &SessionId, admission: Admission) {
+        let owner = admission.commit();
+        let mut table = self.table.lock();
+        if let Some(previous) = table.owners.insert(Arc::clone(id), owner) {
+            // rmcp issues random ids, so this does not happen; keep the
+            // counts right if it does.
+            table.release(&previous);
         }
     }
 
     /// Whether `caller` may use session `id`.
     async fn may_use(&self, id: &SessionId, caller: Option<&str>) -> bool {
         let bound = self
-            .owners
+            .table
             .lock()
+            .owners
             .get(id)
-            .map(|owner| owner.as_deref() == caller);
+            .map(|owner| owner.0.as_deref() == caller);
         match bound {
             Some(is_owner) => is_owner,
             // Only an unknown session may have no owner.
@@ -282,7 +466,41 @@ impl SessionManager for McpSessions {
     type Transport = <LocalSessionManager as SessionManager>::Transport;
 
     async fn create_session(&self) -> Result<(SessionId, Self::Transport), Self::Error> {
-        self.inner.create_session().await
+        let new_session = NEW_SESSION
+            .try_with(|slot| slot.borrow_mut().take())
+            .ok()
+            .flatten()
+            .filter(|new_session| std::ptr::eq(Arc::as_ptr(&new_session.sessions), self));
+        let Some(NewSession {
+            sessions,
+            owner,
+            admission,
+        }) = new_session
+        else {
+            // Every session must be counted against a principal, so one
+            // requested outside `McpTransport` is not created.
+            tracing::debug!(target: "runtime::http::mcp_transport", "Refused an MCP session requested without a principal");
+            return Err(session_refused(
+                "an MCP session can only be opened by a request on `/v1/mcp`",
+            ));
+        };
+        let admission = match admission {
+            Some(admission) => admission,
+            // rmcp read the body as `initialize` where `McpTransport` did not;
+            // the limits apply all the same.
+            None => McpSessions::admit(&sessions, owner).map_err(|limit| {
+                tracing::debug!(target: "runtime::http::mcp_transport", ?limit, "Refused a new MCP session at the session limit");
+                session_refused(&limit.message())
+            })?,
+        };
+        // Dropped at this await, `admission` gives its place back, and rmcp
+        // has neither stored the session nor spawned its worker.
+        let (id, transport) = self.inner.create_session().await?;
+        // Nothing is awaited between rmcp storing the session and binding it,
+        // so a request dropped from here on still leaves the session counted;
+        // rmcp's worker for it calls `close_session` when it ends.
+        self.bind(&id, admission);
+        Ok((id, transport))
     }
 
     async fn initialize_session(
@@ -299,7 +517,7 @@ impl SessionManager for McpSessions {
 
     async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
         let closed = self.inner.close_session(id).await;
-        self.owners.lock().remove(id);
+        self.table.lock().unbind(id);
         closed
     }
 
@@ -431,17 +649,34 @@ impl McpTransport {
                 );
             }
         };
-        let response = service
-            .handle(Request::from_parts(parts, Full::new(body.clone())))
+        let owner = Owner(caller);
+        // Take the new session's place before rmcp creates it.
+        let admission = if facts.session_id.is_none() && is_initialize(&body) {
+            match McpSessions::admit(&self.sessions, owner.clone()) {
+                Ok(admission) => Some(admission),
+                Err(limit) => {
+                    tracing::debug!(target: "runtime::http::mcp_transport", ?limit, "Refused a new MCP session at the session limit");
+                    return text_response(StatusCode::TOO_MANY_REQUESTS, &limit.message());
+                }
+            }
+        } else {
+            None
+        };
+        // rmcp creates a session only for a request without `Mcp-Session-Id`;
+        // `create_session` takes the place from here and binds it. A place
+        // left unused, because rmcp opened no session or the request was
+        // dropped first, is given back when the scope ends.
+        let new_session = facts.session_id.is_none().then(|| NewSession {
+            sessions: Arc::clone(&self.sessions),
+            owner,
+            admission,
+        });
+        let response = NEW_SESSION
+            .scope(
+                RefCell::new(new_session),
+                service.handle(Request::from_parts(parts, Full::new(body.clone()))),
+            )
             .await;
-        if facts.session_id.is_none()
-            && let Some(id) = response
-                .headers()
-                .get(HEADER_SESSION_ID)
-                .and_then(|value| value.to_str().ok())
-        {
-            self.sessions.bind(id.into(), caller).await;
-        }
 
         match response.status() {
             // rmcp: a legacy request other than `initialize` without
@@ -646,9 +881,14 @@ mod tests {
 
     impl Harness {
         fn new(inner: LocalSessionManager) -> Self {
+            Self::with_limits(inner, SessionLimits::default())
+        }
+
+        fn with_limits(inner: LocalSessionManager, limits: SessionLimits) -> Self {
             let sessions = Arc::new(McpSessions {
                 inner,
-                owners: Mutex::default(),
+                table: Mutex::default(),
+                limits,
             });
             let service = StreamableHttpService::new(
                 || Ok(RuntimeServer::new(Arc::default())),
@@ -701,8 +941,8 @@ mod tests {
             self.transport.handle(&self.service, request).await
         }
 
-        /// Starts a legacy session and returns its id.
-        async fn initialize(&self, key: Option<&str>) -> String {
+        /// Sends a legacy `initialize` request.
+        async fn send_initialize(&self, key: Option<&str>) -> McpResponse {
             let initialize = serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -713,7 +953,12 @@ mod tests {
                     "clientInfo": { "name": "session-test", "version": "1.0.0" },
                 },
             });
-            let response = self.send(key, Method::POST, None, Some(initialize)).await;
+            self.send(key, Method::POST, None, Some(initialize)).await
+        }
+
+        /// Starts a legacy session and returns its id.
+        async fn initialize(&self, key: Option<&str>) -> String {
+            let response = self.send_initialize(key).await;
             assert_eq!(response.status(), StatusCode::OK, "initialize");
             response
                 .headers()
@@ -726,11 +971,21 @@ mod tests {
         /// The `stable_id` of the authenticated principal session `session` is
         /// bound to.
         fn owner(&self, session: &str) -> Option<String> {
-            self.sessions.owners.lock().get(session).cloned().flatten()
+            self.sessions
+                .table
+                .lock()
+                .owners
+                .get(session)
+                .and_then(|owner| owner.0.clone())
         }
 
         fn is_bound(&self, session: &str) -> bool {
-            self.sessions.owners.lock().contains_key(session)
+            self.sessions.table.lock().owners.contains_key(session)
+        }
+
+        /// Sessions counted against the runtime-wide limit.
+        fn counted(&self) -> usize {
+            self.sessions.table.lock().total
         }
     }
 
@@ -753,10 +1008,11 @@ mod tests {
             .await;
         assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
         assert_eq!(
-            harness.sessions.owners.lock().len(),
+            harness.sessions.table.lock().owners.len(),
             0,
             "the binding ends with the session"
         );
+        assert_eq!(harness.counted(), 0, "the session's place is given back");
     }
 
     #[tokio::test]
@@ -777,6 +1033,11 @@ mod tests {
         })
         .await
         .expect("the binding ends within 10 s of the session's idle expiry");
+        assert_eq!(
+            harness.counted(),
+            0,
+            "the expired session's place is given back"
+        );
         assert!(
             matches!(
                 harness.sessions.has_session(&session.as_str().into()).await,
@@ -811,5 +1072,187 @@ mod tests {
                 }
             );
         }
+    }
+    async fn body_text(response: McpResponse) -> String {
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("read the response body")
+            .to_bytes();
+        String::from_utf8(bytes.to_vec()).expect("a UTF-8 body")
+    }
+
+    const OTHER_KEY: &str = "session-other-key:ro";
+    const THIRD_KEY: &str = "session-third-key:ro";
+
+    #[tokio::test]
+    async fn a_principal_cannot_open_more_than_its_session_limit() {
+        let harness = Harness::with_limits(
+            LocalSessionManager::default(),
+            SessionLimits {
+                total: 10,
+                per_principal: 2,
+            },
+        );
+        let first = harness.initialize(Some(OWNER_KEY)).await;
+        harness.initialize(Some(OWNER_KEY)).await;
+
+        let refused = harness.send_initialize(Some(OWNER_KEY)).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            !refused.headers().contains_key(HEADER_SESSION_ID),
+            "a refused initialize opens no session"
+        );
+        assert_eq!(
+            body_text(refused).await,
+            SessionLimit::Principal(2).message()
+        );
+        assert_eq!(
+            harness.sessions.inner.sessions.read().await.len(),
+            2,
+            "rmcp created no session for the refused initialize"
+        );
+        assert_eq!(harness.counted(), 2, "a refusal holds no place");
+
+        // Another principal keeps its own allowance.
+        harness.initialize(Some(OTHER_KEY)).await;
+
+        // Ending a session gives its place back to its principal.
+        let deleted = harness
+            .send(Some(OWNER_KEY), Method::DELETE, Some(&first), None)
+            .await;
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        assert_eq!(harness.counted(), 2);
+        harness.initialize(Some(OWNER_KEY)).await;
+        assert_eq!(harness.counted(), 3);
+    }
+
+    #[tokio::test]
+    async fn no_principal_can_open_a_session_past_the_runtime_limit() {
+        let harness = Harness::with_limits(
+            LocalSessionManager::default(),
+            SessionLimits {
+                total: 2,
+                per_principal: 10,
+            },
+        );
+        harness.initialize(Some(OWNER_KEY)).await;
+        harness.initialize(Some(OTHER_KEY)).await;
+        for key in [Some(OWNER_KEY), Some(THIRD_KEY), None] {
+            let refused = harness.send_initialize(key).await;
+            assert_eq!(
+                refused.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "initialize as {key:?} at the runtime limit"
+            );
+            assert_eq!(body_text(refused).await, SessionLimit::Total(2).message());
+        }
+        assert_eq!(harness.sessions.inner.sessions.read().await.len(), 2);
+        assert_eq!(harness.counted(), 2);
+    }
+
+    #[tokio::test]
+    async fn requests_that_open_no_session_are_not_limited() {
+        let harness = Harness::with_limits(
+            LocalSessionManager::default(),
+            SessionLimits {
+                total: 1,
+                per_principal: 1,
+            },
+        );
+        let session = harness.initialize(Some(OWNER_KEY)).await;
+
+        // Requests on an open session.
+        let listed = harness
+            .send(
+                Some(OWNER_KEY),
+                Method::POST,
+                Some(&session),
+                Some(tools_list()),
+            )
+            .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+
+        // A legacy request without a session is refused by rmcp, not by the
+        // session limit, and takes no place.
+        let without_session = harness
+            .send(Some(OWNER_KEY), Method::POST, None, Some(tools_list()))
+            .await;
+        assert_eq!(without_session.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(harness.counted(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_request_is_dropped_keeps_its_place() {
+        let harness = Harness::with_limits(
+            LocalSessionManager::default(),
+            SessionLimits {
+                total: 10,
+                per_principal: 2,
+            },
+        );
+        let owner = ApiKey::parse_str(OWNER_KEY)
+            .stable_id()
+            .expect("an API key has a stable_id")
+            .into_owned();
+        for attempt in 1..=2 {
+            // One poll runs `initialize` until rmcp has created the session
+            // and waits for the session's own task to answer; the request is
+            // then dropped, as when the client closes its connection.
+            let answered =
+                futures::FutureExt::now_or_never(harness.send_initialize(Some(OWNER_KEY)));
+            assert!(
+                answered.is_none(),
+                "initialize {attempt} still waits for rmcp's answer when dropped"
+            );
+            let open: Vec<SessionId> = harness
+                .sessions
+                .inner
+                .sessions
+                .read()
+                .await
+                .keys()
+                .cloned()
+                .collect();
+            assert_eq!(
+                open.len(),
+                attempt,
+                "rmcp keeps the dropped request's session"
+            );
+            assert_eq!(harness.counted(), attempt, "every open session is counted");
+            for id in &open {
+                assert_eq!(
+                    harness.owner(id),
+                    Some(owner.clone()),
+                    "the dropped request's session is bound to its creator"
+                );
+            }
+        }
+
+        // At the limit, neither a dropped nor a completed `initialize` opens
+        // another session.
+        for _ in 0..3 {
+            let refused =
+                futures::FutureExt::now_or_never(harness.send_initialize(Some(OWNER_KEY)))
+                    .expect("a refused initialize is answered without waiting");
+            assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+        let refused = harness.send_initialize(Some(OWNER_KEY)).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(harness.sessions.inner.sessions.read().await.len(), 2);
+        assert_eq!(harness.counted(), 2);
+    }
+
+    #[test]
+    fn session_limit_messages() {
+        assert_eq!(
+            SessionLimit::Principal(128).message(),
+            "Too Many Requests: the credentials on this request already have 128 open MCP sessions, the most allowed. End sessions that are no longer used with `DELETE /v1/mcp` (an idle session ends after 5 minutes), or use MCP protocol version 2026-07-28, which needs no session."
+        );
+        assert_eq!(
+            SessionLimit::Total(1024).message(),
+            "Too Many Requests: Spice already has 1024 open MCP sessions, the most allowed. Retry once other sessions end (an idle session ends after 5 minutes), or use MCP protocol version 2026-07-28, which needs no session."
+        );
     }
 }

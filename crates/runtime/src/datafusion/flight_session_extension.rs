@@ -57,6 +57,10 @@ impl FlightSessionExtension {
 }
 
 impl Extension for FlightSessionExtension {
+    fn results_cache_scope(&self) -> Option<&str> {
+        None
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

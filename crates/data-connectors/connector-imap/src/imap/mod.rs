@@ -57,6 +57,10 @@ pub enum Error {
     FailedToLogin { source: imap::Error },
     #[snafu(display("Failed to connect to the IMAP server: {source}"))]
     FailedToConnect { source: imap::Error },
+    #[snafu(display(
+        "Failed to connect to the IMAP server '{host}:{port}': the server does not offer STARTTLS, so the credentials were not sent over an unencrypted connection. Set `imap_ssl_mode: tls` if the server accepts TLS on this port, or `imap_ssl_mode: disabled` to allow an unencrypted connection. See https://spiceai.org/docs/components/data-connectors/imap"
+    ))]
+    StartTlsNotOffered { host: Arc<str>, port: u16 },
     #[snafu(display("Failed to logout from the IMAP server: {source}"))]
     FailedToLogout { source: imap::Error },
     #[snafu(display("An invalid SSL mode was provided: {ssl_mode}"))]

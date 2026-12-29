@@ -27,6 +27,37 @@ pub const DEFAULT_RESULT_TTL: Duration = Duration::from_hours(12);
 /// Default chunk size for results (10,000 rows)
 pub const DEFAULT_CHUNK_SIZE: usize = 10_000;
 
+/// The most characters of SQL a query listing shows, and all a finished job keeps of its SQL.
+const SQL_PREVIEW_CHARS: usize = 100;
+
+/// The most bytes of error message a failed job keeps: 4 KiB. An error can quote the query it
+/// failed on, and a failed job is kept for the result TTL.
+const MAX_JOB_ERROR_MESSAGE_BYTES: usize = 4 << 10;
+
+/// `sql` as a query listing shows it: whole when it is at most 100 characters, otherwise its
+/// first 97 characters and `...`.
+#[must_use]
+pub fn sql_preview(sql: &str) -> std::borrow::Cow<'_, str> {
+    if sql.char_indices().nth(SQL_PREVIEW_CHARS).is_none() {
+        return std::borrow::Cow::Borrowed(sql);
+    }
+    let end = sql
+        .char_indices()
+        .nth(SQL_PREVIEW_CHARS - 3)
+        .map_or(sql.len(), |(index, _)| index);
+    std::borrow::Cow::Owned(format!("{}...", sql.get(..end).unwrap_or(sql)))
+}
+
+/// `message` cut to at most [`MAX_JOB_ERROR_MESSAGE_BYTES`] at a character boundary, with `…`
+/// when it was cut.
+fn bounded_error_message(mut message: String) -> String {
+    if message.len() > MAX_JOB_ERROR_MESSAGE_BYTES {
+        message.truncate(message.floor_char_boundary(MAX_JOB_ERROR_MESSAGE_BYTES));
+        message.push('…');
+    }
+    message
+}
+
 /// Owner scope used when the runtime has no authenticated principal, and the
 /// scope a job persisted before [`JobState::owner`] existed is read back as.
 ///
@@ -331,19 +362,33 @@ impl JobState {
         let ttl_ms = u64::try_from(result_ttl.as_millis()).unwrap_or(u64::MAX);
         // Saturate at u64::MAX if overflow would occur (effectively "never expires")
         self.expires_at_ms = Some(now.saturating_add(ttl_ms));
+        self.release_request();
     }
 
-    /// Transitions job to failed state with error.
-    pub fn set_failed(&mut self, error: JobError) {
+    /// Transitions job to failed state with error, keeping at most 4 KiB of its message.
+    pub fn set_failed(&mut self, mut error: JobError) {
+        error.message = bounded_error_message(error.message);
         self.status = JobStatus::Failed;
         self.error = Some(error);
         self.completed_at_ms = Some(now_ms_or_zero());
+        self.release_request();
     }
 
     /// Transitions job to cancelled state.
     pub fn set_cancelled(&mut self) {
         self.status = JobStatus::Cancelled;
         self.completed_at_ms = Some(now_ms_or_zero());
+        self.release_request();
+    }
+
+    /// Drops, once the job finished, what only running it needs: its SQL down to the preview a
+    /// listing shows, and its parameters. A finished job is kept until its results expire, or
+    /// for the result TTL when it failed or was cancelled, so it keeps only what is read back.
+    fn release_request(&mut self) {
+        if let std::borrow::Cow::Owned(preview) = sql_preview(&self.sql) {
+            self.sql = preview;
+        }
+        self.parameters = None;
     }
 
     /// Checks if the job has expired.
@@ -497,5 +542,81 @@ mod tests {
         let decoded: JobState =
             serde_json::from_slice(&encoded).expect("job state should deserialize");
         assert_eq!(decoded.owner_scope(), "mtls:dn:CN=client-1");
+    }
+
+    fn failure(message: String) -> JobError {
+        JobError {
+            error_code: JobErrorCode::ExecutionFailed,
+            message,
+            sql_state: None,
+        }
+    }
+
+    /// A finished job keeps of its SQL only the listing's preview (100 characters, or 97 and
+    /// `...`, counted in characters, not bytes) and none of its parameters, however it finished.
+    #[test]
+    fn a_finished_job_keeps_only_its_sql_preview() {
+        let long_sql = "é".repeat(101);
+        let preview = format!("{}...", "é".repeat(97));
+        let finishes: [fn(&mut JobState); 3] = [
+            |state| state.set_failed(failure("boom".to_string())),
+            JobState::set_cancelled,
+            |state| {
+                state.set_succeeded(
+                    JobResult {
+                        manifest: JobResultManifest {
+                            format: "ARROW_IPC".to_string(),
+                            schema: JobSchema {
+                                column_count: 0,
+                                columns: Vec::new(),
+                            },
+                            total_row_count: 0,
+                            total_chunk_count: 0,
+                            total_byte_count: 0,
+                        },
+                        chunk_indices: Vec::new(),
+                        chunk_row_offsets: Vec::new(),
+                    },
+                    DEFAULT_RESULT_TTL,
+                );
+            },
+        ];
+        for finish in finishes {
+            let mut state = JobState::new_pending(
+                "job".to_string(),
+                long_sql.clone(),
+                Some(serde_json::json!(["x".repeat(1_000)])),
+            );
+            finish(&mut state);
+            assert!(state.is_terminal());
+            assert_eq!(state.sql, preview, "status {}", state.status);
+            assert!(state.parameters.is_none(), "status {}", state.status);
+        }
+
+        // SQL of exactly 100 characters is its own preview and is kept whole.
+        let mut state = JobState::new_pending("job".to_string(), "é".repeat(100), None);
+        state.set_cancelled();
+        assert_eq!(state.sql, "é".repeat(100));
+    }
+
+    /// A failed job keeps at most 4 KiB of its error message, cut at a character boundary.
+    #[test]
+    fn a_failed_job_keeps_at_most_4_kib_of_its_error_message() {
+        let at_limit = "a".repeat(4_096);
+        let mut state = job();
+        state.set_failed(failure(at_limit.clone()));
+        assert_eq!(state.error.expect("failed").message, at_limit);
+
+        // A two-byte character spans bytes 4,095 and 4,096, so the cut falls before it.
+        let mut state = job();
+        state.set_failed(failure(format!(
+            "{}é{}",
+            "a".repeat(4_095),
+            "b".repeat(10_000)
+        )));
+        assert_eq!(
+            state.error.expect("failed").message,
+            format!("{}…", "a".repeat(4_095))
+        );
     }
 }

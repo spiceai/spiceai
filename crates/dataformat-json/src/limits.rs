@@ -160,6 +160,13 @@ pub fn refused(
                 None => DataFusionError::Execution(message),
             }
         }
+        // The pool's own account of the refusal names its internal consumers, which says
+        // nothing the fix needs.
+        http_body_limit::Error::MemoryLimit { .. } => DataFusionError::ResourcesExhausted(format!(
+            "{subject}: holding the decoded data would pass the query memory limit. Raise \
+             `runtime.query.memory_limit`, or split the file into smaller files. See: \
+             https://spiceai.org/docs/reference/memory"
+        )),
         _ => DataFusionError::ResourcesExhausted(format!(
             "{subject}: {refusal}. Raise `runtime.query.memory_limit`, or split the file into \
              smaller files. See: https://spiceai.org/docs/reference/memory"
@@ -250,6 +257,32 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("memory_limit"), "{message}");
+    }
+
+    /// The memory refusal names the file, the dataset and the fix, and none of the pool's
+    /// internal account of its consumers.
+    #[test]
+    fn memory_refusal_names_the_file_and_the_fix() {
+        let location = Path::from("bucket/events/part-0.json");
+        let error = refused(
+            "JSON",
+            &location,
+            Some(&label()),
+            &http_body_limit::Error::MemoryLimit {
+                source: DataFusionError::ResourcesExhausted(
+                    "Additional allocation failed for JSON scan of 'bucket/events/part-0.json' \
+                     with top memory consumers (across reservations) as: RepartitionExec[0]#11"
+                        .to_string(),
+                ),
+            },
+        );
+        assert_eq!(
+            error.to_string(),
+            "Resources exhausted: Failed to read JSON file 'bucket/events/part-0.json' for \
+             dataset 'events': holding the decoded data would pass the query memory limit. \
+             Raise `runtime.query.memory_limit`, or split the file into smaller files. See: \
+             https://spiceai.org/docs/reference/memory"
+        );
     }
 
     #[test]

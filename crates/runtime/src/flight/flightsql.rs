@@ -78,6 +78,58 @@ pub(crate) fn within_decompression_bound(message: FlightData) -> Result<FlightDa
     Ok(message)
 }
 
+/// Most bytes, in all, that the parameters bound to a prepared statement with one `DoPut` may
+/// decode to: the default Flight message limit, so a parameter row that arrives uncompressed
+/// within that limit binds as before.
+const MAX_PARAMETER_DECODED_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Holds the parameter messages of one prepared-statement `DoPut` to
+/// [`MAX_PARAMETER_DECODED_BYTES`], counted before each message is decoded.
+///
+/// Each count is checked against what the message can really decode to: an LZ4-compressed
+/// buffer whose frame holds more than its prefix declares is refused before the decoder sees it.
+///
+/// The decompression-ratio guard bounds a compressed message against its own body, which leaves
+/// a message near the Flight size limit free to declare a hundred times that. A prepared
+/// statement binds a single row, so the whole stream — schema, dictionaries and batches — is
+/// held to one absolute budget instead, and a message that would take it over is refused before
+/// the decoder allocates what its buffers declare.
+#[derive(Default)]
+pub(crate) struct ParameterDecodeBudget {
+    admitted: u64,
+}
+
+impl ParameterDecodeBudget {
+    /// Passes `message` through when what it can decode to still fits the budget.
+    pub(crate) fn admit(&mut self, message: FlightData) -> Result<FlightData, FlightError> {
+        let decoded =
+            arrow_tools::ipc::declared_decoded_size(&message.data_header, &message.data_body);
+        self.admitted = self.admitted.saturating_add(decoded);
+        if self.admitted > MAX_PARAMETER_DECODED_BYTES {
+            return Err(FlightError::Tonic(Box::new(Status::invalid_argument(
+                parameters_too_large_message(self.admitted),
+            ))));
+        }
+        // The count above takes each compressed buffer's declared length at its word, and the
+        // Arrow reader inflates an LZ4 frame in full whatever its prefix says. Checking the
+        // frames against their prefixes, now that the prefixes fit the budget, keeps a message
+        // that under-declares from decoding to more than it was counted at.
+        arrow_tools::ipc::check_lz4_declared_lengths(&message.data_header, &message.data_body)
+            .map_err(|error| FlightError::Tonic(Box::new(Status::invalid_argument(error))))?;
+        Ok(message)
+    }
+}
+
+fn parameters_too_large_message(declared: u64) -> String {
+    format!(
+        "Failed to bind the parameters sent to the Flight SQL server: they decode to more than \
+         the {MAX_PARAMETER_DECODED_BYTES}-byte limit for a prepared statement's parameters \
+         ({declared} bytes declared so far), so the statement was not bound. Send one parameter \
+         row whose values total at most {MAX_PARAMETER_DECODED_BYTES} bytes. See: \
+         https://spiceai.org/docs/api/arrow-flight-sql"
+    )
+}
+
 /// Keeps a `DoPut` stream decodable when a client declares a `MAP`'s `entries` field nullable.
 ///
 /// The Arrow map layout forbids that declaration, and the decode refuses it outright — over the
@@ -147,6 +199,44 @@ mod tests {
         assert_eq!(
             status.message(),
             "GetTables table_types lists 1025 entries; the limit is 1024"
+        );
+    }
+
+    fn body_of(len: u64) -> FlightData {
+        FlightData {
+            data_body: vec![0_u8; usize::try_from(len).expect("fits in usize")].into(),
+            ..FlightData::default()
+        }
+    }
+
+    #[test]
+    fn parameters_up_to_the_budget_are_admitted_across_messages() {
+        let mut budget = ParameterDecodeBudget::default();
+        budget
+            .admit(body_of(MAX_PARAMETER_DECODED_BYTES - 1))
+            .expect("a message under the budget was refused");
+        budget
+            .admit(body_of(1))
+            .expect("a stream that reaches the budget exactly was refused");
+    }
+
+    #[test]
+    fn parameters_over_the_budget_are_refused_with_the_limit_named() {
+        let mut budget = ParameterDecodeBudget::default();
+        budget
+            .admit(body_of(MAX_PARAMETER_DECODED_BYTES))
+            .expect("a message at the budget was refused");
+        let Err(FlightError::Tonic(status)) = budget.admit(body_of(1)) else {
+            panic!("a stream over the budget was admitted");
+        };
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "Failed to bind the parameters sent to the Flight SQL server: they decode to more \
+             than the 104857600-byte limit for a prepared statement's parameters (104857601 \
+             bytes declared so far), so the statement was not bound. Send one parameter row \
+             whose values total at most 104857600 bytes. See: \
+             https://spiceai.org/docs/api/arrow-flight-sql"
         );
     }
 

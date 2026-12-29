@@ -72,6 +72,8 @@ use ns_lookup::verify_ns_lookup_and_tcp_connect;
 use opendal::Operator;
 use runtime_datafusion::url_table;
 
+#[path = "catalog_transport.rs"]
+mod catalog_transport;
 #[path = "vended_transport.rs"]
 mod vended_transport;
 use secrecy::ExposeSecret;
@@ -1225,23 +1227,32 @@ fn vended_endpoint_rewritten_message(
 /// its requests and credentials there. An endpoint on the origin of a
 /// configured one is allowed, so a catalog the operator runs on an internal
 /// host keeps working.
+///
+/// The check runs once. It also hands the endpoint's host to the catalog's
+/// HTTP client, which checks every later resolution of it, so the host cannot
+/// pass this check and then resolve to an internal address when it is dialed.
 #[derive(Debug)]
 struct ConfigEndpointGuard {
     component: String,
     configured_origins: Vec<url::Origin>,
+    hosts: catalog_transport::CatalogHosts,
 }
 
 impl ConfigEndpointGuard {
-    fn new(props: &HashMap<String, String>, component: String) -> Self {
-        let configured_origins = [REST_CATALOG_PROP_URI, REST_CATALOG_PROP_OAUTH2_SERVER_URI]
+    fn new(
+        props: &HashMap<String, String>,
+        component: String,
+        hosts: catalog_transport::CatalogHosts,
+    ) -> Self {
+        let configured_origins = configured_catalog_endpoints(props)
             .iter()
-            .filter_map(|key| Url::parse(props.get(*key)?).ok())
-            .map(|url| url.origin())
+            .map(Url::origin)
             .filter(url::Origin::is_tuple)
             .collect();
         Self {
             component,
             configured_origins,
+            hosts,
         }
     }
 }
@@ -1249,10 +1260,13 @@ impl ConfigEndpointGuard {
 #[async_trait]
 impl EndpointOverrideCheck for ConfigEndpointGuard {
     async fn check(&self, key: &str, endpoint: &str) -> iceberg::Result<()> {
+        let url = Url::parse(endpoint).ok();
+        if let Some(url::Host::Domain(domain)) = url.as_ref().and_then(Url::host) {
+            self.hosts.introduce(domain);
+        }
         if url_table::allow_private_hosts() {
             return Ok(());
         }
-        let url = Url::parse(endpoint).ok();
         if url
             .as_ref()
             .is_some_and(|url| self.configured_origins.contains(&url.origin()))
@@ -1286,6 +1300,15 @@ impl EndpointOverrideCheck for ConfigEndpointGuard {
 
 /// The REST catalog property that sets the `OAuth2` token endpoint.
 const REST_CATALOG_PROP_OAUTH2_SERVER_URI: &str = "oauth2-server-uri";
+
+/// The catalog URL and token endpoint the operator configured, before a
+/// `GET /v1/config` response can replace them.
+fn configured_catalog_endpoints(props: &HashMap<String, String>) -> Vec<Url> {
+    [REST_CATALOG_PROP_URI, REST_CATALOG_PROP_OAUTH2_SERVER_URI]
+        .iter()
+        .filter_map(|key| Url::parse(props.get(*key)?).ok())
+        .collect()
+}
 
 /// Names the refused endpoint by its origin only: the rest of a URL the
 /// catalog sent may carry credentials, and this message becomes the dataset
@@ -1328,10 +1351,17 @@ pub async fn get_rest_catalog(
 ) -> Result<IcebergRestCatalog> {
     props.insert(REST_CATALOG_PROP_URI.to_string(), base_uri);
     let inner = storage_factory.unwrap_or_else(|| default_storage_factory_from_props(&props));
-    let endpoint_check = Arc::new(ConfigEndpointGuard::new(&props, component.clone()));
+    // The override check runs once, at initialization; the client applies the
+    // same policy to every connection and redirect, so a host cannot pass the
+    // check and then resolve to an internal address when it is dialed.
+    let hosts = catalog_transport::CatalogHosts::new(&configured_catalog_endpoints(&props));
+    let client = catalog_transport::catalog_http_client(&component, &hosts)
+        .context(UnableToBuildCatalogClientSnafu)?;
+    let endpoint_check = Arc::new(ConfigEndpointGuard::new(&props, component.clone(), hosts));
     let factory: Arc<dyn StorageFactory> =
         Arc::new(VendedEndpointGuard::new(inner, &props, component));
     RestCatalogBuilder::default()
+        .with_client(client)
         .with_storage_factory(factory)
         .with_endpoint_override_check(endpoint_check)
         .load("rest", props)

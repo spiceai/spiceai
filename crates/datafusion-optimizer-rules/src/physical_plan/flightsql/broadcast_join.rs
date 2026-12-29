@@ -79,7 +79,8 @@ use datafusion::physical_plan::{
 use futures::StreamExt;
 
 use data_components::flightsql::{
-    EndpointLocationGuard, FlightSqlClient, FlightSqlExec, auth::FlightSqlAuth, query_to_stream,
+    EndpointLocationGuard, FlightSqlClient, FlightSqlExec, auth::FlightSqlAuth, client_for_query,
+    query_to_stream,
 };
 use flight_client::cookie::CookieStore;
 
@@ -115,6 +116,9 @@ pub struct BroadcastJoinFlightSqlExec {
     auth: Arc<FlightSqlAuth>,
     output_schema: SchemaRef,
     trace_parent: Option<String>,
+    /// Whether the fact-side scan targets a Spice executor, which is told whose request
+    /// the join runs for ([`client_for_query`]).
+    spice_sql: bool,
     properties: Arc<PlanProperties>,
     statistics: Arc<Statistics>,
 }
@@ -143,6 +147,7 @@ impl BroadcastJoinFlightSqlExec {
             auth: Arc::clone(scan.auth()),
             output_schema,
             trace_parent: scan.trace_parent().map(str::to_string),
+            spice_sql: scan.uses_spice_sql(),
             properties,
             statistics: Arc::new(statistics),
         }
@@ -195,12 +200,14 @@ impl ExecutionPlan for BroadcastJoinFlightSqlExec {
     fn execute(
         &self,
         _partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let mut client = self.client.clone();
-        if let Some(tp) = &self.trace_parent {
-            client.set_header("traceparent", tp.clone());
-        }
+        let client = client_for_query(
+            &self.client,
+            self.trace_parent.as_deref(),
+            self.spice_sql,
+            &context,
+        );
         // Coerce each returned batch to the expected output schema. The remote
         // executor returns its native string types (e.g. LargeUtf8) but the
         // parent plan expects the join's schema (e.g. Utf8View); cast to match,

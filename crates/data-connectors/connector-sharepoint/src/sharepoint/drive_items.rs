@@ -80,7 +80,7 @@ pub(crate) struct DriveItem {
 
     #[serde(rename = "lastModifiedDateTime")]
     last_modified_at: String,
-    name: String,
+    pub(crate) name: String,
     size: i64,
     web_url: String,
 }

@@ -19,8 +19,6 @@ limitations under the License.
 use crate::error::{ConfigIoSnafu, Result};
 use snafu::ResultExt;
 use spicepod::spec::{SpicepodKind, SpicepodVersion};
-#[cfg(unix)]
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use yaml::{Mapping, Value};
 
@@ -150,51 +148,6 @@ fn ensure_parent_dir(path: &Path) -> Result<()> {
         operation: "create directory",
         path: parent.to_path_buf(),
     })
-}
-
-/// Writes a file and restricts permissions to the owner on Unix platforms.
-///
-/// On non-Unix platforms this falls back to the standard library write path;
-/// callers must not assume owner-only ACL hardening there.
-pub fn write_secure_file(path: &Path, contents: &[u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::fs::PermissionsExt;
-
-        let permissions = std::fs::Permissions::from_mode(0o600);
-        if path.exists() {
-            std::fs::set_permissions(path, permissions).context(ConfigIoSnafu {
-                operation: "set permissions on",
-                path: path.to_path_buf(),
-            })?;
-        }
-
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .context(ConfigIoSnafu {
-                operation: "open",
-                path: path.to_path_buf(),
-            })?;
-        file.write_all(contents).context(ConfigIoSnafu {
-            operation: "write",
-            path: path.to_path_buf(),
-        })?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, contents).context(ConfigIoSnafu {
-            operation: "write",
-            path: path.to_path_buf(),
-        })?;
-    }
-
-    Ok(())
 }
 
 /// Ensures a YAML sequence field contains a string item, returning whether it changed the value.
@@ -546,23 +499,5 @@ future_primitive:
             .mode()
             & 0o777;
         assert_eq!(mode, 0o644);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn write_secure_file_creates_owner_only_file() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp_dir = tempfile::tempdir().expect("tempdir should be created");
-        let path = temp_dir.path().join("secret.env");
-
-        write_secure_file(&path, b"API_KEY=secret\n").expect("secure file should be written");
-
-        let mode = std::fs::metadata(&path)
-            .expect("metadata should be readable")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
     }
 }

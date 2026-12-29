@@ -22,6 +22,10 @@ base64 = "0.22.1"
 flatbuffers.workspace = true
 snafu.workspace = true
 datafusion-common.workspace = true
+# The LZ4 frame decoder Arrow IPC decompresses with, run under a byte limit to check that a
+# compressed buffer holds no more than its length prefix declares before Arrow decodes it.
+# Same version and features as `arrow-ipc`'s `lz4` feature.
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
 serde_json.workspace = true
 tracing.workspace = true
 

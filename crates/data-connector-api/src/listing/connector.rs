@@ -1828,7 +1828,11 @@ pub trait ListingTableConnector: DataConnector {
                     extension,
                     source,
                 )
-            })?,
+            })?
+            .with_source(
+                dataset.name.to_string(),
+                connector_docs_page(&format!("{self}")),
+            ),
         ))
     }
 

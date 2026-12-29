@@ -54,7 +54,10 @@ pub struct DependencyEntry {
 #[serde(rename_all = "snake_case")]
 pub enum DependencyTrust {
     /// May declare anything except a component that starts a program on the
-    /// host.
+    /// host, runs work on a schedule, signs with the host's cloud identity,
+    /// sends the host's credentials to an endpoint it sets, or sets up the
+    /// Oracle client or writes the Oracle wallet file on the host
+    /// (`crate::host_program`).
     #[default]
     Restricted,
     /// May declare any component the root Spicepod may. Root-only sections

@@ -29,7 +29,7 @@ use datafusion::{
     logical_expr::{Expr, TableProviderFilterPushDown},
     physical_plan::{ExecutionPlan, stream::RecordBatchReceiverStream, streaming::PartitionStream},
 };
-use mailparse::{ParsedMail, dateparse, parse_mail};
+use mailparse::{MailHeaderMap, dateparse, parse_content_type, parse_headers, parse_mail};
 use snafu::prelude::*;
 
 use super::{
@@ -143,25 +143,172 @@ fn decode(value: &[u8]) -> String {
     }
 }
 
-/// Recursively find the first MIME part matching `mimetype` and return its
-/// decoded body.
+/// Deepest multipart nesting a message's text body is looked for in.
 ///
-/// `ParsedMail::get_body` applies the part's `Content-Transfer-Encoding`
-/// (base64 / quoted-printable) and charset, so the returned text is
-/// human-readable rather than the raw wire bytes. Attachment parts (any other
-/// MIME type) are never descended into for their content — only their nested
-/// text parts, if any, are considered.
-fn find_part_body(part: &ParsedMail, mimetype: &str) -> Option<String> {
-    if part.subparts.is_empty() {
-        if part.ctype.mimetype.eq_ignore_ascii_case(mimetype) {
-            return part.get_body().ok();
+/// Matches Postfix's default `mime_nesting_limit`. Splitting a multipart part
+/// scans its bytes for its boundary, so the work to walk a message grows with
+/// its size times its depth; the cap bounds that work. A deeper message's
+/// content is its raw decoded bytes, as for a message that cannot be parsed.
+const MAX_MIME_DEPTH: usize = 100;
+
+/// Most MIME parts a message's text body is looked for in, the message itself
+/// included. A message with more parts is handled as one too deep.
+const MAX_MIME_PARTS: usize = 10_000;
+
+/// A MIME part found while walking a message: its bytes, headers included, are
+/// `raw[start..end]`.
+struct MimePart {
+    start: usize,
+    end: usize,
+    depth: usize,
+    /// Whether the part is a direct child of a `multipart/digest`, whose parts
+    /// default to `message/rfc822` rather than `text/plain`.
+    in_digest: bool,
+}
+
+/// The parts of a message that can hold its text body, as byte ranges of the
+/// raw message.
+struct TextParts {
+    /// `text/plain` parts without subparts, in depth-first order.
+    plain: Vec<(usize, usize)>,
+    /// `text/html` parts without subparts, in depth-first order.
+    html: Vec<(usize, usize)>,
+    /// The end of the top-level part's own body: before its first boundary
+    /// when it is multipart, else the end of the message.
+    root_body_end: usize,
+}
+
+/// The first index at or after `start` where a line of `data` starts with
+/// `key`, counting `start` itself as the start of a line.
+///
+/// `mailparse` splits multipart bodies at the same positions.
+fn find_line_prefix(data: &[u8], start: usize, key: &[u8]) -> Option<usize> {
+    let mut ix = start;
+    loop {
+        if data.get(ix..)?.starts_with(key) {
+            return Some(ix);
         }
-        return None;
+        let newline = data.get(ix..)?.iter().position(|&b| b == b'\n')?;
+        ix += newline + 1;
+    }
+}
+
+/// `ix`, moved back over one LF or CRLF that ends `data[start..ix]`, so the
+/// line break before a boundary belongs to the boundary.
+fn strip_trailing_crlf(data: &[u8], start: usize, mut ix: usize) -> usize {
+    if ix > start && data.get(ix - 1) == Some(&b'\n') {
+        ix -= 1;
+        if ix > start && data.get(ix - 1) == Some(&b'\r') {
+            ix -= 1;
+        }
+    }
+    ix
+}
+
+/// Walk a raw message's MIME tree without recursion and find the parts that can
+/// hold its text body.
+///
+/// The parts are split as `mailparse::parse_mail` splits them, but the tree is
+/// walked with an explicit stack, so a deeply nested message cannot exhaust the
+/// thread's stack. Returns `None` when `mailparse` could not parse the message,
+/// or when it is nested deeper than [`MAX_MIME_DEPTH`] or has more than
+/// [`MAX_MIME_PARTS`] parts.
+fn find_text_parts(raw: &[u8]) -> Option<TextParts> {
+    let mut found = TextParts {
+        plain: Vec::new(),
+        html: Vec::new(),
+        root_body_end: raw.len(),
+    };
+    let mut stack = vec![MimePart {
+        start: 0,
+        end: raw.len(),
+        depth: 0,
+        in_digest: false,
+    }];
+    let mut parts_seen = 1;
+    let mut children = Vec::new();
+
+    while let Some(part) = stack.pop() {
+        let data = raw.get(part.start..part.end)?;
+        let (headers, ix_body) = parse_headers(data).ok()?;
+        let ctype = headers
+            .get_first_value("Content-Type")
+            .map(|value| parse_content_type(&value));
+        let mimetype = match &ctype {
+            Some(ctype) => ctype.mimetype.as_str(),
+            None if part.in_digest => "message/rfc822",
+            None => "text/plain",
+        };
+        let boundary = ctype
+            .as_ref()
+            .and_then(|ctype| ctype.params.get("boundary"))
+            .filter(|_| mimetype.starts_with("multipart/") && data.len() > ix_body)
+            .map(|boundary| format!("--{boundary}"));
+
+        children.clear();
+        if let Some(boundary) = boundary {
+            let boundary = boundary.as_bytes();
+            let in_digest = mimetype == "multipart/digest";
+            if let Some(ix_boundary_start) = find_line_prefix(data, ix_body, boundary) {
+                if part.depth == 0 {
+                    found.root_body_end = strip_trailing_crlf(data, ix_body, ix_boundary_start);
+                }
+                let mut ix_boundary_end = ix_boundary_start + boundary.len();
+                while let Some(newline) = data
+                    .get(ix_boundary_end..)
+                    .and_then(|rest| rest.iter().position(|&b| b == b'\n'))
+                {
+                    let ix_part_start = ix_boundary_end + newline + 1;
+                    let ix_part_boundary_start = find_line_prefix(data, ix_part_start, boundary);
+                    let ix_part_end = ix_part_boundary_start.map_or(data.len(), |ix| {
+                        strip_trailing_crlf(data, ix_part_start, ix)
+                    });
+
+                    parts_seen += 1;
+                    if part.depth >= MAX_MIME_DEPTH || parts_seen > MAX_MIME_PARTS {
+                        return None;
+                    }
+                    children.push(MimePart {
+                        start: part.start + ix_part_start,
+                        end: part.start + ix_part_end,
+                        depth: part.depth + 1,
+                        in_digest,
+                    });
+
+                    ix_boundary_end =
+                        ix_part_boundary_start.map_or(data.len(), |ix| ix + boundary.len());
+                    if ix_boundary_end + 2 > data.len()
+                        || data.get(ix_boundary_end..ix_boundary_end + 2) == Some(b"--".as_slice())
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if children.is_empty() {
+            if mimetype.eq_ignore_ascii_case("text/plain") {
+                found.plain.push((part.start, part.end));
+            } else if mimetype.eq_ignore_ascii_case("text/html") {
+                found.html.push((part.start, part.end));
+            }
+        } else {
+            // Popped last-in first-out, so the first child is walked next.
+            stack.extend(children.drain(..).rev());
+        }
     }
 
-    part.subparts
+    Some(found)
+}
+
+/// The decoded body of the first part in `parts` whose body decodes.
+///
+/// Each part is a `text/*` part without subparts, so parsing it on its own
+/// does not descend any further.
+fn first_decoded_body(raw: &[u8], parts: &[(usize, usize)]) -> Option<String> {
+    parts
         .iter()
-        .find_map(|sub| find_part_body(sub, mimetype))
+        .find_map(|&(start, end)| parse_mail(raw.get(start..end)?).ok()?.get_body().ok())
 }
 
 /// Extract the human-readable text body from a raw RFC822 message.
@@ -174,18 +321,29 @@ fn find_part_body(part: &ParsedMail, mimetype: &str) -> Option<String> {
 /// than the message body (see #11549).
 ///
 /// This walks the MIME tree preferring the decoded `text/plain` part, falls
-/// back to the `text/html` part, then to the top-level decoded body for
-/// non-multipart messages, and finally to the raw decoded bytes if `mailparse`
-/// cannot parse the message at all — so content is never silently dropped.
-/// Attachment part bytes are never returned.
+/// back to the `text/html` part, then to the top-level decoded body, and
+/// finally to the raw decoded bytes if the message cannot be parsed or is too
+/// deeply nested or has too many parts to walk — so content is never silently
+/// dropped. Attachment part bytes are never returned.
+///
+/// `ParsedMail::get_body` applies a part's `Content-Transfer-Encoding` and
+/// charset. The message is never parsed whole with `mailparse::parse_mail`,
+/// which recurses once per nesting level: only single parts that cannot nest
+/// are.
 fn extract_text_body(raw: &[u8]) -> String {
-    if let Ok(parsed) = parse_mail(raw) {
+    if let Some(parts) = find_text_parts(raw) {
         if let Some(text) =
-            find_part_body(&parsed, "text/plain").or_else(|| find_part_body(&parsed, "text/html"))
+            first_decoded_body(raw, &parts.plain).or_else(|| first_decoded_body(raw, &parts.html))
         {
             return text;
         }
-        if let Ok(body) = parsed.get_body() {
+        // The top-level part cut before its first boundary: its headers and
+        // its own body, without the parts that could nest.
+        if let Some(body) = raw
+            .get(..parts.root_body_end)
+            .and_then(|top| parse_mail(top).ok())
+            .and_then(|top| top.get_body().ok())
+        {
             return body;
         }
     }
@@ -547,6 +705,7 @@ mod tests {
     use crate::imap::session::{ImapAuthMode, ImapSession};
     use arrow::array::{Array, TimestampMillisecondArray};
     use secrecy::SecretString;
+    use std::fmt::Write as _;
 
     fn test_provider(fetch_content: bool) -> ImapTableProvider {
         let session = ImapSession::new(
@@ -690,6 +849,195 @@ mod tests {
         // A simple non-multipart message decodes to its body.
         let raw = b"Content-Type: text/plain\r\n\r\njust some text\r\n";
         assert_eq!(extract_text_body(raw).trim(), "just some text");
+    }
+
+    /// The text body as `mailparse` finds it when it parses the whole message
+    /// recursively: the reference the iterative walk must agree with.
+    fn reference_text_body(raw: &[u8]) -> String {
+        fn find(part: &mailparse::ParsedMail, mimetype: &str) -> Option<String> {
+            if part.subparts.is_empty() {
+                if part.ctype.mimetype.eq_ignore_ascii_case(mimetype) {
+                    return part.get_body().ok();
+                }
+                return None;
+            }
+            part.subparts.iter().find_map(|sub| find(sub, mimetype))
+        }
+
+        if let Ok(parsed) = parse_mail(raw) {
+            if let Some(text) = find(&parsed, "text/plain").or_else(|| find(&parsed, "text/html")) {
+                return text;
+            }
+            if let Ok(body) = parsed.get_body() {
+                return body;
+            }
+        }
+        decode(raw)
+    }
+
+    /// A message nested `levels` multipart levels deep around one `text/plain`
+    /// part, each level with its own fixed-width boundary.
+    fn nested_message(levels: usize) -> Vec<u8> {
+        let mut raw = String::from("Subject: nested\r\n");
+        for level in 0..levels {
+            write!(
+                raw,
+                "Content-Type: multipart/mixed; boundary=b{level:06}\r\n\r\n--b{level:06}\r\n"
+            )
+            .expect("write to a String");
+        }
+        raw.push_str("Content-Type: text/plain\r\n\r\ndeepest\r\n");
+        raw.into_bytes()
+    }
+
+    /// A multipart message with `parts` children: attachments, then one
+    /// `text/plain` part last.
+    fn wide_message(parts: usize) -> Vec<u8> {
+        let mut raw = String::from("Content-Type: multipart/mixed; boundary=w\r\n\r\n");
+        for _ in 1..parts {
+            raw.push_str("--w\r\nContent-Type: application/octet-stream\r\n\r\nx\r\n");
+        }
+        raw.push_str("--w\r\nContent-Type: text/plain\r\n\r\nlast\r\n--w--\r\n");
+        raw.into_bytes()
+    }
+
+    #[test]
+    fn extract_text_body_matches_mailparse_on_edge_cases() {
+        let corpus: &[&[u8]] = &[
+            // Preamble and epilogue around the parts.
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\npreamble\r\n--b\r\n\
+              Content-Type: text/plain\r\n\r\nbody\r\n--b--\r\nepilogue\r\n",
+            // LF line endings and no closing boundary.
+            b"Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/html\n\n<b>x</b>\n--b\n\
+              Content-Type: text/plain\n\nplain",
+            // A line that only starts with the delimiter (`--bb` for boundary
+            // `b`) still splits the part, as mailparse matches by line prefix.
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n\
+              one\r\n--bb\r\ntwo\r\n--b--\r\n",
+            // Nested alternative inside mixed, with an attachment first.
+            b"Content-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\n\
+              Content-Type: application/pdf\r\n\r\n%PDF\r\n--o\r\n\
+              Content-Type: multipart/alternative; boundary=i\r\n\r\n--i\r\n\
+              Content-Type: text/html\r\n\r\n<p>h</p>\r\n--i\r\nContent-Type: text/plain\r\n\r\np\r\n\
+              --i--\r\n--o--\r\n",
+            // Digest parts without a Content-Type default to message/rfc822.
+            b"Content-Type: multipart/digest; boundary=d\r\n\r\n--d\r\n\r\nSubject: inner\r\n\r\n\
+              inner body\r\n--d\r\nContent-Type: text/html\r\n\r\n<i>h</i>\r\n--d--\r\n",
+            // A part without a Content-Type outside a digest is text/plain.
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nimplicit plain\r\n--b--\r\n",
+            // No text part: the top-level body (the quoted-printable preamble).
+            b"Content-Type: multipart/mixed; boundary=b\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+              Caf=C3=A9 preamble\r\n--b\r\nContent-Type: image/png\r\n\r\nPNG\r\n--b--\r\n",
+            // Multipart without a boundary parameter, and one whose boundary never appears.
+            b"Content-Type: multipart/mixed\r\n\r\nno boundary\r\n",
+            b"Content-Type: multipart/mixed; boundary=zz\r\n\r\n--b\r\nnot a part\r\n",
+            // A first text/plain part that does not decode falls through to the next.
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\
+              Content-Transfer-Encoding: base64\r\n\r\n@@@\r\n--b\r\nContent-Type: text/plain\r\n\r\n\
+              second\r\n--b--\r\n",
+            // A lone CR ends the headers of a part: mailparse cannot parse it.
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\r\n\r\n\
+              x\r\n--b--\r\n",
+            // A boundary line at the very end, with nothing after it.
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b",
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n",
+            b"",
+            b"no headers at all",
+        ];
+        for (ix, raw) in corpus.iter().enumerate() {
+            assert_eq!(
+                extract_text_body(raw),
+                reference_text_body(raw),
+                "message {ix}: {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[test]
+    fn extract_text_body_matches_mailparse_on_generated_trees() {
+        // A small seeded linear congruential generator, so every run builds the
+        // same messages and a failure names the seed that reproduces it.
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self, bound: u64) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (self.0 >> 33) % bound
+            }
+        }
+
+        fn part(rng: &mut Lcg, depth: usize, next_boundary: &mut usize, out: &mut String) {
+            let eol = if rng.next(4) == 0 { "\n" } else { "\r\n" };
+            if depth < 4 && rng.next(3) == 0 {
+                let kind = match rng.next(4) {
+                    0 => "mixed",
+                    1 => "alternative",
+                    2 => "digest",
+                    _ => "related",
+                };
+                let boundary = format!("q{next_boundary:04}");
+                *next_boundary += 1;
+                write!(
+                    out,
+                    "Content-Type: multipart/{kind}; boundary=\"{boundary}\"{eol}{eol}"
+                )
+                .expect("write to a String");
+                if rng.next(2) == 0 {
+                    write!(out, "preamble{eol}").expect("write to a String");
+                }
+                for _ in 0..=rng.next(3) {
+                    write!(out, "--{boundary}{eol}").expect("write to a String");
+                    part(rng, depth + 1, next_boundary, out);
+                    out.push_str(eol);
+                }
+                if rng.next(4) != 0 {
+                    write!(out, "--{boundary}--{eol}").expect("write to a String");
+                }
+            } else {
+                let headers: &[&str] = match rng.next(5) {
+                    0 => &["Content-Type: text/plain"],
+                    1 => &["Content-Type: text/html"],
+                    2 => &["Content-Type: application/octet-stream"],
+                    3 => &[
+                        "Content-Type: text/plain",
+                        "Content-Transfer-Encoding: base64",
+                    ],
+                    _ => &[],
+                };
+                for header in headers {
+                    out.push_str(header);
+                    out.push_str(eol);
+                }
+                out.push_str(eol);
+                write!(out, "leaf {}", rng.next(1000)).expect("write to a String");
+            }
+        }
+
+        let mut compared_multipart = 0;
+        for seed in 0..500_u64 {
+            let mut rng = Lcg(seed);
+            let mut raw = String::new();
+            part(&mut rng, 0, &mut 0, &mut raw);
+            compared_multipart += usize::from(raw.contains("multipart/"));
+            assert_eq!(
+                extract_text_body(raw.as_bytes()),
+                reference_text_body(raw.as_bytes()),
+                "seed {seed}: {raw:?}"
+            );
+        }
+        assert!(
+            compared_multipart > 50,
+            "only {compared_multipart} of 500 generated messages were multipart"
+        );
+    }
+
+    #[test]
+    fn extract_text_body_walks_a_message_at_the_depth_limit() {
+        let raw = nested_message(MAX_MIME_DEPTH);
+        assert_eq!(extract_text_body(&raw).trim(), "deepest");
     }
 
     #[test]

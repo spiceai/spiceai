@@ -65,6 +65,14 @@ pub fn validate_sql_query_operations(
         LogicalPlan::Ddl(ddl) => {
             validate_ddl_operation(ddl, df)
         }
+        // DDL the planner builds as an extension node is authorized like any other DDL.
+        LogicalPlan::Extension(extension) => extension
+            .node
+            .as_any()
+            .downcast_ref::<datafusion_ddl::DdlExtensionNode>()
+            .map_or(Ok(TreeNodeRecursion::Continue), |ddl| {
+                validate_ddl_extension_operation(ddl, df)
+            }),
         // Data Manipulation Language (DML): Insert / Update / Delete
         LogicalPlan::Dml(dml) => {
             df.refuse_read_replica_write(&dml.table_name)
@@ -224,11 +232,7 @@ fn validate_ddl_operation(
         if df.is_catalog_ddl_enabled(&catalog) {
             return Ok(TreeNodeRecursion::Continue);
         }
-        return plan_err!(
-            "DDL operation '{}' is not allowed on catalog '{}'. Verify the catalog is configured with 'access: read_write_create' and try again.",
-            ddl.name(),
-            catalog
-        );
+        return Err(ddl_not_allowed_on_catalog(ddl.name(), &catalog));
     }
 
     // No catalog specified — check if the default catalog is DDL-enabled
@@ -241,6 +245,28 @@ fn validate_ddl_operation(
         "DDL operation '{}' is not allowed. DDL operations are only supported on catalogs configured with 'access: read_write_create'.",
         ddl.name()
     )
+}
+
+/// Validates DDL that Spice's planner builds as a [`datafusion_ddl::DdlExtensionNode`]
+/// (such as `CREATE TABLE ... LIKE`), which names its catalog explicitly. Like any other
+/// DDL, it is only allowed on catalogs with `access: read_write_create`.
+fn validate_ddl_extension_operation(
+    ddl: &datafusion_ddl::DdlExtensionNode,
+    df: &Arc<DataFusion>,
+) -> Result<TreeNodeRecursion, DataFusionError> {
+    let catalog = ddl.op.catalog_name();
+    if df.is_catalog_ddl_enabled(catalog) {
+        Ok(TreeNodeRecursion::Continue)
+    } else {
+        Err(ddl_not_allowed_on_catalog(ddl.op.kind_label(), catalog))
+    }
+}
+
+/// The error for DDL on a catalog that is not configured with `access: read_write_create`.
+pub(super) fn ddl_not_allowed_on_catalog(operation: &str, catalog: &str) -> DataFusionError {
+    DataFusionError::Plan(format!(
+        "DDL operation '{operation}' is not allowed on catalog '{catalog}'. Verify the catalog is configured with 'access: read_write_create' and try again."
+    ))
 }
 
 /// Strict read-only validator.

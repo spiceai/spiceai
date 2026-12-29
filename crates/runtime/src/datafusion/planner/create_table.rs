@@ -237,6 +237,30 @@ pub(super) async fn plan_create_table_like(
         CreateTableLikeKind::Parenthesized(like) | CreateTableLikeKind::Plain(like) => like,
     };
 
+    // Resolve the target table reference.
+    let target_name = create_table.name.to_string();
+    let target_table_ref = TableReference::parse_str(&target_name);
+    let target_catalog_name = target_table_ref
+        .catalog()
+        .unwrap_or(SPICE_DEFAULT_CATALOG)
+        .to_string();
+    let target_schema_name = target_table_ref
+        .schema()
+        .unwrap_or(SPICE_DEFAULT_SCHEMA)
+        .to_string();
+    let target_table_name = target_table_ref.table().to_string();
+
+    // The new table is created like any other, so its catalog needs `access:
+    // read_write_create`. Refuse before reading anything about the source table.
+    if !datafusion_ddl::is_ddl_enabled(&planner_ctx.ddl_enabled_catalogs, &target_catalog_name) {
+        return Err(
+            crate::datafusion::sql_validator::ddl_not_allowed_on_catalog(
+                "CreateTable",
+                &target_catalog_name,
+            ),
+        );
+    }
+
     let source_name = like.name.to_string();
     let source_table_ref = TableReference::parse_str(&source_name);
     let source_catalog_name = source_table_ref
@@ -363,19 +387,6 @@ pub(super) async fn plan_create_table_like(
             }
         }
     }
-
-    // Resolve the target table reference.
-    let target_name = create_table.name.to_string();
-    let target_table_ref = TableReference::parse_str(&target_name);
-    let target_catalog_name = target_table_ref
-        .catalog()
-        .unwrap_or(SPICE_DEFAULT_CATALOG)
-        .to_string();
-    let target_schema_name = target_table_ref
-        .schema()
-        .unwrap_or(SPICE_DEFAULT_SCHEMA)
-        .to_string();
-    let target_table_name = target_table_ref.table().to_string();
 
     // Validate the target catalog is also Cayenne-backed.
     let target_catalog = catalog_list.catalog(&target_catalog_name).ok_or_else(|| {

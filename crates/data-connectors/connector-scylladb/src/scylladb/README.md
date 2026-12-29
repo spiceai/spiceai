@@ -106,7 +106,7 @@ The connector is implemented across three crates:
 | `scylladb_user`       | Username for authentication.                                       | No       | -             |
 | `scylladb_pass`       | Password for authentication (marked as secret).                    | No       | -             |
 | `scylladb_datacenter` | Preferred datacenter for connection routing.                       | No       | -             |
-| `scylladb_ssl`        | Enable SSL/TLS for connections.                                    | No       | `false`       |
+| `scylladb_ssl`        | TLS is not supported; `true` fails the dataset instead of connecting in plaintext. | No | `false` |
 | `connection_timeout`  | Connection timeout in milliseconds.                                | No       | `10000` (10s) |
 
 ### Environment Variables
@@ -496,7 +496,7 @@ datasets:
 
 ### Connector Limitations
 
-- **SSL not fully implemented**: The `scylladb_ssl` parameter is defined but SSL configuration is not fully wired
+- **No TLS**: Connections use plaintext CQL. `scylladb_ssl: true` fails the dataset with a configuration error rather than connecting without TLS
 - **No write support**: The connector is read-only; INSERT/UPDATE/DELETE not supported
 - **Decimal precision**: Fixed at precision=38, scale=2; may not suit all use cases
 - **Collection types**: Lists, sets, and maps are converted to string representation

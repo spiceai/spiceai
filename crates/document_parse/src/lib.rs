@@ -27,10 +27,13 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+#[cfg(test)]
+mod allocation;
 mod archive;
 mod docx;
 mod pdf;
 mod pdfium;
+mod pdfium_encryption;
 mod pptx;
 mod xlsx;
 pub use docx::DocxParser;
@@ -64,6 +67,19 @@ pub enum Error {
         format: DocumentType,
         reason: String,
     },
+
+    #[snafu(display(
+        "Failed to parse {format} document: the memory it needs while it is parsed is more than the memory limit allows. Cause: {source}"
+    ))]
+    MemoryLimit {
+        format: DocumentType,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
+    #[snafu(display(
+        "Failed to parse PDF document: the PDF is encrypted. This includes encrypted PDFs that open without a password. Save an unencrypted copy of the PDF and try again."
+    ))]
+    PdfEncrypted,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -133,13 +149,148 @@ pub trait DocumentParserFactory: Send + Sync {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// Where a parse charges memory before it allocates it, so a caller can hold parsing to a
+/// budget, such as a query's memory pool, and refuse a document before the memory is
+/// allocated rather than after.
+///
+/// A parse releases what it charged for memory it frees before it returns. The caller
+/// releases the rest once it no longer holds the parsed document; that charge covers the
+/// document and the text taken from it.
+pub trait ParseMemory: Send + Sync {
+    /// Charge `bytes` more, or fail without charging them when the budget cannot hold them.
+    fn try_grow(
+        &self,
+        bytes: usize,
+    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Release `bytes` this parse charged and has freed.
+    fn shrink(&self, bytes: usize);
+}
+
+/// No budget beyond the per-document limits: every charge is accepted.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnboundedParseMemory;
+
+impl ParseMemory for UnboundedParseMemory {
+    fn try_grow(
+        &self,
+        _bytes: usize,
+    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(())
+    }
+
+    fn shrink(&self, _bytes: usize) {}
+}
+
+/// Charges the memory a parse is about to allocate to its [`ParseMemory`].
+#[derive(Clone)]
+pub(crate) struct Charge {
+    memory: Arc<dyn ParseMemory>,
+    format: DocumentType,
+}
+
+impl Charge {
+    pub(crate) fn new(memory: Arc<dyn ParseMemory>, format: DocumentType) -> Self {
+        Self { memory, format }
+    }
+
+    /// A charge with no budget beyond the per-document limits.
+    #[cfg(test)]
+    pub(crate) fn unbounded(format: DocumentType) -> Self {
+        Self::new(Arc::new(UnboundedParseMemory), format)
+    }
+
+    /// Charge `bytes` before they are allocated, failing with [`Error::MemoryLimit`] when
+    /// the budget cannot hold them.
+    pub(crate) fn grow(&self, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        self.memory
+            .try_grow(bytes)
+            .map_err(|source| Error::MemoryLimit {
+                format: self.format,
+                source,
+            })
+    }
+
+    /// Release `bytes` charged with [`Charge::grow`] once their memory is freed.
+    pub(crate) fn release(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.memory
+            .shrink(usize::try_from(bytes).unwrap_or(usize::MAX));
+    }
+
+    /// Charge `bytes` for memory held only while the returned guard lives.
+    pub(crate) fn hold(&self, bytes: u64) -> Result<Held<'_>> {
+        self.grow(bytes)?;
+        Ok(Held {
+            charge: self,
+            bytes,
+        })
+    }
+}
+
+/// A charge released when it is dropped, for memory freed by then.
+pub(crate) struct Held<'a> {
+    charge: &'a Charge,
+    bytes: u64,
+}
+
+impl Held<'_> {
+    /// Charge `bytes` more before they are allocated, released with the rest.
+    pub(crate) fn grow(&mut self, bytes: u64) -> Result<()> {
+        self.charge.grow(bytes)?;
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.charge.release(self.bytes);
+    }
+}
+
+/// The memory a third-party reader (`docx-rs`, `calamine`, `PDFium`) may hold for each
+/// byte of the decompressed input it is handed: its own copies of the input, the
+/// document tree it builds, and the text rendered from it. These readers allocate
+/// outside this crate's control, so their memory is charged from the size of their
+/// input before they run.
+pub(crate) const READER_BYTES_PER_INPUT_BYTE: u64 = 8;
+
 #[async_trait]
 pub trait DocumentParser: Send + Sync {
-    async fn parse(&self, raw: &Bytes) -> Result<Arc<dyn Document>>;
+    /// Parse `raw` with no memory budget beyond the per-document limits.
+    async fn parse(&self, raw: &Bytes) -> Result<Arc<dyn Document>> {
+        self.parse_within(raw, Arc::new(UnboundedParseMemory)).await
+    }
+
+    /// Parse `raw`, charging `memory` before each large allocation the parse makes,
+    /// including those of the third-party reader it uses. A document whose parse
+    /// `memory` cannot hold fails with [`Error::MemoryLimit`] before that memory is
+    /// allocated. The charge covers the returned document and the text taken from it,
+    /// so the caller keeps it until it no longer holds either.
+    async fn parse_within(
+        &self,
+        raw: &Bytes,
+        memory: Arc<dyn ParseMemory>,
+    ) -> Result<Arc<dyn Document>>;
 }
 
 pub trait Document {
     fn as_flat_utf8(&self) -> Result<String>;
+
+    /// The document's text, consuming the document. A document that already
+    /// holds its text as one `String` returns it without copying when this is
+    /// the last reference, so a large text is never held twice at once.
+    fn into_flat_utf8(self: Arc<Self>) -> Result<String> {
+        self.as_flat_utf8()
+    }
+
     fn type_(&self) -> DocumentType;
 }
 

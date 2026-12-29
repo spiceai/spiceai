@@ -20,7 +20,7 @@ limitations under the License.
 //! - Local file system paths
 //! - Spicerack.org (spicepod registry)
 
-mod install_dir;
+pub(crate) mod install_dir;
 mod local_file;
 mod spicerack;
 
@@ -97,9 +97,29 @@ pub enum Error {
 
     /// The install directory, or a directory inside it, is a symbolic link
     #[snafu(display(
-        "Failed to install Spicepod '{pod}' from spicerack.org: '{path}' is a symbolic link, so the package would be written outside the Spicepod directory and nothing was installed. Replace the link with a directory, or remove it, and run `spice add` again. See: https://spiceai.org/docs/cli/reference/add"
+        "Failed to install Spicepod '{pod}' from {origin}: '{path}' is a symbolic link, so the package would be written outside the Spicepod directory and nothing was installed. Replace the link with a directory, or remove it, and run `spice add` again. See: https://spiceai.org/docs/cli/reference/add"
     ))]
-    LinkedInstallPath { pod: String, path: String },
+    LinkedInstallPath {
+        pod: String,
+        /// `spicerack.org`, or the quoted local directory the Spicepod is copied from.
+        origin: String,
+        path: String,
+    },
+
+    /// A local Spicepod holds a symbolic link, or something that is neither a
+    /// regular file nor a directory. Copying it would read whatever it stands
+    /// for, which may be outside the Spicepod directory or never end.
+    #[snafu(display(
+        "Failed to install Spicepod '{pod}' from {origin}: '{path}' is {kind}, so it was not copied and nothing was installed. A local Spicepod may hold only regular files and directories; replace it with a copy of the file or directory it stands for, or remove it, and run `spice add` again. See: https://spiceai.org/docs/cli/reference/add"
+    ))]
+    UnsupportedLocalEntry {
+        pod: String,
+        /// The quoted local directory the Spicepod is copied from.
+        origin: String,
+        /// The entry, relative to that directory.
+        path: String,
+        kind: &'static str,
+    },
 
     /// The registry's archive names a file outside the Spicepod directory. The
     /// published package itself is malformed, so retrying cannot help.

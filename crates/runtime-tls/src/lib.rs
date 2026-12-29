@@ -33,7 +33,8 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use x509_certificate::X509Certificate;
 
 pub use reload::{
-    CertWatcher, ClientTrustPaths, ClientTrustPem, ReloadError, ReloadScope, ReloadableServerCerts,
+    CertWatcher, ClientTrustAnchors, ClientTrustPaths, ClientTrustPem, ReloadError, ReloadScope,
+    ReloadableServerCerts,
 };
 
 /// How long a client has to complete the TLS handshake on any listener.
@@ -497,6 +498,14 @@ fn configure_alpn(config: &mut ServerConfig) {
 }
 
 impl TlsConfig {
+    /// The CA certificates client certificates are verified against,
+    /// following CA-file reloads. `None` when client-cert authentication
+    /// is not configured.
+    #[must_use]
+    pub fn client_trust_anchors(&self) -> Option<ClientTrustAnchors> {
+        self.resolver.client_trust_anchors()
+    }
+
     /// Subject CN of the currently-loaded leaf cert, for the startup log
     /// line. Reads the live (post-reload) chain.
     #[must_use]

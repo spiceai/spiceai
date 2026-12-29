@@ -24,12 +24,11 @@ limitations under the License.
 //! this crate, not the entire runtime.
 
 use async_trait::async_trait;
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
 use data_components::oracle::OracleTableProvider;
 use data_components::oracle::connection::{
     OracleConnectionParams, OracleConnectionPool, OracleDirectConnectionParamsBuilder,
 };
+use data_components::oracle::wallet;
 use data_connector_api::ConnectorContext;
 use data_connector_api::{
     ConnectorComponent, ConnectorParams, DataConnector, DataConnectorFactory, DataConnectorResult,
@@ -37,22 +36,13 @@ use data_connector_api::{
 use datafusion::datasource::TableProvider;
 use runtime_component::dataset::DatasetSpec;
 use runtime_parameters::{ParameterSpec, Parameters};
-use snafu::{ResultExt, Snafu};
+use snafu::{IntoError, ResultExt, Snafu};
 use std::any::Any;
-use std::fs;
 use std::future::Future;
-use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 const DEFAULT_WALLET_PATH: &str = ".oracle";
-
-// Ensures that the wallet certificate is only saved once, even if multiple datasets
-// attempt to initialize concurrently. This avoids race conditions when writing the
-// cwallet.sso file and ensures the Oracle OCI client is initialized with a valid wallet.
-// Stores the result of the first initialization attempt (success or error message) to
-// prevent repeated retries on failure.
-static WALLET_INIT: OnceLock<Mutex<Option<Result<(), String>>>> = OnceLock::new();
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -60,16 +50,6 @@ pub enum Error {
         "Missing required parameter: '{parameter}'. Specify a value. For details, visit: https://spiceai.org/docs/components/data-connectors/oracle"
     ))]
     MissingParameter { parameter: String },
-
-    #[snafu(display(
-        "Failed to initialize Oracle wallet: A previous initialization failed and the lock is poisoned. Restart the application."
-    ))]
-    WalletInitializationLockPoisoned,
-
-    #[snafu(display(
-        "Failed to initialize Oracle wallet: A previous initialization attempt failed: {message}"
-    ))]
-    WalletInitializationPreviouslyFailed { message: String },
 
     #[snafu(display(
         "Failed to connect to the Oracle Server. Verify your connection configuration, and try again. {source}"
@@ -177,7 +157,7 @@ impl Oracle {
         // If wallet certificate is provided, decode it and save it to the specified or default wallet path
         if let Some(wallet_sso_cert) = params.get("wallet_sso_cert").expose().ok() {
             let wallet_path = wallet_path_opt.unwrap_or(DEFAULT_WALLET_PATH);
-            Self::save_wallet_cert_once(wallet_sso_cert, wallet_path)?;
+            Self::save_wallet_cert(wallet_sso_cert, wallet_path)?;
             // Set the wallet path to the one provided or default
             wallet_path_opt = Some(wallet_path);
         }
@@ -191,64 +171,32 @@ impl Oracle {
         })
     }
 
-    /// Writes the decoded `cwallet.sso` certificate to the specified wallet path.
-    /// Ensures safe, single initialization across concurrent dataset connections by guarding
-    /// against race conditions using `WALLET_INIT`. If multiple datasets attempt to initialize
-    /// the wallet concurrently, only the first call will perform the write and initialization;
-    /// subsequent calls will return the cached result (success or error).
+    /// Writes the decoded `cwallet.sso` certificate to the wallet path. Every
+    /// dataset writes its own: one dataset's invalid certificate never fails
+    /// another, and a corrected certificate is written on the next load.
     ///
     /// # Errors
     ///
-    /// Returns an error if the wallet directory cannot be created, the certificate cannot be
-    /// decoded from base64, or the certificate file cannot be written.
-    pub fn save_wallet_cert_once(cert_base64_str: &str, wallet_path: &str) -> Result<()> {
-        let mutex = WALLET_INIT.get_or_init(|| Mutex::new(None));
-        let mut guard = mutex
-            .lock()
-            .map_err(|_| Error::WalletInitializationLockPoisoned)?;
+    /// Returns an error if the certificate cannot be decoded from base64, or
+    /// the wallet directory or certificate file cannot be written.
+    pub fn save_wallet_cert(cert_base64_str: &str, wallet_path: &str) -> Result<()> {
+        wallet::write_wallet_certificate(cert_base64_str, wallet_path).map_err(Error::from)
+    }
+}
 
-        match &*guard {
-            Some(Ok(())) => Ok(()),
-            Some(Err(cached_error)) => Err(Error::WalletInitializationPreviouslyFailed {
-                message: cached_error.clone(),
-            }),
-            None => {
-                let result = Self::save_wallet_cert(cert_base64_str, wallet_path);
-                match &result {
-                    Ok(()) => *guard = Some(Ok(())),
-                    Err(e) => *guard = Some(Err(e.to_string())),
-                }
-                result
+impl From<wallet::Error> for Error {
+    fn from(error: wallet::Error) -> Self {
+        match error {
+            wallet::Error::DecodeCertificate { source } => {
+                FailedToDecodeWalletCertSnafu.into_error(source)
+            }
+            wallet::Error::CreateDirectory { path, source } => {
+                FailedToCreateWalletDirectorySnafu { path }.into_error(source)
+            }
+            wallet::Error::WriteFile { path, source } => {
+                FailedToWriteWalletFileSnafu { path }.into_error(source)
             }
         }
-    }
-
-    /// Save base64-encoded wallet certificate as cwallet.sso file
-    fn save_wallet_cert(cert_base64_str: &str, wallet_path: &str) -> Result<()> {
-        let wallet_dir = Path::new(wallet_path);
-
-        // Create wallet directory if it doesn't exist
-        if !wallet_dir.exists() {
-            fs::create_dir_all(wallet_dir).context(FailedToCreateWalletDirectorySnafu {
-                path: wallet_path.to_string(),
-            })?;
-        }
-
-        let cert_data = BASE64_STANDARD
-            .decode(cert_base64_str)
-            .context(FailedToDecodeWalletCertSnafu)?;
-
-        let wallet_file_path = wallet_dir.join("cwallet.sso");
-        fs::write(&wallet_file_path, cert_data).context(FailedToWriteWalletFileSnafu {
-            path: wallet_file_path.to_string_lossy().to_string(),
-        })?;
-
-        tracing::debug!(
-            "Wallet certificate saved at: {}",
-            wallet_file_path.to_string_lossy()
-        );
-
-        Ok(())
     }
 }
 

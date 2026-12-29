@@ -18,8 +18,12 @@ use async_trait::async_trait;
 use globset::GlobSet;
 use sha2::{Digest, Sha256};
 use snafu::{ResultExt, Snafu, ensure};
+use std::collections::HashSet;
+use std::ffi::CStr;
 use std::fmt::Write as _;
+use std::hash::{BuildHasher, RandomState};
 use std::process::Command;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use std::{path::Path, sync::Arc};
@@ -56,8 +60,8 @@ use datafusion::{
     },
 };
 use git2::{
-    Cred, CredentialType, FetchOptions, Oid, RemoteCallbacks, Repository, TreeWalkResult,
-    build::RepoBuilder,
+    ConfigLevel, Cred, CredentialType, FetchOptions, Oid, RemoteCallbacks, Repository,
+    TreeWalkResult,
 };
 use std::path::PathBuf;
 use tokio::{sync::Semaphore, task};
@@ -90,6 +94,14 @@ pub enum Error {
     CacheHoldsAnotherRepository {
         cache_path: String,
         cached_url: String,
+        repo_url: String,
+    },
+
+    #[snafu(display(
+        "The `cache_path` directory '{cache_path}' holds a Git repository with no `origin` remote, so it cannot be used as the clone of {repo_url}. Set `cache_path` to a directory of its own for this repository, or delete '{cache_path}' to clone again. See https://spiceai.org/docs/components/data-connectors/git"
+    ))]
+    CacheHoldsUnknownRepository {
+        cache_path: String,
         repo_url: String,
     },
 
@@ -846,6 +858,11 @@ impl GitClient {
         resilience: GitResilienceConfig,
     ) -> Result<Self> {
         Self::validate_repo_url(repo_url)?;
+        if let Some(reference) = reference
+            && !is_valid_reference(reference)
+        {
+            return Err(unresolved_reference(reference));
+        }
 
         let cache_path = cache_path.unwrap_or_else(|| {
             std::env::temp_dir()
@@ -948,6 +965,14 @@ impl GitClient {
         options
     }
 
+    /// The options of a fetch of one reference. Tags are not followed: they
+    /// would add refs and objects outside the requested history.
+    fn fetch_options_without_tags(credentials: &GitCredentials) -> FetchOptions<'static> {
+        let mut options = Self::fetch_options(Self::remote_callbacks(credentials), credentials);
+        options.download_tags(git2::AutotagOption::None);
+        options
+    }
+
     fn resolve_credentials(
         credentials: &GitCredentials,
         username_from_url: Option<&str>,
@@ -1044,11 +1069,12 @@ impl GitClient {
         }
     }
 
-    /// Clone or open the repository, ensuring it's up to date. Applies the
-    /// configured retry/backoff policy around transient network errors and
-    /// latches the connector into a disabled state if a permanent error is
-    /// observed (e.g. 401 Unauthorized).
-    async fn get_repository(&self) -> Result<Repository> {
+    /// Open (or create) the cache repository, bring the configured reference
+    /// up to date, and return the repository with the commit it resolves to.
+    /// Applies the configured retry/backoff policy around transient network
+    /// errors and latches the connector into a disabled state if a permanent
+    /// error is observed (e.g. 401 Unauthorized).
+    async fn get_repository(&self) -> Result<(Repository, Oid)> {
         if self.resilience.disabled.load(Ordering::SeqCst) {
             return Err(Error::ConnectorDisabled);
         }
@@ -1074,11 +1100,14 @@ impl GitClient {
         self.get_repository_inner().await
     }
 
-    async fn get_repository_inner(&self) -> Result<Repository> {
+    async fn get_repository_inner(&self) -> Result<(Repository, Oid)> {
         let mut attempt: u32 = 0;
         loop {
             match self.try_get_repository().await {
-                Ok(repo) => return Ok(repo),
+                Ok(fetched) => return Ok(fetched),
+                // A reference the remote does not have, or one no fetch can
+                // name, fails the same way on every attempt.
+                Err(err @ Error::InvalidConfiguration { .. }) => return Err(err),
                 Err(err) => {
                     let is_permanent = matches!(&err, Error::AuthenticationFailed { .. })
                         || matches!(&err, Error::GitError { source } if Self::is_permanent_error(source));
@@ -1095,8 +1124,12 @@ impl GitClient {
                     }
 
                     // The directory's contents do not change between attempts.
-                    let retryable =
-                        !is_permanent && !matches!(&err, Error::CacheHoldsAnotherRepository { .. });
+                    let retryable = !is_permanent
+                        && !matches!(
+                            &err,
+                            Error::CacheHoldsAnotherRepository { .. }
+                                | Error::CacheHoldsUnknownRepository { .. }
+                        );
                     if !retryable || attempt >= self.resilience.max_retries {
                         return Err(err);
                     }
@@ -1116,7 +1149,7 @@ impl GitClient {
         }
     }
 
-    async fn try_get_repository(&self) -> Result<Repository> {
+    async fn try_get_repository(&self) -> Result<(Repository, Oid)> {
         // The caller holds the per-cache-path mutex, so mutations of the shared
         // on-disk cache never interleave.
         let repo_url = self.repo_url.clone();
@@ -1124,69 +1157,11 @@ impl GitClient {
         let credentials = self.credentials.clone();
         let enable_lfs = self.enable_lfs;
         let reference = self.reference.clone();
-        let reference_for_task = reference.clone();
 
-        let repo = task::spawn_blocking(move || -> Result<Repository> {
-            let make_callbacks = || {
-                let mut callbacks = RemoteCallbacks::new();
-                let creds = credentials.clone();
-                let mut offered_to = None;
-                callbacks.credentials(move |url, username_from_url, allowed_types| {
-                    let cred = Self::resolve_credentials(&creds, username_from_url, allowed_types)?;
-                    if let Some(server) = http_server(url)
-                        && offered_to.replace(server.to_string()).as_deref() == Some(server)
-                    {
-                        return Err(rejected_credentials());
-                    }
-                    Ok(cred)
-                });
-                // Intentionally no `certificate_check` override: libgit2's
-                // default verification is used, which validates TLS
-                // certificates for HTTPS remotes.
-                callbacks
-            };
-
-            let repo = if holds_files(&cache_path).context(IoSnafu)? {
-                tracing::debug!("Opening existing repository at {}", cache_path.display());
-                let repo = Repository::open(&cache_path)
-                    .map_err(|source| classify_remote_error(source, &repo_url))?;
-                adopt_clone(&repo, &cache_path, &repo_url)?;
-
-                // Fetch latest changes
-                {
-                    let mut fetch_options = Self::fetch_options(make_callbacks(), &credentials);
-                    // libgit2 follows tags by itself unless told not to, and then never replaces a
-                    // tag the clone has, so a tag moved on the remote would keep its old commit.
-                    fetch_options.download_tags(git2::AutotagOption::None);
-                    let mut remote = repo.find_remote("origin").context(GitSnafu)?;
-                    remote
-                        .fetch(
-                            &[
-                                "+refs/heads/*:refs/remotes/origin/*",
-                                "+refs/tags/*:refs/tags/*",
-                            ],
-                            Some(&mut fetch_options),
-                            None,
-                        )
-                        .map_err(|source| classify_remote_error(source, &repo_url))?;
-                }
-
-                repo
-            } else {
-                tracing::info!(
-                    "Cloning repository {} to {}",
-                    sanitize_repo_url(&repo_url),
-                    cache_path.display()
-                );
-                std::fs::create_dir_all(&cache_path).context(IoSnafu)?;
-                let fetch_options = Self::fetch_options(make_callbacks(), &credentials);
-
-                let mut builder = RepoBuilder::new();
-                builder.fetch_options(fetch_options);
-                builder
-                    .clone(&repo_url, &cache_path)
-                    .map_err(|source| classify_remote_error(source, &repo_url))?
-            };
+        let (repo, commit_oid) = task::spawn_blocking(move || -> Result<(Repository, Oid)> {
+            let repo = Self::open_or_init_cache(&cache_path, &repo_url)?;
+            let commit_oid =
+                Self::fetch_reference(&repo, reference.as_deref(), &repo_url, &credentials)?;
 
             // When LFS is enabled we read file content from the working tree.
             // That requires the working tree to reflect the requested
@@ -1194,8 +1169,6 @@ impl GitClient {
             // concurrent queries against different refs sharing the same
             // cache) would surface whatever happens to be checked out.
             if enable_lfs {
-                let commit_oid =
-                    Self::resolve_reference_blocking(&repo, reference_for_task.as_deref())?;
                 let commit = repo.find_commit(commit_oid).context(GitSnafu)?;
                 let object = commit.as_object().clone();
                 let mut checkout = git2::build::CheckoutBuilder::new();
@@ -1205,7 +1178,7 @@ impl GitClient {
                 repo.set_head_detached(commit_oid).context(GitSnafu)?;
             }
 
-            Ok(repo)
+            Ok((repo, commit_oid))
         })
         .await
         .context(SpawnBlockingSnafu)??;
@@ -1213,14 +1186,298 @@ impl GitClient {
         if enable_lfs {
             run_git_lfs(
                 &self.cache_path,
-                reference.as_deref(),
+                commit_oid,
                 &self.repo_url,
                 &self.credentials,
             )
             .await?;
         }
 
+        Ok((repo, commit_oid))
+    }
+
+    /// Open the cache repository, or create an empty one with no objects. The
+    /// repository's history arrives only through [`Self::fetch_reference`], so
+    /// the cache never holds branches or tags other than the one configured.
+    fn open_or_init_cache(cache_path: &Path, repo_url: &str) -> Result<Repository> {
+        if holds_files(cache_path).context(IoSnafu)? {
+            tracing::debug!("Opening existing repository at {}", cache_path.display());
+            let repo = Repository::open(cache_path)
+                .map_err(|source| classify_remote_error(source, repo_url))?;
+            // A commit named by its id is read from the cache without a fetch, so the
+            // cache is checked here, before anything is read from it.
+            adopt_clone(&repo, cache_path, repo_url)?;
+            return Ok(repo);
+        }
+        tracing::info!(
+            "Cloning repository {} to {}",
+            sanitize_repo_url(repo_url),
+            cache_path.display()
+        );
+        std::fs::create_dir_all(cache_path).context(IoSnafu)?;
+        let repo = Repository::init(cache_path).context(GitSnafu)?;
+        // Name the remote before the first fetch, so a cache whose first fetch fails is
+        // still recognized as this repository's when it is opened again.
+        repo.remote("origin", repo_url).context(GitSnafu)?;
         Ok(repo)
+    }
+
+    /// Download the history of the configured reference, and nothing else,
+    /// and return the commit it names.
+    ///
+    /// A branch or tag name (or the remote's default branch, when none is
+    /// configured) is fetched by that one name. A short name is looked up as a
+    /// branch first and then as a tag. Fetching every branch and tag would
+    /// download objects no query reads, which anyone able to push to the
+    /// repository can make arbitrarily large.
+    ///
+    /// A full commit SHA needs no download once the commit is cached, since its
+    /// history cannot change. Otherwise it is fetched as a branch or a tag that
+    /// the remote lists at that commit, or else by id. A server that does not
+    /// serve commits by id gets one fetch of its default branch, and the
+    /// commit must be on it.
+    ///
+    /// Each fetch writes to a reference of its own while [`FETCHED_REF`] keeps the
+    /// commit the previous fetch resolved, so the negotiation tells the server
+    /// which history the cache already has and only new objects are sent.
+    fn fetch_reference(
+        repo: &Repository,
+        reference: Option<&str>,
+        repo_url: &str,
+        credentials: &GitCredentials,
+    ) -> Result<Oid> {
+        if let Some(commit_oid) = reference.and_then(commit_id_reference) {
+            return Self::fetch_commit(repo, commit_oid, repo_url, credentials);
+        }
+
+        let name = reference.unwrap_or("HEAD");
+        let candidates = reference_candidates(name).ok_or_else(|| unresolved_reference(name))?;
+        let mut remote = Self::origin_remote(repo, repo_url)?;
+        for source in &candidates {
+            if let Some(fetched) =
+                Self::fetch_into_incoming(repo, &mut remote, source, repo_url, credentials)?
+            {
+                let commit_oid = repo
+                    .find_object(fetched, None)
+                    .and_then(|object| object.peel_to_commit())
+                    .map(|commit| commit.id())
+                    .map_err(|_| unresolved_reference(name))?;
+                Self::record_fetched(repo, commit_oid)?;
+                return Ok(commit_oid);
+            }
+        }
+        Err(unresolved_reference(name))
+    }
+
+    /// Bring the commit a full SHA names into the cache; see
+    /// [`Self::fetch_reference`].
+    fn fetch_commit(
+        repo: &Repository,
+        commit_oid: Oid,
+        repo_url: &str,
+        credentials: &GitCredentials,
+    ) -> Result<Oid> {
+        // Declared before `remote`, which is dropped first: the connection that
+        // `advertised` leaves open points at these options' callbacks.
+        let mut listing_options = Self::fetch_options_without_tags(credentials);
+        // A remote for the URL of `origin` with no fetch refspec of its own.
+        // Through `origin`, a fetch of a branch also writes
+        // `refs/remotes/origin/<branch>`, and fails when the cache holds a
+        // reference under or above that name.
+        let mut remote = repo.remote_anonymous(repo_url).context(GitSnafu)?;
+        let by_id = commit_oid.to_string();
+        let advertised = Self::advertised(&mut remote, &mut listing_options, repo_url)?;
+        // Reuse the object only after the current credentials open the remote.
+        if repo.find_commit(commit_oid).is_ok() {
+            return Ok(commit_oid);
+        }
+        // A branch or a tag at the commit is fetched by its name, which every
+        // server serves. Otherwise the commit is fetched by its id.
+        let source = reference_at(&advertised, commit_oid)
+            .or_else(|| unshadowed_commit_id(&by_id, &advertised));
+        let served = match &source {
+            Some(source) => {
+                match Self::fetch_into_incoming(repo, &mut remote, source, repo_url, credentials) {
+                    Ok(fetched) if fetched == Some(commit_oid) => true,
+                    // A fetch that brings another object brought a reference
+                    // in place of the commit.
+                    Ok(_) => return Err(unresolved_reference(&by_id)),
+                    Err(Error::GitError { source }) if is_object_want_refused(&source) => {
+                        tracing::debug!(
+                            repo_url = %sanitize_repo_url(repo_url),
+                            "The Git remote does not serve commit {commit_oid} by id, so fetching its default branch to find it. {source}"
+                        );
+                        false
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            None => false,
+        };
+        if !served {
+            // Which advertised reference leads to the commit is unknown
+            // without downloading it, and fetching them all is what lets
+            // any pusher fill the cache. The default branch is the one
+            // reference a pinned commit is most likely on.
+            Self::fetch_into_incoming(repo, &mut remote, "HEAD", repo_url, credentials)?;
+            if repo.find_commit(commit_oid).is_err() {
+                return Err(Error::InvalidConfiguration {
+                    message: pinned_commit_not_fetched(commit_oid, source.is_some()),
+                });
+            }
+        }
+        let commit_oid = repo
+            .find_commit(commit_oid)
+            .map(|commit| commit.id())
+            .map_err(|_| unresolved_reference(&by_id))?;
+        Self::record_fetched(repo, commit_oid)?;
+        Ok(commit_oid)
+    }
+
+    /// The references the remote lists, each with the object it names, read on
+    /// a connection that the next fetch on `remote` uses. The connection keeps
+    /// a pointer to the callbacks of `fetch_options`, which the caller keeps
+    /// until that fetch or until `remote` is dropped.
+    ///
+    /// The connection is opened by a download whose refspec matches no
+    /// reference, which asks the remote for no objects: `Remote::connect_auth`
+    /// takes no fetch options, so it would follow a redirect that
+    /// [`Self::fetch_options`] refuses. The names are read from libgit2 as
+    /// bytes: Git allows a name that is not UTF-8, and
+    /// `git2::RemoteHead::name` panics on one.
+    fn advertised(
+        remote: &mut git2::Remote<'_>,
+        fetch_options: &mut FetchOptions<'_>,
+        repo_url: &str,
+    ) -> Result<Vec<(Vec<u8>, Oid)>> {
+        let unmatched = incoming_reference();
+        remote
+            .download(&[unmatched.as_str()], Some(fetch_options))
+            .map_err(|source| classify_remote_error(source, repo_url))?;
+
+        let mut heads: *mut *const libgit2_sys::git_remote_head = std::ptr::null_mut();
+        let mut count = 0;
+        // SAFETY: `remote` owns a live `git_remote`. On success libgit2 points
+        // `heads` at `count` entries, each with a NUL-terminated `name`, that
+        // stay valid until the remote's next network operation. The names and
+        // ids are copied before `remote` is used again.
+        unsafe {
+            let code = libgit2_sys::git_remote_ls(
+                &raw mut heads,
+                &raw mut count,
+                git2::Binding::raw(&*remote),
+            );
+            if code < 0 {
+                return Err(Error::GitError {
+                    source: git2::Error::last_error(code),
+                });
+            }
+            if heads.is_null() {
+                return Ok(Vec::new());
+            }
+            Ok(std::slice::from_raw_parts(heads, count)
+                .iter()
+                .map(|head| {
+                    (
+                        CStr::from_ptr((**head).name).to_bytes().to_vec(),
+                        git2::Binding::from_raw(&raw const (**head).oid),
+                    )
+                })
+                .collect())
+        }
+    }
+
+    /// Fetch `source` (a reference name, `HEAD` or a commit id) and return the
+    /// object it names, or `None` when the remote has no such reference.
+    ///
+    /// The fetch writes to a local reference that no other fetch uses, and
+    /// reads the object back from it. Processes that load one repository share
+    /// its default cache directory, and a query that is cancelled leaves its
+    /// fetch running, so with one reference for every fetch, a fetch could
+    /// return the object that another fetch downloaded for another reference.
+    fn fetch_into_incoming(
+        repo: &Repository,
+        remote: &mut git2::Remote<'_>,
+        source: &str,
+        repo_url: &str,
+        credentials: &GitCredentials,
+    ) -> Result<Option<Oid>> {
+        let incoming = incoming_reference();
+        let refspec = fetch_refspec(source, &incoming);
+        let fetched = Self::fetch_refspecs(remote, &[refspec.as_str()], repo_url, credentials)
+            .and_then(|()| match repo.find_reference(&incoming) {
+                Ok(reference) => Ok(reference.target()),
+                Err(err) if err.code() == git2::ErrorCode::NotFound => Ok(None),
+                Err(source) => Err(Error::GitError { source }),
+            });
+        // The downloaded objects stay in the cache without the reference, and
+        // [`FETCHED_REF`] names the commit once it is resolved.
+        let deleted = Self::delete_reference(repo, &incoming);
+        let fetched = fetched?;
+        deleted?;
+        Ok(fetched)
+    }
+
+    /// Point [`FETCHED_REF`] at the commit the last fetch resolved, so the next
+    /// negotiation offers that commit's history.
+    fn record_fetched(repo: &Repository, commit_oid: Oid) -> Result<()> {
+        repo.reference(FETCHED_REF, commit_oid, true, "fetch")
+            .context(GitSnafu)?;
+        Ok(())
+    }
+
+    fn delete_reference(repo: &Repository, name: &str) -> Result<()> {
+        match repo.find_reference(name) {
+            Ok(mut reference) => reference.delete().context(GitSnafu),
+            Err(err) if err.code() == git2::ErrorCode::NotFound => Ok(()),
+            Err(source) => Err(Error::GitError { source }),
+        }
+    }
+
+    /// The `origin` remote, created when a cache was initialized without one.
+    fn origin_remote<'repo>(
+        repo: &'repo Repository,
+        repo_url: &str,
+    ) -> Result<git2::Remote<'repo>> {
+        match repo.find_remote("origin") {
+            Ok(remote) => Ok(remote),
+            Err(err) if err.code() == git2::ErrorCode::NotFound => {
+                repo.remote("origin", repo_url).context(GitSnafu)
+            }
+            Err(source) => Err(Error::GitError { source }),
+        }
+    }
+
+    /// Fetch `refspecs` from `remote`.
+    fn fetch_refspecs(
+        remote: &mut git2::Remote<'_>,
+        refspecs: &[&str],
+        repo_url: &str,
+        credentials: &GitCredentials,
+    ) -> Result<()> {
+        let mut fetch_options = Self::fetch_options_without_tags(credentials);
+        remote
+            .fetch(refspecs, Some(&mut fetch_options), None)
+            .map_err(|source| classify_remote_error(source, repo_url))
+    }
+
+    fn remote_callbacks(credentials: &GitCredentials) -> RemoteCallbacks<'static> {
+        let mut callbacks = RemoteCallbacks::new();
+        let creds = credentials.clone();
+        let mut offered_to = None;
+        callbacks.credentials(move |url, username_from_url, allowed_types| {
+            let credential = Self::resolve_credentials(&creds, username_from_url, allowed_types)?;
+            if let Some(server) = http_server(url)
+                && offered_to.replace(server.to_string()).as_deref() == Some(server)
+            {
+                return Err(rejected_credentials());
+            }
+            Ok(credential)
+        });
+        // Intentionally no `certificate_check` override: libgit2's default
+        // verification is used, which validates TLS certificates for HTTPS
+        // remotes.
+        callbacks
     }
 
     /// Fetches from the remote, and returns the commit the dataset's reference names and the number
@@ -1234,8 +1491,7 @@ impl GitClient {
     ) -> Result<(Oid, usize, Option<BooleanBuffer>)> {
         self.rate_limiter.check_rate_limit().await.ok();
         let cache_guard = cache_mutex_for(&self.cache_path).lock_owned().await;
-        let repo = self.get_repository().await?;
-        let reference = self.reference.clone();
+        let (repo, commit) = self.get_repository().await?;
         let count_only = ReadOptions {
             fetch_content: false,
             fetch_timestamps: false,
@@ -1244,7 +1500,6 @@ impl GitClient {
         let schema = Arc::clone(schema);
         task::spawn_blocking(move || {
             let _cache_guard = cache_guard;
-            let commit = Self::resolve_reference_blocking(&repo, reference.as_deref())?;
             let mut rows = 0;
             let mut selected = filter.as_ref().map(|_| BooleanBufferBuilder::new(0));
             Self::read_commit(&repo, commit, &count_only, &schema, &|| false, |batch| {
@@ -1286,8 +1541,7 @@ impl GitClient {
         // cannot interleave mutations with reads.
         let cache_guard = cache_mutex_for(&self.cache_path).lock_owned().await;
 
-        let repo = self.get_repository().await?;
-        let reference = self.reference.clone();
+        let (repo, commit) = self.get_repository().await?;
         let options = ReadOptions {
             limit,
             include,
@@ -1308,7 +1562,6 @@ impl GitClient {
         task::spawn_blocking(move || {
             // Keep the cache mutex alive until the scan finishes.
             let _cache_guard = cache_guard;
-            let commit = Self::resolve_reference_blocking(&repo, reference.as_deref())?;
             let mut batches = Vec::new();
             Self::read_commit(&repo, commit, &options, &schema, &|| false, |batch| {
                 batches.push(batch);
@@ -1565,58 +1818,6 @@ impl GitClient {
         Ok(())
     }
 
-    /// Blocking version of `resolve_reference` for use in `spawn_blocking`
-    fn resolve_reference_blocking(repo: &Repository, reference: Option<&str>) -> Result<Oid> {
-        let reference = reference.unwrap_or("HEAD");
-
-        // Try to resolve as a reference (branch or tag)
-        if let Ok(reference_obj) = repo.find_reference(reference) {
-            return reference_obj
-                .peel_to_commit()
-                .context(GitSnafu)
-                .map(|c| c.id());
-        }
-
-        // Only a full SHA names a commit. `Oid::from_str` also takes fewer digits and pads them with
-        // zeros, so it would read a tag such as `20241201` as a commit that does not exist.
-        if reference.len() == FULL_SHA_LEN
-            && let Ok(oid) = Oid::from_str(reference)
-        {
-            return Ok(oid);
-        }
-
-        // Try with refs/heads/ prefix for branches
-        let branch_ref = format!("refs/heads/{reference}");
-        if let Ok(reference_obj) = repo.find_reference(&branch_ref) {
-            return reference_obj
-                .peel_to_commit()
-                .context(GitSnafu)
-                .map(|c| c.id());
-        }
-
-        // Try with refs/tags/ prefix for tags
-        let tag_ref = format!("refs/tags/{reference}");
-        if let Ok(reference_obj) = repo.find_reference(&tag_ref) {
-            return reference_obj
-                .peel_to_commit()
-                .context(GitSnafu)
-                .map(|c| c.id());
-        }
-
-        // Try with refs/remotes/origin/ prefix for remote branches
-        let remote_ref = format!("refs/remotes/origin/{reference}");
-        if let Ok(reference_obj) = repo.find_reference(&remote_ref) {
-            return reference_obj
-                .peel_to_commit()
-                .context(GitSnafu)
-                .map(|c| c.id());
-        }
-
-        Err(Error::InvalidConfiguration {
-            message: format!("Could not resolve reference '{reference}' to a commit"),
-        })
-    }
-
     /// Get timestamps for a file by walking its commit history, until `stopped` returns `true`
     fn get_file_timestamps(
         repo: &Repository,
@@ -1848,9 +2049,32 @@ fn default_cache_dir_name(repo_url: &str) -> String {
 /// Fetches, `git lfs` included, connect to the clone's `origin`. It is set to this dataset's URL so
 /// that they never use credentials that another dataset, or an earlier configuration, put in it.
 fn adopt_clone(repo: &Repository, cache_path: &Path, repo_url: &str) -> Result<()> {
-    // Read from the configuration, because `Remote::url` applies `url.<base>.insteadOf` rewrites.
-    let config = repo.config().context(GitSnafu)?;
-    let cached_url = config.get_string("remote.origin.url").context(GitSnafu)?;
+    // Read from the clone's own configuration. `Remote::url` applies `url.<base>.insteadOf`
+    // rewrites, and the merged configuration also answers from the user's and the system's Git
+    // configuration, which say nothing about the repository this clone holds.
+    let config = repo
+        .config()
+        .and_then(|config| config.open_level(git2::ConfigLevel::Local))
+        .context(GitSnafu)?;
+    let cached_url = match config.get_string("remote.origin.url") {
+        Ok(cached_url) => cached_url,
+        Err(err) if err.code() == git2::ErrorCode::NotFound => {
+            // A clone that names no `origin` cannot be shown to be this dataset's repository,
+            // and a commit named by its id is read from it without a fetch. One that holds no
+            // objects, and no file but its own, has nothing to read: it was created, and the
+            // process stopped before its remote was named.
+            ensure!(
+                holds_no_objects(repo)? && holds_only_the_repository(repo, cache_path)?,
+                CacheHoldsUnknownRepositorySnafu {
+                    cache_path: cache_path.display().to_string(),
+                    repo_url: sanitize_repo_url(repo_url),
+                }
+            );
+            repo.remote("origin", repo_url).context(GitSnafu)?;
+            return Ok(());
+        }
+        Err(source) => return Err(Error::GitError { source }),
+    };
     ensure!(
         repository_identity(&cached_url) == repository_identity(repo_url),
         CacheHoldsAnotherRepositorySnafu {
@@ -1863,6 +2087,51 @@ fn adopt_clone(repo: &Repository, cache_path: &Path, repo_url: &str) -> Result<(
         repo.remote_set_url("origin", repo_url).context(GitSnafu)?;
     }
     Ok(())
+}
+
+/// Whether the repository's object database is empty, so that nothing can be read from it
+/// before a fetch.
+fn holds_no_objects(repo: &Repository) -> Result<bool> {
+    let mut empty = true;
+    let walked = repo.odb().context(GitSnafu)?.foreach(|_| {
+        empty = false;
+        false
+    });
+    // Ending the walk at the first object is not a failure to read the database.
+    if empty {
+        walked.context(GitSnafu)?;
+    }
+    Ok(empty)
+}
+
+/// Whether `cache_path` holds only what creating a cache leaves there: the repository in a
+/// `.git` directory of its own, with `cache_path` as the directory its files are checked out
+/// into. With LFS, file content is read from `cache_path`, so it must hold only what a checkout
+/// of this repository wrote.
+fn holds_only_the_repository(repo: &Repository, cache_path: &Path) -> Result<bool> {
+    let same_directory = |one: &Path, other: &Path| {
+        one.canonicalize()
+            .ok()
+            .zip(other.canonicalize().ok())
+            .is_some_and(|(one, other)| one == other)
+    };
+    let git_dir = cache_path.join(".git");
+    // A `.git` file, or a link, names a repository that is somewhere else.
+    let has_its_own_git_dir = std::fs::symlink_metadata(&git_dir)
+        .is_ok_and(|metadata| metadata.file_type().is_dir())
+        && same_directory(repo.path(), &git_dir);
+    let checks_out_here = repo
+        .workdir()
+        .is_some_and(|workdir| same_directory(workdir, cache_path));
+    if !has_its_own_git_dir || !checks_out_here {
+        return Ok(false);
+    }
+    for entry in std::fs::read_dir(cache_path).context(IoSnafu)? {
+        if entry.context(IoSnafu)?.file_name() != ".git" {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether something is at `cache_path` that a clone must not be written over.
@@ -1917,21 +2186,215 @@ fn classify_remote_error(err: git2::Error, repo_url: &str) -> Error {
     }
 }
 
+/// The local reference that holds the commit the last fetch resolved, under
+/// its own namespace so it never collides with refs a cache created by an
+/// earlier version holds. It stays in place during the next fetch so the
+/// negotiation offers its history to the server.
+const FETCHED_REF: &str = "refs/spice/fetched";
+
+/// The namespace of the local references that fetches write the remote
+/// reference to, one for each fetch, before the result is checked and recorded
+/// in [`FETCHED_REF`].
+const INCOMING_REFS: &str = "refs/spice/fetching";
+
+/// A local reference name that no other fetch uses, in this process or in
+/// another one that shares the cache: a number drawn once for the process, and
+/// the count of its fetches.
+///
+/// A fetch removes its reference when it is done. One that a process leaves
+/// behind when it stops during a fetch is never read: it names an object of
+/// the dataset's repository, which the next fetch offers to the server as
+/// history the cache already has.
+fn incoming_reference() -> String {
+    // `RandomState` is seeded from the operating system's random source.
+    static PROCESS: LazyLock<u64> =
+        LazyLock::new(|| RandomState::new().hash_one(std::process::id()));
+    static FETCHES: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{INCOMING_REFS}/{:016x}-{}",
+        *PROCESS,
+        FETCHES.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// The refspec that fetches `source` into the local reference `incoming`.
+///
+/// libgit2 reads a source that does not start with `refs/` as a short name
+/// before it reads it as written: a fetch of `HEAD` brings `refs/heads/HEAD`
+/// or `refs/tags/HEAD` when the remote has one (`git_refspec__dwim_one`). A
+/// source with a wildcard is matched against the names the remote lists, and
+/// no reference name holds a wildcard. A Git server lists `HEAD` and names
+/// under `refs/`, so `HEAD*` is the remote's `HEAD` alone.
+fn fetch_refspec(source: &str, incoming: &str) -> String {
+    if source == "HEAD" {
+        format!("+HEAD*:{incoming}*")
+    } else {
+        format!("+{source}:{incoming}")
+    }
+}
+
+/// `commit_id`, in lower-case hexadecimal, in a letter case in which no
+/// reference the remote lists is fetched in place of the commit. `None` when
+/// every letter case is taken.
+///
+/// A fetch cannot name a commit id in full, and libgit2 reads it as a short
+/// name first (see [`fetch_refspec`]): when the remote has `refs/<id>`,
+/// `refs/tags/<id>` or `refs/heads/<id>`, it fetches that reference. It reads
+/// the digits of an id in either letter case and compares names as written,
+/// so the id is spelled in the first letter case, counted up from all lower
+/// case, that none of those names is in.
+fn unshadowed_commit_id(commit_id: &str, advertised: &[(Vec<u8>, Oid)]) -> Option<String> {
+    let taken: HashSet<&[u8]> = advertised
+        .iter()
+        .flat_map(|(name, _)| {
+            [&b"refs/"[..], b"refs/tags/", b"refs/heads/"]
+                .into_iter()
+                .filter_map(|prefix| name.strip_prefix(prefix))
+        })
+        .filter(|short| short.eq_ignore_ascii_case(commit_id.as_bytes()))
+        .collect();
+    // Bit `n` of a letter case puts the id's letter `n` in upper case.
+    let letters = commit_id
+        .bytes()
+        .filter(u8::is_ascii_alphabetic)
+        .count()
+        .min(63);
+    (0..1_u64 << letters)
+        .take(taken.len().saturating_add(1))
+        .map(|case| {
+            let mut letter = 0;
+            commit_id
+                .chars()
+                .map(|digit| {
+                    if !digit.is_ascii_alphabetic() {
+                        return digit;
+                    }
+                    let upper = letter < letters && case >> letter & 1 == 1;
+                    letter += 1;
+                    if upper {
+                        digit.to_ascii_uppercase()
+                    } else {
+                        digit
+                    }
+                })
+                .collect::<String>()
+        })
+        .find(|spelling| !taken.contains(spelling.as_bytes()))
+}
+
+/// A branch or a tag the remote lists at `commit_oid`, by the full name a
+/// fetch takes as written. A fetch of it brings what a fetch of the commit by
+/// its id brings.
+///
+/// An annotated tag of the commit is not such a reference. The remote lists
+/// the tag's own id under its name, and the commit under that name followed by
+/// `^{}`, which is not a reference name. A fetch of the tag brings the tag
+/// object too, and anyone who can push a tag sets its size.
+fn reference_at(advertised: &[(Vec<u8>, Oid)], commit_oid: Oid) -> Option<String> {
+    advertised
+        .iter()
+        .filter(|(_, target)| *target == commit_oid)
+        .filter_map(|(name, _)| std::str::from_utf8(name).ok())
+        .find(|name| name.starts_with("refs/") && git2::Reference::is_valid_name(name))
+        .map(str::to_string)
+}
+
+/// The error for a pinned commit that could not be fetched by its id and is
+/// not on the default branch: the server refused the fetch (`refused`), or
+/// every letter case of the id names a reference (see
+/// [`unshadowed_commit_id`]).
+fn pinned_commit_not_fetched(commit_oid: Oid, refused: bool) -> String {
+    if refused {
+        format!(
+            "Could not resolve reference '{commit_oid}' to a commit. The Git server does not serve commits by id, and the commit is not on the default branch. Reference the branch or tag that contains it, or allow fetching commits by id on the server (`uploadpack.allowReachableSHA1InWant`)"
+        )
+    } else {
+        format!(
+            "Could not resolve reference '{commit_oid}' to a commit. The Git repository has a reference named as the commit id in each letter case, so the commit cannot be fetched by its id, and it is not on the default branch. Reference the branch or tag that contains it"
+        )
+    }
+}
+
+/// The commit a reference names when it is a full commit SHA.
+fn commit_id_reference(reference: &str) -> Option<Oid> {
+    if reference.len() == FULL_SHA_LEN && reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Oid::from_str(reference).ok()
+    } else {
+        None
+    }
+}
+
+/// The remote references `name` can mean, in the order they are tried: `HEAD`
+/// or a name under `refs/` as given, and a short name as a branch, then as a
+/// tag. `None` when `name` is not one valid reference name: wildcards, refspec
+/// separators and other characters Git does not allow in a reference name
+/// could otherwise fetch more than one reference.
+///
+/// `refs/remotes/origin/<branch>` is the name a full clone gives a branch of
+/// the remote. The cache keeps no such references and the remote has none by
+/// that name, so it is fetched as the branch it stands for.
+fn reference_candidates(name: &str) -> Option<Vec<String>> {
+    let candidates = if let Some(branch) = name.strip_prefix("refs/remotes/origin/") {
+        if branch == "HEAD" {
+            vec![branch.to_string()]
+        } else {
+            vec![format!("refs/heads/{branch}")]
+        }
+    } else if name == "HEAD" || name.starts_with("refs/") {
+        vec![name.to_string()]
+    } else {
+        vec![format!("refs/heads/{name}"), format!("refs/tags/{name}")]
+    };
+    candidates
+        .iter()
+        .all(|candidate| candidate == "HEAD" || git2::Reference::is_valid_name(candidate))
+        .then_some(candidates)
+}
+
+/// Whether the configured reference can name what a fetch downloads: a full
+/// commit SHA, `HEAD`, or one valid branch or tag name.
+fn is_valid_reference(reference: &str) -> bool {
+    commit_id_reference(reference).is_some() || reference_candidates(reference).is_some()
+}
+
+/// Whether libgit2 refused a fetch by commit id because the server does not
+/// allow requesting objects that are not reference tips.
+fn is_object_want_refused(err: &git2::Error) -> bool {
+    err.class() == git2::ErrorClass::Invalid
+        && err
+            .message()
+            .contains("cannot fetch a specific object from the remote repository")
+}
+
+fn unresolved_reference(reference: &str) -> Error {
+    Error::InvalidConfiguration {
+        message: format!("Could not resolve reference '{reference}' to a commit"),
+    }
+}
+
 async fn run_git_lfs(
     cache_path: &Path,
-    reference: Option<&str>,
+    commit_oid: Oid,
     repo_url: &str,
     credentials: &GitCredentials,
 ) -> Result<()> {
     let cache_path = cache_path.to_path_buf();
-    let reference = reference.map(ToString::to_string);
+    let commit_sha = commit_oid.to_string();
     let credentials = LfsCredentials {
         remote: CredentialOrigin::of_remote(repo_url),
+        endpoint: lfs_endpoint_of_remote(repo_url),
         credentials: credentials.clone(),
     };
+    let repo_url = repo_url.to_string();
 
     task::spawn_blocking(move || -> Result<()> {
         ensure_git_lfs_available()?;
+
+        // Send LFS requests only to the configured remote's endpoint, whatever the
+        // checked-out `.lfsconfig` names: the cache's own configuration outranks it. It is
+        // decided on every run, so a cache created before the pin existed gets it too.
+        let repo = Repository::open(&cache_path).context(GitSnafu)?;
+        pin_lfs_endpoint(&repo, &cache_path, &repo_url, &credentials.endpoint)?;
 
         // Install filters into the local repo config (idempotent).
         run_git_lfs_command(
@@ -1941,24 +2404,18 @@ async fn run_git_lfs(
             &credentials,
         )?;
 
-        // Pull LFS objects only for the ref we intend to check out. We never
-        // run `git lfs fetch --all` — that can pull the repository's entire
-        // LFS history, which is expensive for large repos. Users who need the
-        // full LFS history can run `git lfs fetch --all` manually against the
-        // cache directory.
-        match reference.as_deref() {
-            Some(ref_name) => {
-                run_git_lfs_command(
-                    &cache_path,
-                    &["fetch", "origin", ref_name],
-                    "fetch",
-                    &credentials,
-                )?;
-            }
-            None => {
-                run_git_lfs_command(&cache_path, &["fetch", "origin"], "fetch", &credentials)?;
-            }
-        }
+        // Pull LFS objects only for the commit checked out. We never run
+        // `git lfs fetch --all` — that can pull the repository's entire LFS
+        // history, which is expensive for large repos. Users who need the full
+        // LFS history can run `git lfs fetch --all` manually against the cache
+        // directory. The commit is named by SHA because the cache holds no
+        // local branch or tag for `git lfs` to resolve a name against.
+        run_git_lfs_command(
+            &cache_path,
+            &["fetch", "origin", commit_sha.as_str()],
+            "fetch",
+            &credentials,
+        )?;
 
         run_git_lfs_command(&cache_path, &["checkout"], "checkout", &credentials)?;
         Ok(())
@@ -2052,7 +2509,108 @@ const GIT_TRACE_ENV_VARS: &[&str] = &[
 /// The connector's credentials together with the remote they belong to.
 struct LfsCredentials {
     remote: Option<CredentialOrigin>,
+    /// The LFS endpoint of the configured remote, which every `git lfs` command is pinned to.
+    endpoint: String,
     credentials: GitCredentials,
+}
+
+/// The Git LFS endpoint `git lfs` derives from the configured remote when nothing overrides it.
+///
+/// A repository's `.lfsconfig` can set `lfs.url` (and `remote.<name>.lfsurl`) to any URL, and
+/// `git lfs` would then send its requests there from the runtime's network, including to
+/// loopback, private and cloud metadata addresses the repository's authors cannot reach.
+/// The repository's own Git configuration outranks `.lfsconfig`, so the connector sets
+/// `lfs.url` to this value in the cache's configuration before every `git lfs` run, and LFS
+/// traffic goes only to the remote the dataset names.
+///
+/// This follows the derivation `git lfs` applies to a clone URL: one trailing `/` is dropped,
+/// a `file://` URL is used as it is, and any other URL gets `/info/lfs` appended when it ends
+/// in `.git`, and `.git/info/lfs` otherwise. An SSH remote is given as it is: `git lfs` then
+/// asks the server over SSH for the endpoint (`git-lfs-authenticate`, or the SSH transfer
+/// protocol), as it does by default. See [`pins_lfs_endpoint`] for the one way that value
+/// differs from the endpoint `git lfs` derives itself.
+fn lfs_endpoint_of_remote(remote: &str) -> String {
+    if is_ssh_remote(remote) {
+        return remote.to_string();
+    }
+    let url = remote.strip_suffix('/').unwrap_or(remote);
+    if url.starts_with("file://") {
+        return url.to_string();
+    }
+    let repository = url.strip_suffix(".git").unwrap_or(url);
+    format!("{repository}.git/info/lfs")
+}
+
+/// Whether `lfs.url` is set in the cache's configuration for `remote`.
+///
+/// No `lfs.url` gives an SSH remote the endpoint `git lfs` derives for it. `git lfs` reads the
+/// HTTPS address it falls back to from the same value as the SSH host and path: given the
+/// remote, it uses `https://host/path.git` in place of the `https://host/path.git/info/lfs`
+/// it derives from a clone URL, and a server whose `git-lfs-authenticate` answer names no
+/// `href` is then asked at the wrong path. So an SSH remote is pinned only when the
+/// repository has a `.lfsconfig`, which is the only place a repository can name another
+/// endpoint, and is otherwise left to derive the endpoint as it does without the pin.
+fn pins_lfs_endpoint(remote: &str, repository_has_lfsconfig: bool) -> bool {
+    repository_has_lfsconfig || !is_ssh_remote(remote)
+}
+
+/// Whether `git lfs` would read a `.lfsconfig` in this repository. It reads the one in the
+/// working tree, or else the one in the index, or else the one in `HEAD`. A place that cannot
+/// be read counts as holding one, which keeps the endpoint pinned.
+fn has_lfsconfig(repo: &Repository, cache_path: &Path) -> bool {
+    const LFSCONFIG: &str = ".lfsconfig";
+    let in_working_tree = match cache_path.join(LFSCONFIG).symlink_metadata() {
+        Ok(_) => true,
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    };
+    let in_index = repo.index().map_or(true, |index| {
+        index.get_path(Path::new(LFSCONFIG), 0).is_some()
+    });
+    let in_head = match repo.head().and_then(|head| head.peel_to_tree()) {
+        Ok(tree) => tree.get_name(LFSCONFIG).is_some(),
+        Err(err) => !matches!(
+            err.code(),
+            git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound
+        ),
+    };
+    in_working_tree || in_index || in_head
+}
+
+/// Set `lfs.url` in the cache's own configuration to `endpoint`, or remove it where
+/// [`pins_lfs_endpoint`] leaves the endpoint to `git lfs`, so that a pin an earlier run wrote
+/// does not outlive the `.lfsconfig` it was written for.
+fn pin_lfs_endpoint(
+    repo: &Repository,
+    cache_path: &Path,
+    remote: &str,
+    endpoint: &str,
+) -> Result<()> {
+    let mut config = repo
+        .config()
+        .and_then(|config| config.open_level(ConfigLevel::Local))
+        .context(GitSnafu)?;
+    if pins_lfs_endpoint(remote, has_lfsconfig(repo, cache_path)) {
+        return config.set_str("lfs.url", endpoint).context(GitSnafu);
+    }
+    match config.remove("lfs.url") {
+        Ok(()) => Ok(()),
+        Err(err) if err.code() == git2::ErrorCode::NotFound => Ok(()),
+        Err(source) => Err(Error::GitError { source }),
+    }
+}
+
+/// Whether git reaches `remote` over SSH: an `ssh://` URL, or the scp-like `[user@]host:path`
+/// form, which git recognizes by a `:` before any `/`.
+fn is_ssh_remote(remote: &str) -> bool {
+    match remote.split_once("://") {
+        Some((scheme, _)) => matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "ssh" | "git+ssh" | "ssh+git"
+        ),
+        None => remote
+            .split_once(':')
+            .is_some_and(|(before, _)| !before.is_empty() && !before.contains('/')),
+    }
 }
 
 /// The `protocol` and `host` git names when it asks a credential helper for the HTTP(S)
@@ -2120,10 +2678,10 @@ impl CredentialOrigin {
 /// Ephemeral on-disk git credential helper that gives the connector's configured HTTP(S)
 /// credentials to `git lfs`, and only for the configured remote's origin.
 ///
-/// Git LFS asks for credentials for whatever endpoint it reaches, and the repository chooses
-/// that endpoint (`.lfsconfig` can name any URL). The helper reads the `protocol` and `host`
-/// git sends and answers only when they are the remote's, so a repository cannot point
-/// `git lfs` at another server and receive the connector's token.
+/// Git LFS asks for credentials for whatever endpoint it reaches. The connector pins that
+/// endpoint to the remote's (see [`lfs_endpoint_of_remote`]), but the server can still
+/// redirect a transfer elsewhere. The helper reads the `protocol` and `host` git sends and
+/// answers only when they are the remote's, so no other server receives the connector's token.
 ///
 /// Command-line arguments for processes are observable via `ps` on most hosts, so the
 /// credentials are not put in argv (`-c http.extraHeader=...`); the helper script holds them.
@@ -2316,6 +2874,7 @@ mod tests {
     fn lfs_credentials(remote: &str, token: &str) -> LfsCredentials {
         LfsCredentials {
             remote: CredentialOrigin::of_remote(remote),
+            endpoint: lfs_endpoint_of_remote(remote),
             credentials: GitCredentials {
                 token: Some(token.to_string()),
                 ..GitCredentials::default()
@@ -2427,6 +2986,120 @@ mod tests {
                 .is_none(),
             "a local remote has no origin to give credentials to"
         );
+    }
+
+    /// The endpoint each remote form pins `git lfs` to. The expected values are what
+    /// `git lfs env` (git-lfs 3.6.1) prints as `Endpoint=` for that remote with no
+    /// `.lfsconfig`, and, given each value as `lfs.url`, it prints the same endpoint again. For
+    /// an SSH remote it prints the same `SSH=` host and path.
+    #[test]
+    fn the_lfs_endpoint_is_the_remotes_own() {
+        for (remote, endpoint) in [
+            (
+                "https://github.com/owner/repo.git",
+                "https://github.com/owner/repo.git/info/lfs",
+            ),
+            (
+                "https://github.com/owner/repo",
+                "https://github.com/owner/repo.git/info/lfs",
+            ),
+            (
+                "https://github.com/owner/repo/",
+                "https://github.com/owner/repo.git/info/lfs",
+            ),
+            (
+                "http://127.0.0.1:8080/repo.git",
+                "http://127.0.0.1:8080/repo.git/info/lfs",
+            ),
+            (
+                "git://example.com/owner/repo",
+                "git://example.com/owner/repo.git/info/lfs",
+            ),
+            ("file:///srv/repo.git", "file:///srv/repo.git"),
+            ("file:///srv/repo", "file:///srv/repo"),
+            ("/srv/repo.git", "/srv/repo.git/info/lfs"),
+            (
+                "ssh://git@example.com/owner/repo.git",
+                "ssh://git@example.com/owner/repo.git",
+            ),
+            (
+                "git@example.com:owner/repo.git",
+                "git@example.com:owner/repo.git",
+            ),
+        ] {
+            assert_eq!(lfs_endpoint_of_remote(remote), endpoint, "remote {remote}");
+        }
+    }
+
+    /// `lfs.url` in the configuration of the repository at `path`.
+    fn pinned_lfs_url(path: &Path) -> Option<String> {
+        Repository::open(path)
+            .expect("open the repository")
+            .config()
+            .expect("the repository's configuration")
+            .open_level(ConfigLevel::Local)
+            .expect("the repository's own configuration")
+            .get_string("lfs.url")
+            .ok()
+    }
+
+    /// An SSH remote is pinned while the repository has a `.lfsconfig`, which could name
+    /// another endpoint, and is otherwise left with no `lfs.url`: `git lfs env` (git-lfs
+    /// 3.6.0) prints `Endpoint=https://example.com/owner/repo.git/info/lfs` for that remote
+    /// with no `lfs.url`, and `Endpoint=https://example.com/owner/repo.git` with `lfs.url`
+    /// set to the remote. Every other remote is always pinned.
+    #[test]
+    fn an_ssh_remote_is_pinned_only_when_the_repository_has_an_lfsconfig() {
+        const SSH: &str = "git@example.com:owner/repo.git";
+        const HTTPS: &str = "https://example.com/owner/repo.git";
+        let dir = tempfile::tempdir().expect("a directory for the repository");
+        let repo = Repository::init(dir.path()).expect("create the repository");
+        let pin = |remote: &str| {
+            pin_lfs_endpoint(&repo, dir.path(), remote, &lfs_endpoint_of_remote(remote))
+                .expect("decide the pin");
+            pinned_lfs_url(dir.path())
+        };
+
+        assert_eq!(pin(SSH), None, "no `.lfsconfig`");
+        assert_eq!(
+            pin(HTTPS).as_deref(),
+            Some("https://example.com/owner/repo.git/info/lfs"),
+            "an HTTPS remote is pinned without a `.lfsconfig`"
+        );
+        assert_eq!(pin(SSH), None, "the pin of an earlier run is removed");
+
+        // In the working tree only.
+        let lfsconfig = dir.path().join(".lfsconfig");
+        std::fs::write(&lfsconfig, "[lfs]\n\turl = http://169.254.169.254/\n")
+            .expect("write .lfsconfig");
+        assert_eq!(
+            pin(SSH).as_deref(),
+            Some(SSH),
+            "`.lfsconfig` in the working tree"
+        );
+
+        // In the index only.
+        let mut index = repo.index().expect("the index");
+        index
+            .add_path(Path::new(".lfsconfig"))
+            .expect("add .lfsconfig to the index");
+        index.write().expect("write the index");
+        std::fs::remove_file(&lfsconfig).expect("remove .lfsconfig");
+        assert!(pin(HTTPS).is_some(), "an HTTPS remote is pinned");
+        assert_eq!(pin(SSH).as_deref(), Some(SSH), "`.lfsconfig` in the index");
+
+        // In `HEAD` only.
+        let tree = repo
+            .find_tree(index.write_tree().expect("write the tree"))
+            .expect("the tree");
+        let author = git2::Signature::now("test", "test@example.com").expect("a signature");
+        repo.commit(Some("HEAD"), &author, &author, "add .lfsconfig", &tree, &[])
+            .expect("commit .lfsconfig");
+        index
+            .remove_path(Path::new(".lfsconfig"))
+            .expect("remove from the index");
+        index.write().expect("write the index");
+        assert_eq!(pin(SSH).as_deref(), Some(SSH), "`.lfsconfig` in HEAD");
     }
 
     #[test]
@@ -2993,9 +3666,17 @@ mod tests {
     }
 
     async fn load_url_paths(repo_url: &str, cache_path: &Path) -> Result<Vec<String>> {
+        load_reference_paths(repo_url, None, cache_path).await
+    }
+
+    async fn load_reference_paths(
+        repo_url: &str,
+        reference: Option<&str>,
+        cache_path: &Path,
+    ) -> Result<Vec<String>> {
         let provider = GitTableProvider::new(
             repo_url,
-            None,
+            reference,
             None,
             GitTableConfig {
                 fetch_content: false,
@@ -3578,6 +4259,355 @@ mod tests {
         );
     }
 
+    /// A clone at `cache_path` that names no `origin` cannot be shown to be this dataset's
+    /// repository, so it is refused, as a clone of another repository is. A commit the
+    /// dataset names by its id is read without a fetch once the clone holds it, so nothing
+    /// later would notice that the clone is another repository's.
+    #[tokio::test]
+    async fn a_cache_path_holding_a_clone_without_an_origin_is_refused() {
+        let (cached, other) = (LocalRemote::missing(), LocalRemote::missing());
+        cached.create();
+        other.create_with("src/other.rs");
+        let commit = Repository::open(cached.path())
+            .expect("open the first repository")
+            .head()
+            .and_then(|head| head.peel_to_commit())
+            .expect("the first repository's commit")
+            .id()
+            .to_string();
+
+        // A clone of the first repository whose remote is not named `origin`.
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let cache_path = cache.path().join("clone");
+        Repository::init(&cache_path)
+            .expect("create the clone")
+            .remote("upstream", &cached.url())
+            .expect("name the clone's remote")
+            .fetch(&["+refs/heads/*:refs/remotes/upstream/*"], None, None)
+            .expect("fetch the first repository");
+
+        let error = load_reference_paths(&other.url(), Some(&commit), &cache_path)
+            .await
+            .expect_err("the clone's rows are not this repository's");
+        assert!(
+            matches!(&error, Error::CacheHoldsUnknownRepository { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "The `cache_path` directory '{path}' holds a Git repository with no `origin` remote, so it cannot be used as the clone of {url}. Set `cache_path` to a directory of its own for this repository, or delete '{path}' to clone again. See https://spiceai.org/docs/components/data-connectors/git",
+                path = cache_path.display(),
+                url = other.url(),
+            )
+        );
+    }
+
+    /// A cache that was created and never fetched into holds nothing a query could read:
+    /// the process stopped between creating it and naming its remote. It is filled from the
+    /// dataset's repository, not refused on every later load.
+    #[tokio::test]
+    async fn a_cache_created_without_an_origin_and_never_fetched_is_filled() {
+        let remote = LocalRemote::missing();
+        remote.create();
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let cache_path = cache.path().join("clone");
+        Repository::init(&cache_path).expect("create the cache with no remote");
+
+        for attempt in ["the first load", "a later load"] {
+            assert_eq!(
+                load_paths(&remote, &cache_path).await.expect(attempt),
+                vec!["README.md".to_string(), "src/lib.rs".to_string()],
+                "{attempt}"
+            );
+        }
+        let origin = Repository::open(&cache_path)
+            .expect("open the cache")
+            .find_remote("origin")
+            .expect("the cache names its remote")
+            .url()
+            .map(str::to_string)
+            .expect("the remote's URL");
+        assert_eq!(origin, remote.url());
+    }
+
+    /// Leaves something at a cache path before the repository is loaded into it.
+    type PrepareCache<'a> = &'a dyn Fn(&Path);
+
+    /// A cache with no `origin` is filled only when it is what creating a cache leaves: content
+    /// is read from the cache directory when LFS is on, so a file already there, or a work tree
+    /// somewhere else, could be returned as the repository's.
+    #[tokio::test]
+    async fn a_cache_without_an_origin_that_is_not_newly_created_is_refused() {
+        let remote = LocalRemote::missing();
+        remote.create();
+        let elsewhere = tempfile::tempdir().expect("create another work tree");
+        let other_repository = tempfile::tempdir().expect("create another repository's directory");
+
+        let holds_a_file = |cache_path: &Path| {
+            Repository::init(cache_path).expect("create the cache with no remote");
+            std::fs::write(cache_path.join("README.md"), "another repository's")
+                .expect("leave a file in the cache");
+        };
+        let checks_out_elsewhere = |cache_path: &Path| {
+            Repository::init(cache_path)
+                .and_then(|repo| repo.config())
+                .and_then(|mut config| {
+                    config.set_str(
+                        "core.worktree",
+                        elsewhere.path().to_str().expect("a UTF-8 path"),
+                    )
+                })
+                .expect("point the cache's work tree elsewhere");
+        };
+        let names_a_repository_elsewhere = |cache_path: &Path| {
+            Repository::init(other_repository.path()).expect("create a repository elsewhere");
+            std::fs::create_dir_all(cache_path).expect("create the cache directory");
+            std::fs::write(
+                cache_path.join(".git"),
+                format!(
+                    "gitdir: {}\n",
+                    other_repository.path().join(".git").display()
+                ),
+            )
+            .expect("point the cache at the repository elsewhere");
+        };
+        let cases: [(&str, PrepareCache<'_>); 3] = [
+            ("a file beside the repository", &holds_a_file),
+            ("a work tree elsewhere", &checks_out_elsewhere),
+            (
+                "a `.git` file that names a repository elsewhere",
+                &names_a_repository_elsewhere,
+            ),
+        ];
+        for (case, prepare) in cases {
+            let cache = tempfile::tempdir().expect("create the cache's parent directory");
+            let cache_path = cache.path().join("clone");
+            prepare(&cache_path);
+
+            let error = load_paths(&remote, &cache_path)
+                .await
+                .expect_err("the cache is not filled");
+            assert!(
+                matches!(&error, Error::CacheHoldsUnknownRepository { .. }),
+                "{case}: {error:?}"
+            );
+            assert!(
+                Repository::open(&cache_path)
+                    .expect("open the cache")
+                    .find_remote("origin")
+                    .is_err(),
+                "{case}: the cache is left as it was"
+            );
+        }
+    }
+
+    /// The environment variables that name the remote repository and the cache to a re-executed
+    /// [`concurrent_fetches_into_one_cache_resolve_their_own_reference`].
+    const CONCURRENT_FETCHES_REMOTE: &str = "SPICE_GIT_CONCURRENT_FETCHES_REMOTE";
+    const CONCURRENT_FETCHES_CACHE: &str = "SPICE_GIT_CONCURRENT_FETCHES_CACHE";
+    /// How many times each thread of that test fetches its reference.
+    const CONCURRENT_FETCHES: usize = 400;
+
+    /// Two `spiced` processes that load one repository share its default cache directory, and a
+    /// query that is cancelled leaves its fetch running beside the next one. Each fetch resolves
+    /// the commit of the reference it asked for, never the commit another fetch downloaded at the
+    /// same time.
+    ///
+    /// Two copies of this test process fetch into one cache at the same time, each with one
+    /// thread for each of two references.
+    #[test]
+    fn concurrent_fetches_into_one_cache_resolve_their_own_reference() {
+        if let (Some(remote), Some(cache)) = (
+            std::env::var_os(CONCURRENT_FETCHES_REMOTE),
+            std::env::var_os(CONCURRENT_FETCHES_CACHE),
+        ) {
+            fetch_two_references(Path::new(&remote), Path::new(&cache));
+            return;
+        }
+
+        let remote = LocalRemote::missing();
+        remote.create();
+        {
+            let repo = Repository::open(remote.path()).expect("open the remote repository");
+            let commit = repo
+                .head()
+                .and_then(|head| head.peel_to_commit())
+                .expect("the default branch's commit");
+            let author = git2::Signature::now("Spice Test", "test@example.com")
+                .expect("build the commit signature");
+            let tree = commit.tree().expect("the commit's tree");
+            repo.commit(
+                Some("refs/heads/other"),
+                &author,
+                &author,
+                "Another commit",
+                &tree,
+                &[&commit],
+            )
+            .expect("commit to another branch");
+        }
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let cache_path = cache.path().join("clone");
+        GitClient::open_or_init_cache(&cache_path, &remote.url()).expect("create the cache");
+
+        let name = std::thread::current()
+            .name()
+            .expect("the test harness names the test thread")
+            .to_string();
+        let start = || {
+            let mut command = std::process::Command::new(
+                std::env::current_exe().expect("the test executable path"),
+            );
+            command
+                .arg("--exact")
+                .arg(&name)
+                .arg("--test-threads=1")
+                .arg("--nocapture")
+                .env(CONCURRENT_FETCHES_REMOTE, remote.path())
+                .env(CONCURRENT_FETCHES_CACHE, &cache_path)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("NEXTEST") {
+                    command.env_remove(key);
+                }
+            }
+            command.spawn().expect("re-execute the test binary")
+        };
+        // Both processes are started before either is waited for, so that they fetch at the same
+        // time. Both end before either is judged, so that none is left fetching into a cache this
+        // test removes.
+        let outputs = [start(), start()].map(|process| {
+            process
+                .wait_with_output()
+                .expect("wait for the fetching process")
+        });
+        let every_fetch_resolved_its_own =
+            format!("({CONCURRENT_FETCHES}, 0) and ({CONCURRENT_FETCHES}, 0)");
+        for output in outputs {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            for line in stderr.lines().filter(|line| line.contains("fetches each")) {
+                eprintln!("{line}");
+            }
+            assert!(
+                output.status.success() && stderr.contains(&every_fetch_resolved_its_own),
+                "a fetching process ended with {:?} and did not report '{every_fetch_resolved_its_own}'\nstdout:\n{}\nstderr:\n{stderr}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+            );
+        }
+
+        let left_behind: Vec<String> = Repository::open(&cache_path)
+            .expect("open the cache")
+            .references_glob(&format!("{INCOMING_REFS}/*"))
+            .expect("list the references the fetches wrote to")
+            .map(|reference| {
+                let reference = reference.expect("read a reference");
+                String::from_utf8_lossy(reference.name_bytes()).into_owned()
+            })
+            .collect();
+        assert_eq!(
+            left_behind,
+            Vec::<String>::new(),
+            "each fetch removes the reference it wrote to"
+        );
+        // libgit2 removes the emptied directories of a deleted branch or tag, and of no other
+        // reference. If it removed this one, a fetch could fail to create its lock file in it,
+        // and would be tried again here as one that met another writer.
+        assert!(
+            cache_path.join(".git").join(INCOMING_REFS).is_dir(),
+            "the directory of the fetches' references stays in place between fetches"
+        );
+    }
+
+    /// Fetches the remote's default branch and its `other` branch into the cache, in one thread
+    /// each, and checks the commit every fetch resolves.
+    fn fetch_two_references(remote_path: &Path, cache_path: &Path) {
+        const ROUNDS: usize = CONCURRENT_FETCHES;
+        /// For how long one fetch is tried again when it meets another on a file both write.
+        const PATIENCE: Duration = Duration::from_secs(60);
+
+        /// Whether a fetch failed on a file of the cache that another fetch was writing: libgit2
+        /// locks each file while it writes it, and says which lock file it could not take. The
+        /// error's code is lost on the way out of a fetch, so its text is read. The load tries
+        /// such a fetch again.
+        fn met_another_writer(err: &Error) -> bool {
+            let text = err.to_string();
+            text.contains("failed to lock file") || text.contains("failed to create locked file")
+        }
+
+        let url = Url::from_file_path(remote_path)
+            .expect("an absolute path")
+            .to_string();
+        let (branch, branch_commit, other_commit) = {
+            let repo = Repository::open(remote_path).expect("open the remote repository");
+            let head = repo.head().expect("the remote's HEAD");
+            let other = repo
+                .refname_to_id("refs/heads/other")
+                .expect("the other branch's commit");
+            (
+                head.shorthand().expect("a branch name").to_string(),
+                head.peel_to_commit().expect("the branch's commit").id(),
+                other,
+            )
+        };
+        assert_ne!(branch_commit, other_commit);
+
+        let fetch = |reference: String, expected: Oid| {
+            let (url, cache_path) = (url.clone(), cache_path.to_path_buf());
+            std::thread::spawn(move || {
+                let repo = Repository::open(&cache_path).expect("open the cache");
+                let (mut own, mut another) = (0_usize, 0_usize);
+                for _ in 0..ROUNDS {
+                    let started = std::time::Instant::now();
+                    let commit = loop {
+                        match GitClient::fetch_reference(
+                            &repo,
+                            Some(&reference),
+                            &url,
+                            &GitCredentials::default(),
+                        ) {
+                            Ok(commit) => break commit,
+                            Err(err)
+                                if started.elapsed() < PATIENCE && met_another_writer(&err) =>
+                            {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(err) => return Err(format!("the fetch of '{reference}': {err}")),
+                        }
+                    };
+                    if commit == expected {
+                        own += 1;
+                    } else {
+                        another += 1;
+                    }
+                }
+                Ok((own, another))
+            })
+        };
+        let first = fetch(branch, branch_commit);
+        let second = fetch("other".to_string(), other_commit);
+        let first = first
+            .join()
+            .expect("the first thread ends")
+            .expect("the first fetches");
+        let second = second
+            .join()
+            .expect("the second thread ends")
+            .expect("the second fetches");
+
+        eprintln!(
+            "process {}: of {ROUNDS} fetches each, (own commit, another's commit): {first:?} and {second:?}",
+            std::process::id()
+        );
+        assert_eq!(
+            (first, second),
+            ((ROUNDS, 0), (ROUNDS, 0)),
+            "(own commit, another's commit) of {ROUNDS} fetches each"
+        );
+    }
+
     /// Fetches use the clone's `origin`, credentials in it included, so it must be the URL of the
     /// dataset that fetches, not of the one that cloned.
     #[tokio::test]
@@ -3825,6 +4855,470 @@ mod tests {
                 assert_eq!(strings(&batch, "path"), [file], "{name}");
             }
         }
+    }
+
+    /// A remote whose default branch is `main` at a commit of `main.txt`, and two more commits
+    /// that no reference names yet.
+    fn remote_with_spare_commits() -> (LocalRemote, Repository, [Oid; 3]) {
+        let remote = LocalRemote::missing();
+        let repo = Repository::init_bare(remote.path()).expect("create the remote repository");
+        let main = commit_files(&repo, &[(b"main.txt", b"")]);
+        let tagged = commit_files(&repo, &[(b"tagged.txt", b"")]);
+        let branched = commit_files(&repo, &[(b"branched.txt", b"")]);
+        repo.reference("refs/heads/main", main, true, "test")
+            .expect("write the default branch");
+        repo.set_head("refs/heads/main").expect("set HEAD");
+        (remote, repo, [main, tagged, branched])
+    }
+
+    /// Moves `main` to a new commit on top of `parent`, so that `parent` is on the default
+    /// branch and no reference names it.
+    fn commit_on_main(repo: &Repository, parent: Oid) {
+        let parent = repo.find_commit(parent).expect("find the parent commit");
+        let tree = parent.tree().expect("read the parent's tree");
+        let who = git2::Signature::new("t", "t@example.com", &git2::Time::new(1_700_000_000, 0))
+            .expect("a signature");
+        let child = repo
+            .commit(None, &who, &who, "next", &tree, &[&parent])
+            .expect("write the next commit");
+        repo.reference("refs/heads/main", child, true, "test")
+            .expect("move the default branch");
+    }
+
+    /// `git ls-remote <url> HEAD` lists the default branch's commit whatever other references
+    /// are named `HEAD`, and that commit is what a dataset without a reference reads. libgit2
+    /// fetches a tag or a branch named `HEAD` in place of the remote's `HEAD`.
+    #[tokio::test]
+    async fn a_tag_or_branch_named_head_is_not_read_as_the_default_branch() {
+        let (remote, repo, [main, tagged, branched]) = remote_with_spare_commits();
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let cases: [&[(&str, Oid)]; 3] = [
+            &[("refs/tags/HEAD", tagged)],
+            &[("refs/heads/HEAD", branched)],
+            &[
+                ("refs/HEAD", tagged),
+                ("refs/tags/HEAD", tagged),
+                ("refs/heads/HEAD", branched),
+            ],
+        ];
+        for (case, named_head) in cases.into_iter().enumerate() {
+            for (name, commit) in named_head {
+                repo.reference(name, *commit, true, "test")
+                    .expect("write the reference named HEAD");
+            }
+            for (spelling, reference) in [None, Some("HEAD"), Some("refs/remotes/origin/HEAD")]
+                .into_iter()
+                .enumerate()
+            {
+                // A cache of its own, so that each load is its first fetch.
+                let clone = cache.path().join(format!("clone-{case}-{spelling}"));
+                let paths = load_reference_paths(&remote.url(), reference, &clone)
+                    .await
+                    .expect("the remote has a default branch");
+                assert_eq!(paths, ["main.txt"], "{named_head:?} read as {reference:?}");
+            }
+            for (name, _) in named_head {
+                repo.find_reference(name)
+                    .expect("find the reference named HEAD")
+                    .delete()
+                    .expect("delete the reference named HEAD");
+            }
+        }
+
+        // A cache that has loaded the default branch keeps reading it, and a tag named `HEAD`
+        // is still read when the dataset names it in full.
+        let clone = cache.path().join("clone");
+        for named_head in [false, true] {
+            if named_head {
+                repo.reference("refs/tags/HEAD", tagged, true, "test")
+                    .expect("write the tag named HEAD");
+            }
+            let paths = load_reference_paths(&remote.url(), None, &clone)
+                .await
+                .expect("the remote has a default branch");
+            assert_eq!(paths, ["main.txt"], "tag named HEAD: {named_head}");
+        }
+        let paths = load_reference_paths(&remote.url(), Some("refs/tags/HEAD"), &clone)
+            .await
+            .expect("the tag exists");
+        assert_eq!(paths, ["tagged.txt"]);
+
+        // A `HEAD` that names a commit and no branch, with no other reference at that commit.
+        repo.set_head_detached(main).expect("detach HEAD");
+        repo.reference("refs/heads/main", branched, true, "test")
+            .expect("move the branch off the commit of HEAD");
+        let paths = load_reference_paths(&remote.url(), None, &cache.path().join("detached"))
+            .await
+            .expect("the remote has a HEAD");
+        assert_eq!(paths, ["main.txt"]);
+    }
+
+    fn listed(names: &[&str]) -> Vec<(Vec<u8>, Oid)> {
+        names
+            .iter()
+            .map(|name| (name.as_bytes().to_vec(), Oid::ZERO_SHA1))
+            .collect()
+    }
+
+    /// The id is spelled in the first letter case that no `refs/<id>`, `refs/tags/<id>` or
+    /// `refs/heads/<id>` is named in, counted up from all lower case.
+    #[test]
+    fn a_commit_id_is_spelled_in_a_letter_case_no_reference_is_named_in() {
+        let id = "0a1b000000000000000000000000000000000000";
+        let spelled = |names: &[&str]| unshadowed_commit_id(id, &listed(names));
+
+        assert_eq!(spelled(&[]).as_deref(), Some(id));
+        // Names that a fetch of the id does not bring.
+        let mut others = listed(&[
+            "HEAD",
+            "refs/heads/main",
+            id,
+            &format!("refs/heads/release/{id}"),
+            &format!("refs/remotes/{id}"),
+            &format!("refs/heads/{id}0"),
+        ]);
+        others.push((b"refs/heads/\xff\xfe".to_vec(), Oid::ZERO_SHA1));
+        assert_eq!(unshadowed_commit_id(id, &others).as_deref(), Some(id));
+        // A name in a letter case that the id is not spelled in anyway.
+        assert_eq!(
+            spelled(&["refs/heads/0A1B000000000000000000000000000000000000"]).as_deref(),
+            Some(id)
+        );
+
+        let first_letter = "0A1b000000000000000000000000000000000000";
+        let second_letter = "0a1B000000000000000000000000000000000000";
+        let both_letters = "0A1B000000000000000000000000000000000000";
+        for prefix in ["refs/", "refs/tags/", "refs/heads/"] {
+            assert_eq!(
+                spelled(&[&format!("{prefix}{id}")]).as_deref(),
+                Some(first_letter),
+                "{prefix}"
+            );
+        }
+        assert_eq!(
+            spelled(&[
+                &format!("refs/heads/{id}"),
+                &format!("refs/tags/{first_letter}")
+            ])
+            .as_deref(),
+            Some(second_letter)
+        );
+        assert_eq!(
+            spelled(&[
+                &format!("refs/{id}"),
+                &format!("refs/tags/{first_letter}"),
+                &format!("refs/heads/{second_letter}"),
+            ])
+            .as_deref(),
+            Some(both_letters)
+        );
+        assert_eq!(
+            spelled(&[
+                &format!("refs/{id}"),
+                &format!("refs/tags/{first_letter}"),
+                &format!("refs/heads/{second_letter}"),
+                &format!("refs/heads/{both_letters}"),
+            ]),
+            None
+        );
+
+        // An id with no letter has one spelling.
+        let digits = "0123456789012345678901234567890123456789";
+        assert_eq!(unshadowed_commit_id(digits, &[]).as_deref(), Some(digits));
+        assert_eq!(
+            unshadowed_commit_id(digits, &listed(&[&format!("refs/tags/{digits}")])),
+            None
+        );
+    }
+
+    /// A branch or a tag at the commit is named in full. An annotated tag of the commit, which
+    /// the remote lists a second time with `^{}` for the commit, is not.
+    #[test]
+    fn a_reference_at_the_commit_is_named_in_full() {
+        let commit = Oid::from_str("1111111111111111111111111111111111111111").expect("an id");
+        let other = Oid::from_str("2222222222222222222222222222222222222222").expect("an id");
+        let at = |listed: &[(&[u8], Oid)]| {
+            let listed: Vec<(Vec<u8>, Oid)> = listed
+                .iter()
+                .map(|(name, target)| (name.to_vec(), *target))
+                .collect();
+            reference_at(&listed, commit)
+        };
+
+        assert_eq!(at(&[]), None);
+        assert_eq!(
+            at(&[(b"HEAD", commit), (b"refs/heads/main", other)]),
+            None,
+            "HEAD is not a name a fetch takes as written"
+        );
+        assert_eq!(
+            at(&[
+                (b"HEAD", commit),
+                (b"refs/heads/main", other),
+                (b"refs/heads/release", commit),
+            ])
+            .as_deref(),
+            Some("refs/heads/release")
+        );
+        assert_eq!(
+            at(&[(
+                b"refs/heads/1111111111111111111111111111111111111111",
+                commit
+            )])
+            .as_deref(),
+            Some("refs/heads/1111111111111111111111111111111111111111"),
+            "a branch named as the commit's id is a branch at the commit"
+        );
+        assert_eq!(
+            at(&[(b"refs/tags/v1", other), (b"refs/tags/v1^{}", commit)]),
+            None,
+            "a fetch of an annotated tag brings the tag object too"
+        );
+        assert_eq!(
+            at(&[
+                (b"refs/heads/\xff", commit),
+                (b"refs/heads/a..b", commit),
+                (b"refs/tags/v1^{}", commit),
+                (b"refs/tags/v2", commit),
+            ])
+            .as_deref(),
+            Some("refs/tags/v2"),
+            "a name that is not UTF-8, or not a valid reference name, is passed over"
+        );
+    }
+
+    /// The two errors for a pinned commit that the default branch does not hold.
+    #[test]
+    fn a_pinned_commit_that_is_not_fetched_says_why() {
+        let commit = Oid::from_str("1111111111111111111111111111111111111111").expect("an id");
+        assert_eq!(
+            pinned_commit_not_fetched(commit, true),
+            "Could not resolve reference '1111111111111111111111111111111111111111' to a commit. The Git server does not serve commits by id, and the commit is not on the default branch. Reference the branch or tag that contains it, or allow fetching commits by id on the server (`uploadpack.allowReachableSHA1InWant`)"
+        );
+        assert_eq!(
+            pinned_commit_not_fetched(commit, false),
+            "Could not resolve reference '1111111111111111111111111111111111111111' to a commit. The Git repository has a reference named as the commit id in each letter case, so the commit cannot be fetched by its id, and it is not on the default branch. Reference the branch or tag that contains it"
+        );
+    }
+
+    /// A dataset pinned to a commit id fetches that commit when the remote has a reference
+    /// named as the id, in each place that libgit2 looks for one. The source that the listing
+    /// leads to brings the commit, and the lower-case id brings one of the references.
+    #[tokio::test]
+    async fn a_reference_named_as_a_commit_id_is_not_fetched_as_that_commit() {
+        let (remote, repo, [main, tagged, branched]) = remote_with_spare_commits();
+        commit_on_main(&repo, main);
+        for (prefix, commit) in [
+            ("refs/", tagged),
+            ("refs/tags/", tagged),
+            ("refs/heads/", branched),
+        ] {
+            repo.reference(&format!("{prefix}{main}"), commit, true, "test")
+                .expect("write the reference named as the commit");
+        }
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+
+        {
+            let credentials = GitCredentials::default();
+            let mut options = GitClient::fetch_options_without_tags(&credentials);
+            let clone = Repository::init(cache.path().join("fetches")).expect("create a cache");
+            let mut origin = clone
+                .remote("origin", &remote.url())
+                .expect("name the remote");
+            let advertised = GitClient::advertised(&mut origin, &mut options, &remote.url())
+                .expect("list the remote");
+            let mut names: Vec<String> = advertised
+                .iter()
+                .map(|(name, _)| String::from_utf8_lossy(name).into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(
+                names,
+                [
+                    "HEAD".to_string(),
+                    format!("refs/{main}"),
+                    format!("refs/heads/{main}"),
+                    "refs/heads/main".to_string(),
+                    format!("refs/tags/{main}"),
+                ]
+            );
+            assert!(
+                advertised.contains(&(format!("refs/heads/{main}").into_bytes(), branched)),
+                "{advertised:?}"
+            );
+            assert_eq!(reference_at(&advertised, main), None);
+
+            let source =
+                unshadowed_commit_id(&main.to_string(), &advertised).expect("a free spelling");
+            assert_ne!(source, main.to_string());
+            let mut fetch = |source: &str| {
+                GitClient::fetch_into_incoming(
+                    &clone,
+                    &mut origin,
+                    source,
+                    &remote.url(),
+                    &credentials,
+                )
+                .expect("the remote serves the commit")
+            };
+            assert_eq!(fetch(&source), Some(main), "fetched as {source}");
+            assert_eq!(fetch(&main.to_string()), Some(branched));
+        }
+
+        let paths = load_reference_paths(
+            &remote.url(),
+            Some(&main.to_string()),
+            &cache.path().join("clone"),
+        )
+        .await
+        .expect("the remote serves the commit");
+        assert_eq!(paths, ["main.txt"]);
+    }
+
+    /// A pinned commit at the tip of a branch is fetched as that branch, by its full name, and
+    /// not as the branch named as the commit's id. An annotated tag of the commit is not fetched
+    /// for it: the remote lists the tag twice, under its name with the tag's own id, and under
+    /// its name and `^{}` with the commit's. `FETCH_HEAD` records what each fetch asked for.
+    #[tokio::test]
+    async fn a_pinned_commit_at_a_listed_reference_is_fetched_by_that_name() {
+        let (remote, repo, [main, tagged, branched]) = remote_with_spare_commits();
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        // A cache that an earlier dataset left a reference in, under the name that a fetch of
+        // `release` through `origin` would write. It is filled before any reference reaches
+        // the pinned commit: libgit2 copies every object of a `file://` remote.
+        let by_name = cache.path().join("by-name");
+        let paths = load_url_paths(&remote.url(), &by_name)
+            .await
+            .expect("the remote has a default branch");
+        assert_eq!(paths, ["main.txt"]);
+        Repository::open(&by_name)
+            .expect("open the cache")
+            .reference("refs/remotes/origin/release/1.0", main, true, "test")
+            .expect("write the reference an earlier dataset left");
+
+        let who = git2::Signature::new("t", "t@example.com", &git2::Time::new(1_700_000_000, 0))
+            .expect("a signature");
+        let target = repo.find_object(tagged, None).expect("find the commit");
+        let tag = repo
+            .tag("v1", &target, &who, "v1", false)
+            .expect("write the annotated tag");
+        assert_ne!(tag, tagged);
+        repo.reference(&format!("refs/heads/{tagged}"), branched, true, "test")
+            .expect("write the branch named as the commit");
+        let list = |clone: &Path| {
+            let credentials = GitCredentials::default();
+            let mut options = GitClient::fetch_options_without_tags(&credentials);
+            let clone = Repository::init(clone).expect("create a cache");
+            let mut origin = clone
+                .remote("origin", &remote.url())
+                .expect("name the remote");
+            GitClient::advertised(&mut origin, &mut options, &remote.url())
+                .expect("list the remote")
+        };
+        let fetch_head = |clone: &Path| {
+            std::fs::read_to_string(clone.join(".git").join("FETCH_HEAD"))
+                .expect("read what the last fetch asked for")
+        };
+
+        let advertised = list(&cache.path().join("listing"));
+        assert!(
+            advertised.contains(&(b"refs/tags/v1".to_vec(), tag))
+                && advertised.contains(&(b"refs/tags/v1^{}".to_vec(), tagged)),
+            "{advertised:?}"
+        );
+        assert_eq!(reference_at(&advertised, tagged), None);
+        let by_id = cache.path().join("by-id");
+        let paths = load_reference_paths(&remote.url(), Some(&tagged.to_string()), &by_id)
+            .await
+            .expect("the remote serves the commit");
+        assert_eq!(paths, ["tagged.txt"]);
+        let spelled =
+            unshadowed_commit_id(&tagged.to_string(), &advertised).expect("a free spelling");
+        assert_ne!(spelled, tagged.to_string());
+        assert_eq!(
+            fetch_head(&by_id),
+            format!("{tagged}\t\t'{spelled}' of {}\n", remote.url())
+        );
+
+        repo.reference("refs/heads/release", tagged, true, "test")
+            .expect("write the branch at the commit");
+        let advertised = list(&cache.path().join("listing-with-branch"));
+        assert_eq!(
+            reference_at(&advertised, tagged).as_deref(),
+            Some("refs/heads/release")
+        );
+        let paths = load_reference_paths(&remote.url(), Some(&tagged.to_string()), &by_name)
+            .await
+            .expect("the branch is at the commit");
+        assert_eq!(paths, ["tagged.txt"]);
+        assert_eq!(
+            fetch_head(&by_name),
+            format!("{tagged}\t\tbranch 'release' of {}\n", remote.url())
+        );
+        let mut tracking: Vec<String> = Repository::open(&by_name)
+            .expect("open the cache")
+            .references_glob("refs/remotes/*")
+            .expect("list the cache's references")
+            .map(|reference| {
+                let reference = reference.expect("read a reference");
+                reference.name().expect("a UTF-8 name").to_string()
+            })
+            .collect();
+        tracking.sort();
+        assert_eq!(tracking, ["refs/remotes/origin/release/1.0"]);
+    }
+
+    /// A commit whose id has one letter, with a reference named as the id in each of its two
+    /// letter cases: no fetch can name the commit by its id. It is read from the default branch
+    /// when it is on it, and the error says why when it is not.
+    #[tokio::test]
+    async fn a_commit_id_taken_in_every_letter_case_is_read_from_the_default_branch() {
+        let (remote, repo, [_, _, branched]) = remote_with_spare_commits();
+        let blob = repo.blob(b"").expect("write the file");
+        let mut tree = repo.treebuilder(None).expect("start the tree");
+        tree.insert("pinned.txt", blob, 0o100_644)
+            .expect("add the file");
+        let tree = tree.write().expect("write the tree");
+        assert_eq!(tree.to_string(), "9b21236af50401817388999b99053ac5f2a3ec8a");
+        // The last line was counted up until the commit's SHA-1 had one letter.
+        let pinned = repo
+            .odb()
+            .expect("open the object database")
+            .write(
+                git2::ObjectType::Commit,
+                b"tree 9b21236af50401817388999b99053ac5f2a3ec8a\nauthor t <t@example.com> 1700000000 +0000\ncommitter t <t@example.com> 1700000000 +0000\n\n004761171\n",
+            )
+            .expect("write the commit");
+        let id = "5875498280603095412775273413004838f73418";
+        assert_eq!(pinned.to_string(), id);
+        // In two directories: a file system that ignores case holds one of the two names in each.
+        repo.reference(&format!("refs/heads/{id}"), branched, true, "test")
+            .expect("write the branch named as the commit");
+        repo.reference(
+            &format!("refs/tags/{}", id.to_uppercase()),
+            branched,
+            true,
+            "test",
+        )
+        .expect("write the tag named as the commit in upper case");
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+
+        let err = load_reference_paths(&remote.url(), Some(id), &cache.path().join("absent"))
+            .await
+            .expect_err("no reference reaches the commit");
+        assert_eq!(
+            err.to_string(),
+            Error::InvalidConfiguration {
+                message: pinned_commit_not_fetched(pinned, false)
+            }
+            .to_string()
+        );
+
+        commit_on_main(&repo, pinned);
+        let paths = load_reference_paths(&remote.url(), Some(id), &cache.path().join("on-main"))
+            .await
+            .expect("the commit is on the default branch");
+        assert_eq!(paths, ["pinned.txt"]);
     }
 
     /// The order is the one `git ls-tree -r` lists.

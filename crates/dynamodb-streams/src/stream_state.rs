@@ -80,6 +80,11 @@ pub struct StreamState {
     blocked: HashMap<String, BlockedShard>,
     // All shards that have ever been seen in the stream.
     historical: HashMap<String, HistoricalShard>,
+    // Shards read to their end since the last successful shard discovery, with
+    // their final checkpoint. A child created after the last discovery is not
+    // known yet, so until discovery runs again every batch checkpoint names the
+    // closed parent instead, and a restart reads the parent's lineage.
+    closed: HashMap<String, ShardCheckpoint>,
 }
 
 pub struct ShardPollResult {
@@ -165,6 +170,8 @@ impl StreamState {
         } else {
             tracing::debug!("Removing shard from active shards: {}", shard_id);
             self.active.remove(shard_id);
+            self.closed
+                .insert(shard_id.to_string(), current_checkpoint.clone());
             self.promote_children(shard_id);
         }
 
@@ -233,7 +240,7 @@ impl StreamState {
     }
 
     /// Adds the checkpoint of every shard waiting for an iterator to a batch
-    /// checkpoint, which otherwise holds only the shards polled this round.
+    /// checkpoint, which otherwise holds only the shards it read.
     ///
     /// A persisted checkpoint replaces the previous one, and a restart reads
     /// only the shards it names (with their descendants): a shard missing from
@@ -251,8 +258,43 @@ impl StreamState {
         }
     }
 
-    /// Add discovered shards, returns shard IDs that need initialization
+    /// Adds the checkpoint of every active shard to a batch checkpoint that
+    /// does not name it yet (a shard not read in this cycle), and of every
+    /// shard read to its end since the last successful discovery.
+    ///
+    /// A persisted checkpoint replaces the previous one, and a restart reads
+    /// only the shards it names (with their descendants), so every batch names
+    /// every shard still being read. A closed shard stays named until a
+    /// discovery that ran after it closed has added its children, which the
+    /// batch then names instead.
+    pub fn add_unread_checkpoints(&self, checkpoint: &mut Checkpoint) {
+        for shard in self.active.values() {
+            checkpoint
+                .shards
+                .entry(shard.shard_id.clone())
+                .or_insert_with(|| shard.last_checkpoint.clone());
+        }
+        for (shard_id, last_checkpoint) in &self.closed {
+            checkpoint
+                .shards
+                .entry(shard_id.clone())
+                .or_insert_with(|| last_checkpoint.clone());
+        }
+    }
+
+    /// Whether a shard was read to its end since the last successful
+    /// discovery, so its children may not be known yet.
+    pub fn has_closed_shards(&self) -> bool {
+        !self.closed.is_empty()
+    }
+
+    /// Add discovered shards from a successful listing of the stream's shards.
     pub fn add_discovered(&mut self, shards: &[ApiShard]) {
+        // The listing ran after every shard in `closed` was read to its end,
+        // so it names their children, which are now blocked, initializing or
+        // active and are named by every batch checkpoint in place of their
+        // closed parent.
+        self.closed.clear();
         for shard in shards.iter().cloned() {
             let shard_id = shard.shard_id.clone();
 
@@ -451,6 +493,7 @@ pub async fn initialize_state_from_checkpoint(
         blocked: HashMap::new(),
         initializing: HashMap::new(),
         historical: HashMap::new(),
+        closed: HashMap::new(),
     };
 
     let all_shards = sdk_client.get_all_shards(&stream_arn).await?;
@@ -582,6 +625,7 @@ mod tests {
                 blocked: HashMap::new(),
                 initializing: HashMap::new(),
                 historical: HashMap::new(),
+                closed: HashMap::new(),
             }
         }
     }

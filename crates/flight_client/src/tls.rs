@@ -38,6 +38,11 @@ pub enum Error {
     #[snafu(display("Unable to connect to endpoint: {source}"))]
     UnableToConnectToEndpoint { source: tonic::transport::Error },
 
+    #[snafu(display(
+        "Unable to connect to endpoint '{endpoint}': it uses TLS but names no valid host. Use a URL such as `grpc+tls://host:port`."
+    ))]
+    InvalidTlsEndpoint { endpoint: String },
+
     #[snafu(display("IO error: {source}"))]
     Io { source: std::io::Error },
 
@@ -131,37 +136,52 @@ struct TlsEndpointInfo {
     domain_name: String,
 }
 
+/// The schemes that ask for a TLS connection, compared without regard to case.
+const TLS_SCHEMES: [&str; 2] = ["https", "grpc+tls"];
+
+/// Whether a channel to `endpoint_str` connects with TLS.
+///
+/// The scheme decides, compared without regard to case as URI schemes are, so `GRPC+TLS://` and
+/// `HTTPS://` connect with TLS like their lower-case forms. Every channel this module builds makes
+/// the same decision: one to an endpoint this returns `true` for is encrypted, or is not built.
+#[must_use]
+pub fn uses_tls(endpoint_str: &str) -> bool {
+    endpoint_str.split_once("://").is_some_and(|(scheme, _)| {
+        TLS_SCHEMES
+            .iter()
+            .any(|tls_scheme| scheme.eq_ignore_ascii_case(tls_scheme))
+    })
+}
+
 /// Extracts TLS endpoint information from a URL.
 ///
-/// Handles `https://` and `grpc+tls://` schemes. For `grpc+tls://`, the scheme
-/// is normalized to `https://` since tonic's `Endpoint` only recognizes standard
-/// HTTP schemes.
+/// Handles the `https://` and `grpc+tls://` schemes, in any case. The scheme is normalized to
+/// `https://` since tonic's `Endpoint` only recognizes standard HTTP schemes.
 ///
-/// Returns `None` if the URL doesn't use a TLS scheme or if parsing fails.
-fn extract_tls_endpoint_info(endpoint_str: &str) -> Option<TlsEndpointInfo> {
-    let tls_prefixes = ["https://", "grpc+tls://"];
-
-    for prefix in &tls_prefixes {
-        if endpoint_str.starts_with(prefix) {
-            // Normalize grpc+tls:// to https:// for tonic compatibility
-            let normalized_url = if *prefix == "grpc+tls://" {
-                endpoint_str.replacen("grpc+tls://", "https://", 1)
-            } else {
-                endpoint_str.to_string()
-            };
-
-            if let Ok(url) = Url::parse(&normalized_url)
-                && let Some(host) = url.host_str()
-            {
-                return Some(TlsEndpointInfo {
-                    normalized_url,
-                    domain_name: host.to_string(),
-                });
-            }
-        }
+/// Returns `Ok(None)` if the URL doesn't use a TLS scheme.
+///
+/// # Errors
+///
+/// Will return `Err` if the URL uses a TLS scheme but names no host, so a channel to it is never
+/// built without TLS.
+fn extract_tls_endpoint_info(endpoint_str: &str) -> Result<Option<TlsEndpointInfo>> {
+    if !uses_tls(endpoint_str) {
+        return Ok(None);
     }
-
-    None
+    let Some((_, rest)) = endpoint_str.split_once("://") else {
+        return Ok(None);
+    };
+    let normalized_url = format!("https://{rest}");
+    let domain_name = Url::parse(&normalized_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .context(InvalidTlsEndpointSnafu {
+            endpoint: endpoint_str,
+        })?;
+    Ok(Some(TlsEndpointInfo {
+        normalized_url,
+        domain_name,
+    }))
 }
 
 /// Source material for a client TLS identity (cert + key pair).
@@ -347,7 +367,7 @@ async fn flight_endpoint(
     endpoint_str: &str,
     opts: &ClientTlsOptions,
 ) -> Result<(Endpoint, Option<[u8; 32]>)> {
-    if let Some(tls_info) = extract_tls_endpoint_info(endpoint_str) {
+    if let Some(tls_info) = extract_tls_endpoint_info(endpoint_str)? {
         // Use the normalized URL (https://) for tonic compatibility
         let mut endpoint = crate::configure_endpoint_for_high_throughput(
             Endpoint::from_str(&tls_info.normalized_url).context(UnableToConnectToEndpointSnafu)?,
@@ -387,42 +407,43 @@ async fn flight_endpoint(
 mod tests {
     use super::*;
 
+    fn tls_info(endpoint: &str) -> TlsEndpointInfo {
+        extract_tls_endpoint_info(endpoint)
+            .expect("a TLS endpoint with a host is valid")
+            .expect("the endpoint uses TLS")
+    }
+
     #[test]
     fn test_extract_tls_endpoint_info_grpc_tls_with_port() {
-        let info = extract_tls_endpoint_info("grpc+tls://localhost:31337")
-            .expect("should parse grpc+tls URL with port");
+        let info = tls_info("grpc+tls://localhost:31337");
         assert_eq!(info.normalized_url, "https://localhost:31337");
         assert_eq!(info.domain_name, "localhost");
     }
 
     #[test]
     fn test_extract_tls_endpoint_info_grpc_tls_without_port() {
-        let info = extract_tls_endpoint_info("grpc+tls://example.com")
-            .expect("should parse grpc+tls URL without port");
+        let info = tls_info("grpc+tls://example.com");
         assert_eq!(info.normalized_url, "https://example.com");
         assert_eq!(info.domain_name, "example.com");
     }
 
     #[test]
     fn test_extract_tls_endpoint_info_https_with_port() {
-        let info = extract_tls_endpoint_info("https://myhost.example.com:443")
-            .expect("should parse https URL with port");
+        let info = tls_info("https://myhost.example.com:443");
         assert_eq!(info.normalized_url, "https://myhost.example.com:443");
         assert_eq!(info.domain_name, "myhost.example.com");
     }
 
     #[test]
     fn test_extract_tls_endpoint_info_https_without_port() {
-        let info = extract_tls_endpoint_info("https://secure.example.org")
-            .expect("should parse https URL without port");
+        let info = tls_info("https://secure.example.org");
         assert_eq!(info.normalized_url, "https://secure.example.org");
         assert_eq!(info.domain_name, "secure.example.org");
     }
 
     #[test]
     fn test_extract_tls_endpoint_info_https_with_path() {
-        let info = extract_tls_endpoint_info("https://api.example.com:8443/v1/flight")
-            .expect("should parse https URL with path");
+        let info = tls_info("https://api.example.com:8443/v1/flight");
         assert_eq!(
             info.normalized_url,
             "https://api.example.com:8443/v1/flight"
@@ -432,38 +453,102 @@ mod tests {
 
     #[test]
     fn test_extract_tls_endpoint_info_http_returns_none() {
-        assert!(extract_tls_endpoint_info("http://localhost:8080").is_none());
+        assert!(
+            extract_tls_endpoint_info("http://localhost:8080")
+                .expect("a plaintext endpoint is valid")
+                .is_none()
+        );
     }
 
     #[test]
     fn test_extract_tls_endpoint_info_grpc_plaintext_returns_none() {
-        assert!(extract_tls_endpoint_info("grpc://localhost:50051").is_none());
+        assert!(
+            extract_tls_endpoint_info("grpc://localhost:50051")
+                .expect("a plaintext endpoint is valid")
+                .is_none()
+        );
     }
 
     #[test]
     fn test_extract_tls_endpoint_info_ipv4_address() {
-        let info = extract_tls_endpoint_info("grpc+tls://192.168.1.100:31337")
-            .expect("should parse grpc+tls URL with IPv4 address");
+        let info = tls_info("grpc+tls://192.168.1.100:31337");
         assert_eq!(info.normalized_url, "https://192.168.1.100:31337");
         assert_eq!(info.domain_name, "192.168.1.100");
     }
 
     #[test]
     fn test_extract_tls_endpoint_info_ipv6_address() {
-        let info = extract_tls_endpoint_info("https://[::1]:8443")
-            .expect("should parse https URL with IPv6 address");
+        let info = tls_info("https://[::1]:8443");
         assert_eq!(info.normalized_url, "https://[::1]:8443");
         assert_eq!(info.domain_name, "[::1]");
     }
 
     #[test]
     fn test_extract_tls_endpoint_info_empty_string() {
-        assert!(extract_tls_endpoint_info("").is_none());
+        assert!(
+            extract_tls_endpoint_info("")
+                .expect("an endpoint without a scheme is not a TLS endpoint")
+                .is_none()
+        );
     }
 
     #[test]
     fn test_extract_tls_endpoint_info_invalid_url() {
-        assert!(extract_tls_endpoint_info("grpc+tls://").is_none());
+        assert!(matches!(
+            extract_tls_endpoint_info("grpc+tls://"),
+            Err(Error::InvalidTlsEndpoint { endpoint }) if endpoint == "grpc+tls://"
+        ));
+    }
+
+    /// URI schemes are case-insensitive, so an upper- or mixed-case TLS scheme still connects
+    /// with TLS; a plaintext channel to it would send the connection's credentials unencrypted.
+    #[test]
+    fn test_extract_tls_endpoint_info_scheme_is_case_insensitive() {
+        for (endpoint, normalized_url) in [
+            ("GRPC+TLS://localhost:31337", "https://localhost:31337"),
+            ("Grpc+Tls://localhost:31337", "https://localhost:31337"),
+            ("HTTPS://localhost:8443", "https://localhost:8443"),
+            ("hTtPs://localhost:8443/v1", "https://localhost:8443/v1"),
+        ] {
+            assert!(uses_tls(endpoint), "{endpoint}");
+            let info = tls_info(endpoint);
+            assert_eq!(info.normalized_url, normalized_url, "{endpoint}");
+            assert_eq!(info.domain_name, "localhost", "{endpoint}");
+        }
+        for endpoint in [
+            "http://localhost:8080",
+            "HTTP://localhost:8080",
+            "grpc://localhost:50051",
+            "GRPC+TCP://localhost:50051",
+            " grpc+tls://localhost:31337",
+            "grpc+tls:localhost:31337",
+            "",
+        ] {
+            assert!(!uses_tls(endpoint), "{endpoint}");
+        }
+    }
+
+    /// A channel to a TLS endpoint is built with TLS whatever the scheme's case. A CA file that
+    /// does not exist is read only when TLS is configured, so its error shows the TLS branch ran;
+    /// a plaintext endpoint never reads it.
+    #[tokio::test]
+    async fn test_flight_endpoint_configures_tls_for_any_case_of_a_tls_scheme() {
+        let opts = ClientTlsOptions::ca_only(Some(PathBuf::from("/nonexistent/path/ca.pem")));
+        for endpoint in ["GRPC+TLS://localhost:31337", "HTTPS://localhost:8443"] {
+            let result = flight_endpoint(endpoint, &opts).await;
+            assert!(
+                matches!(result, Err(Error::CaCertificateFileNotFound { .. })),
+                "{endpoint} must configure TLS"
+            );
+        }
+        let (endpoint, _) = flight_endpoint("http://localhost:8080", &opts)
+            .await
+            .expect("a plaintext endpoint ignores TLS options");
+        assert_eq!(endpoint.uri().scheme_str(), Some("http"));
+        assert!(matches!(
+            flight_endpoint("GRPC+TLS://", &opts).await,
+            Err(Error::InvalidTlsEndpoint { .. })
+        ));
     }
 
     #[tokio::test]

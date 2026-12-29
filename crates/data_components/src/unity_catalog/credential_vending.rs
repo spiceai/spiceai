@@ -28,6 +28,7 @@ limitations under the License.
 //! lifetime of a table provider.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use object_store::aws::{AmazonS3Builder, AwsCredential, resolve_bucket_region};
@@ -81,16 +82,65 @@ pub enum Error {
     #[snafu(display(
         "Unity Catalog vended no {expected} credentials for the storage location '{url}'. Verify the table's storage location matches the credentials returned by the catalog."
     ))]
-    MissingVendedCredential { expected: &'static str, url: String },
+    MissingVendedCredential {
+        expected: &'static str,
+        url: String,
+        /// Whether the answer held a credential of another kind, which Spice cannot read
+        /// this storage with.
+        vended_another_kind: bool,
+    },
 
     #[snafu(display("Failed to create the Delta table at '{url}': {source}"))]
     CreateDeltaTable {
         url: String,
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+
+    /// The table did not open because Unity Catalog, which vended credentials when the
+    /// open began, gave none when the storage was read: it refused a later vend, or its
+    /// answer held no credential for the table's storage.
+    #[snafu(display("Failed to create the Delta table at '{url}': {source}"))]
+    CredentialsNotVended {
+        url: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl Error {
+    /// Whether a table that failed to open with vended credentials may still
+    /// be opened with the configured static storage credentials.
+    ///
+    /// Unity Catalog decides per principal whether a table's storage may be
+    /// read by an external engine. When the vending request itself fails, that
+    /// decision is a refusal or unknown, so reading the storage with the static
+    /// credentials would bypass it: the table must fail to open instead. The same
+    /// holds when a vend succeeds without a credential of any kind, and when the
+    /// vend that fails is a later one, made while the table opens: Unity Catalog
+    /// gave this principal nothing that reads the storage. An answer that holds
+    /// a credential of a kind Spice cannot read the storage with is Unity
+    /// Catalog letting the principal read it. The other errors are raised before
+    /// Unity Catalog is asked or for storage it vended credentials for, and
+    /// reflect a table or storage location credential vending cannot serve.
+    #[must_use]
+    pub fn allows_static_credentials_fallback(&self) -> bool {
+        match self {
+            Self::VendCredentials { .. } | Self::CredentialsNotVended { .. } => false,
+            Self::MissingVendedCredential {
+                vended_another_kind,
+                ..
+            } => *vended_another_kind,
+            Self::MissingTableId { .. }
+            | Self::InvalidStorageUrl { .. }
+            | Self::UnsupportedScheme { .. }
+            | Self::MissingBucket { .. }
+            | Self::ResolveBucketRegion { .. }
+            | Self::BuildObjectStore { .. }
+            | Self::CreateDeltaTable { .. } => true,
+        }
+    }
+}
 
 /// Refresh credentials this long before they expire.
 const REFRESH_MARGIN_MS: i64 = 5 * 60 * 1000;
@@ -139,6 +189,11 @@ pub struct VendedTableCredentials {
     table_id: String,
     operation: TableOperation,
     cached: RwLock<Option<CachedCredentials>>,
+    /// Whether Unity Catalog has ever given no usable credential when one was needed: a
+    /// vend failed, or its answer held none for the table's storage. A later vend that
+    /// succeeds does not clear it, so the reads that failed on the refusal are not taken
+    /// for storage failures because another read was served since.
+    not_vended: AtomicBool,
 }
 
 impl VendedTableCredentials {
@@ -149,6 +204,33 @@ impl VendedTableCredentials {
             table_id,
             operation,
             cached: RwLock::new(None),
+            not_vended: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether Unity Catalog has ever given no usable credential when one was needed.
+    #[cfg(any(test, feature = "delta_lake"))]
+    fn not_vended(&self) -> bool {
+        self.not_vended.load(Ordering::Relaxed)
+    }
+
+    /// The error for a vend whose answer, `vended`, holds no `expected` credential for
+    /// `url`. An answer that holds no credential of any kind is remembered as Unity
+    /// Catalog giving none.
+    fn missing(
+        &self,
+        expected: &'static str,
+        url: &str,
+        vended: &TemporaryTableCredentials,
+    ) -> Error {
+        let vended_another_kind = vended.holds_a_credential();
+        if !vended_another_kind {
+            self.not_vended.store(true, Ordering::Relaxed);
+        }
+        Error::MissingVendedCredential {
+            expected,
+            url: url.to_string(),
+            vended_another_kind,
         }
     }
 
@@ -176,11 +258,14 @@ impl VendedTableCredentials {
         }
 
         tracing::debug!(table_id = %self.table_id, "Vending temporary table credentials from Unity Catalog");
-        let creds = self
+        let vended = self
             .client
             .temporary_table_credentials(&self.table_id, self.operation)
-            .await
-            .context(VendCredentialsSnafu)?;
+            .await;
+        if vended.is_err() {
+            self.not_vended.store(true, Ordering::Relaxed);
+        }
+        let creds = vended.context(VendCredentialsSnafu)?;
 
         let cached = CachedCredentials {
             creds: creds.clone(),
@@ -228,15 +313,12 @@ impl CredentialProvider for VendedAwsCredentialProvider {
             .get()
             .await
             .map_err(|e| to_object_store_error("S3", e))?;
-        let aws = creds.aws_temp_credentials.ok_or_else(|| {
-            to_object_store_error(
+        let Some(aws) = creds.aws_temp_credentials.clone() else {
+            return Err(to_object_store_error(
                 "S3",
-                Error::MissingVendedCredential {
-                    expected: "AWS",
-                    url: self.url.clone(),
-                },
-            )
-        })?;
+                self.credentials.missing("AWS", &self.url, &creds),
+            ));
+        };
         Ok(Arc::new(AwsCredential {
             key_id: aws.access_key_id,
             secret_key: aws.secret_access_key,
@@ -262,15 +344,12 @@ impl CredentialProvider for VendedAzureCredentialProvider {
             .get()
             .await
             .map_err(|e| to_object_store_error("MicrosoftAzure", e))?;
-        let sas = creds.azure_user_delegation_sas.ok_or_else(|| {
-            to_object_store_error(
+        let Some(sas) = creds.azure_user_delegation_sas.clone() else {
+            return Err(to_object_store_error(
                 "MicrosoftAzure",
-                Error::MissingVendedCredential {
-                    expected: "Azure SAS",
-                    url: self.url.clone(),
-                },
-            )
-        })?;
+                self.credentials.missing("Azure SAS", &self.url, &creds),
+            ));
+        };
         Ok(Arc::new(AzureCredential::SASToken(parse_sas_token(
             &sas.sas_token,
         ))))
@@ -294,15 +373,12 @@ impl CredentialProvider for VendedGcpCredentialProvider {
             .get()
             .await
             .map_err(|e| to_object_store_error("GCS", e))?;
-        let token = creds.gcp_oauth_token.ok_or_else(|| {
-            to_object_store_error(
+        let Some(token) = creds.gcp_oauth_token.clone() else {
+            return Err(to_object_store_error(
                 "GCS",
-                Error::MissingVendedCredential {
-                    expected: "GCP",
-                    url: self.url.clone(),
-                },
-            )
-        })?;
+                self.credentials.missing("GCP", &self.url, &creds),
+            ));
+        };
         Ok(Arc::new(GcpCredential {
             bearer: token.oauth_token,
         }))
@@ -410,9 +486,12 @@ mod delta {
     /// Creates Delta Lake table providers whose object stores authenticate
     /// with vended Unity Catalog credentials.
     ///
-    /// Tables that cannot be vended (no table ID, unsupported storage scheme,
-    /// or the catalog denies vending) fall back to the static storage
-    /// credentials in `params`, with a warning.
+    /// Tables that cannot be vended (no table ID, an unsupported storage scheme,
+    /// or a vended credential of a kind Spice cannot read the storage with) fall
+    /// back to the static storage credentials in `params`, with a warning. So
+    /// does a table whose storage fails after Unity Catalog vended credentials
+    /// for it. A table Unity Catalog refuses to vend for, or vends nothing for,
+    /// does not open.
     pub struct VendedDeltaTableFactory {
         client: Arc<UnityCatalog>,
         params: HashMap<String, SecretString>,
@@ -459,6 +538,25 @@ mod delta {
         }
     }
 
+    /// The credential `vended` lacks for a storage location of `scheme`, by the name
+    /// [`Error::MissingVendedCredential`] gives it. `None` when it holds the credential,
+    /// and for a scheme credential vending does not serve, which
+    /// [`vended_object_store`] refuses.
+    fn missing_credential(
+        scheme: &str,
+        vended: &TemporaryTableCredentials,
+    ) -> Option<&'static str> {
+        match scheme {
+            "s3" | "s3a" => vended.aws_temp_credentials.is_none().then_some("AWS"),
+            "abfss" | "abfs" | "az" | "azure" | "wasbs" | "wasb" => vended
+                .azure_user_delegation_sas
+                .is_none()
+                .then_some("Azure SAS"),
+            "gs" => vended.gcp_oauth_token.is_none().then_some("GCP"),
+            _ => None,
+        }
+    }
+
     /// Builds a [`DeltaTable`] for a Unity Catalog table whose object store
     /// authenticates with vended, refresh-aware credentials.
     pub async fn vended_delta_table(
@@ -482,16 +580,32 @@ mod delta {
         ));
 
         // Vend eagerly so a denial surfaces as a clear, direct error (and
-        // primes the cache) before any Delta log I/O is attempted.
-        credentials.get().await?;
+        // primes the cache) before any Delta log I/O is attempted. So does an
+        // answer without a credential for the table's storage: checked here,
+        // nothing that building the object store can fail on, such as resolving
+        // the bucket's region, is taken for a storage the static credentials may
+        // read in its place.
+        let vended = credentials.get().await?;
+        if let Some(expected) = missing_credential(table_url.scheme(), &vended) {
+            return Err(credentials.missing(expected, delta_path, &vended));
+        }
 
-        let store = vended_object_store(&table_url, credentials, aws_region).await?;
+        let store = vended_object_store(&table_url, Arc::clone(&credentials), aws_region).await?;
 
         DeltaTable::open_with_object_store(delta_path.to_string(), store)
             .await
-            .map_err(|e| Error::CreateDeltaTable {
-                url: delta_path.to_string(),
-                source: Box::new(e),
+            .map_err(|e| {
+                let url = delta_path.to_string();
+                let source: Box<dyn std::error::Error + Send + Sync> = Box::new(e);
+                // The open reads the storage with credentials it asks for as it goes, so
+                // it also fails when Unity Catalog stops giving them. That is the
+                // catalog's answer for this table, not a storage the static credentials
+                // may read in its place.
+                if credentials.not_vended() {
+                    Error::CredentialsNotVended { url, source }
+                } else {
+                    Error::CreateDeltaTable { url, source }
+                }
             })
     }
 
@@ -518,6 +632,7 @@ mod delta {
             let delta_path = table_reference.table().to_string();
             match self.vended_table_provider(table, &delta_path).await {
                 Ok(provider) => Ok(provider),
+                Err(err) if !err.allows_static_credentials_fallback() => Err(err.into()),
                 Err(err) => {
                     tracing::warn!(
                         table = %table.full_name(),
@@ -548,6 +663,7 @@ mod tests {
                 azure_user_delegation_sas: None,
                 gcp_oauth_token: None,
                 r2_temp_credentials: None,
+                azure_aad: None,
                 expiration_time,
                 url: None,
             },
@@ -869,6 +985,240 @@ mod tests {
             assert!(
                 message.contains("EXTERNAL USE SCHEMA"),
                 "error should carry remediation guidance, got: {message}"
+            );
+        }
+
+        /// The error from opening `s3://bucket/path` with credentials vended by `server`.
+        /// The table's storage is never reached: each case fails where the object store
+        /// asks for the credential to sign its first request with.
+        #[cfg(feature = "delta_lake")]
+        async fn open_error(server: &MockServer) -> Error {
+            let table: crate::unity_catalog::UCTable = serde_json::from_value(serde_json::json!({
+                "name": "t",
+                "catalog_name": "c",
+                "schema_name": "s",
+                "storage_location": "s3://bucket/path",
+                "table_id": "table-uuid-1"
+            }))
+            .expect("a table");
+            let client =
+                UnityCatalog::new(Endpoint(server.uri()), None, None).expect("client should build");
+            vended_delta_table(
+                Arc::new(client),
+                &table,
+                "s3://bucket/path",
+                Some("us-east-1".to_string()),
+            )
+            .await
+            .expect_err("the table does not open")
+        }
+
+        /// Unity Catalog vends once, with credentials that have already expired, and
+        /// refuses every later vend, as it does when a grant is revoked. The open vends
+        /// again for its first read of the storage and fails on that refusal, which the
+        /// static credentials must not replace.
+        #[cfg(feature = "delta_lake")]
+        #[tokio::test]
+        async fn a_vend_refused_while_the_table_opens_does_not_fall_back() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/2.1/unity-catalog/temporary-table-credentials"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(aws_vending_response(
+                        "AKIA-EXPIRED",
+                        now_millis() - MINUTE_MS,
+                    )),
+                )
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/api/2.1/unity-catalog/temporary-table-credentials"))
+                .respond_with(
+                    ResponseTemplate::new(403)
+                        .set_body_string("PERMISSION_DENIED: missing EXTERNAL USE SCHEMA"),
+                )
+                .expect(1..)
+                .mount(&server)
+                .await;
+
+            let err = open_error(&server).await;
+            assert!(
+                err.to_string().contains("EXTERNAL USE SCHEMA"),
+                "the open fails on the refused vend, got: {err}"
+            );
+            assert!(!err.allows_static_credentials_fallback(), "{err}");
+        }
+
+        /// The error of an open whose only vend Unity Catalog answers with `answer`.
+        #[cfg(feature = "delta_lake")]
+        async fn open_error_for_answer(answer: serde_json::Value) -> Error {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/2.1/unity-catalog/temporary-table-credentials"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .expect(1)
+                .mount(&server)
+                .await;
+            open_error(&server).await
+        }
+
+        /// Unity Catalog answers the vend with no credential of any kind, so it granted
+        /// nothing that reads the table.
+        ///
+        /// The answer is checked before the object store is built, so nothing that
+        /// building it can fail on (resolving the bucket's region, for one) is taken
+        /// for a storage the static credentials may read.
+        #[cfg(feature = "delta_lake")]
+        #[tokio::test]
+        async fn a_vend_without_a_credential_does_not_fall_back() {
+            let err = open_error_for_answer(serde_json::json!({
+                "expiration_time": now_millis() + 60 * MINUTE_MS,
+                "url": "s3://bucket/path"
+            }))
+            .await;
+            assert!(
+                matches!(
+                    err,
+                    Error::MissingVendedCredential {
+                        expected: "AWS",
+                        vended_another_kind: false,
+                        ..
+                    }
+                ),
+                "the open fails on the missing credential, got: {err:?}"
+            );
+            assert!(!err.allows_static_credentials_fallback(), "{err}");
+        }
+
+        /// Unity Catalog answers the vend with a credential Spice cannot read the table's
+        /// storage with: one for another cloud, or a Microsoft Entra ID token. It let the
+        /// principal read the table, so the static credentials may.
+        #[cfg(feature = "delta_lake")]
+        #[tokio::test]
+        async fn a_vend_with_a_credential_of_another_kind_may_fall_back() {
+            for credential in [
+                serde_json::json!({ "azure_user_delegation_sas": { "sas_token": "sv=1&sig=abc" } }),
+                serde_json::json!({ "azure_aad": { "aad_token": "CANARY-TOKEN" } }),
+                serde_json::json!({ "gcp_oauth_token": { "oauth_token": "ya29.token" } }),
+            ] {
+                let mut answer = credential.clone();
+                answer["expiration_time"] = serde_json::json!(now_millis() + 60 * MINUTE_MS);
+                answer["url"] = serde_json::json!("s3://bucket/path");
+
+                let err = open_error_for_answer(answer).await;
+                assert!(
+                    matches!(
+                        err,
+                        Error::MissingVendedCredential {
+                            expected: "AWS",
+                            vended_another_kind: true,
+                            ..
+                        }
+                    ),
+                    "the open fails on the missing credential for {credential}, got: {err:?}"
+                );
+                assert!(
+                    err.allows_static_credentials_fallback(),
+                    "{credential}: {err}"
+                );
+            }
+        }
+
+        /// A vend that Unity Catalog refuses is remembered when a later vend succeeds, so
+        /// an open that failed on the refusal is not taken for a storage failure.
+        #[tokio::test]
+        async fn a_refused_vend_is_remembered_after_a_later_vend_succeeds() {
+            let server = MockServer::start().await;
+            let vend = || {
+                Mock::given(method("POST"))
+                    .and(path("/api/2.1/unity-catalog/temporary-table-credentials"))
+            };
+            vend()
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(aws_vending_response(
+                        "AKIA-EXPIRED",
+                        now_millis() - MINUTE_MS,
+                    )),
+                )
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            vend()
+                .respond_with(ResponseTemplate::new(403).set_body_string("PERMISSION_DENIED"))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            vend()
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(aws_vending_response(
+                        "AKIA-FRESH",
+                        now_millis() + 60 * MINUTE_MS,
+                    )),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let credentials = make_credentials(&server);
+            credentials.get().await.expect("the first vend succeeds");
+            assert!(!credentials.not_vended());
+            credentials
+                .get()
+                .await
+                .expect_err("the second vend is refused");
+            assert!(credentials.not_vended());
+            let third = credentials.get().await.expect("the third vend succeeds");
+            assert_eq!(vended_key_and_expiry(&third).0, "AKIA-FRESH");
+            assert!(credentials.not_vended(), "the refusal is remembered");
+        }
+
+        /// The errors raised before Unity Catalog is asked, or for storage it vended
+        /// credentials for, leave the configured static credentials to open the table.
+        #[test]
+        fn only_errors_that_are_not_a_refusal_fall_back() {
+            let url = || "s3://bucket/path".to_string();
+            assert!(
+                Error::MissingTableId {
+                    table: "c.s.t".to_string()
+                }
+                .allows_static_credentials_fallback()
+            );
+            assert!(
+                Error::UnsupportedScheme {
+                    url: "r2://bucket/path".to_string(),
+                    scheme: "r2".to_string()
+                }
+                .allows_static_credentials_fallback()
+            );
+            assert!(Error::MissingBucket { url: url() }.allows_static_credentials_fallback());
+            assert!(
+                Error::CreateDeltaTable {
+                    url: url(),
+                    source: "no `_delta_log` found".into()
+                }
+                .allows_static_credentials_fallback()
+            );
+            // Unity Catalog let the principal read the table when it answered with a
+            // credential, of whatever kind, and gave it nothing when it answered with none.
+            assert!(
+                Error::MissingVendedCredential {
+                    expected: "AWS",
+                    url: url(),
+                    vended_another_kind: true,
+                }
+                .allows_static_credentials_fallback()
+            );
+            assert!(
+                !Error::MissingVendedCredential {
+                    expected: "AWS",
+                    url: url(),
+                    vended_another_kind: false,
+                }
+                .allows_static_credentials_fallback()
             );
         }
     }

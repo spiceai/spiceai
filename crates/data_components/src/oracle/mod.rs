@@ -40,6 +40,7 @@ mod convert;
 mod execution_plan;
 mod filter;
 pub mod provider;
+pub mod wallet;
 
 // Re-export the native Oracle connector for use in dependent crates (e.g., integration tests)
 pub use oracle::Connector as oracle_connector;

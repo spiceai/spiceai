@@ -136,8 +136,8 @@ fn parse_s3_record(record: &Value) -> Result<S3ObjectEvent, ParseError> {
         .and_then(Value::as_str)
         .ok_or_else(|| ParseError::Unrecognized {
             detail: "S3 record is missing `s3.bucket.name`".to_string(),
-        })?
-        .to_string();
+        })
+        .and_then(|name| checked_bucket(name, "s3.bucket.name"))?;
     let encoded_key = record
         .pointer("/s3/object/key")
         .and_then(Value::as_str)
@@ -149,7 +149,7 @@ fn parse_s3_record(record: &Value) -> Result<S3ObjectEvent, ParseError> {
         kind: event_kind(&event_name),
         event_name,
         bucket,
-        key: decode_s3_key(encoded_key),
+        key: checked_key(decode_s3_key(encoded_key), "s3.object.key")?,
     })
 }
 
@@ -179,8 +179,8 @@ fn parse_eventbridge_detail(value: &Value) -> Result<S3ObjectEvent, ParseError> 
         .and_then(Value::as_str)
         .ok_or_else(|| ParseError::Unrecognized {
             detail: "EventBridge detail is missing `detail.bucket.name`".to_string(),
-        })?
-        .to_string();
+        })
+        .and_then(|name| checked_bucket(name, "detail.bucket.name"))?;
     // EventBridge delivers `detail.object.key` unencoded. Do not run it through
     // `decode_s3_key` (`+` → space, `%xx` decode) or the object path is wrong.
     let key = value
@@ -188,8 +188,8 @@ fn parse_eventbridge_detail(value: &Value) -> Result<S3ObjectEvent, ParseError> 
         .and_then(Value::as_str)
         .ok_or_else(|| ParseError::Unrecognized {
             detail: "EventBridge detail is missing `detail.object.key`".to_string(),
-        })?
-        .to_string();
+        })
+        .and_then(|key| checked_key(key.to_string(), "detail.object.key"))?;
 
     Ok(S3ObjectEvent {
         kind: event_kind(&event_name),
@@ -199,16 +199,73 @@ fn parse_eventbridge_detail(value: &Value) -> Result<S3ObjectEvent, ParseError> 
     })
 }
 
+/// Longest S3 bucket name. Buckets named today are at most 63 characters, but
+/// general purpose buckets created in `us-east-1` before 1 March 2018 could
+/// have names up to 255 characters, and those still send notifications. See:
+/// <https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html>
+const MAX_BUCKET_NAME_BYTES: usize = 255;
+
+/// Longest S3 object key, in UTF-8 bytes. See:
+/// <https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html>
+const MAX_OBJECT_KEY_BYTES: usize = 1024;
+
+/// Most characters of an unexpected `source` / `eventSource` value quoted in a
+/// parse error, so a forged message cannot make the error (and the log line
+/// that carries it) arbitrarily large.
+const MAX_QUOTED_SOURCE_CHARS: usize = 64;
+
+/// A bucket name S3 could have sent. A longer one is not from S3, and is
+/// rejected without quoting it.
+fn checked_bucket(name: &str, field: &str) -> Result<String, ParseError> {
+    if name.len() > MAX_BUCKET_NAME_BYTES {
+        return Err(ParseError::Unrecognized {
+            detail: format!(
+                "`{field}` is {} bytes, longer than the {MAX_BUCKET_NAME_BYTES}-byte S3 bucket name limit",
+                name.len()
+            ),
+        });
+    }
+    Ok(name.to_string())
+}
+
+/// An object key S3 could have sent. A longer one is not from S3, and is
+/// rejected without quoting it.
+fn checked_key(key: String, field: &str) -> Result<String, ParseError> {
+    if key.len() > MAX_OBJECT_KEY_BYTES {
+        return Err(ParseError::Unrecognized {
+            detail: format!(
+                "`{field}` is {} bytes, longer than the {MAX_OBJECT_KEY_BYTES}-byte S3 object key limit",
+                key.len()
+            ),
+        });
+    }
+    Ok(key)
+}
+
+/// `value` cut to [`MAX_QUOTED_SOURCE_CHARS`] characters, with `…` when cut.
+fn quoted_source(value: &str) -> String {
+    match value.char_indices().nth(MAX_QUOTED_SOURCE_CHARS) {
+        Some((end, _)) => format!("{}…", &value[..end]),
+        None => value.to_string(),
+    }
+}
+
 fn eventbridge_source_error_detail(source: Option<&str>) -> String {
     match source.filter(|got| !got.is_empty()) {
-        Some(got) => format!("EventBridge event `source` must be `aws.s3`, not '{got}'"),
+        Some(got) => format!(
+            "EventBridge event `source` must be `aws.s3`, not '{}'",
+            quoted_source(got)
+        ),
         None => "EventBridge event `source` must be `aws.s3`".to_string(),
     }
 }
 
 fn s3_record_source_error_detail(source: Option<&str>) -> String {
     match source.filter(|got| !got.is_empty()) {
-        Some(got) => format!("S3 record `eventSource` must be `aws:s3`, not '{got}'"),
+        Some(got) => format!(
+            "S3 record `eventSource` must be `aws:s3`, not '{}'",
+            quoted_source(got)
+        ),
         None => "S3 record `eventSource` must be `aws:s3`".to_string(),
     }
 }
@@ -530,5 +587,93 @@ mod tests {
             ObjectEventKind::Removed
         );
         assert_eq!(event_kind("s3:ObjectCreated:*"), ObjectEventKind::Created);
+    }
+
+    fn eventbridge_body(source: &str, bucket: &str, key: &str) -> String {
+        serde_json::json!({
+            "source": source,
+            "detail-type": "Object Created",
+            "detail": {"bucket": {"name": bucket}, "object": {"key": key}}
+        })
+        .to_string()
+    }
+
+    fn records_body(bucket: &str, encoded_key: &str) -> String {
+        serde_json::json!({"Records": [{
+            "eventSource": "aws:s3",
+            "eventName": "ObjectCreated:Put",
+            "s3": {"bucket": {"name": bucket}, "object": {"key": encoded_key}}
+        }]})
+        .to_string()
+    }
+
+    #[test]
+    fn object_key_is_limited_to_s3_maximum_bytes() {
+        // 512 two-byte characters is exactly 1024 bytes: the S3 maximum.
+        let at_limit = "é".repeat(512);
+        let events = parse_notification_body(&eventbridge_body("aws.s3", "my-bucket", &at_limit))
+            .expect("a 1024-byte key is a valid S3 key");
+        assert_eq!(events[0].key, at_limit);
+
+        let over = format!("{at_limit}x");
+        let err = parse_notification_body(&eventbridge_body("aws.s3", "my-bucket", &over))
+            .expect_err("a 1025-byte key cannot come from S3");
+        assert_eq!(
+            err.to_string(),
+            "SQS message body is not an S3 event notification: `detail.object.key` is 1025 bytes, longer than the 1024-byte S3 object key limit"
+        );
+
+        // A Records key is limited after decoding: 1024 `%41` escapes are
+        // 3072 encoded bytes but a 1024-byte key.
+        let encoded = "%41".repeat(1024);
+        let events = parse_notification_body(&records_body("my-bucket", &encoded))
+            .expect("a key that decodes to 1024 bytes is valid");
+        assert_eq!(events[0].key, "A".repeat(1024));
+        let err = parse_notification_body(&records_body("my-bucket", &format!("{encoded}B")))
+            .expect_err("a key that decodes to 1025 bytes cannot come from S3");
+        assert_eq!(
+            err.to_string(),
+            "SQS message body is not an S3 event notification: `s3.object.key` is 1025 bytes, longer than the 1024-byte S3 object key limit"
+        );
+    }
+
+    #[test]
+    fn bucket_name_is_limited_to_s3_maximum_bytes() {
+        // A legacy us-east-1 bucket name may be up to 255 characters.
+        let at_limit = "b".repeat(255);
+        let events = parse_notification_body(&eventbridge_body("aws.s3", &at_limit, "k"))
+            .expect("a 255-byte legacy bucket name is valid");
+        assert_eq!(events[0].bucket, at_limit);
+        let events = parse_notification_body(&records_body(&at_limit, "k"))
+            .expect("a 255-byte legacy bucket name is valid");
+        assert_eq!(events[0].bucket, at_limit);
+
+        let over = "b".repeat(256);
+        let err = parse_notification_body(&eventbridge_body("aws.s3", &over, "k"))
+            .expect_err("a 256-byte bucket name cannot come from S3");
+        assert_eq!(
+            err.to_string(),
+            "SQS message body is not an S3 event notification: `detail.bucket.name` is 256 bytes, longer than the 255-byte S3 bucket name limit"
+        );
+        let err = parse_notification_body(&records_body(&over, "k"))
+            .expect_err("a 256-byte bucket name cannot come from S3");
+        assert_eq!(
+            err.to_string(),
+            "SQS message body is not an S3 event notification: `s3.bucket.name` is 256 bytes, longer than the 255-byte S3 bucket name limit"
+        );
+    }
+
+    #[test]
+    fn unexpected_source_is_quoted_at_most_64_characters() {
+        let long_source = "é".repeat(10_000);
+        let err = parse_notification_body(&eventbridge_body(&long_source, "my-bucket", "k"))
+            .expect_err("a non-S3 source must fail closed");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "SQS message body is not an S3 event notification: EventBridge event `source` must be `aws.s3`, not '{}…'",
+                "é".repeat(64)
+            )
+        );
     }
 }

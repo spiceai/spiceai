@@ -120,6 +120,7 @@ impl DatabricksDelta {
                 .map(|s| s.expose_secret().to_string());
             match vended_delta_table(Arc::clone(client), &table, &table_uri, aws_region).await {
                 Ok(delta) => return Ok(Arc::new(delta) as Arc<dyn TableProvider>),
+                Err(err) if !err.allows_static_credentials_fallback() => return Err(err.into()),
                 Err(err) => {
                     tracing::warn!(
                         table = %table.full_name(),

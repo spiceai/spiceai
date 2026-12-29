@@ -9042,7 +9042,7 @@
           "type": "string"
         },
         "scylladb_ssl": {
-          "description": "Whether to use SSL/TLS for the connection. Defaults to false.",
+          "description": "TLS is not supported: 'true' is rejected rather than connecting in plaintext. Defaults to false.",
           "type": "string"
         },
         "connection_timeout": {

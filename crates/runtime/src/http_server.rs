@@ -34,8 +34,9 @@ use tokio::net::TcpStream;
 use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::sync::watch::{self, Receiver};
 use tokio_util::sync::CancellationToken;
+use tower::util::MapRequest;
 
-use crate::{Runtime, config::Config};
+use crate::{Runtime, config::Config, http_request_body::MinDataRateBody};
 #[cfg(test)]
 use tokio_rustls::TlsAcceptor;
 
@@ -179,16 +180,34 @@ pub fn process_tcp_stream(stream: TcpStream, routes: Router, on_shutdown: Receiv
 /// otherwise hold connections (and their spawned tasks/FDs) open indefinitely.
 const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Gives a request's body the minimum data rate of [`MinDataRateBody`].
+pub type RequireBodyDataRate = fn(
+    hyper::Request<hyper::body::Incoming>,
+) -> hyper::Request<MinDataRateBody<hyper::body::Incoming>>;
+
+fn require_body_data_rate(
+    request: hyper::Request<hyper::body::Incoming>,
+) -> hyper::Request<MinDataRateBody<hyper::body::Incoming>> {
+    request.map(MinDataRateBody::new)
+}
+
+/// The hyper service [`serve_connection`] serves a [`Router`] with.
+pub type HttpService = TowerToHyperService<MapRequest<Router, RequireBodyDataRate>>;
+
 /// A hyper connection serving `service` on `stream`, HTTP/1 and HTTP/2, with the HTTP/1
-/// header-read timeout.
+/// header-read timeout and, on both protocols, the minimum request-body data rate of
+/// [`MinDataRateBody`].
 pub fn serve_connection<S>(
     stream: S,
     service: Router,
-) -> Connection<'static, TokioIo<S>, TowerToHyperService<Router>, TokioExecutor>
+) -> Connection<'static, TokioIo<S>, HttpService, TokioExecutor>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let hyper_service = TowerToHyperService::new(service);
+    let hyper_service = TowerToHyperService::new(MapRequest::new(
+        service,
+        require_body_data_rate as RequireBodyDataRate,
+    ));
     let mut builder = Builder::new(TokioExecutor::new());
     // Apply an HTTP/1 header-read timeout (auto HTTP/1+2 serving is preserved).
     // HTTP/2 has its own framing/flow-control limits, so this targets the
@@ -204,7 +223,7 @@ where
 
 /// Drives `conn` to completion, shutting it down gracefully once `on_shutdown` fires.
 pub async fn handle_connection<S>(
-    conn: Connection<'static, TokioIo<S>, TowerToHyperService<Router>, TokioExecutor>,
+    conn: Connection<'static, TokioIo<S>, HttpService, TokioExecutor>,
     mut on_shutdown: Receiver<()>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,

@@ -21,8 +21,9 @@ use snafu::ResultExt;
 use std::{any::Any, collections::HashMap, sync::Arc};
 
 use crate::{
-    Document, DocumentParser, DocumentParserFactory, DocumentType, InternalParsingSnafu, Result,
-    archive::{Limits, ensure_text_within_limit, rebuild_package},
+    Charge, Document, DocumentParser, DocumentParserFactory, DocumentType, InternalParsingSnafu,
+    ParseMemory, READER_BYTES_PER_INPUT_BYTE, Result,
+    archive::{Limits, ensure_text_within_limit, rebuild_package_charged},
 };
 
 pub struct DocxParserFactory {}
@@ -52,11 +53,20 @@ impl DocxParser {
 
 #[async_trait::async_trait]
 impl DocumentParser for DocxParser {
-    async fn parse(&self, raw: &Bytes) -> Result<Arc<dyn Document>> {
+    async fn parse_within(
+        &self,
+        raw: &Bytes,
+        memory: Arc<dyn ParseMemory>,
+    ) -> Result<Arc<dyn Document>> {
         let raw = raw.clone();
+        let charge = Charge::new(memory, DocumentType::Docx);
         let doc = crate::parse_blocking(DocumentType::Docx, move || {
             // `read_docx` decompresses every part it reads without a size limit.
-            let package = rebuild_package(&raw, DocumentType::Docx, Limits::DEFAULT)?;
+            let package =
+                rebuild_package_charged(&raw, DocumentType::Docx, Limits::DEFAULT, &charge)?;
+            // `read_docx` copies the package's parts, builds the document tree from
+            // them, and the text is rendered from that tree.
+            charge.grow((package.len() as u64).saturating_mul(READER_BYTES_PER_INPUT_BYTE))?;
             let doc = read_docx(&package).boxed().context(InternalParsingSnafu {
                 format: DocumentType::Docx,
             })?;

@@ -42,7 +42,9 @@ use snafu::prelude::*;
 use tokio_stream::adapters::Peekable;
 use tonic::{Request, Response, Status, Streaming};
 
-use super::{DecodableSchema, prepared_statement_handle, within_decompression_bound};
+use super::{
+    DecodableSchema, ParameterDecodeBudget, prepared_statement_handle, within_decompression_bound,
+};
 use crate::{
     datafusion::{
         query::{run_transaction, schema_statement, transaction_statements},
@@ -470,13 +472,19 @@ pub(crate) async fn do_put_query(
     let _start = metrics::track_flight_request("do_put", Some("prepared_statement_query")).await;
     tracing::debug!("do_put_query: Binding parameters to prepared statement");
 
+    // The handle is checked before any parameter is read, so a request naming no statement
+    // this server prepared is refused without decoding what it sent.
+    let mut stmt = prepared_statement_handle::open(&query.prepared_statement_handle)?;
+
     let decodable = DecodableSchema::default();
     let streaming_flight = streaming_flight.map({
         let decodable = decodable.clone();
+        let mut budget = ParameterDecodeBudget::default();
         move |flight_data| {
             flight_data
                 .map_err(|status| FlightError::Tonic(Box::new(status)))
                 .and_then(within_decompression_bound)
+                .and_then(|message| budget.admit(message))
                 .map(|message| decodable.repair(message))
         }
     });
@@ -505,7 +513,6 @@ pub(crate) async fn do_put_query(
         bytes
     };
 
-    let mut stmt = prepared_statement_handle::open(&query.prepared_statement_handle)?;
     stmt.parameters = parameters;
     stmt.parameter_schema = Some(schema_bytes);
     let handle = prepared_statement_handle::seal(&stmt)?;

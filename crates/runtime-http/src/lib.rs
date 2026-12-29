@@ -27,7 +27,7 @@ use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use axum::Router;
-use runtime_auth::{IdentitySource, layer::http::AuthLayer};
+use runtime_auth::layer::http::AuthLayer;
 use snafu::prelude::*;
 use spicepod::component::runtime::CorsConfig;
 use tokio::net::TcpListener;
@@ -182,8 +182,11 @@ async fn start(rt: Arc<Runtime>, options: HttpServeOptions) -> Result<()> {
                             stream,
                             acceptor,
                             routes.clone(),
-                            identity_source,
-                            config.client_auth,
+                            mtls::ClientCertPolicy {
+                                identity_source,
+                                client_auth: config.client_auth,
+                                trust_anchors: config.client_trust_anchors(),
+                            },
                             shutdown_notify.subscribe(),
                             runtime_tls::TLS_HANDSHAKE_TIMEOUT,
                         );
@@ -219,8 +222,7 @@ fn process_tls_tcp_stream(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     routes: Router,
-    identity_source: IdentitySource,
-    client_auth: runtime_tls::ClientAuthEnforcement,
+    client_certs: mtls::ClientCertPolicy,
     on_shutdown: Receiver<()>,
     handshake_timeout: Duration,
 ) {
@@ -236,8 +238,7 @@ fn process_tls_tcp_stream(
                 // sees the same `Arc<PerConnTls>` in its extensions.
                 let per_conn = mtls::PerConnTls::build(
                     tls_stream.get_ref().1.peer_certificates(),
-                    identity_source,
-                    client_auth,
+                    &client_certs,
                 );
                 let routes = mtls::install_per_conn_extension(routes, per_conn);
                 let conn = serve_connection(tls_stream, routes);
@@ -295,8 +296,11 @@ mod tests {
                 stream,
                 test_tls_acceptor(),
                 ok_router(),
-                IdentitySource::Anonymous,
-                runtime_tls::ClientAuthEnforcement::Disabled,
+                mtls::ClientCertPolicy {
+                    identity_source: runtime_auth::IdentitySource::Anonymous,
+                    client_auth: runtime_tls::ClientAuthEnforcement::Disabled,
+                    trust_anchors: None,
+                },
                 shutdown_rx,
                 Duration::from_millis(200),
             );

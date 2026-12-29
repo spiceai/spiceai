@@ -37,9 +37,12 @@ use std::time::Duration;
 
 use crate::location::RepoId;
 
-/// Directories the cache creates under its root are `0755` and its files `0644`, whatever the
-/// process umask. The root, and any directory above it the cache creates, are `0755` narrowed
-/// by the umask, so the root's mode decides who else can read the cache.
+/// The most open modes the cache creates its directories and files with: `0755` and `0644`,
+/// narrowed by the process umask and never widened, as `huggingface_hub` does. Under the
+/// default umask (`022`) other accounts can read the cache, so the `hf` CLI run by another
+/// account reuses it; a restrictive umask (`077`) keeps downloads, including those of private
+/// and gated repositories, readable only by the account that downloaded them. No umask makes
+/// a file writable by another account.
 #[cfg(unix)]
 const DIR_MODE: u32 = 0o755;
 #[cfg(unix)]
@@ -251,16 +254,11 @@ impl HubCache {
         loop {
             let open_path = path.clone();
             let file = tokio::task::spawn_blocking(move || {
-                let file = file_options()
+                file_options()
                     .create(true)
                     .truncate(false)
                     .write(true)
-                    .open(open_path)?;
-                // A lock file another account created keeps the mode that account gave it.
-                match set_file_mode(&file) {
-                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(file),
-                    set => set.map(|()| file),
-                }
+                    .open(open_path)
             })
             .await
             .map_err(io::Error::other)??;
@@ -288,18 +286,16 @@ impl HubCache {
         }
     }
 
-    /// Creates `dir` and any missing parents. Each one it creates under the root is `0755`,
-    /// whatever the umask; the root and the directories above it are `0755` narrowed by the
-    /// umask. A directory another process creates meanwhile keeps the mode that process gave it.
+    /// Creates `dir` and any missing parents, each `0755` narrowed by the umask. A directory
+    /// another process creates meanwhile keeps the mode that process gave it.
     pub(crate) async fn ensure_dir(&self, dir: &Path) -> io::Result<()> {
         if tokio::fs::metadata(dir).await.is_ok_and(|m| m.is_dir()) {
             return Ok(());
         }
-        let root = self.root.clone();
         let dir = dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
             // Each missing directory is created on its own, outermost first, so every one this
-            // call creates under the root gets its mode, not just the last.
+            // call creates gets the cache's mode, not just the last.
             let missing: Vec<&Path> = dir
                 .ancestors()
                 .take_while(|ancestor| !ancestor.as_os_str().is_empty() && !ancestor.is_dir())
@@ -308,16 +304,10 @@ impl HubCache {
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, DIR_MODE);
             for ancestor in missing.into_iter().rev() {
-                match builder.create(ancestor) {
-                    Ok(()) if ancestor != root && ancestor.starts_with(&root) => {
-                        set_mode(ancestor, true)?;
-                    }
-                    Ok(()) => {}
-                    Err(error) => {
-                        // Another process may have created it meanwhile.
-                        if error.kind() != io::ErrorKind::AlreadyExists || !ancestor.is_dir() {
-                            return Err(error);
-                        }
+                if let Err(error) = builder.create(ancestor) {
+                    // Another process may have created it meanwhile.
+                    if error.kind() != io::ErrorKind::AlreadyExists || !ancestor.is_dir() {
+                        return Err(error);
                     }
                 }
             }
@@ -377,42 +367,13 @@ fn invalid_path(path: &str) -> io::Error {
     )
 }
 
-/// Options that create a file no more open than `0644` before [`set_mode`] makes it exactly
-/// that, so no other account can write to it in between.
+/// Options that create a file `0644` narrowed by the umask. The mode is never widened after
+/// creation, so a restrictive umask keeps the file private.
 pub(crate) fn file_options() -> std::fs::OpenOptions {
     let mut options = std::fs::OpenOptions::new();
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, FILE_MODE);
     options
-}
-
-/// Makes `path` `0644` (or `0755` for a directory), whatever the umask it was created under.
-pub(crate) fn set_mode(path: &Path, dir: bool) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if dir { DIR_MODE } else { FILE_MODE };
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, dir);
-        Ok(())
-    }
-}
-
-/// Makes the open `file` `0644`, whatever the umask it was created under.
-fn set_file_mode(file: &std::fs::File) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(FILE_MODE))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = file;
-        Ok(())
-    }
 }
 
 /// Writes `contents` to `path`, in a directory that exists, through a temporary file renamed
@@ -431,7 +392,6 @@ async fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
                 file.write_all(&contents)?;
                 file.sync_all()
             })
-            .and_then(|()| set_mode(&temporary, false))
             .and_then(|()| std::fs::rename(&temporary, &path));
         if written.is_err() {
             let _ = std::fs::remove_file(&temporary);

@@ -767,7 +767,8 @@ impl Query {
     /// [`CacheKey::LogicalPlan`].
     ///
     /// `namespace` is a `CacheNamespace::hash_inputs` pair; `None` leaves the
-    /// key shared across principals, which the table-allowlist path relies on.
+    /// key shared across principals. A plan holds the tables its caller's
+    /// catalog resolved, so every path that runs a caller's SQL passes one.
     pub(super) fn cached_plan_key(
         df: &DataFusion,
         sql: &str,
@@ -4041,6 +4042,72 @@ body: SELECT CAST(random() * 1000000000000 AS BIGINT) AS v
             1,
             "one SQL text must cache one plan; more than one means the parameter values reached \
              the plan cache key, so every value tuple re-parses and re-plans"
+        );
+    }
+
+    /// SQL run with a table allowlist (a tool or a model limited to some tables) caches its
+    /// plan for the caller it was planned for, as every other SQL path does. A plan holds the
+    /// tables its caller's catalog resolved, so the plan of one caller must not be handed to
+    /// another caller who sends the same text.
+    #[tokio::test]
+    async fn an_allowlisted_query_caches_its_plan_for_each_caller() {
+        const SQL: &str = "SELECT id FROM plan_cache_allowlist";
+
+        let df = prepare_runtime(None).await;
+        register_id_table(&df, "plan_cache_allowlist", &[1, 2]);
+        let plans = df
+            .plans_cache_provider()
+            .expect("the plans cache is installed unconditionally");
+
+        for caller in ["caller-a", "caller-b", "caller-a"] {
+            let request_context = Arc::new(
+                RequestContext::builder(Protocol::Http)
+                    .with_cache_control(CacheControl::NoCache)
+                    .with_cache_namespace(CacheNamespace::Principal(caller.into()))
+                    .build(),
+            );
+            let allowlist =
+                runtime_query_engine::allowlist::ResolvedTableAwareAllowlist::with_defaults(
+                    crate::datafusion::SPICE_DEFAULT_CATALOG,
+                    crate::datafusion::SPICE_DEFAULT_SCHEMA,
+                )
+                .with_table_patterns(vec!["plan_cache_allowlist".to_string()])
+                .expect("a table pattern");
+            let query = QueryBuilder::new(SQL, Arc::clone(&df))
+                .allow_tables(allowlist)
+                .build();
+            let ids: Vec<i64> = request_context
+                .scope(async move {
+                    query
+                        .run()
+                        .await
+                        .expect("query should succeed")
+                        .collect_batches()
+                        .await
+                        .expect("should drain")
+                        .iter()
+                        .flat_map(|batch| {
+                            batch
+                                .column(0)
+                                .as_any()
+                                .downcast_ref::<Int64Array>()
+                                .expect("id should be an Int64 column")
+                                .iter()
+                                .flatten()
+                                .collect::<Vec<_>>()
+                        })
+                        .collect()
+                })
+                .await;
+            assert_eq!(ids, vec![1, 2], "{caller} reads the table");
+        }
+
+        plans.checkpoint().await;
+        assert_eq!(
+            plans.item_count().await,
+            2,
+            "two callers sent the text, so two plans are cached: one means a caller was handed \
+             the plan of the other"
         );
     }
 
