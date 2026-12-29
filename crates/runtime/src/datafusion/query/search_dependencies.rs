@@ -21,7 +21,8 @@ limitations under the License.
 //! A call is planned as a scan of the provider it returns, which names the table it
 //! searches. After `LATERAL` it is planned as a [`TableFunctionApply`], which keeps the
 //! call as written. `rrf` and `rerank` are planned as `Temporary` scans, which are never
-//! cached.
+//! cached, except after `LATERAL`, where they too are a [`TableFunctionApply`] that holds
+//! the searches they fuse or rerank as arguments.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -30,7 +31,9 @@ use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::logical_expr::table_function::TableFunctionApply;
-use runtime_search::udtf::{is_search_function, searched_table_argument};
+use runtime_search::udtf::{
+    is_search_function, searched_table_argument, searched_tables_in_arguments,
+};
 
 /// The table a `text_search` or `vector_search` provider searches, or `None` for
 /// any other provider.
@@ -39,21 +42,27 @@ fn searched_table(provider: &dyn TableProvider) -> Option<TableReference> {
         .or_else(|| crate::embeddings::udtf::searched_table(provider))
 }
 
-/// The table the `LATERAL` call `apply` searches, when it calls `text_search` or
-/// `vector_search`.
-fn lateral_searched_table(apply: &TableFunctionApply) -> Option<TableReference> {
-    is_search_function(&apply.function_name)
-        .then(|| searched_table_argument(&apply.call_arguments))
-        .flatten()
+/// The tables the `LATERAL` call `apply` searches: the table of a `text_search` or
+/// `vector_search` call, or of each such call among the arguments of another function.
+fn lateral_searched_tables(apply: &TableFunctionApply) -> Vec<TableReference> {
+    if is_search_function(&apply.function_name) {
+        return searched_table_argument(&apply.call_arguments)
+            .into_iter()
+            .collect();
+    }
+    searched_tables_in_arguments(&apply.call_arguments)
 }
 
-/// The table the plan node `node` reads through a search table function.
-fn node_searched_table(node: &LogicalPlan) -> Option<TableReference> {
+/// The tables the plan node `node` reads through a search table function.
+fn node_searched_tables(node: &LogicalPlan) -> Vec<TableReference> {
     if let LogicalPlan::TableScan(scan) = node {
-        let provider = datafusion::datasource::source_as_provider(&scan.source).ok()?;
-        return searched_table(provider.as_ref());
+        return datafusion::datasource::source_as_provider(&scan.source)
+            .ok()
+            .and_then(|provider| searched_table(provider.as_ref()))
+            .into_iter()
+            .collect();
     }
-    TableFunctionApply::from_plan(node).and_then(lateral_searched_table)
+    TableFunctionApply::from_plan(node).map_or_default(lateral_searched_tables)
 }
 
 /// The table set a results-cache entry for `plan` records: `input_tables` and the
@@ -62,7 +71,7 @@ pub(super) fn with_searched_tables(
     plan: &LogicalPlan,
     input_tables: &Arc<HashSet<TableReference>>,
 ) -> Arc<HashSet<TableReference>> {
-    cache::with_search_function_dependencies(plan, input_tables, node_searched_table)
+    cache::with_search_function_dependencies(plan, input_tables, node_searched_tables)
 }
 
 pub(super) use cache::without_search_function_dependencies;

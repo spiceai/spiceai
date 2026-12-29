@@ -493,10 +493,10 @@ pub fn get_logical_plan_input_tables(plan: &LogicalPlan) -> HashSet<TableReferen
 pub fn with_search_function_dependencies(
     plan: &LogicalPlan,
     input_tables: &Arc<HashSet<TableReference>>,
-    searched_table: impl Fn(&LogicalPlan) -> Option<TableReference>,
+    searched_tables: impl Fn(&LogicalPlan) -> Vec<TableReference>,
 ) -> Arc<HashSet<TableReference>> {
     let mut searched = Vec::new();
-    collect_searched_tables(plan, &searched_table, &mut searched);
+    collect_searched_tables(plan, &searched_tables, &mut searched);
     if searched.is_empty() {
         return Arc::clone(input_tables);
     }
@@ -513,18 +513,19 @@ pub fn with_search_function_dependencies(
 /// analyzed.
 fn collect_searched_tables(
     plan: &LogicalPlan,
-    searched_table: &impl Fn(&LogicalPlan) -> Option<TableReference>,
+    searched_tables: &impl Fn(&LogicalPlan) -> Vec<TableReference>,
     searched: &mut Vec<TableReference>,
 ) {
     // The closure is infallible, so the returned Result cannot be an error.
     let _ = plan.apply_with_subqueries(|node| {
-        if let Some(table) = searched_table(node) {
-            searched.push(table);
+        let tables = searched_tables(node);
+        if !tables.is_empty() {
+            searched.extend(tables);
         } else if let LogicalPlan::TableScan(scan) = node
             && let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source)
             && let Some(view) = provider.get_logical_plan()
         {
-            collect_searched_tables(&view, searched_table, searched);
+            collect_searched_tables(&view, searched_tables, searched);
         }
         Ok(TreeNodeRecursion::Continue)
     });
@@ -1020,14 +1021,19 @@ pub(crate) mod tests {
             .expect("Should parse SQL to logical plan")
     }
 
-    fn search_provider_table(node: &LogicalPlan) -> Option<TableReference> {
+    fn search_provider_table(node: &LogicalPlan) -> Vec<TableReference> {
         let LogicalPlan::TableScan(scan) = node else {
-            return None;
+            return Vec::new();
         };
         datafusion::datasource::source_as_provider(&scan.source)
-            .ok()?
-            .downcast_ref::<SearchProvider>()
-            .map(|provider| provider.table.clone())
+            .ok()
+            .and_then(|provider| {
+                provider
+                    .downcast_ref::<SearchProvider>()
+                    .map(|provider| provider.table.clone())
+            })
+            .into_iter()
+            .collect()
     }
 
     /// A search table function's scan is named after the call, so the plan's input

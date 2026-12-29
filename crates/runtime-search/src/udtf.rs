@@ -29,6 +29,7 @@ use spicepod::component::embeddings::EmbeddingAggregation;
 
 use datafusion::common::Column;
 use datafusion::common::TableReference;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::expr::{FieldMetadata, ScalarFunction};
 use datafusion::prelude::Expr;
@@ -60,15 +61,50 @@ pub fn table_ref_from_column_expr(c: &Column) -> TableReference {
     }
 }
 
+/// Whether `arg` is written `name => value`. A table function takes its named
+/// arguments apart from its positional ones, wherever the call wrote them.
+#[must_use]
+pub fn is_named_argument(arg: &Expr) -> bool {
+    const PARAMETER_NAME: &str = "spice.parameter_name";
+    match arg {
+        Expr::Literal(_, Some(metadata)) => metadata.inner().contains_key(PARAMETER_NAME),
+        Expr::Alias(alias) => alias
+            .metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.inner().contains_key(PARAMETER_NAME)),
+        _ => false,
+    }
+}
+
 /// The table a `text_search` or `vector_search` call with `args` searches: its first
-/// argument, which both functions take as a table reference. `None` when the call names
-/// no table there, which neither function plans.
+/// positional argument, which both functions take as a table reference. `None` when the
+/// call names no table there, which neither function plans.
 #[must_use]
 pub fn searched_table_argument(args: &[Expr]) -> Option<TableReference> {
-    match args.first()? {
+    match args.iter().find(|arg| !is_named_argument(arg))? {
         Expr::Column(table) => Some(table_ref_from_column_expr(table)),
         _ => None,
     }
+}
+
+/// The tables the `text_search` and `vector_search` calls among `args` search. `rrf` and
+/// `rerank` take such calls as arguments.
+#[must_use]
+pub fn searched_tables_in_arguments(args: &[Expr]) -> Vec<TableReference> {
+    let mut tables = Vec::new();
+    for arg in args {
+        // The closure is infallible, so the returned Result cannot be an error.
+        let _ = arg.apply(|expr| {
+            if let Expr::ScalarFunction(call) = expr
+                && is_search_function(call.func.name())
+                && let Some(table) = searched_table_argument(&call.args)
+            {
+                tables.push(table);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+    }
+    tables
 }
 
 /// Whether `name` is `text_search` or `vector_search`, the table functions that search
