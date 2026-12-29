@@ -361,6 +361,9 @@ steps:
     expect: { rows: [['1']] }
   - source-query: { kafka: "timeout 10 rpk topic consume ${sources.src.namespace}.public.ckc -X brokers=127.0.0.1:9093 -o start -n 6 -f '%k KEY-OF %v\\n' | grep -c '{\"id\":7}}* KEY-OF .*\"before\":{\"id\":7,\"version\":40000}.*\"op\":\"d\"'" }
     expect: { rows: [['1']] }
+  # Its tombstone follows, with a key that names (7, 1), and must not delete either.
+  - source-query: { kafka: "timeout 10 rpk topic consume ${sources.src.namespace}.public.ckc -X brokers=127.0.0.1:9093 -o start -n 6 -f '%k KEY-OF %v\\n' | grep -c '{\"id\":7}}* KEY-OF $'" }
+    expect: { rows: [['1']] }
   - query: SELECT id, CAST(version AS INT) AS version FROM ck
     consistently: 3s
   - query: SELECT id, CAST(version AS INT) AS version FROM ckc
