@@ -2749,8 +2749,11 @@ lose the head: its swap rides in the writer's next record.
    and the merge's *cutoff*: the
    newest delete it saw, below any delete still only in its memory.
 3. **Merge.** The replica reads the head after the answer arrived, so its state
-   holds every delete up to the cutoff. It merges the inputs only if it holds
-   exactly the files named, uploads the outputs with create-only `PUT`s, and
+   holds every delete up to the cutoff that is still in the location. It merges
+   the inputs only if it holds exactly the files named, and the newest delete the
+   writer saw when that one can hide a row of theirs. The writer drops a delete
+   from the location once no live file needs it, and can keep it in memory for
+   longer. The replica uploads the outputs with create-only `PUT`s, and
    returns their names, sizes and statistics (`Publish` with `replace_files`).
    When every row was deleted it returns none, and the merge commits empty.
    It deletes nothing, since a merge whose answer was lost may have committed.
@@ -2797,7 +2800,8 @@ merge goes out. An instance without room for a due bake is given a merge of the
 snapshots the bake does not need. After a merge that it did not get back to the
 writer, an instance asks that writer for none of the dataset until the writer has
 stopped waiting for it, and for at least 30 seconds, so one that cannot reach the
-location does not take every merge.
+location does not take every merge. It pauses for 30 seconds when it cannot know
+how long the writer waits, as after an ask that timed out.
 
 Returned merges have places of their own in the writer's queue of commits, so
 merges that wait for storage never keep a staged batch waiting.

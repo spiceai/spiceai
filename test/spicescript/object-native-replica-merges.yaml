@@ -172,7 +172,7 @@ steps:
 
   # Enough deletes for a bake, which B runs while the source changes more rows.
   - source-exec:
-      src: INSERT INTO orders SELECT 3000000 + i, 'B', i FROM generate_series(1, 12000) AS i
+      src: INSERT INTO orders SELECT 3000000 + i, 'B', i FROM generate_series(1, 40000) AS i
     only: a
   - background:
       id: churn_bake

@@ -675,13 +675,16 @@ impl CayenneTableProvider {
             );
         }
         self.wake_for_handed_out_merges(expires_at);
+        // Deletes up to every input's threshold hide none of their rows, and can be
+        // gone from the location while this instance still holds them.
+        let hides_after = handed_inputs.iter().map(|input| input.threshold).min();
         Ok(Some(HandedOutMerge::new(
             id,
             handed_inputs,
             cutoff,
             deletion_snapshot
                 .max_sequence_number()
-                .filter(|newest| *newest <= cutoff),
+                .filter(|newest| *newest <= cutoff && Some(*newest) > hides_after),
             crate::stats::schema_identity(&self.table_schema()),
             bake_prefix.is_some(),
         )))

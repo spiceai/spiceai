@@ -1827,6 +1827,35 @@ async fn a_due_bake_reserves_its_own_snapshots_only() {
     pair.assert_rows().await;
 }
 
+/// Once no live file needs its deletes, the writer drops them from the location
+/// and keeps them in memory. A replica still merges what is written after them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_merges_after_the_writer_retired_its_deletes() {
+    let config = VortexConfig {
+        compaction_background_interval_ms: 600_000,
+        compaction_trigger_protected_snapshots: 5,
+        ..VortexConfig::default()
+    };
+    let mut pair = Pair::configured("handed_out_retired_deletes", 6, config).await;
+    let table = Arc::clone(&pair.writer.table);
+    let merge = pair.hand_out().await;
+    let merged = pair.merge(&merge).await;
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    table.sweep_orphaned_deletion_vectors(1, 1000).await;
+    let id = table.table_id();
+    let durable = table.catalog.get_table_delete_files(id).await;
+    assert!(durable.expect("delete files").is_empty());
+    assert!(table.pk_deletion_snapshot().delete_len() > 0);
+    for batch in 0..6 {
+        let first = 10_000 + batch * 100;
+        pair.upsert(first, first + 99, 50 + batch).await;
+    }
+    let merge = pair.hand_out().await;
+    let merged = pair.merge(&merge).await;
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+    pair.assert_rows().await;
+}
+
 /// The snapshots of a lost merge are the writer's, and the others still go out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_merge_leaves_the_others_to_other_instances() {
