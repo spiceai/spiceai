@@ -83,9 +83,8 @@ jobs:
         # refs can write, until trunk has a share of its own (planned).
         if: runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true' && github.ref != 'refs/heads/trunk'
         id: setup-spiceio
-        uses: spiceai/spiceio/.github/actions/setup@22be861fa7ef4e0d2fc6f07a7be670cb6876a16d # spiceio#79
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
         with:
-          version: v0.11.0 # Keep using the published assets until v0.12.0 ships.
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
           smb-pass: ${{ secrets.SMB_PASSWORD }}
           token: ${{ github.token }}
@@ -140,7 +139,7 @@ jobs:
         # refs can write, until trunk has a share of its own (planned).
         if: env.HAS_SPICEIO_SECRET == 'true' && github.ref != 'refs/heads/trunk'
         id: setup-spiceio-build
-        uses: spiceai/spiceio/.github/actions/setup@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc # spiceio#49 merge on trunk (same action tree as orphaned dd13a600); v0.11.0 assets; no gh; strips Authorization on cross-host redirect
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
         with:
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
           smb-pass: ${{ secrets.SMB_PASSWORD }}
@@ -261,7 +260,7 @@ jobs:
       - name: Set up spiceio
         if: runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true' && github.ref != 'refs/heads/trunk'
         id: setup-spiceio
-        uses: spiceai/spiceio/.github/actions/setup@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc # spiceio#49 merge on trunk (same action tree as orphaned dd13a600); v0.11.0 assets; no gh; strips Authorization on cross-host redirect
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
         with:
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
           smb-pass: ${{ secrets.SMB_PASSWORD }}
@@ -560,7 +559,7 @@ jobs:
       - name: Set up spiceio
         if: runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true' && github.ref != 'refs/heads/trunk'
         id: setup-spiceio
-        uses: spiceai/spiceio/.github/actions/setup@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc # spiceio#49 merge on trunk (same action tree as orphaned dd13a600); v0.11.0 assets; no gh; strips Authorization on cross-host redirect
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
         with:
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
           smb-pass: ${{ secrets.SMB_PASSWORD }}
@@ -677,9 +676,8 @@ jobs:
       - name: Set up spiceio
         if: runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true' && github.ref != 'refs/heads/trunk'
         id: setup-spiceio
-        uses: spiceai/spiceio/.github/actions/setup@22be861fa7ef4e0d2fc6f07a7be670cb6876a16d # spiceio#79
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
         with:
-          version: v0.11.0 # Keep using the published assets until v0.12.0 ships.
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
           smb-pass: ${{ secrets.SMB_PASSWORD }}
           token: ${{ github.token }}
@@ -729,7 +727,7 @@ jobs:
       - name: Set up spiceio for build archive
         if: env.HAS_SPICEIO_SECRET == 'true' && github.ref != 'refs/heads/trunk'
         id: setup-spiceio-build
-        uses: spiceai/spiceio/.github/actions/setup@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc # spiceio#49 merge on trunk (same action tree as orphaned dd13a600); v0.11.0 assets; no gh; strips Authorization on cross-host redirect
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
         with:
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
           smb-pass: ${{ secrets.SMB_PASSWORD }}
