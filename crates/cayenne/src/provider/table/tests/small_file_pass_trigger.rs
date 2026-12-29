@@ -880,6 +880,12 @@ async fn a_merge_records_the_files_it_wrote_back_only_once_its_commit_lands() {
             }));
             reached
         });
+        if overtaken.is_some() {
+            // Its retry would change what the checks below read.
+            provider
+                .post_write_compaction_state
+                .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+        }
         let outcome = provider.compact_current_snapshot_small_files().await;
         let seen = seen.load(Ordering::Acquire);
         assert_ne!(seen, usize::MAX, "{case}: the pass reached its commit");
@@ -1297,4 +1303,71 @@ async fn a_pass_that_lost_an_input_to_a_delete_is_retried_without_another_write(
         |id| id % (2 * ROWS_PER_WRITE) < ROWS_PER_WRITE,
     )
     .await;
+}
+
+/// Lose the next `times` passes of `provider`, each to a delete of another row of
+/// every file, and record when each reached its commit.
+fn lose_passes(
+    provider: &CayenneTableProvider,
+    times: i64,
+    reached: Arc<ParkingMutex<Vec<Instant>>>,
+) {
+    use datafusion_expr::{col, lit};
+    if times == 0 {
+        return;
+    }
+    let racer = provider.clone_for_write();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            reached.lock().push(Instant::now());
+            delete_where(&racer, (col("id") % lit(ROWS_PER_WRITE)).eq(lit(times - 1))).await;
+            lose_passes(&racer, times - 1, reached);
+        })
+    }));
+}
+
+/// Deletes that keep landing do not make passes run back to back: from the second
+/// lost in a row, each retry waits twice as long as the one before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retries_of_passes_lost_in_a_row_back_off() {
+    let table = Keyless::seeded("lost_passes_back_off").await;
+    let provider = &table.provider;
+    let seeded = live_files(provider).await;
+    let reached = Arc::new(ParkingMutex::new(Vec::new()));
+    lose_passes(provider, 3, Arc::clone(&reached));
+    assert!(!pass(provider).await, "the delete aborts the pass");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while live_files(provider)
+        .await
+        .iter()
+        .any(|file| seeded.contains(file))
+    {
+        assert!(Instant::now() < deadline, "the last retry merges the files");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let committed = Instant::now();
+    let reached = reached.lock().clone();
+    let [_, second, third] = reached[..] else {
+        panic!("three passes lost: {reached:?}");
+    };
+    assert!(third - second >= Duration::from_secs(1), "{reached:?}");
+    assert!(committed - third >= Duration::from_secs(2), "{reached:?}");
+    let expected: Vec<i64> = every_id()
+        .into_iter()
+        .filter(|id| id % ROWS_PER_WRITE >= 3)
+        .collect();
+    assert_eq!(sorted_ids(provider).await, expected);
+}
+
+#[test]
+fn a_lost_pass_retry_delay_doubles_to_its_bound() {
+    let delays = [1, 2, 3, 7, 8, 9, 33, 34, u32::MAX]
+        .map(|lost| super::super::LostSmallFilePass::delay(lost, Duration::ZERO).as_secs());
+    assert_eq!(delays, [0, 1, 2, 32, 60, 60, 60, 60, 60]);
+    let ran = Duration::from_secs(90);
+    assert_eq!(
+        super::super::LostSmallFilePass::delay(1, ran),
+        Duration::ZERO
+    );
+    assert_eq!(super::super::LostSmallFilePass::delay(2, ran), ran);
 }
