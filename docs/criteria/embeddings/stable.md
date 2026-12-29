@@ -11,8 +11,8 @@ All criteria must be met for the embedding component to be considered Stable.
 | Amazon Bedrock          | ➖             |              |
 | Azure OpenAI            | ➖             |              |
 | Databricks              | ➖             |              |
-| File                    | ➖             |              |
-| Hugging Face            | ➖             |              |
+| File                    | ✅             | @Jeadie      |
+| Hugging Face            | ✅             | @Jeadie      |
 | Model2Vec               | ➖             |              |
 | OpenAI                  | ✅             | @ewgenius    |
 | Spice.ai Cloud Platform | ➖             |              |
