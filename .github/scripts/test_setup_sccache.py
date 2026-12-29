@@ -62,7 +62,8 @@ class SetupSccacheTest(unittest.TestCase):
 
     def test_variables_that_embed_a_path_stay_in_the_keys(self):
         verbatim = self.configure(QUEUE, "merge_group")[1]["SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS"].split(",")
-        for name in ("CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "LLAMA_CPP_VOCABULARIES", "PDFIUM_LIB_DIR"):
+        for name in ("CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "LLAMA_CPP_VOCABULARIES", "PDFIUM_LIB_DIR",
+                     "DEBUG_OUTPUT_DIR"):
             with self.subTest(name=name):
                 self.assertIn(name, verbatim)
 
