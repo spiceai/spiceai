@@ -25,7 +25,7 @@ use datafusion::{
     logical_expr::{Expr, TableProviderFilterPushDown},
     physical_plan::ExecutionPlan,
 };
-use mailparse::{ParsedMail, dateparse, parse_mail};
+use mailparse::{DispositionType, ParsedMail, dateparse, parse_mail};
 use snafu::prelude::*;
 
 use data_components::arrow::write::MemTable;
@@ -111,9 +111,8 @@ fn decode(value: &[u8]) -> String {
 ///
 /// `ParsedMail::get_body` applies the part's `Content-Transfer-Encoding`
 /// (base64 / quoted-printable) and charset, so the returned text is
-/// human-readable rather than the raw wire bytes. Attachment parts (any other
-/// MIME type) are never descended into for their content — only their nested
-/// text parts, if any, are considered.
+/// human-readable rather than the raw wire bytes. Attachments are skipped with
+/// everything nested in them, whatever their MIME type.
 fn find_part_body(part: &ParsedMail, mimetype: &str) -> Option<String> {
     if part.subparts.is_empty() {
         if part.ctype.mimetype.eq_ignore_ascii_case(mimetype) {
@@ -124,7 +123,17 @@ fn find_part_body(part: &ParsedMail, mimetype: &str) -> Option<String> {
 
     part.subparts
         .iter()
+        .filter(|sub| !is_attachment(sub))
         .find_map(|sub| find_part_body(sub, mimetype))
+}
+
+/// Whether a part is an attachment rather than text to display. An unknown
+/// disposition counts as one ([RFC 2183 §2.8](https://www.rfc-editor.org/rfc/rfc2183#section-2.8)).
+fn is_attachment(part: &ParsedMail) -> bool {
+    matches!(
+        part.get_content_disposition().disposition,
+        DispositionType::Attachment | DispositionType::Extension(_)
+    )
 }
 
 /// Extract the human-readable text body from a raw RFC822 message.
