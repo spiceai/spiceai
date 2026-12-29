@@ -40,6 +40,8 @@ spicepod:
         params:
           cayenne_compaction_trigger_files: '8'
           cayenne_target_file_size_mb: '1'
+          # No periodic pass, which would merge the files without a retry.
+          cayenne_compaction_background_interval_ms: '0'
 defaults:
   expect: { oracle: src }
   compare-variants: false

@@ -239,8 +239,8 @@ struct LostSmallFilePass {
 impl LostSmallFilePass {
     /// How long the retry waits after `in_a_row` lost passes, the last of which
     /// ran for `ran`: not at all after one, and at least as long as the pass ran
-    /// after more, so changes that keep landing cost at most half the time in
-    /// passes that commit nothing.
+    /// after more, so retries alone never keep passes running back to back.
+    /// Writes and the periodic tick ask for passes regardless.
     fn delay(in_a_row: u32, ran: Duration) -> Duration {
         let Some(doublings) = in_a_row.checked_sub(2) else {
             return Duration::ZERO;
@@ -32012,7 +32012,9 @@ impl CayenneTableProvider {
         let waiting = Waiting(Arc::clone(&self.lost_small_file_pass));
         let table = self.clone_for_write();
         let mut closed = self.maintenance_close.subscribe();
-        tokio::spawn(async move {
+        // On the runtime a pass would run on: the caller's may stop being driven
+        // before the delay ends. Dropped unrun, the task ends the wait.
+        super::compaction::try_spawn_compaction(self.maintenance_runtime.as_ref(), async move {
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
                 _ = closed.wait_for(|closed| *closed) => return,
