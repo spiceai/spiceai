@@ -2221,7 +2221,9 @@ mod tests {
             answer_tree_connect(&mut stream, &key, TEST_TREE_ID).await;
             let mut gates = Some((reading, read_abandoned));
             let mut commands = Vec::new();
-            while commands.len() < 5 {
+            let mut opened = 0u8;
+            let mut closed = Vec::new();
+            while commands.len() < 6 {
                 let req = read_frame(&mut stream).await;
                 let hdr = Header::decode(&req).expect("mock server: request header");
                 commands.push(hdr.command);
@@ -2232,6 +2234,13 @@ mod tests {
                     read_abandoned.await.expect("the test sends this");
                 }
                 let mut body = vec![0u8; 88];
+                if hdr.command == Command::Create as u16 {
+                    opened += 1;
+                    body[64..80].fill(opened);
+                } else if hdr.command == Command::Close as u16 {
+                    // The file id follows eight bytes of fixed fields.
+                    closed.push(req[SMB2_HEADER_SIZE + 8]);
+                }
                 if hdr.command == Command::Read as u16 {
                     // One chunk of four bytes, right after the 16 bytes of fixed fields.
                     body[2..4].copy_from_slice(&80u16.to_le_bytes());
@@ -2241,7 +2250,7 @@ mod tests {
                 sign_message(&mut resp, &key);
                 write_frame(&mut stream, &resp).await;
             }
-            commands
+            (commands, closed)
         });
         let config = SmbConfig {
             server: "127.0.0.1".to_string(),
@@ -2271,10 +2280,15 @@ mod tests {
 
         let [create, read, close] =
             [Command::Create, Command::Read, Command::Close].map(|c| c as u16);
-        let mut commands = server.await.expect("mock server task");
+        let (mut commands, mut closed) = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("both files are closed")
+            .expect("mock server task");
         // The abandoned read's CLOSE can go out before, between or after the next two.
         commands[2..].sort_unstable();
-        assert_eq!(commands, [create, read, create, close, read]);
+        assert_eq!(commands, [create, read, create, close, close, read]);
+        closed.sort_unstable();
+        assert_eq!(closed, [1, 2], "each file is closed once");
     }
 
     #[test]
